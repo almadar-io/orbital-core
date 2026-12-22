@@ -8,13 +8,33 @@ use crate::schema::{OrbitalSchema, SExpression, TraitReference};
 use std::prelude::v1::*;
 
 pub const CONFIG_ENV_KEY: &str = "$env";
-pub const CONFIG_ENV_UNGRANTED: &str = "ORB_CONFIG_ENV_UNGRANTED";
-pub const CONFIG_ENV_UNSET: &str = "ORB_CONFIG_ENV_UNSET";
-pub const CONFIG_ENV_UNRESOLVED: &str = "ORB_CONFIG_ENV_UNRESOLVED";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigEnvCode {
+    Ungranted,
+    Unset,
+    Unresolved,
+}
+
+impl ConfigEnvCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConfigEnvCode::Ungranted => "ORB_CONFIG_ENV_UNGRANTED",
+            ConfigEnvCode::Unset => "ORB_CONFIG_ENV_UNSET",
+            ConfigEnvCode::Unresolved => "ORB_CONFIG_ENV_UNRESOLVED",
+        }
+    }
+}
+
+impl core::fmt::Display for ConfigEnvCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigEnvFinding {
-    pub code: &'static str,
+    pub code: ConfigEnvCode,
     pub orbital: String,
     pub trait_name: String,
     pub knob: String,
@@ -24,9 +44,9 @@ pub struct ConfigEnvFinding {
 impl core::fmt::Display for ConfigEnvFinding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let why = match self.code {
-            CONFIG_ENV_UNGRANTED => "the program holds no env: grant for the variable",
-            CONFIG_ENV_UNRESOLVED => "the trait could not be read back after resolving",
-            _ => "the variable is unset",
+            ConfigEnvCode::Ungranted => "the program holds no env: grant for the variable",
+            ConfigEnvCode::Unresolved => "the trait could not be read back after resolving",
+            ConfigEnvCode::Unset => "the variable is unset",
         };
         write!(
             f,
@@ -37,10 +57,10 @@ impl core::fmt::Display for ConfigEnvFinding {
 }
 
 /// Whether `value` writes a `{"$env": …}` record anywhere, read without writing it (G-ORBITAL-CORE-376).
-fn holds_env_value<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+fn holds_env_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<bool, crate::serde_walk::WalkError> {
     let mut found = false;
-    crate::serde_walk::walk(value, &mut |step| found |= step == crate::serde_walk::Step::Key(CONFIG_ENV_KEY));
-    found
+    crate::serde_walk::walk(value, &mut |step| found |= step == crate::serde_walk::Step::Key(CONFIG_ENV_KEY))?;
+    Ok(found)
 }
 
 /// The variable a value names, when the value is exactly `{"$env": "NAME"}`.
@@ -73,7 +93,7 @@ pub fn config_env_findings(schema: &OrbitalSchema) -> Vec<ConfigEnvFinding> {
                     variable: variable.to_string(),
                 };
                 if !grants.env.iter().any(|granted| granted == variable) {
-                    out.push(finding(CONFIG_ENV_UNGRANTED));
+                    out.push(finding(ConfigEnvCode::Ungranted));
                 }
             }
         }
@@ -92,10 +112,11 @@ pub fn resolve_config_env(schema: &mut OrbitalSchema, env: &EnvSnapshot) -> Resu
             let TraitReference::Inline(trait_def) = trait_ref else {
                 continue;
             };
-            if !holds_env_value(&**trait_def) {
+            let held = holds_env_value(&**trait_def).map_err(|error| ConfigEnvFinding { code: ConfigEnvCode::Unresolved, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob: String::new(), variable: error.to_string() })?;
+            if !held {
                 continue;
             }
-            let unresolved = |error: serde_json::Error| ConfigEnvFinding { code: CONFIG_ENV_UNRESOLVED, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob: String::new(), variable: error.to_string() };
+            let unresolved = |error: serde_json::Error| ConfigEnvFinding { code: ConfigEnvCode::Unresolved, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob: String::new(), variable: error.to_string() };
             let body: SExpression = serde_json::to_value(&**trait_def).and_then(|v| crate::json_value::from_json_value(&v)).map_err(unresolved)?;
             match resolve_body(&body, env) {
                 Ok(None) => {}
@@ -111,7 +132,7 @@ pub fn resolve_config_env(schema: &mut OrbitalSchema, env: &EnvSnapshot) -> Resu
                         .find(|(_, field)| field.default.as_ref().and_then(is_env_value) == Some(variable.as_str()))
                         .map(|(knob, _)| knob.clone())
                         .unwrap_or_default();
-                    return Err(ConfigEnvFinding { code: CONFIG_ENV_UNSET, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob, variable });
+                    return Err(ConfigEnvFinding { code: ConfigEnvCode::Unset, orbital: orbital.name.clone(), trait_name: trait_def.name.clone(), knob, variable });
                 }
             }
         }

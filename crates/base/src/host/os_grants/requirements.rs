@@ -191,7 +191,7 @@ pub(super) fn mem_need(
     let shared = match arena_kind {
         Some(at) => match literal(args, at, deferred)? {
             Some(name) => name == "shared",
-            None if args.get(at).is_some_and(|arg| deferred(arg)) => return Ok(Vec::new()),
+            None if args.get(at).is_some_and(deferred) => return Ok(Vec::new()),
             None => false,
         },
         None => false,
@@ -199,7 +199,7 @@ pub(super) fn mem_need(
     let capacity = match capacity {
         Some(at) => match literal_int(args, at, deferred)? {
             Some(n) => Some(n),
-            None if args.get(at).is_some_and(|arg| deferred(arg)) => return Ok(Vec::new()),
+            None if args.get(at).is_some_and(deferred) => return Ok(Vec::new()),
             None => None,
         },
         None => None,
@@ -226,7 +226,7 @@ pub(super) fn mem_commands_need(args: &[SExpression], at: usize, deferred: Defer
         let Some((name, body)) = object.iter().next() else { continue };
         let found = match (name.as_str(), body) {
             ("arena-new", SExpression::Object(fields)) => {
-                let field = |key: &str| fields.get(key).map(|value| std::slice::from_ref(value));
+                let field = |key: &str| fields.get(key).map(std::slice::from_ref);
                 let (kind, capacity) = (field("kind").unwrap_or(&[]), field("capacity").unwrap_or(&[]));
                 mem_need(kind, MemKind::Create, (None, Some(0)), deferred)
                     .and_then(|kind_need| {
@@ -261,7 +261,7 @@ pub(super) fn kernel_need(
     let operator = match operator {
         Some(at) => match literal(args, at, deferred)? {
             Some(name) => Some(name.to_string()),
-            None if args.get(at).is_some_and(|arg| deferred(arg)) => return Ok(Vec::new()),
+            None if args.get(at).is_some_and(deferred) => return Ok(Vec::new()),
             None => None,
         },
         None => None,
@@ -410,7 +410,7 @@ pub(super) fn anchored_target(anchor: GrantAnchor, path: Option<&SExpression>, d
 
 pub(super) fn fs_target(args: &[SExpression], index: usize, deferred: Deferred) -> Result<Option<FsTarget>, usize> {
     if let Some(arg) = args.get(index) {
-        if let Some((anchor, path)) = anchored_sexpr(arg).map_err(|()| index)? {
+        if let Some((anchor, path)) = anchored_sexpr(arg).map_err(|_| index)? {
             return Ok(anchored_target(anchor, path, deferred));
         }
         if matches!(arg, SExpression::Array(a) if a.first().and_then(SExpression::as_str) == Some("str/concat")) {
@@ -539,7 +539,7 @@ pub(super) fn open_modes(flags: &str) -> Vec<FsMode> {
 pub(super) fn spawn_needs(args: &[SExpression], command: usize, options: usize, deferred: Deferred) -> Result<Vec<OsRequirement>, usize> {
     let mut needs = Vec::new();
     match args.get(command).map(anchored_sexpr) {
-        Some(Err(())) => return Err(command),
+        Some(Err(NonLiteralAnchor)) => return Err(command),
         Some(Ok(Some((anchor, path)))) => match path {
             None => needs.push(OsRequirement::ExecAnchored { anchor, path: None }),
             Some(SExpression::String(p)) if !p.starts_with('@') => {
@@ -935,7 +935,7 @@ pub(super) fn requirements_of(
 pub fn need_of(need: &OsGrantNeed, args: &[SExpression], deferred: Deferred) -> Result<Vec<OsRequirement>, usize> {
     match need {
         OsGrantNeed::Fs { access, path } => fs_need(args, *path, *access, deferred),
-        OsGrantNeed::FsGlob { glob } => match args.get(*glob).map(anchored_sexpr).transpose().map_err(|()| *glob)?.flatten() {
+        OsGrantNeed::FsGlob { glob } => match args.get(*glob).map(anchored_sexpr).transpose().map_err(|_| *glob)?.flatten() {
             Some((anchor, pattern)) => Ok(anchored_glob_need(anchor, pattern, deferred).into_iter().collect()),
             None if matches!(args.get(*glob), Some(SExpression::Array(a)) if a.first().and_then(SExpression::as_str) == Some("str/concat")) => {
                 fs_need(args, *glob, FsMode::Read, deferred)

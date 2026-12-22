@@ -515,13 +515,7 @@ fn the_theme_key_alone_is_the_key_a_built_theme_carries() {
 #[test]
 fn a_theme_sheet_is_read_from_the_generate_options_and_a_request_without_one_is_refused() {
     let declared = presets().get("clay").cloned().expect("the clay preset");
-    let sheet = ThemeSheet {
-        css: program_themes_css(std::slice::from_ref(&declared)),
-        files: theme_font_files(std::slice::from_ref(&declared)),
-        blocks: vec![ThemeBlock { name: "clay".to_string(), css: generate_theme_css(&declared) }],
-        themes: vec!["clay".to_string()],
-        definitions: vec![declared],
-    };
+    let sheet = ThemeSheet::painted(std::slice::from_ref(&declared));
     let mut options = std::collections::BTreeMap::new();
     options.insert(THEME_SHEET_OPTION.to_string(), serde_json::to_value(&sheet).expect("serializes"));
     assert_eq!(
@@ -532,6 +526,18 @@ fn a_theme_sheet_is_read_from_the_generate_options_and_a_request_without_one_is_
     assert!(refused.contains(THEME_SHEET_OPTION), "{refused}");
     options.insert(THEME_SHEET_OPTION.to_string(), serde_json::json!({ "css": 1 }));
     assert!(ThemeSheet::from_options(&options).is_err(), "control: a malformed sheet is refused");
+}
+
+#[test]
+fn a_painted_sheet_of_no_declared_theme_is_the_default_preset_and_control_a_declared_one_is_itself() {
+    let default = ThemeSheet::painted(&[]);
+    assert_eq!(default.themes.len(), 1);
+    assert_eq!(default.blocks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), default.themes);
+    assert!(default.css.contains(&format!("[data-theme=\"{}-light\"]", default.themes[0])));
+    let clay = presets().get("clay").cloned().expect("the clay preset");
+    let declared = ThemeSheet::painted(std::slice::from_ref(&clay));
+    assert_eq!(declared.themes, vec!["clay".to_string()]);
+    assert_eq!(declared.blocks, vec![ThemeBlock { name: "clay".to_string(), css: generate_theme_css(&clay) }]);
 }
 
 #[test]

@@ -649,7 +649,7 @@ impl NodeLowerer {
                     fields.push(field);
                 }
                 let emit_cfg = self.extract_watch_only_emit(&args[1..])?;
-                let key = match args.get(1) {
+                let key = match args.get(options::SUBJECT_OPTIONS_AT) {
                     Some(SExpression::Object(options)) => match options.get("key") {
                         None | Some(SExpression::Null) => None,
                         Some(k) => Some(self.resolve_sexpr(k)?),
@@ -670,7 +670,7 @@ impl NodeLowerer {
                 }
                 let text = self.resolve_sexpr(&args[0])?;
                 let schema = self.resolve_sexpr(&args[1])?;
-                let (key, emit) = self.resolve_keyed_options(args.get(2))?;
+                let (key, emit) = self.resolve_keyed_options(args.get(options::PROMPT_OPTIONS_AT))?;
                 Ok(OirExpr::effect(OirEffect::BrowserPrompt {
                     text,
                     schema,
@@ -685,7 +685,7 @@ impl NodeLowerer {
                     ));
                 }
                 let texts = self.resolve_sexpr(&args[0])?;
-                let (key, emit) = self.resolve_keyed_options(args.get(1))?;
+                let (key, emit) = self.resolve_keyed_options(args.get(options::SUBJECT_OPTIONS_AT))?;
                 Ok(OirExpr::effect(OirEffect::BrowserEmbed {
                     texts,
                     key,
@@ -704,7 +704,7 @@ impl NodeLowerer {
                     )));
                 }
                 let request = self.resolve_sexpr(&args[0])?;
-                let (key, emit) = self.resolve_keyed_options(args.get(1))?;
+                let (key, emit) = self.resolve_keyed_options(args.get(options::SUBJECT_OPTIONS_AT))?;
                 Ok(OirExpr::effect(OirEffect::BrowserTab {
                     op,
                     request,

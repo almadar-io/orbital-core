@@ -2,7 +2,6 @@
 
 use orbital_core_base::json_value::value_to_json;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::kernel::TurnSteps;
 use serde_json::json;
 use crate::support::TestKernel;
 
@@ -52,10 +51,10 @@ fn field_after_run(item_type: &str, callback: serde_json::Value) -> Value {
                         ["set", "@entity.xs", ["array/map", ["array/range", 0, 4], callback]]] }] } }]
         }]
     }));
-    let outcomes = kernel.program_turn().dispatch("Runner", None, "RUN", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Runner", None, "RUN", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Runner" && r.executed), "control: RUN ran");
     finish_background();
-    kernel.program_turn().dispatch("Runner", None, "RUN", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Runner", None, "RUN", Value::Null).unwrap();
     let frame = kernel.program_turn().snapshot_trait("Runner", None).entity;
     frame.get_path("xs").map(std::borrow::Cow::into_owned).expect("xs is set")
 }
@@ -97,10 +96,10 @@ fn a_trait_is_handed_to_the_background_once_on_first_use_not_at_load() {
         }]
     }));
     let kernel = TestKernel::server().register(program);
-    kernel.program_turn().dispatch("LazyRunner", None, "RUN", Value::Null).unwrap();
-    kernel.program_turn().dispatch("LazyRunner", None, "RUN", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "LazyRunner", None, "RUN", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "LazyRunner", None, "RUN", Value::Null).unwrap();
     finish_background();
-    kernel.program_turn().dispatch("LazyRunner", None, "RUN", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "LazyRunner", None, "RUN", Value::Null).unwrap();
     let xs = kernel.program_turn().snapshot_trait("LazyRunner", None).entity.get_path("xs").map(std::borrow::Cow::into_owned).expect("xs");
     assert!(xs.as_list().is_some_and(|l| l.as_f64().is_some()), "typed in the background, the map answers packed");
 }
@@ -129,7 +128,7 @@ fn a_packed_list_persists_and_reads_back_equal() {
     use orbital_core_runtime::config::KernelConfig;
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_runtime::kernel::RuntimeKernel;
-    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, HostAnswered, IoRequest};
+    use orbital_core_runtime::resumable::{BlockingHost, HostAnswered, IoRequest};
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use std::sync::Arc;
     let host = Arc::new(InMemoryEntityCache::new());
@@ -148,10 +147,11 @@ fn a_packed_list_persists_and_reads_back_equal() {
                         ["persist", "upsert", "Bag", { "id": "b1", "xs": ["array/map", ["array/range", 0, 4], ["fn", "x", ["*", "@x", 2.5]]] }]] }] } }]
         }]
     }))).unwrap();
-    let progress = kernel.program_turn().start_dispatch("Saver", None, "SAVE", Value::Null, None, None).unwrap();
-    let outcomes = drive_blocking(&kernel, progress, &|request: &IoRequest| {
-        BlockingHost { source: &*host, service: None, substrate: None }.answer(request)
+    let _sink = crate::support::hosted(&kernel, {
+        let host = Arc::clone(&host);
+        Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| BlockingHost { source: &*host, service: None, substrate: None }.answer(request)))
     });
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Saver", None, "SAVE", Value::Null);
     assert!(outcomes.is_ok(), "{outcomes:?}");
     let stored = host.read("bags", "b1").expect("row stored");
     let stored_xs = stored.get_path("xs").map(std::borrow::Cow::into_owned).expect("xs stored");

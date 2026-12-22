@@ -232,7 +232,9 @@ struct IndexedRegistry {
     reads: crate::read_set::ReadSet,
 }
 
-static REGISTRY_INDEXES: std::sync::LazyLock<crate::sync::Mutex<HashMap<(PathBuf, String), std::sync::Arc<IndexedRegistry>>>> =
+type RegistryIndexes = HashMap<(PathBuf, String), std::sync::Arc<IndexedRegistry>>;
+
+static REGISTRY_INDEXES: std::sync::LazyLock<crate::sync::Mutex<RegistryIndexes>> =
     std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
@@ -387,8 +389,8 @@ pub fn discover_with_cache(
 ) -> Result<Vec<BehaviorPackage>, DiscoverError> {
     use std::sync::{Mutex, OnceLock};
     type Key = (PathBuf, PathBuf, PathBuf);
-    static MEMO: OnceLock<Mutex<HashMap<Key, (DiscoveryStamp, Vec<BehaviorPackage>)>>> =
-        OnceLock::new();
+    type Memo = HashMap<Key, (DiscoveryStamp, Vec<BehaviorPackage>)>;
+    static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
     let memo = MEMO.get_or_init(Default::default);
     let key = (
         start_dir.to_path_buf(),

@@ -72,10 +72,6 @@ impl State {
         held_event.push_str(event);
         depth
     }
-
-    fn unit_names(&self, depth: usize) -> (String, String) {
-        self.names.get(depth).cloned().unwrap_or_default()
-    }
 }
 
 /// The steps a run's units have left. One unit at a time spends it; a nested unit gives back the one it interrupted when

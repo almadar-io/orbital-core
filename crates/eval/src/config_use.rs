@@ -27,14 +27,11 @@ impl OrbitalKnobReads {
         let mut note = |knob: &str| {
             reads.elsewhere.insert(knob.to_string());
         };
-        match &orbital.entity {
-            EntityRef::Inline(entity) => entity_reads(entity, &mut note),
-            EntityRef::Extends(extends) => extends.fields.iter().flatten().for_each(|f| field_def_reads(f, &mut note)),
-            EntityRef::Reference(_) => {}
-        }
-        for entity in orbital.auxiliary_entities.iter().flatten() {
-            if let EntityRef::Inline(entity) = entity {
-                entity_reads(entity, &mut note);
+        for entity in orbital.entity_refs() {
+            match entity {
+                EntityRef::Inline(entity) => entity_reads(entity, &mut note),
+                EntityRef::Extends(extends) => extends.fields.iter().flatten().for_each(|f| field_def_reads(f, &mut note)),
+                EntityRef::Reference(_) => {}
             }
         }
         for listen in orbital.listens.iter().flatten() {

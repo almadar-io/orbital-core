@@ -881,7 +881,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
             if arr.is_empty() {
                 return Ok(Value::array(vec![]));
             }
-            return eval_list(expr, arr, super::literal_list::plan(ctx.plans(), arr), ctx);
+            eval_list(expr, arr, super::literal_list::plan(ctx.plans(), arr), ctx)
         }
     }
 }

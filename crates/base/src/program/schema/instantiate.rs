@@ -9,8 +9,10 @@ use crate::language::pattern_props::{PATTERN_EVENT_LIST_PROPS, PATTERN_EVENT_PRO
 use crate::language::registry::get_pattern;
 use crate::persist_batch::persist_entity_index;
 use crate::schema::{
-    ConfigField, EntityDefinition, FieldDefinition, FieldType, ListenSource, PayloadField, SExpression, TraitDefinition,
+    ConfigField, EntityDefinition, EntityRef, ExpectDeclaration, FieldDefinition, FieldType, FieldUpdate, ListenDefinition,
+    ListenSource, Orbital, PageRef, PayloadField, SExpression, SObject, TraitBinding, TraitDefinition, TraitReference,
 };
+use crate::value::Shared;
 use crate::value_walk::all_sources;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1297,6 +1299,9 @@ macro_rules! machine_positions {
 macro_rules! tick_positions {
     ($ticks:expr, $iter:ident, $opt:ident, $visit:ident) => {
         for tick in $ticks.$iter() {
+            if let Some(at) = tick.at.$opt() {
+                $visit(at);
+            }
             if let Some(guard) = tick.guard.$opt() {
                 $visit(guard);
             }
@@ -1308,13 +1313,18 @@ macro_rules! tick_positions {
 }
 
 macro_rules! listen_positions {
-    ($listens:expr, $iter:ident, $opt:ident, $visit:ident) => {
+    ($listens:expr, $iter:ident, $opt:ident, $values:ident, $visit:ident) => {
         for listen in $listens.$iter() {
             if let Some(guard) = listen.guard.$opt() {
                 $visit(guard);
             }
             if let Some(key) = listen.key.$opt() {
                 $visit(key);
+            }
+            if let Some(mapping) = listen.payload_mapping.$opt() {
+                for value in mapping.$values() {
+                    $visit(value);
+                }
             }
         }
     };
@@ -1405,7 +1415,7 @@ pub fn rewrite_trait_expressions(
             |listens| {
                 let mut plans = Vec::new();
                 let mut visit = |e: &SExpression| planned(&needs, &mut rewrite, &mut plans, e);
-                listen_positions!(listens, iter, as_ref, visit);
+                listen_positions!(listens, iter, as_ref, values, visit);
                 plans.iter().any(Option::is_some).then_some(plans)
             },
             |listens, plans| {
@@ -1415,7 +1425,7 @@ pub fn rewrite_trait_expressions(
                         *e = new;
                     }
                 };
-                listen_positions!(listens, iter_mut, as_mut, visit);
+                listen_positions!(listens, iter_mut, as_mut, values_mut, visit);
             },
         );
     }
@@ -1446,9 +1456,308 @@ pub fn any_trait_expression(
         tick_positions!(ticks, iter, as_ref, visit);
     }
     if let Some(listens) = trait_def.listens.as_ref() {
-        listen_positions!(listens, iter, as_ref, visit);
+        listen_positions!(listens, iter, as_ref, values, visit);
     }
     found
+}
+
+/// `rewrite` over every expression position of the orbital for which `needs` holds (`needs` is a read-only test of the
+/// rule's own trigger). Answers whether anything changed; a shared handle is replaced only when an edit landed under it,
+/// and a trait body shared by several uses is edited once.
+pub fn rewrite_orbital_expressions(
+    orbital: &mut Orbital,
+    needs: impl Fn(&SExpression) -> bool,
+    rewrite: &mut impl FnMut(&mut SExpression),
+) -> bool {
+    let mut walk = OrbitalExpressions { needs: &needs, rewrite, changed: false, bodies: HashMap::new() };
+    walk.orbital(orbital);
+    walk.changed
+}
+
+struct OrbitalExpressions<'a> {
+    needs: &'a dyn Fn(&SExpression) -> bool,
+    rewrite: &'a mut dyn FnMut(&mut SExpression),
+    changed: bool,
+    bodies: HashMap<*const TraitDefinition, Arc<TraitDefinition>>,
+}
+
+impl OrbitalExpressions<'_> {
+    fn scoped<T: Clone>(&mut self, current: &T, edit: impl FnOnce(&mut Self, &mut T)) -> Option<T> {
+        let outer = std::mem::take(&mut self.changed);
+        let mut copy = current.clone();
+        edit(self, &mut copy);
+        let inner = std::mem::replace(&mut self.changed, outer);
+        self.changed |= inner;
+        inner.then_some(copy)
+    }
+
+    fn shared<T: Clone>(&mut self, slot: &mut Shared<T>, edit: impl FnOnce(&mut Self, &mut T)) {
+        if let Some(copy) = self.scoped(&**slot, edit) {
+            *slot = Shared::new(copy);
+        }
+    }
+
+    fn arc<T: Clone>(&mut self, slot: &mut Arc<T>, edit: impl FnOnce(&mut Self, &mut T)) {
+        if let Some(copy) = self.scoped(&**slot, edit) {
+            *slot = Arc::new(copy);
+        }
+    }
+
+    fn expr(&mut self, e: &mut SExpression) {
+        if (self.needs)(e) {
+            let before = e.clone();
+            (self.rewrite)(e);
+            self.changed |= *e != before;
+        }
+    }
+
+    fn opt(&mut self, e: &mut Option<SExpression>) {
+        if let Some(e) = e {
+            self.expr(e);
+        }
+    }
+
+    fn all(&mut self, es: &mut Option<Vec<SExpression>>) {
+        for e in es.iter_mut().flatten() {
+            self.expr(e);
+        }
+    }
+
+    fn object(&mut self, object: &mut SObject) {
+        for value in object.values_mut() {
+            self.expr(value);
+        }
+    }
+
+    fn field(&mut self, f: &mut FieldDefinition) {
+        self.opt(&mut f.default);
+        self.opt(&mut f.derived);
+        if let Some(FieldUpdate::Policy(e)) = &mut f.update {
+            self.expr(e);
+        }
+        if let Some(slot) = &mut f.items {
+            self.shared(slot, |w, v| w.field(v));
+        }
+        if let Some(slot) = &mut f.additional_properties {
+            self.shared(slot, |w, v| w.field(v));
+        }
+        if let Some(slot) = &mut f.properties {
+            self.shared(slot, |w, m| m.values_mut().for_each(|v| w.field(v)));
+        }
+    }
+
+    fn fields(&mut self, fields: &mut [FieldDefinition]) {
+        fields.iter_mut().for_each(|f| self.field(f));
+    }
+
+    fn opt_fields(&mut self, fields: &mut Option<Vec<FieldDefinition>>) {
+        if let Some(fields) = fields {
+            self.fields(fields);
+        }
+    }
+
+    fn knob(&mut self, knob: &mut ConfigField) {
+        self.opt(&mut knob.default);
+        self.opt(&mut knob.forward_source);
+        if let Some(slot) = &mut knob.items {
+            self.shared(slot, |w, v| w.field(v));
+        }
+        if let Some(slot) = &mut knob.additional_properties {
+            self.shared(slot, |w, v| w.field(v));
+        }
+        if let Some(slot) = &mut knob.properties {
+            self.shared(slot, |w, m| m.values_mut().for_each(|v| w.field(v)));
+        }
+    }
+
+    fn config(&mut self, config: &mut Option<crate::collections::IndexMap<String, ConfigField>>) {
+        for knob in config.iter_mut().flat_map(|c| c.values_mut()) {
+            self.knob(knob);
+        }
+    }
+
+    fn listen(&mut self, listen: &mut ListenDefinition) {
+        self.opt(&mut listen.guard);
+        self.opt(&mut listen.key);
+        if let Some(mapping) = &mut listen.payload_mapping {
+            self.object(mapping);
+        }
+    }
+
+    fn listens(&mut self, listens: &mut [ListenDefinition]) {
+        listens.iter_mut().for_each(|l| self.listen(l));
+    }
+
+    fn policies(
+        &mut self,
+        read: &mut Option<SExpression>,
+        create: &mut Option<SExpression>,
+        update: &mut Option<SExpression>,
+        delete: &mut Option<SExpression>,
+        invariants: &mut Option<Vec<SExpression>>,
+    ) {
+        self.opt(read);
+        self.opt(create);
+        self.opt(update);
+        self.opt(delete);
+        self.all(invariants);
+    }
+
+    fn entity_def(&mut self, e: &mut EntityDefinition) {
+        self.shared(&mut e.fields, |w, v| w.fields(v));
+        for row in e.instances.iter_mut().flatten() {
+            self.object(row);
+        }
+        for row in e.locale_instances.iter_mut().flat_map(|m| m.values_mut()).flatten() {
+            self.object(row);
+        }
+        self.policies(
+            &mut e.read_policy,
+            &mut e.create_policy,
+            &mut e.update_policy,
+            &mut e.delete_policy,
+            &mut e.invariants,
+        );
+    }
+
+    fn entity_ref(&mut self, e: &mut EntityRef) {
+        match e {
+            EntityRef::Inline(def) => self.entity_def(def),
+            EntityRef::Extends(extends) => self.opt_fields(&mut extends.fields),
+            EntityRef::Reference(_) => {}
+        }
+    }
+
+    fn binding(&mut self, binding: &mut TraitBinding) {
+        self.config(&mut binding.config);
+        if let Some(listens) = &mut binding.listens {
+            self.listens(listens);
+        }
+        if let Some(slot) = &mut binding.source_entity_definition {
+            self.arc(slot, |w, v| w.entity_def(v));
+        }
+    }
+
+    fn trait_def(&mut self, td: &mut TraitDefinition) {
+        let needs = self.needs;
+        let rewrite = &mut *self.rewrite;
+        let changed = &mut self.changed;
+        rewrite_trait_expressions(td, needs, &mut |e: &mut SExpression| {
+            let before = e.clone();
+            rewrite(e);
+            *changed |= *e != before;
+        });
+        self.config(&mut td.config);
+        for entity in td.data_entities.iter_mut().flatten() {
+            self.entity_def(entity);
+        }
+        if let Some(slot) = &mut td.dropped_listens {
+            self.shared(slot, |w, v| w.listens(v));
+        }
+        if let Some(slot) = &mut td.source_entity_definition {
+            self.arc(slot, |w, v| w.entity_def(v));
+        }
+    }
+
+    fn trait_body(&mut self, body: &mut Arc<TraitDefinition>) {
+        let key = Arc::as_ptr(body);
+        if let Some(edited) = self.bodies.get(&key) {
+            self.changed |= !Arc::ptr_eq(body, edited);
+            *body = edited.clone();
+            return;
+        }
+        self.arc(body, |w, v| w.trait_def(v));
+        self.bodies.insert(key, body.clone());
+    }
+
+    fn trait_refs(&mut self, refs: &mut [TraitReference]) {
+        for reference in refs {
+            match reference {
+                TraitReference::Inline(body) => self.trait_body(body),
+                TraitReference::Bound { body, binding } => {
+                    self.trait_body(body);
+                    self.arc(binding, |w, v| w.binding(v));
+                }
+                TraitReference::Reference { binding, .. } => self.binding(binding),
+            }
+        }
+    }
+
+    fn page(&mut self, page: &mut PageRef) {
+        match page {
+            PageRef::Inline(def) => {
+                self.opt(&mut def.address);
+                if let Some(refs) = &mut def.traits {
+                    self.trait_refs(refs);
+                }
+                for section in def.sections.iter_mut().flatten() {
+                    if let Some(props) = &mut section.props {
+                        self.object(props);
+                    }
+                }
+            }
+            PageRef::Object(object) => {
+                self.opt(&mut object.address);
+                if let Some(refs) = &mut object.traits {
+                    self.trait_refs(refs);
+                }
+            }
+            PageRef::Reference(_) => {}
+        }
+    }
+
+    fn expect(&mut self, declaration: &mut ExpectDeclaration) {
+        match declaration {
+            ExpectDeclaration::Identity { shape, .. } => self.opt_fields(shape),
+            ExpectDeclaration::Entity {
+                shape,
+                read_policy,
+                create_policy,
+                update_policy,
+                delete_policy,
+                invariants,
+                ..
+            } => {
+                self.opt_fields(shape);
+                self.policies(read_policy, create_policy, update_policy, delete_policy, invariants);
+            }
+            ExpectDeclaration::State { holds, .. } => self.opt(holds),
+            ExpectDeclaration::Transition { ensures, .. } => self.all(ensures),
+            ExpectDeclaration::Config { knob, .. } => self.knob(knob),
+            ExpectDeclaration::Event { .. } | ExpectDeclaration::Page { .. } => {}
+        }
+    }
+
+    fn orbital(&mut self, orbital: &mut Orbital) {
+        for used in orbital.uses.iter_mut().flatten() {
+            self.config(&mut used.config);
+        }
+        for declaration in orbital.expects.iter_mut().flatten() {
+            self.expect(declaration);
+        }
+        for entity in orbital.entity_refs_mut() {
+            self.entity_ref(entity);
+        }
+        self.trait_refs(&mut orbital.traits);
+        for page in orbital.pages.iter_mut().flatten() {
+            self.page(page);
+        }
+        if let Some(listens) = &mut orbital.listens {
+            self.listens(listens);
+        }
+        self.config(&mut orbital.config);
+        if let Some(reference) = &mut orbital.reference {
+            self.config(&mut reference.config);
+            self.opt_fields(&mut reference.extend);
+            self.opt_fields(&mut reference.retype);
+            for over in reference.traits.iter_mut().flat_map(|t| t.values_mut()) {
+                self.binding(&mut over.0);
+            }
+            for listen in reference.listens.iter_mut().flatten() {
+                self.listen(&mut listen.listen);
+            }
+        }
+    }
 }
 
 
@@ -3834,5 +4143,122 @@ mod field_knob_rename_tests {
         let mut cfg = config(json!({ "dateField": { "type": "field", "record": "@entity(rowEntity)", "default": "name" } }));
         rewrite_entity_fields_in_config(&mut cfg, &subs());
         assert_eq!(cfg["dateField"].default, Some(SExpression::string("name")));
+    }
+}
+
+#[cfg(test)]
+mod orbital_expression_tests {
+    use super::*;
+    use crate::json_value::from_json_value;
+    use serde_json::json;
+
+    fn marked_entity(name: &str) -> serde_json::Value {
+        let field = json!({ "name": "f", "type": "string", "default": "MARK" });
+        json!({
+            "name": name,
+            "fields": [
+                { "name": "a", "type": "string", "default": "MARK", "derived": "MARK", "update": { "policy": "MARK" } },
+                { "name": "l", "type": "array", "items": field },
+                { "name": "o", "type": "object", "properties": { "f": field }, "additionalProperties": field }
+            ],
+            "instances": [{ "a": "MARK" }],
+            "localeInstances": { "en": [{ "a": "MARK" }] },
+            "read_policy": "MARK", "create_policy": "MARK", "update_policy": "MARK", "delete_policy": "MARK",
+            "invariants": ["MARK"]
+        })
+    }
+
+    fn marked_listen() -> serde_json::Value {
+        json!({ "event": "E", "guard": "MARK", "key": "MARK", "payloadMapping": { "p": "MARK" } })
+    }
+
+    fn marked_knobs() -> serde_json::Value {
+        let field = json!({ "name": "f", "type": "string", "default": "MARK" });
+        json!({ "k": { "type": "object", "default": "MARK", "items": field, "properties": { "f": field }, "additionalProperties": field } })
+    }
+
+    fn marked_orbital() -> Orbital {
+        let field = json!({ "name": "f", "type": "string", "default": "MARK" });
+        let embed = json!({ "ref": "X.traits.T", "config": marked_knobs(), "listens": [marked_listen()] });
+        let mut orbital: Orbital = from_json_value(&json!({
+            "name": "O",
+            "uses": [{ "from": "std/x", "as": "X", "config": marked_knobs() }],
+            "expects": [
+                { "kind": "identity", "shape": [field] },
+                { "kind": "entity", "name": "N", "shape": [field], "read_policy": "MARK", "create_policy": "MARK", "update_policy": "MARK", "delete_policy": "MARK", "invariants": ["MARK"] },
+                { "kind": "state", "traitName": "T", "state": "s", "holds": "MARK" },
+                { "kind": "transition", "traitName": "T", "from": "a", "event": "E", "to": "b", "ensures": ["MARK"] },
+                { "kind": "config", "name": "k", "knob": { "type": "string", "default": "MARK" } }
+            ],
+            "entity": marked_entity("A"),
+            "auxiliaryEntities": [marked_entity("B"), { "extends": "X.entity", "fields": [field] }],
+            "traits": [
+                {
+                    "name": "T",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true, "holds": "MARK" }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "guard": "MARK", "effects": [["set", "@entity.x", "MARK"]], "ensures": ["MARK"] }]
+                    },
+                    "ticks": [{ "name": "t", "at": "MARK", "guard": "MARK", "effects": [["set", "@entity.x", "MARK"]] }],
+                    "listens": [marked_listen()],
+                    "droppedListens": [marked_listen()],
+                    "config": marked_knobs(),
+                    "dataEntities": [marked_entity("D")],
+                    "sourceEntityDefinition": marked_entity("S")
+                },
+                embed
+            ],
+            "pages": [
+                { "name": "P", "path": "/p", "address": "MARK", "traits": [embed], "sections": [{ "props": { "a": "MARK" } }] },
+                { "ref": "X.pages.P", "address": "MARK", "traits": [embed] }
+            ],
+            "listens": [marked_listen()],
+            "config": marked_knobs(),
+            "reference": {
+                "ref": "X.orbitals.Y", "config": marked_knobs(), "extend": [field], "retype": [field],
+                "traits": { "T": { "config": marked_knobs(), "listens": [marked_listen()] } },
+                "listens": [{ "trait": "T", "event": "E", "guard": "MARK" }]
+            }
+        }))
+        .expect("orbital fixture");
+        let TraitReference::Inline(body) = orbital.traits[0].clone() else { panic!("inline trait") };
+        let binding = TraitBinding {
+            config: Some(from_json_value(&marked_knobs()).expect("knobs")),
+            listens: Some(vec![from_json_value(&marked_listen()).expect("listen")]),
+            source_entity_definition: Some(Arc::new(from_json_value(&marked_entity("Z")).expect("entity"))),
+            ..Default::default()
+        };
+        orbital.traits.push(TraitReference::Bound { body, binding: Arc::new(binding) });
+        orbital.config.as_mut().expect("config").get_mut("k").expect("knob").forward_source = Some(SExpression::string("MARK"));
+        orbital
+    }
+
+    fn mark(e: &SExpression) -> bool {
+        e.any_string(|s| s == "MARK")
+    }
+
+    #[test]
+    fn orbital_visitor_reaches_every_expression_position() {
+        let mut orbital = marked_orbital();
+        assert!(rewrite_orbital_expressions(&mut orbital, mark, &mut |e| *e = SExpression::string("DONE")));
+        let written = serde_json::to_string(&orbital).expect("serialize");
+        assert!(!written.contains("MARK"), "{written}");
+        assert_eq!(orbital.config.as_ref().expect("config")["k"].forward_source, Some(SExpression::string("DONE")));
+        let Some(TraitReference::Bound { binding, .. }) = orbital.traits.last() else { panic!("bound trait") };
+        let source = binding.source_entity_definition.as_deref().expect("entity");
+        assert!(!serde_json::to_string(source).expect("serialize").contains("MARK"));
+        assert!(!rewrite_orbital_expressions(&mut orbital, mark, &mut |e| *e = SExpression::string("DONE")), "control: nothing left to change");
+    }
+
+    #[test]
+    fn entity_refs_yields_entity_then_aux_in_order() {
+        let entity = |name: &str| json!({ "name": name, "fields": [] });
+        let mut orbital: Orbital = from_json_value(&json!({
+            "name": "O", "entity": entity("A"), "auxiliaryEntities": [entity("B"), entity("C")], "traits": []
+        }))
+        .expect("orbital fixture");
+        let names = |refs: Vec<&EntityRef>| refs.iter().filter_map(|r| r.as_inline()).map(|d| d.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(orbital.entity_refs().collect()), ["A", "B", "C"]);
+        assert_eq!(names(orbital.entity_refs_mut().map(|r| &*r).collect()), ["A", "B", "C"]);
     }
 }

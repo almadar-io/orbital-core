@@ -1014,6 +1014,11 @@ impl Value {
         Value::Object(fields)
     }
 
+    /// A record of the given fields, in the order given.
+    pub fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
+        Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
+    }
+
     pub fn string(text: impl Into<Shared<String>>) -> Value {
         Value::String(text.into())
     }
@@ -1562,7 +1567,7 @@ impl TryFrom<Value> for SExpression {
             }
             Value::Object(obj) => SExpression::object(
                 obj.into_iter()
-                    .map(|(k, v)| Ok((k.into(), SExpression::try_from(v)?)))
+                    .map(|(k, v)| Ok((k, SExpression::try_from(v)?)))
                     .collect::<Result<_, Self::Error>>()?,
             ),
             Value::Sealed(sealed) => SExpression::try_from(Value::object(Arc::unwrap_or_clone(sealed).fields))?,
@@ -1730,6 +1735,14 @@ impl<T: 'static, V> ByAllocation<T, V> {
 #[cfg(test)]
 mod tests {
     use super::{Shared, Value, ValueMap};
+
+    #[test]
+    fn record_keeps_field_order() {
+        let made = Value::record([("b", Value::Int(1)), ("a", Value::Int(2))]);
+        let keys: Vec<&str> = made.as_object().expect("a record").keys().map(|key| key.as_str()).collect();
+        assert_eq!(keys, ["b", "a"]);
+        assert!(Value::record([]).shares_allocation(&Value::object(ValueMap::default())), "control: empty is the shared record");
+    }
 
     fn parsed(text: &str) -> Value {
         from_json_str(text).unwrap()

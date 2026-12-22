@@ -4,20 +4,9 @@
 use std::prelude::v1::*;
 
 use super::macros::*;
+use super::util::{readable, refuse};
 use super::*;
 use orbital_core_base::schema::quote::quote_expr;
-
-
-fn readable<'a>(ctx: &'a BindingContext, op: &str) -> Result<&'a dyn crate::evaluator::context::KernelIntrospect, OrbitalError> {
-    let kernel = ctx.kernel_introspect(op)?;
-    if kernel.may_read() {
-        Ok(kernel)
-    } else {
-        Err(OrbitalError::Eval(EvalError::InvalidArgument(format!(
-            "{op}: denied: no `kernel: {{ \"introspect\": [read] }}` grant covers it"
-        ))))
-    }
-}
 
 /// kernel/worklist () - the pending worklist at step start: `[{ event, trait, orbital }]`
 pub struct KernelWorklistOp;
@@ -25,7 +14,7 @@ impl StrictOperator for KernelWorklistOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "kernel/worklist";
         require_arity!(args, OP, == 0);
-        Ok(readable(ctx, OP)?.worklist())
+        Ok(readable(ctx, OP, "kernel", |kernel| kernel.may_read())?.worklist())
     }
 }
 
@@ -35,7 +24,7 @@ impl StrictOperator for KernelFrameOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "kernel/frame";
         require_arity!(args, OP, == 0);
-        Ok(readable(ctx, OP)?.frame())
+        Ok(readable(ctx, OP, "kernel", |kernel| kernel.may_read())?.frame())
     }
 }
 
@@ -45,12 +34,8 @@ impl StrictOperator for KernelStampOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "kernel/stamp";
         require_arity!(args, OP, == 0);
-        Ok(readable(ctx, OP)?.stamp())
+        Ok(readable(ctx, OP, "kernel", |kernel| kernel.may_read())?.stamp())
     }
-}
-
-fn refuse(message: String) -> OrbitalError {
-    OrbitalError::Eval(EvalError::InvalidArgument(message))
 }
 
 /// kernel/apply (name, args) - the pure operator `name` over the list `args`. Refused: a `kernel/*` name, a name the

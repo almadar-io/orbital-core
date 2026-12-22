@@ -31,7 +31,7 @@ mod tests {
     use super::*;
     use crate::json_value::from_json_value;
     use crate::schema::{
-        DensityTokens, ElevationTokens, GeometryTokens, IconFamily, IconographyTokens,
+        AxisVarGroup, AXIS_OWNED_VARS, DensityTokens, ElevationTokens, GeometryTokens, IconFamily, IconographyTokens,
         MotionDurationKey, MotionDurationPalette, MotionEasingKey, MotionIntent, MotionIntentMap,
         MotionTokens, SpacingScale, ThemeDefinition, ThemeTokens, ThemeVariant, TypeIntent,
         TypeIntentMap, TypeScale, TypeScaleEntry, TypeScaleTokens, TypeSizeKey, TypeSlot,
@@ -709,5 +709,60 @@ mod tests {
         let css = generate_theme_css(&create_test_theme());
         assert!(css.contains("--transition-fast: 100ms;") && css.contains("--hover-translate-y: -2px;"));
         assert!(!css.contains("--focus-ring-color"));
+    }
+
+    fn group_block(css: &str, group: AxisVarGroup) -> &str {
+        let header = match group {
+            AxisVarGroup::Transition => "/* Transitions */",
+            AxisVarGroup::Transform => "/* Transforms */",
+            AxisVarGroup::Focus => "/* Focus */",
+            AxisVarGroup::Icon => "/* Icon */",
+        };
+        let (_, rest) = css.split_once(header).unwrap();
+        rest.split_once("\n\n").unwrap().0
+    }
+
+    #[test]
+    fn every_axis_owned_var_is_emitted_in_its_group() {
+        let motion: MotionTokens = from_json_value(&serde_json::json!({
+            "durations": { "fast": "11ms", "normal": "12ms", "slow": "13ms" },
+            "easings": { "standard": "linear" }
+        }))
+        .unwrap();
+        let interaction: crate::schema::InteractionTokens = from_json_value(&serde_json::json!({
+            "hoverScale": "1.11",
+            "hoverTranslateX": "14px",
+            "hoverTranslateY": "15px",
+            "activeScale": "0.91",
+            "activeTranslateY": "16px",
+            "focusRingWidth": "17px",
+            "focusRingOffset": "18px",
+            "focusRingColor": "#010203",
+            "iconColor": "#040506"
+        }))
+        .unwrap();
+        let mut theme = create_test_theme();
+        theme.tokens.motion = Some(motion.clone());
+        theme.tokens.interaction = Some(interaction.clone());
+        let css = generate_theme_css(&theme);
+        for var in AXIS_OWNED_VARS {
+            let value = (var.value)(Some(&motion), Some(&interaction)).unwrap();
+            let line = format!("--{}: {};", var.name, value);
+            assert!(group_block(&css, var.group).contains(&line), "{line}\n{css}");
+        }
+        assert!(group_block(&css, AxisVarGroup::Icon).contains("--icon-stroke-width: 2;"), "{css}");
+    }
+
+    #[test]
+    fn control_an_undeclared_axis_emits_the_defaults() {
+        let css = generate_theme_css(&create_test_theme());
+        let defaults = super::defaults::get_default_tokens();
+        for var in AXIS_OWNED_VARS {
+            let block = group_block(&css, var.group);
+            match defaults.get(var.name) {
+                Some(value) => assert!(block.contains(&format!("--{}: {};", var.name, value)), "{}\n{css}", var.name),
+                None => assert!(!block.contains(&format!("--{}:", var.name)), "{}\n{css}", var.name),
+            }
+        }
     }
 }

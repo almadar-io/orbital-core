@@ -6,7 +6,6 @@
 //! see the doc comment beside `RuntimeKernel::process_event`'s
 //! `entity_id.unwrap_or("singleton")`.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::ValueMap;
 use orbital_core_base::effect_types::Effect;
@@ -70,14 +69,8 @@ fn idless_event_emits_the_value_set_earlier_in_the_same_transition() {
     let kernel = kernel_with(frame_schema(), cache);
 
     // No entity id at all — this is the per-trait "singleton" frame path.
-    let result = kernel
-        .program_turn().process_event(
-            "WidgetShow",
-            None,
-            "INIT",
-            obj(&[("v", Value::string("hello"))]),
-        )
-        .unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "WidgetShow", None, "INIT", obj(&[("v", Value::string("hello"))])).unwrap();
+    let result = outcomes.into_iter().find(|(t, _)| t == "WidgetShow").map(|(_, r)| r).expect("WidgetShow ran");
     assert!(result.executed, "the transition must fire");
 
     let emitted = result

@@ -72,7 +72,7 @@ pub enum TraitReference {
         reference: Option<String>,
         /// V4 dual-carry id sibling of `reference` — optional until the Phase-7 flip.
         ref_id: Option<String>,
-        binding: TraitBinding,
+        binding: Box<TraitBinding>,
     },
     /// One shared body written in the atom's own names plus the per-use binding that
     /// `instantiate` applies; `link` turns it into `Inline`.
@@ -605,7 +605,7 @@ impl<'de> Deserialize<'de> for TraitReference {
             let f: TraitReferenceFields =
                 held.read(from_value).map_err(D::Error::custom)?;
             let (reference, ref_id, binding) = f.into_binding();
-            Ok(TraitReference::Reference { reference, ref_id, binding })
+            Ok(TraitReference::Reference { reference, ref_id, binding: Box::new(binding) })
         } else {
             let td = held
                 .read(|value| crate::value_deserialize::read_shared_with(value, |v| from_value::<TraitDefinition>(v).map(Arc::new)))
@@ -978,7 +978,7 @@ impl TraitDefinition {
 /// Provenance metadata attached to a trait that was cloned from a `uses[]`
 /// import during the inline phase. Serialised on the resolved `.orb` JSON
 /// so Studio can group L2 cards by source behavior.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceBehaviorMetadata {
     /// Behavior name (e.g. `"std-stat-card"`) — the resolved `from:` value.
@@ -1030,7 +1030,7 @@ impl<'de> Deserialize<'de> for DispatchMode {
 }
 
 /// Configuration field definition
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigField {
     /// `field R T`: the record `R` as a type string (`@entity`, `@entity(<knob>)`, `@payload(<knob>)`, an entity or
     /// alias name, `$r`). A record alias carries its shape in `properties`.

@@ -73,7 +73,7 @@ impl SupportedKxGroup for SecP256R1 {
     }
 
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
-        let secret = with_rng(|rng| p256::ecdh::EphemeralSecret::random(rng))
+        let secret = with_rng(p256::ecdh::EphemeralSecret::random)
             .map_err(|_| no_randomness())?;
         let public = p256::PublicKey::from(&secret).to_sec1_bytes();
         Ok(Box::new(SecP256R1Exchange { secret, public }))

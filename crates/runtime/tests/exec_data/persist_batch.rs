@@ -3,7 +3,6 @@
 //! totalCount }`, the first failure emits `{ error, code, index, completedCount }` and stops. Twin of the
 //! JS runtime's `EffectExecutor` / `ServerEffectHandlers` batch branch.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -64,7 +63,8 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
 }
 
 fn send(k: &RuntimeKernel, event: &str, payload: Json) -> Vec<(String, Json)> {
-    k.program_turn().dispatch(
+    crate::support::door::run(
+        &k.program_turn(),
         "Notes",
         None,
         event,
@@ -232,8 +232,8 @@ fn a_create_stores_the_same_row_through_a_single_persist_and_through_a_batch() {
                     ] } }]
             }]
         }));
-    kernel.program_turn().dispatch("Items", None, "ONE", Value::Null).unwrap();
-    kernel.program_turn().dispatch("Items", None, "MANY", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Items",None, "ONE", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Items",None, "MANY", Value::Null).unwrap();
     let stored = |id: &str| {
         let mut row = serde_json::to_value(&*cache.read("Item", id).expect("the row is stored")).unwrap();
         row["id"] = Json::Null;

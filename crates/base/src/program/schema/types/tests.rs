@@ -1712,6 +1712,17 @@ mod sh3_refusals {
     }
 
     #[test]
+    fn a_tick_name_starting_with_a_dollar_is_refused() {
+        let message = refusal::<TickDefinition>(json!({ "name": "$armed:k", "interval": 1000, "effects": [["noop"]] }));
+        assert!(message.contains("$armed:k"), "the refusal names the tick: {message}");
+    }
+
+    #[test]
+    fn control_a_tick_name_holding_a_dollar_later_is_read() {
+        accepts::<TickDefinition>(json!({ "name": "pay$", "interval": 1000, "effects": [["noop"]] }));
+    }
+
+    #[test]
     fn an_empty_name_is_refused_on_each_named_type() {
         naming_empty::<StateDefinition>(json!({ "name": "" }));
         accepts::<StateDefinition>(json!({ "name": "idle" }));
@@ -1862,5 +1873,20 @@ mod sh3_refusals {
         refusal::<TickDefinition>(tick(json!(-5)));
         accepts::<TickDefinition>(tick(json!(1)));
         accepts::<TickDefinition>(tick(json!("5s")));
+    }
+}
+
+#[test]
+fn every_field_type_name_is_a_primitive_kind_or_one_of_the_shaped_ones() {
+    let shaped = [
+        "array", "object", "enum", "relation", "trait", "orbital", "behavior", "slot", "pattern", "node", "event",
+        "union", "tuple",
+    ];
+    for name in super::FIELD_TYPE_NAMES {
+        assert_eq!(super::is_primitive_kind(name), !shaped.contains(name), "{name}");
+    }
+    assert!(super::is_primitive_kind("float"), "a spelled alias of number");
+    for text in ["Order", "[string]", "Map<string,number>", "json"] {
+        assert!(!super::is_primitive_kind(text), "control: {text}");
     }
 }

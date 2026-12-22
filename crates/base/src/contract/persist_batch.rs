@@ -10,7 +10,7 @@
 use std::prelude::v1::*;
 
 use crate::runs_on::Residence;
-use crate::schema::sexpr::SExpression;
+use crate::schema::sexpr::{SExpression, SlotStep};
 
 /// The four op actions a batch element may carry.
 pub const BATCH_ACTIONS: [&str; 4] = ["create", "update", "delete", "upsert"];
@@ -250,23 +250,14 @@ fn readable_ops(ops: &SExpression) -> Vec<BatchOp<'_>> {
 
 /// [`value_sources`] that keeps every source it can reach: a slot it cannot follow is left out, not fatal.
 fn readable_sources<'a>(expr: &'a SExpression, walk: &crate::schema::ValueWalk<'_>, out: &mut Vec<&'a SExpression>) {
+    expr.walk_value_slots(walk, &op_tuple_or_slots, &mut Vec::new(), &mut |_, source| out.push(source));
+}
+
+fn op_tuple_or_slots(expr: &SExpression) -> SlotStep {
     if is_op_tuple(expr) {
-        out.push(expr);
-        return;
-    }
-    let (Some(slots), Some(args)) = (expr.value_source_slots(walk), expr.arguments()) else {
-        out.push(expr);
-        return;
-    };
-    for slot in slots {
-        match slot {
-            crate::schema::ValueSlot::Arg(i) => args.get(i).into_iter().for_each(|arg| readable_sources(arg, walk, out)),
-            crate::schema::ValueSlot::LambdaBody(i) => {
-                if let Some(body) = args.get(i).and_then(lambda_body) {
-                    readable_sources(body, walk, out);
-                }
-            }
-        }
+        SlotStep::Source
+    } else {
+        SlotStep::Slots
     }
 }
 
@@ -274,59 +265,23 @@ fn readable_sources<'a>(expr: &'a SExpression, walk: &crate::schema::ValueWalk<'
 /// array's raw items, head included): through the list builders the value walk follows, a branch, a map's op
 /// template and a literal list's elements. A tuple that is `ops` itself is not an element and has no path.
 pub fn op_tuple_paths(ops: &SExpression) -> Vec<Vec<usize>> {
-    fn collect(expr: &SExpression, walk: &crate::schema::ValueWalk<'_>, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+    fn step(expr: &SExpression) -> SlotStep {
         if is_op_tuple(expr) {
-            out.push(path.clone());
-            return;
+            return SlotStep::Source;
         }
-        let SExpression::Array(arr) = expr else {
-            return;
-        };
-        let elements_from = match arr.first() {
-            None => return,
-            Some(SExpression::String(head)) if head == "list" => Some(1),
-            Some(SExpression::String(_)) => None,
-            Some(_) => Some(0),
-        };
-        if let Some(from) = elements_from {
-            for (i, element) in arr.iter().enumerate().skip(from) {
-                path.push(i);
-                collect(element, walk, path, out);
-                path.pop();
-            }
-            return;
-        }
-        let Some(slots) = expr.value_source_slots(walk) else {
-            return;
-        };
-        for slot in slots {
-            match slot {
-                crate::schema::ValueSlot::Arg(i) => {
-                    if let Some(arg) = arr.get(i + 1) {
-                        path.push(i + 1);
-                        collect(arg, walk, path, out);
-                        path.pop();
-                    }
-                }
-                crate::schema::ValueSlot::LambdaBody(i) => {
-                    if let Some(SExpression::Array(lambda)) = arr.get(i + 1) {
-                        if let Some(body) = lambda_body(&arr[i + 1]) {
-                            path.push(i + 1);
-                            path.push(lambda.len() - 1);
-                            collect(body, walk, path, out);
-                            path.pop();
-                            path.pop();
-                        }
-                    }
-                }
-            }
+        match expr.as_array().and_then(|arr| arr.first()) {
+            Some(SExpression::String(head)) if head == "list" => SlotStep::Items(1),
+            Some(SExpression::String(_)) | None => SlotStep::Slots,
+            Some(_) => SlotStep::Items(0),
         }
     }
     let walk = crate::value_walk::all_sources();
-    let mut out = Vec::new();
-    let mut path = Vec::new();
-    collect(ops, &walk, &mut path, &mut out);
-    out.retain(|p| !p.is_empty());
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    ops.walk_value_slots(&walk, &step, &mut Vec::new(), &mut |path, source| {
+        if !path.is_empty() && is_op_tuple(source) {
+            out.push(path.to_vec());
+        }
+    });
     out
 }
 
@@ -402,21 +357,7 @@ pub fn batch_touched_entities(ops: &SExpression) -> Option<std::collections::BTr
 /// The value sources of `expr` through the declared value-source slots, stopping at an op tuple (a `(list …)` marked
 /// one included, which a declared walk would read through as a list). `None` for a lambda slot with no body.
 fn value_sources<'a>(expr: &'a SExpression, walk: &crate::schema::ValueWalk<'_>, out: &mut Vec<&'a SExpression>) -> Option<()> {
-    if is_op_tuple(expr) {
-        out.push(expr);
-        return Some(());
-    }
-    let (Some(slots), Some(args)) = (expr.value_source_slots(walk), expr.arguments()) else {
-        out.push(expr);
-        return Some(());
-    };
-    for slot in slots {
-        match slot {
-            crate::schema::ValueSlot::Arg(i) => value_sources(args.get(i)?, walk, out)?,
-            crate::schema::ValueSlot::LambdaBody(i) => value_sources(lambda_body(args.get(i)?)?, walk, out)?,
-        }
-    }
-    Some(())
+    expr.walk_value_slots(walk, &op_tuple_or_slots, &mut Vec::new(), &mut |_, source| out.push(source)).then_some(())
 }
 
 /// Placement of a batch's `<ops>` argument under `residence`.

@@ -110,7 +110,10 @@ impl EffectExecutor {
                             total = reference.total,
                             "Fetch effect delivered by reference"
                         );
-                        EffectResult::executed_row_set(effect, &reference, counted(reference.total))
+                        match crate::row_query::row_set_marker(&reference) {
+                            Ok(marker) => EffectResult::executed_fetch(effect, marker, &reference.entity_type, counted(reference.total)),
+                            Err(e) => Self::fetch_failed(effect, &e),
+                        }
                     }
                     Err(e) => self.fetch_refused(effect, entity_type, &e),
                 };

@@ -1,6 +1,5 @@
 // Runtime Spec Clause 2.3 on the Rust kernel: a `[shared]` entity is one frame for every trait bound to it, any other trait keeps a private frame over the row. Twin of `almadar-runtime/test/trait-frames.test.ts`.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
@@ -57,7 +56,7 @@ fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
 
 /// `v` of every `event` emitted by one `Starter.GO` dispatch, in order.
 fn seen(k: &RuntimeKernel, event: &str) -> Vec<Json> {
-    k.program_turn().dispatch("Starter", None, "GO", Value::Null)
+    crate::support::door::run(&k.program_turn(), "Starter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -147,8 +146,7 @@ fn an_unwritten_private_field_reads_its_declared_default_not_a_siblings_write() 
 #[test]
 fn the_primary_entitys_defaults_never_reach_a_trait_bound_to_another_entity() {
     let (k, _) = kernel();
-    let payload = k
-        .program_turn().dispatch("Starter", None, "GO", Value::Null)
+    let payload = crate::support::door::run(&k.program_turn(), "Starter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -166,8 +164,7 @@ fn the_primary_entitys_defaults_never_reach_a_trait_bound_to_another_entity() {
 #[test]
 fn control_a_trait_bound_to_the_primary_entity_reads_its_default() {
     let (k, _) = kernel();
-    let payload = k
-        .program_turn().dispatch("Starter", None, "GO", Value::Null)
+    let payload = crate::support::door::run(&k.program_turn(), "Starter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -208,7 +205,7 @@ fn intrinsic_kernel() -> Arc<RuntimeKernel> {
 }
 
 fn seen_by(k: &RuntimeKernel, trait_name: &str) -> Json {
-    k.program_turn().dispatch(trait_name, None, "READ", Value::Null)
+    crate::support::door::run(&k.program_turn(), trait_name, None, "READ", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -222,11 +219,11 @@ fn seen_by(k: &RuntimeKernel, trait_name: &str) -> Json {
 #[test]
 fn an_intrinsic_field_of_a_shared_entity_is_each_traits_own_frame() {
     let k = intrinsic_kernel();
-    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
-    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
+    crate::support::door::run(&k.program_turn(), "A", None, "NEXT", Value::Null).unwrap();
+    crate::support::door::run(&k.program_turn(), "A", None, "NEXT", Value::Null).unwrap();
     assert_eq!(seen_by(&k, "A")["page"], json!(3));
     assert_eq!(seen_by(&k, "B")["page"], json!(1), "paging A leaves B's page at its default");
-    k.program_turn().dispatch("B", None, "NEXT", Value::Null).unwrap();
+    crate::support::door::run(&k.program_turn(), "B", None, "NEXT", Value::Null).unwrap();
     assert_eq!(seen_by(&k, "B")["page"], json!(2));
     assert_eq!(seen_by(&k, "A")["page"], json!(3));
 }
@@ -234,7 +231,7 @@ fn an_intrinsic_field_of_a_shared_entity_is_each_traits_own_frame() {
 #[test]
 fn a_non_intrinsic_field_of_a_shared_entity_stays_shared() {
     let k = intrinsic_kernel();
-    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
+    crate::support::door::run(&k.program_turn(), "A", None, "NEXT", Value::Null).unwrap();
     assert_eq!(seen_by(&k, "B")["tag"], json!("A"));
 }
 
@@ -242,7 +239,7 @@ fn a_non_intrinsic_field_of_a_shared_entity_stays_shared() {
 fn snapshot_and_restore_round_trip_both_halves_of_a_shared_trait_frame() {
     let k = intrinsic_kernel();
     let before = k.program_turn().snapshot_trait("A", None);
-    k.program_turn().dispatch("A", None, "NEXT", Value::Null).unwrap();
+    crate::support::door::run(&k.program_turn(), "A", None, "NEXT", Value::Null).unwrap();
     assert_eq!(seen_by(&k, "A")["page"], json!(2));
     k.program_turn().restore_trait("A", None, before);
     let after = seen_by(&k, "A");
@@ -287,7 +284,7 @@ fn external_kernel(external: bool) -> Arc<RuntimeKernel> {
 }
 
 fn counted(k: &RuntimeKernel, event: &str) -> Json {
-    let outcomes = k.program_turn().dispatch("Fetcher", None, event, Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.program_turn(), "Fetcher", None, event, Value::Null).unwrap();
     outcomes
         .iter()
         .find(|(t, r)| t == "Counter" && r.executed)

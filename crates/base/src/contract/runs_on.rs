@@ -413,9 +413,8 @@ pub fn ir_effect_site(effect: &OirEffect, residence: &Residence) -> RunsOn {
         };
     }
     let entity = match effect {
-        OirEffect::Fetch { entity_type, .. } | OirEffect::Persist { entity_type, .. } => {
-            Some(entity_type.as_str())
-        }
+        OirEffect::Fetch(fetch) => Some(fetch.entity_type.as_str()),
+        OirEffect::Persist { entity_type, .. } => Some(entity_type.as_str()),
         _ => None,
     };
     match entity {
@@ -542,17 +541,6 @@ fn orbital_entity_name(orbital: &Value) -> Option<&str> {
     }
 }
 
-/// Whether `name` is spelled as a string anywhere under `value` outside a trait's `listens`: how a trait names an entity it
-/// fetches, persists or is linked to. A listen names the orbital it hears, which may share the entity's name.
-fn mentions_name(value: &Value, name: &str) -> bool {
-    match value {
-        Value::String(text) => text.as_str() == name,
-        Value::Array(list) => list.as_boxed().unwrap_or(&[]).iter().any(|item| mentions_name(item, name)),
-        Value::Object(map) => map.iter().any(|(key, item)| key.as_str() != "listens" && mentions_name(item, name)),
-        _ => false,
-    }
-}
-
 /// What kept route pages list as their traits: a reference's `refId` matches a trait's `id`; only a reference with no id
 /// matches by `name` (or a bare string). A page's trait list is the `.lolo` declaration that the client runs them
 /// (EXEC-ENDPOINT-5).
@@ -593,6 +581,35 @@ fn is_listed_trait(owner: &str, trait_def: &Value, listed: &ListedTraits) -> boo
             .is_some_and(|name| listed.names.contains(name) || listed.names.contains(&format!("{owner}.{name}")))
 }
 
+/// The entity names the traits a client runs link to: every trait of a route orbital, and the listed traits of one
+/// that serves only protocol pages.
+fn client_linked_entities(
+    orbitals: &[Value],
+    listed: &ListedTraits,
+) -> Result<std::collections::HashSet<String>, serde_json::Error> {
+    use crate::schema::trait_use::{bound_entity_links, declared_entity_links};
+    use crate::schema::TraitReference;
+    let mut linked = std::collections::HashSet::new();
+    for orbital in orbitals {
+        let Some(traits) = orbital.get("traits") else { continue };
+        let server_only = serves_only_protocol_pages(orbital);
+        let traits = traits
+            .as_list()
+            .ok_or_else(|| <serde_json::Error as serde::de::Error>::custom("traits: expected a list"))?;
+        for value in traits.iter() {
+            if server_only && !is_listed_trait(orbital_name(orbital), &value, listed) {
+                continue;
+            }
+            match crate::value_deserialize::from_value::<TraitReference>(&value)? {
+                TraitReference::Inline(def) => linked.extend(declared_entity_links(&def)),
+                TraitReference::Reference { binding, .. } => linked.extend(binding.linked_entity),
+                TraitReference::Bound { body, binding } => linked.extend(bound_entity_links(&body, &binding)),
+            }
+        }
+    }
+    Ok(linked)
+}
+
 /// Program keys no client reads.
 const CLIENT_UNREAD_PROGRAM_KEYS: [&str; 2] = ["_metadata", "ledger"];
 
@@ -605,9 +622,9 @@ const CLIENT_UNREAD_TRAIT_KEYS: [&str; 2] = ["effectRow", "sourceEntityDefinitio
 /// naming one still resolves), and protocol pages are dropped — without the
 /// keys no client reads, carrying the `_metadata` a kernel without an operator table needs. Every client host (the browser,
 /// the native desktop) runs this one projection; what it leaves unchanged stays shared with `program`.
-pub fn client_program(mut program: Value) -> Value {
+pub fn client_program(mut program: Value) -> Result<Value, serde_json::Error> {
     let Some(root) = program.as_object_mut() else {
-        return program;
+        return Ok(program);
     };
     for key in CLIENT_UNREAD_PROGRAM_KEYS {
         root.shift_remove(key);
@@ -637,14 +654,18 @@ pub fn client_program(mut program: Value) -> Value {
                 }
             }
         }
+        let hosts_listed = |orbital: &Value| {
+            orbital.get("traits").and_then(Value::as_boxed_list).is_some_and(|traits| traits.iter().any(|t| is_listed_trait(orbital_name(orbital), t, &listed)))
+        };
+        let asks_links = orbitals
+            .iter()
+            .any(|o| serves_only_protocol_pages(o) && !hosts_listed(o) && orbital_entity_name(o).is_some());
+        let linked = if asks_links { client_linked_entities(orbitals, &listed)? } else { std::collections::HashSet::new() };
         let keeps_entity: Vec<bool> = orbitals
             .iter()
             .map(|orbital| {
                 serves_only_protocol_pages(orbital)
-                    && (orbital.get("traits").and_then(Value::as_boxed_list).is_some_and(|traits| traits.iter().any(|t| is_listed_trait(orbital_name(orbital), t, &listed)))
-                        || orbital_entity_name(orbital).is_some_and(|entity| {
-                        orbitals.iter().filter(|other| !serves_only_protocol_pages(other)).any(|other| other.get("traits").is_some_and(|traits| mentions_name(traits, entity)))
-                        }))
+                    && (hosts_listed(orbital) || orbital_entity_name(orbital).is_some_and(|entity| linked.contains(entity)))
             })
             .collect();
         let mut at = 0;
@@ -695,7 +716,7 @@ pub fn client_program(mut program: Value) -> Value {
             }
         }
     }
-    let mut metadata = client_program_metadata(root.get("orbitals").unwrap_or(&Value::Null));
+    let mut metadata = client_program_metadata(root.get("orbitals").unwrap_or(&Value::Null))?;
     if !server_listens.is_empty() {
         metadata.insert("serverListens".into(), Value::array(server_listens));
     }
@@ -709,7 +730,7 @@ pub fn client_program(mut program: Value) -> Value {
     if !metadata.is_empty() {
         root.insert("_metadata".into(), Value::object(metadata));
     }
-    program
+    Ok(program)
 }
 
 /// The address a browser reaches the program's server at (EXEC-ENDPOINT-5): the `origin` its `page http { …, origin }`
@@ -742,22 +763,24 @@ pub fn declared_server_origin_env(orbitals: &Value) -> Option<String> {
 
 /// The `_metadata` a compiled client program carries for a browser kernel, which has no installed core: the sites of
 /// the effects its `orbitals` call, the dispatch facts and the endpoint protocol table.
-pub fn client_program_metadata(orbitals: &Value) -> ValueMap {
-    use crate::value_serialize::to_value;
+pub fn client_program_metadata(orbitals: &Value) -> Result<ValueMap, serde_json::Error> {
+    use serde::ser::Error;
+    fn to_value<T: serde::Serialize>(fact: &T) -> Result<Value, serde_json::Error> {
+        crate::value_serialize::to_value(fact).map_err(serde_json::Error::custom)
+    }
     let mut heads = std::collections::BTreeSet::new();
     collect_call_heads(orbitals, &mut heads);
     let sites = operator_sites(heads.iter().copied());
     let mut metadata = ValueMap::default();
     if !sites.is_empty() {
-        metadata.insert("operatorSites".into(), to_value(&sites).unwrap_or(Value::Null));
+        metadata.insert("operatorSites".into(), to_value(&sites)?);
     }
     if let Some(facts) = crate::language::registry::table_dispatch_facts() {
-        metadata.insert("dispatchFacts".into(), to_value(&facts).unwrap_or(Value::Null));
+        metadata.insert("dispatchFacts".into(), to_value(&facts)?);
     }
-    if let Ok(rows) = crate::protocols::table() {
-        metadata.insert("protocols".into(), to_value(&rows).unwrap_or(Value::Null));
-    }
-    metadata
+    let rows = crate::protocols::table().map_err(serde_json::Error::custom)?;
+    metadata.insert("protocols".into(), to_value(&rows)?);
+    Ok(metadata)
 }
 
 /// Every string at the head of an array under `value`: the operator of each call the program spells.
@@ -1052,7 +1075,7 @@ mod tests {
         let program = serde_json::json!([{ "traits": [{ "stateMachine": { "transitions": [
             { "effects": [["behavior/resolve", "@payload.value", {}], ["math/abs", 1]] }
         ] } }] }]);
-        let metadata = client_program_metadata(&v(program));
+        let metadata = client_program_metadata(&v(program)).expect("metadata");
         assert_eq!(metadata.get("operatorSites"), Some(&v(serde_json::json!({ "behavior/resolve": "server" }))));
         assert!(metadata.contains_key("dispatchFacts"));
         assert!(metadata.get("protocols").and_then(Value::as_boxed_list).is_some_and(|rows| !rows.is_empty()));
@@ -1066,7 +1089,7 @@ mod tests {
             { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "listens": [{ "event": "DONE" }] }] },
             { "name": "Jobs", "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Runner", "listens": [listen.clone()] }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1));
         assert_eq!(client.get("_metadata").and_then(|m| m.get("serverListens")), Some(&v(json!([{ "orbital": "Jobs", "listen": listen }]))));
     }
@@ -1075,10 +1098,10 @@ mod tests {
     fn a_client_program_keeps_the_entity_of_a_boot_only_orbital_that_a_kept_trait_reads() {
         use serde_json::json;
         let program = json!({ "name": "App", "orbitals": [
-            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "transitions": [{ "effects": [["fetch", "LeaveBusyDay"]] }] } }] },
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["fetch", "LeaveBusyDay"]] }] } }] },
             { "name": "Leave", "entity": { "name": "LeaveBusyDay", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
         assert_eq!(client.get("_metadata").and_then(|m| m.get("projection")).and_then(Value::as_str), Some("client"));
@@ -1088,14 +1111,51 @@ mod tests {
         let _: crate::schema::Orbital = from_json_value(&serde_json::to_value(&orbitals[1]).expect("json")).expect("the kept orbital reads back as a schema orbital");
     }
 
+    fn boot_only_entity_beside(page_trait: serde_json::Value) -> usize {
+        let program = serde_json::json!({ "name": "App", "orbitals": [
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [page_trait] },
+            { "name": "Leave", "entity": { "name": "LeaveBusyDay", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [] }
+        ] });
+        let client = client_program(v(program)).expect("a client program");
+        client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals").len()
+    }
+
+    #[test]
+    fn a_label_spelling_an_entity_name_does_not_keep_its_orbital() {
+        let page = serde_json::json!({ "name": "Page", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["render-ui", "main", { "type": "typography", "content": "LeaveBusyDay" }]] }
+        ] } });
+        assert_eq!(boot_only_entity_beside(page), 1);
+    }
+
+    #[test]
+    fn a_bound_trait_links_to_the_entity_its_binding_names_not_the_one_its_body_does() {
+        let bound = |from: &str, to: &str| {
+            serde_json::json!({
+                "body": { "name": "Page", "linkedEntity": from, "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [["fetch", from]] }
+                ] } },
+                "binding": { "linkedEntity": to }
+            })
+        };
+        assert_eq!(boot_only_entity_beside(bound("Row", "LeaveBusyDay")), 2);
+        assert_eq!(boot_only_entity_beside(bound("LeaveBusyDay", "Row")), 1);
+    }
+
+    #[test]
+    fn a_trait_linked_to_a_boot_only_orbitals_entity_keeps_it() {
+        let page = serde_json::json!({ "name": "Page", "linkedEntity": "LeaveBusyDay", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } });
+        assert_eq!(boot_only_entity_beside(page), 2);
+    }
+
     #[test]
     fn control_a_boot_only_orbital_a_kept_trait_only_listens_to_is_still_left_out() {
         use serde_json::json;
         let program = json!({ "name": "App", "orbitals": [
-            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "listens": [{ "event": "TICK", "source": { "orbital": "Window", "trait": "Window", "event": "TICK" } }] }] },
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "listens": [{ "event": "TICK", "source": { "kind": "orbital", "orbital": "Window", "trait": "Window" } }], "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
             { "name": "Window", "entity": { "name": "Window", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Window" }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1), "a listen names the orbital it hears, not an entity the trait reads");
     }
 
@@ -1107,7 +1167,7 @@ mod tests {
             { "name": "User", "entity": { "name": "UserRow", "fields": [] }, "pages": [{ "name": "Boot", "protocol": "boot" }],
               "traits": [{ "name": "UserBrowseListModel", "id": "t-browse" }, { "name": "Other", "id": "t-other", "listens": [{ "event": "X" }] }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
         assert_eq!(orbitals[1].get("entity").and_then(|e| e.get("name")).and_then(Value::as_str), Some("UserRow"));
@@ -1126,7 +1186,7 @@ mod tests {
             { "name": "User", "entity": { "name": "UserRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "UserOptionRows" }, { "name": "TeamRows" }] },
             { "name": "Team", "entity": { "name": "TeamRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "TeamRows" }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         let kept: Vec<(String, Vec<String>)> = orbitals
             .iter()
@@ -1142,11 +1202,11 @@ mod tests {
     fn control_a_page_trait_reference_with_an_id_matches_by_id_never_by_a_shared_name() {
         use serde_json::json;
         let program = json!({ "name": "App", "orbitals": [
-            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "refId": "id-b", "name": "Shared" }] }], "traits": [{ "name": "Page" }] },
+            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "refId": "id-b", "name": "Shared" }] }], "traits": [{ "name": "Page", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
             { "name": "A", "entity": { "name": "RowA" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Shared", "id": "id-a" }] },
-            { "name": "B", "entity": { "name": "RowB" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Shared", "id": "id-b" }] }
+            { "name": "B", "entity": { "name": "RowB" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Shared", "id": "id-b", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         let names: Vec<_> = orbitals.iter().filter_map(|o| o.get("name").and_then(Value::as_str)).collect();
         assert_eq!(names, ["Ui", "B"]);
@@ -1156,10 +1216,10 @@ mod tests {
     fn control_a_boot_only_orbital_whose_traits_no_kept_page_lists_is_still_left_out() {
         use serde_json::json;
         let program = json!({ "name": "App", "orbitals": [
-            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "name": "Page" }] }], "traits": [{ "name": "Page" }] },
+            { "name": "Ui", "pages": [{ "name": "Users", "path": "/users", "traits": [{ "name": "Page" }] }], "traits": [{ "name": "Page", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
             { "name": "User", "entity": { "name": "UserRow" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "UserBrowseListModel" }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1));
     }
 
@@ -1167,10 +1227,10 @@ mod tests {
     fn control_a_boot_only_orbital_no_kept_trait_reads_is_still_left_out() {
         use serde_json::json;
         let program = json!({ "name": "App", "orbitals": [
-            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page" }] },
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
             { "name": "Leave", "entity": { "name": "LeaveBusyDay" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Loader" }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1));
     }
 
@@ -1181,7 +1241,7 @@ mod tests {
             { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page" }] },
             { "name": "Graph", "entity": { "name": "GraphNode" }, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": "Store", "dispatch": "client" }] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         let orbitals = client.get("orbitals").and_then(Value::as_boxed_list).expect("orbitals");
         assert_eq!(orbitals.len(), 2);
         assert_eq!(orbitals[1].get("traits").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(1), "the client trait runs in the client");
@@ -1196,7 +1256,7 @@ mod tests {
             { "name": "Api", "pages": [{ "name": "Api", "path": "", "protocol": "http",
                 "address": { "host": "0.0.0.0", "port": 8080, "path": "/", "origin": "https://api.example.com/apps/notes/" } }], "traits": [] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         assert_eq!(client.get("_metadata").and_then(|m| m.get("serverOrigin")).and_then(Value::as_str), Some("https://api.example.com/apps/notes"));
     }
 
@@ -1207,7 +1267,7 @@ mod tests {
             { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [] },
             { "name": "Api", "pages": [{ "name": "Api", "path": "", "protocol": "http", "address": { "host": "0.0.0.0", "port": 8080 } }], "traits": [] }
         ] });
-        assert!(client_program(v(program)).get("_metadata").and_then(|m| m.get("serverOrigin")).is_none());
+        assert!(client_program(v(program)).expect("a client program").get("_metadata").and_then(|m| m.get("serverOrigin")).is_none());
         let two = json!([
             { "name": "A", "pages": [{ "name": "A", "path": "", "protocol": "http", "address": { "origin": "https://a.example.com" } }] },
             { "name": "B", "pages": [{ "name": "B", "path": "", "protocol": "http", "address": { "origin": "https://b.example.com" } }] }
@@ -1225,7 +1285,7 @@ mod tests {
                 { "name": "Quiet", "stateMachine": { "events": [{ "key": "TICK", "input": false }] } }
             ] }
         ] });
-        let client = client_program(v(program));
+        let client = client_program(v(program)).expect("a client program");
         assert_eq!(
             client.get("_metadata").and_then(|m| m.get("serverInputs")),
             Some(&v(json!([{ "orbital": "Paths", "trait": "Lister", "event": "LIST" }]))),
@@ -1238,7 +1298,7 @@ mod tests {
         let program = serde_json::json!({ "name": "App", "orbitals": [
             { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "stateMachine": { "events": [{ "key": "OPEN", "input": true }] } }] }
         ] });
-        assert!(client_program(v(program)).get("_metadata").and_then(|m| m.get("serverInputs")).is_none());
+        assert!(client_program(v(program)).expect("a client program").get("_metadata").and_then(|m| m.get("serverInputs")).is_none());
     }
 
     #[test]
@@ -1246,7 +1306,7 @@ mod tests {
         let program = serde_json::json!({ "name": "App", "orbitals": [
             { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page", "listens": [{ "event": "DONE" }] }] }
         ] });
-        assert!(client_program(v(program)).get("_metadata").and_then(|m| m.get("serverListens")).is_none());
+        assert!(client_program(v(program)).expect("a client program").get("_metadata").and_then(|m| m.get("serverListens")).is_none());
     }
 
     #[test]
@@ -1261,7 +1321,7 @@ mod tests {
             other => panic!("an orbital record, got {other:?}"),
         };
         let (untouched, mixed) = (orbital(&program, 0), orbital(&program, 1));
-        let client = client_program(program);
+        let client = client_program(program).expect("a client program");
         assert!(crate::value::Shared::ptr_eq(&orbital(&client, 0), &untouched), "an orbital with nothing to drop is the program's own");
         assert!(!crate::value::Shared::ptr_eq(&orbital(&client, 1), &mixed), "control: an orbital that loses a protocol page and a trait key is a new one");
         assert_eq!(client.get("orbitals").and_then(Value::as_boxed_list).map(|o| o[1].get("pages").and_then(Value::as_boxed_list).map(<[Value]>::len)), Some(Some(1)));
@@ -1270,7 +1330,7 @@ mod tests {
 
     #[test]
     fn control_a_program_calling_no_effect_carries_no_sites_but_still_the_tables() {
-        let metadata = client_program_metadata(&v(serde_json::json!([])));
+        let metadata = client_program_metadata(&v(serde_json::json!([]))).expect("metadata");
         assert!(!metadata.contains_key("operatorSites"));
         assert!(metadata.contains_key("dispatchFacts") && metadata.contains_key("protocols"));
     }

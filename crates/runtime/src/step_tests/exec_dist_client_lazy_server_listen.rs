@@ -1,7 +1,5 @@
 // EXEC-DIST-2 with `uses lazy` (G-CROSS-732): a client step whose emit a server trait of a lazy page not loaded in the
 // browser hears leaves that step as a leg, as when the page was eager (Friday's client drawer asks ClientPortalDesk).
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;

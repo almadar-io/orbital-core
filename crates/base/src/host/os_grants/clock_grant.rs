@@ -30,42 +30,15 @@ pub struct ClockGrant {
     pub kinds: Vec<ClockKind>,
 }
 
-/// What a `clock` grant's target names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClockTarget {
-    Introspect,
-    Deadline,
-}
-
-impl ClockTarget {
-    /// The `.lolo` / `.orb` spelling.
-    pub fn name(self) -> &'static str {
-        match self {
-            ClockTarget::Introspect => "introspect",
-            ClockTarget::Deadline => "deadline",
-        }
-    }
-}
-
-impl ClockKind {
-    /// The one target that lists this kind.
-    pub fn target(self) -> ClockTarget {
-        match self {
-            ClockKind::Read => ClockTarget::Introspect,
-            ClockKind::Arm | ClockKind::Cancel | ClockKind::Take => ClockTarget::Deadline,
-        }
-    }
-}
-
-/// The capability a `clock` grant target names; `None` for any target but `introspect` and `deadline`.
-pub fn clock_target(target: &str) -> Option<ClockTarget> {
-    [ClockTarget::Introspect, ClockTarget::Deadline].into_iter().find(|known| known.name() == target)
-}
+grant_family!("clock", ClockGrant, ClockKind, ClockTarget, clock_target {
+    Introspect => "introspect" [Read],
+    Deadline => "deadline" [Arm, Cancel, Take],
+});
 
 impl OsGrants {
     /// Whether a grant on the target `kind` belongs to lists `kind`.
     pub fn clock_allows(&self, kind: ClockKind) -> bool {
-        self.clock.iter().any(|g| g.kinds.contains(&kind) && clock_target(&g.target) == Some(kind.target()))
+        ClockGrant::allows(&self.clock, kind)
     }
 }
 

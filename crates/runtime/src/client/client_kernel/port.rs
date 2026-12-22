@@ -231,7 +231,7 @@ pub enum ClientOut {
     /// page a navigation resolved to lives in it. A host whose kernel reads lazy files itself is never asked.
     ReadLazy { ask: u64, file: String },
     /// Post `leg` to `orbital` raw, and post its answer as [`ClientIn::Answer`] `ask`.
-    Post { ask: u64, orbital: String, leg: EventRequest },
+    Post { ask: u64, orbital: String, leg: Box<EventRequest> },
     /// What a dispatch or a wake (input `input`) painted before anything was posted, and the traits now awaiting its legs.
     Local { input: u64, responses: Vec<EventResponse>, awaiting: Vec<AwaitingTrait> },
     /// What a mount (input `input`) painted before anything was posted: the route's own `$MOUNT` first, then each seed
@@ -269,7 +269,7 @@ pub enum ClientOut {
         trail: Vec<Crumb>,
     },
     /// One answer of input `input` was folded: what it added, to paint now.
-    Folded { input: u64, response: EventResponse },
+    Folded { input: u64, response: Box<EventResponse> },
     /// Input `input` is settled: what it added past its folds, in order, and the rejections its folds surfaced, in fold
     /// order; for a live frame, what it folded.
     Done {
@@ -423,6 +423,14 @@ struct Visit {
     params: orbital_core_base::value::ValueMap,
 }
 
+/// The last page the port mounted: what its mount key names.
+struct Mounted {
+    path: String,
+    viewer_generation: u64,
+    params: orbital_core_base::value::ValueMap,
+    number: u64,
+}
+
 /// The page the port has open and the pages before it.
 #[derive(Default)]
 struct Pages {
@@ -430,6 +438,7 @@ struct Pages {
     history: Vec<Visit>,
     /// Bumped when the viewer changes, so the page it re-enters is a new mount.
     viewer_generation: u64,
+    mounted: Option<Mounted>,
     /// Each orbital's trail.
     trails: BTreeMap<String, Vec<TrailEntry>>,
     /// The orbital whose trail the open page is on; none for a page no orbital owns.
@@ -557,14 +566,14 @@ impl Default for FeedState {
 /// answer's blobs, EXEC-DIST-16b).
 enum Posted {
     In(ClientIn),
-    Read { ask: u64, answer: Result<EventResponse, BridgeError> },
+    Read { ask: u64, answer: Box<Result<EventResponse, BridgeError>> },
     /// A typed host's answer to [`ClientOut::Register`]: the topology its bridge read, or why it could not.
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
     /// The session's locale changed under the open page: it enters again (EXEC-SEED-9).
     Reenter,
     /// A job ready to advance: it runs once the register answer is in and, when it holds a flight, once every older
     /// flight is done. `flight` is its place in the order.
-    Job { flight: Option<u64>, job: Job },
+    Job { flight: Option<u64>, job: Box<Job> },
 }
 
 impl Posted {
@@ -589,7 +598,7 @@ enum FeedDue {
 /// What waits for the answer to a post.
 enum Parked {
     /// A job, at its place in the order when it has one.
-    Job { input: u64, number: Option<u64>, job: Job },
+    Job { input: u64, number: Option<u64>, job: Box<Job> },
     /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
     Release { orbital: String, traits: Vec<String> },
     /// A navigation (none: a prefetch) waiting for the host to read lazy orbital `orbital`'s file; `rest` are the
@@ -604,6 +613,33 @@ struct PendingOpen {
     crumb: Option<String>,
     step: HistoryStep,
     redirected: bool,
+}
+
+/// One navigation's resolved circuit, answered as [`ClientOut::Page`].
+#[derive(Clone, Copy)]
+struct Opening<'a> {
+    input: u64,
+    path: &'a str,
+    circuit: &'a crate::kernel::page_circuit::PageCircuit,
+}
+
+impl Opening<'_> {
+    fn page(&self, params: &orbital_core_base::value::ValueMap, history: HistoryStep, left: Vec<String>, trail: Vec<Crumb>) -> ClientOut {
+        ClientOut::Page {
+            input: self.input,
+            path: self.path.to_string(),
+            page: self.circuit.page.clone(),
+            label: self.circuit.label.clone(),
+            params: Value::object(params.clone()),
+            not_found: self.circuit.not_found,
+            host_sign_in: false,
+            access: self.circuit.access.clone(),
+            ancestors: self.circuit.ancestors.clone(),
+            history,
+            left,
+            trail,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -679,7 +715,7 @@ impl ClientPort {
     /// Post the answer to [`ClientOut::Post`] `ask` as the host read it: a framed answer read under its blob scope
     /// (EXEC-DIST-16b), where [`ClientIn::Answer`] carries the text for the port to read.
     pub fn post_read_answer(&self, ask: u64, answer: Result<EventResponse, BridgeError>) -> u64 {
-        self.enqueue_input(Posted::Read { ask, answer })
+        self.enqueue_input(Posted::Read { ask, answer: Box::new(answer) })
     }
 
     /// Answer [`ClientOut::Register`] from a host whose bridge registers the program itself and reads the topology (a
@@ -808,7 +844,7 @@ impl ClientPort {
     /// Keep what input `input`, begun before the register answer, awaits beyond what it named on a host of each topology.
     fn note_beyond(&self, input: u64, beyond: ByTopology<Vec<AwaitingTrait>>) {
         let mut state = self.state.lock();
-        if !state.registered && !(beyond.carries.is_empty() && beyond.holds.is_empty()) {
+        if !(state.registered || beyond.carries.is_empty() && beyond.holds.is_empty()) {
             state.beyond.push((input, beyond));
         }
     }
@@ -1009,6 +1045,46 @@ impl ClientPort {
     /// says, follow the route's locale, enter the page and mount it. A denied page mounts nothing and opens its
     /// declared sign-in page instead, once.
     fn open_page(&self, input: u64, path: &str, explicit: Option<&Value>, crumb: Option<&str>, step: HistoryStep, redirected: bool) {
+        if !self.load_route_files(input, path, explicit, crumb, step, redirected) {
+            return;
+        }
+        if orbital_core_base::schema::types::is_host_sign_in_route(path) {
+            return self.open_sign_in_screen(input, path, explicit, step);
+        }
+        let circuit = match self.kernel.page_circuit(path) {
+            Ok(circuit) => circuit,
+            Err(e) => return self.out(ClientOut::failed_by(input, None, &e)),
+        };
+        let opening = Opening { input, path, circuit: &circuit };
+        let Some(page) = circuit.page.clone() else {
+            tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
+            self.out(opening.page(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        };
+        if let crate::kernel::page_circuit::PageAccessVerdict::Denied { sign_in, return_to } = &circuit.access {
+            return self.open_denied(&opening, sign_in.as_deref(), return_to.as_str(), step, redirected);
+        }
+        let mut params = circuit.pattern.as_deref().and_then(|pattern| orbital_core_base::route::route_params(pattern, path)).unwrap_or_default();
+        if let Some(Value::Object(explicit)) = explicit {
+            params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let visit = Visit { path: path.to_string(), page, params };
+        if step == HistoryStep::Replace && !redirected && self.rewrite_in_place(&opening, &visit) {
+            return;
+        }
+        if self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
+        if circuit.access == crate::kernel::page_circuit::PageAccessVerdict::Pending {
+            let history = self.record_visit(visit.clone(), step);
+            self.out(opening.page(&visit.params, history, Vec::new(), Vec::new()));
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
+        self.mount_page(&opening, visit, crumb, step);
+    }
+
+    /// Load the lazy programs `path` needs; false when the navigation stops here (it waits on a read, or failed).
+    fn load_route_files(&self, input: u64, path: &str, explicit: Option<&Value>, crumb: Option<&str>, step: HistoryStep, redirected: bool) -> bool {
         let runtime = self.kernel.embedded.kernel();
         if !runtime.reads_lazy_files() {
             let mut files = runtime.route_lazy_files(path);
@@ -1021,7 +1097,8 @@ impl ClientPort {
                     step,
                     redirected,
                 };
-                return self.read_lazy(input, orbital, file, files, Some(open));
+                self.read_lazy(input, orbital, file, files, Some(open));
+                return false;
             }
         } else {
             for (orbital, file) in runtime.route_lazy_files(path) {
@@ -1029,108 +1106,96 @@ impl ClientPort {
                     .read_lazy_in_place(&file)
                     .and_then(|program| self.kernel.embedded.load_lazy_orbital(&orbital, program.schema));
                 if let Err(e) = loaded {
-                    return self.out(ClientOut::failed(input, None, format!("Could not open {path} ({file}): {e}")));
+                    self.out(ClientOut::failed(input, None, format!("Could not open {path} ({file}): {e}")));
+                    return false;
                 }
             }
         }
-        if orbital_core_base::schema::types::is_host_sign_in_route(path) {
-            let mut params = orbital_core_base::value::ValueMap::default();
-            if let Some(Value::Object(explicit)) = explicit {
-                params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
-            }
-            let visit = Visit { path: path.to_string(), page: String::new(), params: params.clone() };
-            let history = self.record_visit(visit, step);
-            self.out(ClientOut::Page {
-                input,
-                path: path.to_string(),
-                page: None,
-                label: None,
-                params: Value::object(params),
-                not_found: false,
-                host_sign_in: true,
-                access: crate::kernel::page_circuit::PageAccessVerdict::Admitted { viewer: None },
-                ancestors: Vec::new(),
-                history,
-                left: Vec::new(),
-                trail: Vec::new(),
-            });
-            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-        }
-        let circuit = match self.kernel.page_circuit(path) {
-            Ok(circuit) => circuit,
-            Err(e) => return self.out(ClientOut::failed_by(input, None, &e)),
-        };
-        let page_out = |params: &orbital_core_base::value::ValueMap, history: HistoryStep, left: Vec<String>, trail: Vec<Crumb>| ClientOut::Page {
-            input,
-            path: path.to_string(),
-            page: circuit.page.clone(),
-            label: circuit.label.clone(),
-            params: Value::object(params.clone()),
-            not_found: circuit.not_found,
-            host_sign_in: false,
-            access: circuit.access.clone(),
-            ancestors: circuit.ancestors.clone(),
-            history,
-            left,
-            trail,
-        };
-        let Some(page) = circuit.page.clone() else {
-            tracing::warn!(target: "almadar::client", path = %path, "navigate: no page matches");
-            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
-            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-        };
-        if let crate::kernel::page_circuit::PageAccessVerdict::Denied { sign_in, return_to } = &circuit.access {
-            self.out(page_out(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
-            // The sign-in page reads where to send the viewer back from its `returnTo` param.
-            let back = Value::object([("returnTo".to_string().into(), Value::string(return_to.as_str()))].into_iter().collect::<orbital_core_base::value::ValueMap>());
-            return match sign_in.as_deref().filter(|sign_in| !redirected && *sign_in != path) {
-                // An address the host already shows is replaced by the sign-in page's; a navigation pushes it.
-                Some(sign_in) => self.open_page(input, sign_in, Some(&back), None, if step == HistoryStep::Keep { HistoryStep::Replace } else { step }, true),
-                None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-            };
-        }
-        let mut params = circuit.pattern.as_deref().and_then(|pattern| orbital_core_base::route::route_params(pattern, path)).unwrap_or_default();
+        true
+    }
+
+    fn open_sign_in_screen(&self, input: u64, path: &str, explicit: Option<&Value>, step: HistoryStep) {
+        let mut params = orbital_core_base::value::ValueMap::default();
         if let Some(Value::Object(explicit)) = explicit {
             params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
-        let visit = Visit { path: path.to_string(), page, params };
+        let visit = Visit { path: path.to_string(), page: String::new(), params: params.clone() };
+        let history = self.record_visit(visit, step);
+        self.out(ClientOut::Page {
+            input,
+            path: path.to_string(),
+            page: None,
+            label: None,
+            params: Value::object(params),
+            not_found: false,
+            host_sign_in: true,
+            access: crate::kernel::page_circuit::PageAccessVerdict::Admitted { viewer: None },
+            ancestors: Vec::new(),
+            history,
+            left: Vec::new(),
+            trail: Vec::new(),
+        });
+        self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+    }
+
+    /// Answer a denied page, then open its declared sign-in page unless this open is already that redirect.
+    fn open_denied(&self, opening: &Opening<'_>, sign_in: Option<&str>, return_to: &str, step: HistoryStep, redirected: bool) {
+        let Opening { input, path, .. } = *opening;
+        self.out(opening.page(&Default::default(), HistoryStep::Keep, Vec::new(), Vec::new()));
+        // The sign-in page reads where to send the viewer back from its `returnTo` param.
+        let back = Value::object([("returnTo".to_string().into(), Value::string(return_to))].into_iter().collect::<orbital_core_base::value::ValueMap>());
+        match sign_in.filter(|sign_in| !redirected && *sign_in != path) {
+            // An address the host already shows is replaced by the sign-in page's; a navigation pushes it.
+            Some(sign_in) => self.open_page(input, sign_in, Some(&back), None, if step == HistoryStep::Keep { HistoryStep::Replace } else { step }, true),
+            None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+        }
+    }
+
+    /// A replace that only changes the open page's query is taken without remounting; false when `visit` is not one.
+    fn rewrite_in_place(&self, opening: &Opening<'_>, visit: &Visit) -> bool {
         let query_less = |path: &str| path.split(['?', '#']).next().unwrap_or("").to_string();
-        let rewritten_in_place = step == HistoryStep::Replace
-            && !redirected
-            && self.state.lock().pages.current.as_ref().is_some_and(|current| {
-                current.page == visit.page && current.path != visit.path && query_less(&current.path) == query_less(&visit.path)
-            });
-        if rewritten_in_place {
+        let rewritten = self.state.lock().pages.current.as_ref().is_some_and(|current| {
+            current.page == visit.page && current.path != visit.path && query_less(&current.path) == query_less(&visit.path)
+        });
+        if rewritten {
             let trail = {
                 let mut state = self.state.lock();
                 state.pages.current = Some(visit.clone());
                 state.pages.crumbs()
             };
-            self.out(page_out(&visit.params, HistoryStep::Replace, Vec::new(), trail));
-            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+            self.out(opening.page(&visit.params, HistoryStep::Replace, Vec::new(), trail));
+            self.out(ClientOut::done(opening.input, Vec::new(), Vec::new()));
         }
-        if self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
-            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-        }
-        if circuit.access == crate::kernel::page_circuit::PageAccessVerdict::Pending {
-            let history = self.record_visit(visit.clone(), step);
-            self.out(page_out(&visit.params, history, Vec::new(), Vec::new()));
-            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-        }
+        rewritten
+    }
+
+    /// Enter the admitted page and mount its seeds.
+    fn mount_page(&self, opening: &Opening<'_>, visit: Visit, crumb: Option<&str>, step: HistoryStep) {
+        let Opening { input, path, circuit } = *opening;
         self.kernel.follow_route_locale(path);
         // New params on the open path are a new mount: the seeds run again with them.
-        let mut keyed: Vec<(&str, &Value)> = visit.params.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        keyed.sort_by(|a, b| a.0.cmp(b.0));
-        let params_key = serde_json::to_string(&keyed).unwrap_or_default();
-        let mount_key = format!("{path}#{}#{params_key}", self.state.lock().pages.viewer_generation);
+        let mounted = {
+            let state = self.state.lock();
+            let viewer_generation = state.pages.viewer_generation;
+            let number = match &state.pages.mounted {
+                Some(last) if last.path == path && last.viewer_generation == viewer_generation && last.params == visit.params => last.number,
+                last => last.as_ref().map_or(0, |last| last.number + 1),
+            };
+            Mounted { path: path.to_string(), viewer_generation, params: visit.params.clone(), number }
+        };
+        let mount_key = format!("open:{}", mounted.number);
         match self.kernel.embedded.enter(Some(path), &mount_key, circuit.traits.clone()) {
             Ok(entered) => {
                 let locale = self.session_locale();
-                self.state.lock().pages.entered_locale = locale;
+                {
+                    let mut state = self.state.lock();
+                    state.pages.entered_locale = locale;
+                    state.pages.mounted = Some(mounted);
+                }
                 let history = self.record_visit(visit.clone(), step);
-                let trail = self.follow_trail(&circuit, path, crumb);
+                let trail = self.follow_trail(circuit, path, crumb);
                 let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
-                self.out(page_out(&visit.params, history, left, trail));
+                self.out(opening.page(&visit.params, history, left, trail));
                 self.release(entered.left);
                 self.mount(input, Some(path), crumb, &entered.seeds, Value::object(visit.params));
             }
@@ -1141,7 +1206,7 @@ impl ClientPort {
     fn handle(&self, input: u64, message: Posted, now_ms: u64) {
         let message = match message {
             Posted::In(message) => message,
-            Posted::Read { ask, answer } => return self.answered(input, ask, answer),
+            Posted::Read { ask, answer } => return self.answered(input, ask, *answer),
             Posted::Registered(declared) => return self.registered_with(input, declared),
             Posted::Job { flight, mut job } => {
                 let advance = job.advance(&self.kernel);
@@ -1183,16 +1248,7 @@ impl ClientPort {
             ClientIn::Mount { route, crumb, seeds, payload } => self.mount(input, route.as_deref(), crumb.as_deref(), &seeds, payload.unwrap_or(Value::Null)),
             ClientIn::Navigate { path, params, crumb, replace } => {
                 let step = if replace == Some(true) { HistoryStep::Replace } else { HistoryStep::Push };
-                let path = if path.starts_with('?') {
-                    let open = self.state.lock().pages.current.as_ref().map(|current| current.path.split(['?', '#']).next().unwrap_or("").to_string());
-                    let Some(open) = open else {
-                        return self.out(ClientOut::failed(input, None, format!("navigate to {path}: no page is open to take the path from")));
-                    };
-                    format!("{open}{}", if path == "?" { "" } else { path.as_str() })
-                } else {
-                    path
-                };
-                self.open_page(input, &path, params.as_ref(), crumb.as_deref(), step, false)
+                self.navigate(input, path, params.as_ref(), crumb.as_deref(), step)
             }
             ClientIn::Location { path } => self.open_page(input, &path, None, None, HistoryStep::Keep, false),
             ClientIn::LazyRead { ask, answer } => self.lazy_read(input, ask, answer),
@@ -1221,119 +1277,13 @@ impl ClientPort {
                     None => self.out(ClientOut::failed(input, Some(orbital.clone()), format!("orbital {orbital} has no route page to open"))),
                 }
             }
-            ClientIn::ViewerChanged => {
-                let reopen = {
-                    let mut state = self.state.lock();
-                    state.pages.viewer_generation += 1;
-                    state.pages.current.take()
-                };
-                match reopen {
-                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
-                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                }
-            }
-            ClientIn::Credential { credential } => {
-                let held = matches!(credential, crate::kernel::page_circuit::HostCredential::Held);
-                let reopen = if self.kernel.embedded.kernel().set_host_credential(credential) { self.state.lock().pages.current.take() } else { None };
-                let return_to = |visit: &Visit| match visit.params.get("returnTo") {
-                    Some(Value::String(path)) if held && orbital_core_base::schema::types::is_host_sign_in_route(&visit.path) => Some(path.to_string()),
-                    _ => None,
-                };
-                match reopen.map(|visit| (return_to(&visit), visit)) {
-                    // The host signed in on its own screen: the viewer goes back to the page it was sent from.
-                    Some((Some(path), _)) => self.open_page(input, &path, None, None, HistoryStep::Replace, false),
-                    Some((None, visit)) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
-                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                }
-            }
-            ClientIn::NavigateBack => {
-                let target = {
-                    let state = self.state.lock();
-                    let pages = &state.pages;
-                    pages
-                        .trail_orbital
-                        .as_ref()
-                        .and_then(|orbital| pages.trails.get(orbital))
-                        .filter(|trail| trail.len() >= 2)
-                        .map(|trail| trail[trail.len() - 2].href.clone())
-                };
-                match target {
-                    Some(href) => {
-                        let visited = {
-                            let mut state = self.state.lock();
-                            let last = state.pages.history.last().is_some_and(|visit| trail_href(&visit.path) == href);
-                            if last { state.pages.history.pop() } else { None }
-                        };
-                        match visited {
-                            Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Back, false),
-                            None => self.open_page(input, &href, None, None, HistoryStep::Push, false),
-                        }
-                    }
-                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                }
-            }
-            ClientIn::NavLabel { label } => {
-                let trail = {
-                    let mut state = self.state.lock();
-                    let href = state.pages.current.as_ref().map(|visit| trail_href(&visit.path));
-                    let orbital = state.pages.trail_orbital.clone();
-                    let entry = match (href, orbital) {
-                        (Some(href), Some(orbital)) if !label.is_empty() => state
-                            .pages
-                            .trails
-                            .get_mut(&orbital)
-                            .and_then(|trail| trail.iter_mut().find(|entry| entry.href == href)),
-                        _ => None,
-                    };
-                    match entry {
-                        Some(entry) if entry.label.as_deref() != Some(label.as_str()) => {
-                            entry.label = Some(label);
-                            let trails = state.pages.trails.clone();
-                            state.outbox.push_back(ClientOut::KeepTrails { trails });
-                            Some(state.pages.crumbs())
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some(trail) = trail {
-                    self.out(ClientOut::Trail { input, trail });
-                }
-                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-            }
-            ClientIn::NavItems { items } => {
-                let mut labels = BTreeMap::new();
-                self.nav_item_labels(&items, &mut labels);
-                let trail = {
-                    let mut state = self.state.lock();
-                    (state.pages.nav_labels != labels).then(|| {
-                        state.pages.nav_labels = labels;
-                        state.pages.crumbs()
-                    })
-                };
-                if let Some(trail) = trail {
-                    self.out(ClientOut::Trail { input, trail });
-                }
-                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-            }
-            ClientIn::Back => {
-                let visit = self.state.lock().pages.history.pop();
-                match visit {
-                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Back, false),
-                    None => self.out(ClientOut::failed(input, None, "navigate-back: no previous page".to_string())),
-                }
-            }
-            ClientIn::Wake => match {
-                self.state.lock().wake = None;
-                self.kernel.begin_frame(now_ms)
-            } {
-                Ok(Some(begun)) => {
-                    self.out(ClientOut::Local { input, responses: begun.local().to_vec(), awaiting: begun.awaiting() });
-                    self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
-                    self.enqueue(input, begun.flight.as_ref(), ClientKernel::frame_job(&begun, false));
-                }
-                Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
-            },
+            ClientIn::ViewerChanged => self.viewer_changed(input),
+            ClientIn::Credential { credential } => self.credential_changed(input, credential),
+            ClientIn::NavigateBack => self.navigate_up(input),
+            ClientIn::NavLabel { label } => self.label_page(input, label),
+            ClientIn::NavItems { items } => self.label_nav_items(input, &items),
+            ClientIn::Back => self.back(input),
+            ClientIn::Wake => self.wake(input, now_ms),
             ClientIn::Enter { route, mount_key, traits } => match self.kernel.embedded.enter(route.as_deref(), &mount_key, traits) {
                 Ok(entered) => {
                     let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
@@ -1350,24 +1300,7 @@ impl ClientPort {
                 self.release(left);
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
-            ClientIn::Kept { identity, locale, trails, unread } => {
-                if let Some(trails) = trails {
-                    let mut state = self.state.lock();
-                    if state.pages.current.is_none() {
-                        state.pages.trails = trails;
-                    }
-                }
-                if let Some(identity) = identity {
-                    self.kernel.embedded.seed_cached_identity(&identity);
-                }
-                if let Some(locale) = locale {
-                    self.kernel.embedded.seed_cached_locale(&locale);
-                }
-                match unread {
-                    Some(reason) => self.out(ClientOut::failed(input, None, format!("kept store not read ({reason}); started with nothing kept from it"))),
-                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                }
-            }
+            ClientIn::Kept { identity, locale, trails, unread } => self.restore_kept(input, identity, locale, trails, unread),
             ClientIn::Pause => {
                 self.kernel.embedded.frame_pause();
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
@@ -1396,65 +1329,15 @@ impl ClientPort {
                 state.feed.wanted = true;
                 Self::open_feed(&mut state);
             }
-            ClientIn::FeedStop => {
-                let mut state = self.state.lock();
-                state.feed.wanted = false;
-                state.cancel_reopen();
-                if state.feed.stream != Stream::Closed {
-                    state.feed.stream = Stream::Closed;
-                    state.outbox.push_back(ClientOut::CloseFeed);
-                }
-            }
+            ClientIn::FeedStop => self.feed_stop(),
             ClientIn::FeedOpened => {
                 let mut state = self.state.lock();
                 state.feed.stream = Stream::Open;
                 state.feed.refused_delay = FEED_REOPEN_MS;
             }
-            ClientIn::FeedClosed { refused } => {
-                let mut state = self.state.lock();
-                state.feed.stream = Stream::Closed;
-                if state.feed.wanted && !state.feed.paused {
-                    let wait = if refused {
-                        let wait = state.feed.refused_delay;
-                        state.feed.refused_delay = wait.saturating_mul(2).min(FEED_REOPEN_MAX_MS);
-                        wait
-                    } else {
-                        FEED_REOPEN_MS
-                    };
-                    state.cancel_reopen();
-                    let id = state.due.arm(now_ms.saturating_add(wait), FeedDue::Reopen);
-                    state.feed.reopen = Some(id);
-                }
-            }
-            ClientIn::Presence { away } => {
-                let mut state = self.state.lock();
-                if away {
-                    if state.feed.away.is_none() {
-                        let id = state.due.arm(now_ms.saturating_add(FEED_AWAY_CLOSE_MS), FeedDue::Away);
-                        state.feed.away = Some(id);
-                    }
-                } else {
-                    if let Some(id) = state.feed.away.take() {
-                        state.due.cancel(id);
-                    }
-                    if state.feed.paused {
-                        state.feed.paused = false;
-                        Self::open_feed(&mut state);
-                    }
-                }
-            }
-            ClientIn::FeedFrame { id, data } => {
-                if !self.state.lock().feed.seen.fresh(id.as_deref()) {
-                    self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-                    return;
-                }
-                match feed::item_of_frame(&data) {
-                    Ok(Some(item)) if self.holds(&item) => self.state.lock().feed.held.push_back((input, item)),
-                    Ok(Some(item)) => self.fold_feed(input, item),
-                    Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                    Err(e) => self.out(ClientOut::failed_by(input, None, &BridgeError::Parse(format!("a live frame was not understood: {e}")))),
-                }
-            }
+            ClientIn::FeedClosed { refused } => self.feed_closed(refused, now_ms),
+            ClientIn::Presence { away } => self.presence(away, now_ms),
+            ClientIn::FeedFrame { id, data } => self.feed_frame(input, id.as_deref(), &data),
             ClientIn::Answer { ask, answer } => {
                 let answer = match answer {
                     LegAnswer::Answered { status, body } => answer_of_leg(status, &body),
@@ -1463,6 +1346,226 @@ impl ClientPort {
                 };
                 self.answered(input, ask, answer);
             }
+        }
+    }
+
+    /// Navigate to `path`; a bare query keeps the open page's path.
+    fn navigate(&self, input: u64, path: String, params: Option<&Value>, crumb: Option<&str>, step: HistoryStep) {
+        let path = if path.starts_with('?') {
+            let open = self.state.lock().pages.current.as_ref().map(|current| current.path.split(['?', '#']).next().unwrap_or("").to_string());
+            let Some(open) = open else {
+                return self.out(ClientOut::failed(input, None, format!("navigate to {path}: no page is open to take the path from")));
+            };
+            format!("{open}{}", if path == "?" { "" } else { path.as_str() })
+        } else {
+            path
+        };
+        self.open_page(input, &path, params, crumb, step, false)
+    }
+
+    fn viewer_changed(&self, input: u64) {
+        let reopen = {
+            let mut state = self.state.lock();
+            state.pages.viewer_generation += 1;
+            state.pages.current.take()
+        };
+        match reopen {
+            Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
+            None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+        }
+    }
+
+    fn credential_changed(&self, input: u64, credential: crate::kernel::page_circuit::HostCredential) {
+        let held = matches!(credential, crate::kernel::page_circuit::HostCredential::Held);
+        let reopen = if self.kernel.embedded.kernel().set_host_credential(credential) { self.state.lock().pages.current.take() } else { None };
+        let return_to = |visit: &Visit| match visit.params.get("returnTo") {
+            Some(Value::String(path)) if held && orbital_core_base::schema::types::is_host_sign_in_route(&visit.path) => Some(path.to_string()),
+            _ => None,
+        };
+        match reopen.map(|visit| (return_to(&visit), visit)) {
+            // The host signed in on its own screen: the viewer goes back to the page it was sent from.
+            Some((Some(path), _)) => self.open_page(input, &path, None, None, HistoryStep::Replace, false),
+            Some((None, visit)) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
+            None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+        }
+    }
+
+    /// Open the page one step up the open trail ([`ClientIn::NavigateBack`]).
+    fn navigate_up(&self, input: u64) {
+        let target = {
+            let state = self.state.lock();
+            let pages = &state.pages;
+            pages
+                .trail_orbital
+                .as_ref()
+                .and_then(|orbital| pages.trails.get(orbital))
+                .filter(|trail| trail.len() >= 2)
+                .map(|trail| trail[trail.len() - 2].href.clone())
+        };
+        match target {
+            Some(href) => {
+                let visited = {
+                    let mut state = self.state.lock();
+                    let last = state.pages.history.last().is_some_and(|visit| trail_href(&visit.path) == href);
+                    if last { state.pages.history.pop() } else { None }
+                };
+                match visited {
+                    Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Back, false),
+                    None => self.open_page(input, &href, None, None, HistoryStep::Push, false),
+                }
+            }
+            None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+        }
+    }
+
+    fn label_page(&self, input: u64, label: String) {
+        let trail = {
+            let mut state = self.state.lock();
+            let href = state.pages.current.as_ref().map(|visit| trail_href(&visit.path));
+            let orbital = state.pages.trail_orbital.clone();
+            let entry = match (href, orbital) {
+                (Some(href), Some(orbital)) if !label.is_empty() => state
+                    .pages
+                    .trails
+                    .get_mut(&orbital)
+                    .and_then(|trail| trail.iter_mut().find(|entry| entry.href == href)),
+                _ => None,
+            };
+            match entry {
+                Some(entry) if entry.label.as_deref() != Some(label.as_str()) => {
+                    entry.label = Some(label);
+                    let trails = state.pages.trails.clone();
+                    state.outbox.push_back(ClientOut::KeepTrails { trails });
+                    Some(state.pages.crumbs())
+                }
+                _ => None,
+            }
+        };
+        if let Some(trail) = trail {
+            self.out(ClientOut::Trail { input, trail });
+        }
+        self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+    }
+
+    fn label_nav_items(&self, input: u64, items: &[NavItem]) {
+        let mut labels = BTreeMap::new();
+        self.nav_item_labels(items, &mut labels);
+        let trail = {
+            let mut state = self.state.lock();
+            (state.pages.nav_labels != labels).then(|| {
+                state.pages.nav_labels = labels;
+                state.pages.crumbs()
+            })
+        };
+        if let Some(trail) = trail {
+            self.out(ClientOut::Trail { input, trail });
+        }
+        self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+    }
+
+    fn back(&self, input: u64) {
+        let visit = self.state.lock().pages.history.pop();
+        match visit {
+            Some(visit) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Back, false),
+            None => self.out(ClientOut::failed(input, None, "navigate-back: no previous page".to_string())),
+        }
+    }
+
+    fn wake(&self, input: u64, now_ms: u64) {
+        self.state.lock().wake = None;
+        match self.kernel.begin_frame(now_ms) {
+            Ok(Some(begun)) => {
+                self.out(ClientOut::Local { input, responses: begun.local().to_vec(), awaiting: begun.awaiting() });
+                self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
+                self.enqueue(input, begun.flight.as_ref(), ClientKernel::frame_job(&begun, false));
+            }
+            Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+            Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
+        }
+    }
+
+    /// Take what the host kept from an earlier start ([`ClientIn::Kept`]).
+    fn restore_kept(
+        &self,
+        input: u64,
+        identity: Option<FrameIdentity>,
+        locale: Option<String>,
+        trails: Option<BTreeMap<String, Vec<TrailEntry>>>,
+        unread: Option<String>,
+    ) {
+        if let Some(trails) = trails {
+            let mut state = self.state.lock();
+            if state.pages.current.is_none() {
+                state.pages.trails = trails;
+            }
+        }
+        if let Some(identity) = identity {
+            self.kernel.embedded.seed_cached_identity(&identity);
+        }
+        if let Some(locale) = locale {
+            self.kernel.embedded.seed_cached_locale(&locale);
+        }
+        match unread {
+            Some(reason) => self.out(ClientOut::failed(input, None, format!("kept store not read ({reason}); started with nothing kept from it"))),
+            None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+        }
+    }
+
+    fn feed_stop(&self) {
+        let mut state = self.state.lock();
+        state.feed.wanted = false;
+        state.cancel_reopen();
+        if state.feed.stream != Stream::Closed {
+            state.feed.stream = Stream::Closed;
+            state.outbox.push_back(ClientOut::CloseFeed);
+        }
+    }
+
+    fn feed_closed(&self, refused: bool, now_ms: u64) {
+        let mut state = self.state.lock();
+        state.feed.stream = Stream::Closed;
+        if state.feed.wanted && !state.feed.paused {
+            let wait = if refused {
+                let wait = state.feed.refused_delay;
+                state.feed.refused_delay = wait.saturating_mul(2).min(FEED_REOPEN_MAX_MS);
+                wait
+            } else {
+                FEED_REOPEN_MS
+            };
+            state.cancel_reopen();
+            let id = state.due.arm(now_ms.saturating_add(wait), FeedDue::Reopen);
+            state.feed.reopen = Some(id);
+        }
+    }
+
+    fn presence(&self, away: bool, now_ms: u64) {
+        let mut state = self.state.lock();
+        if away {
+            if state.feed.away.is_none() {
+                let id = state.due.arm(now_ms.saturating_add(FEED_AWAY_CLOSE_MS), FeedDue::Away);
+                state.feed.away = Some(id);
+            }
+        } else {
+            if let Some(id) = state.feed.away.take() {
+                state.due.cancel(id);
+            }
+            if state.feed.paused {
+                state.feed.paused = false;
+                Self::open_feed(&mut state);
+            }
+        }
+    }
+
+    fn feed_frame(&self, input: u64, id: Option<&str>, data: &str) {
+        if !self.state.lock().feed.seen.fresh(id) {
+            self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+            return;
+        }
+        match feed::item_of_frame(data) {
+            Ok(Some(item)) if self.holds(&item) => self.state.lock().feed.held.push_back((input, item)),
+            Ok(Some(item)) => self.fold_feed(input, item),
+            Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+            Err(e) => self.out(ClientOut::failed_by(input, None, &BridgeError::Parse(format!("a live frame was not understood: {e}")))),
         }
     }
 
@@ -1492,11 +1595,12 @@ impl ClientPort {
 
     /// The oldest held item, once nothing it waits on is open: a gap still left is the fold's to resync.
     fn release_held(&self) -> Option<(u64, FeedItem)> {
-        let front = self.state.lock().feed.held.front().map(|(_, item)| item.clone())?;
-        if self.awaits_earlier(&front) {
+        let (input, item) = self.state.lock().feed.held.pop_front()?;
+        if self.awaits_earlier(&item) {
+            self.state.lock().feed.held.push_front((input, item));
             return None;
         }
-        self.state.lock().feed.held.pop_front()
+        Some((input, item))
     }
 
     fn fold_feed(&self, input: u64, item: FeedItem) {
@@ -1602,7 +1706,7 @@ impl ClientPort {
             let ask = state.next_ask;
             state.next_ask += 1;
             state.parked.insert(ask, Parked::Release { orbital: orbital.clone(), traits });
-            state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
+            state.outbox.push_back(ClientOut::Post { ask, orbital, leg: Box::new(leg) });
         }
     }
 
@@ -1620,7 +1724,7 @@ impl ClientPort {
 
     /// Put `input`'s job in its flight's place, or run it now when it waits for no flight.
     fn enqueue(&self, input: u64, flight: Option<&Arc<Flight>>, job: Job) {
-        let mut job = job.streamed();
+        let mut job = Box::new(job.streamed());
         let locale = self.kernel.embedded.kernel().viewer_locale();
         self.state.lock().locales.insert(input, locale);
         match flight {
@@ -1644,9 +1748,9 @@ impl ClientPort {
         }
     }
 
-    fn stepped(&self, input: u64, number: Option<u64>, mut job: Job, advance: Advance) {
+    fn stepped(&self, input: u64, number: Option<u64>, mut job: Box<Job>, advance: Advance) {
         for response in job.take_folded() {
-            self.out(ClientOut::Folded { input, response });
+            self.out(ClientOut::Folded { input, response: Box::new(response) });
         }
         match advance {
             Advance::Post { orbital, mut leg } => {
@@ -1768,7 +1872,7 @@ mod tests {
     }
 
     fn job(flight: Option<u64>) -> Posted {
-        Posted::Job { flight, job: Job::new(None, Vec::new()) }
+        Posted::Job { flight, job: Box::new(Job::new(None, Vec::new())) }
     }
 
     fn taken(port: &ClientPort) -> Option<u64> {

@@ -1,5 +1,6 @@
 //! Lowering emit, persist, fetch and set effects.
 
+use super::options::{fetch_layout, fetch_positional, persist_layout, FetchArgs};
 use super::*;
 
 impl NodeLowerer {
@@ -108,23 +109,16 @@ impl NodeLowerer {
         // are detected by presence of `emit:` (or being an empty object
         // that is not a data payload). A plain object with no `emit:` is
         // still treated as data (e.g. inline record for create/update).
-        let mut data_end = args.len();
-        let mut emit_cfg: Option<OirEmitConfig> = None;
-
-        if args.len() > 3 {
-            if let SExpression::Object(obj) = &args[args.len() - 1] {
-                if obj.contains_key("emit") {
-                    emit_cfg = self.extract_emit_config(obj)?;
-                    data_end -= 1;
-                }
-            }
-        }
+        let (data, envelope) = persist_layout(args);
+        let emit_cfg = match envelope {
+            Some(obj) => self.extract_emit_config(obj)?,
+            None => None,
+        };
 
         // Get data argument (may be at different positions based on operation)
-        let data = if data_end > 2 {
-            self.resolve_sexpr(&args[data_end - 1])?
-        } else {
-            OirExpr::object(orbital_core_base::ir::expr::OirFields::default())
+        let data = match data {
+            Some(data) => self.resolve_sexpr(data)?,
+            None => OirExpr::object(orbital_core_base::ir::expr::OirFields::default()),
         };
 
         let mut effect = match operation.as_str() {
@@ -159,8 +153,9 @@ impl NodeLowerer {
         // Check if args[1] is an options object with { id, include, filter, ... }
         // This supports: ["fetch", "Entity", { "id": "@payload.id" }]
         //                 ["fetch", "Entity", { "filter": ..., "include": [...] }]
+        let layout = fetch_layout(args);
         if args.len() > 1 {
-            if let SExpression::Object(obj) = &args[1] {
+            if let FetchArgs::Options(obj) = layout {
                 // Extract id (single-entity fetch)
                 let id = if let Some(id_expr) = obj.get("id") {
                     match id_expr {
@@ -248,75 +243,49 @@ impl NodeLowerer {
                 if let Some(id) = id {
                     // Fetch by ID: ["fetch", "Entity", { "id": "@payload.id" }]
                     let mut effect = OirEffect::fetch_by_id(&entity, id);
-                    if let OirEffect::Fetch {
-                        include: ref mut inc,
-                        emit: ref mut em,
-                        ..
-                    } = effect
-                    {
-                        *inc = include;
-                        *em = emit_cfg;
+                    if let OirEffect::Fetch(fetch) = &mut effect {
+                        fetch.include = include;
+                        fetch.emit = emit_cfg;
                     }
                     return Ok(OirExpr::effect(effect));
                 }
 
                 let mut effect = OirEffect::fetch_with_options(entity, filter, order_by, limit);
-                if let OirEffect::Fetch {
-                    offset: ref mut off,
-                    include: ref mut inc,
-                    nearest: ref mut near,
-                    emit: ref mut em,
-                    ..
-                } = effect
-                {
-                    *off = offset;
-                    *inc = include;
-                    *near = nearest;
-                    *em = emit_cfg;
+                if let OirEffect::Fetch(fetch) = &mut effect {
+                    fetch.offset = offset;
+                    fetch.include = include;
+                    fetch.nearest = nearest;
+                    fetch.emit = emit_cfg;
                 }
                 return Ok(OirExpr::effect(effect));
             }
 
             // Legacy shorthand: ["fetch", "Entity", "@payload.id"]
             // A string binding as the second arg is treated as an ID, not a filter.
-            if let SExpression::String(s) = &args[1] {
-                if s.starts_with('@') && s.contains('.') && s.ends_with("id") {
-                    let id_expr = self.resolve_sexpr(&args[1])?;
-                    return Ok(OirExpr::effect(OirEffect::fetch_by_id(entity, id_expr)));
-                }
+            if let FetchArgs::Id(id) = layout {
+                let id_expr = self.resolve_sexpr(id)?;
+                return Ok(OirExpr::effect(OirEffect::fetch_by_id(entity, id_expr)));
             }
         }
 
         // Legacy positional args: ["fetch", "Entity", filterExpr, orderByExpr, limit]
-        let filter = if args.len() > 1 {
-            match &args[1] {
-                SExpression::Null => None,
-                _ => Some(self.resolve_sexpr(&args[1])?),
-            }
-        } else {
-            None
+        let [filter, order_by, limit] = fetch_positional(args);
+        let filter = match filter {
+            None | Some(SExpression::Null) => None,
+            Some(expr) => Some(self.resolve_sexpr(expr)?),
         };
 
-        // args[2]: order_by expression
-        let order_by = if args.len() > 2 {
-            match &args[2] {
-                SExpression::Null => None,
-                _ => Some(self.resolve_sexpr(&args[2])?),
-            }
-        } else {
-            None
+        let order_by = match order_by {
+            None | Some(SExpression::Null) => None,
+            Some(expr) => Some(self.resolve_sexpr(expr)?),
         };
 
-        // args[3]: limit expression. Captured as OirExpr so dynamic
-        // bindings like `@config.pageSize` survive lowering. Static numeric
-        // literals also flow through this path as `OirExpr::number`.
-        let limit = if args.len() > 3 {
-            match &args[3] {
-                SExpression::Null => None,
-                _ => Some(self.resolve_sexpr(&args[3])?),
-            }
-        } else {
-            None
+        // Captured as OirExpr so dynamic bindings like `@config.pageSize`
+        // survive lowering. Static numeric literals also flow through this
+        // path as `OirExpr::number`.
+        let limit = match limit {
+            None | Some(SExpression::Null) => None,
+            Some(expr) => Some(self.resolve_sexpr(expr)?),
         };
 
         Ok(OirExpr::effect(OirEffect::fetch_with_options(

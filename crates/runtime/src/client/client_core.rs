@@ -65,28 +65,31 @@ pub fn host_ask_route(completion: &HostAskCompletion, outcome: &HostAskOutcome) 
         Some(reply) => crate::host_contract::HostContracts::settle_against_reply_text(reply, outcome.clone()),
         None => outcome.clone(),
     };
-    let worded = settled.refuse_unprovided(|op| crate::resumable::unprovided_message(op));
+    let worded = settled.refuse_unprovided(crate::resumable::unprovided_message);
     orbital_core_base::host_ask::return_route(completion, &worded)
 }
 
 /// The dispatch a client host's answer to a host ask starts: the asking trait and row, and the route event and payload
 /// its outcome fires (EXEC-DIST-13).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct HostAskRoute {
+pub struct HostAskRouteWire {
     #[serde(rename = "trait")]
     pub trait_name: String,
     #[serde(rename = "entityId", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub entity_id: Option<String>,
     pub event: String,
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject"))]
     pub payload: Value,
 }
 
 /// [`host_ask_route`] over JSON, the one door every client host returns a host ask through: `completion_json` is the
 /// ask's [`HostAskCompletion`], `outcome_json` its [`HostAskOutcome`]; `None` when the ask declared no route for it.
-pub fn host_ask_route_json(completion_json: &str, outcome_json: &str) -> Result<Option<HostAskRoute>, String> {
+pub fn host_ask_route_json(completion_json: &str, outcome_json: &str) -> Result<Option<HostAskRouteWire>, String> {
     let completion: HostAskCompletion = orbital_core_base::json_value::parse_deep_json(completion_json, "completion_json")?;
     let outcome: HostAskOutcome = orbital_core_base::json_value::parse_deep_json(outcome_json, "outcome_json")?;
-    Ok(host_ask_route(&completion, &outcome).map(|(event, payload)| HostAskRoute { trait_name: completion.trait_name, entity_id: completion.entity_id, event, payload }))
+    Ok(host_ask_route(&completion, &outcome).map(|(event, payload)| HostAskRouteWire { trait_name: completion.trait_name, entity_id: completion.entity_id, event, payload }))
 }
 
 /// A page mount whose trait failed to start (the web paints it as the `error-state` named by `TRAIT_MOUNT_ERROR_TESTID`).
@@ -128,7 +131,7 @@ pub struct ClientCore {
     /// Form field values for the active form.
     pub form_data: HashMap<String, String>,
     /// Entity cache populated from server responses.
-    pub entities: HashMap<String, Vec<Value>>,
+    pub entities: HashMap<String, Vec<Arc<Value>>>,
     /// Status message (text, is_error).
     pub status_message: Option<(String, bool)>,
     /// The last page mount's failure; a new mount clears it.
@@ -212,15 +215,15 @@ enum Asked {
 /// I/O that blocks, for the host to do off the thread that paints ([`ClientCore::run`]).
 #[derive(Debug)]
 pub enum HostCall {
-    Register { schema: OrbitalSchema },
-    Leg { ask: u64, orbital: String, leg: crate::effects::response::EventRequest },
+    Register { schema: Box<OrbitalSchema> },
+    Leg { ask: u64, orbital: String, leg: Box<crate::effects::response::EventRequest> },
 }
 
 /// A [`HostCall`]'s answer.
 #[derive(Debug)]
 pub enum HostAnswer {
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
-    Leg { ask: u64, response: Result<EventResponse, BridgeError> },
+    Leg { ask: u64, response: Box<Result<EventResponse, BridgeError>> },
 }
 
 impl HostCall {
@@ -228,7 +231,7 @@ impl HostCall {
     pub fn call(self, bridge: &dyn crate::client::bridge::ServerBridge) -> HostAnswer {
         match self {
             Self::Register { schema } => HostAnswer::Registered(bridge.register(&schema)),
-            Self::Leg { ask, orbital, leg } => HostAnswer::Leg { ask, response: bridge.send_request(&orbital, &leg) },
+            Self::Leg { ask, orbital, leg } => HostAnswer::Leg { ask, response: Box::new(bridge.send_request(&orbital, &leg)) },
         }
     }
 }
@@ -266,7 +269,7 @@ impl ClientCore {
             driver: None,
             current_orbital_idx: 0,
             current_trait_name,
-            current_state: "browsing".to_string(),
+            current_state: String::new(),
             ui_slots: HashMap::new(),
             slot_faults: HashMap::new(),
             trait_content: ValueMap::default(),
@@ -390,31 +393,27 @@ impl ClientCore {
     }
 
     /// `(name, shared, frame key)` of every registered trait, as the kernel's program surface answers them.
-    fn presence_surfaces(&self) -> Vec<(String, bool, String)> {
-        let Some(kernel) = self.kernel() else { return Vec::new() };
-        let Ok(surface) = kernel.embedded().contract_query(crate::kernel::contract_query::ContractQuery::ProgramSurface) else {
-            return Vec::new();
-        };
-        let Some(traits) = surface.get("traits").and_then(serde_json::Value::as_array) else { return Vec::new() };
-        traits
-            .iter()
-            .filter_map(|entry| {
-                let name = entry.get("name")?.as_str()?.to_string();
-                let shared = entry.get("shared").and_then(serde_json::Value::as_bool).unwrap_or(false);
-                let frame_key = entry.get("frameKey")?.as_str()?.to_string();
-                Some((name, shared, frame_key))
-            })
-            .collect()
+    fn presence_surfaces(&self) -> Result<Vec<(String, bool, String)>, String> {
+        let Some(kernel) = self.kernel() else { return Ok(Vec::new()) };
+        let surface = kernel.embedded().kernel().program_surface()?;
+        Ok(surface.traits.into_iter().map(|t| (t.name, t.shared, t.frame_key)).collect())
     }
 
-    /// The host's report of which traits' output is near the viewport: `rendered` holds a trait only while it has
-    /// elements painted, and says whether any is visible. Each trait's group (itself, or every trait sharing its
+    /// The host's report of which traits' output is near the viewport: one `(trait, visible)` per box painted now, so a
+    /// trait with no box is absent and any visible box makes it visible. Each trait's group (itself, or every trait sharing its
     /// `[shared]` frame) decides, and a change posts [`ClientIn::OnScreen`] for that trait (the web's `presenceGroup`).
-    pub fn report_presence(&mut self, rendered: &HashMap<String, bool>) {
-        let surfaces = self.presence_surfaces();
+    pub fn report_presence(&mut self, boxes: &[(&str, bool)]) {
+        let mut rendered: HashMap<String, bool> = HashMap::new();
+        for (trait_name, visible) in boxes {
+            *rendered.entry(trait_name.to_string()).or_default() |= *visible;
+        }
+        let surfaces = match self.presence_surfaces() {
+            Ok(surfaces) => surfaces,
+            Err(message) => return self.report_fault(&message),
+        };
         for trait_name in self.trait_names() {
             let group = presence_group(&surfaces, &trait_name);
-            let on_screen = group_on_screen(&group, rendered);
+            let on_screen = group_on_screen(&group, &rendered);
             if self.on_screen_reported.get(&trait_name) == Some(&on_screen) {
                 continue;
             }
@@ -450,7 +449,7 @@ impl ClientCore {
             let mut again = false;
             for item in work {
                 match item {
-                    PortWork::Register => calls.push(HostCall::Register { schema: self.schema.clone() }),
+                    PortWork::Register => calls.push(HostCall::Register { schema: Box::new(self.schema.clone()) }),
                     PortWork::Leg { ask, .. } if !bridged => {
                         again = true;
                         if let Some(driver) = &self.driver {
@@ -460,7 +459,7 @@ impl ClientCore {
                     PortWork::Leg { ask, orbital, leg } => calls.push(HostCall::Leg { ask, orbital, leg }),
                     PortWork::Out(out) => {
                         again = true;
-                        self.fold(out, now);
+                        self.fold(*out, now);
                     }
                 }
             }
@@ -475,7 +474,7 @@ impl ClientCore {
         let Some(driver) = &self.driver else { return };
         match answer {
             HostAnswer::Registered(topology) => driver.registered(topology),
-            HostAnswer::Leg { ask, response } => driver.answer(ask, response),
+            HostAnswer::Leg { ask, response } => driver.answer(ask, *response),
         }
     }
 
@@ -556,17 +555,18 @@ impl ClientCore {
                     self.trait_content.shift_remove(gone.as_str());
                     self.trait_rendered_empty.remove(gone);
                 }
-                let scope: Vec<String> = self
-                    .kernel()
-                    .and_then(|kernel| kernel.page_mounts(&page).ok())
-                    .map(|seeds| seeds.into_iter().map(|seed| seed.r#trait).collect())
-                    .unwrap_or_default();
+                let Some(mounts) = self.kernel().map(|kernel| kernel.page_mounts(&page)) else { return };
+                let scope: Vec<String> = match mounts {
+                    Ok(seeds) => seeds.into_iter().map(|seed| seed.r#trait).collect(),
+                    Err(error) => return self.report_fault(&error.to_string()),
+                };
                 if let Some(idx) = (0..self.schema.orbitals.len()).find(|&idx| pages_of(&self.schema, idx).any(|p| p.name == page)) {
                     self.current_orbital_idx = idx;
                 }
                 if let Some(first) = scope.first() {
                     self.current_trait_name = first.clone();
                 }
+                self.read_active_state();
                 self.page_scope = Some(scope.iter().cloned().collect());
                 self.current_page = Some(page);
                 self.page_path = Some(path);
@@ -598,7 +598,7 @@ impl ClientCore {
                 self.await_input(input, &awaiting);
             }
             ClientOut::Awaiting { input, awaiting } => self.await_input(input, &awaiting),
-            ClientOut::Folded { input, response } => self.fold_response(input, response),
+            ClientOut::Folded { input, response } => self.fold_response(input, *response),
             ClientOut::Done { input, responses, item, .. } => {
                 for response in responses {
                     if item.is_some() && !response.success {
@@ -621,7 +621,7 @@ impl ClientCore {
                     Some(Asked::Mount { traits }) if !traits.is_empty() => self.fail_mount(message.clone()),
                     _ => {}
                 }
-                self.status_message = Some((format!("Error: {message}"), true));
+                self.report_fault(&message);
                 self.painted = true;
                 self.end_input(input);
             }
@@ -633,6 +633,17 @@ impl ClientCore {
             ClientOut::Entered { .. } => {}
             other => tracing::debug!(target: "almadar::client", out = ?other, "port out with nothing to paint"),
         }
+    }
+
+    /// Paint `message` as the status error; one already shown repaints nothing.
+    fn report_fault(&mut self, message: &str) {
+        let status = Some((format!("Error: {message}"), true));
+        if self.status_message == status {
+            return;
+        }
+        tracing::error!(target: "almadar::client", %message, "client fault");
+        self.status_message = status;
+        self.painted = true;
     }
 
     fn fold_response(&mut self, input: u64, response: EventResponse) {
@@ -862,12 +873,20 @@ impl ClientCore {
         self.take_painted()
     }
 
+    /// The displayed state is the one the kernel holds for the active trait, never a guess.
+    fn read_active_state(&mut self) {
+        if let Some(kernel) = self.kernel() {
+            self.current_state = kernel.embedded().get_state(&self.current_trait_name, None);
+        }
+    }
+
     /// Drive and display `trait_name` (its orbital and page), clearing what was shown.
     pub fn set_active_trait(&mut self, trait_name: &str) {
         if let Some(idx) = self.orbital_index_of_trait(trait_name) {
             self.current_orbital_idx = idx;
         }
         self.current_trait_name = trait_name.to_string();
+        self.read_active_state();
         self.show_page_of(trait_name);
         self.ui_slots.clear();
         self.trait_content.clear();
@@ -884,6 +903,7 @@ impl ClientCore {
                 .and_then(|t| t.trait_name())
                 .unwrap_or("Unknown")
                 .to_string();
+            self.read_active_state();
             self.ui_slots.clear();
             self.trait_content.clear();
             self.trait_rendered_empty.clear();
@@ -917,13 +937,7 @@ impl ClientCore {
         }
         let page = self.current_page.as_deref()?;
         let def = pages_of(&self.schema, self.current_orbital_idx).find(|p| p.name == page)?;
-        Some(
-            def.traits
-                .iter()
-                .flatten()
-                .filter_map(|t| t.trait_name().map(str::to_string))
-                .collect(),
-        )
+        Some(def.listed_traits().map(str::to_string).collect())
     }
 
     /// Show the current orbital's first page that holds `trait_name` (unchanged when none does).
@@ -949,8 +963,13 @@ impl ClientCore {
 
     /// The kernel's `canvasTheme`, when this core is driven by a [`ClientKernel`].
     pub fn canvas_theme(&self) -> Option<serde_json::Value> {
-        self.kernel()
-            .map(|kernel| kernel.canvas_theme())
+        match self.kernel()?.canvas_theme() {
+            Ok(theme) => Some(theme),
+            Err(error) => {
+                tracing::error!(target: "almadar::client", %error, "canvas theme");
+                None
+            }
+        }
     }
 
     pub fn resolved_theme(&self) -> Option<orbital_core_base::theme::ResolvedTheme> {
@@ -1159,17 +1178,17 @@ impl ClientCore {
 
         let active = self.current_trait_name.clone();
 
-        for (entity_type, entities) in response.data.iter().flatten() {
-            debug!(entity_type = %entity_type, count = entities.len(), "Caching entities");
-            self.entities.insert(entity_type.clone(), entities.clone());
+        for (entity_type, rows) in response.data.into_iter().flatten() {
+            debug!(entity_type = %entity_type, count = rows.len(), "Caching entities");
+            self.entities.insert(entity_type, rows.into_iter().map(Arc::new).collect());
         }
         // Rows the client kernel holds are its own: a fold lands a server's rows there, not in the response it presents.
         if let Some(kernel) = self.driver.as_ref().map(|driver| driver.port().kernel()) {
-            let held: Vec<(String, Vec<Value>)> = self
+            let held: Vec<(String, Vec<Arc<Value>>)> = self
                 .schema
                 .orbitals
                 .iter()
-                .flat_map(|o| std::iter::once(&o.entity).chain(o.auxiliary_entities.iter().flatten()))
+                .flat_map(|o| o.entity_refs())
                 .filter_map(|entity| match entity {
                     orbital_core_base::schema::types::EntityRef::Inline(def) => kernel.held_rows(&def.name).map(|rows| (def.name.clone(), rows)),
                     _ => None,
@@ -1181,18 +1200,17 @@ impl ClientCore {
         // The trait that produced each client effect: `clientEffectsByTrait` is the one spelling of source attribution.
         let paired: Vec<(String, ClientEffect)> = response
             .client_effects_by_trait
-            .iter()
+            .into_iter()
             .flatten()
-            .map(|e| (e.trait_name.clone(), e.effect.clone()))
+            .map(|e| (e.trait_name, e.effect))
             .collect();
 
         // Every trait writes its own slots; an embedded trait never writes `main` (its host
         // splices it in via `@trait.X`).
-        let embedded = self.embedded.clone();
         let is_main = |slot: &str| {
             orbital_core_base::slots::slot_role(slot) == orbital_core_base::slots::SlotRole::Main
         };
-        let writes = |slot: &str, src: &str| !is_main(slot) || !embedded.contains(src);
+        let writes = |embedded: &HashSet<String>, slot: &str, src: &str| !is_main(slot) || !embedded.contains(src);
 
         // Index every render-ui's (config+props merged) content under its SOURCE trait so
         // `@trait.X` composition resolves each peer's current view — including peers that
@@ -1222,8 +1240,9 @@ impl ClientCore {
         // Advance the displayed state from the whole-orbital snapshot only when the
         // ACTIVE trait is present in it (a background per-trait INIT elsewhere must not
         // clobber the view the user is looking at).
-        if let Some(new_state) = response.states.get(&active) {
-            self.current_state = new_state.clone();
+        match response.states.get(&active) {
+            Some(state) => self.current_state = state.clone(),
+            None => self.read_active_state(),
         }
 
         // Clear the non-`main` slots about to be re-rendered; `main` is per source (below).
@@ -1231,7 +1250,7 @@ impl ClientCore {
         let to_clear: std::collections::HashSet<String> = paired
             .iter()
             .filter_map(|(src, effect)| match effect {
-                ClientEffect::RenderUi { slot, .. } if writes(slot, src) && !is_main(slot) => {
+                ClientEffect::RenderUi { slot, .. } if writes(&self.embedded, slot, src) && !is_main(slot) => {
                     Some(slot.clone())
                 }
                 _ => None,
@@ -1258,7 +1277,7 @@ impl ClientCore {
             let rendered = effect.render_ui_value();
             match effect {
                 ClientEffect::RenderUi { slot, .. } => {
-                    if !writes(&slot, &src) {
+                    if !writes(&self.embedded, &slot, &src) {
                         continue; // embedded `main`: spliced by its host
                     }
                     if is_main(&slot) {

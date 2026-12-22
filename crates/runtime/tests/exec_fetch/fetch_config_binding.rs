@@ -2,7 +2,6 @@
 // (a detail pane filtered to the conversation its sibling selected), while `["object/get", "@entity", …]`
 // stays the candidate row. JS twin: `interpolateFilterTraitRefs` + `chat-thread-opens-seeded-conversation`.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
@@ -63,8 +62,8 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    k.program_turn().dispatch("Composer", None, "PICK", Value::Null).unwrap();
-    let outcomes = k.program_turn().dispatch("Thread", None, "INIT", Value::Null).unwrap();
+    crate::support::door::run(&k.program_turn(), "Composer", None, "PICK", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.program_turn(), "Thread", None, "INIT", Value::Null).unwrap();
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -140,7 +139,7 @@ fn scoped_loads_with(config: serde_json::Value) -> Vec<String> {
     }
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let outcomes = k.program_turn().dispatch("Thread", None, "INIT", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.program_turn(), "Thread", None, "INIT", Value::Null).unwrap();
     let mut ids: Vec<String> = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

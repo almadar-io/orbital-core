@@ -1,6 +1,6 @@
 // Runtime Spec 5.3: a trait's own emit that it handles from its new state runs within the same dispatch, before fan-out. Twin of almadar-runtime `same-trait-cascade.test.ts`.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -34,7 +34,7 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
 }
 
 fn emitted(k: &RuntimeKernel) -> Vec<String> {
-    k.program_turn().dispatch("Counter", None, "GO", Value::Null)
+    run(&k.program_turn(), "Counter", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

@@ -1,7 +1,7 @@
 //! G-CROSS-335: a row a host answers is checked once, where it arrives, against its entity's declared fields; a row
 //! that does not fit fails the asking effect as a store failure.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -9,7 +9,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::resumable::{drive_blocking, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -57,18 +57,15 @@ fn schema() -> OrbitalSchema {
 fn answered(rows: serde_json::Value) -> Vec<String> {
     let kernel = kernel();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
-    let progress = kernel
-        .program_turn().start_dispatch("Browse", None, "LOAD", Value::Null, None, None)
-        .unwrap();
-    let outcomes = drive_blocking(&kernel, progress, &|request| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => {
             IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect()))
         }
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    })
-    .unwrap();
+    })));
+    let outcomes = run(&kernel.program_turn(), "Browse", None, "LOAD", Value::Null).unwrap();
     outcomes
         .iter()
         .filter_map(|(_, result)| result.event.clone())
@@ -94,14 +91,13 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
-    let progress = kernel.program_turn().start_dispatch("Browse", None, "LOAD", Value::Null, None, None).unwrap();
-    let outcomes = drive_blocking(&kernel, progress, &|request| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::QueryRows { .. } => IoAnswer::Page(Ok(orbital_core_runtime::row_query::RowPage { rows: rows.clone(), total: rows.len() })),
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect())),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(rows.first().cloned().unwrap_or(Value::Null))),
         other => panic!("unexpected ask {other:?}"),
-    })
-    .unwrap();
+    })));
+    let outcomes = run(&kernel.program_turn(), "Browse", None, "LOAD", Value::Null).unwrap();
     outcomes.iter().filter_map(|(_, result)| result.event.clone()).collect()
 }
 
@@ -238,7 +234,7 @@ fn instants_are_written_and_delivered_in_the_rendered_form() {
     let (cache, kernel) = stamped_kernel();
     let payload = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
     for (id, text) in [("utc", "2026-01-01T00:00:00Z"), ("offset", "2026-01-01T01:00:00+01:00")] {
-        kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": id, "seen": text, "text": text }))).unwrap();
+        run(&kernel.program_turn(), "Writer", None, "SAVE", payload(json!({ "id": id, "seen": text, "text": text }))).unwrap();
         let row = cache.read("Mark", id).expect("written");
         let rendered = Value::from("2026-01-01T00:00:00.000Z");
         assert_eq!(row.get_path("at").as_deref(), Some(&rendered), "{id}: a datetime field");
@@ -252,9 +248,9 @@ fn instants_are_written_and_delivered_in_the_rendered_form() {
 fn a_text_that_is_no_instant_is_refused_in_a_row_and_in_a_payload() {
     let (cache, kernel) = stamped_kernel();
     let payload = |v: serde_json::Value| -> Value { from_json_value(&v).unwrap() };
-    let _ = kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": "row", "seen": "2026-01-01T00:00:00Z", "text": "soon" })));
+    let _ = run(&kernel.program_turn(), "Writer", None, "SAVE", payload(json!({ "id": "row", "seen": "2026-01-01T00:00:00Z", "text": "soon" })));
     assert!(cache.read("Mark", "row").is_err(), "the row is not written");
-    let refused = kernel.program_turn().dispatch("Writer", None, "SAVE", payload(json!({ "id": "event", "seen": "2026-01-01", "text": "x" })));
+    let refused = run(&kernel.program_turn(), "Writer", None, "SAVE", payload(json!({ "id": "event", "seen": "2026-01-01", "text": "x" })));
     assert!(refused.is_err(), "a date is no instant");
     assert!(cache.read("Mark", "event").is_err());
 }

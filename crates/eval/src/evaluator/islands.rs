@@ -157,7 +157,7 @@ type OperatorKinds = Vec<Option<(OperatorKind, &'static str)>>;
 fn kind_of(op_id: u32) -> Option<(OperatorKind, &'static str)> {
     static KINDS: OnceLock<OperatorKinds> = OnceLock::new();
     if let Some(kinds) = KINDS.get() {
-        return kinds.get(op_id as usize)?.clone();
+        return *kinds.get(op_id as usize)?;
     }
     let built = {
         let mut kinds: OperatorKinds = Vec::new();
@@ -201,15 +201,16 @@ pub fn call_operator(op_id: u32, args: Vec<Value>, meter: Option<&Arc<StepMeter>
 }
 
 /// The host side of `kernel.call` (EXEC-EVAL-14), first half: decodes the arguments of `call` from `memory` at
-/// `args_ptr` and applies the operator; the borrow of `memory` ends with the answer.
-pub fn call_value(memory: &(impl IslandMemory + ?Sized), call: &IslandCall, args_ptr: u32, meter: Option<&Arc<StepMeter>>) -> Option<Value> {
+/// `args_ptr` and applies the operator; the borrow of `memory` ends with the answer. `None` as [`call_operator`], or
+/// when an argument does not decode.
+pub fn call_value(memory: &(impl IslandMemory + ?Sized), call: &IslandCall, args_ptr: u32, meter: Option<&Arc<StepMeter>>) -> Option<Result<Value, OrbitalError>> {
     let mut at = args_ptr;
     let mut args = Vec::with_capacity(call.args.len());
     for machine in &call.args {
         args.push(decode(memory, at, machine)?);
         at += machine.size();
     }
-    call_operator(call.op_id, args, meter)?.ok()
+    call_operator(call.op_id, args, meter)
 }
 
 /// Second half: takes room for `value` through the island's `alloc` and answers that address with the bytes to copy there.

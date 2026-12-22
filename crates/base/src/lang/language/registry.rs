@@ -666,56 +666,31 @@ pub enum TableError {
     Entry { entry: String, reason: String },
 }
 
-const ENTRY_MARK: char = '\u{1f}';
-
-trait TableEntry {
-    const LABEL: &'static str;
-}
-
-impl TableEntry for EmbeddedCategory {
-    const LABEL: &'static str = "category";
-}
-
-impl TableEntry for EmbeddedOperator {
-    const LABEL: &'static str = "operator";
-}
-
-/// A table section read entry by entry; an entry that does not read fails with its label and name in front of the reason.
-struct Entries<T>(Vec<(String, T)>);
-
-struct EntriesVisitor<T>(std::marker::PhantomData<T>);
-
-impl<'de, T: Deserialize<'de> + TableEntry> serde::de::Visitor<'de> for EntriesVisitor<T> {
-    type Value = Entries<T>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an object of table entries")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Entries<T>, A::Error> {
-        let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
-        while let Some(name) = map.next_key::<String>()? {
-            let value = map.next_value::<T>().map_err(|e| {
-                <A::Error as serde::de::Error>::custom(format!("{ENTRY_MARK}{}{ENTRY_MARK}{name}{ENTRY_MARK}{e}", T::LABEL))
-            })?;
-            entries.push((name, value));
-        }
-        Ok(Entries(entries))
-    }
-}
-
-impl<'de, T: Deserialize<'de> + TableEntry> Deserialize<'de> for Entries<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(EntriesVisitor(std::marker::PhantomData))
-    }
-}
-
 #[derive(Deserialize)]
 struct RawTable {
     #[serde(default)]
-    categories: Option<Entries<EmbeddedCategory>>,
+    categories: Option<HashMap<String, EmbeddedCategory>>,
     #[serde(default)]
-    operators: Option<Entries<EmbeddedOperator>>,
+    operators: Option<HashMap<String, EmbeddedOperator>>,
+}
+
+/// Names the entry a refused table text failed in: the failed text is read once more with its path tracked.
+fn table_read_error(text: &str, error: serde_json::Error) -> TableError {
+    use serde_path_to_error::Segment;
+    let mut de = serde_json::Deserializer::from_str(text);
+    let Err(located) = serde_path_to_error::deserialize::<_, RawTable>(&mut de) else {
+        return TableError::Json(error.to_string());
+    };
+    let mut path = located.path().iter();
+    let label = match path.next() {
+        Some(Segment::Map { key }) if key == "categories" => "category",
+        Some(Segment::Map { key }) if key == "operators" => "operator",
+        _ => return TableError::Json(error.to_string()),
+    };
+    match path.next() {
+        Some(Segment::Map { key }) => TableError::Entry { entry: format!("{label} `{key}`"), reason: located.inner().to_string() },
+        _ => TableError::Json(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -727,22 +702,10 @@ std::thread_local! {
 pub(crate) fn parse_operator_table(text: &str) -> Result<OperatorsSchema, TableError> {
     #[cfg(test)]
     TYPED_PARSES.with(|count| count.set(count.get() + 1));
-    let raw: RawTable = from_json_str(text).map_err(|e| {
-        let message = e.to_string();
-        match message.strip_prefix(ENTRY_MARK).map(|rest| rest.splitn(3, ENTRY_MARK).collect::<Vec<_>>()) {
-            Some(parts) if parts.len() == 3 => TableError::Entry {
-                entry: format!("{} `{}`", parts[0], parts[1]),
-                reason: parts[2].to_string(),
-            },
-            _ => TableError::Json(message),
-        }
-    })?;
+    let raw: RawTable = from_json_str(text).map_err(|e| table_read_error(text, e))?;
     let categories = raw.categories.ok_or(TableError::Missing("categories"))?;
     let operators = raw.operators.ok_or(TableError::Missing("operators"))?;
-    Ok(OperatorsSchema {
-        categories: categories.0.into_iter().collect(),
-        operators: operators.0.into_iter().collect(),
-    })
+    Ok(OperatorsSchema { categories, operators })
 }
 
 /// The typed table of the installed operator data: the read `check_operator_entries` made when the data was loaded.

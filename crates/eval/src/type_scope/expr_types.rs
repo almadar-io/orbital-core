@@ -7,8 +7,8 @@
 use super::binding_ctx::ExprReturnCtx;
 use super::trait_scopes::{GuaranteedPayloads, TraitScopes};
 use crate::type_infer::{trace_narrowed_under, trace_step_types_under, trace_types_under, StepTrace};
-use orbital_core_base::ir::{OirEffect, OirExpr, OirType};
-use crate::evaluator::operators::array::Callback;
+use orbital_core_base::ir::{OirEffect, OirExpr, OirFetch, OirType};
+use super::callback_kinds::literal_map_callback;
 use orbital_core_base::value::Shared;
 use orbital_core_base::schema::{EntityDefinition, OrbitalSchema, SExpression, TraitReference};
 use crate::lower::{lower_sexpr, recognized_call_head};
@@ -54,13 +54,8 @@ impl Out {
         let (Some(found), SExpression::Array(items)) = (self.callbacks.as_mut(), source) else {
             return;
         };
-        if !matches!(recognized_call_head(source), Some("array/map" | "array/pmap")) {
-            return;
-        }
-        if let Some(SExpression::Array(callback)) = items.get(2) {
-            if Callback::literal(&items[2]).is_some() {
-                found.push((callback.clone(), ty.clone()));
-            }
+        if let Some(callback) = literal_map_callback(items) {
+            found.push((callback.clone(), ty.clone()));
         }
     }
 }
@@ -143,7 +138,7 @@ fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut U
     let entity_definitions: HashMap<String, EntityDefinition> = schema
         .orbitals
         .iter()
-        .flat_map(|o| std::iter::once(&o.entity).chain(o.auxiliary_entities.iter().flatten()))
+        .flat_map(|o| o.entity_refs())
         .filter_map(|e| e.as_inline().map(|def| (def.name.clone(), def.clone())))
         .collect();
     let guaranteed = GuaranteedPayloads::new();
@@ -363,7 +358,8 @@ fn call(
                 payload: Some(payload),
                 ..
             } if args.len() >= 2 => arg(2, payload, out),
-            OirEffect::Fetch { id, filter, order_by, offset, limit, nearest, .. } => {
+            OirEffect::Fetch(fetch) => {
+                let OirFetch { id, filter, order_by, offset, limit, nearest, .. } = &**fetch;
                 if let Some(SExpression::Object(options)) = items.get(2) {
                     let lowered_options = [("id", id), ("filter", filter), ("orderBy", order_by), ("offset", offset), ("limit", limit), ("nearest", nearest)];
                     for (key, source) in options.iter() {

@@ -565,7 +565,7 @@ type DispatchOptions = (Option<Vec<PayloadField>>, Option<ValueMap>, ValueMap);
 
 /// `options.reply`: `{ match, timeoutMs }` with an optional non-empty `events` list; `None` with the shape's fault.
 fn reply_shape_error(reply: &ValueMap) -> Option<String> {
-    if !reply.get("match").and_then(Value::as_str).is_some_and(|field| !field.is_empty()) {
+    if reply.get("match").and_then(Value::as_str).is_none_or(|field| field.is_empty()) {
         return Some("program/dispatch: reply.match names the payload field the reply carries back".to_string());
     }
     if !reply.get("timeoutMs").and_then(Value::as_number).is_some_and(|ms| ms > 0.0) {

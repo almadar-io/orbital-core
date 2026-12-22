@@ -1728,11 +1728,11 @@ fn a_group_is_on_screen_unless_it_painted_and_none_of_it_is_visible() {
 fn report_presence_pauses_and_resumes_a_visible_tick() {
     let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
     let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
-    core.report_presence(&HashMap::from([(name.clone(), false)]));
+    core.report_presence(&[(name.as_str(), false)]);
     core.run_blocking();
     core.take_painted();
     assert!(!core.drive_ticks_blocking());
-    core.report_presence(&HashMap::from([(name, true)]));
+    core.report_presence(&[(name.as_str(), true)]);
     core.run_blocking();
     core.take_painted();
     assert!(core.drive_ticks_blocking());
@@ -1744,7 +1744,7 @@ fn starting_a_client_posts_no_presence_and_an_unreported_trait_still_ticks() {
     assert!(core.on_screen_reported.is_empty(), "start seeds no presence report");
     assert!(core.drive_ticks_blocking(), "a trait no host reported is on screen by the kernel's default");
     let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
-    core.report_presence(&HashMap::from([(name.clone(), true)]));
+    core.report_presence(&[(name.as_str(), true)]);
     assert_eq!(core.on_screen_reported.get(&name), Some(&true), "the first real report is still posted");
 }
 
@@ -1766,7 +1766,7 @@ fn shared_pair_core() -> ClientCore {
 #[test]
 fn a_shared_group_with_one_member_reported_off_screen_and_one_unreported_follows_the_kernel_default() {
     let mut core = shared_pair_core();
-    core.report_presence(&HashMap::from([("T".to_string(), false)]));
+    core.report_presence(&[("T", false)]);
     core.run_blocking();
     core.take_painted();
     assert!(
@@ -1774,15 +1774,31 @@ fn a_shared_group_with_one_member_reported_off_screen_and_one_unreported_follows
         "a painted member with nothing visible pauses the group; the unreported member adds no on-screen vote"
     );
     let mut control = shared_pair_core();
-    control.report_presence(&HashMap::from([("T".to_string(), false), ("U".to_string(), false)]));
+    control.report_presence(&[("T", false), ("U", false)]);
     control.run_blocking();
     control.take_painted();
     assert!(!control.drive_ticks_blocking(), "control: both members off screen pauses the tick");
     let mut visible = shared_pair_core();
-    visible.report_presence(&HashMap::from([("T".to_string(), false), ("U".to_string(), true)]));
+    visible.report_presence(&[("T", false), ("U", true)]);
     visible.run_blocking();
     visible.take_painted();
     assert!(visible.drive_ticks_blocking(), "control: any visible member keeps the group on screen");
+}
+
+#[test]
+fn presence_folds_raw_boxes() {
+    let mut core = shared_pair_core();
+    core.report_presence(&[("T", false), ("T", true), ("T", false)]);
+    assert_eq!(core.on_screen_reported.get("T"), Some(&true), "any visible box makes the trait visible");
+}
+
+#[test]
+fn control_presence_folds_only_hidden_boxes_to_off_screen() {
+    let mut core = shared_pair_core();
+    core.report_presence(&[("T", false), ("T", false)]);
+    assert_eq!(core.on_screen_reported.get("T"), Some(&false));
+    core.report_presence(&[]);
+    assert_eq!(core.on_screen_reported.get("T"), Some(&true), "a trait with no box is absent");
 }
 
 /// A transition's `navigate {external}` reaches the host's external-open queue and moves no page.
@@ -1828,4 +1844,67 @@ fn control_an_app_navigate_opens_nothing_outside() {
     let mut core = opened(routed_schema());
     go(&mut core, "/notes", None);
     assert!(core.pending_external_opens.is_empty());
+}
+
+/// Two orbitals, each with one trait; the same trait name in both makes the program surface ambiguous.
+fn two_trait_schema(first: &str, second: &str) -> OrbitalSchema {
+    let orbital = |name: &str, entity: &str, trait_name: &str| {
+        serde_json::json!({
+            "name": name,
+            "entity": { "name": entity, "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": trait_name,
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }]
+                }
+            }]
+        })
+    };
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1,
+        "orbitals": [orbital("Left", "Note", first), orbital("Right", "Card", second)]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_refused_program_surface_is_reported_and_posts_no_presence() {
+    let mut core = ClientCore::new(two_trait_schema("Gate", "Gate"), None);
+    assert!(core.kernel().is_some(), "the kernel takes the program");
+    core.report_presence(&[]);
+    let (message, error) = core.status_message.clone().expect("a status");
+    assert!(error && message.contains("ambiguous trait Gate"), "{message}");
+    assert!(core.on_screen_reported.is_empty());
+}
+
+#[test]
+fn control_an_answered_program_surface_posts_presence_and_reports_nothing() {
+    let mut core = ClientCore::new(two_trait_schema("Gate", "Lock"), None);
+    core.report_presence(&[]);
+    assert_eq!(core.status_message, None);
+    assert_eq!(core.on_screen_reported.len(), 2);
+}
+
+#[test]
+fn process_response_holds_the_kernels_rows_not_copies() {
+    let mut raw = serde_json::to_value(client_render_ui_schema()).unwrap();
+    raw["orbitals"][0]["entity"]["persistence"] = serde_json::json!("runtime");
+    let mut core = ClientCore::new(from_json_value(&raw).unwrap(), None);
+    let row = from_json_value(&serde_json::json!({ "id": "n1" })).unwrap();
+    core.kernel().unwrap().seed("Note", vec![row]).unwrap();
+    core.process_response("SHOW", None, EventResponse { success: true, ..Default::default() });
+    let held = core.kernel().unwrap().held_rows("Note").unwrap();
+    assert!(Arc::ptr_eq(&core.entities["Note"][0], &held[0]));
+}
+
+#[test]
+fn control_a_responses_rows_the_kernel_does_not_hold_are_cached() {
+    let mut core = ClientCore::new(client_render_ui_schema(), None);
+    let row: Value = from_json_value(&serde_json::json!({ "id": "t1" })).unwrap();
+    let data = [("Task".to_string(), vec![row.clone()])].into_iter().collect();
+    core.process_response("SHOW", None, EventResponse { success: true, data: Some(data), ..Default::default() });
+    assert_eq!(core.entities["Task"].len(), 1);
+    assert_eq!(*core.entities["Task"][0], row);
 }

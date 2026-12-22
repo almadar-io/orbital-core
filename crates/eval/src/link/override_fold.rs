@@ -93,18 +93,15 @@ pub fn resolve_config_ref_emit_names(
             let Some(knob) = config_ref_event_knob(&emit.event) else {
                 continue;
             };
-            match resolve_config_ref_event_name(
+            // Left unresolved on error; the validation phase's
+            // EmitConfigRefInvalid check reports the specific contract
+            // clause that failed (unknown knob / non-string / no default).
+            if let Ok(resolved) = resolve_config_ref_event_name(
                 &emit.event,
                 effective_config,
                 trait_def.config.as_ref(),
             ) {
-                Ok(resolved) => {
-                    resolved_triples.push((knob.to_string(), emit.event.clone(), resolved))
-                }
-                // Left unresolved on error; the validation phase's
-                // EmitConfigRefInvalid check reports the specific contract
-                // clause that failed (unknown knob / non-string / no default).
-                Err(_) => {}
+                resolved_triples.push((knob.to_string(), emit.event.clone(), resolved))
             }
         }
     }

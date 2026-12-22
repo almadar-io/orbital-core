@@ -13,11 +13,10 @@
 //! variable no argument bound. It is never a type: handed to a type variable it is an error
 //! (`ORB_X_OPERATOR_ARG_UNDETERMINED`), because a variable never stands for an unknown.
 
-use orbital_core_base::json_value::{from_json_value};
 use std::cell::RefCell;
 
 use orbital_core_base::ir::{
-    OirBinaryOp, OirBinding, OirBindingRoot, OirExpr, OirField, OirModule, OirType, OirUnaryOp,
+    OirBinaryOp, OirBinding, OirBindingRoot, OirExpr, OirField, OirFields, OirModule, OirType, OirUnaryOp,
 };
 use orbital_core_base::language::registry::{get_operator, OperatorTypeRef, OperatorTypeRefKind};
 use orbital_core_base::language::registry::ResultSign;
@@ -124,7 +123,6 @@ pub fn signature_of(name: &str) -> Option<Signature<'static>> {
     })
 }
 
-/// A closed `shape` parameter, whose literal argument is checked field by field.
 /// Whether a variable's bound is a record, or a union with one.
 fn bound_reads_a_record(bound: &OperatorTypeRef) -> bool {
     match bound {
@@ -134,6 +132,7 @@ fn bound_reads_a_record(bound: &OperatorTypeRef) -> bool {
     }
 }
 
+/// A closed `shape` parameter, whose literal argument is checked field by field.
 fn is_closed_shape(formal: &OperatorTypeRef) -> bool {
     matches!(formal, OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, open, .. }) if *open != Some(true) && !fields.is_empty())
 }
@@ -195,7 +194,39 @@ struct Inferer<'c> {
     /// The nodes whose declared optional type a refinement narrowed to present; on only for [`trace_narrowed_under`].
     narrowed: RefCell<Option<std::collections::HashSet<*const OirExpr>>>,
     /// The parameter types each lambda was last checked with, by its body's address; on with [`Self::trace`].
-    lambda_params: RefCell<Option<std::collections::HashMap<*const OirExpr, Vec<Option<OirType>>>>>,
+    lambda_params: RefCell<Option<LambdaParamTypes>>,
+}
+
+type LambdaParamTypes = std::collections::HashMap<*const OirExpr, Vec<Option<OirType>>>;
+
+/// The call being checked: its operator, signature and operands.
+#[derive(Clone, Copy)]
+struct CallSite<'s, 'g, 'e> {
+    name: &'s str,
+    signature: &'s Signature<'g>,
+    args: &'s [&'e OirExpr],
+}
+
+/// What binding has read of each argument position.
+struct ArgReadings {
+    recording: bool,
+    null_flagged: Vec<bool>,
+    integral: Vec<bool>,
+    types: Vec<Option<OirType>>,
+    proven: Vec<bool>,
+}
+
+/// Whether every argument fit, and whether a refusal leaves the result undetermined.
+struct Verdict {
+    sound: bool,
+    refuted: bool,
+}
+
+/// The depths of the narrowing stacks before an argument was read.
+struct NarrowedScope {
+    refined: usize,
+    present: usize,
+    present_calls: usize,
 }
 
 struct ScopeState {
@@ -257,8 +288,6 @@ impl<'c> Inferer<'c> {
         }
     }
 
-    /// What the checker knows of `expr` as an argument: a type, the null value, an effect (void), an empty list, or
-    /// nothing (undetermined).
     /// A pattern prop is data until an array in it is headed by a value operator, the same rule the kernel resolves
     /// it by: that call is checked in the scope of every `let` around the `render-ui`. A bare `fn` prop is
     /// beta-reduced by the renderer per row, so its parameter has no type here and it is not walked.
@@ -272,14 +301,20 @@ impl<'c> Inferer<'c> {
                         return;
                     }
                     if is_value_operator(head) {
-                        let lowered = serde_json::to_value(value)
-                            .and_then(|v| from_json_value::<orbital_core_base::schema::SExpression>(&v))
-                            .ok()
-                            .and_then(|sexpr| crate::lower::lower_sexpr(&sexpr).ok());
-                        if let Some(call) = lowered {
-                            self.infer(&call);
-                            return;
+                        let sexpr = orbital_core_base::schema::SExpression::from(value);
+                        match crate::lower::lower_sexpr(&sexpr) {
+                            Ok(call) => {
+                                self.infer(&call);
+                            }
+                            Err(refused) => self.diagnostics.borrow_mut().push(Diagnostic {
+                                function: head.clone(),
+                                index: 0,
+                                mismatch: Mismatch::Undetermined { reason: refused.to_string() },
+                                expression: sexpr.to_string(),
+                                argument: sexpr.to_string(),
+                            }),
                         }
+                        return;
                     }
                 }
                 items.iter().for_each(|item| self.check_pattern_value(item));
@@ -296,6 +331,8 @@ impl<'c> Inferer<'c> {
         }
     }
 
+    /// What the checker knows of `expr` as an argument: a type, the null value, an effect (void), an empty list, or
+    /// nothing (undetermined).
     fn known(&self, expr: &OirExpr) -> Option<Known> {
         if let Some((live, dead)) = live_branch(expr) {
             let mark = self.diagnostics.borrow().len();
@@ -1033,181 +1070,305 @@ impl<'c> Inferer<'c> {
         named: &std::collections::BTreeMap<String, OirType>,
         expanding: &mut Vec<String>,
     ) -> Option<OirType> {
-        let resolve = |name: &str| {
-            named
-                .get(name)
-                .cloned()
-                .or_else(|| self.ctx.named_type(name))
-        };
         if let OirType::TypeRef { name } | OirType::Reference { entity: name } = expected {
-            if let Some(shape) = resolve(name) {
-                if expanding.contains(name) {
-                    return None;
-                }
-                expanding.push(name.clone());
-                let shape = if matches!(expected, OirType::Reference { .. }) { nullable_optional_members(shape) } else { shape };
-                let result = self.infer_contextual(expr, &shape, named, expanding);
-                expanding.pop();
-                return result.map(|_| expected.clone());
-            }
-            if matches!(expected, OirType::TypeRef { .. }) {
-                return None;
+            if let Some(decided) = self.contextual_named(expr, expected, name, named, expanding) {
+                return decided;
             }
         }
-        if let OirType::Optional { inner } = expected {
-            if matches!(expr, OirExpr::Null) {
-                return Some(expected.clone());
-            }
-            if expr.is_literal() || matches!(as_call(expr), Some(("list", _))) || matches!(expr, OirExpr::Lambda { .. }) {
-                return self
-                    .infer_contextual(expr, inner, named, expanding)
-                    .map(|_| expected.clone());
-            }
+        if let Some(decided) = self.contextual_optional(expr, expected, named, expanding) {
+            return decided;
         }
-        // A lambda written where an expression is declared (`when : SExpr`) is that expression.
-        if matches!((expr, expected), (OirExpr::Lambda { .. }, OirType::SExpr)) {
+        if written_as_declared(expr, expected) {
             return Some(expected.clone());
         }
-        // A key the lowering qualified is a `MessageKey`: a knob's key reaches the checker as the literal it holds.
-        if let (OirExpr::String { value }, OirType::MessageKey) = (expr, expected) {
-            if orbital_core_base::messages::is_qualified_key(value) {
-                return Some(expected.clone());
-            }
+        if let Some(parts) = conditional_parts(expr) {
+            return self.contextual_conditional(parts, expected, named, expanding);
         }
-        if let Some((condition, then_branch, else_branch)) = conditional_parts(expr) {
-            for (branch, truth) in [(then_branch, true), (else_branch, false)] {
-                let refined = self.refinements.borrow().len();
-                let narrowed = self.present.borrow().len();
-                let narrowed_calls = self.present_calls.borrow().len();
-                let facts = {
-                    let aliases = self.fact_aliases.borrow();
-                    self.through_aliases(type_facts(condition, truth, &aliases))
-                };
-                self.refinements.borrow_mut().extend(facts);
-                self.present.borrow_mut().extend(presence(condition, truth));
-                self.present_calls.borrow_mut().extend(present_calls(condition, truth));
-                let checked = self.infer_contextual(branch, expected, named, expanding);
-                self.refinements.borrow_mut().truncate(refined);
-                self.present.borrow_mut().truncate(narrowed);
-                self.present_calls.borrow_mut().truncate(narrowed_calls);
-                checked?;
-            }
-            return Some(expected.clone());
+        if let Some(decided) = self.contextual_variant(expr, expected, named, expanding) {
+            return decided;
         }
-        let literal_container = matches!(expr, OirExpr::Array { .. } | OirExpr::Object { .. });
-        if literal_container {
-            if let OirType::Union { variants } = expected {
-                for variant in variants {
-                    let mark = self.diagnostics.borrow().len();
-                    if self
-                        .infer_contextual(expr, &variant.field_type, named, expanding)
-                        .is_some()
-                        && self.diagnostics.borrow().len() == mark
-                    {
-                        return Some(expected.clone());
-                    }
-                    self.diagnostics.borrow_mut().truncate(mark);
-                }
-                return None;
-            }
+        if let Some(decided) = self.contextual_array_call(expr, expected, named) {
+            return decided;
         }
-        if let (OirExpr::Call { function, args }, OirType::Array { inner }) = (expr, expected) {
-            match (function.as_str(), args.as_slice()) {
-                ("let", _) => {
-                    return self
-                        .in_let_scope(args, |body| self.infer_contextual(body, expected, named, expanding))
-                        .flatten();
-                }
-                ("array/concat", parts) => {
-                    for part in parts {
-                        self.infer_contextual(part, expected, named, &mut Vec::new())?;
-                    }
-                    return Some(expected.clone());
-                }
-                ("array/flatten", [source]) => {
-                    self.infer_contextual(source, &OirType::array(expected.clone()), named, &mut Vec::new())?;
-                    return Some(expected.clone());
-                }
-                // A list that fits the slot makes the appended item the one to judge: a misfit item is reported.
-                ("array/append", [list, item]) => {
-                    if self.trial(|| self.infer_contextual(list, expected, named, &mut Vec::new())) {
-                        self.infer_contextual(item, inner, named, &mut Vec::new())?;
-                        return Some(expected.clone());
-                    }
-                }
-                ("list", items) => {
-                    for item in items {
-                        self.infer_contextual(item, inner, named, &mut Vec::new())?;
-                    }
-                    return Some(expected.clone());
-                }
-                ("array/map", [source, OirExpr::Lambda { params, body }]) => {
-                    let element = self.infer(source).as_ref().and_then(element_of);
-                    let mut names: Vec<(String, Option<OirType>)> = Vec::new();
-                    if let Some(param) = params.first() {
-                        names.push((param.clone(), element.clone()));
-                    }
-                    if let Some(index) = params.get(1) {
-                        names.push((index.clone(), Some(OirType::Number)));
-                    }
-                    if crate::evaluator::callback_index_position(function).is_some() {
-                        names.push(("item".to_string(), element));
-                        names.push(("index".to_string(), Some(OirType::Number)));
-                    }
-                    self.with_scope(&names, || self.infer_contextual(body, inner, named, &mut Vec::new()))?;
-                    return Some(expected.clone());
-                }
-                _ => {}
-            }
+        if let Some(decided) = self.contextual_call(expr, expected, named, expanding) {
+            return decided;
         }
-        if let OirExpr::Call { function, args } = expr {
-            if function == "let" {
-                return self
-                    .in_let_scope(args, |body| self.infer_contextual(body, expected, named, expanding))
-                    .flatten();
+        self.contextual_value(expr, expected, named)
+    }
+
+    /// The type a name stands for in a contextual read: the reader's own declarations before the context's.
+    fn contextual_shape(&self, named: &std::collections::BTreeMap<String, OirType>, name: &str) -> Option<OirType> {
+        named
+            .get(name)
+            .cloned()
+            .or_else(|| self.ctx.named_type(name))
+    }
+
+    /// A named slot is read as the shape it names, once per name on the way down.
+    fn contextual_named(
+        &self,
+        expr: &OirExpr,
+        expected: &OirType,
+        name: &String,
+        named: &std::collections::BTreeMap<String, OirType>,
+        expanding: &mut Vec<String>,
+    ) -> Option<Option<OirType>> {
+        if let Some(shape) = self.contextual_shape(named, name) {
+            if expanding.contains(name) {
+                return Some(None);
             }
-            // A record merged into a slot keeps the slot's type when the base fits it and each patched field fits its own.
-            if let ("object/merge", [base, OirExpr::Object { fields: patch }]) = (function.as_str(), args.as_slice()) {
-                if let OirType::Struct { fields, .. } = self.unfold(expected.clone()) {
-                    let slots: Option<Vec<OirType>> = patch
-                        .keys()
-                        .map(|key| fields.iter().find(|field| field.name == *key).map(|field| field.field_type.clone()))
-                        .collect();
-                    if let Some(slots) = slots {
-                        let fits = self.trial(|| {
-                            self.infer_contextual(base, expected, named, &mut Vec::new())?;
-                            patch
-                                .values()
-                                .zip(&slots)
-                                .try_for_each(|(value, slot)| self.infer_contextual(value, slot, named, &mut Vec::new()).map(|_| ()))
-                                .map(|()| expected.clone())
-                        });
-                        if fits {
-                            return Some(expected.clone());
-                        }
-                    }
-                }
-            }
-            // A fold written into a slot carries the slot's type: its seed and every step are judged against it; a seed that misfits leaves the fold to the general path.
-            if let ("array/reduce", [source, seed, OirExpr::Lambda { params, body }]) = (function.as_str(), args.as_slice()) {
-                let element = self.infer(source).as_ref().and_then(element_of);
-                if let ([acc, element_param], Some(element)) = (params.as_slice(), element) {
-                    if self.trial(|| self.infer_contextual(seed, expected, named, &mut Vec::new())) {
-                        if let Some(traced) = self.lambda_params.borrow_mut().as_mut() {
-                            traced.insert(&**body as *const OirExpr, vec![Some(expected.clone()), Some(element.clone())]);
-                        }
-                        let names = [(acc.clone(), Some(expected.clone())), (element_param.clone(), Some(element))];
-                        let folded = self
-                            .with_scope(&names, || self.infer_contextual(body, expected, named, &mut Vec::new()))
-                            .map(|_| expected.clone());
-                        if let (Some(ty), Some(trace)) = (&folded, self.trace.borrow_mut().as_mut()) {
-                            trace.insert(expr as *const OirExpr, ty.clone());
-                        }
-                        return folded;
-                    }
-                }
-            }
+            expanding.push(name.clone());
+            let shape = if matches!(expected, OirType::Reference { .. }) { nullable_optional_members(shape) } else { shape };
+            let result = self.infer_contextual(expr, &shape, named, expanding);
+            expanding.pop();
+            return Some(result.map(|_| expected.clone()));
         }
+        matches!(expected, OirType::TypeRef { .. }).then_some(None)
+    }
+
+    fn contextual_optional(
+        &self,
+        expr: &OirExpr,
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+        expanding: &mut Vec<String>,
+    ) -> Option<Option<OirType>> {
+        let OirType::Optional { inner } = expected else {
+            return None;
+        };
+        if matches!(expr, OirExpr::Null) {
+            return Some(Some(expected.clone()));
+        }
+        if expr.is_literal() || matches!(as_call(expr), Some(("list", _))) || matches!(expr, OirExpr::Lambda { .. }) {
+            return Some(
+                self.infer_contextual(expr, inner, named, expanding)
+                    .map(|_| expected.clone()),
+            );
+        }
+        None
+    }
+
+    /// Each branch is read against the slot under the facts its condition shows.
+    fn contextual_conditional(
+        &self,
+        (condition, then_branch, else_branch): (&OirExpr, &OirExpr, &OirExpr),
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+        expanding: &mut Vec<String>,
+    ) -> Option<OirType> {
+        for (branch, truth) in [(then_branch, true), (else_branch, false)] {
+            let narrowing = NarrowedScope {
+                refined: self.refinements.borrow().len(),
+                present: self.present.borrow().len(),
+                present_calls: self.present_calls.borrow().len(),
+            };
+            let facts = {
+                let aliases = self.fact_aliases.borrow();
+                self.through_aliases(type_facts(condition, truth, &aliases))
+            };
+            self.refinements.borrow_mut().extend(facts);
+            self.present.borrow_mut().extend(presence(condition, truth));
+            self.present_calls.borrow_mut().extend(present_calls(condition, truth));
+            let checked = self.infer_contextual(branch, expected, named, expanding);
+            self.restore_narrowing(narrowing);
+            checked?;
+        }
+        Some(expected.clone())
+    }
+
+    /// A literal container in a union slot is the first variant that reads it without a finding.
+    fn contextual_variant(
+        &self,
+        expr: &OirExpr,
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+        expanding: &mut Vec<String>,
+    ) -> Option<Option<OirType>> {
+        if !matches!(expr, OirExpr::Array { .. } | OirExpr::Object { .. }) {
+            return None;
+        }
+        let OirType::Union { variants } = expected else {
+            return None;
+        };
+        for variant in variants {
+            let mark = self.diagnostics.borrow().len();
+            if self
+                .infer_contextual(expr, &variant.field_type, named, expanding)
+                .is_some()
+                && self.diagnostics.borrow().len() == mark
+            {
+                return Some(Some(expected.clone()));
+            }
+            self.diagnostics.borrow_mut().truncate(mark);
+        }
+        Some(None)
+    }
+
+    /// Reads each value against its slot, stopping at the first that does not fit.
+    fn contextual_all<'a>(
+        &self,
+        slotted: impl IntoIterator<Item = (&'a OirExpr, &'a OirType)>,
+        named: &std::collections::BTreeMap<String, OirType>,
+    ) -> Option<()> {
+        slotted
+            .into_iter()
+            .try_for_each(|(value, slot)| self.infer_contextual(value, slot, named, &mut Vec::new()).map(|_| ()))
+    }
+
+    /// A list built by a call into an array slot: each part is judged where it is written.
+    fn contextual_array_call(
+        &self,
+        expr: &OirExpr,
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+    ) -> Option<Option<OirType>> {
+        let (OirExpr::Call { function, args }, OirType::Array { inner }) = (expr, expected) else {
+            return None;
+        };
+        match (function.as_str(), args.as_slice()) {
+            ("array/concat", parts) => Some(
+                self.contextual_all(parts.iter().map(|part| (part, expected)), named)
+                    .map(|()| expected.clone()),
+            ),
+            ("array/flatten", [source]) => Some(
+                self.infer_contextual(source, &OirType::array(expected.clone()), named, &mut Vec::new())
+                    .map(|_| expected.clone()),
+            ),
+            // A list that fits the slot makes the appended item the one to judge: a misfit item is reported.
+            ("array/append", [list, item]) => self
+                .trial(|| self.infer_contextual(list, expected, named, &mut Vec::new()))
+                .then(|| {
+                    self.infer_contextual(item, inner, named, &mut Vec::new())
+                        .map(|_| expected.clone())
+                }),
+            ("list", items) => Some(
+                self.contextual_all(items.iter().map(|item| (item, &**inner)), named)
+                    .map(|()| expected.clone()),
+            ),
+            ("array/map", [source, OirExpr::Lambda { params, body }]) => Some(
+                self.contextual_map(function, source, params, body, inner, named)
+                    .map(|_| expected.clone()),
+            ),
+            _ => None,
+        }
+    }
+
+    /// The body of a `map` into an array slot, read against the slot's element.
+    fn contextual_map(
+        &self,
+        function: &str,
+        source: &OirExpr,
+        params: &[String],
+        body: &OirExpr,
+        inner: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+    ) -> Option<OirType> {
+        let element = self.infer(source).as_ref().and_then(element_of);
+        let mut names: Vec<(String, Option<OirType>)> = Vec::new();
+        if let Some(param) = params.first() {
+            names.push((param.clone(), element.clone()));
+        }
+        if let Some(index) = params.get(1) {
+            names.push((index.clone(), Some(OirType::Number)));
+        }
+        if crate::evaluator::callback_index_position(function).is_some() {
+            names.push(("item".to_string(), element));
+            names.push(("index".to_string(), Some(OirType::Number)));
+        }
+        self.with_scope(&names, || self.infer_contextual(body, inner, named, &mut Vec::new()))
+    }
+
+    /// The calls that carry the slot's type inward: `let`, a record merge and a fold.
+    fn contextual_call(
+        &self,
+        expr: &OirExpr,
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+        expanding: &mut Vec<String>,
+    ) -> Option<Option<OirType>> {
+        let OirExpr::Call { function, args } = expr else {
+            return None;
+        };
+        if function == "let" {
+            return Some(
+                self.in_let_scope(args, |body| self.infer_contextual(body, expected, named, expanding))
+                    .flatten(),
+            );
+        }
+        match (function.as_str(), args.as_slice()) {
+            ("object/merge", [base, OirExpr::Object { fields: patch }]) => self
+                .merge_keeps_slot(base, patch, expected, named)
+                .then(|| Some(expected.clone())),
+            ("array/reduce", [source, seed, OirExpr::Lambda { params, body }]) => {
+                self.contextual_fold(expr, [source, seed], params, body, expected, named)
+            }
+            _ => None,
+        }
+    }
+
+    /// A record merged into a slot keeps the slot's type when the base fits it and each patched field fits its own.
+    fn merge_keeps_slot(
+        &self,
+        base: &OirExpr,
+        patch: &OirFields,
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+    ) -> bool {
+        let OirType::Struct { fields, .. } = self.unfold(expected.clone()) else {
+            return false;
+        };
+        let slots: Option<Vec<OirType>> = patch
+            .keys()
+            .map(|key| fields.iter().find(|field| field.name == *key).map(|field| field.field_type.clone()))
+            .collect();
+        let Some(slots) = slots else {
+            return false;
+        };
+        self.trial(|| {
+            self.infer_contextual(base, expected, named, &mut Vec::new())?;
+            self.contextual_all(patch.values().zip(&slots), named)
+                .map(|()| expected.clone())
+        })
+    }
+
+    /// A fold written into a slot carries the slot's type: its seed and every step are judged against it; a seed that misfits leaves the fold to the general path.
+    fn contextual_fold(
+        &self,
+        expr: &OirExpr,
+        [source, seed]: [&OirExpr; 2],
+        params: &[String],
+        body: &OirExpr,
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+    ) -> Option<Option<OirType>> {
+        let element = self.infer(source).as_ref().and_then(element_of);
+        let ([acc, element_param], Some(element)) = (params, element) else {
+            return None;
+        };
+        if !self.trial(|| self.infer_contextual(seed, expected, named, &mut Vec::new())) {
+            return None;
+        }
+        if let Some(traced) = self.lambda_params.borrow_mut().as_mut() {
+            traced.insert(body as *const OirExpr, vec![Some(expected.clone()), Some(element.clone())]);
+        }
+        let names = [(acc.clone(), Some(expected.clone())), (element_param.clone(), Some(element))];
+        let folded = self
+            .with_scope(&names, || self.infer_contextual(body, expected, named, &mut Vec::new()))
+            .map(|_| expected.clone());
+        if let (Some(ty), Some(trace)) = (&folded, self.trace.borrow_mut().as_mut()) {
+            trace.insert(expr as *const OirExpr, ty.clone());
+        }
+        Some(folded)
+    }
+
+    /// The last reading: a literal against the slot it is written in, else its inferred type against the slot.
+    fn contextual_value(
+        &self,
+        expr: &OirExpr,
+        expected: &OirType,
+        named: &std::collections::BTreeMap<String, OirType>,
+    ) -> Option<OirType> {
+        let resolve = |name: &str| self.contextual_shape(named, name);
         match (expr, expected) {
             (OirExpr::Number { value }, OirType::Integer) if value.fract() == 0.0 => Some(expected.clone()),
             (OirExpr::Number { value }, OirType::Sized { width })
@@ -1233,17 +1394,13 @@ impl<'c> Inferer<'c> {
                     .map(|_| expected.clone())
             }
             (OirExpr::Array { items }, OirType::Array { inner }) => {
-                for item in items {
-                    self.infer_contextual(item, inner, named, &mut Vec::new())?;
-                }
+                self.contextual_all(items.iter().map(|item| (item, &**inner)), named)?;
                 Some(expected.clone())
             }
             (OirExpr::Array { items }, OirType::Tuple { items: slots })
                 if items.len() == slots.len() =>
             {
-                for (item, slot) in items.iter().zip(slots) {
-                    self.infer_contextual(item, slot, named, &mut Vec::new())?;
-                }
+                self.contextual_all(items.iter().zip(slots), named)?;
                 Some(expected.clone())
             }
             // A render node written where a `trait` slot is declared is the node it embeds.
@@ -1758,15 +1915,51 @@ impl<'c> Inferer<'c> {
         signature: &Signature<'_>,
         args: &[&OirExpr],
     ) -> Option<OirType> {
-        let name_fn = name;
+        let call = CallSite { name, signature, args };
         let mut bindings = CallBindings::new();
         bindings.use_named_types(std::sync::Arc::clone(&self.named_types.borrow()));
         // The one binder is the strict one: every value of the argument's type fits, so a call that binds is proven (G-CROSS-335).
         let recording = self.record.get();
-        let mut sound = true;
-        // An argument whose type is not determined is a finding, but it refutes only what depends on it: a result
-        // its variable does not reach (a reduce's accumulator over a list of unknown items) stays determined.
-        let mut refuted = false;
+        let mut verdict = Verdict { sound: true, refuted: false };
+        let null_flagged = self.check_operands(call);
+        let declared_node = self.bind_shape_position(call, &mut bindings);
+        let mut readings = ArgReadings {
+            recording,
+            null_flagged,
+            integral: vec![false; args.len()],
+            types: vec![None; args.len()],
+            proven: vec![false; args.len()],
+        };
+        for index in 0..args.len() {
+            self.bind_argument(call, index, declared_node.as_ref(), &mut bindings, &mut readings, &mut verdict);
+        }
+        self.finish_call(call, &bindings, &mut readings, &mut verdict);
+        self.trace_null_operands(call, &bindings);
+        if matches!(name, "=" | "!=") {
+            self.null_comparison(name, args, &readings.types);
+        }
+        if matches!(name, "=" | "==" | "!=") {
+            self.disjoint_comparison(name, args, &readings.types);
+        }
+        self.void
+            .set(verdict.sound && (signature.returns_void() || signature.result_is_void(&bindings)));
+        if verdict.refuted {
+            return None;
+        }
+        if let Some(read) = self.projected_field(call, &readings.types) {
+            return read;
+        }
+        self.report_missing_operands(call, &readings.types);
+        if let Some(result) = self.semantic_result(call, &bindings, &readings.types) {
+            return result;
+        }
+        self.signature_result(call, &bindings, &readings.types, &readings.integral)
+    }
+
+    /// The checks on the operands as written, before any argument is typed; answers the positions already refused
+    /// for null.
+    fn check_operands(&self, call: CallSite<'_, '_, '_>) -> Vec<bool> {
+        let CallSite { name, signature, args } = call;
         if is_ordering(name) {
             for (index, arg) in args.iter().enumerate() {
                 if let Some(operand) = self.absent_operand(arg) {
@@ -1807,7 +2000,7 @@ impl<'c> Inferer<'c> {
                 });
             }
         }
-        for &index in self.rejected_unless_non_negative(name_fn) {
+        for &index in self.rejected_unless_non_negative(name) {
             if let Some(arg) = args.get(index).filter(|arg| !self.shows_sign(arg, Sign::NonNegative)) {
                 self.diagnostics.borrow_mut().push(Diagnostic {
                     function: name.to_string(),
@@ -1821,6 +2014,12 @@ impl<'c> Inferer<'c> {
                 });
             }
         }
+        null_flagged
+    }
+
+    /// Binds the shape position first and answers the declared type it names.
+    fn bind_shape_position(&self, call: CallSite<'_, '_, '_>, bindings: &mut CallBindings) -> Option<OirType> {
+        let CallSite { signature, args, .. } = call;
         // The shape a later argument names types an earlier lambda's childResults (`tree/fold`): bind it first.
         if let Some((at, shape)) = signature
             .shape_position()
@@ -1832,9 +2031,9 @@ impl<'c> Inferer<'c> {
                 texts: None,
                 lambda: None,
             };
-            let _ = signature.bind(&mut bindings, at, &actual, Mode::Proof);
+            let _ = signature.bind(bindings, at, &actual, Mode::Proof);
         }
-        let declared_node = signature
+        signature
             .shape_position()
             .and_then(|at| Self::literal_text(args.get(at)?))
             .and_then(|shape| {
@@ -1843,228 +2042,67 @@ impl<'c> Inferer<'c> {
                     &OirType::TypeRef {
                         name: name.to_string(),
                     },
-                    &mut bindings,
+                    bindings,
                 );
                 self.ctx.named_type(name.as_ref())
             })
-            .map(|ty| self.unfold(ty));
-        let mut integral = vec![false; args.len()];
-        let mut arg_types: Vec<Option<OirType>> = vec![None; args.len()];
-        let mut proven_at = vec![false; args.len()];
-        for (index, arg) in args.iter().enumerate() {
-            let mut determined = false;
-            let short_circuited = short_circuited(name, args, index).then(|| self.diagnostics.borrow().len());
-            if let Some(declared) = &declared_node {
-                self.register_named_types(declared, &mut bindings);
-                signature.bind_declared_node(&mut bindings, index, declared.clone());
-            }
-            let refined = self.refinements.borrow().len();
-            let guards = {
-                let aliases = self.fact_aliases.borrow();
-                self.through_aliases(type_guards_for(name, args, index, &aliases))
-            };
-            self.refinements.borrow_mut().extend(guards);
-            let narrowed = self.present.borrow().len();
-            self.present
-                .borrow_mut()
-                .extend(guards_for(name, args, index));
-            let narrowed_calls = self.present_calls.borrow().len();
-            self.present_calls.borrow_mut().extend(call_guards_for(name, args, index));
-            let outcome = match arg {
-                OirExpr::Lambda { params, body } => {
-                    // A callback the operator also hands the element's index: that parameter is a number.
-                    let index_at = crate::evaluator::callback_index_position(name);
-                    let shown = element_parameter(signature, index)
-                        .and_then(|at| params.get(at))
-                        .zip(args.first())
-                        .map(|(param, source)| {
-                            let mut facts = facts_of_elements(source, param);
-                            facts.retain(|fact| {
-                                !params.iter().map(String::as_str).chain(["item", "index"]).any(|other| {
-                                    other != param.as_str() && mentions_local(fact.expr(), other)
-                                })
-                            });
-                            facts
-                        })
-                        .unwrap_or_default();
-                    let dependencies = signature.lambda_child_parameters(index);
-                    let provisional = std::cell::Cell::new(signature.reads_lambda_twice(index));
-                    let run = |types: &[Option<OirType>]| {
-                        self.element_facts.replace(shown.clone());
-                        let dropped = provisional
-                            .replace(false)
-                            .then(|| self.diagnostics.borrow().len());
-                        let mut typed = types.to_vec();
-                        if let Some(at) = index_at {
-                            typed.resize(at + 1, None);
-                            typed[at] = Some(OirType::Number);
-                        }
-                        // A parameter the call typed with the empty list (a fold's accumulator started at `[]`) has
-                        // no element until the body builds one: read the body once for the list it builds, then
-                        // check it with the parameter typed as that list. The first reading's findings are dropped;
-                        // they were made without the element.
-                        let empty = |t: &Option<OirType>| t.as_ref().is_some_and(holds_empty_list);
-                        if typed.iter().any(empty) {
-                            let mark = self.diagnostics.borrow().len();
-                            let built = self
-                                .infer_lambda(
-                                    params,
-                                    body,
-                                    &typed,
-                                    index_at.is_some(),
-                                    &dependencies,
-                                )
-                                .filter(|t| !is_empty_list(t));
-                            self.diagnostics.borrow_mut().truncate(mark);
-                            if let Some(built) = built {
-                                for slot in typed.iter_mut().filter(|t| empty(t)) {
-                                    *slot = slot.as_ref().map(|held| fill_empty_lists(held, &built));
-                                }
-                            }
-                        }
-                        let result = self.infer_lambda(
-                            params,
-                            body,
-                            &typed,
-                            index_at.is_some(),
-                            &dependencies,
-                        );
-                        if let Some(mark) = dropped {
-                            self.diagnostics.borrow_mut().truncate(mark);
-                        }
-                        result
-                    };
-                    let actual = Actual {
-                        known: None,
-                        text: None,
-                        texts: None,
-                        lambda: Some(&run),
-                    };
-                    match lambda_arity_breach(signature.formal(index), params.len(), index_at) {
-                        Some(mismatch) => Err(mismatch),
-                        None => signature.bind(&mut bindings, index, &actual, Mode::Proof),
-                    }
-                }
-                OirExpr::Object { fields }
-                    if signature.formal(index).is_some_and(is_closed_shape) =>
-                {
-                    let actuals: Vec<(String, Actual<'_>)> = fields
-                        .iter()
-                        .map(|(field, value)| {
-                            let actual = Actual {
-                                known: self.known(value),
-                                text: Self::literal_text(value),
-                                texts: Self::literal_texts(value),
-                                lambda: None,
-                            };
-                            (field.clone(), actual)
-                        })
-                        .collect();
-                    signature
-                        .bind_shape_literal(&mut bindings, index, &actuals, Mode::Proof)
-                        .unwrap_or(Ok(()))
-                }
-                other => {
-                    let iterated = matches!(other, OirExpr::Array { items }
-                        if items.iter().all(|item| matches!(item, OirExpr::Object { .. })))
-                        && args.iter().skip(index + 1).any(|later| matches!(later, OirExpr::Lambda { .. }));
-                    let outer = self.iterated_literals.replace(iterated || self.iterated_literals.get());
-                    let known = self.known(other);
-                    self.iterated_literals.set(outer);
-                    if let Some(Known::Type(ty)) = &known {
-                        self.register_named_types(ty, &mut bindings);
-                    }
-                    arg_types[index] = match &known {
-                        Some(Known::Type(ty)) => Some(ty.clone()),
-                        _ => None,
-                    };
-                    integral[index] = match other {
-                        OirExpr::Number { value } => value.fract() == 0.0,
-                        _ => matches!(&known, Some(Known::Type(OirType::Integer)))
-                            || matches!(&known, Some(Known::Type(OirType::Sized { width })) if !width.is_float()),
-                    };
-                    // An optional value at a position that excludes null is refused once, by the null rule; the value it
-                    // holds is then checked against the declared type like any other.
-                    let admits_null = signature.formal(index).is_none_or(|formal| formal.admits_null());
-                    let stripped = !admits_null
-                        && !handles_missing(name)
-                        && matches!(&known, Some(Known::Type(OirType::Optional { .. })));
-                    // A failable operator's missing result is reported once, naming that operator (MissingResult); an
-                    // operator that handles a missing operand takes the optional as it is.
-                    let reported_elsewhere = !stripped
-                        || self.missing_result_source(other, arg_types[index].as_ref()).is_some();
-                    if !reported_elsewhere && signature.rejects_null(index) && !null_flagged[index] {
-                        null_flagged[index] = true;
-                        self.diagnostics.borrow_mut().push(Diagnostic {
-                            function: name.to_string(),
-                            index,
-                            mismatch: Mismatch::NullOperand {
-                                operator: name.to_string(),
-                                operand: printed_arg(args.get(index)),
-                            },
-                            expression: printed(name, args),
-                            argument: printed_arg(args.get(index)),
-                        });
-                    }
-                    let known = match known {
-                        Some(Known::Type(OirType::Optional { inner })) if stripped => Some(Known::Type(*inner)),
-                        other => other,
-                    };
-                    // A record-bound position reads a declared row (an included relation) as the row it stands for; a bare relation is the related row's id.
-                    let reads_a_record = matches!(
-                        signature.formal(index),
-                        Some(OperatorTypeRef::Tagged(OperatorTypeRefKind::Var { bound: Some(bound), .. }))
-                            if bound_reads_a_record(bound)
-                    );
-                    let known = match known {
-                        Some(Known::Type(ty @ OirType::Row { .. })) if reads_a_record => {
-                            Some(Known::Type(self.unfold_rows(ty)))
-                        }
-                        other => other,
-                    };
-                    let actual = Actual {
-                        known,
-                        text: Self::literal_text(other),
-                        texts: Self::literal_texts(other),
-                        lambda: None,
-                    };
-                    determined = recording
-                        && !stripped
-                        && !null_flagged[index]
-                        && matches!(&actual.known, Some(Known::Type(_)));
-                    signature.bind(&mut bindings, index, &actual, Mode::Proof)
-                }
-            };
-            self.present.borrow_mut().truncate(narrowed);
-            self.present_calls.borrow_mut().truncate(narrowed_calls);
-            self.refinements.borrow_mut().truncate(refined);
-            if let Some(mark) = short_circuited {
-                self.diagnostics.borrow_mut().truncate(mark);
-                continue;
-            }
-            proven_at[index] = determined && outcome.is_ok();
-            if let Err(mismatch) = outcome {
-                sound = false;
-                refuted |= !matches!(mismatch, Mismatch::Undetermined { .. });
-                self.diagnostics.borrow_mut().push(Diagnostic {
-                    function: name.to_string(),
-                    index,
-                    mismatch,
-                    expression: printed(name, args),
-                    argument: printed_arg(args.get(index)),
-                });
-            }
+            .map(|ty| self.unfold(ty))
+    }
+
+    /// Binds one argument under the facts its position is checked with, and refuses it in place.
+    fn bind_argument(
+        &self,
+        call: CallSite<'_, '_, '_>,
+        index: usize,
+        declared_node: Option<&OirType>,
+        bindings: &mut CallBindings,
+        readings: &mut ArgReadings,
+        verdict: &mut Verdict,
+    ) {
+        let CallSite { name, signature, args } = call;
+        let short_circuited = short_circuited(name, args, index).then(|| self.diagnostics.borrow().len());
+        if let Some(declared) = declared_node {
+            self.register_named_types(declared, bindings);
+            signature.bind_declared_node(bindings, index, declared.clone());
         }
-        // What the whole call decides is only asked of a call whose arguments each fit: a rejected argument is the
-        // finding, and a variable it left unbound is not a second one.
-        let finished = if sound {
-            signature.finish(&bindings, args.len())
-        } else {
-            Ok(())
+        let narrowing = self.narrow_for_argument(call, index);
+        let mut determined = false;
+        let outcome = match args[index] {
+            OirExpr::Lambda { params, body } => self.bind_lambda(call, index, params, body, bindings),
+            OirExpr::Object { fields }
+                if signature.formal(index).is_some_and(is_closed_shape) =>
+            {
+                let actuals: Vec<(String, Actual<'_>)> = fields
+                    .iter()
+                    .map(|(field, value)| {
+                        let actual = Actual {
+                            known: self.known(value),
+                            text: Self::literal_text(value),
+                            texts: Self::literal_texts(value),
+                            lambda: None,
+                        };
+                        (field.clone(), actual)
+                    })
+                    .collect();
+                signature
+                    .bind_shape_literal(bindings, index, &actuals, Mode::Proof)
+                    .unwrap_or(Ok(()))
+            }
+            other => {
+                let (bound, proven) = self.bind_value(call, index, other, bindings, readings);
+                determined = proven;
+                bound
+            }
         };
-        if let Err((index, mismatch)) = finished {
-            sound = false;
-            refuted |= !matches!(mismatch, Mismatch::Undetermined { .. });
+        self.restore_narrowing(narrowing);
+        if let Some(mark) = short_circuited {
+            self.diagnostics.borrow_mut().truncate(mark);
+            return;
+        }
+        readings.proven[index] = determined && outcome.is_ok();
+        if let Err(mismatch) = outcome {
+            verdict.sound = false;
+            verdict.refuted |= !matches!(mismatch, Mismatch::Undetermined { .. });
             self.diagnostics.borrow_mut().push(Diagnostic {
                 function: name.to_string(),
                 index,
@@ -2073,16 +2111,238 @@ impl<'c> Inferer<'c> {
                 argument: printed_arg(args.get(index)),
             });
         }
-        if recording {
-            self.record_proven(name, args, if sound { proven_at } else { vec![false; args.len()] });
+    }
+
+    /// Pushes what the call shows while the argument at `index` is read; answers the depths to restore.
+    fn narrow_for_argument(&self, call: CallSite<'_, '_, '_>, index: usize) -> NarrowedScope {
+        let CallSite { name, args, .. } = call;
+        let refined = self.refinements.borrow().len();
+        let guards = {
+            let aliases = self.fact_aliases.borrow();
+            self.through_aliases(type_guards_for(name, args, index, &aliases))
+        };
+        self.refinements.borrow_mut().extend(guards);
+        let present = self.present.borrow().len();
+        self.present
+            .borrow_mut()
+            .extend(guards_for(name, args, index));
+        let present_calls = self.present_calls.borrow().len();
+        self.present_calls.borrow_mut().extend(call_guards_for(name, args, index));
+        NarrowedScope { refined, present, present_calls }
+    }
+
+    fn restore_narrowing(&self, narrowing: NarrowedScope) {
+        self.present.borrow_mut().truncate(narrowing.present);
+        self.present_calls.borrow_mut().truncate(narrowing.present_calls);
+        self.refinements.borrow_mut().truncate(narrowing.refined);
+    }
+
+    fn bind_lambda(
+        &self,
+        call: CallSite<'_, '_, '_>,
+        index: usize,
+        params: &[String],
+        body: &OirExpr,
+        bindings: &mut CallBindings,
+    ) -> Result<(), Mismatch> {
+        let CallSite { name, signature, args } = call;
+        // A callback the operator also hands the element's index: that parameter is a number.
+        let index_at = crate::evaluator::callback_index_position(name);
+        let shown = element_parameter(signature, index)
+            .and_then(|at| params.get(at))
+            .zip(args.first())
+            .map(|(param, source)| {
+                let mut facts = facts_of_elements(source, param);
+                facts.retain(|fact| {
+                    !params.iter().map(String::as_str).chain(["item", "index"]).any(|other| {
+                        other != param.as_str() && mentions_local(fact.expr(), other)
+                    })
+                });
+                facts
+            })
+            .unwrap_or_default();
+        let dependencies = signature.lambda_child_parameters(index);
+        let provisional = std::cell::Cell::new(signature.reads_lambda_twice(index));
+        let run = |types: &[Option<OirType>]| {
+            self.element_facts.replace(shown.clone());
+            let dropped = provisional
+                .replace(false)
+                .then(|| self.diagnostics.borrow().len());
+            let mut typed = types.to_vec();
+            if let Some(at) = index_at {
+                typed.resize(at + 1, None);
+                typed[at] = Some(OirType::Number);
+            }
+            // A parameter the call typed with the empty list (a fold's accumulator started at `[]`) has
+            // no element until the body builds one: read the body once for the list it builds, then
+            // check it with the parameter typed as that list. The first reading's findings are dropped;
+            // they were made without the element.
+            let empty = |t: &Option<OirType>| t.as_ref().is_some_and(holds_empty_list);
+            if typed.iter().any(empty) {
+                let mark = self.diagnostics.borrow().len();
+                let built = self
+                    .infer_lambda(
+                        params,
+                        body,
+                        &typed,
+                        index_at.is_some(),
+                        &dependencies,
+                    )
+                    .filter(|t| !is_empty_list(t));
+                self.diagnostics.borrow_mut().truncate(mark);
+                if let Some(built) = built {
+                    for slot in typed.iter_mut().filter(|t| empty(t)) {
+                        *slot = slot.as_ref().map(|held| fill_empty_lists(held, &built));
+                    }
+                }
+            }
+            let result = self.infer_lambda(
+                params,
+                body,
+                &typed,
+                index_at.is_some(),
+                &dependencies,
+            );
+            if let Some(mark) = dropped {
+                self.diagnostics.borrow_mut().truncate(mark);
+            }
+            result
+        };
+        let actual = Actual {
+            known: None,
+            text: None,
+            texts: None,
+            lambda: Some(&run),
+        };
+        match lambda_arity_breach(signature.formal(index), params.len(), index_at) {
+            Some(mismatch) => Err(mismatch),
+            None => signature.bind(bindings, index, &actual, Mode::Proof),
         }
-        // A null operand is traced at the type its position requires, for readers that write a typed null.
+    }
+
+    /// Binds an argument that is a value; answers the binding and whether it proves the position when it holds.
+    fn bind_value(
+        &self,
+        call: CallSite<'_, '_, '_>,
+        index: usize,
+        other: &OirExpr,
+        bindings: &mut CallBindings,
+        readings: &mut ArgReadings,
+    ) -> (Result<(), Mismatch>, bool) {
+        let CallSite { name, signature, args } = call;
+        let ArgReadings { recording, null_flagged, integral, types: arg_types, .. } = readings;
+        let iterated = matches!(other, OirExpr::Array { items }
+            if items.iter().all(|item| matches!(item, OirExpr::Object { .. })))
+            && args.iter().skip(index + 1).any(|later| matches!(later, OirExpr::Lambda { .. }));
+        let outer = self.iterated_literals.replace(iterated || self.iterated_literals.get());
+        let known = self.known(other);
+        self.iterated_literals.set(outer);
+        if let Some(Known::Type(ty)) = &known {
+            self.register_named_types(ty, bindings);
+        }
+        arg_types[index] = match &known {
+            Some(Known::Type(ty)) => Some(ty.clone()),
+            _ => None,
+        };
+        integral[index] = match other {
+            OirExpr::Number { value } => value.fract() == 0.0,
+            _ => matches!(&known, Some(Known::Type(OirType::Integer)))
+                || matches!(&known, Some(Known::Type(OirType::Sized { width })) if !width.is_float()),
+        };
+        // An optional value at a position that excludes null is refused once, by the null rule; the value it
+        // holds is then checked against the declared type like any other.
+        let admits_null = signature.formal(index).is_none_or(|formal| formal.admits_null());
+        let stripped = !admits_null
+            && !handles_missing(name)
+            && matches!(&known, Some(Known::Type(OirType::Optional { .. })));
+        // A failable operator's missing result is reported once, naming that operator (MissingResult); an
+        // operator that handles a missing operand takes the optional as it is.
+        let reported_elsewhere = !stripped
+            || self.missing_result_source(other, arg_types[index].as_ref()).is_some();
+        if !reported_elsewhere && signature.rejects_null(index) && !null_flagged[index] {
+            null_flagged[index] = true;
+            self.diagnostics.borrow_mut().push(Diagnostic {
+                function: name.to_string(),
+                index,
+                mismatch: Mismatch::NullOperand {
+                    operator: name.to_string(),
+                    operand: printed_arg(args.get(index)),
+                },
+                expression: printed(name, args),
+                argument: printed_arg(args.get(index)),
+            });
+        }
+        let known = match known {
+            Some(Known::Type(OirType::Optional { inner })) if stripped => Some(Known::Type(*inner)),
+            other => other,
+        };
+        // A record-bound position reads a declared row (an included relation) as the row it stands for; a bare relation is the related row's id.
+        let reads_a_record = matches!(
+            signature.formal(index),
+            Some(OperatorTypeRef::Tagged(OperatorTypeRefKind::Var { bound: Some(bound), .. }))
+                if bound_reads_a_record(bound)
+        );
+        let known = match known {
+            Some(Known::Type(ty @ OirType::Row { .. })) if reads_a_record => {
+                Some(Known::Type(self.unfold_rows(ty)))
+            }
+            other => other,
+        };
+        let actual = Actual {
+            known,
+            text: Self::literal_text(other),
+            texts: Self::literal_texts(other),
+            lambda: None,
+        };
+        let determined = *recording
+            && !stripped
+            && !null_flagged[index]
+            && matches!(&actual.known, Some(Known::Type(_)));
+        (signature.bind(bindings, index, &actual, Mode::Proof), determined)
+    }
+
+    /// Asks what only the whole call decides, then records which positions were proven.
+    fn finish_call(
+        &self,
+        call: CallSite<'_, '_, '_>,
+        bindings: &CallBindings,
+        readings: &mut ArgReadings,
+        verdict: &mut Verdict,
+    ) {
+        let CallSite { name, signature, args } = call;
+        // What the whole call decides is only asked of a call whose arguments each fit: a rejected argument is the
+        // finding, and a variable it left unbound is not a second one.
+        let finished = if verdict.sound {
+            signature.finish(bindings, args.len())
+        } else {
+            Ok(())
+        };
+        if let Err((index, mismatch)) = finished {
+            verdict.sound = false;
+            verdict.refuted |= !matches!(mismatch, Mismatch::Undetermined { .. });
+            self.diagnostics.borrow_mut().push(Diagnostic {
+                function: name.to_string(),
+                index,
+                mismatch,
+                expression: printed(name, args),
+                argument: printed_arg(args.get(index)),
+            });
+        }
+        if readings.recording {
+            let proven_at = std::mem::take(&mut readings.proven);
+            self.record_proven(name, args, if verdict.sound { proven_at } else { vec![false; args.len()] });
+        }
+    }
+
+    /// A null operand is traced at the type its position requires, for readers that write a typed null.
+    fn trace_null_operands(&self, call: CallSite<'_, '_, '_>, bindings: &CallBindings) {
+        let CallSite { signature, args, .. } = call;
         if let Some(trace) = self.trace.borrow_mut().as_mut() {
             for (index, arg) in args.iter().enumerate() {
                 if !matches!(arg, OirExpr::Null) {
                     continue;
                 }
-                if let Some(ty) = signature.formal_type(index, &bindings).filter(|ty| !orbital_core_base::signature::is_absent_slot(ty)) {
+                if let Some(ty) = signature.formal_type(index, bindings).filter(|ty| !orbital_core_base::signature::is_absent_slot(ty)) {
                     let ty = match ty {
                         OirType::Optional { .. } => ty,
                         other => OirType::optional(other),
@@ -2091,19 +2351,12 @@ impl<'c> Inferer<'c> {
                 }
             }
         }
-        if matches!(name_fn, "=" | "!=") {
-            self.null_comparison(name_fn, args, &arg_types);
-        }
-        if matches!(name_fn, "=" | "==" | "!=") {
-            self.disjoint_comparison(name_fn, args, &arg_types);
-        }
-        self.void
-            .set(sound && (signature.returns_void() || signature.result_is_void(&bindings)));
-        if refuted {
-            return None;
-        }
-        // A key read from a `field R T` knob names a field of the declared value type, when the record read is an `R`;
-        // the row may lack it.
+    }
+
+    /// A key read from a `field R T` knob names a field of the declared value type, when the record read is an `R`;
+    /// the row may lack it. `Some` is the call's answer.
+    fn projected_field(&self, call: CallSite<'_, '_, '_>, arg_types: &[Option<OirType>]) -> Option<Option<OirType>> {
+        let CallSite { signature, args, .. } = call;
         if let Some(projection) = signature.field_projection() {
             let key = args.get(projection.key_arg).copied();
             // A nullable key reads nothing when it is null, unless a presence check on the way in shows it set.
@@ -2127,7 +2380,7 @@ impl<'c> Inferer<'c> {
             ) = (key, key_type.as_ref(), arg_types.get(projection.source_arg))
             {
                 if Self::literal_text(key).is_none() && !self.is_record(source, record) {
-                    return None;
+                    return Some(None);
                 }
                 if Self::literal_text(key).is_none() {
                     let defaulted = !key_may_be_null
@@ -2136,14 +2389,19 @@ impl<'c> Inferer<'c> {
                             .and_then(|index| args.get(index))
                             .is_some_and(|default| !matches!(default, OirExpr::Null));
                     let read = (**value).clone();
-                    return Some(self.unfold(if defaulted {
+                    return Some(Some(self.unfold(if defaulted {
                         read
                     } else {
                         OirType::optional(read)
-                    }));
+                    })));
                 }
             }
         }
+        None
+    }
+
+    fn report_missing_operands(&self, call: CallSite<'_, '_, '_>, arg_types: &[Option<OirType>]) {
+        let CallSite { name: name_fn, args, .. } = call;
         if !handles_missing(name_fn) {
             for (index, arg) in args.iter().enumerate() {
                 if let Some(source) = self.missing_result_source(arg, arg_types.get(index).and_then(Option::as_ref)) {
@@ -2180,6 +2438,16 @@ impl<'c> Inferer<'c> {
                 });
             }
         }
+    }
+
+    /// The results an operator's declared semantics read off the operands themselves. `Some` is the call's answer.
+    fn semantic_result(
+        &self,
+        call: CallSite<'_, '_, '_>,
+        bindings: &CallBindings,
+        arg_types: &[Option<OirType>],
+    ) -> Option<Option<OirType>> {
+        let CallSite { name: name_fn, signature, args } = call;
         if signature.semantics() == Some("coalesce") {
             if let Some(last) = arg_types.last() {
                 // A list or record literal is never null, though an empty one is typed by the optional it falls back from.
@@ -2190,11 +2458,13 @@ impl<'c> Inferer<'c> {
                 let present_fallback = literal_fallback
                     || last.as_ref().is_some_and(|t| !matches!(self.unfold(t.clone()), OirType::Optional { .. }));
                 if present_fallback {
-                    let result = signature.result_with_options(&bindings, |_, _| None)?;
-                    return Some(self.unfold(match result {
+                    let Some(result) = signature.result_with_options(bindings, |_, _| None) else {
+                        return Some(None);
+                    };
+                    return Some(Some(self.unfold(match result {
                         OirType::Optional { inner } => *inner,
                         other => other,
-                    }));
+                    })));
                 }
             }
         }
@@ -2206,7 +2476,7 @@ impl<'c> Inferer<'c> {
                     .then(|| items.get(*value as usize))
                     .flatten()
                 {
-                    return Some(self.unfold(item.clone()));
+                    return Some(Some(self.unfold(item.clone())));
                 }
             }
         }
@@ -2226,23 +2496,37 @@ impl<'c> Inferer<'c> {
                                 out
                             })
                             .collect();
-                        return Some(OirType::Struct { fields: filled.into(), additional });
+                        return Some(Some(OirType::Struct { fields: filled.into(), additional }));
                     }
                 }
             }
         }
         if signature.semantics() == Some("applied-operator<0,1>") {
             // The result is the named operator's over the list's elements; a name or list that is not a literal is undetermined.
-            let name = args.first().and_then(|arg| Self::literal_text(arg))?;
-            let operands = match args.get(1)? {
-                OirExpr::Array { items } => items.iter().collect::<Vec<_>>(),
-                OirExpr::Call { function, args } if function == "list" => args.iter().collect(),
-                _ => return None,
+            let Some(name) = args.first().and_then(|arg| Self::literal_text(arg)) else {
+                return Some(None);
             };
-            return self.call(&name, &operands);
+            let operands = match args.get(1) {
+                Some(OirExpr::Array { items }) => items.iter().collect::<Vec<_>>(),
+                Some(OirExpr::Call { function, args }) if function == "list" => args.iter().collect(),
+                _ => return Some(None),
+            };
+            return Some(self.call(&name, &operands));
         }
+        None
+    }
+
+    /// The signature's return under the call's bindings, as this call narrows it.
+    fn signature_result(
+        &self,
+        call: CallSite<'_, '_, '_>,
+        bindings: &CallBindings,
+        arg_types: &[Option<OirType>],
+        integral: &[bool],
+    ) -> Option<OirType> {
+        let CallSite { name: name_fn, signature, args } = call;
         let result =
-            signature.result_with_options(&bindings, |index, field| match args.get(index) {
+            signature.result_with_options(bindings, |index, field| match args.get(index) {
                 None => Some(false),
                 Some(OirExpr::Object { fields }) => match fields
                     .iter()
@@ -2256,15 +2540,15 @@ impl<'c> Inferer<'c> {
                 _ => None,
             })?;
         let result = match result {
-            OirType::Optional { inner } if self.narrowing_is_proved(signature, args, &arg_types) => *inner,
+            OirType::Optional { inner } if self.narrowing_is_proved(signature, args, arg_types) => *inner,
             other => other,
         };
         // A failable operator's result is optional unless this call cannot fail (owner ruling 2026-10-25).
         let result = match result {
             OirType::Optional { inner }
-                if self.failable_call_cannot_fail(name_fn, args, &arg_types) || self.call_shown_present(name_fn, args) =>
+                if self.failable_call_cannot_fail(name_fn, args, arg_types) || self.call_shown_present(name_fn, args) =>
             {
-                signature.result_without_null(&bindings).unwrap_or(*inner)
+                signature.result_without_null(bindings).unwrap_or(*inner)
             }
             other => other,
         };
@@ -2850,7 +3134,7 @@ fn present_calls(expr: &OirExpr, truth: bool) -> Vec<CallFact> {
             Some(floor) if floor > 0.0 || (floor == 0.0 && !inclusive) => {
                 signed(value, Sign::Positive).into_iter().chain(ends_present(value)).collect()
             }
-            Some(floor) if floor == 0.0 => signed(value, Sign::NonNegative).into_iter().collect(),
+            Some(0.0) => signed(value, Sign::NonNegative).into_iter().collect(),
             _ => Vec::new(),
         }
     };
@@ -3036,9 +3320,9 @@ fn write_out(expr: &OirExpr, inits: &[(String, OirExpr)]) -> OirExpr {
             OirExpr::Call { function: function.clone(), args: args.iter().map(each).collect() }
         }
         OirExpr::BinaryOp { op, left, right } => {
-            OirExpr::BinaryOp { op: op.clone(), left: orbital_core_base::value::Shared::new(each(left)), right: orbital_core_base::value::Shared::new(each(right)) }
+            OirExpr::BinaryOp { op: *op, left: orbital_core_base::value::Shared::new(each(left)), right: orbital_core_base::value::Shared::new(each(right)) }
         }
-        OirExpr::UnaryOp { op, operand } => OirExpr::UnaryOp { op: op.clone(), operand: orbital_core_base::value::Shared::new(each(operand)) },
+        OirExpr::UnaryOp { op, operand } => OirExpr::UnaryOp { op: *op, operand: orbital_core_base::value::Shared::new(each(operand)) },
         OirExpr::Conditional { condition, then_branch, else_branch } => OirExpr::Conditional {
             condition: orbital_core_base::value::Shared::new(each(condition)),
             then_branch: orbital_core_base::value::Shared::new(each(then_branch)),
@@ -3523,6 +3807,17 @@ fn keys_join(expr: &OirExpr, result: Option<OirType>) -> Option<OirType> {
     }
 }
 
+/// Whether `expr` written in this slot is already what the slot declares.
+fn written_as_declared(expr: &OirExpr, expected: &OirType) -> bool {
+    match (expr, expected) {
+        // A lambda written where an expression is declared (`when : SExpr`) is that expression.
+        (OirExpr::Lambda { .. }, OirType::SExpr) => true,
+        // A key the lowering qualified is a `MessageKey`: a knob's key reaches the checker as the literal it holds.
+        (OirExpr::String { value }, OirType::MessageKey) => orbital_core_base::messages::is_qualified_key(value),
+        _ => false,
+    }
+}
+
 /// The condition and branches of an `if`, however it was lowered.
 fn conditional_parts(expr: &OirExpr) -> Option<(&OirExpr, &OirExpr, &OirExpr)> {
     match expr {
@@ -3838,12 +4133,13 @@ impl TypeCtx for NoBindingCtx {
 /// `math/cos`) produce a warning. One warning string per offending guard, each naming the trait + guard site.
 pub fn collect_guard_type_warnings(module: &OirModule) -> Vec<String> {
     fn check_guard(guard: &OirExpr, trait_name: &str, site: &str, out: &mut Vec<String>) {
-        match infer_oir_expr_type(guard, &NoBindingCtx) {
-            Some(OirType::Number | OirType::Integer | OirType::Instant | OirType::String | OirType::Array { .. }) => out.push(format!(
+        if let Some(OirType::Number | OirType::Integer | OirType::Instant | OirType::String | OirType::Array { .. }) =
+            infer_oir_expr_type(guard, &NoBindingCtx)
+        {
+            out.push(format!(
                 "{trait_name}: {site} guard does not return boolean \
                  (resolves to a non-boolean type) — it will run with JS truthiness coercion"
-            )),
-            _ => {}
+            ));
         }
     }
 
@@ -3972,6 +4268,31 @@ mod tests {
                 },
             ],
         )
+    }
+
+    fn render_ui_prop(prop: orbital_core_base::ir::OirValue) -> OirExpr {
+        let mut pattern = orbital_core_base::ir::OirPattern::new("typography");
+        pattern.config.insert("content".to_string(), prop);
+        OirExpr::Effect {
+            effect: orbital_core_base::value::Shared::new(orbital_core_base::ir::OirEffect::RenderUi { slot: "main".to_string(), pattern }),
+        }
+    }
+
+    #[test]
+    fn a_pattern_call_that_cannot_lower_is_reported() {
+        use orbital_core_base::ir::OirValue;
+        let prop = OirValue::Array(vec![OirValue::from("array/len")]);
+        let found = check_oir_expr(&render_ui_prop(prop), &NoCtx);
+        assert_eq!(found.len(), 1);
+        assert!(matches!(found[0].mismatch, Mismatch::Undetermined { .. }));
+        assert_eq!(found[0].function, "array/len");
+    }
+
+    #[test]
+    fn a_well_formed_pattern_call_reports_nothing() {
+        use orbital_core_base::ir::OirValue;
+        let prop = OirValue::Array(vec![OirValue::from("str/concat"), OirValue::from("a"), OirValue::from("b")]);
+        assert!(check_oir_expr(&render_ui_prop(prop), &NoCtx).is_empty());
     }
 
     #[test]

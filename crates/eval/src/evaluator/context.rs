@@ -53,7 +53,9 @@ impl std::fmt::Debug for EntropySource {
 /// operands and a closure that runs it on 32 bytes of fresh entropy. The kernel runs the closure with entropy it draws
 /// itself and records only the answer; a replay answers from the record without running the closure.
 #[derive(Clone)]
-pub struct SealedOutputs(Arc<dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync>);
+pub struct SealedOutputs(Arc<SealedSource>);
+
+type SealedSource = dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync;
 
 impl SealedOutputs {
     pub fn new(
@@ -327,6 +329,13 @@ impl std::ops::DerefMut for BindingContext {
     }
 }
 
+orbital_core_base::kernel_local! {
+    static NO_MESSAGES: Arc<HashMap<String, String>> = Arc::default();
+    static NO_CATALOGS: Arc<HashMap<String, Arc<HashMap<String, String>>>> = Arc::default();
+    static NO_ENTITY_DEFINITIONS: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>> = Arc::default();
+    static NO_FOLD_DEFINITIONS: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>> = Arc::default();
+}
+
 /// Every `@` binding unset: the value bindings share one `Null` instead of allocating one each, so a step's context costs
 /// only what it sets.
 impl Default for BindingContext {
@@ -343,30 +352,10 @@ impl Default for BindingContext {
                 pages: null(),
                 now: None,
                 locale: null(),
-                messages: {
-                    orbital_core_base::kernel_local! {
-                        static EMPTY: Arc<HashMap<String, String>> = Arc::default();
-                    }
-                    EMPTY.with(Arc::clone)
-                },
-                catalogs: {
-                    orbital_core_base::kernel_local! {
-                        static EMPTY: Arc<HashMap<String, Arc<HashMap<String, String>>>> = Arc::default();
-                    }
-                    EMPTY.with(Arc::clone)
-                },
-                entity_definitions: {
-                    orbital_core_base::kernel_local! {
-                        static EMPTY: Arc<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>> = Arc::default();
-                    }
-                    EMPTY.with(Arc::clone)
-                },
-                fold_definitions: {
-                    orbital_core_base::kernel_local! {
-                        static EMPTY: Arc<HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>> = Arc::default();
-                    }
-                    EMPTY.with(Arc::clone)
-                },
+                messages: NO_MESSAGES.with(Arc::clone),
+                catalogs: NO_CATALOGS.with(Arc::clone),
+                entity_definitions: NO_ENTITY_DEFINITIONS.with(Arc::clone),
+                fold_definitions: NO_FOLD_DEFINITIONS.with(Arc::clone),
                 event: null(),
                 prev_events: Default::default(),
                 prev_states: Default::default(),
@@ -686,9 +675,7 @@ impl BindingContext {
 
     /// Create a context with entity data
     pub fn with_entity(entity: Value) -> Self {
-        let mut ctx = Self::default();
-        ctx.entity = SharedEntity::whole(entity);
-        ctx
+        Self { entity: SharedEntity::whole(entity), ..Self::default() }
     }
 
     /// Set the entity value
@@ -806,14 +793,6 @@ impl BindingContext {
             None => value,
         };
         self.set_local(name, value)
-    }
-
-    /// Bind a local to a value another binding already holds, without copying it.
-    pub fn set_local_shared(&mut self, name: impl Into<LocalName>, value: Arc<Value>) -> &mut Self {
-        let name = name.into();
-        self.drop_linear(name.as_str());
-        self.own_frame().put(name, Some(Arc::unwrap_or_clone(value)));
-        self
     }
 
     /// Remove a local binding
@@ -1007,9 +986,6 @@ impl BindingContext {
     /// Bind `name` to `value` for a single read: the read takes it. Only for a local the scope reads once
     /// and never rebinds (the caller checks); a local of the same name in an inner scope still wins.
     pub fn set_linear_local(&mut self, name: &str, value: Value) -> &mut Self {
-        if self.locals.get(name).is_some() {
-            self.own_frame().put(name.into(), None);
-        }
         self.set_counted_local(name, value, 1)
     }
 

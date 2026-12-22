@@ -38,42 +38,15 @@ pub struct SchedGrant {
     pub kinds: Vec<SchedKind>,
 }
 
-/// What a `sched` grant's target names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SchedTarget {
-    Introspect,
-    Queue,
-}
-
-impl SchedTarget {
-    /// The `.lolo` / `.orb` spelling.
-    pub fn name(self) -> &'static str {
-        match self {
-            SchedTarget::Introspect => "introspect",
-            SchedTarget::Queue => "queue",
-        }
-    }
-}
-
-impl SchedKind {
-    /// The one target that lists this kind.
-    pub fn target(self) -> SchedTarget {
-        match self {
-            SchedKind::Read => SchedTarget::Introspect,
-            SchedKind::Push | SchedKind::Take | SchedKind::Run | SchedKind::Steal | SchedKind::Park | SchedKind::Unpark => SchedTarget::Queue,
-        }
-    }
-}
-
-/// The capability a `sched` grant target names; `None` for any target but `introspect` and `queue`.
-pub fn sched_target(target: &str) -> Option<SchedTarget> {
-    [SchedTarget::Introspect, SchedTarget::Queue].into_iter().find(|known| known.name() == target)
-}
+grant_family!("sched", SchedGrant, SchedKind, SchedTarget, sched_target {
+    Introspect => "introspect" [Read],
+    Queue => "queue" [Push, Take, Run, Steal, Park, Unpark],
+});
 
 impl OsGrants {
     /// Whether a grant on the target `kind` belongs to lists `kind`.
     pub fn sched_allows(&self, kind: SchedKind) -> bool {
-        self.sched.iter().any(|g| g.kinds.contains(&kind) && sched_target(&g.target) == Some(kind.target()))
+        SchedGrant::allows(&self.sched, kind)
     }
 }
 

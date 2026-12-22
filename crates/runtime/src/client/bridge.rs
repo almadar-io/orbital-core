@@ -299,7 +299,7 @@ pub mod plans {
     use crate::effects::response::EventRequest;
 
     fn read<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result<T, String> {
-        serde_json::from_str(json).map_err(|e| format!("{what}: {e}"))
+        orbital_core_base::json_value::from_json_str(json).map_err(|e| format!("{what}: {e}"))
     }
 
     /// The topology a host's `/register` answer (JSON) declares.

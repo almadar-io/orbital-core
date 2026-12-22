@@ -1,8 +1,6 @@
 // EXEC-IDENTITY-1, -3, -4 on the embedded server: `identity/sign-in` binds a sealed Verified to the session, `@user` is
 // then the program's `[identity]` row of its subject, `identity/sign-out` returns the session to the anonymous viewer, and
 // a session that never signed in is the anonymous viewer (no host or request supplies a viewer).
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -552,8 +550,9 @@ fn held_identity_schema() -> OrbitalSchema {
 
 struct Counted {
     kernel: std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>,
-    rows: orbital_core_runtime::entity_source::InMemoryEntityCache,
-    reads: std::sync::atomic::AtomicUsize,
+    rows: std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _sink: std::sync::Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>,
 }
 
 impl Counted {
@@ -565,27 +564,31 @@ impl Counted {
             orbital_core_runtime::config::KernelConfig::default(),
         );
         kernel.register_schema(held_identity_schema()).unwrap();
-        let rows = orbital_core_runtime::entity_source::InMemoryEntityCache::new();
+        let rows = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
         rows.create("Person", &from_json_value(&person("user-1", "admin")).unwrap()).unwrap();
-        Counted { kernel, rows, reads: Default::default() }
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = crate::support::hosted(&kernel, {
+            let rows = std::sync::Arc::clone(&rows);
+            let reads = std::sync::Arc::clone(&reads);
+            std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| {
+                if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Person") {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                orbital_core_runtime::resumable::BlockingHost { source: &*rows, service: None, substrate: None }.answer(request)
+            }))
+        });
+        Counted { kernel, rows, reads, _sink: sink }
     }
 
     fn run(&self, session: Option<&str>, event: &str, payload: serde_json::Value) {
         let target = if event.starts_with("LOOK") { "Probe" } else { "Gate" };
-        let progress = self.kernel.host_turn(session).start_dispatch(target, None, event, from_json_value(&payload).unwrap(), None, None).unwrap();
-        orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
-            if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Person") {
-                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            orbital_core_runtime::resumable::BlockingHost { source: &self.rows, service: None, substrate: None }.answer(request)
-        })
-        .unwrap();
+        crate::support::door::run(&self.kernel.host_turn(session), target, None, event, from_json_value(&payload).unwrap()).unwrap();
     }
 
     fn tick(&self, session: Option<&str>) {
         let progress = self.kernel.host_turn(session).start_dispatch_tick("Probe", None, "beat").unwrap();
         orbital_core_runtime::resumable::drive_blocking(&self.kernel, progress, &|request| {
-            orbital_core_runtime::resumable::BlockingHost { source: &self.rows, service: None, substrate: None }.answer(request)
+            orbital_core_runtime::resumable::BlockingHost { source: &*self.rows, service: None, substrate: None }.answer(request)
         })
         .unwrap();
     }
@@ -722,12 +725,12 @@ fn boot_signer() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> 
 fn ask_in(kernel: &orbital_core_runtime::kernel::RuntimeKernel, from: &str, event: &str, session: &str) {
     let turn = kernel.host_turn(Some(from));
     let payload: Value = from_json_value(&json!({ "token": crate::support::identity::token("ada", json!({})), "session": session })).unwrap();
-    turn.dispatch("Viewer", None, event, payload).unwrap();
+    crate::support::door::run(&turn, "Viewer", None, event, payload).unwrap();
 }
 
 fn who(kernel: &orbital_core_runtime::kernel::RuntimeKernel, session: Option<&str>) -> serde_json::Value {
     let turn = kernel.host_turn(session);
-    turn.dispatch("Viewer", None, "WHO", Value::Null).unwrap();
+    crate::support::door::run(&turn, "Viewer", None, "WHO", Value::Null).unwrap();
     serde_json::to_value(&turn.snapshot_trait("Viewer", None).entity).unwrap()["who"].clone()
 }
 
@@ -1028,11 +1031,11 @@ fn a_program_session_ticks_fetch_follow_up_stamps_a_server_field_on_a_row_only_i
 #[test]
 fn control_a_viewers_step_cannot_stamp_the_server_field() {
     let (kernel, rows) = sweep_kernel();
-    let progress = kernel.host_turn(Some("tab-a")).start_dispatch("Sweep", None, "STAMP", Value::Null, None, None).unwrap();
-    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-        orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
-    })
-    .unwrap();
+    let _sink = crate::support::hosted(&kernel, {
+        let rows = std::sync::Arc::clone(&rows);
+        std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)))
+    });
+    crate::support::door::run(&kernel.host_turn(Some("tab-a")), "Sweep", None, "STAMP", Value::Null).unwrap();
     assert_eq!(marked(&rows), Value::string(""), "a viewer's write of a server field is refused");
 }
 
@@ -1069,10 +1072,10 @@ fn a_program_steps_server_stamp_is_admitted_when_the_kernel_recomputes_a_stale_d
 #[test]
 fn control_a_viewers_server_stamp_stays_refused_when_a_derived_field_is_recomputed() {
     let (kernel, rows) = derived_sweep_kernel();
-    let progress = kernel.host_turn(Some("tab-a")).start_dispatch("Sweep", None, "STAMP", Value::Null, None, None).unwrap();
-    orbital_core_runtime::resumable::drive_blocking(&kernel, progress, &|request| {
-        orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
-    })
-    .unwrap();
+    let _sink = crate::support::hosted(&kernel, {
+        let rows = std::sync::Arc::clone(&rows);
+        std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)))
+    });
+    crate::support::door::run(&kernel.host_turn(Some("tab-a")), "Sweep", None, "STAMP", Value::Null).unwrap();
     assert_eq!(marked(&rows), Value::string(""), "a viewer still may not write a server field");
 }

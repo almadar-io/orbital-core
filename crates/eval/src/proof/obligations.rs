@@ -148,8 +148,7 @@ pub fn propositions(schema: &OrbitalSchema) -> Vec<Proposition> {
         if orbital.is_spec() {
             continue;
         }
-        for e in std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten())
-        {
+        for e in orbital.entity_refs() {
             if let EntityRef::Inline(def) = e {
                 for expr in def.invariants.iter().flatten() {
                     add(Proposition::Row {

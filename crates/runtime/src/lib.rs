@@ -8,9 +8,18 @@
 //! Directories under `src/` are organizational only — every module stays at the crate root
 //! (flat public paths) via its `#[path]`. See `README.md`.
 #![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(test, recursion_limit = "256")]
 
 #[cfg(not(feature = "std"))]
 extern crate orbital_core_std as std;
+
+#[cfg(test)]
+extern crate self as orbital_core_runtime;
+#[cfg(test)]
+mod step_tests;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 // kernel — the one dispatch loop, worklist and step machinery
 #[path = "kernel/config.rs"]
@@ -79,7 +88,6 @@ pub mod row_query;
 pub mod sidecar_store;
 #[path = "stores/store_driver.rs"]
 pub mod store_driver;
-#[cfg(feature = "std")]
 
 // drivers — the sans-I/O step machines stores speak over
 #[path = "drivers/driver.rs"]

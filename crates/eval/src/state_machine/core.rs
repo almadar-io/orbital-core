@@ -250,7 +250,6 @@ impl StateMachineCore {
             .states
             .iter()
             .find(|s| s.is_initial == Some(true))
-            .or_else(|| state_machine.states.first())
             .map(|s| s.name.as_str())
     }
 
@@ -575,6 +574,24 @@ mod tests {
         let sm = create_test_state_machine();
         let initial = StateMachineCore::get_initial_state(&sm);
         assert_eq!(initial, Some("browsing"));
+    }
+
+    #[test]
+    fn a_machine_that_marks_no_initial_state_answers_none_not_its_first_state() {
+        let mut sm = create_test_state_machine();
+        for state in &mut sm.states {
+            state.is_initial = None;
+        }
+        assert_eq!(StateMachineCore::get_initial_state(&sm), None);
+    }
+
+    #[test]
+    fn control_the_marked_state_is_answered_wherever_it_is_declared() {
+        let mut sm = create_test_state_machine();
+        for state in &mut sm.states {
+            state.is_initial = Some(state.name.as_str() == "registering");
+        }
+        assert_eq!(StateMachineCore::get_initial_state(&sm), Some("registering"));
     }
 
     #[test]

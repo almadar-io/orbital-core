@@ -4909,7 +4909,7 @@ fn a_config_env_value_resolves_from_the_hosts_env_and_an_unset_name_refuses_the_
     assert_eq!(host.config.as_ref().unwrap()["dir"].default.as_ref().and_then(|v| v.as_str()), Some("/data"));
     match kernel_with(&[]).register_schema(program()) {
         Err(KernelError::ConfigEnv(finding)) => {
-            assert_eq!((finding.code, finding.knob.as_str(), finding.variable.as_str()), ("ORB_CONFIG_ENV_UNSET", "dir", "S3_DATA_DIR"));
+            assert_eq!((finding.code.as_str(), finding.knob.as_str(), finding.variable.as_str()), ("ORB_CONFIG_ENV_UNSET", "dir", "S3_DATA_DIR"));
         }
         other => panic!("expected the unset refusal, got {other:?}"),
     }

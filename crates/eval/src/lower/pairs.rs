@@ -1,6 +1,11 @@
-use orbital_core_base::ir::effects::OirEffect;
+use orbital_core_base::ir::effects::{OirEffect, OirFetch};
 use orbital_core_base::ir::expr::{OirBinaryOp, OirExpr};
 use orbital_core_base::schema::sexpr::SExpression;
+
+use super::options::{
+    call_service_layout, fetch_layout, fetch_positional, option_field, persist_layout, watch_layout, FetchArgs,
+    NAVIGATE_OPTIONS_AT, NAVIGATE_PARAMS_AT, PROMPT_OPTIONS_AT, SUBJECT_OPTIONS_AT,
+};
 
 type Pair<'a> = (&'a SExpression, &'a OirExpr);
 
@@ -154,66 +159,114 @@ fn effect_pairs<'a>(source: &'a SExpression, effect: &'a OirEffect) -> Vec<Pair<
     };
     let mut out = Vec::new();
     match effect {
-        OirEffect::Set { value, .. } => push(&mut out, args.get(1), value),
+        OirEffect::Set { .. }
+        | OirEffect::SetDynamic { .. }
+        | OirEffect::Emit { .. }
+        | OirEffect::Fetch { .. }
+        | OirEffect::Persist { .. }
+        | OirEffect::PersistBatch { .. } => data_pairs(&mut out, args, effect),
+        OirEffect::Navigate { .. } | OirEffect::Log { .. } | OirEffect::Custom { .. } => {
+            app_pairs(&mut out, args, effect)
+        }
+        OirEffect::CallService { .. }
+        | OirEffect::CancelCall { .. }
+        | OirEffect::RandomBytes { .. }
+        | OirEffect::Os { .. }
+        | OirEffect::CredentialStatus { .. }
+        | OirEffect::CredentialForget { .. }
+        | OirEffect::CredentialConnect { .. }
+        | OirEffect::AccessCheck { .. }
+        | OirEffect::CredentialAdmin { .. } => host_pairs(&mut out, args, effect),
+        OirEffect::OsWatchFiles { .. }
+        | OirEffect::OsWatchProcess { .. }
+        | OirEffect::OsWatchPort { .. }
+        | OirEffect::OsWatchCron { .. }
+        | OirEffect::OsWatchSignal { .. }
+        | OirEffect::OsWatchEnv { .. } => watch_pairs(&mut out, args, effect),
+        OirEffect::BrowserOpenFilePicker { .. }
+        | OirEffect::BrowserGeolocationCurrent { .. }
+        | OirEffect::BrowserClipboardWrite { .. }
+        | OirEffect::BrowserPageFacts { .. }
+        | OirEffect::BrowserPrompt { .. }
+        | OirEffect::BrowserEmbed { .. }
+        | OirEffect::BrowserTab { .. }
+        | OirEffect::BrowserCameraCapture { .. }
+        | OirEffect::BrowserScanCode { .. } => browser_pairs(&mut out, args, effect),
+        OirEffect::NavigateBack
+        | OirEffect::RenderUi { .. }
+        | OirEffect::Spawn { .. }
+        | OirEffect::Despawn { .. }
+        | OirEffect::BrowserClipboardRead { .. }
+        | OirEffect::BrowserPushSubscribe { .. } => {}
+    }
+    out
+}
+
+fn data_pairs<'a>(out: &mut Vec<Pair<'a>>, args: &'a [SExpression], effect: &'a OirEffect) {
+    match effect {
+        OirEffect::Set { value, .. } => push(out, args.get(1), value),
         OirEffect::SetDynamic { target, value, .. } => {
-            push(&mut out, args.first(), target);
-            push(&mut out, args.get(1), value);
+            push(out, args.first(), target);
+            push(out, args.get(1), value);
         }
-        OirEffect::Emit { payload: Some(payload), .. } => push(&mut out, args.get(1), payload),
-        OirEffect::Emit { payload: None, .. } => {}
-        OirEffect::Fetch { id, filter, order_by, offset, limit, nearest, .. } => match args.get(1) {
-            Some(options @ SExpression::Object(_)) => {
-                push_opt(&mut out, field(Some(options), "id"), id);
-                push_opt(&mut out, field(Some(options), "filter"), filter);
-                push_opt(&mut out, field(Some(options), "orderBy"), order_by);
-                push_opt(&mut out, field(Some(options), "offset"), offset);
-                push_opt(&mut out, field(Some(options), "limit"), limit);
-                push_opt(&mut out, field(Some(options), "nearest"), nearest);
-            }
-            _ if id.is_some() => push_opt(&mut out, args.get(1), id),
-            _ => {
-                push_opt(&mut out, args.get(1), filter);
-                push_opt(&mut out, args.get(2), order_by);
-                push_opt(&mut out, args.get(3), limit);
-            }
-        },
-        OirEffect::Persist { data, .. } => {
-            let mut data_end = args.len();
-            if args.len() > 3 && matches!(args.last(), Some(SExpression::Object(obj)) if obj.contains_key("emit")) {
-                data_end -= 1;
-            }
-            if data_end > 2 {
-                push(&mut out, args.get(data_end - 1), data);
-            }
-        }
-        OirEffect::PersistBatch { ops, .. } => batch_pairs(&mut out, args.get(1), ops),
-        OirEffect::Navigate { path, params, crumb, replace } => {
-            push(&mut out, args.first(), path);
-            push_opt(&mut out, args.get(1), params);
-            push_opt(&mut out, field(args.get(2), "crumb"), crumb);
-            push_opt(&mut out, field(args.get(2), "replace"), replace);
-        }
-        OirEffect::NavigateBack | OirEffect::RenderUi { .. } => {}
-        OirEffect::CallService { args: payload, key, .. } => {
-            let mut args_end = args.len();
-            let mut envelope = None;
-            if args.len() > 3 {
-                if let Some(last @ SExpression::Object(obj)) = args.last() {
-                    if obj.contains_key("emit") || obj.contains_key("key") {
-                        envelope = Some(last);
-                        args_end -= 1;
-                    }
+        OirEffect::Emit { payload: Some(payload), .. } => push(out, args.get(1), payload),
+        OirEffect::Fetch(fetch) => {
+            let OirFetch { id, filter, order_by, offset, limit, nearest, .. } = &**fetch;
+            match fetch_layout(args) {
+                FetchArgs::Options(options) => {
+                    push_opt(out, options.get("id"), id);
+                    push_opt(out, options.get("filter"), filter);
+                    push_opt(out, options.get("orderBy"), order_by);
+                    push_opt(out, options.get("offset"), offset);
+                    push_opt(out, options.get("limit"), limit);
+                    push_opt(out, options.get("nearest"), nearest);
+                }
+                FetchArgs::Id(source) => push_opt(out, Some(source), id),
+                FetchArgs::Positional => {
+                    let [filter_source, order_source, limit_source] = fetch_positional(args);
+                    push_opt(out, filter_source, filter);
+                    push_opt(out, order_source, order_by);
+                    push_opt(out, limit_source, limit);
                 }
             }
-            if args_end > 2 {
-                push(&mut out, args.get(args_end - 1), payload);
-            }
-            push_opt(&mut out, field(envelope, "key"), key);
         }
-        OirEffect::CancelCall { key } => push(&mut out, args.first(), key),
+        OirEffect::Persist { data, .. } => push(out, persist_layout(args).0, data),
+        OirEffect::PersistBatch { ops, .. } => batch_pairs(out, args.get(1), ops),
+        _ => {}
+    }
+}
+
+fn app_pairs<'a>(out: &mut Vec<Pair<'a>>, args: &'a [SExpression], effect: &'a OirEffect) {
+    match effect {
+        OirEffect::Navigate { path, params, crumb, replace } => {
+            push(out, args.first(), path);
+            push_opt(out, args.get(NAVIGATE_PARAMS_AT), params);
+            push_opt(out, option_field(args.get(NAVIGATE_OPTIONS_AT), "crumb"), crumb);
+            push_opt(out, option_field(args.get(NAVIGATE_OPTIONS_AT), "replace"), replace);
+        }
+        OirEffect::Log { message, .. } => push(out, args.first(), message),
+        OirEffect::Custom { args: lowered_args, .. } => {
+            for (index, arg) in args.iter().enumerate() {
+                if let Some(lowered) = lowered_args.get(format!("arg{index}").as_str()) {
+                    out.push((arg, lowered));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn host_pairs<'a>(out: &mut Vec<Pair<'a>>, args: &'a [SExpression], effect: &'a OirEffect) {
+    match effect {
+        OirEffect::CallService { args: payload, key, .. } => {
+            let (payload_source, envelope) = call_service_layout(args);
+            push(out, payload_source, payload);
+            push_opt(out, envelope.and_then(|options| options.get("key")), key);
+        }
+        OirEffect::CancelCall { key } => push(out, args.first(), key),
         OirEffect::RandomBytes { bytes, key, .. } => {
-            push(&mut out, args.first(), bytes);
-            push_opt(&mut out, field(args.get(1), "key"), key);
+            push(out, args.first(), bytes);
+            push_opt(out, option_field(args.get(SUBJECT_OPTIONS_AT), "key"), key);
         }
         OirEffect::Os { op, args: lowered_args, key, .. } => {
             if let Ok((positional, envelope)) = orbital_core_base::os::split_envelope(*op, args) {
@@ -224,66 +277,71 @@ fn effect_pairs<'a>(source: &'a SExpression, effect: &'a OirEffect) -> Vec<Pair<
             }
         }
         OirEffect::CredentialStatus { credential, .. } | OirEffect::CredentialForget { credential, .. } => {
-            push(&mut out, args.first(), credential);
+            push(out, args.first(), credential);
         }
         OirEffect::CredentialConnect { request, .. } | OirEffect::AccessCheck { request, .. } => {
-            push(&mut out, args.first(), request);
+            push(out, args.first(), request);
         }
         OirEffect::CredentialAdmin { op, request, .. } => {
             if op.takes_request() {
-                push(&mut out, args.first(), request);
+                push(out, args.first(), request);
             }
         }
-        OirEffect::Spawn { .. } | OirEffect::Despawn { .. } => {}
-        OirEffect::Log { message, .. } => push(&mut out, args.first(), message),
-        OirEffect::Custom { args: lowered_args, .. } => {
-            for (index, arg) in args.iter().enumerate() {
-                if let Some(lowered) = lowered_args.get(format!("arg{index}").as_str()) {
-                    out.push((arg, lowered));
-                }
-            }
-        }
+        _ => {}
+    }
+}
+
+fn watch_pairs<'a>(out: &mut Vec<Pair<'a>>, args: &'a [SExpression], effect: &'a OirEffect) {
+    let tail = args.get(1..).unwrap_or(&[]);
+    match effect {
         OirEffect::OsWatchFiles { glob, options, .. } => {
-            push(&mut out, args.first(), glob);
-            push_opt(&mut out, watch_trailing(args.get(1..).unwrap_or(&[])), options);
+            push(out, args.first(), glob);
+            push_opt(out, watch_layout(tail).0, options);
         }
         OirEffect::OsWatchProcess { name, subcommand, .. } => {
-            push(&mut out, args.first(), name);
-            push_opt(&mut out, watch_trailing(args.get(1..).unwrap_or(&[])), subcommand);
+            push(out, args.first(), name);
+            push_opt(out, watch_layout(tail).0, subcommand);
         }
         OirEffect::OsWatchPort { port, protocol, .. } => {
-            push(&mut out, args.first(), port);
-            push_opt(&mut out, watch_trailing(args.get(1..).unwrap_or(&[])), protocol);
+            push(out, args.first(), port);
+            push_opt(out, watch_layout(tail).0, protocol);
         }
-        OirEffect::OsWatchCron { expression, .. } => push(&mut out, args.first(), expression),
-        OirEffect::OsWatchSignal { signal, .. } => push(&mut out, args.first(), signal),
-        OirEffect::OsWatchEnv { variable, .. } => push(&mut out, args.first(), variable),
+        OirEffect::OsWatchCron { expression, .. } => push(out, args.first(), expression),
+        OirEffect::OsWatchSignal { signal, .. } => push(out, args.first(), signal),
+        OirEffect::OsWatchEnv { variable, .. } => push(out, args.first(), variable),
+        _ => {}
+    }
+}
+
+fn browser_pairs<'a>(out: &mut Vec<Pair<'a>>, args: &'a [SExpression], effect: &'a OirEffect) {
+    match effect {
         OirEffect::BrowserOpenFilePicker { options, .. } | OirEffect::BrowserGeolocationCurrent { options, .. } => {
-            push_opt(&mut out, watch_trailing(args), options);
+            push_opt(out, watch_layout(args).0, options);
         }
-        OirEffect::BrowserClipboardRead { .. } | OirEffect::BrowserPushSubscribe { .. } => {}
-        OirEffect::BrowserClipboardWrite { text, .. } => push(&mut out, args.first(), text),
-        OirEffect::BrowserPageFacts { key, .. } => push_opt(&mut out, field(args.get(1), "key"), key),
+        OirEffect::BrowserClipboardWrite { text, .. } => push(out, args.first(), text),
+        OirEffect::BrowserPageFacts { key, .. } => {
+            push_opt(out, option_field(args.get(SUBJECT_OPTIONS_AT), "key"), key);
+        }
         OirEffect::BrowserPrompt { text, schema, key, .. } => {
-            push(&mut out, args.first(), text);
-            push(&mut out, args.get(1), schema);
-            push_opt(&mut out, field(args.get(2), "key"), key);
+            push(out, args.first(), text);
+            push(out, args.get(1), schema);
+            push_opt(out, option_field(args.get(PROMPT_OPTIONS_AT), "key"), key);
         }
         OirEffect::BrowserEmbed { texts, key, .. } => {
-            push(&mut out, args.first(), texts);
-            push_opt(&mut out, field(args.get(1), "key"), key);
+            push(out, args.first(), texts);
+            push_opt(out, option_field(args.get(SUBJECT_OPTIONS_AT), "key"), key);
         }
         OirEffect::BrowserTab { request, key, .. } => {
-            push(&mut out, args.first(), request);
-            push_opt(&mut out, field(args.get(1), "key"), key);
+            push(out, args.first(), request);
+            push_opt(out, option_field(args.get(SUBJECT_OPTIONS_AT), "key"), key);
         }
-        OirEffect::BrowserCameraCapture { facing, .. } => push(&mut out, field(args.first(), "facing"), facing),
+        OirEffect::BrowserCameraCapture { facing, .. } => push(out, option_field(args.first(), "facing"), facing),
         OirEffect::BrowserScanCode { facing, formats, .. } => {
-            push(&mut out, field(args.first(), "facing"), facing);
-            push(&mut out, field(args.first(), "formats"), formats);
+            push(out, option_field(args.first(), "facing"), facing);
+            push(out, option_field(args.first(), "formats"), formats);
         }
+        _ => {}
     }
-    out
 }
 
 fn push<'a>(out: &mut Vec<Pair<'a>>, source: Option<&'a SExpression>, lowered: &'a OirExpr) {
@@ -295,21 +353,6 @@ fn push<'a>(out: &mut Vec<Pair<'a>>, source: Option<&'a SExpression>, lowered: &
 fn push_opt<'a>(out: &mut Vec<Pair<'a>>, source: Option<&'a SExpression>, lowered: &'a Option<OirExpr>) {
     if let (Some(source), Some(lowered)) = (source, lowered) {
         out.push((source, lowered));
-    }
-}
-
-fn field<'a>(options: Option<&'a SExpression>, name: &str) -> Option<&'a SExpression> {
-    match options {
-        Some(SExpression::Object(fields)) => fields.get(name),
-        _ => None,
-    }
-}
-
-fn watch_trailing(tail: &[SExpression]) -> Option<&SExpression> {
-    match tail {
-        [] => None,
-        [only] if matches!(only, SExpression::Object(obj) if obj.contains_key("emit")) => None,
-        [first, ..] => Some(first),
     }
 }
 

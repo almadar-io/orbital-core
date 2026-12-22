@@ -51,14 +51,13 @@ impl Path {
 pub(super) fn run(
     effects: &[SExpression],
     td: &TraitDefinition,
-    event: Option<&str>,
     program: &Program<'_>,
 ) -> Result<Vec<Path>, String> {
     let mut paths = vec![Path::default()];
     for (i, e) in effects.iter().enumerate() {
         let mut next = Vec::new();
         for p in paths {
-            next.extend(exec(e, p, &format!("effect[{i}]"), td, event, program)?);
+            next.extend(exec(e, p, &format!("effect[{i}]"), td, program)?);
         }
         if next.len() > MAX_PATHS {
             return Err(format!("more than {MAX_PATHS} effect paths"));
@@ -73,7 +72,6 @@ pub(super) fn exec(
     mut path: Path,
     at: &str,
     td: &TraitDefinition,
-    event: Option<&str>,
     program: &Program<'_>,
 ) -> Result<Vec<Path>, String> {
     let SExpression::Array(items) = effect else {
@@ -87,7 +85,7 @@ pub(super) fn exec(
         for (j, e) in body.iter().enumerate() {
             let mut next = Vec::new();
             for p in paths {
-                next.extend(exec(e, p, &format!("{at}.{j}"), td, event, program)?);
+                next.extend(exec(e, p, &format!("{at}.{j}"), td, program)?);
             }
             if next.len() > MAX_PATHS {
                 return Err(format!("more than {MAX_PATHS} effect paths"));

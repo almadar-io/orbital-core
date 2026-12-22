@@ -88,7 +88,7 @@ impl Serialize for SExpression {
                 }
             }
         }
-        if crate::def_refs::counted_before(at, shared) || crate::def_refs::tallied_before(at, shared) {
+        if crate::def_refs::seen_before(at, shared) {
             return serializer.serialize_unit();
         }
         if crate::def_refs::digesting() {
@@ -319,6 +319,7 @@ mod walk;
 mod convert;
 mod json;
 use walk::*;
+pub(crate) use walk::SlotStep;
 /// A `(list …)` literal marker, stripped; any other array unchanged.
 pub fn strip_literal_list_marker(arr: &[SExpression]) -> &[SExpression] {
     match arr.first() {
@@ -328,6 +329,7 @@ pub fn strip_literal_list_marker(arr: &[SExpression]) -> &[SExpression] {
 }
 
 /// A declared literal (a knob default, a seed) as the value it holds: lists lose their marker, nothing is evaluated.
+/// Not the IR lowering (`ExprLowerer::sexpr_to_value`), which keeps markers so `From<&OirValue>` inverts it.
 pub fn sexpr_to_value(sexpr: &SExpression) -> crate::value::Value {
     use crate::value::{Value, ValueMap};
     match sexpr {

@@ -148,6 +148,7 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<GuardOutcomeWire>();
     collect.visit::<EvalTracedWire>();
     collect.visit::<TraceEffectsWire>();
+    collect.visit::<crate::embed::eval_wire::row_actions::RowActionOutcomeWire>();
     collect.visit::<orbital_core_base::viewer::Viewer>();
     collect.visit::<orbital_core_base::os_grants::OsGrants>();
     collect.visit::<crate::program_machine::MachineRow>();
@@ -164,9 +165,24 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<crate::client::bridge::ReseedPlan>();
     collect.visit::<crate::client::ClientIn>();
     collect.visit::<crate::client::ClientOut>();
+    collect.visit::<orbital_core_base::kv_wire::KvCheckWire>();
+    collect.visit::<orbital_core_base::kv_wire::KvEntryWire>();
+    collect.visit::<crate::client::client_core::HostAskRouteWire>();
+    collect.visit::<orbital_core_base::event_wires::EventWire>();
+    collect.visit::<orbital_core_base::lolo_lexer::LoloToken>();
     collect.visit::<orbital_core_base::failure::FailureKind>();
     collect.visit::<orbital_core_base::failure::Refusal>();
     collect.visit::<orbital_core_base::os::OsErrorKind>();
+    collect.visit::<orbital_core_base::canvas_wire::AffineAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::PointAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::WorldMatrices>();
+    collect.visit::<orbital_core_base::canvas_wire::SkinnedVertices>();
+    collect.visit::<orbital_core_base::canvas_wire::TriangleAffine>();
+    collect.visit::<orbital_core_base::canvas_wire::VertexBoundsAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::PointerAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::QueuedEvents>();
+    collect.visit::<orbital_core_base::canvas_wire::SemanticTree<'static>>();
+    collect.visit::<orbital_core_base::canvas_wire::FailedAssets>();
     collect
 }
 
@@ -1095,6 +1111,31 @@ const GUARDED: &[&str] = &[
     "PlayedStep",
     "LiveBroadcastItem",
     "RefusalWire",
+    "EvalOutcomeWire",
+    "GuardOutcomeWire",
+    "EvalTracedWire",
+    "RowActionOutcomeWire",
+    "KvCheckWire",
+    "KvEntryWire",
+    "HostAskRouteWire",
+    "EventWire",
+    "LoloToken",
+    "ClientOut",
+    "PageCircuit",
+    "TraitSurface",
+    "DispatchMode",
+    "MountSeed",
+    "FrameDelta",
+    "AffineAnswer",
+    "PointAnswer",
+    "WorldMatrices",
+    "SkinnedVertices",
+    "TriangleAffine",
+    "VertexBoundsAnswer",
+    "PointerAnswer",
+    "QueuedEvents",
+    "SemanticTree",
+    "FailedAssets",
 ];
 
 
@@ -1518,6 +1559,10 @@ fn every_wire_type_is_declared() {
         "EvalTracedWire",
         "EvalStepWire",
         "EvalStepKind",
+        "KvEntryWire",
+        "EventWire",
+        "LoloToken",
+        "LoloTokenKind",
     ] {
         assert!(
             ts.contains(&format!("export type {name} = ")),
@@ -1526,6 +1571,13 @@ fn every_wire_type_is_declared() {
     }
     assert!(ts.contains("export type Settled<T, E> = "));
     assert!(!ts.contains("bigint"));
+}
+
+#[test]
+fn a_row_action_outcome_has_a_generated_decoder_and_its_bindings_do_not() {
+    let ts = kernel_wire_ts();
+    assert!(ts.contains("export function decodeRowActionOutcomeWire(value: JsonValue): RowActionOutcomeWire {"));
+    assert!(!ts.contains("decodeRowActionBindings"), "control: what the host sends in is not decoded");
 }
 
 #[test]
@@ -1659,6 +1711,6 @@ fn the_types_decoded_by_their_printed_shape_alone_are_the_ones_serde_cannot_desc
     }
     let fallbacks = strict.fallbacks.borrow();
     let names: Vec<&str> = fallbacks.keys().map(String::as_str).collect();
-    assert_eq!(names, ["Accepted", "CanvasTheme", "ClientEffect", "DispatchMode", "FrameDispatch", "FrameOp", "GrantAnchor", "NetPart", "OsOp", "PlayedStep", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "Settled"], "{fallbacks:#?}");
+    assert_eq!(names, ["Accepted", "AffineAnswer", "CanvasTheme", "ClientEffect", "DispatchMode", "FailedAssets", "FrameDispatch", "FrameOp", "GrantAnchor", "KvCheckWire", "NetPart", "OsOp", "PlayedStep", "PointAnswer", "PointerAnswer", "PointerRelease", "QueuedEvents", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "SemanticTree", "Settled", "SkinnedVertices", "TriangleAffine", "VertexBoundsAnswer", "WorldMatrices"], "{fallbacks:#?}");
     assert!(!fallbacks.contains_key("IoRequestWire"), "control: IoRequestWire is decoded from its serde derive");
 }

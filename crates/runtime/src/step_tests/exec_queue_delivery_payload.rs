@@ -1,11 +1,10 @@
 // G-CROSS-335, EXEC-EVAL-10: an emit is checked once, where it is emitted, against its emitter's declaration of it; one
 // that contradicts it refuses the dispatch. A listener's declared payload is a view it reads through, not a check.
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
+use orbital_core_runtime::resumable::DispatchError;
 use serde_json::{json, Value as Json};
 
 fn kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
@@ -43,16 +42,16 @@ fn kernel_with_types(sent: Json, emits: Json, types: Json) -> std::sync::Arc<Run
 
 #[test]
 fn an_emit_that_contradicts_its_emitters_declaration_refuses_the_dispatch() {
-    let refused = kernel(json!({ "n": "one" })).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    let refused = crate::support::door::run(&kernel(json!({ "n": "one" })).program_turn(), "Sender", None, "GO", Value::Null);
     assert!(
-        matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("Sender emitted") && m.contains("PING")),
+        matches!(&refused, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m.contains("Sender emitted") && m.contains("PING")),
         "{refused:?}"
     );
 }
 
 #[test]
 fn an_emit_whose_payload_fails_to_evaluate_reports_that_failure_not_a_check_of_the_unevaluated_expression() {
-    let outcomes = kernel(json!({ "n": ["+", 1, "x"] })).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    let outcomes = crate::support::door::run(&kernel(json!({ "n": ["+", 1, "x"] })).program_turn(), "Sender", None, "GO", Value::Null);
     let outcomes = outcomes.unwrap_or_else(|e| panic!("the dispatch must carry the evaluation failure, got {e:?}"));
     let failed = outcomes
         .iter()
@@ -63,14 +62,13 @@ fn an_emit_whose_payload_fails_to_evaluate_reports_that_failure_not_a_check_of_t
 
 #[test]
 fn a_listeners_narrower_view_is_not_checked_at_delivery() {
-    let outcomes = kernel_declaring(json!({ "n": "one" }), json!([])).program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel_declaring(json!({ "n": "one" }), json!([])).program_turn(), "Sender", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(name, r)| name == "Receiver" && r.new_state == "heard"), "{outcomes:?}");
 }
 
 #[test]
 fn control_a_delivery_that_fits_reaches_the_receiver() {
-    let outcomes = kernel(json!({ "n": 1 }))
-        .program_turn().dispatch("Sender", None, "GO", Value::Null)
+    let outcomes = crate::support::door::run(&kernel(json!({ "n": 1 })).program_turn(), "Sender", None, "GO", Value::Null)
         .unwrap();
     assert!(
         outcomes
@@ -108,7 +106,7 @@ fn an_inbound_envelope_whose_payload_contradicts_the_event_is_rejected_as_payloa
     use orbital_core_base::envelope::{DeliverRefusal, DeliverRefusalKind, EnvelopeVerdict};
     let kernel = kernel(json!({ "n": 1 }));
     assert_eq!(
-        kernel.program_turn().dispatch_envelope(envelope("e1", json!({ "n": "one" }))),
+        kernel.post_envelope(envelope("e1", json!({ "n": "one" }))).wait(),
         EnvelopeVerdict::Rejected(DeliverRefusal {
             kind: DeliverRefusalKind::PayloadInvalid,
             id: "e1".into()
@@ -120,7 +118,7 @@ fn an_inbound_envelope_whose_payload_contradicts_the_event_is_rejected_as_payloa
         "the refused envelope ran nothing"
     );
     assert_eq!(
-        kernel.program_turn().dispatch_envelope(envelope("e1", json!({ "n": 1 }))),
+        kernel.post_envelope(envelope("e1", json!({ "n": 1 }))).wait(),
         EnvelopeVerdict::Accepted,
         "control: a fitting payload under the refused id runs, the refusal was not journaled"
     );
@@ -137,13 +135,13 @@ fn qualified_badge_kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
 
 #[test]
 fn an_emit_naming_a_qualified_type_is_checked_against_that_types_shape() {
-    let refused = qualified_badge_kernel(json!({ "b": { "id": 1 } })).program_turn().dispatch("Sender", None, "GO", Value::Null);
-    assert!(matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("PING")), "{refused:?}");
+    let refused = crate::support::door::run(&qualified_badge_kernel(json!({ "b": { "id": 1 } })).program_turn(), "Sender", None, "GO", Value::Null);
+    assert!(matches!(&refused, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m.contains("PING")), "{refused:?}");
 }
 
 #[test]
 fn control_an_emit_fitting_a_qualified_type_is_delivered() {
-    let outcomes = qualified_badge_kernel(json!({ "b": { "id": "x" } })).program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&qualified_badge_kernel(json!({ "b": { "id": "x" } })).program_turn(), "Sender", None, "GO", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(name, _)| name == "Sender"), "{outcomes:?}");
 }
 
@@ -273,7 +271,7 @@ fn refused(kernel: &RuntimeKernel, table: &str) -> f64 {
 #[test]
 fn refusal_census_a_misfit_emit_counts_one_emit_payload_refusal() {
     let kernel = kernel(json!({ "n": "one" }));
-    assert!(kernel.program_turn().dispatch("Sender", None, "GO", Value::Null).is_err());
+    assert!(crate::support::door::run(&kernel.program_turn(), "Sender", None, "GO", Value::Null).is_err());
     assert_eq!(refused(&kernel, "refusedEmitPayloads"), 1.0);
 }
 
@@ -281,14 +279,14 @@ fn refusal_census_a_misfit_emit_counts_one_emit_payload_refusal() {
 fn refusal_census_a_misfit_entry_payload_counts_one_entry_refusal() {
     let kernel = kernel(json!({ "n": 1 }));
     let payload: Value = from_json_value(&json!({ "n": "one" })).unwrap();
-    assert!(kernel.program_turn().dispatch("Receiver", None, "RECEIVE", payload).is_err());
+    assert!(crate::support::door::run(&kernel.program_turn(), "Receiver", None, "RECEIVE", payload).is_err());
     assert_eq!(refused(&kernel, "refusedEntryPayloads"), 1.0);
 }
 
 #[test]
 fn refusal_census_control_a_fitting_run_counts_no_refusal() {
     let kernel = kernel(json!({ "n": 1 }));
-    kernel.program_turn().dispatch("Sender", None, "GO", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Sender", None, "GO", Value::Null).unwrap();
     for table in ["refusedEmitPayloads", "refusedEntryPayloads", "refusedNullFields"] {
         assert_eq!(refused(&kernel, table), 0.0, "{table}");
     }
@@ -324,7 +322,7 @@ fn row_kernel(sent: Json) -> std::sync::Arc<RuntimeKernel> {
 }
 
 fn row_heard(sent: Json) -> bool {
-    let outcomes = row_kernel(sent).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    let outcomes = crate::support::door::run(&row_kernel(sent).program_turn(), "Sender", None, "GO", Value::Null);
     let outcomes = outcomes.unwrap_or_else(|e| panic!("the emit must be delivered, got {e:?}"));
     outcomes.iter().any(|(name, r)| name == "Receiver" && r.new_state == "heard")
 }
@@ -342,18 +340,18 @@ fn control_an_entity_row_member_without_bang_left_out_or_set_is_delivered() {
 
 #[test]
 fn an_entity_row_member_with_bang_set_to_null_is_still_refused() {
-    let refused = row_kernel(json!({ "data": { "id": null, "total": 3 } })).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    let refused = crate::support::door::run(&row_kernel(json!({ "data": { "id": null, "total": 3 } })).program_turn(), "Sender", None, "GO", Value::Null);
     assert!(
-        matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("data.id")),
+        matches!(&refused, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m.contains("data.id")),
         "{refused:?}"
     );
 }
 
 #[test]
 fn an_entity_row_member_without_bang_of_the_wrong_kind_is_still_refused() {
-    let refused = row_kernel(json!({ "data": { "id": "a", "total": "three" } })).program_turn().dispatch("Sender", None, "GO", Value::Null);
+    let refused = crate::support::door::run(&row_kernel(json!({ "data": { "id": "a", "total": "three" } })).program_turn(), "Sender", None, "GO", Value::Null);
     assert!(
-        matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m.contains("data.total")),
+        matches!(&refused, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m.contains("data.total")),
         "{refused:?}"
     );
 }

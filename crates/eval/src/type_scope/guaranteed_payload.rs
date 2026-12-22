@@ -275,7 +275,7 @@ fn walk(expr: &SExpression, producers: &mut Producers, scope: &Scope<'_>) {
 /// that answers a value or raises (neither failable nor declared to return null), so an emit that runs carries it.
 fn is_set_literal(value: &SExpression) -> bool {
     match value {
-        SExpression::String(s) => !s.starts_with('@'),
+        SExpression::String(_) => !value.is_binding(),
         SExpression::Number(_) | SExpression::Bool(_) => true,
         SExpression::Array(items) => items
             .first()

@@ -1,6 +1,4 @@
 // A client kernel addresses each server leg to the trait whose own delivery needs the server (G-ORB-158), and exposes every executed delivery (G-ORB-169).
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::kernel::{already_delivered_from, RuntimeKernel}, orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig};
 use orbital_core_runtime::ServerLegCollector;
@@ -623,7 +621,7 @@ fn client_with_collector(schema: OrbitalSchema) -> (std::sync::Arc<RuntimeKernel
 fn save_from_thread(kernel: std::sync::Arc<RuntimeKernel>, collector: Arc<ServerLegCollector>, trait_name: &'static str, times: usize) -> std::thread::JoinHandle<Vec<String>> {
     std::thread::spawn(move || {
         for _ in 0..times {
-            kernel.program_turn().dispatch(trait_name, None, "SAVE", payload("n1")).unwrap();
+            crate::support::door::run(&kernel.program_turn(), trait_name, None, "SAVE", payload("n1")).unwrap();
         }
         collector.drain_attributed().1.into_iter().collect()
     })

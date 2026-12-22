@@ -100,16 +100,18 @@ impl HeldBytes {
 
     /// A typed structure (a program) that no value walk reaches, counted by its written size with each expression it
     /// holds in several places counted once, as it is held.
-    pub fn serialized<T: serde::Serialize + ?Sized>(&mut self, typed: &T) {
-        self.bytes += crate::def_refs::len_once(typed).unwrap_or(0);
+    pub fn serialized<T: serde::Serialize + ?Sized>(&mut self, typed: &T) -> Result<(), serde_json::Error> {
+        self.bytes += crate::def_refs::len_once(typed)?;
+        Ok(())
     }
 
     /// A program held through its own `Arc`, counted once however many tables reach it.
-    pub fn program<T: serde::Serialize>(&mut self, program: &Arc<T>) {
+    pub fn program<T: serde::Serialize>(&mut self, program: &Arc<T>) -> Result<(), serde_json::Error> {
         if self.first(Arc::as_ptr(program)) {
             self.bytes += ARC_HEADER;
-            self.serialized(&**program);
+            self.serialized(&**program)?;
         }
+        Ok(())
     }
 
     /// Bytes a table holds outside any value (an arena's capacity, a row key).
@@ -155,6 +157,28 @@ mod tests {
         s.push('x');
         held.value(&Value::String(Shared::new(s)));
         assert_eq!(held.bytes(), ARC_HEADER + core::mem::size_of::<String>() as u64 + 100);
+    }
+
+    struct Unwritable;
+
+    impl serde::Serialize for Unwritable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("unwritable"))
+        }
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_written_is_refused_not_counted_as_empty() {
+        let mut held = HeldBytes::default();
+        assert!(held.serialized(&Unwritable).is_err());
+        assert!(held.program(&Arc::new(Unwritable)).is_err());
+    }
+
+    #[test]
+    fn control_a_written_program_is_counted() {
+        let mut held = HeldBytes::default();
+        held.program(&Arc::new("abc")).unwrap();
+        assert_eq!(held.bytes(), ARC_HEADER + 5);
     }
 
     #[test]

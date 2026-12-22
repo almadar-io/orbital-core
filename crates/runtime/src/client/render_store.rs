@@ -188,6 +188,19 @@ pub struct RepaintFault {
 /// An instance's repaints and the slots whose repaint failed.
 pub(crate) type Stale = (String, String, Vec<Repaint>, Vec<RepaintFault>);
 
+/// What [`ProcessRenders::stale`] reads from its caller.
+pub(crate) struct StaleReads<'a, M, L, E, RU, RL> {
+    pub(crate) meter: Option<&'a Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
+    pub(crate) islands: Option<&'a orbital_core_eval::evaluator::islands::RunIslands>,
+    pub(crate) mine: M,
+    pub(crate) reads_live: L,
+    pub(crate) entity_now: E,
+    pub(crate) user_now: Option<&'a Value>,
+    pub(crate) locale_now: Option<&'a Value>,
+    pub(crate) rebind_user: RU,
+    pub(crate) rebind_locale: RL,
+}
+
 /// The process a render operation acts for: another process's renders are never read or dropped by it.
 pub(crate) type Process = SessionKey;
 
@@ -201,13 +214,16 @@ pub(crate) fn owner_of(held_under: &str) -> Option<Process> {
 
 type WeakMemo = std::sync::Weak<orbital_core_base::sync::Mutex<MapMemo>>;
 
+/// Values by `(trait, slot)`, shared across processes.
+type BySlot<T> = orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, T>>>;
+
 /// What no process owns: the immutable content a slot last rendered and the map memo it last made, by `(trait, slot)`,
 /// so another process's equal render shares those allocations. It holds a value, never a process's state: a memo is
 /// held weakly and goes with the slot that owns it. Locked after a process's record, and never calls back into one.
 #[derive(Default)]
 pub(crate) struct SharedRenders {
-    last: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, (Value, Value)>>>,
-    memos: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, WeakMemo>>>,
+    last: BySlot<(Value, Value)>,
+    memos: BySlot<WeakMemo>,
     /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
     /// while it is held, and a repaint asks of every node in it.
     source_facts: orbital_core_base::sync::RwLock<orbital_core_base::value::ByAllocation<ArrayData, (Option<bool>, Option<Reads>)>>,
@@ -600,19 +616,15 @@ impl ProcessRenders {
     /// only `@user` changed, on every instance; `locale_now` is the viewer's locale, and a slot painted under another (a
     /// locale bound after the first paint, G-CROSS-941) resolves again under it through `rebind_user`. The store is updated to what it returns, so a second
     /// call with nothing new returns nothing.
-    pub(crate) fn stale(
-        &mut self,
-        meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
-        islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>,
-        shared: &SharedRenders,
-        mine: impl Fn(&str) -> Option<String>,
-        reads_live: impl Fn(&str) -> bool,
-        entity_now: impl Fn(&str, &str) -> Option<Value>,
-        user_now: Option<&Value>,
-        locale_now: Option<&Value>,
-        rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
-        rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
-    ) -> Vec<Stale> {
+    pub(crate) fn stale<M, L, E, RU, RL>(&mut self, shared: &SharedRenders, reads: StaleReads<'_, M, L, E, RU, RL>) -> Vec<Stale>
+    where
+        M: Fn(&str) -> Option<String>,
+        L: Fn(&str) -> bool,
+        E: Fn(&str, &str) -> Option<Value>,
+        RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
+        RL: Fn(&BindingContext, &Value) -> BindingContext,
+    {
+        let StaleReads { meter, islands, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale } = reads;
         let mut out = Vec::new();
         for ((trait_name, held_under), slots) in &mut self.instances {
             // An instance another session holds is not this caller's to repaint.
@@ -896,20 +908,43 @@ mod tests {
             self.part.shows_guest_view(trait_name)
         }
 
-        fn stale(
-            &mut self,
-            meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
-            islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>,
-            mine: impl Fn(&str) -> Option<String>,
-            reads_live: impl Fn(&str) -> bool,
-            entity_now: impl Fn(&str, &str) -> Option<Value>,
-            user_now: Option<&Value>,
-            locale_now: Option<&Value>,
-            rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
-            rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
-        ) -> Vec<Stale> {
-            self.part.stale(meter, islands, &self.shared, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale)
+        fn stale<M, L, E, RU, RL>(&mut self, reads: StaleReads<'_, M, L, E, RU, RL>) -> Vec<Stale>
+        where
+            M: Fn(&str) -> Option<String>,
+            L: Fn(&str) -> bool,
+            E: Fn(&str, &str) -> Option<Value>,
+            RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
+            RL: Fn(&BindingContext, &Value) -> BindingContext,
+        {
+            self.part.stale(&self.shared, reads)
         }
+    }
+
+    impl<'a, M, L, E, RU, RL> StaleReads<'a, M, L, E, RU, RL> {
+        fn as_user(self, user: &'a Value) -> Self {
+            Self { user_now: Some(user), ..self }
+        }
+
+        fn in_locale(self, locale: &'a Value) -> Self {
+            Self { locale_now: Some(locale), ..self }
+        }
+    }
+
+    type Mine = fn(&str) -> Option<String>;
+
+    fn held(held: &str) -> Option<String> {
+        Some(held.to_string())
+    }
+
+    /// An unmetered read of every held instance, with no `@user` or locale bound.
+    fn reads<'a, L, E, RU, RL>(reads_live: L, entity_now: E, rebind_user: RU, rebind_locale: RL) -> StaleReads<'a, Mine, L, E, RU, RL>
+    where
+        L: Fn(&str) -> bool,
+        E: Fn(&str, &str) -> Option<Value>,
+        RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
+        RL: Fn(&BindingContext, &Value) -> BindingContext,
+    {
+        StaleReads { meter: None, islands: None, mine: held, reads_live, entity_now, user_now: None, locale_now: None, rebind_user, rebind_locale }
     }
 
     fn ctx(entity: serde_json::Value, payload: serde_json::Value) -> BindingContext {
@@ -1048,7 +1083,7 @@ mod tests {
         let flushed = ctx(json!({}), json!({}));
         let mut store = RenderStore::default();
         let reference = RowSetRef { entity_type: "Task".into(), ids: vec![], total: 0, query: Default::default() };
-        let marker = orbital_core_base::row_set::row_set_marker(&reference);
+        let marker = orbital_core_base::row_set::row_set_marker(&reference).expect("a readable reference");
         let first = val(json!({ "children": [{ "id": "a", "n": 1 }, { "id": "b", "n": 1 }] }));
         store.record(&program(), "App", "e", vec![("main".into(), first.clone(), first.clone(), None)], &flushed);
         assert!(rows(&store, "main").is_empty());
@@ -1108,7 +1143,7 @@ mod tests {
         let first = val(json!({ "children": [{ "id": "hud", "content": 1 }, { "id": "logo", "content": "static" }] }));
         store.record(&program(), "Hud", "e", vec![("main".into(), source, first.clone(), None)], &flushed);
         let now = val(json!({ "n": 2 }));
-        let out = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, None, |_, c, _| c.clone(), |c, _| c.clone());
+        let out = store.stale(reads(|_| true, |_, _| Some(now.clone()), |_, c, _| c.clone(), |c, _| c.clone()));
         let content = &out[0].2[0].content;
         let kids = |v: &Value| match v.get("children") {
             Some(Value::Array(items)) => items.as_boxed().unwrap().to_vec(),
@@ -1146,7 +1181,7 @@ mod tests {
             &flushed,
         );
         let now = val(json!({ "n": 2 }));
-        let first = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, None, |_, c, _| c.clone(), |c, _| c.clone());
+        let first = store.stale(reads(|_| true, |_, _| Some(now.clone()), |_, c, _| c.clone(), |c, _| c.clone()));
         assert_eq!(first.len(), 1);
         assert_eq!(
             first[0].2,
@@ -1156,7 +1191,7 @@ mod tests {
                 rows_changed: false
             }]
         );
-        assert!(store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, None, |_, c, _| c.clone(), |c, _| c.clone()).is_empty());
+        assert!(store.stale(reads(|_| true, |_, _| Some(now.clone()), |_, c, _| c.clone(), |c, _| c.clone())).is_empty());
     }
 
     // EXEC-RENDER-9a: an operator call of a slot's source answers what it answered last time while what it reads is the
@@ -1231,7 +1266,7 @@ mod tests {
         let mut fields = orbital_core_base::value::value_map_with_capacity(1);
         fields.insert("rows".to_string().into(), Value::array(vec![a, val(json!({ "name": "c" }))]));
         let now = Value::object(fields);
-        let repaints = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(now.clone()), None, None, |_, c, _| c.clone(), |c, _| c.clone());
+        let repaints = store.stale(reads(|_| true, |_, _| Some(now.clone()), |_, c, _| c.clone(), |c, _| c.clone()));
         assert_eq!(repaints[0].2[0].content, val(json!({ "items": [{ "label": "a!" }, { "label": "c!" }] })));
         assert_eq!(memo.lock().counts(), (1, 3), "the repaint answers row a from the first render and computes only the new row");
 
@@ -1287,10 +1322,10 @@ mod tests {
         let mut store = RenderStore::default();
         store.record(&program(), "Hud", "e", vec![("hud".into(), val(json!({ "content": "@entity.n" })), val(json!({ "content": 1 })), None)], &flushed);
         assert!(
-            store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 1, "scroll": 5 }))), None, None, |_, c, _| c.clone(), |c, _| c.clone()).is_empty(),
+            store.stale(reads(|_| true, |_, _| Some(val(json!({ "n": 1, "scroll": 5 }))), |_, c, _| c.clone(), |c, _| c.clone())).is_empty(),
             "only a field the slot does not read changed"
         );
-        let out = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2, "scroll": 5 }))), None, None, |_, c, _| c.clone(), |c, _| c.clone());
+        let out = store.stale(reads(|_| true, |_, _| Some(val(json!({ "n": 2, "scroll": 5 }))), |_, c, _| c.clone(), |c, _| c.clone()));
         assert_eq!(out.len(), 1, "control: the field the slot reads changed, so it repaints");
         assert_eq!(out[0].2[0].content, val(json!({ "content": 2 })));
     }
@@ -1311,7 +1346,7 @@ mod tests {
             &flushed,
         );
         assert!(
-            store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| None, None, None, |_, c, _| c.clone(), |c, _| c.clone()).is_empty(),
+            store.stale(reads(|_| true, |_, _| None, |_, c, _| c.clone(), |c, _| c.clone())).is_empty(),
             "an instance nothing wrote since its paint is not read again"
         );
         let user = val(json!({ "name": "ann" }));
@@ -1320,9 +1355,9 @@ mod tests {
             c.set_user(u.clone());
             c
         };
-        let out = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| None, Some(&user), None, rebind, |c, _| c.clone());
+        let out = store.stale(reads(|_| true, |_, _| None, rebind, |c, _| c.clone()).as_user(&user));
         assert_eq!(out.len(), 1, "a changed @user repaints an instance nothing wrote");
-        let out = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2 }))), Some(&user), None, rebind, |c, _| c.clone());
+        let out = store.stale(reads(|_| true, |_, _| Some(val(json!({ "n": 2 }))), rebind, |c, _| c.clone()).as_user(&user));
         assert_eq!(out.len(), 1, "control: a written instance whose entity changed repaints");
     }
 
@@ -1351,8 +1386,8 @@ mod tests {
     fn control_a_slot_painted_with_no_locale_is_not_repainted_for_the_viewers_first_locale() {
         let (mut store, _) = painted_in(None);
         let en = Value::string("en");
-        assert!(store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| None, None, Some(&en), |_, c, _| c.clone(), relocale).is_empty());
-        assert!(store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| None, None, Some(&en), |_, c, _| c.clone(), relocale).is_empty());
+        assert!(store.stale(reads(|_| true, |_, _| None, |_, c, _| c.clone(), relocale).in_locale(&en)).is_empty());
+        assert!(store.stale(reads(|_| true, |_, _| None, |_, c, _| c.clone(), relocale).in_locale(&en)).is_empty());
     }
 
     #[test]
@@ -1361,11 +1396,11 @@ mod tests {
         let en = Value::string("en");
         let sl = Value::string("sl");
         let unread = |_: &str, _: &str| -> Option<Value> { panic!("a trait the client does not own never reads its entity") };
-        assert!(store.stale(None, None, |held: &str| Some(held.to_string()), |_| false, unread, None, Some(&en), |_, c, _| c.clone(), relocale).is_empty(), "control: the painted locale repaints nothing");
-        let out = store.stale(None, None, |held: &str| Some(held.to_string()), |_| false, unread, None, Some(&sl), |_, c, _| c.clone(), relocale);
+        assert!(store.stale(reads(|_| false, unread, |_, c, _| c.clone(), relocale).in_locale(&en)).is_empty(), "control: the painted locale repaints nothing");
+        let out = store.stale(reads(|_| false, unread, |_, c, _| c.clone(), relocale).in_locale(&sl));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].2[0].content, val(json!("1sl")), "repainted in the bound locale over the entity it was painted with");
-        assert!(store.stale(None, None, |held: &str| Some(held.to_string()), |_| false, unread, None, Some(&sl), |_, c, _| c.clone(), relocale).is_empty(), "and settles");
+        assert!(store.stale(reads(|_| false, unread, |_, c, _| c.clone(), relocale).in_locale(&sl)).is_empty(), "and settles");
     }
 
     #[test]
@@ -1373,12 +1408,12 @@ mod tests {
         let (mut store, _) = painted_in(Some("en"));
         let en = Value::string("en");
         let sl = Value::string("sl");
-        let moved = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2 }))), None, Some(&en), |_, c, _| c.clone(), relocale);
+        let moved = store.stale(reads(|_| true, |_, _| Some(val(json!({ "n": 2 }))), |_, c, _| c.clone(), relocale).in_locale(&en));
         assert_eq!(moved.len(), 1, "control: the entity write repaints in the painted locale");
-        let out = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| None, None, Some(&sl), |_, c, _| c.clone(), relocale);
+        let out = store.stale(reads(|_| true, |_, _| None, |_, c, _| c.clone(), relocale).in_locale(&sl));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].2[0].content, val(json!("2sl")), "the repaint carries the entity as last read, never the first paint's");
-        assert!(store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| None, None, Some(&sl), |_, c, _| c.clone(), relocale).is_empty(), "and settles");
+        assert!(store.stale(reads(|_| true, |_, _| None, |_, c, _| c.clone(), relocale).in_locale(&sl)).is_empty(), "and settles");
     }
 
     #[test]
@@ -1392,7 +1427,7 @@ mod tests {
             &flushed,
         );
         assert!(store
-            .stale(None, None, |held: &str| Some(held.to_string()), |_| false, |_, _| Some(val(json!({ "n": 2 }))), None, None, |_, c, _| c.clone(), |c, _| c.clone())
+            .stale(reads(|_| false, |_, _| Some(val(json!({ "n": 2 }))), |_, c, _| c.clone(), |c, _| c.clone()))
             .is_empty());
     }
 
@@ -1413,7 +1448,7 @@ mod tests {
             &flushed,
         );
         assert!(store
-            .stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2 }))), None, None, |_, c, _| c.clone(), |c, _| c.clone())
+            .stale(reads(|_| true, |_, _| Some(val(json!({ "n": 2 }))), |_, c, _| c.clone(), |c, _| c.clone()))
             .is_empty());
     }
 
@@ -1430,7 +1465,7 @@ mod tests {
             );
         }
         store.forget_traits(&program(), ["A"]);
-        let out = store.stale(None, None, |held: &str| Some(held.to_string()), |_| true, |_, _| Some(val(json!({ "n": 2 }))), None, None, |_, c, _| c.clone(), |c, _| c.clone());
+        let out = store.stale(reads(|_| true, |_, _| Some(val(json!({ "n": 2 }))), |_, c, _| c.clone(), |c, _| c.clone()));
         assert_eq!(
             out.iter()
                 .map(|(t, _, _, _)| t.as_str())

@@ -156,7 +156,7 @@ pub(super) fn navigate_target_of(node: &Value) -> Option<String> {
     match &arr[1] {
         Value::String(s) => (!s.starts_with('@')).then(|| s.clone()),
         other => {
-            extract_static_path_prefix(&from_json_value::<SExpression>(&other).ok()?)
+            extract_static_path_prefix(&from_json_value::<SExpression>(other).ok()?)
         }
     }
 }

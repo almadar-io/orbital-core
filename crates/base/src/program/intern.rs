@@ -343,7 +343,7 @@ fn mergeable(node: &Value) -> bool {
 /// its own; only a second distinct node with the same hash does.
 fn held_node<T>(table: &mut Table, hash: u64, data: T, same: impl Fn(&Value, &T) -> bool, make: impl FnOnce(T) -> Value) -> Value {
     match table.values.get(&hash) {
-        Some(first) if same(first, &data) => return first.clone(),
+        Some(first) if same(first, &data) => first.clone(),
         Some(_) => {
             if let Some(found) = table.collided.get(&hash).and_then(|held| held.iter().find(|node| same(node, &data))) {
                 return found.clone();

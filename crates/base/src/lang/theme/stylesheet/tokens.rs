@@ -3,7 +3,7 @@ use std::prelude::v1::*;
 
 use super::defaults::{get_default_colors_dark, get_default_colors_light, get_default_radii};
 use super::emitters::{emit_axes, SkinAxes};
-use crate::schema::{InteractionTokens, MotionTokens, ThemeMap, ThemeTokens, ThemeVariant};
+use crate::schema::{AxisVarGroup, InteractionTokens, MotionTokens, ThemeMap, ThemeTokens, ThemeVariant, AXIS_OWNED_VARS};
 use std::collections::BTreeMap;
 
 /// The base tokens' skin axes as stylesheet lines.
@@ -84,48 +84,26 @@ struct GroupSource<'a> {
     interaction: Option<&'a InteractionTokens>,
 }
 
-impl<'a> GroupSource<'a> {
-    fn value(&self, key: &str) -> Option<&'a str> {
-        let motion = self.motion;
-        let interaction = self.interaction;
-        match key {
-            "transition-fast" => motion?.durations.as_ref()?.fast.as_deref(),
-            "transition-normal" => motion?.durations.as_ref()?.normal.as_deref(),
-            "transition-slow" => motion?.durations.as_ref()?.slow.as_deref(),
-            "transition-timing" => motion?.easings.as_ref()?.standard.as_deref(),
-            "hover-scale" => interaction?.hover_scale.as_deref(),
-            "hover-translate-x" => interaction?.hover_translate_x.as_deref(),
-            "hover-translate-y" => interaction?.hover_translate_y.as_deref(),
-            "active-scale" => interaction?.active_scale.as_deref(),
-            "active-translate-y" => interaction?.active_translate_y.as_deref(),
-            "focus-ring-width" => interaction?.focus_ring_width.as_deref(),
-            "focus-ring-offset" => interaction?.focus_ring_offset.as_deref(),
-            "focus-ring-color" => interaction?.focus_ring_color.as_deref(),
-            "icon-color" => interaction?.icon_color.as_deref(),
-            _ => self.typography?.get(key).map(|v| v.as_str()),
-        }
-    }
-}
-
-/// One default group (`transition-`, `hover-`/`active-`, `focus-`, `icon-`): each default, replaced by the
-/// declared value of that name, then `focus-ring-color`, which has no default, when declared.
+/// One group: each axis-owned var's declared value, else its default, else nothing. `icon-stroke-width`
+/// closes the Icon group; no axis owns it, so it reads `typography`.
 fn emit_group(
     source: &GroupSource<'_>,
     defaults: &BTreeMap<&str, &str>,
-    prefixes: &[&str],
+    group: AxisVarGroup,
     indent: &str,
 ) -> String {
-    let in_group = |key: &str| prefixes.iter().any(|p| key.starts_with(p));
     let mut css = String::new();
-    for (key, default_value) in defaults {
-        if in_group(key) {
-            let value = source.value(key).unwrap_or(default_value);
-            css.push_str(&format!("{}--{}: {};\n", indent, key, value));
+    for var in AXIS_OWNED_VARS.iter().filter(|var| var.group == group) {
+        let declared = (var.value)(source.motion, source.interaction);
+        if let Some(value) = declared.or_else(|| defaults.get(var.name).copied()) {
+            css.push_str(&format!("{}--{}: {};\n", indent, var.name, value));
         }
     }
-    if in_group("focus-ring-color") {
-        if let Some(value) = source.value("focus-ring-color") {
-            css.push_str(&format!("{}--focus-ring-color: {};\n", indent, value));
+    if group == AxisVarGroup::Icon {
+        let key = "icon-stroke-width";
+        let declared = source.typography.and_then(|t| t.get(key)).map(|v| v.as_str());
+        if let Some(value) = declared.or_else(|| defaults.get(key).copied()) {
+            css.push_str(&format!("{}--{}: {};\n", indent, key, value));
         }
     }
     css
@@ -235,22 +213,22 @@ pub(crate) fn generate_tokens_css(
 
     // Transitions
     css.push_str(&format!("{}/* Transitions */\n", indent));
-    css.push_str(&emit_group(&source, defaults, &["transition-"], indent));
+    css.push_str(&emit_group(&source, defaults, AxisVarGroup::Transition, indent));
     css.push('\n');
 
     // Transforms (hover/active states)
     css.push_str(&format!("{}/* Transforms */\n", indent));
-    css.push_str(&emit_group(&source, defaults, &["hover-", "active-"], indent));
+    css.push_str(&emit_group(&source, defaults, AxisVarGroup::Transform, indent));
     css.push('\n');
 
     // Focus
     css.push_str(&format!("{}/* Focus */\n", indent));
-    css.push_str(&emit_group(&source, defaults, &["focus-"], indent));
+    css.push_str(&emit_group(&source, defaults, AxisVarGroup::Focus, indent));
     css.push('\n');
 
     // Icon
     css.push_str(&format!("{}/* Icon */\n", indent));
-    css.push_str(&emit_group(&source, defaults, &["icon-"], indent));
+    css.push_str(&emit_group(&source, defaults, AxisVarGroup::Icon, indent));
     css.push('\n');
 
     // Skin axes (Layer 1 — density / type / motion / iconography / elevation / geometry)
@@ -370,22 +348,22 @@ pub(crate) fn generate_tokens_css_dark(
 
     // Transitions - same as light mode
     css.push_str(&format!("{}/* Transitions */\n", indent));
-    css.push_str(&emit_group(&dark_source, defaults, &["transition-"], indent));
+    css.push_str(&emit_group(&dark_source, defaults, AxisVarGroup::Transition, indent));
     css.push('\n');
 
     // Transforms - same as light mode
     css.push_str(&format!("{}/* Transforms */\n", indent));
-    css.push_str(&emit_group(&dark_source, defaults, &["hover-", "active-"], indent));
+    css.push_str(&emit_group(&dark_source, defaults, AxisVarGroup::Transform, indent));
     css.push('\n');
 
     // Focus - same as light mode
     css.push_str(&format!("{}/* Focus */\n", indent));
-    css.push_str(&emit_group(&dark_source, defaults, &["focus-"], indent));
+    css.push_str(&emit_group(&dark_source, defaults, AxisVarGroup::Focus, indent));
     css.push('\n');
 
     // Icon - same as light mode
     css.push_str(&format!("{}/* Icon */\n", indent));
-    css.push_str(&emit_group(&dark_source, defaults, &["icon-"], indent));
+    css.push_str(&emit_group(&dark_source, defaults, AxisVarGroup::Icon, indent));
     css.push('\n');
 
     // Skin axes (Layer 1 — dark variant overrides cascade per category, same as colors / shadows above)

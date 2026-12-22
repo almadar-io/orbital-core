@@ -2,7 +2,7 @@
 // that happens to be called `orbitalName` or `entityId` never picks another frame: the listener's new state is the
 // one the next delivery sees. JS twin: `almadar-runtime/test/cross-orbital-relay-payload-fields-do-not-key-frames.test.ts`.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
@@ -42,12 +42,12 @@ fn kernel(field: &str) -> std::sync::Arc<RuntimeKernel> {
 
 fn next_delivery_sees_the_relayed_state(field: &str) -> bool {
     let k = kernel(field);
-    let go = k.program_turn().dispatch("Starter", None, "GO", Value::Null).unwrap();
+    let go = run(&k.program_turn(), "Starter", None, "GO", Value::Null).unwrap();
     assert!(
         go.iter().any(|(t, r)| t == "Asker" && r.executed),
         "the relay reached the listener"
     );
-    k.program_turn().dispatch("Asker", None, "PING", Value::Null)
+    run(&k.program_turn(), "Asker", None, "PING", Value::Null)
         .unwrap()
         .iter()
         .any(|(t, r)| t == "Asker" && r.executed)

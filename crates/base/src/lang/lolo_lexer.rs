@@ -228,6 +228,7 @@ pub fn tokenize_with_comments(source: &str) -> Result<(Vec<Token>, Vec<Comment>)
 }
 
 /// A token of the tolerant stream, with byte offsets into the source (see [`lex_tolerant`]).
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoloToken {
@@ -242,6 +243,7 @@ pub struct LoloToken {
     pub text_start: usize,
 }
 
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LoloTokenKind {

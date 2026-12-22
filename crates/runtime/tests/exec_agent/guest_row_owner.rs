@@ -7,7 +7,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::{RuntimeKernel, TurnSteps};
+use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -84,18 +84,18 @@ fn open_guests(kernel: &RuntimeKernel) -> bool {
 #[test]
 fn a_guest_program_open_ran_in_a_keyed_row_ends_when_the_row_drops() {
     let kernel = host();
-    kernel.program_turn().dispatch("Line", Some("r1"), "WORK", program_payload()).expect("the row opens the guest");
+    crate::support::door::run(&kernel.program_turn(), "Line",Some("r1"), "WORK", program_payload()).expect("the row opens the guest");
     assert!(open_guests(&kernel), "control: the row's open made the guest");
-    kernel.program_turn().dispatch("Line", Some("r1"), "END", Value::Null).expect("the row ends");
+    crate::support::door::run(&kernel.program_turn(), "Line",Some("r1"), "END", Value::Null).expect("the row ends");
     assert!(!open_guests(&kernel), "the guest the dropped row opened is still open");
 }
 
 #[test]
 fn a_guest_program_open_ran_at_boot_outlives_a_row_drop() {
     let kernel = host();
-    kernel.program_turn().dispatch("Desk", None, "BOOT", program_payload()).expect("the program opens the guest");
+    crate::support::door::run(&kernel.program_turn(), "Desk",None, "BOOT", program_payload()).expect("the program opens the guest");
     assert!(open_guests(&kernel), "control: the program's open made the guest");
-    kernel.program_turn().dispatch("Line", Some("r1"), "ENTER", Value::Null).expect("an unrelated row enters");
-    kernel.program_turn().dispatch("Line", Some("r1"), "LEAVE", Value::Null).expect("and leaves, so it drops");
+    crate::support::door::run(&kernel.program_turn(), "Line",Some("r1"), "ENTER", Value::Null).expect("an unrelated row enters");
+    crate::support::door::run(&kernel.program_turn(), "Line",Some("r1"), "LEAVE", Value::Null).expect("and leaves, so it drops");
     assert!(open_guests(&kernel), "a row's drop closed a guest the program opened");
 }

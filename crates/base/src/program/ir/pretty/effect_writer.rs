@@ -1,6 +1,7 @@
 //! Writing an effect.
 
 use super::*;
+use crate::ir::effects::OirFetch;
 
 impl PrettyPrinter {
     pub(super) fn write_effect(&mut self, effect: &OirEffect) {
@@ -27,13 +28,8 @@ impl PrettyPrinter {
                 }
                 self.write(")");
             }
-            OirEffect::Fetch {
-                entity_type,
-                id,
-                filter,
-                nearest,
-                ..
-            } => {
+            OirEffect::Fetch(fetch) => {
+                let OirFetch { entity_type, id, filter, nearest, .. } = &**fetch;
                 self.write(&format!("fetch(\"{}\"", entity_type));
                 if let Some(n) = nearest {
                     self.write(", nearest: ");

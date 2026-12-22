@@ -3,41 +3,8 @@
 use std::prelude::v1::*;
 
 use super::macros::*;
+use super::util::{guest_option, readable, refuse};
 use super::*;
-
-fn readable<'a>(ctx: &'a BindingContext, op: &str) -> Result<&'a dyn crate::evaluator::context::KernelIntrospect, OrbitalError> {
-    let kernel = ctx.kernel_introspect(op)?;
-    if kernel.may_sched_read() {
-        Ok(kernel)
-    } else {
-        Err(refuse(format!("{op}: denied: no `sched: {{ \"introspect\": [read] }}` grant covers it")))
-    }
-}
-
-fn refuse(message: String) -> OrbitalError {
-    OrbitalError::Eval(EvalError::InvalidArgument(message))
-}
-
-/// The `{ guest? }` options of `sched/slots`, `sched/queues` and `sched/units`, read as `proc/table` reads its own: the open guest's handle.
-fn guest_option(args: &[&Value], op: &str) -> Result<Option<String>, OrbitalError> {
-    if args.len() > 1 {
-        return Err(OrbitalError::Eval(EvalError::ArityMismatch { operator: op.to_string(), expected: 1, actual: args.len() }));
-    }
-    match args.first().copied() {
-        None | Some(Value::Null) => Ok(None),
-        Some(options) => {
-            let fields = options.as_object().ok_or_else(|| refuse(format!("{op}: the options are a record {{ guest? }}")))?;
-            if let Some(key) = fields.keys().find(|key| key.as_str() != "guest") {
-                return Err(refuse(format!("{op}: the options have no field `{}`", key.as_str())));
-            }
-            match fields.get("guest") {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(handle)) => Ok(Some(handle.as_str().to_string())),
-                Some(_) => Err(refuse(format!("{op}: `guest` is the handle program/open answered"))),
-            }
-        }
-    }
-}
 
 /// sched/slots (options?) - the scheduler slots (of `options.guest`'s kernel when named): `[{ slot, queued, sleeping }]`
 pub struct SchedSlotsOp;
@@ -45,7 +12,7 @@ impl StrictOperator for SchedSlotsOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "sched/slots";
         let guest = guest_option(args, OP)?;
-        readable(ctx, OP)?.sched_slots(guest.as_deref()).map_err(refuse)
+        readable(ctx, OP, "sched", |kernel| kernel.may_sched_read())?.sched_slots(guest.as_deref()).map_err(refuse)
     }
 }
 
@@ -55,7 +22,7 @@ impl StrictOperator for SchedQueuesOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "sched/queues";
         let guest = guest_option(args, OP)?;
-        readable(ctx, OP)?.sched_queues(guest.as_deref()).map_err(refuse)
+        readable(ctx, OP, "sched", |kernel| kernel.may_sched_read())?.sched_queues(guest.as_deref()).map_err(refuse)
     }
 }
 
@@ -65,7 +32,7 @@ impl StrictOperator for SchedRecordedOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "sched/recorded";
         require_arity!(args, OP, == 0);
-        readable(ctx, OP)?.sched_recorded().map_err(refuse)
+        readable(ctx, OP, "sched", |kernel| kernel.may_sched_read())?.sched_recorded().map_err(refuse)
     }
 }
 
@@ -75,7 +42,7 @@ impl StrictOperator for SchedUnitsOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "sched/units";
         let guest = guest_option(args, OP)?;
-        readable(ctx, OP)?.sched_units(guest.as_deref()).map_err(refuse)
+        readable(ctx, OP, "sched", |kernel| kernel.may_sched_read())?.sched_units(guest.as_deref()).map_err(refuse)
     }
 }
 

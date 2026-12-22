@@ -2,14 +2,14 @@
 //! stored row lacks reads as its declared default, and one with no default is a misfit, never a hole a reader typed by
 //! the entity meets as null.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door;
 use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::resumable::{drive_blocking, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -47,14 +47,13 @@ fn list_one(row: serde_json::Value) -> (Option<String>, Option<Value>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(schema()).unwrap();
-    let progress = kernel.program_turn().start_dispatch("TaskList", None, "LIST", Value::Null, None, None).unwrap();
-    let outcomes = drive_blocking(&kernel, progress, &|request| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(row.clone()))])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    })
-    .unwrap();
+    })));
+    let outcomes = door::run(&kernel.program_turn(), "TaskList", None, "LIST", Value::Null).unwrap();
     let results: Vec<_> = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).collect();
     let error = results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).and_then(|r| r.error.clone());
     let listed = results.iter().find_map(|r| match &r.effect {

@@ -1402,7 +1402,7 @@ impl Renders {
         let Some(mut lent) = self.records.write_existing(KeyRef::of(process), |record| record.renders.lend()) else {
             return Vec::new();
         };
-        let out = lent.stale(meter, islands, &self.shared, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale);
+        let out = lent.stale(&self.shared, crate::render_store::StaleReads { meter, islands, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale });
         self.records.write(process, |record| record.renders.take_back(lent));
         out
     }

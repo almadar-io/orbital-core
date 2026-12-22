@@ -361,7 +361,7 @@ pub use entity::{
     compose_nullability, tuple_slots_of, AccessWaivers, AssetAspect, AssetDimension, Cardinality,
     EntityDefinition, EntityIndex, IndexNearest, FieldDefinition, FieldUpdate, FieldProjection, FieldType, FIELD_TYPE_NAMES, OnDelete,
     Persistence, RelationDefinition, SemanticAssetRef, TagReading, TypeVarName, UnionVariantChoice,
-    VisualStyle, FRAMEWORK_STAMPED_FIELDS,
+    VisualStyle, FRAMEWORK_STAMPED_FIELDS, is_primitive_kind,
 };
 pub use events::{
     callsite_payload_path, capture_callsite_payload, collect_callsite_payload_paths,
@@ -397,7 +397,7 @@ pub use theme::{
     InteractionTokens, MotionEntryTokens, MotionIntent, MotionIntentMap, MotionShapeTokens, MotionTokens, SceneTokens,
     SpacingScale, SurfaceTokens, ThemeDefinition, ThemeMap, ThemeRef, ThemeTokens, ThemeVariant,
     TypeIntent, TypeIntentMap, TypeScale, TypeScaleEntry, TypeScaleTokens, TypeSizeKey, TypeSlot,
-    TypeWeight, axis_owned_typography_key, AXIS_OWNED_TYPOGRAPHY_KEYS, BASE_BUSY_DELAY_MS,
+    TypeWeight, axis_owned_typography_key, AxisOwnedVar, AxisVarGroup, AXIS_OWNED_VARS, BASE_BUSY_DELAY_MS,
 };
 pub use traits::{
     retired_trait_keys, ConfigField, DispatchMode, EntityFieldContract, RetiredTraitKey,

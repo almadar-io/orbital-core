@@ -40,45 +40,16 @@ pub struct ProcGrant {
     pub kinds: Vec<ProcKind>,
 }
 
-/// What a `proc` grant's target names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcTarget {
-    Introspect,
-    Lifecycle,
-    Mailbox,
-}
-
-impl ProcTarget {
-    /// The `.lolo` / `.orb` spelling.
-    pub fn name(self) -> &'static str {
-        match self {
-            ProcTarget::Introspect => "introspect",
-            ProcTarget::Lifecycle => "lifecycle",
-            ProcTarget::Mailbox => "mailbox",
-        }
-    }
-}
-
-impl ProcKind {
-    /// The one target that lists this kind.
-    pub fn target(self) -> ProcTarget {
-        match self {
-            ProcKind::Read => ProcTarget::Introspect,
-            ProcKind::Create | ProcKind::Drop => ProcTarget::Lifecycle,
-            ProcKind::Post | ProcKind::Take | ProcKind::Hold | ProcKind::Release | ProcKind::Monitor => ProcTarget::Mailbox,
-        }
-    }
-}
-
-/// The capability a `proc` grant target names; `None` for any target but `introspect`, `lifecycle` and `mailbox`.
-pub fn proc_target(target: &str) -> Option<ProcTarget> {
-    [ProcTarget::Introspect, ProcTarget::Lifecycle, ProcTarget::Mailbox].into_iter().find(|known| known.name() == target)
-}
+grant_family!("proc", ProcGrant, ProcKind, ProcTarget, proc_target {
+    Introspect => "introspect" [Read],
+    Lifecycle => "lifecycle" [Create, Drop],
+    Mailbox => "mailbox" [Post, Take, Hold, Release, Monitor],
+});
 
 impl OsGrants {
     /// Whether a grant on the target `kind` belongs to lists `kind`.
     pub fn proc_allows(&self, kind: ProcKind) -> bool {
-        self.proc.iter().any(|g| g.kinds.contains(&kind) && proc_target(&g.target) == Some(kind.target()))
+        ProcGrant::allows(&self.proc, kind)
     }
 }
 

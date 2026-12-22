@@ -3124,3 +3124,50 @@ fn open_refusals_name_passed_grants_and_env_names_the_opener_does_not_hold() {
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(open_refusals(&held, None, &["SHARED", "OTHER"]), vec!["env \"OTHER\"".to_string()]);
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeKind {
+    Look,
+    Touch,
+}
+
+named_kinds!(ProbeKind { Look => "look", Touch => "touch" });
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeGrant {
+    target: String,
+    kinds: Vec<ProbeKind>,
+}
+
+grant_family!("probe", ProbeGrant, ProbeKind, ProbeTarget, probe_target {
+    Eye => "eye" [Look],
+    Hand => "hand" [Touch],
+});
+
+#[test]
+fn fourth_family_added_by_one_line_unions_atoms_and_validates() {
+    let probe = |target: &str, kinds: &[ProbeKind]| ProbeGrant { target: target.to_string(), kinds: kinds.to_vec() };
+    let mut held = vec![probe("eye", &[ProbeKind::Look])];
+    super::matching::family_union(&mut held, &[probe("eye", ProbeKind::ALL), probe("hand", &[ProbeKind::Touch])]);
+    assert_eq!(held, vec![probe("eye", ProbeKind::ALL), probe("hand", &[ProbeKind::Touch])]);
+
+    let mut atoms = Vec::new();
+    super::entries::family_atoms(&held, |path, label, entry: ProbeGrant| atoms.push((path, label, entry.kinds.len())));
+    assert_eq!(atoms.len(), 3);
+    assert_eq!(atoms[2], ("probe[1]".to_string(), format!("probe {:?} {}", "hand", ProbeKind::Touch.name()), 1));
+
+    let mut problems = Vec::new();
+    super::entries::family_problems(&[probe("nose", &[])], &mut |path, message| problems.push((path, message)));
+    super::entries::family_problems(&held, &mut |path, message| problems.push((path, message)));
+    assert_eq!(
+        problems,
+        vec![
+            ("probe[0]".to_string(), "\"nose\" is not `eye` or `hand`".to_string()),
+            ("probe[0]".to_string(), "\"nose\" grants no kind".to_string()),
+            ("probe[0]".to_string(), "\"eye\" does not grant `touch`; `touch` is a `hand` kind".to_string()),
+        ]
+    );
+    assert_eq!(probe_target("eye"), Some(ProbeTarget::Eye));
+    assert!(ProbeGrant::allows(&held, ProbeKind::Touch));
+    assert!(!ProbeGrant::allows(&[probe("eye", &[ProbeKind::Touch])], ProbeKind::Touch), "control: a kind under another target");
+}

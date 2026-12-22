@@ -1,7 +1,4 @@
 //! EXEC-STEP conformance: what a step's effects do to the trait's frame.
-
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::value::Value;
 use serde_json::{json, Value as Json};
 use crate::support::TestKernel;
@@ -22,8 +19,8 @@ fn exec_step_3_set_merges_into_the_frame_and_keeps_untouched_fields() {
                     ] } }]
         }]
     }));
-    kernel.program_turn().dispatch("Writer", None, "WRITE_A", Value::Null).unwrap();
-    kernel.program_turn().dispatch("Writer", None, "WRITE_B", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Writer", None, "WRITE_A", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Writer", None, "WRITE_B", Value::Null).unwrap();
 
     let frame = kernel.program_turn().snapshot_trait("Writer", None).entity;
     assert_eq!(frame.get_path("b").as_deref(), Some(&Value::from("second")));
@@ -47,7 +44,7 @@ fn exec_step_6_an_absent_payload_reads_as_an_empty_object() {
                     "transitions": [{ "from": "on", "to": "on", "event": "LOOK", "effects": [["set", "@entity.seen", "@payload"]] }] } }]
         }]
     }));
-    kernel.program_turn().dispatch("Reader", None, "LOOK", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Reader", None, "LOOK", Value::Null).unwrap();
     assert_eq!(kernel.program_turn().snapshot_trait("Reader", None).entity.get_path("seen").as_deref(), Some(&empty_object()));
 }
 
@@ -86,7 +83,7 @@ fn settled_effects(persist: Json) -> Vec<(String, Option<String>)> {
                     "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [persist, ["emit", "AFTER", {}]] }] } }]
         }]
     }));
-    let outcomes = kernel.program_turn().dispatch("Notes", None, "GO", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Notes", None, "GO", Value::Null).unwrap();
     orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Notes", "GO")
         .effect_results
         .unwrap_or_default()

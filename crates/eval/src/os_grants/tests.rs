@@ -1794,6 +1794,6 @@ fn a_config_env_value_needs_an_env_grant() {
     let granted = json!({ "env": ["S3_DATA_DIR"] });
     assert!(config_env_findings(&env_knob_program(granted, "string")).is_empty());
     let ungranted = config_env_findings(&env_knob_program(json!({ "env": ["OTHER"] }), "string"));
-    assert_eq!(ungranted.iter().map(|f| f.code).collect::<Vec<_>>(), vec![CONFIG_ENV_UNGRANTED]);
+    assert_eq!(ungranted.iter().map(|f| f.code).collect::<Vec<_>>(), vec![ConfigEnvCode::Ungranted]);
     assert_eq!((ungranted[0].knob.as_str(), ungranted[0].variable.as_str()), ("dir", "S3_DATA_DIR"));
 }

@@ -320,7 +320,7 @@ pub(super) fn whole_count(
 pub struct CountOp;
 impl Operator for CountOp {
     fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
-        if operand == 0 { orbital_core_base::ir::step::OperandRead::InPlace } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+        super::util::operand_read_at(operand, 0, orbital_core_base::ir::step::OperandRead::InPlace)
     }
 
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
@@ -720,7 +720,7 @@ impl StrictOperator for ArraySliceOp {
             return Ok(Value::array(vec![]));
         }
 
-        if let Some(window) = packed_window(&array, start_idx, end_idx) {
+        if let Some(window) = packed_window(array, start_idx, end_idx) {
             return Ok(window);
         }
         Ok(Value::array(array.view().iter().skip(start_idx).take(end_idx - start_idx).map(Cow::into_owned).collect::<Vec<Value>>()))
@@ -1295,7 +1295,7 @@ impl StrictOperator for ArrayAvgOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         require_arity!(args, "avg", 1);
         match packed_numbers(args) {
-            Some(Packed::Ints(items)) if items.is_empty() => return Ok(Value::Null),
+            Some(Packed::Ints([])) => return Ok(Value::Null),
             Some(Packed::Ints(items)) => return Ok(Value::Number(items.iter().map(|n| *n as f64).sum::<f64>() / items.len() as f64)),
             Some(Packed::Floats(items)) => return Ok(Value::Number(items.iter().sum::<f64>() / items.len() as f64)),
             None => {}
@@ -1523,7 +1523,7 @@ impl OwningOperator for ArrayShuffleOp {
         let journaled = [Value::Array(array.clone())];
         super::math::drawn(ctx, "array/shuffle", &journaled, |rng| {
             let mut shuffled = array.clone();
-            fn deal<T>(items: &mut Vec<T>, rng: &mut rand_chacha::ChaCha20Rng) {
+            fn deal<T>(items: &mut [T], rng: &mut rand_chacha::ChaCha20Rng) {
                 for i in (1..items.len()).rev() {
                     let j = super::math::below(rng, i as u64 + 1) as usize;
                     items.swap(i, j);

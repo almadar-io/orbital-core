@@ -104,7 +104,6 @@ fn deserialize_route_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
 /// docs/Almadar_LOLO_Expects_Proposal.md.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-#[expect(clippy::large_enum_variant, reason = "public unboxed layout is the API; the Entity variant carries the access policies and propositions inline")]
 pub enum ExpectDeclaration {
     /// `expects entity Customer [identity] { role : "admin" | "member" }` — the `@user`
     /// fields this orbital reads, typed. Bare `expects entity [identity]` (no name, no
@@ -252,6 +251,15 @@ impl Orbital {
     /// True for a spec orbital (see the `spec` field).
     pub fn is_spec(&self) -> bool {
         self.spec
+    }
+
+    /// The primary entity, then the auxiliaries in declared order.
+    pub fn entity_refs(&self) -> impl Iterator<Item = &EntityRef> {
+        std::iter::once(&self.entity).chain(self.auxiliary_entities.iter().flatten())
+    }
+
+    pub fn entity_refs_mut(&mut self) -> impl Iterator<Item = &mut EntityRef> {
+        std::iter::once(&mut self.entity).chain(self.auxiliary_entities.iter_mut().flatten())
     }
 }
 

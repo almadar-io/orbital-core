@@ -1946,7 +1946,7 @@ fn counting_a_programs_held_bytes_writes_no_text_and_counts_a_shared_expression_
     let expanded = serde_json::to_vec(&schema).unwrap().len() as u64;
     let window = alloc_meter::PeakWindow::open();
     let mut held = orbital_core_base::held::HeldBytes::default();
-    held.serialized(&schema);
+    held.serialized(&schema).unwrap();
     let peak = window.close().unwrap();
     println!("HELD_PEAK {peak} HELD {} EXPANDED {expanded}", held.bytes());
     assert!(peak < 64 * 1024, "counting held {peak} bytes");
@@ -1984,7 +1984,7 @@ fn growth(scan: impl Fn(&OrbitalSchema)) -> (usize, usize) {
 fn g_orbital_core_376_scans_of_a_program_allocate_nothing_per_node_it_holds() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let keys = growth(|schema| {
-        let keys = orbital_core_base::messages::used_message_keys(schema);
+        let keys = orbital_core_base::messages::used_message_keys(schema).unwrap();
         assert!(keys.contains("app:title"), "{keys:?}");
     });
     let env = growth(|schema| {

@@ -217,6 +217,12 @@ pub fn payload_array_item_type(field_type: &str) -> Option<&str> {
     trimmed.strip_prefix('[')?.strip_suffix(']')
 }
 
+/// The key and value texts of a `Map<K,V>` type text. The key is a comma-free atom, so split on the FIRST comma
+/// (the value may itself be `Map<…>`/`[…]`).
+pub fn payload_map_item_types(field_type: &str) -> Option<(&str, &str)> {
+    field_type.trim().strip_prefix("Map<")?.strip_suffix('>')?.split_once(',')
+}
+
 /// The type a `.orb` payload type text names: `[X]`, `Map<K,V>`, a tuple, a primitive or semantic keyword, a
 /// `$var`; any other identifier is the entity (or alias) of that name, as a `Reference`. A text with no shape
 /// (empty, a bare `array`, `json`) is a [`ShapeError`].
@@ -234,14 +240,11 @@ pub fn payload_type_shape(field_type: &str) -> Result<OirType, ShapeError> {
     if let Some(inner) = payload_array_item_type(trimmed) {
         return Ok(OirType::array(payload_type_shape(inner).map_err(|e| e.within("[]"))?));
     }
-    // The key is a comma-free atom, so split on the FIRST comma (the value may itself be `Map<…>`/`[…]`).
-    if let Some(inner) = trimmed.strip_prefix("Map<").and_then(|s| s.strip_suffix('>')) {
-        if let Some(comma) = inner.find(',') {
-            return Ok(OirType::map(
-                payload_type_shape(&inner[..comma]).map_err(|e| e.within("key"))?,
-                payload_type_shape(&inner[comma + 1..]).map_err(|e| e.within("[]"))?,
-            ));
-        }
+    if let Some((key, value)) = payload_map_item_types(trimmed) {
+        return Ok(OirType::map(
+            payload_type_shape(key).map_err(|e| e.within("key"))?,
+            payload_type_shape(value).map_err(|e| e.within("[]"))?,
+        ));
     }
     // Builtins are matched as the language spells them; another casing is a program's own type name.
     match trimmed {
@@ -615,25 +618,26 @@ pub fn declared_alias_shape(members: &[crate::schema::types::PayloadField]) -> R
 /// value must fit its field's type, an absent field passes and null passes only at a nullable one. One definition for
 /// the kernel's row intake and the checker's view of a row.
 pub fn entity_row_type(entity: &crate::schema::types::EntityDefinition) -> Result<OirType, ShapeError> {
-    let mut fields = Vec::new();
-    for field in &entity.fields {
-        let Some(name) = field.name.as_ref() else { continue };
-        let mut declared = OirField::new(name.clone(), field_shape(field).map_err(|e| e.within(name.clone()))?);
-        declared.required = false;
-        fields.push(declared);
-    }
-    Ok(OirType::Struct { fields: fields.into(), additional: None })
+    row_record(entity, |_, shape| shape)
 }
 
 /// An entity's row as a payload carries it: as [`entity_row_type`], and a field declared without `!` admits null,
 /// since in a payload null and absent are one thing (EXEC-EVAL-9a, G-CROSS-1154).
 pub fn entity_payload_row_type(entity: &crate::schema::types::EntityDefinition) -> Result<OirType, ShapeError> {
+    row_record(entity, |field, shape| {
+        if field.required == Some(true) || matches!(shape, OirType::Optional { .. }) { shape } else { OirType::optional(shape) }
+    })
+}
+
+fn row_record(
+    entity: &crate::schema::types::EntityDefinition,
+    carried: impl Fn(&FieldDefinition, OirType) -> OirType,
+) -> Result<OirType, ShapeError> {
     let mut fields = Vec::new();
     for field in &entity.fields {
         let Some(name) = field.name.as_ref() else { continue };
         let shape = field_shape(field).map_err(|e| e.within(name.clone()))?;
-        let shape = if field.required == Some(true) || matches!(shape, OirType::Optional { .. }) { shape } else { OirType::optional(shape) };
-        let mut declared = OirField::new(name.clone(), shape);
+        let mut declared = OirField::new(name.clone(), carried(field, shape));
         declared.required = false;
         fields.push(declared);
     }

@@ -744,30 +744,105 @@ pub struct InteractionTokens {
     pub icon_color: Option<String>,
 }
 
-/// The `typography` keys that moved to the typed axes: `transition-*` to `motion`, the rest to `interaction`.
-pub const AXIS_OWNED_TYPOGRAPHY_KEYS: &[&str] = &[
-    "transition-fast",
-    "transition-normal",
-    "transition-slow",
-    "transition-timing",
-    "hover-scale",
-    "hover-translate-x",
-    "hover-translate-y",
-    "active-scale",
-    "active-translate-y",
-    "focus-ring-width",
-    "focus-ring-offset",
-    "focus-ring-color",
-    "icon-color",
+/// The stylesheet group an axis-owned css var is emitted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxisVarGroup {
+    Transition,
+    Transform,
+    Focus,
+    Icon,
+}
+
+impl AxisVarGroup {
+    /// The typed axis that declares the group's vars.
+    pub fn axis(self) -> &'static str {
+        match self {
+            AxisVarGroup::Transition => "motion",
+            AxisVarGroup::Transform | AxisVarGroup::Focus | AxisVarGroup::Icon => "interaction",
+        }
+    }
+}
+
+/// A css var a typed axis owns: its group, its name without `--`, and where the axes declare it.
+pub struct AxisOwnedVar {
+    pub group: AxisVarGroup,
+    pub name: &'static str,
+    pub value: for<'a> fn(Option<&'a MotionTokens>, Option<&'a InteractionTokens>) -> Option<&'a str>,
+}
+
+/// The `typography` keys that moved to the typed axes, in the order each group is emitted.
+pub const AXIS_OWNED_VARS: &[AxisOwnedVar] = &[
+    AxisOwnedVar {
+        group: AxisVarGroup::Transition,
+        name: "transition-fast",
+        value: |motion, _| motion?.durations.as_ref()?.fast.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transition,
+        name: "transition-normal",
+        value: |motion, _| motion?.durations.as_ref()?.normal.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transition,
+        name: "transition-slow",
+        value: |motion, _| motion?.durations.as_ref()?.slow.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transition,
+        name: "transition-timing",
+        value: |motion, _| motion?.easings.as_ref()?.standard.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transform,
+        name: "active-scale",
+        value: |_, interaction| interaction?.active_scale.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transform,
+        name: "active-translate-y",
+        value: |_, interaction| interaction?.active_translate_y.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transform,
+        name: "hover-scale",
+        value: |_, interaction| interaction?.hover_scale.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transform,
+        name: "hover-translate-x",
+        value: |_, interaction| interaction?.hover_translate_x.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Transform,
+        name: "hover-translate-y",
+        value: |_, interaction| interaction?.hover_translate_y.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Focus,
+        name: "focus-ring-offset",
+        value: |_, interaction| interaction?.focus_ring_offset.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Focus,
+        name: "focus-ring-width",
+        value: |_, interaction| interaction?.focus_ring_width.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Focus,
+        name: "focus-ring-color",
+        value: |_, interaction| interaction?.focus_ring_color.as_deref(),
+    },
+    AxisOwnedVar {
+        group: AxisVarGroup::Icon,
+        name: "icon-color",
+        value: |_, interaction| interaction?.icon_color.as_deref(),
+    },
 ];
 
-/// The first `typography` key of `typography` that a typed axis owns.
-pub fn axis_owned_typography_key(typography: Option<&ThemeMap>) -> Option<&'static str> {
+/// The first var of the table that `typography` declares though a typed axis owns it.
+pub fn axis_owned_typography_key(typography: Option<&ThemeMap>) -> Option<&'static AxisOwnedVar> {
     let typography = typography?;
-    AXIS_OWNED_TYPOGRAPHY_KEYS
-        .iter()
-        .copied()
-        .find(|key| typography.contains_key(*key))
+    AXIS_OWNED_VARS.iter().find(|var| typography.contains_key(var.name))
 }
 
 pub type ThemeMap = crate::collections::IndexMap<String, String>;

@@ -143,6 +143,24 @@ mod nav_entry_tests {
         from_json_value(&json).unwrap()
     }
 
+    fn page(json: serde_json::Value) -> PageDefinition {
+        from_json_value(&json).unwrap()
+    }
+
+    #[test]
+    fn a_page_an_endpoint_protocol_serves_serves_on_the_server_and_lists_its_traits() {
+        let served = page(serde_json::json!({ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Seed" }] }));
+        assert!(served.serves_on_server());
+        assert_eq!(served.listed_traits().collect::<Vec<_>>(), vec!["Seed"]);
+    }
+
+    #[test]
+    fn control_a_route_page_does_not_serve_on_the_server_and_lists_nothing() {
+        let route = page(serde_json::json!({ "name": "Home", "path": "/" }));
+        assert!(!route.serves_on_server());
+        assert_eq!(route.listed_traits().count(), 0);
+    }
+
     #[test]
     fn g_orb_282_nav_entries_are_the_labelled_root_route_pages_once_per_path_in_order() {
         let listed = pages(serde_json::json!([
@@ -182,6 +200,17 @@ impl PageDefinition {
 
     pub fn protocol_name(&self) -> &str {
         self.protocol.as_deref().unwrap_or(crate::protocols::ROUTE)
+    }
+
+    /// Whether an endpoint protocol serves this page from a side other than the client.
+    pub fn serves_on_server(&self) -> bool {
+        use crate::protocols::{protocol_after_preflight, ProtocolSide};
+        protocol_after_preflight(self.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client)
+    }
+
+    /// The names of the traits this page lists.
+    pub fn listed_traits(&self) -> impl Iterator<Item = &str> {
+        self.traits.iter().flatten().filter_map(TraitReference::trait_name)
     }
 }
 

@@ -60,7 +60,7 @@ struct OrderState {
 enum Slot {
     /// Begun, not yet settled.
     Open,
-    Ready(jobs::Job),
+    Ready(Box<jobs::Job>),
     Running,
     Done(Result<Vec<EventResponse>, BridgeError>),
 }
@@ -357,9 +357,7 @@ impl ClientKernel {
     fn named(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
         let mut server_hosted = std::collections::HashSet::new();
         for orbital in &schema.orbitals {
-            let entities =
-                std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten());
-            for entity in entities {
+            for entity in orbital.entity_refs() {
                 if let orbital_core_base::schema::types::EntityRef::Inline(def) = entity {
                     if !def.is_client_resident() {
                         server_hosted.insert(def.name.clone());
@@ -454,12 +452,12 @@ impl ClientKernel {
 
     /// The rows of `entity_type` this client's kernel holds; `None` for an entity a server holds, whose rows only reach
     /// the client in a response.
-    pub fn held_rows(&self, entity_type: &str) -> Option<Vec<Value>> {
+    pub fn held_rows(&self, entity_type: &str) -> Option<Vec<Arc<Value>>> {
         if self.server_hosted.contains(entity_type) {
             return None;
         }
         match crate::entity_source::EntitySource::list(self.embedded.entities().as_ref(), entity_type) {
-            Ok(rows) => Some(rows.into_iter().map(|row| (*row).clone()).collect()),
+            Ok(rows) => Some(rows),
             Err(error) => {
                 tracing::warn!(target: "almadar::client", entity = %entity_type, %error, "the client kernel's rows were not read");
                 None
@@ -623,9 +621,9 @@ impl ClientKernel {
 
     /// The resolved theme's `canvasTheme` (orbital-core `canvas_theme`): what the Rust-drawn scenes
     /// paint with, as the mobile hosts read it from the kernel snapshot.
-    pub fn canvas_theme(&self) -> serde_json::Value {
+    pub fn canvas_theme(&self) -> Result<serde_json::Value, BridgeError> {
         let theme = self.embedded.kernel().program_turn().resolved_theme();
-        serde_json::to_value(crate::canvas_theme::canvas_theme(&theme.tokens)).unwrap_or_default()
+        serde_json::to_value(crate::canvas_theme::canvas_theme(&theme.tokens)).map_err(|e| BridgeError::Parse(format!("canvas theme: {e}")))
     }
 
     /// The theme's busy delay for awaiting skeletons, or `None` when the theme leaves them off
@@ -782,7 +780,7 @@ impl ClientKernel {
             origin: (routed.leg.target_trait.clone().unwrap_or_default(), routed.leg.event.clone()),
             legs: vec![PlannedLeg::follow_on(routed.clone())],
             flight: None,
-            base: jobs::Base::Fresh(EventResponse { success: true, ..Default::default() }),
+            base: jobs::Base::Fresh(Box::new(EventResponse { success: true, ..Default::default() })),
         });
         let cascades = begun.dispatches.iter().enumerate().map(|(index, (trait_name, dispatch, planned))| {
             let base = if include_local {
@@ -790,7 +788,7 @@ impl ClientKernel {
             } else {
                 EventResponse { success: true, ..Default::default() }
             };
-            Self::post_unit(trait_name, &dispatch.seed.1, planned, jobs::Base::Fresh(base))
+            Self::post_unit(trait_name, &dispatch.seed.1, planned, jobs::Base::Fresh(Box::new(base)))
         });
         jobs::Job::new(first, ticks_own.chain(cascades).collect())
     }
@@ -1243,7 +1241,7 @@ impl ClientKernel {
         }
         let order = &flight.order;
         let mut state = order.state.lock();
-        state.slots.insert(flight.number, Slot::Ready(job));
+        state.slots.insert(flight.number, Slot::Ready(Box::new(job)));
         loop {
             if matches!(state.slots.get(&flight.number), Some(Slot::Done(_))) {
                 let done = state.slots.remove(&flight.number);
@@ -1262,7 +1260,7 @@ impl ClientKernel {
                 Some((number, true)) => {
                     let Some(Slot::Ready(job)) = state.slots.insert(number, Slot::Running) else { continue };
                     drop(state);
-                    let done = self.run_alone(job);
+                    let done = self.run_alone(*job);
                     state = order.state.lock();
                     state.slots.insert(number, Slot::Done(done));
                     order.ready.notify_all();

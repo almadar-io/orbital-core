@@ -444,24 +444,25 @@ impl GuestLazy {
 }
 
 impl GuestLazy {
-    fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {
+    fn held(&self, held: &mut orbital_core_base::held::HeldBytes) -> Result<(), serde_json::Error> {
         if let LazyFrom::Carried(programs) = &self.from {
             for (file, program) in programs {
                 held.raw(file.capacity() as u64);
-                held.serialized(program);
+                held.serialized(program)?;
             }
         }
         for (file, program) in self.read.lock().iter() {
             held.raw(file.capacity() as u64);
-            held.serialized(program);
+            held.serialized(program)?;
         }
+        Ok(())
     }
 }
 
 impl GuestSession {
     /// The lazy programs this guest carries or has read (EXEC-COST-2).
-    pub(crate) fn held_lazy(&self, held: &mut orbital_core_base::held::HeldBytes) {
-        self.lazy.held(held);
+    pub(crate) fn held_lazy(&self, held: &mut orbital_core_base::held::HeldBytes) -> Result<(), serde_json::Error> {
+        self.lazy.held(held)
     }
 }
 
@@ -481,7 +482,7 @@ impl LazySource for GuestLazySource {
 fn client_program_of(program: &OrbitalSchema) -> Result<Value, AgentPortFailure> {
     let program = orbital_core_base::value_serialize::to_canonical_value(program)
         .map_err(|e| failure(format!("the guest's program does not serialize: {e}")))?;
-    Ok(orbital_core_base::runs_on::client_program(program))
+    orbital_core_base::runs_on::client_program(program).map_err(|e| failure(format!("the guest's client program: {e}")))
 }
 
 /// The compiled islands of the traits of `schema` the client program `client` carries (matched by trait name), each

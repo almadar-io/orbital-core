@@ -33,15 +33,18 @@ pub fn map_callback_lists(def: &TraitDefinition) -> Vec<Shared<Vec<SExpression>>
 }
 
 fn collect(expr: &SExpression, found: &mut Vec<Shared<Vec<SExpression>>>) {
-    expr.walk_lists(&mut |items| {
-        if matches!(items.first().and_then(SExpression::as_str), Some("array/map" | "array/pmap")) {
-            if let Some(callback @ SExpression::Array(list)) = items.get(2) {
-                if Callback::literal(callback).is_some() {
-                    found.push(list.clone());
-                }
-            }
-        }
-    });
+    expr.walk_lists(&mut |items| found.extend(literal_map_callback(items).cloned()));
+}
+
+/// The literal `(fn …)` list of an `array/map` / `array/pmap` call written as `items`.
+pub(super) fn literal_map_callback(items: &[SExpression]) -> Option<&Shared<Vec<SExpression>>> {
+    if !matches!(items.first().and_then(SExpression::as_str), Some("array/map" | "array/pmap")) {
+        return None;
+    }
+    match items.get(2) {
+        Some(callback @ SExpression::Array(list)) if Callback::literal(callback).is_some() => Some(list),
+        _ => None,
+    }
 }
 
 fn numeric_kinds(callbacks: Vec<(Shared<Vec<SExpression>>, OirType)>) -> Vec<(Shared<Vec<SExpression>>, ListKind)> {

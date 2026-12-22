@@ -5,7 +5,7 @@
 /// The first of `later` that some trait binds, when no trait binds `primary`; `None` when the primary is bound
 /// or no later entity is.
 pub fn unbound_primary<'a>(primary: &str, later: &[&'a str], bindings: &[Option<&str>]) -> Option<&'a str> {
-    let binds = |name: &str| bindings.iter().any(|b| *b == Some(name));
+    let binds = |name: &str| bindings.contains(&Some(name));
     if binds(primary) {
         return None;
     }

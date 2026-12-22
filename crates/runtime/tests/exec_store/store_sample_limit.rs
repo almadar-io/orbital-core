@@ -1,7 +1,6 @@
 //! `store/sample` (G-CROSS-850) asks a host for at most `limit` rows, reads what it answers raw, and applies the limit itself
 //! when a host answers more.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -9,7 +8,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::resumable::{drive_blocking, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -53,19 +52,20 @@ fn sampled() -> (Vec<Option<usize>>, serde_json::Value) {
         { "id": "n3", "due": "later" }
     ]))
     .unwrap();
-    let asked = Mutex::new(Vec::new());
-    let progress = kernel.program_turn().start_dispatch("Sampler", None, "SAMPLE", Value::Null, None, None).unwrap();
-    drive_blocking(&kernel, progress, &|request| match request {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { limit, .. } => {
-            asked.lock().unwrap().push(*limit);
+            seen.lock().unwrap().push(*limit);
             IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect()))
         }
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    })
-    .unwrap();
+    })));
+    crate::support::door::run(&kernel.program_turn(), "Sampler", None, "SAMPLE", Value::Null).unwrap();
     let state = serde_json::to_value(&kernel.program_turn().snapshot_trait("Sampler", None).entity).unwrap();
-    (asked.into_inner().unwrap(), state)
+    let asked = asked.lock().unwrap().clone();
+    (asked, state)
 }
 
 #[test]

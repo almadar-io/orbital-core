@@ -548,13 +548,13 @@ impl BindingContext {
             Value::Object(map) => {
                 let mut resolved_map: Option<ValueMap> = None;
                 for (key, val) in map {
-                    if !walk.data && self.is_unset_config_binding(&val) {
+                    if !walk.data && self.is_unset_config_binding(val) {
                         resolved_map
                             .get_or_insert_with(|| map.clone().into_inner())
                             .shift_remove(key);
                         continue;
                     }
-                    if let Cow::Owned(new_val) = self.resolve_value_guarded(&val, walk) {
+                    if let Cow::Owned(new_val) = self.resolve_value_guarded(val, walk) {
                         resolved_map
                             .get_or_insert_with(|| map.clone().into_inner())
                             .insert(key.clone(), new_val);

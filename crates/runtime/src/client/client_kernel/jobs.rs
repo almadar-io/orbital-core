@@ -19,7 +19,7 @@ pub(crate) enum Base {
     /// The response the job has settled so far.
     Carry,
     /// A response of its own: the one settled so far is finished and handed out first.
-    Fresh(EventResponse),
+    Fresh(Box<EventResponse>),
 }
 
 /// What a mount keeps on each orbital, so a mount can revive the session if the host ends it.
@@ -49,7 +49,7 @@ pub(crate) enum Unit {
 /// One step of a job.
 pub(crate) enum Advance {
     /// Post `leg` to `orbital` and hand the answer back.
-    Post { orbital: String, leg: EventRequest },
+    Post { orbital: String, leg: Box<EventRequest> },
     /// The job is over: the responses it settled, in order.
     Done(Result<Vec<EventResponse>, BridgeError>),
 }
@@ -133,14 +133,31 @@ impl Job {
                         self.settled = Some(base);
                         continue;
                     }
-                    let mut sequence = Legs::new(legs, base, self.folds);
+                    let topology = match client.topology() {
+                        Ok(topology) => topology,
+                        Err(e) => {
+                            if let Some(flight) = flight {
+                                client.embedded.end_flight(flight);
+                            }
+                            self.units.clear();
+                            return Advance::Done(Err(e));
+                        }
+                    };
+                    let mut sequence = Legs::new(legs, base, self.folds, topology);
                     let step = sequence.start(client);
                     self.running = Some((sequence, flight));
                     step
                 }
                 Unit::Resync { orbital, client_id, since } => {
+                    let topology = match client.topology() {
+                        Ok(topology) => topology,
+                        Err(e) => {
+                            self.units.clear();
+                            return Advance::Done(Err(e));
+                        }
+                    };
                     let settled = self.carry();
-                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, self.folds);
+                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, self.folds, topology);
                     self.running = Some((sequence, None));
                     step
                 }
@@ -216,7 +233,7 @@ impl Job {
             let (folded, surfaced) = sequence.drain();
             self.folded.extend(folded);
             self.surfaced.extend(surfaced);
-            if matches!(step, Step::Done(Err(_))) {
+            if matches!(&step, Step::Done(done) if done.is_err()) {
                 self.failed_on = sequence.orbital().map(str::to_string);
             }
         }
@@ -226,7 +243,7 @@ impl Job {
                 if let Some((_, Some(flight))) = self.running.take() {
                     client.embedded.end_flight(flight);
                 }
-                match done {
+                match *done {
                     Ok(sent) => {
                         self.settled = Some(sent);
                         None
@@ -250,7 +267,7 @@ impl Job {
                         Folds::Stream => self.folded.push(settled),
                     }
                 }
-                response
+                *response
             }
         }
     }

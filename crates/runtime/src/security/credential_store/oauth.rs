@@ -151,7 +151,13 @@ impl std::fmt::Debug for ExchangeTicket {
 #[derive(Debug)]
 pub enum RefreshStart {
     Resolved(Option<String>),
-    Exchange(PendingExchange),
+    Exchange(Box<PendingExchange>),
+}
+
+impl RefreshStart {
+    fn exchange(pending: PendingExchange) -> Self {
+        Self::Exchange(Box::new(pending))
+    }
 }
 
 /// The sealed content of an `oauth` row.
@@ -915,7 +921,7 @@ impl EncryptedCredentialStore {
                 "credential-connect: this host has no transport to refresh the credential",
             )
         })?;
-        match self.send_exchange(pending, transport) {
+        match self.send_exchange(*pending, transport) {
             Ok(_) => Ok(self.resolve(name, principal)),
             Err(error) if error.kind == ConnectFailureKind::InvalidGrant => Ok(None),
             Err(error) => Err(error),
@@ -934,12 +940,12 @@ impl EncryptedCredentialStore {
             return Ok(RefreshStart::Resolved(None));
         };
         if record.metadata {
-            return Ok(RefreshStart::Exchange(self.metadata_pending(name, principal, &record.scopes)));
+            return Ok(RefreshStart::exchange(self.metadata_pending(name, principal, &record.scopes)));
         }
         if let Some(spec) = &record.assertion {
             return self
                 .assertion_pending(name, principal, &record.token_endpoint, spec, &record.scopes)
-                .map(RefreshStart::Exchange);
+                .map(RefreshStart::exchange);
         }
         if let Some(spec) = &record.client_credentials {
             let Some(secret_ref) = record.client_secret_ref.as_deref() else {
@@ -953,7 +959,7 @@ impl EncryptedCredentialStore {
                     (&record.client_id_ref, secret_ref),
                     record.client_auth,
                 )
-                .map(RefreshStart::Exchange);
+                .map(RefreshStart::exchange);
         }
         if let Some(spec) = &record.json_token {
             let (Some(refresh), Some(secret_ref)) = (record.refresh.clone(), record.client_secret_ref.as_deref()) else {
@@ -971,7 +977,7 @@ impl EncryptedCredentialStore {
                     refresh,
                     (&record.client_id_ref, secret_ref),
                 )
-                .map(RefreshStart::Exchange);
+                .map(RefreshStart::exchange);
         }
         let Some(refresh) = record.refresh.clone() else {
             return Ok(RefreshStart::Resolved(None));
@@ -983,7 +989,7 @@ impl EncryptedCredentialStore {
         };
         let at = ConnectAt { name, principal, token_endpoint: &record.token_endpoint };
         self.refresh_pending(at, refresh, refs, label, record.refresh_source.clone())
-            .map(RefreshStart::Exchange)
+            .map(RefreshStart::exchange)
     }
 
     fn refresh_grant_begin(&self, grant: &CredentialGrant) -> Result<PendingExchange, ConnectFailure> {

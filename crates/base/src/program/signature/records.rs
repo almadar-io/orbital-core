@@ -79,7 +79,7 @@ pub(super) fn checkable(name: &str) -> Option<OirType> {
     }
 }
 
-pub(super) fn unwrap_optional(ty: &OirType) -> &OirType {
+pub fn unwrap_optional(ty: &OirType) -> &OirType {
     match ty {
         OirType::Optional { inner } => unwrap_optional(inner),
         other => other,

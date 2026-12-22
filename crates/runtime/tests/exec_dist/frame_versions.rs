@@ -2,7 +2,6 @@
 // a dispatch wrote, a client applies a delta only at the version it starts from, a repeat is a no-op, a gap asks for a
 // snapshot, and an empty diff does not bump the version.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
@@ -409,7 +408,8 @@ fn a_server_tick_writes_the_program_sessions_frame_and_no_clients_view() {
         &server,
         EventRequest { event: "TOUCH".into(), target_trait: Some("Ticker".into()), client_id: Some("tab".into()), ..Default::default() },
     );
-    server.kernel().program_turn().process_tick("Ticker", None, "beat").unwrap();
+    let beat = orbital_core_runtime::kernel::viewer_dispatch::isolated_step_start("Ticker".to_string(), None, String::new(), orbital_core_base::value::Value::Null, Some("beat".to_string()), None);
+      crate::support::door::run_start(&server.kernel().program_turn(), None, beat).unwrap();
     let tab = send(&server, EventRequest { client_id: Some("tab".into()), frames_since: Some(0), ..Default::default() });
     let mut frames = BTreeMap::new();
     tab.frames.expect("snapshot").fold_into(&mut frames);

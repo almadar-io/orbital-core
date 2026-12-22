@@ -95,6 +95,13 @@ pub struct ShellConfig {
     pub project_name: String,
 }
 
+/// The commands a generated project is built, run and tested with.
+pub struct ShellCommands {
+    pub build: &'static str,
+    pub dev: &'static str,
+    pub test: &'static str,
+}
+
 /// Base shell implementation that can be used by specific shells
 pub struct BaseShell {
     name: &'static str,
@@ -110,16 +117,13 @@ pub struct BaseShell {
 
 impl BaseShell {
     /// Create a new base shell
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &'static str,
         description: &'static str,
         extensions: &'static [&'static str],
         template_path: PathBuf,
         generated_dir: &'static str,
-        build_cmd: &'static str,
-        dev_cmd: &'static str,
-        test_cmd: &'static str,
+        commands: ShellCommands,
     ) -> Self {
         Self {
             name,
@@ -127,9 +131,9 @@ impl BaseShell {
             extensions,
             template_path,
             generated_dir,
-            build_cmd,
-            dev_cmd,
-            test_cmd,
+            build_cmd: commands.build,
+            dev_cmd: commands.dev,
+            test_cmd: commands.test,
             kernel_add_on: None,
         }
     }

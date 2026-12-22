@@ -2,41 +2,8 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use super::util::{guest_option, readable, refuse};
 use super::*;
-
-fn readable<'a>(ctx: &'a BindingContext, op: &str) -> Result<&'a dyn crate::evaluator::context::KernelIntrospect, OrbitalError> {
-    let kernel = ctx.kernel_introspect(op)?;
-    if kernel.may_clock_read() {
-        Ok(kernel)
-    } else {
-        Err(refuse(format!("{op}: denied: no `clock: {{ \"introspect\": [read] }}` grant covers it")))
-    }
-}
-
-fn refuse(message: String) -> OrbitalError {
-    OrbitalError::Eval(EvalError::InvalidArgument(message))
-}
-
-/// The `{ guest? }` options of `clock/next` and `clock/table`, read as `sched/slots` reads its own.
-fn guest_option(args: &[&Value], op: &str) -> Result<Option<String>, OrbitalError> {
-    if args.len() > 1 {
-        return Err(OrbitalError::Eval(EvalError::ArityMismatch { operator: op.to_string(), expected: 1, actual: args.len() }));
-    }
-    match args.first().copied() {
-        None | Some(Value::Null) => Ok(None),
-        Some(options) => {
-            let fields = options.as_object().ok_or_else(|| refuse(format!("{op}: the options are a record {{ guest? }}")))?;
-            if let Some(key) = fields.keys().find(|key| key.as_str() != "guest") {
-                return Err(refuse(format!("{op}: the options have no field `{}`", key.as_str())));
-            }
-            match fields.get("guest") {
-                None | Some(Value::Null) => Ok(None),
-                Some(Value::String(handle)) => Ok(Some(handle.as_str().to_string())),
-                Some(_) => Err(refuse(format!("{op}: `guest` is the handle program/open answered"))),
-            }
-        }
-    }
-}
 
 /// clock/next (options?) - the next instant the kernel will ask its host to wake it: `{ at, key }`
 pub struct ClockNextOp;
@@ -44,7 +11,7 @@ impl StrictOperator for ClockNextOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "clock/next";
         let guest = guest_option(args, OP)?;
-        readable(ctx, OP)?.clock_next(guest.as_deref()).map_err(refuse)
+        readable(ctx, OP, "clock", |kernel| kernel.may_clock_read())?.clock_next(guest.as_deref()).map_err(refuse)
     }
 }
 
@@ -54,7 +21,7 @@ impl StrictOperator for ClockTableOp {
     fn apply(&self, args: &[&Value], ctx: &BindingContext) -> EvalResult {
         const OP: &str = "clock/table";
         let guest = guest_option(args, OP)?;
-        readable(ctx, OP)?.clock_table(guest.as_deref()).map_err(refuse)
+        readable(ctx, OP, "clock", |kernel| kernel.may_clock_read())?.clock_table(guest.as_deref()).map_err(refuse)
     }
 }
 

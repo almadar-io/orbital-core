@@ -1,7 +1,6 @@
 // G-CROSS-973: a client trait whose arm for an event leaves for `loading` on a delegated fetch and returns on the fetch's
 // own answer takes the same event again, each time.
-
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -60,7 +59,7 @@ fn state(kernel: &RuntimeKernel) -> String {
 
 fn server_answer() -> EventResponse {
     let s = server();
-    let outcomes = s.program_turn().dispatch("Chart", None, "APPLY", Value::Null).unwrap();
+    let outcomes = door::run(&s.program_turn(), "Chart", None, "APPLY", Value::Null).unwrap();
     let mut response = EventResponse::from_process_results(&outcomes, "Chart", "APPLY");
     s.stamp_hops(&mut response, &outcomes);
     response

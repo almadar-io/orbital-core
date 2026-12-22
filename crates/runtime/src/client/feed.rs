@@ -47,7 +47,7 @@ impl Seen {
 #[serde(tag = "type", rename_all = "camelCase")]
 enum FeedFrame {
     #[serde(rename_all = "camelCase")]
-    Dispatch { orbital_name: String, request: EventRequest, response: EventResponse },
+    Dispatch { orbital_name: String, request: Box<EventRequest>, response: Box<EventResponse> },
     Bus {
         event: String,
         #[serde(default)]
@@ -67,7 +67,7 @@ enum FeedFrame {
 pub(crate) fn item_of_frame(data: &str) -> Result<Option<FeedItem>, String> {
     match orbital_core_base::json_value::program_from_json::<FeedFrame>(data.as_bytes()).map_err(|e| e.to_string())? {
         FeedFrame::Dispatch { orbital_name, request, response } => {
-            Ok(Some(FeedItem::Dispatch(PushedDispatch { orbital_name, request, response })))
+            Ok(Some(FeedItem::Dispatch(Box::new(PushedDispatch { orbital_name, request: *request, response: *response }))))
         }
         FeedFrame::Bus { event, payload, source, target } => {
             let emitted = orbital_core_base::bus_event::EmittedEvent { event, payload, source, external: None };

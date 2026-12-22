@@ -302,7 +302,7 @@ pub fn inbound_only_trait(
 ) -> Option<String> {
     inbound_routes_of(schema)
         .into_iter()
-        .find(|r| r.orbital == orbital && r.event == event && trait_name.map_or(true, |t| t == r.trait_name))
+        .find(|r| r.orbital == orbital && r.event == event && trait_name.is_none_or(|t| t == r.trait_name))
         .map(|r| r.trait_name)
 }
 

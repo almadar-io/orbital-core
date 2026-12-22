@@ -1,8 +1,13 @@
 //! A prebuilt native renderer library a shell links into the app it generates: `<bundle>/manifest.json`
 //! names the contract, shell version and feature set it was built for, and the SHA-256 of the library
 //! under each target directory (`<bundle>/<target>/<library>`). A shell refuses any other bundle.
+//! [`NativeBundle`] is the asset set that app carries beside the library.
 
-use crate::json_value::from_json_slice;
+use crate::generate::GeneratedFile;
+use crate::json_value::{from_json_slice, program_document};
+use crate::schema::OrbitalSchema;
+use crate::shell_protocol::LazyProgram;
+use crate::theme::{ThemeSheet, THEME_SHEET_CSS_FILE, THEME_SHEET_FILES_FILE};
 use std::prelude::v1::*;
 
 use std::collections::BTreeMap;
@@ -70,6 +75,66 @@ impl BundledFiles {
             .map(|(index, url)| BundledFile { url: url.clone(), path: format!("fonts/{index}") })
             .collect();
         Self { files }
+    }
+}
+
+/// The assets a generated native app carries; each shell writes them under its own asset directory.
+pub struct NativeBundle {
+    program: String,
+    language: String,
+    host: String,
+    /// Each lazy page's program (EXEC-LOAD-2) and its file beside `program.orb`.
+    lazy: Vec<(String, String)>,
+    /// The remote files the app carries ([`BUNDLED_FILES`]), which `orb` downloads beside it.
+    bundled: String,
+    /// The compiled themes sheet and the font files it names, which the native host paints instead of building them.
+    themes: ThemeSheet,
+}
+
+impl NativeBundle {
+    pub fn new(
+        schema: &OrbitalSchema,
+        language: String,
+        backend_url: Option<&str>,
+        lazy: &[LazyProgram],
+        themes: ThemeSheet,
+    ) -> Result<Self, serde_json::Error> {
+        let canonical = |schema: &OrbitalSchema| -> Result<String, serde_json::Error> {
+            program_document(schema).map_err(<serde_json::Error as serde::ser::Error>::custom)
+        };
+        let program = canonical(schema)?;
+        let lazy = lazy
+            .iter()
+            .map(|page| Ok((page.orb_ref.clone(), canonical(&page.program)?)))
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        let host = match backend_url {
+            Some(url) => serde_json::json!({ "mode": "server", "backendUrl": url }),
+            None => serde_json::json!({ "mode": "embedded" }),
+        };
+        let bundled = BundledFiles::from_theme_files(&themes.files);
+        Ok(Self {
+            program,
+            language,
+            host: serde_json::to_string(&host)?,
+            lazy,
+            bundled: serde_json::to_string(&bundled)?,
+            themes,
+        })
+    }
+
+    /// Every asset at `prefix` (empty, or a directory ending in `/`).
+    pub fn files(&self, prefix: &str) -> Vec<GeneratedFile> {
+        let file = |name: &str, content: &str| GeneratedFile::new(format!("{prefix}{name}"), content);
+        let mut files = vec![
+            file("program.orb", &self.program),
+            file("language.json", &self.language),
+            file("native-host.json", &self.host),
+            file(BUNDLED_FILES, &self.bundled),
+            file(THEME_SHEET_CSS_FILE, &self.themes.css),
+            file(THEME_SHEET_FILES_FILE, &self.themes.files_json()),
+        ];
+        files.extend(self.lazy.iter().map(|(orb_ref, program)| file(orb_ref, program)));
+        files
     }
 }
 
@@ -171,6 +236,32 @@ mod tests {
         let text = serde_json::to_string(&bundled).unwrap();
         assert_eq!(crate::json_value::from_json_str::<BundledFiles>(&text).unwrap(), bundled);
         assert!(BundledFiles::from_theme_files(&[]).files.is_empty(), "control: a sheet naming no file bundles none");
+    }
+
+    #[test]
+    fn a_bundles_assets_are_the_same_names_under_any_prefix() {
+        let program = crate::json_value::from_json_str::<OrbitalSchema>(
+            r#"{"name":"App","typeContractVersion":1,"orbitals":[{"name":"Home","entity":{"name":"Row","fields":[{"name":"id","type":"string"}]},"traits":[],"pages":[{"name":"HomePage","path":"/","traits":[]}]}]}"#,
+        )
+        .unwrap();
+        let sheet = ThemeSheet {
+            css: "/* themes */".to_string(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            themes: Vec::new(),
+            definitions: Vec::new(),
+        };
+        let lazy = [LazyProgram { orb_ref: "lazy/Blog.orb".into(), program: program.clone() }];
+        let bundle = NativeBundle::new(&program, "{}".into(), None, &lazy, sheet).unwrap();
+        let names = |prefix: &str| -> Vec<String> {
+            bundle.files(prefix).iter().map(|f| f.path.strip_prefix(prefix).unwrap().to_string()).collect()
+        };
+        assert_eq!(
+            names(""),
+            ["program.orb", "language.json", "native-host.json", "bundle-files.json", "themes.css", "themes.files.json", "lazy/Blog.orb"]
+        );
+        assert_eq!(names("app/src/main/assets/"), names(""));
+        assert_eq!(bundle.files("assets/")[0].path, "assets/program.orb", "control: the prefix is written");
     }
 
     fn bundle(root: &Path, feature_set: &str, body: &[u8]) -> PathBuf {

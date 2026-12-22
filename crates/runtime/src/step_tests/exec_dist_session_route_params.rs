@@ -2,7 +2,7 @@
 // a lifecycle run of that page in the session that names no route (a remount after a persona switch, a lifecycle event)
 // carries them as the route mount did. A request's payload is checked once its route's params are merged in.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use orbital_core_runtime::resumable::DispatchOutcomes;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -201,14 +201,18 @@ fn seed(trait_name: &str) -> MountSeed {
     MountSeed { r#trait: trait_name.to_string(), event: LifecycleEvent::Init }
 }
 
+/// A mount of `trait_name` for the session `tab-a` that names no route.
+fn remount(server: &EmbeddedServer, trait_name: &str) -> DispatchOutcomes {
+    server.kernel().host_turn(Some("tab-a")).dispatch_route_mount(None, &[seed(trait_name)], None, Value::Null).unwrap()
+}
+
 /// G-ORB-668 (EXEC-DIST-18): a kernel-API caller that names no route re-runs the page's trait with the params the session
 /// opened it with, as a request naming none does.
 #[test]
 fn g_orb_668_a_kernel_caller_naming_no_route_runs_init_with_the_params_the_session_opened_the_page_with() {
     let server = EmbeddedServer::new(schema()).unwrap();
     opened(&server);
-    let turn = server.kernel().host_turn(Some("tab-a"));
-    let outcomes = turn.dispatch_route_mount(None, &[seed("ItemView")], None, Value::Null).unwrap();
+    let outcomes = remount(&server, "ItemView");
     let init = outcomes.iter().find(|(t, r)| t == "ItemView" && r.event.as_deref() == Some("INIT")).expect("ItemView ran INIT");
     assert_eq!(serde_json::to_value(init.1.payload.as_ref()).unwrap()["id"], json!("7"));
 }
@@ -217,8 +221,7 @@ fn g_orb_668_a_kernel_caller_naming_no_route_runs_init_with_the_params_the_sessi
 fn control_g_orb_668_a_kernel_caller_naming_no_route_gives_a_trait_of_another_page_none_of_the_params() {
     let server = EmbeddedServer::new(schema()).unwrap();
     opened(&server);
-    let turn = server.kernel().host_turn(Some("tab-a"));
-    let outcomes = turn.dispatch_route_mount(None, &[seed("OtherView")], None, Value::Null).unwrap();
+    let outcomes = remount(&server, "OtherView");
     let init = outcomes.iter().find(|(t, r)| t == "OtherView" && r.event.as_deref() == Some("INIT")).expect("OtherView ran INIT");
     assert_ne!(serde_json::to_value(init.1.payload.as_ref()).unwrap()["id"], json!("7"));
 }

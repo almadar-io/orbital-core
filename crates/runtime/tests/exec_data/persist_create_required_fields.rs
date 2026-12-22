@@ -7,7 +7,8 @@
 //! field, and any field declaring a `default` — shared with `@almadar/runtime`'s
 //! `missingRequiredFields`.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use orbital_core_runtime::process_result::ProcessEventResult;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::ValueMap;
 use orbital_core_base::effect_types::{Effect, EffectOutcome};
@@ -112,6 +113,11 @@ fn kernel_with(schema: OrbitalSchema, cache: Arc<InMemoryEntityCache>) -> std::s
     kernel
 }
 
+fn create(kernel: &RuntimeKernel, trait_name: &str, payload: Value) -> ProcessEventResult {
+    let outcomes = run(&kernel.program_turn(), trait_name, Some("singleton"), "CREATE", payload).unwrap();
+    outcomes.into_iter().find(|(t, _)| t == trait_name).expect("the trait steps").1
+}
+
 fn persist_result(effect_results: &[orbital_core_base::effect_types::EffectResult]) -> &orbital_core_base::effect_types::EffectResult {
     effect_results
         .iter()
@@ -125,14 +131,7 @@ fn persist_create_missing_required_field_fails_and_routes_emit_failure() {
     let kernel = kernel_with(note_create_schema(), cache.clone());
 
     // `content` omitted entirely.
-    let result = kernel.program_turn()
-        .process_event(
-            "NoteManage",
-            Some("singleton"),
-            "CREATE",
-            obj(&[("data", obj(&[]))]),
-        )
-        .unwrap();
+    let result = create(&kernel, "NoteManage", obj(&[("data", obj(&[]))]));
     assert!(result.executed, "the transition must still fire");
 
     let persist = persist_result(&result.effect_results);
@@ -166,17 +165,7 @@ fn persist_create_with_all_required_fields_succeeds() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel_with(note_create_schema(), cache.clone());
 
-    let result = kernel.program_turn()
-        .process_event(
-            "NoteManage",
-            Some("singleton"),
-            "CREATE",
-            obj(&[(
-                "data",
-                obj(&[("content", Value::string("hello"))]),
-            )]),
-        )
-        .unwrap();
+    let result = create(&kernel, "NoteManage", obj(&[("data", obj(&[("content", Value::string("hello"))]))]));
     assert!(result.executed);
 
     let persist = persist_result(&result.effect_results);
@@ -197,17 +186,7 @@ fn persist_create_default_and_intrinsic_required_fields_are_never_reported_missi
     // `priority` (has a `default`) and `workingCopy` (`@intrinsic`) are both
     // declared `required: true` and both omitted here — neither should block
     // the write, only `content` is a real required column.
-    let result = kernel.program_turn()
-        .process_event(
-            "NoteManage",
-            Some("singleton"),
-            "CREATE",
-            obj(&[(
-                "data",
-                obj(&[("content", Value::string("hello again"))]),
-            )]),
-        )
-        .unwrap();
+    let result = create(&kernel, "NoteManage", obj(&[("data", obj(&[("content", Value::string("hello again"))]))]));
 
     let persist = persist_result(&result.effect_results);
     assert!(
@@ -224,17 +203,7 @@ fn persist_create_merged_from_required_field_is_never_reported_missing() {
     // `name` is `required: true` but carries `mergedFrom` — the field the
     // inline rebind merge added from BrowseItem, never authored by
     // ChatMessage's own writer. Omitted here; only `content` is supplied.
-    let result = kernel.program_turn()
-        .process_event(
-            "ChatCompose",
-            Some("singleton"),
-            "CREATE",
-            obj(&[(
-                "data",
-                obj(&[("content", Value::string("hi"))]),
-            )]),
-        )
-        .unwrap();
+    let result = create(&kernel, "ChatCompose", obj(&[("data", obj(&[("content", Value::string("hi"))]))]));
 
     let persist = persist_result(&result.effect_results);
     assert!(

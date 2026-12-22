@@ -160,17 +160,14 @@ pub struct RowSetRef {
 pub const ROW_SET_MARKER: &str = "$rowSet";
 
 /// The render-prop leaf that carries `reference` (core's `RowSetMarker`): `{ "$rowSet": true, "ref": … }`.
-pub fn row_set_marker(reference: &RowSetRef) -> Value {
+pub fn row_set_marker(reference: &RowSetRef) -> Result<Value, String> {
+    let carried = serde_json::to_value(reference)
+        .and_then(|json| from_json_value::<Value>(&json))
+        .map_err(|e| format!("{}: a row-set reference is not a value: {e}", reference.entity_type))?;
     let mut leaf = crate::value::ValueMap::default();
     leaf.insert(ROW_SET_MARKER.to_string().into(), Value::Bool(true));
-    leaf.insert(
-        "ref".into(),
-        serde_json::to_value(reference)
-            .ok()
-            .and_then(|json| from_json_value(&json).ok())
-            .unwrap_or(Value::Null),
-    );
-    Value::object(leaf)
+    leaf.insert("ref".into(), carried);
+    Ok(Value::object(leaf))
 }
 
 // ----- predicate evaluation -------------------------------------------------------------------
@@ -353,6 +350,15 @@ mod nearest_tests {
         assert_eq!(order_values(&Value::Int(2), &Value::string("2".to_string())), None, "control: another kind has no order");
         assert!(same_value(&Value::bytes(vec![1, 2]), &Value::bytes(vec![1, 2])));
         assert!(!same_value(&Value::bytes(vec![1, 2]), &Value::string("AQI=".to_string())), "control: bytes are not their text");
+    }
+
+    #[test]
+    fn a_row_set_marker_carries_its_reference_under_the_tag() {
+        let reference = RowSetRef { entity_type: "Task".into(), ids: vec!["a".into()], total: 1, query: Default::default() };
+        let leaf = row_set_marker(&reference).expect("a readable reference");
+        assert_eq!(row_field(&leaf, ROW_SET_MARKER).as_deref(), Some(&Value::Bool(true)));
+        let carried = row_field(&leaf, "ref").expect("the reference");
+        assert_eq!(row_field(&carried, "entityType").as_deref(), Some(&Value::string("Task".to_string())));
     }
 
     #[test]
