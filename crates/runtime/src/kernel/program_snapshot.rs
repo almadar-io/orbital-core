@@ -16,7 +16,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) schemas: Arc<HashMap<String, Arc<OrbitalSchema>>>,
     /// Trait name to the schema and orbital index that declare it.
     pub(crate) trait_homes: Arc<HashMap<String, (String, usize)>>,
-    /// The traits of orbitals whose every page is a protocol endpoint (EXEC-ENDPOINT-5).
+    /// The traits the client's program leaves out (EXEC-ENDPOINT-5): those of orbitals whose every page is a protocol
+    /// endpoint, but one a route page lists.
     pub(crate) endpoint_traits: Arc<HashSet<String>>,
     /// The traits the program session steps: `stepOwner` where a trait states it, else the traits mounted on a `boot` endpoint
     /// and on no other page (EXEC-DIST-9, EXEC-OWNER-1).
@@ -239,6 +240,17 @@ impl ProgramSnapshot {
         let built = Arc::new(InputsReflection { external_inputs, readable_entities });
         *self.inputs_reflection.write() = Some(Arc::clone(&built));
         built
+    }
+
+    /// The traits route pages list, by name.
+    pub(super) fn route_listed_traits(&self) -> HashSet<String> {
+        let mut listed = HashSet::new();
+        self.each_inline_page(|page| {
+            if page.is_route() {
+                listed.extend(page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string));
+            }
+        });
+        listed
     }
 
     /// Every trait a route page places, whatever it handles, plus `lazy_routed` (the traits pending lazy orbitals place),

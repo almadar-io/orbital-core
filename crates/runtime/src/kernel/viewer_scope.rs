@@ -693,9 +693,10 @@ impl RuntimeKernel {
         self.presentation.theme_mode.read().unwrap_or_default()
     }
 
-    /// `ctx` with `@held` bound for `directives`, the memberships read from this kernel's own entity source.
+    /// `ctx` with `@held` bound for `directives`, the memberships read from this kernel's own entity source, outside any
+    /// step: nothing is awaited there, and memberships that cannot be read leave the binding unresolved (refused).
     pub(crate) fn held_ctx<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
-        crate::entity_access::bind_held(directives, &self.program().identity_fields, &*self.io, ctx)
+        crate::entity_access::bind_held(directives, &self.program().identity_fields, &*self.io, ctx).unwrap_or(std::borrow::Cow::Borrowed(ctx))
     }
 
     /// [`Self::held_ctx`] for a read, which a failed membership read fails.

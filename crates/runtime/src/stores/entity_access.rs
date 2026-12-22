@@ -1308,27 +1308,28 @@ fn memberships_of(source: &dyn crate::entity_source::EntitySource, entity: &str,
 ///
 /// A policy that names no `@held` binding gets `ctx` back and the store is not asked. Anonymous (`@user.id` absent,
 /// empty or `anonymous`) holds nothing and the store is not asked. A membership read that fails, or an entity with no
-/// declared identity field, leaves its binding unresolved: the policy then refuses (fail closed).
+/// declared identity field, leaves its binding unresolved: the policy then refuses (fail closed). A membership read
+/// still waiting on the host is neither: it is the `Err`, and the step asks nothing that depends on it.
 pub fn resolve_held(
     policy: &Value,
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &BindingContext,
-) -> BindingContext {
-    resolve_memberships(policy, identity_fields, source, ctx).0
+) -> Result<BindingContext, String> {
+    resolve_memberships(policy, identity_fields, source, ctx).map(|(bound, _)| bound).map_err(|waiting| waiting.message)
 }
 
-/// [`resolve_held`] with the first membership read that failed.
+/// [`resolve_held`] with the first membership read that failed; `Err` is a membership read still awaited.
 fn resolve_memberships(
     policy: &Value,
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &BindingContext,
-) -> (BindingContext, Option<ReadFault>) {
+) -> Result<(BindingContext, Option<ReadFault>), ReadFault> {
     let mut references = Vec::new();
     held_references(policy, &mut references);
     if references.is_empty() {
-        return (ctx.clone(), None);
+        return Ok((ctx.clone(), None));
     }
     let mut fault = None;
     let viewer = ctx.resolve("user.id").filter(|id| id.as_str().is_some_and(|id| !id.is_empty() && id != orbital_core_base::viewer::ANONYMOUS));
@@ -1345,6 +1346,7 @@ fn resolve_memberships(
             }
             (Some(viewer), Some(field)) => match memberships_of(source, entity, field, viewer) {
                 Ok(rows) => Some(rows),
+                Err(message) if source.awaiting() => return Err(ReadFault { entity: entity.clone(), message }),
                 Err(message) => {
                     tracing::warn!(entity = %entity, error = %message, "membership read failed; policy refuses");
                     fault.get_or_insert_with(|| ReadFault { entity: entity.clone(), message: format!("the membership read failed: {message}") });
@@ -1376,7 +1378,7 @@ fn resolve_memberships(
     }
     let mut bound = ctx.clone();
     bound.set_local(HELD_ROOT, Value::object(held));
-    (bound, fault)
+    Ok((bound, fault))
 }
 
 /// Each entity's one relation field to the `[identity]` entity, entity name to field name: an entity with exactly one
@@ -1443,31 +1445,42 @@ pub fn directives_of(policies: &EntityAccessPolicies, operation: PersistOperatio
 }
 
 /// `ctx` with `@held` bound for `directives` ([`resolve_held`]): the one door every site that evaluates or compiles an
-/// access policy passes its context through. `ctx` itself, no store read, when no directive names `@held`.
+/// access policy passes its context through. `ctx` itself, no store read, when no directive names `@held`; an `Err` when
+/// the memberships are still awaited.
 pub fn bind_held<'a>(
     directives: &[&Value],
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &'a BindingContext,
-) -> std::borrow::Cow<'a, BindingContext> {
-    bind_held_read(directives, identity_fields, source, ctx).0
+) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
+    bind_memberships(directives, identity_fields, source, ctx).map(|(bound, _)| bound).map_err(|waiting| waiting.message)
 }
 
-/// [`bind_held`] for a read, which a failed membership read fails: the context, and that fault.
+/// [`bind_held`] for a read, which a failed or still awaited membership read fails: the context, and that fault.
 pub fn bind_held_read<'a>(
     directives: &[&Value],
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &'a BindingContext,
 ) -> (std::borrow::Cow<'a, BindingContext>, Option<ReadFault>) {
+    bind_memberships(directives, identity_fields, source, ctx)
+        .unwrap_or_else(|waiting| (std::borrow::Cow::Borrowed(ctx), Some(waiting)))
+}
+
+fn bind_memberships<'a>(
+    directives: &[&Value],
+    identity_fields: &HashMap<String, String>,
+    source: &dyn crate::entity_source::EntitySource,
+    ctx: &'a BindingContext,
+) -> Result<(std::borrow::Cow<'a, BindingContext>, Option<ReadFault>), ReadFault> {
     let mut references = Vec::new();
     directives.iter().for_each(|directive| held_references(directive, &mut references));
     if references.is_empty() {
-        return (std::borrow::Cow::Borrowed(ctx), None);
+        return Ok((std::borrow::Cow::Borrowed(ctx), None));
     }
     let named = Value::array(directives.iter().map(|directive| (*directive).clone()).collect::<Vec<Value>>());
-    let (bound, fault) = resolve_memberships(&named, identity_fields, source, ctx);
-    (std::borrow::Cow::Owned(bound), fault)
+    let (bound, fault) = resolve_memberships(&named, identity_fields, source, ctx)?;
+    Ok((std::borrow::Cow::Owned(bound), fault))
 }
 
 pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identity_field, user_field_of};

@@ -3432,9 +3432,9 @@ mod unreadable_pre_image {
         fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
             self.0.list(entity_type)
         }
-        fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+        fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
             if directives.is_empty() {
-                return std::borrow::Cow::Borrowed(ctx);
+                return Ok(std::borrow::Cow::Borrowed(ctx));
             }
             let docs: Vec<serde_json::Value> = self
                 .0
@@ -3445,7 +3445,7 @@ mod unreadable_pre_image {
                 .collect();
             let mut bound = ctx.clone();
             bound.set_local("held", value(serde_json::json!({ "Membership": { "doc": docs } })));
-            std::borrow::Cow::Owned(bound)
+            Ok(std::borrow::Cow::Owned(bound))
         }
         fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
             self.1.fetch_add(1, Ordering::SeqCst);

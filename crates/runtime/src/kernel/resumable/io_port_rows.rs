@@ -148,6 +148,10 @@ impl EntitySource for IoPort {
         self.memory.held(held);
     }
 
+    fn awaiting(&self) -> bool {
+        self.suspended()
+    }
+
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
         if self.own_source_answers(OwnSourceWhen::NoStepNoAnswerer) {
             return self.row_at_hand(entity_type, |source| source.list(entity_type));

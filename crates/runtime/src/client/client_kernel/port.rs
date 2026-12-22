@@ -143,6 +143,10 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         mount_key: Option<String>,
     },
+    /// The host is reading its kept store and posts [`ClientIn::Kept`] with the answer: no page opens before it, so none
+    /// mounts without the kept identity or in another locale, and none waits past [`KEPT_WAIT_MS`] for a store that
+    /// never answers.
+    KeptPending,
     /// What the host kept from an earlier start ([`ClientOut::KeepIdentity`], [`ClientOut::KeepLocale`]): taken only
     /// while no server frame set the identity or the locale, and a locale only when the program declares it.
     Kept {
@@ -376,6 +380,45 @@ pub enum ClientOut {
     },
 }
 
+impl ClientIn {
+    /// Whether this input reads or changes what the kept store seeds (the page, the identity, the locale, the trail).
+    fn waits_for_kept(&self) -> bool {
+        match self {
+            ClientIn::Dispatch { .. }
+            | ClientIn::DispatchHeld { .. }
+            | ClientIn::Mount { .. }
+            | ClientIn::Enter { .. }
+            | ClientIn::Leave { .. }
+            | ClientIn::ViewerLocale { .. }
+            | ClientIn::Navigate { .. }
+            | ClientIn::Start
+            | ClientIn::OpenOrbital { .. }
+            | ClientIn::ViewerChanged
+            | ClientIn::Credential { .. }
+            | ClientIn::Back
+            | ClientIn::NavigateBack
+            | ClientIn::NavLabel { .. }
+            | ClientIn::NavItems { .. }
+            | ClientIn::Location { .. }
+            | ClientIn::HostAsked { .. }
+            | ClientIn::Emit { .. } => true,
+            ClientIn::Registered { .. }
+            | ClientIn::Answer { .. }
+            | ClientIn::Wake
+            | ClientIn::Views { .. }
+            | ClientIn::FeedOpened
+            | ClientIn::FeedClosed { .. }
+            | ClientIn::FeedFrame { .. }
+            | ClientIn::Presence { .. }
+            | ClientIn::KeptPending
+            | ClientIn::Kept { .. }
+            | ClientIn::Shown { .. }
+            | ClientIn::LazyRead { .. }
+            | ClientIn::Prefetch { .. } => false,
+        }
+    }
+}
+
 impl ClientOut {
     fn done(input: u64, responses: Vec<EventResponse>, rejections: Vec<TransitionRejection>) -> Self {
         ClientOut::Done { input, responses, rejections, item: None, external: None, embedded: None }
@@ -504,6 +547,8 @@ struct Pages {
     nav_labels: BTreeMap<String, String>,
     /// The session's locale when the open page was entered.
     entered_locale: Option<String>,
+    /// The open page has mounted nothing: its access is not decided yet.
+    waiting: bool,
 }
 
 impl Pages {
@@ -585,6 +630,8 @@ pub struct MountedSeed {
 const FEED_REOPEN_MS: u64 = 1_000;
 /// The longest wait between opens the host could not make; the wait doubles from [`FEED_REOPEN_MS`].
 const FEED_REOPEN_MAX_MS: u64 = 30_000;
+/// How long a page waits for the kept store its host is reading; it opens with nothing kept after that.
+pub(super) const KEPT_WAIT_MS: u64 = 2_000;
 /// How long a page stays away before its stream is closed: an open stream keeps the host awake.
 const FEED_AWAY_CLOSE_MS: u64 = 60_000;
 
@@ -719,6 +766,8 @@ struct PortState {
     feed: FeedState,
     due: Deadlines<FeedDue>,
     kept: Kept,
+    /// The [`ClientIn::KeptPending`] not yet answered, and the instant its wait ends.
+    kept_wait: Option<(u64, u64)>,
     /// What each live frame input folds, until it is settled.
     folding: HashMap<u64, FeedFolded>,
     /// The page's locale when each input's job was queued: its legs carry it.
@@ -814,6 +863,7 @@ impl ClientPort {
             if self.draining.swap(true, Ordering::AcqRel) {
                 return;
             }
+            self.kept_due(now_ms);
             self.ask_register();
             loop {
                 if let Some((input, item)) = self.release_held() {
@@ -890,21 +940,22 @@ impl ClientPort {
 
     fn next_input(&self) -> Option<(u64, Posted)> {
         let mut state = self.state.lock();
-        let registered = state.registered;
-        state.inputs.take_where(|(_, posted)| self.runs_now(registered, posted)).map(|entry| entry.item)
+        let (registered, reading) = (state.registered, state.kept_wait.is_some());
+        state.inputs.take_where(|(_, posted)| self.runs_now(registered, reading, posted)).map(|entry| entry.item)
     }
 
     fn has_runnable_input(&self) -> bool {
         let state = self.state.lock();
-        state.inputs.any(|(_, posted)| self.runs_now(state.registered, posted))
+        state.inputs.any(|(_, posted)| self.runs_now(state.registered, state.kept_wait.is_some(), posted))
     }
 
     /// Selective receive: a job waits for the register answer, and one that holds a flight also for every older flight
-    /// to be done.
-    fn runs_now(&self, registered: bool, posted: &Posted) -> bool {
+    /// to be done. While the host reads its kept store (`reading`), what needs it waits ([`ClientIn::waits_for_kept`]).
+    fn runs_now(&self, registered: bool, reading: bool, posted: &Posted) -> bool {
         match posted {
             Posted::Job { flight: None, .. } => registered,
             Posted::Job { flight: Some(number), .. } => registered && self.kernel.flights.is_front(*number),
+            Posted::In(message) => !(reading && message.waits_for_kept()),
             _ => true,
         }
     }
@@ -1096,6 +1147,7 @@ impl ClientPort {
         let mut state = self.state.lock();
         let pages = &mut state.pages;
         pages.restart_at = None;
+        pages.waiting = false;
         match pages.current.replace(visit) {
             Some(left) if step != HistoryStep::Back => {
                 pages.history.push(left);
@@ -1105,6 +1157,20 @@ impl ClientPort {
             None if step == HistoryStep::Push => HistoryStep::Replace,
             None => step,
         }
+    }
+
+    /// Whether the credential just told changes what the open page may do: it waited for one, it is the host's sign-in
+    /// page, or it is now denied. A page already mounted stays as it was opened: entering it again mounts nothing, and
+    /// the host would paint that in its place (G-CROSS-1306).
+    fn credential_moves_page(&self) -> bool {
+        let (path, waiting) = {
+            let state = self.state.lock();
+            let Some(current) = &state.pages.current else { return false };
+            (current.path.clone(), state.pages.waiting)
+        };
+        waiting
+            || orbital_core_base::schema::types::is_host_sign_in_route(&path)
+            || !matches!(self.kernel.page_circuit(&path), Ok(circuit) if !matches!(circuit.access, crate::kernel::page_circuit::PageAccessVerdict::Denied { .. }))
     }
 
     /// Put the opened page on its orbital's trail: a page already on it cuts the trail back to it (taking the crumb when
@@ -1226,6 +1292,7 @@ impl ClientPort {
         }
         if circuit.access == crate::kernel::page_circuit::PageAccessVerdict::Pending {
             let history = self.record_visit(visit.clone(), step);
+            self.state.lock().pages.waiting = true;
             self.out(opening.page(&visit.params, history, Vec::new(), Vec::new()));
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
@@ -1497,6 +1564,7 @@ impl ClientPort {
                 self.release(left);
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
+            ClientIn::KeptPending => self.state.lock().kept_wait = Some((input, now_ms.saturating_add(KEPT_WAIT_MS))),
             ClientIn::Kept { identity, locale, trails, unread } => self.restore_kept(input, identity, locale, trails, unread),
             ClientIn::Shown { trait_name, output } => match self.shown(trait_name, output) {
                 Ok(()) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
@@ -1584,6 +1652,7 @@ impl ClientPort {
     fn credential_changed(&self, input: u64, credential: crate::kernel::page_circuit::HostCredential, subject: Option<String>) {
         use crate::kernel::page_circuit::HostCredential::{Absent, Held};
         let changed = self.kernel.embedded.kernel().set_host_credential(credential);
+        let moves = changed && self.credential_moves_page();
         let moved = {
             let mut state = self.state.lock();
             let subject = subject.filter(|_| credential == Held);
@@ -1602,7 +1671,8 @@ impl ClientPort {
                 if viewer_changed {
                     state.pages.viewer_generation += 1;
                 }
-                (viewer_changed, state.pages.current.take())
+                let visit = if viewer_changed || moves { state.pages.current.take() } else { None };
+                (viewer_changed, visit)
             })
         };
         let Some((viewer_changed, visit)) = moved else {
@@ -1739,6 +1809,10 @@ impl ClientPort {
         trails: Option<BTreeMap<String, Vec<TrailEntry>>>,
         unread: Option<String>,
     ) {
+        let waited = self.state.lock().kept_wait.take();
+        if let Some((pending, _)) = waited {
+            self.out(ClientOut::done(pending, Vec::new(), Vec::new()));
+        }
         if let Some(trails) = trails {
             let mut state = self.state.lock();
             if state.pages.current.is_none() {
@@ -2056,6 +2130,17 @@ impl ClientPort {
         state.outbox.push_back(ClientOut::OpenFeed { since });
     }
 
+    /// The kept store did not answer in time: what waited for it runs with nothing kept, and the wait answers failed.
+    fn kept_due(&self, now_ms: u64) {
+        let due = {
+            let mut state = self.state.lock();
+            state.kept_wait.take_if(|(_, until)| now_ms >= *until)
+        };
+        if let Some((input, _)) = due {
+            self.out(ClientOut::failed(input, None, format!("kept store did not answer in {KEPT_WAIT_MS} ms; started with nothing kept from it")));
+        }
+    }
+
     /// The stream's deadlines that came by `now_ms`: close it for a page away too long, ask for it again after a drop.
     fn feed_due(&self, now_ms: u64) {
         let mut state = self.state.lock();
@@ -2088,7 +2173,8 @@ impl ClientPort {
     fn name_next_wake(&self, now_ms: u64) {
         let ticks = self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait));
         let mut state = self.state.lock();
-        let at = [ticks, state.due.next_due_ms()].into_iter().flatten().min();
+        let kept = state.kept_wait.map(|(_, until)| until);
+        let at = [ticks, state.due.next_due_ms(), kept].into_iter().flatten().min();
         let in_ms = at.map(|at| at.saturating_sub(now_ms));
         if state.wake != Some(at) {
             state.wake = Some(at);

@@ -2797,6 +2797,121 @@ fn a_ported_gated_page_waits_for_the_hosts_credential_then_opens() {
     assert!(verdicts(&taken(&port)).is_empty(), "control: an unchanged credential opens nothing");
 }
 
+/// The wait the port last named in its outs, if it named one.
+fn wake_named(outs: &[ClientOut]) -> Option<Option<u64>> {
+    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })
+}
+
+/// G-CROSS-1302: a page asked for while the host still reads its kept store waits for the answer, then opens; the
+/// credential told meanwhile is heard. Control: a host that never says it is reading opens the page at once.
+#[test]
+fn g_cross_1302_a_page_waits_for_the_kept_store_its_host_is_reading() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(0);
+    assert!(pages_opened(&taken(&port)).is_empty(), "no page opens before the kept store is read");
+    port.post(ClientIn::Kept { identity: None, locale: None, trails: None, unread: None });
+    port.run(10);
+    let outs = taken(&port);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    let control = routed_port();
+    control.post(navigate("/notes"));
+    control.run(0);
+    assert_eq!(seeds_mounted(&taken(&control)), ["ListTrait"], "control: nothing is being read");
+}
+
+/// G-CROSS-1302: a kept store that never answers does not keep the page blank: the port names the wake itself and opens
+/// the page when it comes. Control: just before it the page still waits.
+#[test]
+fn g_cross_1302_a_kept_store_that_never_answers_does_not_keep_the_page_closed() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(100);
+    assert_eq!(wake_named(&taken(&port)), Some(Some(super::port::KEPT_WAIT_MS)), "the kernel asks to be woken for its own deadline");
+    port.run(100 + super::port::KEPT_WAIT_MS - 1);
+    assert!(pages_opened(&taken(&port)).is_empty(), "control: the wait is not over");
+    port.run(100 + super::port::KEPT_WAIT_MS);
+    let outs = taken(&port);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("did not answer"))), "the wait is reported: {outs:?}");
+    port.post(ClientIn::Kept { identity: None, locale: None, trails: None, unread: None });
+    port.run(9_000);
+    let late = taken(&port);
+    assert!(seeds_mounted(&late).is_empty(), "edge: an answer that comes late opens nothing twice: {late:?}");
+    assert!(late.iter().any(|out| matches!(out, ClientOut::Done { .. })), "edge: it is still taken: {late:?}");
+}
+
+/// Edge: an unreadable kept store ends the wait like a read one, and still reports its reason.
+#[test]
+fn edge_g_cross_1302_an_unreadable_kept_store_ends_the_wait() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Kept { identity: None, locale: None, trails: None, unread: Some("idb: quota".into()) });
+    port.run(5);
+    let outs = taken(&port);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("idb: quota"))), "{outs:?}");
+}
+
+/// G-CROSS-1306: a kept identity admits a gated page before the host says it holds the credential, and the page's mount
+/// begins; the held credential then says nothing new, so the page stays as it was opened and is not opened again over
+/// its own mount. Control: with nothing kept the page waits for the credential, then opens once.
+#[test]
+fn g_cross_1306_a_page_a_kept_identity_admitted_is_not_opened_again_when_the_credential_is_held() {
+    use crate::kernel::page_circuit::HostCredential;
+    let opened = |identity: Option<serde_json::Value>| {
+        let port = gated_port();
+        port.post(ClientIn::Kept { identity: identity.map(|user| from_json_value(&serde_json::json!({ "user": user })).unwrap()), locale: None, trails: None, unread: None });
+        port.post(navigate("/vault"));
+        port.run(0);
+        let before = taken(&port);
+        port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
+        port.run(0);
+        let after = taken(&port);
+        ((verdicts(&before), seeds_mounted(&before)), (verdicts(&after), seeds_mounted(&after)))
+    };
+    let vault = |verdict| vec![(Some("Vault".to_string()), verdict)];
+    let (before, after) = opened(Some(serde_json::json!({ "id": "u1", "name": "Ada" })));
+    assert_eq!((before.0, before.1.len()), (vault("admitted"), 1), "the kept identity opens the page");
+    assert!(after.0.is_empty() && after.1.is_empty(), "the page is open already: {after:?}");
+    let (before, after) = opened(None);
+    assert_eq!((before.0, before.1.len()), (vault("pending"), 0), "control: nothing kept, so the page waits");
+    assert_eq!((after.0, after.1.len()), (vault("admitted"), 1), "control: and opens once");
+}
+
+/// Edge of G-CROSS-1306: a page that waited stays the one the credential opens although an identity arrived meanwhile,
+/// and a page opened under a held credential is still left when the host says it holds none.
+#[test]
+fn edge_g_cross_1306_a_waiting_page_opens_and_a_denied_one_is_left() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
+    port.post(navigate("/vault"));
+    port.run(0);
+    assert_eq!(verdicts(&taken(&port)), [(Some("Vault".to_string()), "pending")]);
+    port.post(ClientIn::Kept { identity: Some(from_json_value(&serde_json::json!({ "user": { "id": "u1" } })).unwrap()), locale: None, trails: None, unread: None });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!((verdicts(&outs), seeds_mounted(&outs)), (vec![(Some("Vault".to_string()), "admitted")], vec!["DetailTrait".to_string()]));
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
+    port.post(navigate("/vault"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
+    port.run(0);
+    assert!(verdicts(&taken(&port)).is_empty(), "a sign-in being restored again leaves the open page");
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
+    port.run(0);
+    assert_eq!(verdicts(&taken(&port)), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")]);
+}
+
 /// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.
 #[test]
 fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {

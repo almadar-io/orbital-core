@@ -725,7 +725,10 @@ impl EffectExecutor {
                     }
                 }
             } else {
-                persistence.bind_held(&directives, ctx)
+                match persistence.bind_held(&directives, ctx) {
+                    Ok(bound) => bound,
+                    Err(message) => return EffectResult::failed(effect, &message),
+                }
             };
             let ctx = &*bound;
             let planned = if operation == PersistOperation::Read {

@@ -460,11 +460,12 @@ impl crate::kernel::Turn<'_> {
                 })
             }
             Cursor::Session(session) => {
-                // The server's own endpoint orbitals are not in the client's program (EXEC-ENDPOINT-5): their frames
-                // never enter the client's record, so they neither advance its versions nor reach its snapshots.
+                // The server's own endpoint orbitals are not in the client's program (EXEC-ENDPOINT-5): their frames and
+                // states, a keyed row's included, never enter the client's record, so they neither advance its versions
+                // nor reach its snapshots.
                 let writes: Vec<(String, FrameWrite)> = {
                     let endpoint = self.kernel().program().endpoint_traits.clone();
-                    writes.into_iter().filter(|(frame, _)| !endpoint.contains(frame)).collect()
+                    writes.into_iter().filter(|(frame, _)| !endpoint.contains(state_instance_parts(frame).0)).collect()
                 };
                 let mut parts = self.kernel().view_records.parts.lock();
                 let record = parts

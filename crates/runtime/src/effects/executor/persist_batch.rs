@@ -17,7 +17,10 @@ impl EffectExecutor {
         let table = self.access_table();
         let policies = table.get(entity_type);
         let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
-        let bound = persistence.bind_held(&directives, ctx);
+        let bound = match persistence.bind_held(&directives, ctx) {
+            Ok(bound) => bound,
+            Err(message) => return PersistPrep::Refused(Box::new(EffectResult::failed(effect, &message))),
+        };
         let ctx = &*bound;
         let refuse = |effect: Effect, e: String, code: Option<ServerEffectCode>| {
             PersistPrep::Refused(Box::new(Self::failed_write(effect, &e, code)))
