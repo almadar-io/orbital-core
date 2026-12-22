@@ -407,9 +407,9 @@ impl RuntimeKernel {
         }
         if sent.is_ok() {
             // A host holding a token serves through its own drive.
-            if asked_by_host.is_none() && !super::scheduler::here::in_turn() {
+            if asked_by_host.is_none() {
                 // The tick was sent whether or not the drain ran it: `Sent` is all this answers.
-                let _ = super::scheduler::host_wait::drain_here_until(pool, || !pool.due_ticks.book.lock().open.contains_key(&key));
+                super::scheduler::drain_if_outside_turn(pool, || !pool.due_ticks.book.lock().open.contains_key(&key));
             }
             return DueTickSent::Sent;
         }

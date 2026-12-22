@@ -14,7 +14,9 @@ use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::client::bridge::HostTopology;
 use orbital_core_runtime::embed::EmbeddedKernel;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
-use orbital_core_runtime::effects::response::EventRequest;
+use orbital_core_base::bus_event::{BusEventSource, RowTag};
+use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
+use orbital_core_runtime::effects::{FrameDelta, LiveBroadcastItem, LiveTarget};
 use orbital_core_runtime::kernel::viewer_dispatch::{event_start, isolated_step_start, DispatchName, DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
@@ -508,7 +510,7 @@ struct LaterHost {
     held: std::sync::Mutex<Option<orbital_core_runtime::kernel::guest_hosting::GuestLegDone>>,
     dispatched: std::sync::Mutex<Option<orbital_core_runtime::kernel::guest_hosting::DispatchDone>>,
     passes: std::sync::atomic::AtomicUsize,
-    items: std::sync::Mutex<Vec<Value>>,
+    items: std::sync::Mutex<Vec<Option<LiveBroadcastItem>>>,
 }
 
 impl GuestHost for LaterHost {
@@ -552,7 +554,7 @@ impl GuestHost for LaterHost {
         self.passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Default::default())
     }
-    fn take_host_dispatches(&self) -> Vec<Value> {
+    fn take_host_dispatches(&self) -> Vec<Option<LiveBroadcastItem>> {
         std::mem::take(&mut *self.items.lock().unwrap())
     }
 }
@@ -1386,7 +1388,7 @@ fn a_guests_tick_pass_paints_in_the_guests_turn() {
         acting_payload_dispatch(&opener).recv_timeout(Duration::from_secs(5)).expect("the open ended").expect("the open succeeded");
         let handle = opener_entity(&opener)["guest"].as_str().expect("the guest opened").to_string();
         let release = held.then(|| hold_mailbox(&kernel, None));
-        host.items.lock().unwrap().push(Value::string("item".to_string()));
+        host.items.lock().unwrap().push(None);
         let poll = || opener.guest_live_pass(&handle).expect("the poll was answered");
         assert!(matches!(poll(), GuestTicks::Idle), "the poll that sends a pass painted the guest itself");
         if held {
@@ -1405,6 +1407,157 @@ fn a_guests_tick_pass_paints_in_the_guests_turn() {
             assert!(std::time::Instant::now() < until, "no poll took what the pass painted");
             std::thread::yield_now();
         };
-        assert_eq!(painted["dispatches"], json!(["item"]), "{painted}");
+        assert_eq!(painted["dispatches"], json!([{ "kind": "resync", "type": "resync" }]), "{painted}");
     }
+}
+
+/// A guest whose `Note` rows are read by their owner or when `open`, and whose `Odd` rows cannot be judged.
+fn owned_program() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "owned", "typeContractVersion": 1, "orbitals": [
+        { "name": "Back",
+          "entity": { "name": "Note", "persistence": "runtime",
+                      "read_policy": ["or", ["=", "@entity.ownerId", "@user.id"], ["=", "@entity.open", true]],
+                      "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }, { "name": "open", "type": "boolean" }] },
+          "auxiliaryEntities": [
+              { "name": "Odd", "persistence": "runtime", "read_policy": ["+", 1, 1], "fields": [{ "name": "id", "type": "string" }] }
+          ],
+          "traits": [
+              { "name": "Walker", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WALK" }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// A split guest of [`owned_program`] and its opener; with `viewer`, one wire leg of that client has been asked.
+fn split_guest(viewer: Option<&'static str>) -> (Arc<LaterHost>, Arc<RuntimeKernel>, String, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
+    let (kernel, _guest_sink, guest_handles) = served(owned_program());
+    let host = Arc::new(LaterHost { kernel, held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                    { "from": "idle", "to": "idle", "event": "LEG", "effects": [["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest", "orbital": "Back", "clientId": "@payload.client" }, { "emit": { "success": "LANDED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "LANDED", "effects": [["set", "@entity.leg", "@payload.value"]] }] } }] }]
+    }))
+    .unwrap();
+    let (opener, _sink, opener_handles) = served(opener);
+    opener.set_guest_hosting(Arc::new(LaterHosting(Arc::clone(&host))));
+    let guest = serde_json::to_value(owned_program()).unwrap();
+    crate::support::door::run(&opener.program_turn(), "Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
+    let handle = opener_entity(&opener)["guest"].as_str().unwrap_or_else(|| panic!("the split guest opened: {}", opener_entity(&opener))).to_string();
+    if let Some(viewer) = viewer {
+        host.kernel.host_turn(Some(viewer)).bind_test_identity(from_json_value(&json!({ "id": viewer })).unwrap());
+        let asking = Arc::clone(&opener);
+        let asked = std::thread::spawn(move || crate::support::door::run(&asking.program_turn(), "Opener", None, "LEG", from_json_value(&json!({ "client": viewer })).unwrap()).map(|_| ()).map_err(|e| e.to_string()));
+        taken_within(&host.held, Duration::from_secs(5)).expect("the leg reached the guest's host")(Ok(Value::Null));
+        bounded("the leg", move || asked.join()).unwrap().expect("the leg's dispatch ended");
+    }
+    (host, opener, handle, vec![guest_handles, opener_handles])
+}
+
+fn row_item(entity: &str, row: serde_json::Value, target: LiveTarget, origin: &str) -> LiveBroadcastItem {
+    LiveBroadcastItem {
+        event: "SAVED".to_string(),
+        payload: Some(from_json_value(&row).unwrap()),
+        source: BusEventSource { rows: Some(RowTag::Entity(entity.to_string())), ..BusEventSource::from_trait("Walker") },
+        origin_client_id: Some(origin.to_string()),
+        target,
+        dispatch: None,
+    }
+}
+
+fn note(owner: &str) -> serde_json::Value {
+    json!({ "id": owner, "ownerId": owner })
+}
+
+/// The next pass's answer to a poll: its items, or the fault it reports.
+fn next_pass(opener: &RuntimeKernel, handle: &str) -> Result<serde_json::Value, String> {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match opener.guest_live_pass(handle)? {
+            GuestTicks::Painted(answer) => return Ok(orbital_core_base::json_value::value_to_json(&answer)["dispatches"].clone()),
+            _ => assert!(std::time::Instant::now() < until, "no poll took what the pass painted"),
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn pushed_rows(dispatches: &serde_json::Value) -> Vec<serde_json::Value> {
+    dispatches.as_array().unwrap().iter().map(|item| item["emitted"]["payload"].clone()).collect()
+}
+
+// G-ORBITAL-CORE-544: a split guest's viewer receives another client's write without a row it may not read.
+#[test]
+fn a_split_guests_viewer_receives_a_live_item_without_a_row_it_may_not_read() {
+    let (host, opener, handle, _handles) = split_guest(Some("ana"));
+    *host.items.lock().unwrap() = vec![
+        Some(row_item("Note", note("bo"), LiveTarget::Peers, "bo")),
+        Some(row_item("Note", note("ana"), LiveTarget::Peers, "bo")),
+    ];
+    let dispatches = next_pass(&opener, &handle).expect("the pass painted");
+    assert_eq!(pushed_rows(&dispatches), vec![serde_json::Value::Null, note("ana")], "{dispatches}");
+}
+
+#[test]
+fn an_origin_item_leaves_only_for_the_split_guests_viewer() {
+    let (host, opener, handle, _handles) = split_guest(Some("ana"));
+    *host.items.lock().unwrap() = vec![
+        Some(row_item("Note", note("bo"), LiveTarget::Origin, "bo")),
+        None,
+        Some(row_item("Note", note("ana"), LiveTarget::Origin, "ana")),
+    ];
+    let dispatches = next_pass(&opener, &handle).expect("the pass painted");
+    let entries = dispatches.as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{dispatches}");
+    assert_eq!(entries[0]["kind"], "resync", "{dispatches}");
+    assert_eq!(entries[1]["emitted"]["payload"], note("ana"), "{dispatches}");
+}
+
+#[test]
+fn with_no_leg_yet_a_split_guests_items_carry_only_what_anyone_reads() {
+    let (host, opener, handle, _handles) = split_guest(None);
+    let open = json!({ "id": "o", "ownerId": "bo", "open": true });
+    *host.items.lock().unwrap() = vec![
+        Some(row_item("Note", note("ana"), LiveTarget::Peers, "bo")),
+        Some(row_item("Note", open.clone(), LiveTarget::Peers, "bo")),
+        Some(row_item("Note", open.clone(), LiveTarget::Origin, "ana")),
+    ];
+    let dispatches = next_pass(&opener, &handle).expect("the pass painted");
+    assert_eq!(pushed_rows(&dispatches), vec![serde_json::Value::Null, open], "{dispatches}");
+}
+
+#[test]
+fn a_split_guests_dispatch_item_loses_the_rows_its_viewer_may_not_read_and_keeps_its_frame_span() {
+    let (host, opener, handle, _handles) = split_guest(Some("ana"));
+    let rows = vec![from_json_value(&note("bo")).unwrap(), from_json_value(&note("ana")).unwrap()];
+    let response = EventResponse {
+        data: Some(std::collections::HashMap::from([("Note".to_string(), rows)])),
+        frames: Some(FrameDelta { from: 3, to: 4, ..Default::default() }),
+        ..Default::default()
+    };
+    *host.items.lock().unwrap() = vec![Some(LiveBroadcastItem::dispatched("Back".to_string(), "Walker", "WALK", &Value::Null, "", response, "ana"))];
+    let dispatches = next_pass(&opener, &handle).expect("the pass painted");
+    let response = &dispatches[0]["response"];
+    assert_eq!(response["data"]["Note"], json!([note("ana")]), "{dispatches}");
+    assert_eq!((&response["frames"]["from"], &response["frames"]["to"]), (&json!(3), &json!(4)), "{dispatches}");
+}
+
+#[test]
+fn an_unjudgeable_guest_item_stays_behind_and_the_poll_reports_the_fault() {
+    let (host, opener, handle, _handles) = split_guest(Some("ana"));
+    *host.items.lock().unwrap() = vec![
+        Some(row_item("Odd", json!({ "id": "x" }), LiveTarget::Peers, "bo")),
+        Some(row_item("Note", note("ana"), LiveTarget::Peers, "bo")),
+    ];
+    let dispatches = next_pass(&opener, &handle).expect("the pass painted");
+    assert_eq!(pushed_rows(&dispatches), vec![note("ana")], "{dispatches}");
+    let fault = next_pass(&opener, &handle).expect_err("the poll reports the unjudged item");
+    assert!(fault.contains("could not be judged"), "{fault}");
 }

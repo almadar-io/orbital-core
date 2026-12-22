@@ -370,6 +370,7 @@ impl RuntimeKernel {
                 }
             }
         }
+        Self::register_entity_row_sites(next)?;
         let expected: Vec<&orbital_core_base::schema::ExpectDeclaration> = schema
             .orbitals
             .iter()
@@ -409,7 +410,8 @@ impl RuntimeKernel {
                         None => Arc::new(super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?),
                     };
                     scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), Arc::clone(&scan)));
-                    Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan);
+                    let aliases = super::row_gate::Aliases { orbital: orbital.types.as_ref(), program: schema.types.as_ref() };
+                    Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan, aliases)?;
                     if !super::lazy::holds_listeners_of(next, &trait_def.name) {
                         Self::register_trait_listeners(next, &trait_def, &orbital.name);
                     }
@@ -708,14 +710,19 @@ impl RuntimeKernel {
     #[cfg(test)]
     pub(super) fn register_trait_into(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>) -> Result<(), KernelError> {
         let scan = super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?;
-        Self::register_trait_scanned(next, trait_def, &scan);
-        Ok(())
+        Self::register_trait_scanned(next, trait_def, &scan, Default::default())
     }
 
     /// [`Self::register_trait_into`] with the body's scan already read (a trait the program shares is scanned once).
-    fn register_trait_scanned(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>, scan: &super::callsite_capture::TraitScan) {
+    fn register_trait_scanned(
+        next: &mut ProgramSnapshot,
+        trait_def: Arc<TraitDefinition>,
+        scan: &super::callsite_capture::TraitScan,
+        aliases: super::row_gate::Aliases<'_>,
+    ) -> Result<(), KernelError> {
         debug!(trait_name = %trait_def.name, "Registering trait");
         Self::register_sealed_emit_fields(next, &trait_def);
+        Self::register_row_sites(next, &trait_def, aliases)?;
         Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::clone(&scan.refs));
         if scan.callsite_payload {
             Arc::make_mut(&mut next.callsite_readers).insert(trait_def.name.clone());
@@ -723,6 +730,7 @@ impl RuntimeKernel {
             Arc::make_mut(&mut next.callsite_readers).remove(&trait_def.name);
         }
         Arc::make_mut(&mut next.trait_definitions).insert(trait_def.name.clone(), trait_def);
+        Ok(())
     }
 
     /// [`Self::register_trait_into`] as a registration of its own.

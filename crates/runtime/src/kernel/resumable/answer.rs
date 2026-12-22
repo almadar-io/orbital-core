@@ -879,4 +879,41 @@ mod answer_now_tests {
         let fitting = from_json_value::<Value>(&(serde_json::json!({ "id": "1", "n": 3 }))).unwrap();
         assert!(matches!(found_through_answer_now(&kernel, fitting), Ok(Some(_))));
     }
+
+    fn limited_list_and_batch_write(answerer: bool) -> (Vec<&'static str>, usize, usize) {
+        let cache = Arc::new(crate::entity_source::InMemoryEntityCache::new());
+        cache.create("T", &row("held")).unwrap();
+        let port = IoPort::new(cache.clone() as Arc<dyn EntitySource>, None, None);
+        port.set_rows_in_kernel(true);
+        let asked = Arc::new(orbital_core_base::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let answer: Arc<NowFn> = Arc::new(move |request: &IoRequest| match request {
+            IoRequest::ListRows { .. } => {
+                seen.lock().push("list");
+                Some(IoAnswer::Rows(Ok(Vec::new())))
+            }
+            IoRequest::WriteRows { .. } => {
+                seen.lock().push("write");
+                Some(IoAnswer::Wrote(Ok(Vec::new())))
+            }
+            other => panic!("unexpected ask {other:?}"),
+        });
+        let _now = answerer.then(|| port.answer_now(answer));
+        let listed = port.list_limited("T", 5).unwrap().len();
+        let create = RowWriteOp::Create { entity_type: "T".to_string(), data: row("new") };
+        let batch = RowWriteBatch { ops: vec![create], on_failure: RowWriteFailureMode::Stop };
+        port.write_batch(&batch).unwrap().unwrap();
+        let asked = asked.lock().clone();
+        (asked, listed, cache.list("T").unwrap().len())
+    }
+
+    #[test]
+    fn a_step_less_limited_list_and_batch_write_reach_the_installed_answerer() {
+        assert_eq!(limited_list_and_batch_write(true), (vec!["list", "write"], 0, 1));
+    }
+
+    #[test]
+    fn control_with_no_answerer_a_step_less_limited_list_and_batch_write_reach_the_source() {
+        assert_eq!(limited_list_and_batch_write(false), (Vec::new(), 1, 2));
+    }
 }

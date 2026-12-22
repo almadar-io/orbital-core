@@ -722,7 +722,12 @@ impl EffectExecutor {
         if let Some(persistence) = &self.persistence {
             let table = self.access_table();
             let policies = table.get(entity_type);
-            let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
+            let held_rules = policies.map_or_else(Vec::new, |policies| crate::entity_access::held_rules_of(policies, operation));
+            let mut directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
+            directives.extend(&held_rules);
+            if let Effect::Persist { guard: Some(guard), .. } = &effect {
+                directives.push(guard);
+            }
             let bound = match persistence.bind_held_read(&directives, ctx) {
                 Ok(bound) => bound,
                 Err(fault) => {

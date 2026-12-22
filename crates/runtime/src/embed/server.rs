@@ -761,6 +761,7 @@ impl Core {
         };
         let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
         self.kernel.redact_stream_items(&mut stream);
+        self.kernel.strip_stream_items(&mut stream, run.request.client_id.as_deref());
         Ok((ServerProgress::Done(response), stream))
     }
 
@@ -1253,9 +1254,33 @@ impl EmbeddedServer {
 
     /// Queue the tick-stamped dispatch `request` of `orbital`, at monotonic `now_ms`, for the coalesced peer relay:
     /// newest per (origin client, orbital, event) wins, and the window's items come out of the [`Self::wake`] at its
-    /// close. `false` for a request with no tick.
+    /// close. The kernel names the item's source from the program: a `runTick` request relays that declared tick, with no
+    /// payload; any other relays its event and payload as the emission the program declares its target hears. `false`
+    /// for a request with no tick, or naming no declared tick or emission.
     pub fn relay_tick(&self, orbital: &str, request: &EventRequest, now_ms: u64) -> bool {
-        self.tick_relay.lock().queue(orbital, request, now_ms)
+        let relayed = match (&request.run_tick, &request.tick) {
+            (Some(run), _) => self.kernel.relayed_tick_source(orbital, &run.trait_name, &run.tick).map(|source| {
+                (orbital_core_base::bus_event::tick_event_key(&run.tick), None, run.tick.clone(), source)
+            }),
+            (None, Some(tick)) => request
+                .target_trait
+                .as_deref()
+                .and_then(|target| self.kernel.relayed_emitter(orbital, target, &request.event, request.source_trait.as_deref()))
+                .map(|source| (request.event.clone(), request.payload.clone(), tick.clone(), source)),
+            (None, None) => None,
+        };
+        let Some((event, payload, tick, mut source)) = relayed else { return false };
+        source.tick = Some(tick);
+        let item = crate::effects::LiveBroadcastItem {
+            event,
+            payload,
+            source,
+            origin_client_id: request.client_id.clone(),
+            target: crate::effects::LiveTarget::Peers,
+            dispatch: None,
+        };
+        self.tick_relay.lock().queue(orbital, item, now_ms);
+        true
     }
 
     /// The window's cadence in ms; the default is 50 (≈20 Hz).
@@ -1814,13 +1839,23 @@ impl EmbeddedServer {
         self.kernel.os_grant_table().for_orbital(orbital).clone()
     }
 
-    /// Whether a live item reaches the client `client_id`: addressed to it, and its entity's `@read` admits the
-    /// identity bound to that client's session.
-    pub fn live_item_delivered(&self, item_json: &str, client_id: Option<&str>) -> Result<bool, String> {
+    /// [`RuntimeKernel::client_view_for`] over JSON: the `EventResponse` as `client_id` may receive it.
+    pub fn client_view_json(&self, response_json: &str, client_id: Option<&str>) -> Result<String, String> {
+        let response: crate::effects::response::EventResponse = orbital_core_base::json_value::parse_deep_json(response_json, "response_json")?;
+        let view = self.kernel.client_view_for(response, client_id).map_err(|e| e.to_string())?;
+        to_js_readable_json(&view)
+    }
+
+    /// The `program/live` value the client `client_id` (none: the anonymous viewer) receives for a live item, without
+    /// the rows it may not read; `None` when the item does not reach it.
+    pub fn live_item_for_client(&self, item_json: &str, client_id: Option<&str>) -> Result<Option<String>, String> {
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
-        let turn = self.kernel.host_turn(client_id);
-        let viewer = turn.session_viewer().map_err(|e| e.to_string())?;
-        item.delivered_to(client_id, |item| self.kernel.live_item_visible_to(item, &viewer)).map_err(|e| e.to_string())
+        let received = match client_id {
+            Some(client) => self.kernel.live_item_to(&item, client),
+            None => self.kernel.anonymous_item(item),
+        }
+        .map_err(|e| e.to_string())?;
+        received.map(|item| serde_json::to_string(&self.kernel.live_stream_value(&item)).map_err(|e| e.to_string())).transpose()
     }
 
     /// The last settled dispatch's ordered event and effect items; read before another dispatch starts. The response
@@ -3080,10 +3115,14 @@ mod relayed_tick_tests {
 
     /// `Pulse`'s tick `beat` over `Note`, read under `read_policy`.
     fn board(read_policy: serde_json::Value) -> EmbeddedServer {
+        board_with(read_policy, serde_json::Value::Null)
+    }
+
+    fn board_with(read_policy: serde_json::Value, waivers: serde_json::Value) -> EmbeddedServer {
         let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
             "name": "own", "typeContractVersion": 1, "orbitals": [{
                 "name": "Desk",
-                "entity": { "name": "Note", "persistence": "runtime", "read_policy": read_policy,
+                "entity": { "name": "Note", "persistence": "runtime", "read_policy": read_policy, "access_waivers": waivers,
                     "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
                 "traits": [{ "name": "Pulse", "linkedEntity": "Note",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
@@ -3115,6 +3154,55 @@ mod relayed_tick_tests {
     }
 
     #[test]
+    fn a_relayed_server_tick_takes_nothing_but_its_identity_from_the_handed_back_request() {
+        let server = board(json!(true));
+        server.tick_pause();
+        let mut request = tick_request(&FiredTick { trait_name: "Pulse".to_string(), tick: "beat".to_string() });
+        request.event = "FORGED".to_string();
+        request.payload = Some(Value::from("forged"));
+        request.source_trait = Some("Other".to_string());
+        assert!(server.relay_tick("Desk", &request, 0));
+        let item = server.wake(DEFAULT_WINDOW_MS).relayed.remove(0);
+        assert_eq!((item.event, item.payload, item.source.r#trait.as_deref()), (tick_event_key("beat"), None, Some("Pulse")));
+    }
+
+    #[test]
+    fn a_post_naming_a_looser_trait_is_judged_by_the_declared_emitters_row_sites() {
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
+            "name": "own", "typeContractVersion": 1, "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "read_policy": ["=", "@entity.owner", "@user.id"],
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
+                "traits": [
+                    { "name": "Mover", "linkedEntity": "Note",
+                        "emits": [{ "event": "MOVED", "payloadSchema": [{ "name": "one", "type": "object", "entity": "Note" }] }],
+                        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
+                    { "name": "Loose", "linkedEntity": "Note", "emits": [{ "event": "MOVED" }],
+                        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
+                    { "name": "Watcher", "linkedEntity": "Note",
+                        "listens": [{ "event": "MOVED", "source": { "kind": "trait", "trait": "Mover" } }],
+                        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }] }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        bind(&server, "ana");
+        server.tick_pause();
+        let row = orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from("row-bo")), ("owner".into(), Value::from("bo"))]);
+        let request = EventRequest {
+            event: "MOVED".to_string(),
+            payload: Some(Value::object(orbital_core_base::value::ValueMap::from_iter([("one".into(), Value::object(row))]))),
+            target_trait: Some("Watcher".to_string()),
+            source_trait: Some("Loose".to_string()),
+            tick: Some("beat".to_string()),
+            client_id: Some("bo".to_string()),
+            ..Default::default()
+        };
+        assert!(server.relay_tick("Desk", &request, 0));
+        let item = serde_json::to_string(&server.wake(DEFAULT_WINDOW_MS).relayed.remove(0)).unwrap();
+        let frame = server.live_item_for_client(&item, Some("ana")).unwrap().expect("the item arrives");
+        assert!(!frame.contains("row-bo"), "{frame}");
+    }
+
+    #[test]
     fn a_relayed_server_tick_does_not_fail_a_peers_stream() {
         let server = board(json!(true));
         let stream = server.open_live_stream("tab-a", None).unwrap();
@@ -3130,19 +3218,102 @@ mod relayed_tick_tests {
         assert!(publish(&server, &relayed(&server)).is_empty());
     }
 
-    // G-ORBITAL-CORE-544: pins current behaviour, not the target (the tick item carries no row to judge).
-    #[test]
-    fn today_a_relayed_tick_under_a_row_read_rule_is_dropped_silently() {
-        let server = board(json!(["=", "@entity.owner", "@user.id"]));
-        server.kernel.host_turn(Some("ana")).bind_test_identity(Value::object(orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from("ana"))])));
-        let stream = server.open_live_stream("ana", None).unwrap();
-        let tick = relayed(&server);
-        assert!(publish(&server, &tick).is_empty());
-        assert_eq!(server.live_stream_next(stream).expect("the stream does not fail"), "null");
+    fn bind(server: &EmbeddedServer, client: &str) {
+        server.kernel.host_turn(Some(client)).bind_test_identity(Value::object(orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from(client))])));
+    }
 
-        let mut owned = tick;
-        owned.payload = Some(Value::object(orbital_core_base::value::ValueMap::from_iter([("owner".into(), Value::from("ana"))])));
-        assert_eq!(publish(&server, &owned), [stream], "control: a row the peer owns reaches it");
+    fn delivered_to_ana(server: &EmbeddedServer) {
+        bind(server, "ana");
+        let stream = server.open_live_stream("ana", None).unwrap();
+        assert_eq!(publish(server, &relayed(server)), [stream]);
+        let frame = server.live_stream_next(stream).expect("the stream does not fail");
+        assert!(frame.contains(&tick_event_key("beat")), "{frame}");
+    }
+
+    #[test]
+    fn a_payload_less_tick_under_a_row_read_rule_is_delivered() {
+        delivered_to_ana(&board(json!(["=", "@entity.owner", "@user.id"])));
+    }
+
+    #[test]
+    fn a_payload_less_tick_runs_no_read_rule_so_a_failing_one_is_no_stream_error() {
+        delivered_to_ana(&board(json!(["+", 1, 1])));
+    }
+
+    #[test]
+    fn a_payload_less_tick_of_a_read_server_entity_is_not_relayed() {
+        let server = board_with(serde_json::Value::Null, json!({ "read_server": "read by the server's traits" }));
+        bind(&server, "ana");
+        let stream = server.open_live_stream("ana", None).unwrap();
+        assert!(publish(&server, &relayed(&server)).is_empty());
+        assert_eq!(server.live_stream_next(stream).expect("the stream does not fail"), "null");
+    }
+
+    /// A tagged `Note` row owned by `owner`, emitted by `Pulse`.
+    fn row_item(owner: &str, target: crate::effects::LiveTarget, origin: Option<&str>) -> String {
+        let row = orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from(format!("row-{owner}").as_str())), ("owner".into(), Value::from(owner))]);
+        let item = crate::effects::LiveBroadcastItem {
+            event: "SENT".to_string(),
+            payload: Some(Value::object(row)),
+            source: orbital_core_base::bus_event::BusEventSource {
+                rows: Some(orbital_core_base::bus_event::RowTag::Entity("Note".into())),
+                ..orbital_core_base::bus_event::BusEventSource::from_trait("Pulse")
+            },
+            origin_client_id: origin.map(str::to_string),
+            target,
+            dispatch: None,
+        };
+        serde_json::to_string(&item).unwrap()
+    }
+
+    #[test]
+    fn the_host_send_door_hands_the_frame_without_the_refused_row() {
+        let server = board(json!(["=", "@entity.owner", "@user.id"]));
+        bind(&server, "ana");
+        let send = |owner: &str| server.live_item_for_client(&row_item(owner, crate::effects::LiveTarget::Peers, None), Some("ana")).unwrap().expect("the item arrives");
+        assert!(!send("bo").contains("row-bo"));
+        assert!(send("ana").contains("row-ana"), "control: the client's own row");
+    }
+
+    #[test]
+    fn control_the_host_send_door_answers_none_for_an_item_addressed_elsewhere() {
+        let server = board(json!(true));
+        let item = row_item("bo", crate::effects::LiveTarget::Origin, Some("bo"));
+        assert_eq!(server.live_item_for_client(&item, Some("ana")).unwrap(), None);
+        assert!(server.live_item_for_client(&item, Some("bo")).unwrap().is_some());
+    }
+
+    /// `GO` emits one `Note` row owned by `bo` to the client that sent it.
+    fn emitted_stream(client: &str) -> String {
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
+            "name": "own", "typeContractVersion": 1, "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "read_policy": ["=", "@entity.owner", "@user.id"],
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
+                "traits": [{ "name": "Sender", "linkedEntity": "Note",
+                    "emits": [{ "event": "SENT", "payloadSchema": [{ "name": "one", "type": "object", "entity": "Note" }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "SENT", { "one": { "id": "row-bo", "owner": "bo" } }]] }] } }] }] }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        bind(&server, client);
+        let request = EventRequest { event: "GO".to_string(), target_trait: Some("Sender".to_string()), client_id: Some(client.to_string()), ..Default::default() };
+        let progress = server.start("Desk", request).unwrap();
+        assert!(matches!(progress, ServerProgress::Done(_)), "{progress:?}");
+        server.dispatch_stream_json().unwrap()
+    }
+
+    #[test]
+    fn a_dispatch_streams_event_item_loses_the_row_its_client_may_not_read() {
+        let stream = emitted_stream("ana");
+        assert!(stream.contains("SENT"), "{stream}");
+        assert!(!stream.contains("row-bo"), "{stream}");
+    }
+
+    #[test]
+    fn control_a_dispatch_streams_event_item_keeps_a_readable_row() {
+        let stream = emitted_stream("bo");
+        assert!(stream.contains("row-bo"), "{stream}");
     }
 }
 

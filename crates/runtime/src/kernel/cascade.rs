@@ -165,6 +165,41 @@ impl RuntimeKernel {
         self.emit_source(trait_name).orbital
     }
 
+    /// The source of the declared emission of `event` that reaches `target` of `orbital`: a trait declaring `event` that
+    /// a `listens` of `target` hears it from, or `target` itself when its own arm takes it. `named` only chooses among
+    /// several such traits.
+    pub(crate) fn relayed_emitter(&self, orbital: &str, target: &str, event: &str, named: Option<&str>) -> Option<BusEventSource> {
+        if self.orbital_of_trait(target).as_deref() != Some(orbital) {
+            return None;
+        }
+        let program = self.program();
+        let takes = program.trait_definitions.get(target)?.state_machine.transitions.iter().any(|t| t.event == event);
+        let heard = program.listeners.all().get(target);
+        let emitters: Vec<&str> = program
+            .trait_definitions
+            .iter()
+            .filter(|(name, def)| {
+                def.emits.iter().flat_map(|emits| emits.iter()).any(|contract| contract.event == event)
+                    && ((takes && name.as_str() == target)
+                        || heard.into_iter().flatten().any(|l| {
+                            l.triggers == event && l.event_pattern == event && l.matches_source(&self.emit_source(name))
+                        }))
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let emitter = match emitters.as_slice() {
+            [only] => Some(*only),
+            several => several.iter().copied().find(|name| Some(*name) == named),
+        }?;
+        Some(self.emit_source(emitter))
+    }
+
+    /// The source of a firing of the declared or armed tick `tick` of `trait_name` in `orbital`.
+    pub(crate) fn relayed_tick_source(&self, orbital: &str, trait_name: &str, tick: &str) -> Option<BusEventSource> {
+        let declared = self.tick_of(trait_name, tick).is_some() || self.is_armed_tick(tick);
+        (declared && self.orbital_of_trait(trait_name).as_deref() == Some(orbital)).then(|| self.emit_source(trait_name))
+    }
+
     /// Record which payload fields each of `trait_def`'s emit contracts declares as a sealed type, once at load.
     pub(super) fn register_sealed_emit_fields(next: &mut super::program_snapshot::ProgramSnapshot, trait_def: &TraitDefinition) {
         let mut by_event: HashMap<String, Vec<(String, String)>> = HashMap::new();

@@ -54,7 +54,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Every row of `entity` as `viewer` (`None`: no viewer) reads it, asked of the store `entity` is bound to and narrowed by its
-    /// declared `@read` as a contract `ReadRows` is: a resumable step, resumed with [`Self::resume_resolve_rows`].
+    /// declared `@read`: a resumable step, resumed with [`Self::resume_resolve_rows`].
     pub fn start_read_service_rows(
         &self,
         entity: &str,

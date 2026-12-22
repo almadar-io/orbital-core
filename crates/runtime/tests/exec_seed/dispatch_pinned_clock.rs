@@ -57,10 +57,8 @@ fn kernel(clock: Option<f64>) -> std::sync::Arc<RuntimeKernel> {
 }
 
 fn kernel_over(clock: Option<f64>, schema: OrbitalSchema) -> std::sync::Arc<RuntimeKernel> {
-    let config = KernelConfig {
-        clock: clock.map(|t| Arc::new(move || t) as orbital_core_runtime::config::DispatchClock),
-        ..KernelConfig::default()
-    };
+    let mut config = KernelConfig::default();
+    config.clock = clock.map(|t| Arc::new(move || t) as orbital_core_runtime::config::DispatchClock);
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -112,10 +110,8 @@ fn a_pinned_clock_stamps_every_dispatch_with_exactly_that_time() {
 #[test]
 fn a_pinned_clock_stamps_the_resumable_dispatch_too() {
     let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
-    let config = KernelConfig {
-        clock: Some(Arc::new(|| PINNED) as orbital_core_runtime::config::DispatchClock),
-        ..KernelConfig::default()
-    };
+    let mut config = KernelConfig::default();
+    config.clock = Some(Arc::new(|| PINNED) as orbital_core_runtime::config::DispatchClock);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema()).unwrap();
     let answerer = crate::support::answers(move |_: &_, request: &IoRequest| {

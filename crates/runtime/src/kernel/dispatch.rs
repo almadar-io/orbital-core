@@ -398,7 +398,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ProcessEventResult, KernelError> {
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: trait_name.clone(), event: event_name.clone() };
-        self.run_entry(name, move |kernel| kernel.process_event_in_turn(&trait_name, entity_id.as_deref(), &event_name, payload))
+        self.host_entry()?.value(name, move |kernel| kernel.process_event_in_turn(&trait_name, entity_id.as_deref(), &event_name, payload))
     }
 
     fn process_event_in_turn(

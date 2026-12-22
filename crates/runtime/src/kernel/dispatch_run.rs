@@ -358,7 +358,7 @@ impl EnvelopeReply {
     pub fn wait(self) -> EnvelopeVerdict {
         let EnvelopeReply { id, judged, admission, landing } = self;
         let result = match landing {
-            Landing::Sent(reply) => reply.wait(),
+            Landing::Sent(reply) => super::scheduler::outcome(reply),
             Landing::Ran(ran) => ran.map_err(DispatchError::from),
         };
         Self::verdict(&id, &judged, &admission, result)
@@ -407,7 +407,7 @@ impl crate::kernel::Turn<'_> {
                 if here && program.here_runner.get().is_some() {
                     (reply.landing())(super::scheduler::host_wait::queue_wake(program.owner_pool()));
                     // A post from inside a turn is refused the drain; its verdict lands through the reply.
-                    if let Err(error) = super::scheduler::host_wait::drain_here_until(program.owner_pool(), || reply.ready()) {
+                    if let Err(error) = super::scheduler::drain_posted(program.owner_pool(), || reply.ready()) {
                         tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "a posted envelope's work was not run before returning");
                     }
                 }

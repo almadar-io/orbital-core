@@ -663,11 +663,11 @@ mod credential_admin_effects {
     fn host_env(request: &IoRequest) -> IoAnswer {
         use orbital_core_runtime::credentials::Credentials;
         use orbital_core_runtime::resumable::{answer_ports, PortHost};
-        let creds = Credentials::from_env(
+        let creds = Credentials::default();
+        creds.hand_in(
             [("ENV_LONG", FULL_VALUE), ("ENV_SHORT", "abcde"), ("OTHER", "zzzzzzzzzzzz")]
                 .into_iter()
-                .map(|(name, value)| (name.to_string(), value.to_string()))
-                .collect(),
+                .map(|(name, value)| (name.to_string(), value.to_string())),
         );
         answer_ports(Some(&PortHost { secrets: &creds, os: None }), request)
     }
@@ -2795,7 +2795,7 @@ mod access_check_effects {
             let failed = held_write(action, "c1", Err("the store is down"));
             let error = payload_of(&failed, "BAD");
             assert!(
-                error["error"].as_str().is_some_and(|e| e.contains("the membership read failed") && e.contains("the store is down")),
+                error["error"].as_str().is_some_and(|e| e.contains("the membership read failed") && !e.contains("the store is down")),
                 "{action}: {error}"
             );
             assert!(emitted(&failed).iter().all(|(event, _)| *event != "OK"), "{action}");

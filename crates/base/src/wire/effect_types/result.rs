@@ -71,6 +71,9 @@ pub struct EffectResult {
     /// The persist that made this `emit.success` declared `before: true`: its payload is the `{ data, before }` envelope.
     pub persist_before: bool,
 
+    /// Whose rows a `persist` success envelope carries (`BusEventSource.rows`).
+    pub rows: Option<crate::bus_event::RowTag>,
+
     /// This `emit` is the reply or failure an effect's declared `emit` route fires on completion (`http`, `os`,
     /// `persist`, `fetch`, `random-bytes`, `credential-*`, `oauth-*`, a keyed `call-service`, ...): it carries that
     /// completion's identity, so the dispatch loop never collapses it into an earlier identical delivery
@@ -110,6 +113,7 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
+            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -129,6 +133,7 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
+            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -155,6 +160,7 @@ impl EffectResult {
             total_count: total,
             persist_success: false,
             persist_before: false,
+            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -174,6 +180,7 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
+            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -193,6 +200,7 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
+            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
@@ -201,7 +209,6 @@ impl EffectResult {
         }
     }
 
-    /// This result, marked as a `persist` effect's success envelope.
     /// Mark this `emit` as an effect's completion delivery.
     pub fn as_completion(mut self) -> Self {
         self.completion = true;
@@ -217,7 +224,9 @@ impl EffectResult {
         self
     }
 
-    pub fn as_persist_success(mut self, before: bool) -> Self {
+    /// This result, marked as a `persist` effect's success envelope carrying `rows`.
+    pub fn as_persist_success(mut self, rows: crate::bus_event::RowTag, before: bool) -> Self {
+        self.rows = Some(rows);
         self.persist_success = true;
         self.persist_before = before;
         self
@@ -260,6 +269,7 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
+            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),

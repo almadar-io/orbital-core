@@ -43,7 +43,7 @@ fn kernel(mode: LoadCheck) -> std::sync::Arc<RuntimeKernel> {
     RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
-        KernelConfig { load_check: mode, ..KernelConfig::default() },
+        { let mut c = KernelConfig::default(); c.load_check = mode; c },
     )
 }
 
@@ -89,7 +89,7 @@ fn a_program_with_a_finding_is_refused_by_default_and_report_can_still_be_asked_
 
 #[test]
 fn a_report_mode_registration_counts_one_finding_and_still_registers() {
-    let report = || TestKernel::server().config(KernelConfig { load_check: LoadCheck::Report, ..KernelConfig::default() });
+    let report = || TestKernel::server().config({ let mut c = KernelConfig::default(); c.load_check = LoadCheck::Report; c });
     let kernel = report().register(program(id_only(), on_go(json!([["emit"]]))));
     assert!(kernel.registered_schema("Loaded").is_some(), "report mode registers the program");
     assert_eq!(table(&kernel, "loadCheckFindings"), 1.0);

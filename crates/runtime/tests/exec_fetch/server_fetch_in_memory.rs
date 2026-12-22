@@ -7,6 +7,8 @@ use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, o
 use orbital_core_base::row_set::RowQuery;
 use orbital_core_runtime::entity_source::QueryAnswer;
 use orbital_core_runtime::row_query::RowPage;
+use orbital_core_runtime::embed::{EmbeddedServer, ServerResolve};
+use orbital_core_runtime::resumable::{BlockingHost, IoReply};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
 use serde_json::json;
@@ -248,7 +250,7 @@ fn persisted_then_fetched(persistence: &str, row: serde_json::Value) -> Vec<Stri
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        orbital_core_runtime::config::KernelConfig { runtime_rows_in_kernel: true, ..Default::default() },
+        { let mut c = orbital_core_runtime::config::KernelConfig::default(); c.runtime_rows_in_kernel = true; c },
     );
     k.register_schema(schema).unwrap();
     door::run(&k.program_turn(), "T", None, "SAVE", Value::Null).unwrap();
@@ -576,8 +578,8 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
     assert_eq!(resolved, vec!["anon", "lesson"], "row-set resolve");
 }
 
-/// The contract `readRows` door over a persistent `Ticket` carrying `access`, as viewer `u1`.
-fn read_rows_door(access: serde_json::Value) -> Result<serde_json::Value, String> {
+/// The service read over a persistent `Ticket` carrying `access`, as viewer `u1`, every request answered from a seeded store.
+fn read_rows_door(access: serde_json::Value) -> Result<Vec<String>, String> {
     let mut entity = json!({ "name": "Ticket", "persistence": "persistent", "collection": "tickets", "fields": [{ "name": "id", "type": "string" }] });
     entity.as_object_mut().unwrap().extend(access.as_object().unwrap().clone());
     let schema: OrbitalSchema = from_json_value(&json!({
@@ -585,12 +587,25 @@ fn read_rows_door(access: serde_json::Value) -> Result<serde_json::Value, String
         "orbitals": [{ "name": "Main", "entity": entity, "traits": [], "pages": [] }]
     }))
     .unwrap();
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
-    k.register_schema(schema).unwrap();
-    k.contract_query(from_json_value(&json!({ "kind": "readRows", "entity": "Ticket", "rows": [{ "id": "n1" }], "viewer": { "id": "u1" } })).unwrap())
+    let server = EmbeddedServer::new(schema).unwrap();
+    let store = InMemoryEntityCache::new();
+    store.write("tickets", "n1", &from_json_value(&json!({ "id": "n1" })).unwrap()).unwrap();
+    let mut progress = server.read_entity_rows("Ticket", Some(&json!({ "id": "u1" }))).map_err(|e| format!("{e:?}"))?;
+    loop {
+        match progress {
+            ServerResolve::Done(page) => return Ok(page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect()),
+            ServerResolve::Await { flight, requests } => {
+                let replies = requests
+                    .iter()
+                    .map(|p| IoReply { id: p.id, answer: BlockingHost { source: &store as &dyn EntitySource, service: None, substrate: None }.answer(&p.request) })
+                    .collect();
+                progress = server.resume_resolve(flight, replies).map_err(|e| format!("{e:?}"))?;
+            }
+        }
+    }
 }
 
-/// EXEC-FETCH-4a: the `readRows` door.
+/// EXEC-FETCH-4a: the service-read door.
 #[test]
 fn read_rows_gives_a_viewer_no_row_of_a_persistent_entity_with_no_read_rule() {
     let refused = read_rows_door(json!({}));
@@ -599,5 +614,5 @@ fn read_rows_gives_a_viewer_no_row_of_a_persistent_entity_with_no_read_rule() {
 
 #[test]
 fn control_read_rows_answers_a_persistent_entity_read_by_anyone() {
-    assert_eq!(read_rows_door(json!({ "read_policy": true })).unwrap(), json!([{ "id": "n1" }]));
+    assert_eq!(read_rows_door(json!({ "read_policy": true })).unwrap(), ["n1"]);
 }

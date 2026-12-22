@@ -101,10 +101,7 @@ impl RuntimeKernel {
     /// scheduler the end runs only when a thread drains, so the host drains it now. Nothing is dropped or waited for beyond
     /// the end already asked for.
     pub fn run_session_end(&self, session: &str) {
-        if !super::scheduler::here::in_turn() {
-            // Nothing to return it in: the diverged recording still refuses the next drain.
-            let _ = super::scheduler::host_wait::drain_here_until(self.owner_pool(), || self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
-        }
+        super::scheduler::drain_if_outside_turn(self.owner_pool(), || self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
     }
 
     /// Whether a host's raw run for `session`'s process (the program's for `None`) must wait: a host run holds the process,
@@ -135,7 +132,10 @@ impl RuntimeKernel {
         match pool.deposit(&process, OwnerMessage::HostRun { work, context, kind, origin: Origin::root() }, if resume { Deposit::Front } else { Deposit::PastBound }) {
             Ok(true) => pool.start(process),
             Ok(false) => {}
-            Err((message, why)) => pool.turn_away(&process, message, why),
+            Err(turned) => {
+                let (message, why) = *turned;
+                pool.turn_away(&process, message, why);
+            }
         }
     }
 
@@ -153,7 +153,10 @@ impl RuntimeKernel {
         match pool.deposit(&process, OwnerMessage::Answer { answer: Box::new(answer), context }, Deposit::Front) {
             Ok(true) => pool.start(process),
             Ok(false) => {}
-            Err((message, why)) => pool.turn_away(&process, message, why),
+            Err(turned) => {
+                let (message, why) = *turned;
+                pool.turn_away(&process, message, why);
+            }
         }
     }
 
@@ -284,17 +287,17 @@ impl crate::kernel::Turn<'_> {
     /// calls that park; the caller waits on the reply. Program dispatches start in the order they arrive in the mailbox,
     /// one at a time: the next waits while one runs or is parked. Answered back to run where it is where
     /// [`Self::send_viewer_dispatch`] answers back, and for a thread with a viewer, whose dispatch is that one's.
-    pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+    pub fn send_program_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, Box<super::viewer_dispatch::ViewerDispatch>> {
         self.send_program_dispatch_in(dispatch)
     }
 
-    fn send_program_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+    fn send_program_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, Box<super::viewer_dispatch::ViewerDispatch>> {
         if self.thread_session().is_some() || self.thread_asker().is_some() {
-            return Err(dispatch);
+            return Err(Box::new(dispatch));
         }
         let pool = self.kernel().owner_pool();
         if pool.inside_unit_of_a_scheduler(self) {
-            return Err(dispatch);
+            return Err(Box::new(dispatch));
         }
         let thread = super::viewer_dispatch::ViewerThread::of_turn(self);
         // A dispatch addressed to a keyed row is that row's (P-058 L8b): its owner's message, ordered per instance, never
@@ -306,7 +309,7 @@ impl crate::kernel::Turn<'_> {
         };
         if self.waits_on_itself(&to) {
             dispatch.target = row;
-            return Err(dispatch);
+            return Err(Box::new(dispatch));
         }
         // The continuation of a sessionless dispatch is the program's, so a program ask admits a row leg's too.
         dispatch.for_ask = self.answers_a_parked_ask().or_else(|| self.answering_for(pool, &to)).or_else(|| self.answering_for(pool, &ProcessId::Program));
@@ -328,9 +331,9 @@ impl crate::kernel::Turn<'_> {
     /// alone. A thread running another program's owner's turn (the guest's opener's) sends it and waits. A guest that `calls_back` into its opener (opened with `program: true`) from an opener's turn that
     /// is running, not parked on a host ask, is refused: the opener's turn would wait holding the process the guest's
     /// call back needs, and a synchronous frame cannot park.
-    pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
+    pub fn send_guest_dispatch(&self, dispatch: super::viewer_dispatch::ViewerDispatch, calls_back: bool) -> Result<super::viewer_dispatch::ViewerReply, Box<super::viewer_dispatch::ViewerDispatch>> {
         if self.guest_opener_turn(calls_back).is_none() {
-            return Err(dispatch);
+            return Err(Box::new(dispatch));
         }
         self.send_viewer_dispatch_in(dispatch).or_else(|dispatch| self.send_program_dispatch_in(dispatch))
     }

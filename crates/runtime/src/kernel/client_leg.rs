@@ -660,7 +660,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ClientDispatch, KernelError> {
         let (orbital, trait_name, event) = (orbital.to_string(), trait_name.to_string(), event.to_string());
         let (entity_id, client_id) = (entity_id.map(str::to_string), client_id.map(str::to_string));
-        let begun = self.run_entry_event(trait_name, event, move |kernel, trait_name, event| {
+        let begun = self.host_entry()?.value_event(trait_name, event, move |kernel, trait_name, event| {
             kernel.begin_client_dispatch(&orbital, &trait_name, entity_id.as_deref(), &event, payload, client_id.as_deref())
         })?;
         let outcomes = match self.client_cascade(&begun) {
@@ -670,7 +670,7 @@ impl crate::kernel::Turn<'_> {
         };
         let mut begun = begun;
         let (trait_name, event) = (std::mem::take(&mut begun.trait_name), std::mem::take(&mut begun.event));
-        self.run_entry_event(trait_name, event, move |kernel, trait_name, event| {
+        self.host_entry()?.value_event(trait_name, event, move |kernel, trait_name, event| {
             (begun.trait_name, begun.event) = (trait_name, event);
             Ok(kernel.finish_begun_client_dispatch(begun, &outcomes))
         })
@@ -686,7 +686,7 @@ impl crate::kernel::Turn<'_> {
         let kernel_trait = kernel_trait.to_string();
         let ran = self.contain_dispatch(move || {
             let name = DispatchName::Event { trait_name: kernel_trait.clone(), event: "KERNEL_DISPATCH".into() };
-            crate::kernel::scheduler::host_wait::serve_entry(self, name, move |turn| {
+            self.host_entry()?.run(name, move |turn| {
                 let _collecting = turn.enter_collecting(collecting);
                 turn.start_dispatch(&kernel_trait, None, "KERNEL_DISPATCH", request, None, None)
             })
@@ -1285,7 +1285,7 @@ impl crate::kernel::Turn<'_> {
         &self,
         body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> R + Send + 'static,
     ) -> Result<R, KernelError> {
-        self.contain_dispatch(move || self.run_entry(DispatchName::Kernel(KernelEntry::Fold), move |turn| Ok(body(turn))))
+        self.contain_dispatch(move || self.host_entry()?.value(DispatchName::Kernel(KernelEntry::Fold), move |turn| Ok(body(turn))))
     }
 
     /// [`Self::apply_server_response_with`] inside the message that runs it.

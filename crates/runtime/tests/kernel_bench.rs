@@ -341,7 +341,7 @@ fn load_check_register() {
             let kernel = RuntimeKernel::new(
                 RuntimeEnvironment::Server,
                 Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-                KernelConfig { load_check: mode, ..KernelConfig::default() },
+                { let mut c = KernelConfig::default(); c.load_check = mode; c },
             );
             kernel.register_schema(program.clone()).unwrap();
         }

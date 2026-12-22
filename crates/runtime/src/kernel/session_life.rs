@@ -102,31 +102,18 @@ pub(super) struct SessionLives {
     pub(super) ask_calls: super::identity_session::AskCalls,
 }
 
-/// One drop step of a session's end, a panic in it logged and contained so the steps after it still run (EXEC-DIST-9).
-fn contain_end_step<R>(session: &str, step: &str, work: impl FnOnce() -> R) -> Option<R> {
-    match super::owners::contained(work) {
-        Ok(done) => Some(done),
-        Err(cause) => {
-            tracing::error!(session, step, cause = %cause, "kernel: a step of a session's end panicked; the rest of the end went on");
-            None
-        }
-    }
-}
-
 impl RowEntities {
-    /// Delete the entity row of each keyed `(trait, row)` that no instance of the trait holds now.
-    fn delete_unheld(&self, records: &dispatch_scope::ProcessRecords, rows: &[(String, String)]) {
-        for (trait_name, row) in rows {
-            if row == RUNTIME_SINGLETON || !self.listeners.read().is_keyed(trait_name) {
-                continue;
-            }
-            if records.row_held_by_another_record(trait_name, row, None) {
-                continue;
-            }
-            let entity_type = self.definitions.read().get(trait_name).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| trait_name.clone());
-            if let Err(error) = self.source.delete(&entity_type, row) {
-                tracing::warn!(trait_name, row, error, "kernel: a keyed row's entity row could not be deleted when its last session ended");
-            }
+    /// Delete the entity row of the keyed `(trait, row)` when no instance of the trait holds it now.
+    fn delete_unheld(&self, records: &dispatch_scope::ProcessRecords, (trait_name, row): &(String, String)) {
+        if row == RUNTIME_SINGLETON || !self.listeners.read().is_keyed(trait_name) {
+            return;
+        }
+        if records.row_held_by_another_record(trait_name, row, None) {
+            return;
+        }
+        let entity_type = self.definitions.read().get(trait_name).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| trait_name.clone());
+        if let Err(error) = self.source.delete(&entity_type, row) {
+            tracing::warn!(trait_name, row, error, "kernel: a keyed row's entity row could not be deleted when its last session ended");
         }
     }
 }
@@ -160,6 +147,24 @@ impl SessionLives {
         self.program.read().as_ref().and_then(std::sync::Weak::upgrade)
     }
 
+    /// One drop step of a session's end: a panic in it is contained, so the steps after it still run, and reported as a
+    /// contained dispatch's crash is (EXEC-DIST-9).
+    fn contain_end_step<R>(&self, subject: &str, step: &str, work: impl FnOnce() -> R) -> Option<R> {
+        match super::owners::contained(work) {
+            Ok(done) => Some(done),
+            Err(cause) => {
+                let cause = format!("the {step} step of the end of {subject} panicked: {cause}");
+                match self.kernel() {
+                    Some(kernel) => {
+                        let _ = kernel.dispatch_crashed(&cause, None);
+                    }
+                    None => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "kernel: a step of a session's end panicked"),
+                }
+                None
+            }
+        }
+    }
+
     /// End every guest the process `owner` is linked to.
     pub(super) fn close_guests_of(&self, owner: dispatch_scope::ProcessRef<'_>) {
         let linked = self.tables.records.take_guest_links(owner);
@@ -170,7 +175,7 @@ impl SessionLives {
                 let host = self.kernel().and_then(|kernel| kernel.tls.host_handle());
                 #[cfg(not(feature = "wire-drivers"))]
                 let host = None;
-                super::guests::end_guest_process(&name, &guest, host);
+                self.contain_end_step(&name, "guest", || super::guests::end_guest_process(&name, &guest, host));
             }
         }
     }
@@ -252,7 +257,7 @@ impl SessionLives {
             waiters
         };
         for waiter in waiters.into_iter().flatten().chain(then) {
-            contain_end_step(session, "waiter", waiter);
+            self.contain_end_step(session, "waiter", waiter);
         }
     }
 
@@ -299,46 +304,50 @@ impl SessionLives {
             self.ended.write().entry(session.to_string()).or_default();
         }
         if mark && !already_ended {
-            contain_end_step(session, "freed listeners", || {
+            self.contain_end_step(session, "freed listeners", || {
                 if let Some(kernel) = self.kernel() {
                     kernel.notify_session_freed(session);
                 }
             });
         }
-        contain_end_step(session, "guests", || {
+        self.contain_end_step(session, "guests", || {
             self.close_guests_of(dispatch_scope::ProcessRef::of(&key));
         });
-        contain_end_step(session, "monitors", || {
+        self.contain_end_step(session, "monitors", || {
             if let Some(kernel) = self.kernel() {
                 kernel.notify_proc_down(&super::process::ProcessId::viewer(session), "ended", None);
             }
         });
         self.request_locales.lock().remove(session);
-        contain_end_step(session, "view record", || self.views.drop_process(&key));
+        self.contain_end_step(session, "view record", || self.views.drop_process(&key));
         let now = self.kernel().map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
-        let dropped = contain_end_step(session, "instances", || dispatch_scope::drop_session_instances(&self.tables, &key, now)).unwrap_or_default();
-        contain_end_step(session, "live order", || {
+        let dropped = dispatch_scope::drop_session_instances(&self.tables, &key, now, |step, work| {
+            self.contain_end_step(session, step, work);
+        });
+        self.contain_end_step(session, "live order", || {
             if let Some(kernel) = self.kernel() {
                 kernel.live_order.lock().remove(session);
             }
         });
-        contain_end_step(session, "mounts", || self.mounts.write().release(&key));
-        contain_end_step(session, "arenas", || {
+        self.contain_end_step(session, "mounts", || self.mounts.write().release(&key));
+        self.contain_end_step(session, "arenas", || {
             if let Some(kernel) = self.kernel() {
                 kernel.end_session_mem(session);
             }
         });
         let mut closed_devices = Vec::new();
-        contain_end_step(session, "gpu devices", || {
+        self.contain_end_step(session, "gpu devices", || {
             if let Some(kernel) = self.kernel() {
                 closed_devices = kernel.end_session_gpu(session);
             }
         });
         if let Some(rows) = self.rows.get() {
-            contain_end_step(session, "entity rows", || rows.delete_unheld(&self.tables.records, &dropped.rows));
+            for row in &dropped.rows {
+                self.contain_end_step(session, "entity rows", || rows.delete_unheld(&self.tables.records, row));
+            }
         }
         if mark {
-            contain_end_step(session, "ended mark", || {
+            self.contain_end_step(session, "ended mark", || {
                 self.left_waiting.lock().extend(dropped.waiting.into_iter().map(|row| (row, session.to_string())));
                 let mut held = dropped.held;
                 // Stamps before marks, the order `prune_ended` takes them.
@@ -351,17 +360,17 @@ impl SessionLives {
                 ended_at.insert(session.to_string(), orbital_core_base::time_util::now_millis());
             });
         }
-        contain_end_step(session, "dropped asks", || self.ask_calls.release_session(session));
+        self.contain_end_step(session, "dropped asks", || self.ask_calls.release_session(session));
         let pending = self.pending.get();
         if let Some(pending) = pending {
-            contain_end_step(session, "host gpu devices", || {
-                for device in closed_devices {
+            for device in closed_devices {
+                self.contain_end_step(session, "host gpu devices", || {
                     if let Some(Err(error)) = pending.close_gpu_device(device) {
                         tracing::warn!(session, device, error = %error.message, "the host could not close a gpu device the kernel ended");
                     }
-                }
-            });
-            contain_end_step(session, "host work", || pending.session_freed(session));
+                });
+            }
+            self.contain_end_step(session, "host work", || pending.session_freed(session));
         }
     }
 
@@ -1637,6 +1646,8 @@ mod tests {
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
         assert!(!kernel.session_lives.end_asked("ana"), "the panic left the end unfinished");
         assert_eq!(kernel.armed_rows(), 0);
+        assert_eq!(kernel.dispatches_crashed(), 1, "the contained panic was not reported");
+        assert!(kernel.program_turn().admit_request(Some("ana"), false, false).is_err(), "a request to the ended session was admitted");
     }
 
     #[test]
@@ -1644,6 +1655,7 @@ mod tests {
         let (kernel, host) = freed_with_host_work(false);
         assert_eq!(host.told.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
+        assert_eq!(kernel.dispatches_crashed(), 0);
     }
 
     /// Control: one free on the routine path marks the session ended with the traits it held, as the host's free does.

@@ -260,9 +260,10 @@ fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::Atom
         entity["read_policy"] = json!(true); entity["create_policy"] = json!(true); entity["update_policy"] = json!(true); entity["delete_policy"] = json!(true);
     }
     TestKernel::server()
-        .config(orbital_core_runtime::config::KernelConfig {
-            clock: Some(std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst) as f64)),
-            ..orbital_core_runtime::config::KernelConfig::default()
+        .config({
+            let mut c = orbital_core_runtime::config::KernelConfig::default();
+            c.clock = Some(std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst) as f64));
+            c
         })
         .build(json!({
             "name": "Pulses",

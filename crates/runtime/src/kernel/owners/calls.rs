@@ -317,7 +317,10 @@ impl crate::kernel::Turn<'_> {
         match pool.deposit(&to, OwnerMessage::Call(Box::new(unit), call), Deposit::Bounded) {
             Ok(true) => pool.start(to),
             Ok(false) => {}
-            Err((message, why)) => pool.turn_away(&to, message, why),
+            Err(turned) => {
+                let (message, why) = *turned;
+                pool.turn_away(&to, message, why);
+            }
         }
         pool.calls.lock().waiting += 1;
         PendingCall { slot, pool: Arc::downgrade(pool) }

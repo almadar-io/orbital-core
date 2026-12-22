@@ -53,10 +53,8 @@ fn kernel(handler: Arc<Recording>) -> std::sync::Arc<RuntimeKernel> {
         }]
     }))
     .unwrap();
-    let config = KernelConfig {
-        service_handler: Some(handler as Arc<dyn ServiceHandler>),
-        ..KernelConfig::default()
-    };
+    let mut config = KernelConfig::default();
+    config.service_handler = Some(handler as Arc<dyn ServiceHandler>);
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,

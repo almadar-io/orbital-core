@@ -178,6 +178,7 @@ fn a_server_denied_persist_reaches_the_settled_response() {
         code: None,
         target: None,
         routed: None,
+        persist_before: false,
     };
     let results = settled_effect_results(EventResponse {
         success: true,

@@ -12,8 +12,10 @@ use crate::entity_access::{names_held, plan_write, Existing, WriteActor, WriteMo
 use crate::kernel::envelope::mapped_listen_payload;
 #[cfg(test)]
 use orbital_core_base::effect_types::PersistOperation;
+use orbital_core_base::form::{FormRulesWire, FormValuesWire};
 use orbital_core_base::schema::sexpr::{SExpression, SObject};
 use orbital_core_base::value::{Value, ValueMap};
+use orbital_core_eval::evaluator::form_outcomes::form_outcomes;
 use orbital_core_eval::evaluator::trace::{evaluate_traced, PathSeg, TraceStep};
 use orbital_core_eval::evaluator::{BindingContext, BindingContextBuilder, Evaluator};
 use serde::{Deserialize, Serialize};
@@ -273,6 +275,13 @@ pub fn evaluate_guards_json(context_json: &str, guards_json: &str) -> Result<Str
         })
         .collect();
     to_json(&verdicts)
+}
+
+/// A form's rules against the values it holds (EXEC-RENDER-10): a `FormOutcomesWire`. A failing rule fails the call.
+pub fn form_outcomes_json(rules_json: &str, values_json: &str) -> Result<String, String> {
+    let rules: FormRulesWire = parse(rules_json, "rules")?;
+    let values: FormValuesWire = parse(values_json, "values")?;
+    to_json(&form_outcomes(&rules, &values).map_err(|e| e.to_string())?)
 }
 
 fn seg(seg: &PathSeg) -> PathSegWire {
@@ -871,6 +880,25 @@ mod trace_effects_tests {
         assert!(out["effects"][0]["error"].as_str().unwrap().contains("only supports @entity"));
         assert!(trace_effects_json("{}", "not json").unwrap_err().contains("parse effects"));
         same!(trace(Json::Null, json!([]))["entity"], json!({}));
+    }
+}
+
+#[cfg(test)]
+mod form_outcomes_wire_tests {
+    use super::form_outcomes_json;
+    use serde_json::{json, Value as Json};
+
+    #[test]
+    fn the_door_answers_outcomes_and_refuses_rules_that_are_no_rules() {
+        let rules = json!({ "conditions": { "it": false }, "conditionalFields": { "plate": ["=", "@entity.formValues.kind", "car"] } });
+        let values = json!({ "formValues": { "kind": "bike" } });
+        let out: Json = orbital_core_base::json_value::from_json_str(
+            &form_outcomes_json(&rules.to_string(), &values.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["unmet"], json!(["it"]));
+        assert_eq!(out["hiddenFields"], json!(["plate"]));
+        assert!(form_outcomes_json("not json", "{}").unwrap_err().contains("rules"));
     }
 }
 

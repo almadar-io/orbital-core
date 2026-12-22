@@ -122,7 +122,7 @@ impl ReadTicket {
     }
 
     /// Blocks until every earlier read of the handle has finished and kept what it consumed.
-    pub(super) fn wait(&self) {
+    pub(super) fn block_for_turn(&self) {
         let mut lines = self.gate.lines.lock();
         while lines.get(&self.handle).is_some_and(|line| line.serving != self.place) {
             self.gate.turn.wait(&mut lines);

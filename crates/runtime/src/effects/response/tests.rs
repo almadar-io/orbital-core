@@ -114,6 +114,7 @@ fn bus_event_source_fields_are_exactly_the_wire_keys() {
         pending_key: Some(String::new()),
         persist_success: Some(true),
         persist_before: Some(true),
+        rows: Some(orbital_core_base::bus_event::RowTag::Batch),
         instance_key: Some(String::new()),
         declared_emits: None,
     };
@@ -125,14 +126,28 @@ fn bus_event_source_fields_are_exactly_the_wire_keys() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    // `pendingKey` is a UI activation key and `persistSuccess`/`persistBefore` live-push marks: on the wire, but not
-    // `@event.source` bindings.
+    // `pendingKey` is a UI activation key and `persistSuccess`/`persistBefore`/`rows` live-push marks: on the wire,
+    // but not `@event.source` bindings.
     let mut declared = super::BUS_EVENT_SOURCE_FIELDS.to_vec();
     declared.push("pendingKey");
     declared.push("persistSuccess");
     declared.push("persistBefore");
+    declared.push("rows");
     declared.sort_unstable();
     assert_eq!(keys, declared);
+}
+
+#[test]
+fn a_row_tag_is_on_the_wire_only_when_set() {
+    use orbital_core_base::bus_event::RowTag;
+    let bare = BusEventSource::from_trait("Notes");
+    assert_eq!(serde_json::to_value(&bare).unwrap(), serde_json::json!({ "trait": "Notes" }));
+    for (tag, wire) in [(RowTag::Entity("Note".into()), serde_json::json!({ "entity": "Note" })), (RowTag::Batch, serde_json::json!("batch"))] {
+        let tagged = BusEventSource { rows: Some(tag), ..bare.clone() };
+        let json = serde_json::to_value(&tagged).unwrap();
+        assert_eq!(json["rows"], wire);
+        assert_eq!(orbital_core_base::json_value::from_json_value::<BusEventSource>(&json).unwrap(), tagged);
+    }
 }
 
 use orbital_core_base::json_value::from_json_value;
@@ -177,6 +192,7 @@ fn denied_persist() -> ServerEffectResult {
         code: None,
         target: None,
         routed: None,
+        persist_before: false,
     }
 }
 
@@ -640,6 +656,7 @@ fn server_effect_kind_is_kebab_case() {
         code: None,
         target: None,
         routed: None,
+        persist_before: false,
     };
     let json = serde_json::to_value(&result).unwrap();
     assert!(json.get("code").is_none(), "code omitted when unset");

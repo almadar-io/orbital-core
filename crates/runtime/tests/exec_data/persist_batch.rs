@@ -215,7 +215,7 @@ fn a_create_stores_the_same_row_through_a_single_persist_and_through_a_batch() {
     let cache = std::sync::Arc::new(InMemoryEntityCache::new());
     let kernel = crate::support::TestKernel::server()
         .source(cache.clone())
-        .config(KernelConfig { clock: Some(std::sync::Arc::new(move || now)), ..KernelConfig::default() })
+        .config({ let mut c = KernelConfig::default(); c.clock = Some(std::sync::Arc::new(move || now)); c })
         .build(json!({
             "name": "persist-plan",
             "typeContractVersion": 1, "orbitals": [{

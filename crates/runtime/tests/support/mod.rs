@@ -62,10 +62,11 @@ impl TestKernel {
         Self {
             environment: RuntimeEnvironment::Client,
             source: Arc::new(InMemoryEntityCache::new()),
-            config: KernelConfig {
-                environment: RuntimeEnvironment::Client,
-                delegate: Some(Arc::new(ServerLegCollector::new()) as Arc<dyn EffectDelegate>),
-                ..KernelConfig::default()
+            config: {
+                let mut c = KernelConfig::default();
+                c.environment = RuntimeEnvironment::Client;
+                c.delegate = Some(Arc::new(ServerLegCollector::new()) as Arc<dyn EffectDelegate>);
+                c
             },
         }
     }

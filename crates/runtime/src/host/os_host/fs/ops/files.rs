@@ -114,7 +114,7 @@ impl<'a> Cx<'a> {
         let fd = self.fd_arg(args, 0)?;
         let (count, source) = self.read_source(args)?;
         let turn = self.fs.reads.ticket(fd);
-        turn.wait();
+        turn.block_for_turn();
         finish_read(self.fs, fd, self.op, count, source).0
     }
 

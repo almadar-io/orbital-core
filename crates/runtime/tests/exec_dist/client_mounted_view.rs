@@ -64,7 +64,7 @@ fn emits_of(response: &EventResponse) -> Vec<String> {
 #[test]
 fn a_client_view_omits_the_emits_and_frames_of_a_trait_its_page_does_not_mount() {
     let kernel = kernel();
-    let view = kernel.client_view_for(response(), "page-1");
+    let view = kernel.client_view_for(response(), Some("page-1")).unwrap();
     assert_eq!(emits_of(&view), ["Shown_SAID"]);
     assert_eq!(frames_of(&view), ["Shown"]);
 }
@@ -72,7 +72,7 @@ fn a_client_view_omits_the_emits_and_frames_of_a_trait_its_page_does_not_mount()
 #[test]
 fn control_a_client_that_mounted_nothing_keeps_every_emit_and_frame() {
     let kernel = kernel();
-    let view = kernel.client_view_for(response(), "page-2");
+    let view = kernel.client_view_for(response(), Some("page-2")).unwrap();
     assert_eq!(emits_of(&view), ["Shown_SAID", "Hidden_SAID"]);
     assert_eq!(frames_of(&view), ["Shown", "Hidden#row"]);
 }

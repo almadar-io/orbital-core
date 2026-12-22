@@ -1450,6 +1450,7 @@ mod step_effects;
 mod host_effects;
 mod repaint;
 mod viewer_scope;
+mod row_gate;
 mod live;
 pub use live::{live_boot_id, AnonymousLiveStream, HostRan, LiveFrame, LiveFrames, LiveStream, SENT_KEPT};
 mod session_life;

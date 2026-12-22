@@ -1,0 +1,371 @@
+//! A guest's clock and tick passes.
+
+#[cfg(not(feature = "std"))]
+use std::prelude::v1::*;
+
+use super::*;
+
+/// Milliseconds on the kernel clock, for comparing a viewer's last tick with now; never zero, which marks no tick yet.
+#[cfg(not(target_arch = "wasm32"))]
+fn guest_ticks_now_ms() -> u64 {
+    orbital_core_base::time_util::monotonic_ns() / 1_000_000 + 1
+}
+
+#[cfg(target_arch = "wasm32")]
+fn guest_ticks_now_ms() -> u64 {
+    u64::try_from(orbital_core_base::time_util::now_millis()).unwrap_or(0) + 1
+}
+
+impl RuntimeKernel {
+    /// `program/live { kind: "guest", guest }` for the host's stream: what the hosted guest `handle`'s own ticks and
+    /// completions already ran on the scheduler since the last pass, drained and painted. Steps nothing itself.
+    pub fn guest_live_pass(&self, handle: &str) -> Result<GuestTicks, String> {
+        self.program_turn().guest_tick_pass(handle)
+    }
+
+    /// Where the outcomes of this kernel's due ticks go when no waiter hears them (set at guest open).
+    pub(crate) fn set_due_sink(&self, sink: Option<DueSink>) {
+        self.settings.due_sink.set(sink);
+    }
+
+    pub(crate) fn due_sink(&self) -> Option<DueSink> {
+        self.settings.due_sink.get()
+    }
+}
+
+/// Whether a viewer's stream has ticked the guest within [`VIEWER_TICKS_FOR_MS`].
+fn viewer_watching(viewer_ticked_ms: &std::sync::atomic::AtomicU64) -> bool {
+    let last = viewer_ticked_ms.load(Ordering::Relaxed);
+    last != 0 && guest_ticks_now_ms().saturating_sub(last) < VIEWER_TICKS_FOR_MS
+}
+
+/// A hosted guest's kernel keeps its own clock (G-CROSS-708, EXEC-CONC-7): at each instant its next declared tick
+/// is due, the kernel finds the due ticks and hands them to the guest's host ([`super::guest_hosting::GuestHost::due`]).
+/// What they move while a viewer's stream watches goes to the guest's outbox for that stream's next pass; unwatched, it
+/// is dropped. The clock stops when the guest closes or is no longer open.
+pub(super) fn keep_guest_clock(
+    guest: &Arc<RuntimeKernel>,
+    guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    handle: String,
+    host: &Arc<dyn super::guest_hosting::GuestHost>,
+    viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,
+    outbox: Arc<orbital_core_base::sync::Mutex<super::resumable::DispatchOutcomes>>,
+) {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    {
+        guest.set_due_sink(Some(Arc::new(move |outcomes: &super::resumable::DispatchOutcomes| {
+            if viewer_watching(&viewer_ticked_ms) {
+                outbox.lock().extend(outcomes.iter().cloned());
+                crate::os_host::stream_pump::wake_streams();
+            }
+        })));
+        let kernel = Arc::downgrade(guest);
+        let host = Arc::downgrade(host);
+        guest.keep_guest_clock(Arc::new(move |due| {
+            let open = guests.upgrade().is_some_and(|open| open.read().contains_key(&handle));
+            match (open, host.upgrade()) {
+                (true, Some(host)) => host.due(due),
+                _ => {
+                    if let Some(kernel) = kernel.upgrade() {
+                        kernel.stop_clock();
+                    }
+                }
+            }
+        }));
+    }
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    drop((guest, guests, handle, host, viewer_ticked_ms, outbox));
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+impl RuntimeKernel {
+    /// The earliest wake of any hosted guest's clock: the program's one host wake folds it into its own (no target
+    /// threads, so no kept clock).
+    pub fn guests_next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.guests.read().values().filter(|g| g.host.is_some()).filter_map(|g| g.kernel.next_wake_in_ms(now_ms)).min()
+    }
+
+    /// The guests' due ticks at one program wake: each hosted guest's tick pass runs, and what it moved waits in the
+    /// guest's outbox for its viewer's next pass.
+    pub fn guests_wake(&self) {
+        let sessions: Vec<GuestSession> = self.guests.read().values().filter(|g| g.host.is_some()).cloned().collect();
+        for session in sessions {
+            let Some(host) = &session.host else { continue };
+            match host.tick_pass() {
+                Ok(moved) if viewer_watching(&session.viewer_ticked_ms) => session.outbox.lock().extend(moved),
+                Ok(_) => {}
+                Err(error) => tracing::error!("guest tick pass failed: {error}"),
+            }
+        }
+    }
+}
+
+impl TickPass {
+    fn step(self, done: super::guest_hosting::GuestLegDone) {
+        let guest = Arc::clone(&self.session.kernel);
+        let done = owed(done);
+        in_guest(&guest, move |turn| self.advance(turn, done));
+    }
+
+    fn advance(mut self, turn: &crate::kernel::Turn<'_>, done: super::guest_hosting::GuestLegDone) {
+        let guest = Arc::clone(&self.session.kernel);
+        let deadline_now = self.deadline_now;
+        if self.names.is_none() {
+            let names = guest.due_tick_names(self.now_ms, deadline_now, || crate::tick_clock::Calendar::at(deadline_now as i64), self.viewer.as_deref()).collect();
+            self.names = Some(names);
+        }
+        let firing = loop {
+            match self.due.pop_front() {
+                Some(super::deadlines::DueTick::Interval { trait_name, tick, rows }) => {
+                    let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
+                    let name = DispatchName::Tick { trait_name: start_trait.clone(), tick: start_tick.clone() };
+                    let start = DispatchStart::new(name, move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
+                    break Firing { trait_name, tick, session: self.viewer.clone(), start, rows: rows.into_iter().map(Value::string).collect() };
+                }
+                Some(super::deadlines::DueTick::Armed { trait_name, tick, events }) => {
+                    let start_trait = trait_name.clone();
+                    let name = DispatchName::Tick { trait_name: start_trait.clone(), tick: tick.clone() };
+                    let start = DispatchStart::new(name, move |turn| turn.start_taken_events(&start_trait, events));
+                    break Firing { trait_name, tick, session: None, start, rows: Vec::new() };
+                }
+                Some(super::deadlines::DueTick::Rows { trait_name, tick, session, rows }) => {
+                    let reported = rows
+                        .iter()
+                        .map(|(_, row)| Value::string(if row == super::RUNTIME_SINGLETON { String::new() } else { row.clone() }))
+                        .collect::<Vec<_>>();
+                    let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
+                    let name = DispatchName::Tick { trait_name: start_trait.clone(), tick: start_tick.clone() };
+                    let start = DispatchStart::new(name, move |turn| turn.start_tick_rows(&start_trait, &start_tick, &rows));
+                    break Firing { trait_name, tick, session, start, rows: reported };
+                }
+                Some(super::deadlines::DueTick::Failed { trait_name, tick, message }) => guest.note_take_failed(&trait_name, &tick, &message),
+                None => match self.names.as_mut().and_then(VecDeque::pop_front) {
+                    Some(name) => self.due.extend(guest.take_due_tick(&name, deadline_now)),
+                    None => return done(self.answer().map_err(guest_failed)),
+                },
+            }
+        };
+        let Firing { trait_name, tick, session, start, rows } = firing;
+        let posting = turn.carrying(guest.host_turn(session.as_deref()));
+        let _stamp = self.now.map(|now| posting.hold_stamp(now));
+        let reply = post_to_guest(&posting, session.as_deref(), None, start, None, None);
+        reply.when_ready(move |landed| {
+            let guest = Arc::clone(&self.session.kernel);
+            in_guest(&guest, move |turn| match ticked(landed, &trait_name, &tick) {
+                Ok(moved) => {
+                    self.starts.push(self.outcomes.len());
+                    self.stepped_in.extend(std::iter::repeat_n(session.clone(), moved.len()));
+                    self.outcomes.extend(moved);
+                    self.ran.push(ran_row(trait_name, tick, rows, session.as_deref()));
+                    self.advance(turn, done);
+                }
+                Err(refused) => done(Err(guest_failed(refused))),
+            });
+        });
+    }
+
+    fn answer(self) -> Result<Value, AgentPortFailure> {
+        let guest = &self.session.kernel;
+        let embedded = self.session.route.read().embedded.clone();
+        let orbitals = painter_orbitals(guest, &self.outcomes);
+        let seed_trait = self.outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
+        let mut answer = guest_answer(guest, &orbitals, &embedded, Stepped { outcomes: &self.outcomes, seed_trait: &seed_trait, event: "" }, AnswerContext::default())?;
+        stamp_owners(&mut answer, &guest.outcome_owners_in(&self.outcomes, Some(&self.stepped_in), &self.starts), &self.stepped_in, self.viewer.is_some());
+        if let Value::Object(fields) = &mut answer {
+            fields.insert("ran".into(), Value::array(self.ran));
+        }
+        Ok(answer)
+    }
+}
+
+/// The outcomes of one tick firing on a guest with no host.
+fn ticked(
+    posted: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>,
+    trait_name: &str,
+    tick: &str,
+) -> Result<crate::resumable::DispatchOutcomes, AgentPortFailure> {
+    match posted {
+        Ok(done) => Ok(done),
+        Err(error) => Err(failure(format!("program/tick: tick {tick} of {trait_name}: {error}"))),
+    }
+}
+
+/// One `ran` row of a guest tick pass: the tick, the rows it ran over and the session it ran in, when one.
+pub(in crate::kernel) fn ran_row(trait_name: String, tick: String, rows: Vec<Value>, session: Option<&str>) -> Value {
+    let mut row = ValueMap::from_iter([
+        ("trait".to_string().into(), Value::string(trait_name)),
+        ("tick".to_string().into(), Value::string(tick)),
+        ("rows".to_string().into(), Value::array(rows)),
+    ]);
+    if let Some(session) = session {
+        row.insert("session".into(), Value::string(session.to_string()));
+    }
+    Value::object(row)
+}
+
+impl Drop for PassQueued {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// One tick pass of a hosted guest, run in the guest's own turn: what it painted, `Null` when it painted nothing.
+fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost, handle: &str, fault: &mut Option<String>) -> Result<Value, String> {
+    let moved = host.tick_pass()?;
+    let mut outcomes = std::mem::take(&mut *session.outbox.lock());
+    outcomes.extend(moved);
+    let dispatches = host.take_host_dispatches();
+    let runs = host.take_parked_runs();
+    if outcomes.is_empty() && dispatches.is_empty() && runs.is_empty() {
+        return Ok(Value::Null);
+    }
+    let embedded = session.route.read().embedded.clone();
+    let orbitals = painter_orbitals(&session.kernel, &outcomes);
+    let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
+    // A tick that changed a field an earlier paint reads repaints it: the guest stands in for the browser
+    // (EXEC-ENDPOINT-3a), so its kernel resolves those paints (owner 2026-11-12, G-ORBITAL-CORE-148).
+    let rerenders = session.kernel.host_turn(session.opener_session.as_deref()).rerender_stale();
+    let mut answer = guest_answer(
+        &session.kernel,
+        &orbitals,
+        &embedded,
+        Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "" },
+        AnswerContext { guest: Some(handle), rerenders: &rerenders, ..Default::default() },
+    )
+    .map_err(|refused| refused.error)?;
+    if let Value::Object(fields) = &mut answer {
+        fields.insert("dispatches".into(), Value::Array(judged_items(session, dispatches, fault).into()));
+        if !runs.is_empty() {
+            fields.insert("runs".into(), Value::Array(runs.into()));
+        }
+    }
+    // The opener reacts to an item; a pass that painted and emitted nothing (a paused clock accumulating) is no item.
+    let empty = |field: &str| {
+        answer
+            .get(field)
+            .and_then(Value::as_list)
+            .is_none_or(|items| items.is_empty())
+    };
+    if empty("rendered") && empty("emitted") && empty("hostAsks") && empty("dispatches") && empty("runs") {
+        return Ok(Value::Null);
+    }
+    Ok(answer)
+}
+
+/// The guest host's live items as the guest's viewer may read them, in order, judged by the guest kernel, which owns
+/// their rows. An item that cannot be judged stays behind and `fault` says why.
+fn judged_items(session: &GuestSession, items: Vec<Option<crate::effects::LiveBroadcastItem>>, fault: &mut Option<String>) -> Vec<Value> {
+    let viewer = session.viewer_client.lock().clone();
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let Some(item) = item else { return Some(crate::effects::LiveBroadcastItem::host_resync()) };
+            let judged = match viewer.as_deref() {
+                Some(client) => session.kernel.live_item_to(&item, client),
+                None => session.kernel.anonymous_item(item),
+            };
+            match judged {
+                Ok(item) => item.and_then(|item| item.host_item_value()),
+                Err(error) => {
+                    fault.get_or_insert_with(|| format!("program/live: a guest's live item could not be judged: {error}"));
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+impl crate::kernel::Turn<'_> {
+    /// `program/live { kind: "guest", guest }`, polled by the host's stream: what an earlier pass of the hosted guest
+    /// `handle` painted, and a new pass sent to the guest, which wakes the streams once it has something (EXEC-DIST-14,
+    /// EXEC-CONC-7). A guest without a host of its own has no clock to tick on and is refused.
+    pub(crate) fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
+        let Some(session) = self.kernel().guests.read().get(handle).cloned() else {
+            return Ok(GuestTicks::Closed);
+        };
+        if session.own_stream_only {
+            return Err(format!(
+                "program/live: guest {handle} was opened with `client: false`, so its viewers follow its own stream (`clientId`) and it keeps nothing for `kind: \"guest\"`"
+            ));
+        }
+        let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
+        session.viewer_ticked_ms.store(guest_ticks_now_ms(), std::sync::atomic::Ordering::Relaxed);
+        // A stream keeps its session alive, so the guest's own must end for a closed tab's session to be freed.
+        if session
+            .opener_session
+            .as_deref()
+            .is_some_and(|opener| self.kernel().session_lives.streams_dropped(opener))
+        {
+            return Ok(GuestTicks::Closed);
+        }
+        let Some(host) = &session.host else {
+            return Err(format!(
+                "program/live: guest {handle} runs in this kernel with no host of its own, so nothing ticks it"
+            ));
+        };
+        let ready = session.painted.lock().pop_front();
+        // A pass runs what is due when it starts, so one not yet started serves every later poll (EXEC-CONC-16).
+        if !session.pass_queued.swap(true, Ordering::AcqRel) {
+            let queued = PassQueued(Arc::clone(&session.pass_queued));
+            let painted = Arc::clone(&session.painted);
+            let done = owed(Box::new(move |answered| {
+                let item = match answered {
+                    Ok(Value::Null) => return,
+                    Ok(answer) => Ok(answer),
+                    Err(refused) => Err(refused.message),
+                };
+                painted.lock().push_back(item);
+                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                crate::os_host::stream_pump::wake_streams();
+            }));
+            let (guest, host, handle) = (Arc::clone(&session.kernel), Arc::clone(host), handle.to_string());
+            let viewer = session.opener_session.clone();
+            in_owner(&guest, viewer.as_deref(), move |_| {
+                drop(queued);
+                let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
+                let mut fault = None;
+                done(paint_pass(&session, host.as_ref(), &handle, &mut fault).map_err(|refused| guest_failed(failure(refused))));
+                if let Some(fault) = fault {
+                    session.painted.lock().push_back(Err(fault));
+                    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                    crate::os_host::stream_pump::wake_streams();
+                }
+            });
+        }
+        match ready {
+            Some(item) => item.map(GuestTicks::Painted),
+            None => Ok(GuestTicks::Idle),
+        }
+    }
+
+    /// `program/tick { guest }`: one tick pass of a guest with no host of its own, on the asking step's clock: each tick
+    /// its clock finds due and its kernel runs ([`RuntimeKernel::tick_runs`]) runs over its rows as a host's tick does,
+    /// its asks unprovided. The first pass only starts the clock, as a host's does. A hosted guest's ticks are
+    /// its host's (`program/live { kind: "guest" }`), so it is refused. With `session` the pass runs in that client
+    /// session (an interval tick of a session trait steps that session's instance); a deadline tick's due rows fire each
+    /// in the session that armed it (EXEC-TICK-9), and each `ran` row names the session it ran in when it has one.
+    pub(in crate::kernel) fn tick_guest(&self, args: &[Value], handle: &Value) -> Result<Value, AgentPortFailure> {
+        let session = self.guest(handle, "program/tick")?;
+        if session.host.is_some() {
+            return Err(failure(
+                "program/tick: a hosted guest is ticked by its host (program/live { kind: \"guest\" }); { guest } ticks a guest with no host of its own",
+            ));
+        }
+        let viewer: Option<Arc<str>> = session_option(args.first(), "program/tick")?.map(Arc::from);
+        let now_ms = (*self.scratch().dispatch_now.read()).unwrap_or_else(|| self.kernel().clock_now()).max(0.0) as u64;
+        let pass = TickPass {
+            viewer,
+            now_ms,
+            deadline_now: self.stamp_now(),
+            now: self.guest_now(false),
+            names: None,
+            due: VecDeque::new(),
+            ran: Vec::new(),
+            outcomes: Vec::new(),
+            stepped_in: Vec::new(),
+            starts: Vec::new(),
+            session,
+        };
+        self.guest_work("program/tick", args, Box::new(move |done| pass.step(done)))
+    }
+}

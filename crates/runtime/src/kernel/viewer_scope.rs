@@ -630,7 +630,7 @@ impl RuntimeKernel {
     }
 
     /// The trait names `orbital` lists, in every registered program.
-    fn traits_of_orbital(&self, orbital: &str) -> Vec<String> {
+    pub(super) fn traits_of_orbital(&self, orbital: &str) -> Vec<String> {
         self.program()
             .schemas
             .values()
@@ -713,13 +713,18 @@ impl RuntimeKernel {
         }
     }
 
+    /// The read gate of `entity_type` at a client's site.
+    pub(super) fn client_read_gate(&self, entity_type: &str) -> crate::entity_access::ReadScope {
+        let client = crate::entity_access::ReadSite { program_step: false, client_step: true };
+        crate::entity_access::read_gate(self.program().entity_policies.get(entity_type), entity_type, client)
+    }
+
     /// Narrow `rows` to the ones the client viewing as `user` may be sent: the read gate at a client's site, so a
     /// refused entity (and `@read server`) leaves none.
     ///
     /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
-    fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) -> Result<(), crate::entity_access::ReadFault> {
-        let client = crate::entity_access::ReadSite { program_step: false, client_step: true };
-        let policy = match crate::entity_access::read_gate(self.program().entity_policies.get(entity_type), entity_type, client) {
+    pub(super) fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) -> Result<(), crate::entity_access::ReadFault> {
+        let policy = match self.client_read_gate(entity_type) {
             crate::entity_access::ReadScope::Unscoped => return Ok(()),
             crate::entity_access::ReadScope::Scoped(policy) => policy,
             crate::entity_access::ReadScope::Refused(_) => {
@@ -731,28 +736,6 @@ impl RuntimeKernel {
         ctx.set_user(user.clone());
         let ctx = self.held_read_ctx(&[policy.value()], &ctx)?;
         apply_read_access(rows, Some(&policy), None, &ctx, entity_type)
-    }
-
-    /// Whether the client viewing as `viewer` may be sent the row a live item carries: the read gate and `@read` of the
-    /// entity the emitting trait is bound to (the JS twin: `isRowVisibleToViewer`). One readable judged row admits the
-    /// item. `Ok(false)` is a judged refusal; a row that cannot be judged, or an item whose trait or entity does not
-    /// resolve, is an error.
-    pub fn live_item_visible_to(
-        &self,
-        item: &crate::effects::LiveBroadcastItem,
-        viewer: &Value,
-    ) -> Result<bool, KernelError> {
-        let emitter = item.source.r#trait.as_deref();
-        let Some(entity) = emitter.and_then(|t| self.linked_entity_of(t)).filter(|e| self.program().entity_policies.contains_key(e)) else {
-            return Err(KernelError::Internal(format!(
-                "live item {}: the entity of its emitting trait ({}) does not resolve, so no viewer's read can be judged",
-                item.event,
-                emitter.unwrap_or("none named")
-            )));
-        };
-        let mut rows = item.judged_rows();
-        self.retain_readable_by(&entity, &mut rows, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
-        Ok(!rows.is_empty())
     }
 }
 

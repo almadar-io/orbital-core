@@ -609,7 +609,7 @@ impl KernelBridge {
         start: crate::kernel::viewer_dispatch::DispatchStart,
         locale: Option<&str>,
     ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
-        use crate::kernel::scheduler::{drive, host_answer_scope, refuse_in_turn, Driven, OnAsk};
+        use crate::kernel::scheduler::{drive, outcome, refuse_in_turn, Driven, OnAsk};
         use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
         let kernel = &self.kernel;
         let token = kernel
@@ -620,12 +620,11 @@ impl KernelBridge {
         let reply = kernel.program_turn().post_dispatch(dispatch, PostTo::Program);
         let driven = drive(kernel, token, &reply, &mut |asked| {
             let requests = kernel.posted_requests(asked);
-            let _off = host_answer_scope();
             let replies = crate::resumable::answer_batch(&requests, &|request| host.answer(&crate::kernel::Answering::outside(), request));
             if kernel.answer_posted(asked, replies) { OnAsk::Answered } else { OnAsk::Handed }
         })?;
         match driven {
-            Driven::Replied => reply.wait(),
+            Driven::Replied => outcome(reply),
             Driven::Handed(_) => Err(crate::kernel::KernelError::Internal("the host's answers reached no dispatch parked on its asks".to_string()).into()),
             Driven::Idle => {
                 kernel.owner_pool().withdraw(&reply);

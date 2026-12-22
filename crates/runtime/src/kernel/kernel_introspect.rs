@@ -967,28 +967,37 @@ impl StepKernel {
                 admit: Some(admit),
             };
             let asked_trait = trait_name.clone();
-            let ended: super::guest_hosting::StepDone = Box::new(move |outcomes| {
+            let end = HostedStepEnd(Some(Box::new(move |outcomes: Result<crate::resumable::DispatchOutcomes, String>| {
                 // A run that was dropped never concluded: its tail has no turn to run in and is dropped here.
                 let unrun = registered.lock().take();
-                if let Some(dispatch) = unrun {
+                let restore = unrun.and_then(|dispatch| {
                     kernel.introspect.step_ends.lock().remove(&dispatch);
-                }
+                    kernel.introspect.step_restores.lock().remove(&dispatch)
+                });
                 let unadmitted = answered.lock().take();
                 if let Some(answer) = unadmitted {
                     return done(answer);
                 }
                 let finished = finished.lock().take();
-                match (outcomes, finished) {
-                    (Ok(_), Some(answer)) => done(answer),
-                    (Ok(_), None) => done(Err(format!("the host ran no step of {asked_trait}"))),
-                    (Err(error), None) if unrun.is_none() => done(Err(error)),
+                let answer = match (outcomes, finished) {
+                    (Ok(_), Some(answer)) => answer,
+                    (Ok(_), None) => Err(format!("the host ran no step of {asked_trait}")),
+                    (Err(error), None) if unrun.is_none() => Err(error),
                     // The host's failure of an admitted step is the answer, whatever the run built.
                     (Err(error), _) => {
                         let reply = crate::resumable::DispatchError::Kernel(KernelError::Internal(error)).to_string();
-                        done(Err(KernelError::Internal(reply).to_string()))
+                        Err(KernelError::Internal(reply).to_string())
                     }
-                }
-            });
+                };
+                let Some(restore) = restore else { return done(answer) };
+                // An abandoned dry step is put back by a message of its own process; the asker is answered after it.
+                let start: crate::kernel::dispatch_run::OwnStart = Box::new(move |turn: &crate::kernel::Turn<'_>| {
+                    turn.restore_isolated_step(restore);
+                    OwnNext::Done(Ok(Value::Null))
+                });
+                kernel.program_turn().post_own(named, step_name, start, Box::new(move |_| done(answer)));
+            })));
+            let ended: super::guest_hosting::StepDone = Box::new(move |outcomes| end.report(outcomes));
             host.step_later(super::guest_hosting::GuestStepLater {
                 trait_name: &trait_name,
                 row: entity_id.as_deref(),
@@ -1353,6 +1362,25 @@ fn submit_failure(message: String) -> crate::effects::executor::SubstrateFailure
 
 /// Where a step that answers later is answered.
 type StepDone = Box<dyn FnOnce(Result<Value, String>) + Send>;
+
+/// What a hosted step's `done` holds: reported once, by its host or else when dropped unused.
+struct HostedStepEnd(Option<super::guest_hosting::StepDone>);
+
+impl HostedStepEnd {
+    fn report(mut self, outcomes: Result<crate::resumable::DispatchOutcomes, String>) {
+        if let Some(report) = self.0.take() {
+            report(outcomes);
+        }
+    }
+}
+
+impl Drop for HostedStepEnd {
+    fn drop(&mut self) {
+        if let Some(report) = self.0.take() {
+            report(Err("the host dropped the step without reporting its end".to_string()));
+        }
+    }
+}
 
 /// Where a hosted guest's admitted step leaves what its host runs and what answers it.
 type LaterStep = Arc<orbital_core_base::sync::Mutex<Option<(Option<String>, Value, super::guest_hosting::IsolatedFrame, IsolatedTail)>>>;

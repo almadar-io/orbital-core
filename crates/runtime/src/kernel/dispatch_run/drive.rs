@@ -6,30 +6,17 @@ use crate::kernel::dispatch_run::{OwnAnswer, OwnAt, OwnLeg, OwnNext, OwnStart};
 use crate::kernel::viewer_dispatch::DispatchStart;
 
 /// What a posted entry's work enters before it runs: the program it was posted to and its poster's dispatch stamp.
-struct EntryPrologue {
+pub(in crate::kernel) struct EntryPrologue {
     program: Arc<RuntimeKernel>,
     asked_at: Option<f64>,
 }
 
 impl EntryPrologue {
-    fn enter<R>(self, turn: &crate::kernel::Turn<'_>, work: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> R) -> R {
+    pub(in crate::kernel) fn enter<R>(self, turn: &crate::kernel::Turn<'_>, work: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> R) -> R {
         let entered = turn.on(&self.program);
         let _stamp = self.asked_at.map(|now| entered.hold_stamp(now));
         work(&entered)
     }
-}
-
-/// Where an entry's body leaves its value for the thread that waits on the entry.
-type EntryValue<R> = Arc<std::sync::Mutex<Option<R>>>;
-
-fn keep_value<R>(slot: &EntryValue<R>, value: R) -> Progress<DispatchOutcomes> {
-    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
-    Progress::Done(Vec::new())
-}
-
-fn take_value<R>(slot: &EntryValue<R>) -> Result<R, KernelError> {
-    let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
 }
 
 enum OwnDriven {
@@ -257,53 +244,22 @@ impl crate::kernel::Turn<'_> {
         self.here_program()
     }
 
-    /// Run the dispatch `start` begins to its end for a host's thread: a message to the program's mailbox, run in turns
-    /// bounded at [`crate::kernel::owners::UNITS_PER_TURN`] units by the calling-thread scheduler while this thread drains
-    /// until the reply lands; the kernel answers its asks itself. An entry nothing could answer while its caller waits (its own
-    /// turn holds the program's process, a step of this kernel runs on this thread) is refused, never run in place. A
-    /// kernel a host's own threads serve takes the same send and waits on the reply.
-    pub(in crate::kernel) fn run_here(
-        &self,
-        name: crate::kernel::viewer_dispatch::DispatchName,
-        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
-    ) -> Result<DispatchOutcomes, KernelError> {
-        self.run_here_to(None, name, start)
-    }
-
-    /// [`Self::run_here`] for an entry addressed to `trait_name`'s keyed `row`: the message goes to that row's process
-    /// (P-058 L8b).
-    pub(in crate::kernel) fn run_here_to(
+    /// Send a host's entry for [`crate::kernel::scheduler::host_wait::HostEntry`] to wait on: the program it went to
+    /// and its reply.
+    pub(in crate::kernel) fn send_entry_to(
         &self,
         target: Option<(&str, &str)>,
-        name: crate::kernel::viewer_dispatch::DispatchName,
-        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
-    ) -> Result<DispatchOutcomes, KernelError> {
-        self.send_and_serve(target, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, start)))
-    }
-
-    /// [`Self::run_here_to`] for an event whose work takes the trait and event back ([`DispatchStart::event`]).
-    pub(in crate::kernel) fn run_event_to(
-        &self,
-        target: Option<(&str, &str)>,
-        trait_name: String,
-        event: String,
-        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
-    ) -> Result<DispatchOutcomes, KernelError> {
-        self.send_and_serve(target, |prologue| {
-            DispatchStart::event(trait_name, event, move |turn, trait_name, event| prologue.enter(turn, move |entered| start(entered, trait_name, event)))
-        })
-    }
-
-    fn send_and_serve(&self, target: Option<(&str, &str)>, make: impl FnOnce(EntryPrologue) -> DispatchStart) -> Result<DispatchOutcomes, KernelError> {
+        make: impl FnOnce(EntryPrologue) -> DispatchStart,
+    ) -> Result<(Arc<RuntimeKernel>, crate::kernel::viewer_dispatch::ViewerReply), KernelError> {
         // The posted entry serves the tab its posting turn's host scope serves.
         let client = self.thread_context().host().and_then(|host| host.client()).map(|client| client.to_string());
         match self.post_entry_to(client, target, make) {
-            Entry::Sent { reply, program, .. } => crate::kernel::scheduler::host_wait::await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error),
+            Entry::Sent { reply, program, .. } => Ok((program, reply)),
             Entry::Refused(error) => Err(error),
         }
     }
 
-    /// Send the dispatch `start` begins to the program's mailbox as [`Self::run_here`] does, without waiting for it: the
+    /// Send the dispatch `start` begins to the program's mailbox as a host's entry does, without waiting for it: the
     /// sent reply, or the refusal of an entry nothing could answer.
     pub(in crate::kernel) fn post_entry(
         &self,
@@ -426,38 +382,6 @@ impl crate::kernel::Turn<'_> {
             Ok(reply) => Entry::Sent { reply, program, here },
             Err(_) => Entry::Refused(crate::kernel::Turn::refused_post()),
         }
-    }
-
-    /// Run `body`, one step of the program that ends with its value, as a message of the program's mailbox like
-    /// [`Self::run_here`] and give that value back: a process event, a tick, the first or last part of a client leg.
-    pub(in crate::kernel) fn run_entry<R: Send + 'static>(
-        &self,
-        name: crate::kernel::viewer_dispatch::DispatchName,
-        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
-    ) -> Result<R, KernelError> {
-        let slot: EntryValue<R> = Arc::default();
-        let put = Arc::clone(&slot);
-        self.run_here(name, move |turn| {
-            let value = body(turn)?;
-            Ok(keep_value(&put, value))
-        })?;
-        take_value(&slot)
-    }
-
-    /// [`Self::run_entry`] for an event's body that takes the trait and event back.
-    pub(in crate::kernel) fn run_entry_event<R: Send + 'static>(
-        &self,
-        trait_name: String,
-        event: String,
-        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, String, String) -> Result<R, KernelError> + Send + 'static,
-    ) -> Result<R, KernelError> {
-        let slot: EntryValue<R> = Arc::default();
-        let put = Arc::clone(&slot);
-        self.run_event_to(None, trait_name, event, move |turn, trait_name, event| {
-            let value = body(turn, trait_name, event)?;
-            Ok(keep_value(&put, value))
-        })?;
-        take_value(&slot)
     }
 
     /// Run units until the dispatch is done or one needs an answer the journal lacks.
@@ -615,8 +539,7 @@ impl crate::kernel::Turn<'_> {
             let (result, mut end) =
                 self.kernel().io
                     .run_step_as(journal, std::mem::take(&mut c.reads), asker, |io| {
-                        let _unit = crate::kernel::scheduler::atomic_unit_scope();
-                        self.unit(&mut c.run, super::units::RunMode { parks }, io)
+                        crate::kernel::scheduler::host_wait::atomic_unit(|| self.unit(&mut c.run, super::units::RunMode { parks }, io))
                     });
             let committed = std::mem::replace(&mut *self.scratch().suspended_commit.write(), outer_commit);
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
@@ -1199,13 +1122,13 @@ mod run_entry_tests {
         let (kernel, _handles) = kernel();
         let failed = || crate::kernel::KernelError::Internal("no value".to_string());
         let fold = crate::kernel::viewer_dispatch::DispatchName::Kernel(crate::kernel::viewer_dispatch::KernelEntry::Fold);
-        let here = kernel.program_turn().run_entry(fold, move |_| Err::<u32, _>(failed()));
+        let here = kernel.program_turn().host_entry().expect("outside a turn").value(fold, move |_| Err::<u32, _>(failed()));
         assert!(here.expect_err("the body failed").to_string().contains("no value"));
     }
 
     #[test]
     fn control_an_entry_run_in_place_gives_its_value_back() {
         let fold = crate::kernel::viewer_dispatch::DispatchName::Kernel(crate::kernel::viewer_dispatch::KernelEntry::Fold);
-        assert_eq!(kernel().0.program_turn().run_entry(fold, |_| Ok(7u32)).expect("the entry ran"), 7);
+        assert_eq!(kernel().0.program_turn().host_entry().expect("outside a turn").value(fold, |_| Ok(7u32)).expect("the entry ran"), 7);
     }
 }

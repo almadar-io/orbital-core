@@ -570,13 +570,19 @@ pub fn apply_read_access(
         (policy.map(|policy| (policy.value(), Some(policy))), crate::row_query::PredicateRole::Policy),
         (filter.map(|filter| (filter, None)), crate::row_query::PredicateRole::Filter),
     ];
-    let checks: Result<Vec<RowCheck>, _> =
-        roles.into_iter().filter_map(|(declared, role)| declared.map(|(value, policy)| row_check(value, policy, role, ctx))).collect();
+    let checks: Result<Vec<RowCheck>, _> = roles
+        .into_iter()
+        .filter_map(|(declared, role)| declared.map(|(value, policy)| row_check(value, policy, role, ctx).map_err(|err| (policy.is_some(), err))))
+        .collect();
     let checks = match checks {
         Ok(checks) => checks,
-        Err(err) => {
+        Err((is_rule, err)) => {
             rows.clear();
-            return Err(ReadFault { entity: entity_type.to_string(), message: format!("the read predicate could not be judged: {err}") });
+            return Err(if is_rule {
+                ReadFault::unjudged(entity_type, Unjudged::Rule, &err)
+            } else {
+                ReadFault { entity: entity_type.to_string(), message: format!("the read predicate could not be judged: {err}") }
+            });
         }
     };
     if checks.iter().all(|check| matches!(check, RowCheck::Compiled(_))) {
@@ -589,7 +595,7 @@ pub fn apply_read_access(
     for row in candidates {
         let mut keep = checks.iter().all(|check| !matches!(check, RowCheck::Compiled(predicate) if !predicate.matches(&row)));
         row_ctx.entity = SharedEntity::whole(row);
-        for check in &checks {
+        for (index, check) in checks.iter().enumerate() {
             let RowCheck::Walked(predicate) = check else { continue };
             if !keep {
                 break;
@@ -599,7 +605,11 @@ pub fn apply_read_access(
                 Ok(false) => keep = false,
                 Err(err) => {
                     rows.clear();
-                    return Err(ReadFault { entity: entity_type.to_string(), message: err.to_string() });
+                    return Err(if policy.is_some() && index == 0 {
+                        ReadFault::unjudged(entity_type, Unjudged::Rule, &err)
+                    } else {
+                        ReadFault { entity: entity_type.to_string(), message: err.to_string() }
+                    });
                 }
             }
             break;
@@ -624,6 +634,33 @@ pub fn apply_read_access(
 pub struct ReadFault {
     pub entity: String,
     pub message: String,
+}
+
+/// What could not be had of an access rule: the outward half of the failure. The cause goes to the log only.
+#[derive(Clone, Copy)]
+pub(crate) enum Unjudged {
+    Memberships,
+    Rows,
+    Rule,
+}
+
+impl Unjudged {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Memberships => "the membership read failed",
+            Self::Rows => "the row read failed",
+            Self::Rule => "its access rule could not be evaluated",
+        }
+    }
+}
+
+impl ReadFault {
+    /// The one outward form of a failure behind an unjudged access rule: `entity` is the program's own name, `cause`
+    /// (a store's or the evaluator's text) is logged here and goes nowhere else.
+    pub(crate) fn unjudged(entity: &str, what: Unjudged, cause: &dyn std::fmt::Display) -> Self {
+        tracing::warn!(entity, error = %cause, "{}; access refused", what.message());
+        Self { entity: entity.to_string(), message: what.message().to_string() }
+    }
 }
 
 impl std::fmt::Display for ReadFault {
@@ -692,9 +729,7 @@ pub fn check_mutation_access(
     let Some(policy) = policy else {
         return Ok(());
     };
-    let predicate = policy
-        .expression()
-        .map_err(|err| Denied::Unjudged(AccessDenied(format!("{entity_type}: the access policy has no expression form: {err}"))))?;
+    let predicate = policy.expression().map_err(|err| Denied::unevaluated(operation, "access policy", entity_type, &err))?;
     if let Some(fault) = unjudged_held(predicate, ctx) {
         return Err(Denied::Unjudged(AccessDenied(fault.to_string())));
     }
@@ -706,17 +741,7 @@ pub fn check_mutation_access(
         Ok(false) => Err(Denied::Access(AccessDenied(format!(
             "@{operation:?} denied: the declared access policy for `{entity_type}` rejected this row"
         )))),
-        Err(err) => {
-            tracing::warn!(
-                entity_type,
-                operation = ?operation,
-                error = %err,
-                "mutation access predicate failed to evaluate; mutation denied"
-            );
-            Err(Denied::Unjudged(AccessDenied(format!(
-                "@{operation:?} denied: the declared access policy for `{entity_type}` could not be evaluated ({err})"
-            ))))
-        }
+        Err(err) => Err(Denied::unevaluated(operation, "access policy", entity_type, &err)),
     }
 }
 
@@ -816,10 +841,8 @@ pub fn check_field_updates(
                         ))))
                     }
                     Err(err) => {
-                        tracing::warn!(entity_type, field = %field, error = %err, "field update predicate failed to evaluate; write denied");
-                        return Err(Denied::Unjudged(AccessDenied(format!(
-                            "@Update denied: the declared `@update` of `{entity_type}.{field}` could not be evaluated ({err})"
-                        ))));
+                        let named = format!("{entity_type}.{field}");
+                        return Err(Denied::unevaluated(PersistOperation::Update, "`@update`", &named, &err));
                     }
                 }
             }
@@ -1018,6 +1041,13 @@ pub enum Denied {
 }
 
 impl Denied {
+    /// A declared rule that did not evaluate: `rule` and `named` are the program's own, `cause` goes to the log only.
+    fn unevaluated(operation: PersistOperation, rule: &str, named: &str, cause: &dyn std::fmt::Display) -> Self {
+        tracing::warn!(named, operation = ?operation, error = %cause, "access rule failed to evaluate; write denied");
+        let of = if rule == "access policy" { "for" } else { "of" };
+        Self::Unjudged(AccessDenied(format!("@{operation:?} denied: the declared {rule} {of} `{named}` could not be evaluated")))
+    }
+
     pub fn into_message(self) -> String {
         match self {
             Self::Access(denied) | Self::Unjudged(denied) => denied.into_message(),
@@ -1370,10 +1400,12 @@ fn resolve_memberships(
             }
             (Some(viewer), Some(field)) => match memberships_of(source, entity, field, viewer) {
                 Ok(rows) => Some(rows),
-                Err(message) if source.awaiting() => return Err(ReadFault { entity: entity.clone(), message }),
+                // A read still awaited is no failure: nothing to log, the step parks.
+                Err(_) if source.awaiting() => {
+                    return Err(ReadFault { entity: entity.clone(), message: Unjudged::Memberships.message().to_string() })
+                }
                 Err(message) => {
-                    tracing::warn!(entity = %entity, error = %message, "membership read failed; policy refuses");
-                    fault.get_or_insert_with(|| ReadFault { entity: entity.clone(), message: format!("the membership read failed: {message}") });
+                    fault.get_or_insert_with(|| ReadFault::unjudged(entity, Unjudged::Memberships, &message));
                     None
                 }
             },
@@ -1466,6 +1498,26 @@ pub fn directives_of(policies: &EntityAccessPolicies, operation: PersistOperatio
         PersistOperation::Delete => [policies.delete.as_ref(), None],
     };
     named.into_iter().flatten().map(Policy::value).collect()
+}
+
+/// The field `@update` predicates and `@derived` expressions an `operation` evaluates that read `@held`: with
+/// [`directives_of`] and a persist's `where:`, the rules its memberships are bound for.
+pub fn held_rules_of(policies: &EntityAccessPolicies, operation: PersistOperation) -> Vec<Value> {
+    let (derives, updates) = match operation {
+        PersistOperation::Create => (true, false),
+        PersistOperation::Update | PersistOperation::Upsert => (true, true),
+        PersistOperation::Read | PersistOperation::Delete => (false, false),
+    };
+    let fields = policies.field_updates.iter().filter(|_| updates).filter_map(|(_, rule)| match rule {
+        FieldUpdate::Policy(predicate) => Some(predicate),
+        FieldUpdate::Server(_) => None,
+    });
+    let derived = policies.derived_fields.iter().filter(|_| derives).map(|(_, expr)| expr);
+    fields
+        .chain(derived)
+        .filter(|rule| reads_root(rule, &|root| root == HELD_ROOT))
+        .map(|rule| Value::from(rule.clone()))
+        .collect()
 }
 
 /// `ctx` with `@held` bound for `directives` ([`resolve_held`]): the one door every site that evaluates or compiles an

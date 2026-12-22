@@ -57,7 +57,8 @@ fn program() -> OrbitalSchema {
 }
 
 fn registered(asked: &Arc<Asked>) -> Arc<RuntimeKernel> {
-    let config = KernelConfig { substrate_handler: Some(Arc::clone(asked) as Arc<dyn SubstrateHandler>), ..KernelConfig::default() };
+    let mut config = KernelConfig::default();
+    config.substrate_handler = Some(Arc::clone(asked) as Arc<dyn SubstrateHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
     kernel.register_schema(program()).expect("the program registers");
     kernel

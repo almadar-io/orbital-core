@@ -2,8 +2,10 @@
 
 use super::host_wait;
 use crate::kernel::call::CallSlot;
+use crate::kernel::owners::OwnerPool;
 use crate::kernel::viewer_dispatch::{Notice, ViewerReply};
 use crate::kernel::{KernelError, RuntimeKernel};
+use crate::resumable::{DispatchError, DispatchOutcomes};
 use std::sync::Arc;
 
 /// What a host did with an asked turn: answered it in place, or took it to answer later.
@@ -23,6 +25,25 @@ pub(crate) enum Driven {
 /// Refuses a host drive from inside a turn; a poster asks before it posts, so a refused call leaves nothing posted.
 pub(crate) fn refuse_in_turn() -> Result<(), KernelError> {
     host_wait::outside_turn("a host drive")
+}
+
+/// The result of a posted dispatch: a reply that has not landed is refused inside a turn.
+#[track_caller]
+pub(crate) fn outcome(reply: ViewerReply) -> Result<DispatchOutcomes, DispatchError> {
+    reply.wait()
+}
+
+/// Runs a post's work on the calling-thread scheduler until `ran` holds; refused inside a turn.
+pub(crate) fn drain_posted(pool: &OwnerPool, ran: impl Fn() -> bool) -> Result<(), KernelError> {
+    host_wait::drain_here_until(pool, ran)
+}
+
+/// [`drain_posted`] for a sender that owes its caller nothing from the drain: from inside a turn it does nothing.
+pub(crate) fn drain_if_outside_turn(pool: &OwnerPool, ran: impl Fn() -> bool) {
+    if !super::here::in_turn() {
+        // A diverged recording still refuses the next drain.
+        let _ = host_wait::drain_here_until(pool, ran);
+    }
 }
 
 /// Serve the scheduler until the dispatch posted under `token` lands `reply` or `on_ask` takes an ask; refused inside a turn.

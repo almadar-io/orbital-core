@@ -121,17 +121,15 @@ fn options() -> serde_json::Value {
 }
 
 fn with_service(fail: bool) -> KernelConfig {
-    KernelConfig {
-        service_handler: Some(Arc::new(Llm { fail })),
-        ..KernelConfig::default()
-    }
+    let mut c = KernelConfig::default();
+    c.service_handler = Some(Arc::new(Llm { fail }));
+    c
 }
 
 fn with_host(fail: bool) -> KernelConfig {
-    KernelConfig {
-        substrate_handler: Some(Arc::new(Host { fail })),
-        ..KernelConfig::default()
-    }
+    let mut c = KernelConfig::default();
+    c.substrate_handler = Some(Arc::new(Host { fail }));
+    c
 }
 
 #[test]
@@ -296,11 +294,9 @@ mod agent_ports {
             cache.create("Note", &as_value(row)).unwrap();
         }
         // Report: the shared corpus holds malformed calls whose run-time refusal is the vector's subject.
-        let config = KernelConfig {
-            substrate_handler: host.map(|h| h as Arc<dyn SubstrateHandler>),
-            load_check: orbital_core_runtime::config::LoadCheck::Report,
-            ..KernelConfig::default()
-        };
+        let mut config = KernelConfig::default();
+        config.substrate_handler = host.map(|h| h as Arc<dyn SubstrateHandler>);
+        config.load_check = orbital_core_runtime::config::LoadCheck::Report;
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             cache as Arc<dyn EntitySource>,
@@ -596,11 +592,9 @@ mod agent_ports {
     ) -> (Option<String>, bool, String, Json) {
         use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
-        let config = KernelConfig {
-            substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
-                as Arc<dyn SubstrateHandler>),
-            ..KernelConfig::default()
-        };
+        let mut config = KernelConfig::default();
+        config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
+            as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel
@@ -637,11 +631,9 @@ mod agent_ports {
     fn substrate_ask_of(effect: Json) -> Option<(String, Vec<Value>)> {
         use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
-        let config = KernelConfig {
-            substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
-                as Arc<dyn SubstrateHandler>),
-            ..KernelConfig::default()
-        };
+        let mut config = KernelConfig::default();
+        config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
+            as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel
@@ -886,10 +878,8 @@ mod agent_ports {
     }
 
     fn run_hosted(fixture: &Json, effect: Json, host: Option<Arc<Recording>>) -> (String, Json) {
-        let config = KernelConfig {
-            substrate_handler: host.map(|h| h as Arc<dyn SubstrateHandler>),
-            ..KernelConfig::default()
-        };
+        let mut config = KernelConfig::default();
+        config.substrate_handler = host.map(|h| h as Arc<dyn SubstrateHandler>);
         let kernel = RuntimeKernel::new(
             RuntimeEnvironment::Server,
             Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -1177,10 +1167,8 @@ mod substrate_arguments {
         let host = Arc::new(Recording {
             seen: Mutex::new(Vec::new()),
         });
-        let config = KernelConfig {
-            substrate_handler: Some(host.clone() as Arc<dyn SubstrateHandler>),
-            ..KernelConfig::default()
-        };
+        let mut config = KernelConfig::default();
+        config.substrate_handler = Some(host.clone() as Arc<dyn SubstrateHandler>);
         let k = kernel(
             json!(["program/eval", "@payload.program", { "nested": "@payload.program" }, options()]),
             config,
@@ -1332,10 +1320,8 @@ mod inbound_wait_over_a_keyed_dispatch {
     /// The hook delivered while its handler's keyed `program/dispatch` runs on a host thread: `dispatching` is whether
     /// that thread runs `Hook.LATER` (which answers) before it settles the ask.
     fn delivered(dispatching: bool) -> orbital_core_base::inbound::InboundAnswer {
-        let config = KernelConfig {
-            substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn SubstrateHandler>),
-            ..KernelConfig::default()
-        };
+        let mut config = KernelConfig::default();
+        config.substrate_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn SubstrateHandler>);
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
         kernel.register_schema(program(asks_host())).expect("registered");

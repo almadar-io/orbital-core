@@ -1399,9 +1399,10 @@ fn host_kernel() -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> 
     let k = orbital_core_runtime::kernel::RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
-        orbital_core_runtime::config::KernelConfig {
-            environment: orbital_core_base::effect_types::RuntimeEnvironment::Server,
-            ..orbital_core_runtime::config::KernelConfig::default()
+        {
+            let mut c = orbital_core_runtime::config::KernelConfig::default();
+            c.environment = orbital_core_base::effect_types::RuntimeEnvironment::Server;
+            c
         },
     );
     k.register_schema(focus_schema(json!([["set", "@entity.focus", "@payload.person"]]))).unwrap();

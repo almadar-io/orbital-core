@@ -34,9 +34,10 @@ fn kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
     .unwrap();
     let now = Arc::clone(&clock);
     crate::support::TestKernel::server()
-        .config(KernelConfig {
-            clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)),
-            ..KernelConfig::default()
+        .config({
+            let mut c = KernelConfig::default();
+            c.clock = Some(Arc::new(move || now.load(Ordering::SeqCst) as f64));
+            c
         })
         .register(schema)
 }

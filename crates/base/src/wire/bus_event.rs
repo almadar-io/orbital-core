@@ -7,7 +7,7 @@ use serde::Serialize;
 
 
 /// The `@event.source` keys of [`BusEventSource`] (core's `deliveryRecordValue`); the wire struct
-/// also carries `pendingKey` and `persistSuccess`, which a delivery record's value leaves out.
+/// also carries `pendingKey`, `persistSuccess`, `persistBefore` and `rows`, which a delivery record's value leaves out.
 pub const BUS_EVENT_SOURCE_FIELDS: [&str; 11] = [
     "orbital",
     "orbitalId",
@@ -21,6 +21,15 @@ pub const BUS_EVENT_SOURCE_FIELDS: [&str; 11] = [
     "originClientId",
     "instanceKey",
 ];
+
+/// What a persist-success payload's rows are: rows of one entity, or a batch result whose operations each name theirs.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RowTag {
+    Entity(String),
+    Batch,
+}
 
 /// Mirror of `BusEventSource` (`bus.ts`). Identifies the origin of an emitted event —
 /// cross-trait listeners filter on `orbital`/`trait`; the rest are debugging/dedup aids
@@ -63,6 +72,9 @@ pub struct BusEventSource {
     /// envelope, so the rows the push is about are `data` and `before`, not the payload itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_before: Option<bool>,
+    /// Set beside `persist_success`: which entity's rows the payload carries, so each recipient's `@read` judges them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<RowTag>,
     /// The row of the emitting trait's entity that made the emit, when the trait's rows are addressed by a `per`
     /// listener (EXEC-STEP-1a). A listener with a `per` clause evaluates its own key; one without ignores this.
     #[serde(default, skip_serializing_if = "Option::is_none")]

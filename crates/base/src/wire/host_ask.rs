@@ -49,6 +49,55 @@ impl RelayedAnswer {
     }
 }
 
+/// The text of a base64 `data:` URL, which is the bytes the picked file holds; `None` for any other text.
+fn base64_data_url_body(content: &str) -> Option<&str> {
+    let (head, body) = content.strip_prefix("data:")?.split_once(',')?;
+    if !head.ends_with(";base64") {
+        return None;
+    }
+    let digits = body.trim_end_matches('=');
+    let padding = body.len() - digits.len();
+    (padding <= 2 && digits.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')).then_some(body)
+}
+
+/// `browser/read-file`: the bytes of a picked file value as the standard base64 of its data-URL content, `{ data, name,
+/// size, type }`; the host reads nothing else and does not interpret the content.
+pub fn picked_file(args: &[Value]) -> Result<Value, (FailureKind, &'static str)> {
+    let [file] = args else {
+        return Err((FailureKind::Invalid, "browser/read-file takes one picked file value"));
+    };
+    let Some(file) = file.as_object() else {
+        return Err((FailureKind::Invalid, "browser/read-file takes one picked file value"));
+    };
+    let text = |field: &str| file.get(field).and_then(Value::as_str).map(str::to_string);
+    let size = file.get("size").and_then(|size| match size {
+        Value::Int(whole) => Some(Value::Int(*whole)),
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 => Some(Value::Int(*n as i64)),
+        Value::Number(n) if n.is_finite() => Some(Value::Number(*n)),
+        _ => None,
+    });
+    let (Some(name), Some(size), Some(kind), Some(content)) = (text("name"), size, text("type"), text("content")) else {
+        return Err((FailureKind::Invalid, "browser/read-file: the value is not a picked file (name, size, type and content)"));
+    };
+    let Some(data) = base64_data_url_body(&content) else {
+        return Err((FailureKind::Unavailable, "browser/read-file: the file content is not a base64 data URL, so it holds no bytes"));
+    };
+    let mut answer = ValueMap::default();
+    answer.insert("data".into(), Value::string(data.to_string()));
+    answer.insert("name".into(), Value::string(name));
+    answer.insert("size".into(), size);
+    answer.insert("type".into(), Value::string(kind));
+    Ok(Value::object(answer))
+}
+
+/// [`picked_file`] as a host's answer to the ask.
+pub fn read_picked_file(args: &[Value]) -> RelayedAnswer {
+    match picked_file(args) {
+        Ok(ok) => RelayedAnswer::Ok { ok },
+        Err((kind, error)) => RelayedAnswer::Refused { error: error.to_string(), kind: kind.as_str().to_string() },
+    }
+}
+
 /// The ask as the text a guest answer carries.
 pub fn write(op: &str, args: &[Value], completion: Option<&HostAskCompletion>) -> String {
     let ask = RelayedAsk { op: op.to_string(), args: args.to_vec(), completion: completion.cloned() };
@@ -189,6 +238,51 @@ mod tests {
         assert_eq!(refused, RelayedAnswer::Refused { error: "no audio/clock".into(), kind: FailureKind::Unavailable.as_str().into() });
         let answered = answer(r#"{"ok":1}"#).unwrap();
         assert_eq!(answered.clone().refuse_unprovided(|_| "x".into()), answered, "control: an answer is unchanged");
+    }
+
+    fn picked() -> serde_json::Value {
+        serde_json::json!({ "name": "kick.wav", "size": 4, "type": "audio/wav", "content": "data:audio/wav;base64,AQIDBA==" })
+    }
+
+    fn value(json: serde_json::Value) -> Value {
+        from_json_str(&json.to_string()).unwrap()
+    }
+
+    fn refusal_kind(args: &[Value]) -> Option<String> {
+        match read_picked_file(args) {
+            RelayedAnswer::Refused { kind, .. } => Some(kind),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn browser_read_file_answers_the_base64_content_with_its_name_size_and_type() {
+        let RelayedAnswer::Ok { ok } = read_picked_file(&[value(picked())]) else { panic!("an answer") };
+        assert_eq!(
+            crate::json_value::value_to_json(&ok),
+            serde_json::json!({ "data": "AQIDBA==", "name": "kick.wav", "size": 4, "type": "audio/wav" })
+        );
+    }
+
+    #[test]
+    fn control_browser_read_file_refuses_a_value_that_is_not_a_picked_file_as_invalid() {
+        let mut bad_size = picked();
+        bad_size["size"] = serde_json::json!("big");
+        let mut no_content = picked();
+        no_content.as_object_mut().map(|fields| fields.remove("content"));
+        for args in [vec![], vec![value(picked()), value(picked())], vec![Value::string("kick.wav".to_string())], vec![value(no_content)], vec![value(bad_size)]] {
+            assert_eq!(refusal_kind(&args).as_deref(), Some("invalid"));
+        }
+    }
+
+    #[test]
+    fn control_browser_read_file_answers_unavailable_when_the_content_holds_no_bytes() {
+        let mut text = picked();
+        text["content"] = serde_json::json!("plain text");
+        assert_eq!(refusal_kind(&[value(text)]).as_deref(), Some("unavailable"));
+        let mut not_base64 = picked();
+        not_base64["content"] = serde_json::json!("data:audio/wav;base64,AQ*DBA==");
+        assert_eq!(refusal_kind(&[value(not_base64)]).as_deref(), Some("unavailable"));
     }
 
     #[test]

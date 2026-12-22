@@ -14,6 +14,7 @@ use crate::config::DispatchClock;
 use crate::store_driver::{reply_key, REPLY_EVENTS, ROWS_IDS, ROWS_LISTED, ROWS_PAGE, ROW_FOUND};
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::sync::Mutex;
+use core::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 
 /// A host without threads answers each read inside its own dispatch: no two are in flight, so nothing is shared.
@@ -166,7 +167,45 @@ pub(crate) struct StoreCalls {
     clock: Option<DispatchClock>,
     tap: Arc<Mutex<Option<Tap>>>,
     /// The landed reads kept for the `maxAgeMs` their reply carries (EXEC-STORE-8).
-    kept: Arc<Mutex<std::collections::VecDeque<Kept>>>,
+    kept: Arc<Mutex<KeptReads>>,
+}
+
+/// The kept reads, indexed by [`KeptReads::hash_of`]; [`same_read`] alone decides which one answers.
+#[derive(Default)]
+struct KeptReads {
+    reads: hashbrown::HashTable<Kept>,
+    hasher: hashbrown::DefaultHashBuilder,
+    /// The order the next read is kept in: the lowest one held is the oldest.
+    next: u64,
+}
+
+impl KeptReads {
+    /// Hashes borrowed scalar fields of the ask only, so equal asks always hash alike and a lookup allocates nothing.
+    fn hash_of(&self, driver: &str, request: &IoRequest) -> u64 {
+        let mut state = self.hasher.build_hasher();
+        driver.hash(&mut state);
+        core::mem::discriminant(request).hash(&mut state);
+        entity_of(request).hash(&mut state);
+        match request {
+            IoRequest::ReadRow { id, collection, .. } => (collection, id).hash(&mut state),
+            IoRequest::ListRows { collection, limit, .. } => (collection, limit).hash(&mut state),
+            IoRequest::QueryRows { collection, query, project, .. } => {
+                (collection, query.offset, query.limit).hash(&mut state);
+                core::mem::discriminant(project).hash(&mut state);
+                if let Some(order) = &query.order {
+                    order.field.hash(&mut state);
+                    core::mem::discriminant(&order.direction).hash(&mut state);
+                }
+            }
+            _ => {}
+        }
+        state.finish()
+    }
+}
+
+/// Whether two store asks are the same read: the one notion a shared call and a kept read answer by.
+fn same_read(driver: &str, request: &IoRequest, ask_driver: &str, ask_request: &IoRequest) -> bool {
+    driver == ask_driver && request == ask_request
 }
 
 /// A landed read kept until `until_ms` by the dispatch clock (EXEC-STORE-8), answered under its leader's `key`.
@@ -176,6 +215,8 @@ struct Kept {
     key: String,
     reply: Arc<DispatchOutcomes>,
     until_ms: f64,
+    hash: u64,
+    order: u64,
 }
 
 /// The `maxAgeMs` of the read reply to `key` in `outcomes`: a whole number of milliseconds of at least 1.
@@ -282,7 +323,7 @@ impl StoreCalls {
             *open = kept;
             ended
         };
-        self.kept.lock().retain(|read| !drivers.contains(&read.driver));
+        self.kept.lock().reads.retain(|read| !drivers.contains(&read.driver));
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its driver was registered again");
             let down = Down::ReRegistered(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
@@ -293,7 +334,7 @@ impl StoreCalls {
     /// The program was registered again: every open call ends, whatever its driver, each asker failing with the ask named.
     pub(crate) fn end_all(&self) {
         let ended: Vec<OpenCall> = std::mem::take(&mut *self.open.lock());
-        self.kept.lock().clear();
+        self.kept.lock().reads.clear();
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: the program was registered again");
             let down = Down::ReRegistered(format!("the program was registered again before store driver {} replied to ask {}", call.driver, call.key));
@@ -316,7 +357,7 @@ impl StoreCalls {
                     call.keeps = false;
                 }
             }
-            self.kept.lock().retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
+            self.kept.lock().reads.retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
         }
         let shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some();
         let mut judged: Option<String> = None;
@@ -327,7 +368,7 @@ impl StoreCalls {
                 }
                 let Some(call) = open
                     .iter_mut()
-                    .find(|call| call.shares && call.parked && call.driver == ask.driver && call.request == ask.request)
+                    .find(|call| call.shares && call.parked && same_read(&call.driver, &call.request, &ask.driver, &ask.request))
                 else {
                     break;
                 };
@@ -367,11 +408,16 @@ impl StoreCalls {
         }
     }
 
-    /// A follower answered at once by a kept landed read identical to `ask` (EXEC-STORE-8); expired ones go first.
+    /// A follower answered at once by a kept landed read identical to `ask` (EXEC-STORE-8); an expired one is dropped.
     fn kept_answer(&self, ask: &StoreAsk, now: f64) -> Option<StoreCall> {
         let mut kept = self.kept.lock();
-        kept.retain(|read| read.until_ms > now);
-        let read = kept.iter().find(|read| read.driver == ask.driver && read.request == ask.request)?;
+        let hash = kept.hash_of(&ask.driver, &ask.request);
+        let found = kept.reads.find_entry(hash, |read| same_read(&read.driver, &read.request, &ask.driver, &ask.request)).ok()?;
+        if found.get().until_ms <= now {
+            found.remove();
+            return None;
+        }
+        let read = found.get();
         let slot = Arc::new(StoreSlot::new(String::new(), self.landing_of(&ask.key)));
         slot.fill(Ok(Arc::clone(&read.reply)));
         tracing::debug!(key = %ask.key, kept = %read.key, "store-call: answered by a kept read");
@@ -386,18 +432,34 @@ impl StoreCalls {
         let Some(ms) = kept_for(&call.key, outcomes) else {
             return;
         };
+        let now = self.now();
         let mut kept = self.kept.lock();
-        kept.retain(|read| !(read.driver == call.driver && read.request == call.request));
-        if kept.len() >= READ_CACHE_ENTRIES {
-            kept.pop_front();
+        let hash = kept.hash_of(&call.driver, &call.request);
+        if let Ok(found) = kept.reads.find_entry(hash, |read| same_read(&read.driver, &read.request, &call.driver, &call.request)) {
+            found.remove();
         }
-        kept.push_back(Kept {
+        if kept.reads.len() >= READ_CACHE_ENTRIES {
+            kept.reads.retain(|read| read.until_ms > now);
+        }
+        if kept.reads.len() >= READ_CACHE_ENTRIES {
+            if let Some((hash, order)) = kept.reads.iter().min_by_key(|read| read.order).map(|read| (read.hash, read.order)) {
+                if let Ok(oldest) = kept.reads.find_entry(hash, |read| read.order == order) {
+                    oldest.remove();
+                }
+            }
+        }
+        let order = kept.next;
+        kept.next += 1;
+        let read = Kept {
             driver: call.driver.clone(),
             request: call.request.clone(),
             key: call.key.clone(),
             reply: Arc::clone(outcomes),
-            until_ms: self.now() + ms,
-        });
+            until_ms: now + ms,
+            hash,
+            order,
+        };
+        kept.reads.insert_unique(hash, read, |read| read.hash);
     }
 
     /// A call that is never shared and stops no read from sharing: a seed, an index ensure, a resolve's read.
@@ -1079,6 +1141,17 @@ mod tests {
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root(), |_| false).follows());
         assert!(!calls.call_for(&StoreAsk { driver: "Other".into(), ..ask("s3", read("Project", "p1")) }, &Origin::root(), |_| false).follows());
+    }
+
+    #[test]
+    fn two_equal_asks_find_one_kept_answer_and_a_differing_ask_does_not() {
+        let calls = StoreCalls::default();
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        for key in ["s2", "s3"] {
+            assert_eq!(calls.call_for(&ask(key, read("Project", "p1")), &Origin::root(), |_| false).key(), "s1");
+        }
+        assert_eq!(calls.kept.lock().reads.len(), 1);
+        assert!(!calls.call_for(&ask("s4", read("Project", "p2")), &Origin::root(), |_| false).follows());
     }
 
     #[test]

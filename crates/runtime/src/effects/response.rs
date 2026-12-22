@@ -157,6 +157,10 @@ pub struct ServerEffectResult {
     /// The declared `emit.failure` event a failed effect was routed to (the kernel fired it, so the failure is handled); absent when it declares none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<String>,
+    /// `data` is a `before: true` persist's `{ data, before }`, not a row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(as = "Option<bool>"))]
+    pub persist_before: bool,
 }
 
 /// `EventRequest.run_tick`: which trait's tick the data authority runs once.
@@ -1106,6 +1110,7 @@ impl EventResponse {
                             dispatched: result.consumed_emits.contains(&index).then_some(true),
                             persist_success: er.persist_success.then_some(true),
                             persist_before: er.persist_before.then_some(true),
+                            rows: er.rows.clone(),
                             ..result.emit_source.clone()
                         }),
                     });
@@ -1121,6 +1126,7 @@ impl EventResponse {
                         code: None,
                         target: Some(event.clone()),
                         routed: None,
+                        persist_before: false,
                     });
                     continue;
                 }
@@ -1301,6 +1307,7 @@ fn server_effect_result(er: &EffectResult) -> Option<ServerEffectResult> {
         code: er.code,
         target: None,
         routed: er.routed_failure(),
+        persist_before: matches!(er.effect, Effect::Persist { before: true, .. }),
     })
 }
 

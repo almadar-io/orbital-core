@@ -150,10 +150,8 @@ fn ordered_program(at_once: bool) -> OrbitalSchema {
 
 fn served_with(program: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let config = orbital_core_runtime::config::KernelConfig {
-        service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
-        ..Default::default()
-    };
+    let mut config = orbital_core_runtime::config::KernelConfig::default();
+    config.service_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>);
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(program).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());

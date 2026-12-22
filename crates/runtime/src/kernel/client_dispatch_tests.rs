@@ -2061,7 +2061,7 @@ fn a_program_wide_client_traits_emit_to_program_wide_work_stays_with_the_host() 
             worker["dispatch"] = serde_json::json!(dispatch);
         }
         let kernel = server_kernel_with(from_json_value(&schema).unwrap());
-        let view = kernel.client_view_for(worker_response(&kernel), "tab-a");
+        let view = kernel.client_view_for(worker_response(&kernel), Some("tab-a")).unwrap();
         view.emitted_events.into_iter().map(|e| e.event).collect::<Vec<_>>()
     };
     assert_eq!(run(None), ["PING"], "control: the browser hears the one its own trait listens to");
@@ -2193,7 +2193,9 @@ fn control_live_stats_2_a_client_with_no_open_stream_gets_nothing() {
 fn live_stats_3_a_signed_in_viewer_with_no_role_may_read_the_emit() {
     let kernel = server_kernel_with(stats_meter_schema());
     let item = kernel.live_items_of(&meter_response(&kernel), None).remove(0);
-    assert!(kernel.live_item_visible_to(&item, &roleless_member()).unwrap());
+    let mut payload = item.payload.clone();
+    kernel.strip_payload(Some(&item.source), &item.event, &mut payload, &roleless_member()).unwrap();
+    assert_eq!(payload, item.payload);
 }
 
 #[test]
@@ -2802,6 +2804,7 @@ fn host_wrote_note(success: bool, row: Value) -> EventResponse {
             code: None,
             target: None,
             routed: None,
+            persist_before: false,
         }]),
         ..Default::default()
     }
@@ -3428,17 +3431,20 @@ fn note_item(payload: Value, persist_before: Option<bool>) -> crate::effects::Li
     }
 }
 
-fn pushed_to_a_peer(access: serde_json::Value) -> Vec<String> {
+fn note_rows(mut item: crate::effects::LiveBroadcastItem) -> crate::effects::LiveBroadcastItem {
+    item.source.rows = Some(orbital_core_base::bus_event::RowTag::Entity("Note".into()));
+    item
+}
+
+/// Whether the row of a `Note` item reaches (a named peer, an anonymous one); the item itself always arrives.
+fn pushed_to_a_peer(access: serde_json::Value) -> (bool, bool) {
     let kernel = guarded_kernel(access, Arc::new(InMemoryEntityCache::new()));
     let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
-    let item = note_item(note_of("plain"), None);
     let mut anonymous = kernel.open_anonymous_live_stream();
-    let mut reached = kernel.live_publish(&item);
-    assert_eq!(stream.next(&kernel).unwrap().is_some(), !reached.is_empty());
-    if anonymous.next(&kernel).unwrap().is_some() {
-        reached.push("anonymous".to_string());
-    }
-    reached
+    assert_eq!(kernel.live_publish(&note_rows(note_item(note_of("plain"), None))), ["tab-a"]);
+    let named = stream.next(&kernel).unwrap().expect("the item arrives").item.payload.is_some();
+    let unnamed = anonymous.next(&kernel).unwrap().expect("the item arrives").get("payload").is_some();
+    (named, unnamed)
 }
 
 fn pushed_from(emitter: Option<&str>) -> (bool, bool) {
@@ -3468,31 +3474,31 @@ fn control_a_live_item_of_a_resolved_trait_is_delivered() {
 }
 
 #[test]
-fn a_live_push_of_a_read_none_entity_reaches_no_peer() {
-    assert!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read": "only the program reads it" } })).is_empty());
+fn a_live_push_of_a_read_none_row_reaches_no_peer() {
+    assert_eq!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read": "only the program reads it" } })), (false, false));
 }
 
 #[test]
-fn a_live_push_of_an_entity_with_no_read_rule_reaches_no_peer() {
-    assert!(pushed_to_a_peer(serde_json::json!({})).is_empty());
+fn a_live_push_of_a_row_with_no_read_rule_reaches_no_peer() {
+    assert_eq!(pushed_to_a_peer(serde_json::json!({})), (false, false));
 }
 
 /// EXEC-FETCH-4a: the live-push door.
 #[test]
 fn a_read_server_row_is_never_pushed_to_a_client() {
-    assert!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read_server": "read before a viewer exists" } })).is_empty());
+    assert_eq!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read_server": "read before a viewer exists" } })), (false, false));
 }
 
 #[test]
 fn control_a_live_push_of_an_admitted_row_reaches_every_peer() {
-    assert_eq!(pushed_to_a_peer(serde_json::json!({ "read_policy": true })), ["tab-a", "anonymous"]);
+    assert_eq!(pushed_to_a_peer(serde_json::json!({ "read_policy": true })), (true, true));
 }
 
 #[test]
 fn read_rows_of_a_refused_entity_is_refused() {
     let kernel = guarded_kernel(serde_json::json!({ "access_waivers": { "read": "only the program reads it" } }), Arc::new(InMemoryEntityCache::new()));
     let rows: [orbital_core_base::value::Value; 1] = [from_json_value(&serde_json::json!({ "id": "n1" })).expect("a row")];
-    let refused = kernel.read_rows_as("Note", &rows, None, None, None).unwrap_err();
+    let refused = kernel.read_rows_through(&*kernel.io, "Note", &rows, None, None, None).unwrap_err();
     assert!(refused.contains("@read none"), "{refused}");
 }
 
@@ -3500,13 +3506,14 @@ fn read_rows_of_a_refused_entity_is_refused() {
 fn control_read_rows_of_an_admitted_entity_answers_the_rows() {
     let kernel = guarded_kernel(serde_json::json!({ "read_policy": true }), Arc::new(InMemoryEntityCache::new()));
     let rows: [orbital_core_base::value::Value; 1] = [from_json_value(&serde_json::json!({ "id": "n1" })).expect("a row")];
-    assert_eq!(kernel.read_rows_as("Note", &rows, None, None, None).unwrap(), serde_json::json!([{ "id": "n1" }]));
+    assert_eq!(kernel.read_rows_through(&*kernel.io, "Note", &rows, None, None, None).unwrap(), serde_json::json!([{ "id": "n1" }]));
 }
 
-/// `read_rows_as` under a `@read` that answers no verdict for `odd` and false otherwise.
+/// `read_rows_through` under a `@read` that answers no verdict for `odd` and false otherwise.
 fn read_rows_judged(kind: &str) -> Result<serde_json::Value, String> {
     let policy = serde_json::json!({ "read_policy": ["if", ["=", "@entity.kind", "odd"], "@entity.kind", false] });
-    guarded_kernel(policy, Arc::new(InMemoryEntityCache::new())).read_rows_as("Note", &[note_of(kind)], None, None, None)
+    let kernel = guarded_kernel(policy, Arc::new(InMemoryEntityCache::new()));
+    kernel.read_rows_through(&*kernel.io, "Note", &[note_of(kind)], None, None, None)
 }
 
 #[test]
@@ -3543,7 +3550,7 @@ fn pushed_before_item(old_kind: &str) -> Result<bool, KernelError> {
     let kernel = guarded_kernel(judges_plain_rows_only(), Arc::new(InMemoryEntityCache::new()));
     let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
     let envelope = Value::object(ValueMap::from_iter([("data".into(), note_of("plain")), ("before".into(), note_of(old_kind))]));
-    assert_eq!(kernel.live_publish(&note_item(envelope, Some(true))), ["tab-a"], "the host is told to read the stream");
+    assert_eq!(kernel.live_publish(&note_rows(note_item(envelope, Some(true)))), ["tab-a"], "the host is told to read the stream");
     stream.next(&kernel).map(|frame| frame.is_some())
 }
 
@@ -3555,4 +3562,169 @@ fn a_before_item_whose_old_row_cannot_be_judged_is_not_delivered() {
 #[test]
 fn control_a_before_item_with_a_judged_old_row_is_delivered() {
     assert!(pushed_before_item("plain").unwrap());
+}
+
+/// `Writer` (bound to the open `Desk`) writes and reads rows of other entities; `Keeper` is bound to the owner-read
+/// `Secret`. The rows `r1` (`Secret` of `bo`), `v1` (`@read server`) and `o1` (open) are stored.
+fn vault_kernel() -> Arc<RuntimeKernel> {
+    let saved = serde_json::json!({ "emit": { "success": "SAVED" } });
+    let before = serde_json::json!({ "emit": { "success": "SAVED" }, "before": true });
+    let arm = |event: &str, effect: serde_json::Value| serde_json::json!({ "from": "idle", "to": "idle", "event": event, "effects": [effect] });
+    let fields = serde_json::json!([{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }]);
+    let entity = |name: &str, read: serde_json::Value, waivers: serde_json::Value| serde_json::json!({ "name": name, "persistence": "persistent", "read_policy": read,
+        "access_waivers": waivers, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": fields });
+    let schema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": entity("Desk", serde_json::json!(true), serde_json::Value::Null),
+            "auxiliaryEntities": [
+                entity("Secret", serde_json::json!(["=", "@entity.owner", "@user.id"]), serde_json::Value::Null),
+                entity("Vault", serde_json::Value::Null, serde_json::json!({ "read_server": "read by the server's traits" })),
+                entity("Open", serde_json::json!(true), serde_json::Value::Null),
+                entity("Broken", serde_json::json!(["+", 1, 1]), serde_json::Value::Null)
+            ],
+            "traits": [
+                { "name": "Writer", "linkedEntity": "Desk",
+                  "emits": [{ "event": "SAVED", "scope": "external" }, { "event": "BATCHED", "scope": "external" },
+                      { "event": "SEALED_READ", "scope": "external", "payloadSchema": [{ "name": "data", "type": "[object]", "entity": "Vault" }] },
+                      { "event": "OPEN_READ", "scope": "external", "payloadSchema": [{ "name": "data", "type": "[object]", "entity": "Open" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      arm("SAVE", serde_json::json!(["persist", "create", "Secret", { "id": "s-bo", "owner": "bo" }, saved])),
+                      arm("CHANGE", serde_json::json!(["persist", "update", "Secret", { "id": "r1", "owner": "ana" }, before])),
+                      arm("DROP", serde_json::json!(["persist", "delete", "Secret", "r1", saved])),
+                      arm("BREAK", serde_json::json!(["persist", "create", "Broken", { "id": "b1", "owner": "bo" }, saved])),
+                      arm("BATCH", serde_json::json!(["persist", "batch", [["create", "Secret", { "id": "batch-ana", "owner": "ana" }], ["create", "Secret", { "id": "batch-bo", "owner": "bo" }]], { "emit": { "success": "BATCHED" } }])),
+                      arm("READ_SEALED", serde_json::json!(["fetch", "Vault", { "emit": { "success": "SEALED_READ" } }])),
+                      arm("READ_OPEN", serde_json::json!(["fetch", "Open", { "emit": { "success": "OPEN_READ" } }]))
+                  ] } },
+                { "name": "Keeper", "linkedEntity": "Secret",
+                  "emits": [{ "event": "SAVED", "scope": "external" }, { "event": "SAID", "scope": "external" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      arm("KEEP", serde_json::json!(["persist", "create", "Desk", { "id": "desk-bo", "owner": "bo" }, saved])),
+                      arm("SAY", serde_json::json!(["emit", "SAID", { "text": "hello", "owner": "bo" }]))
+                  ] } },
+                { "name": "Teller", "linkedEntity": "Vault",
+                  "emits": [{ "event": "TOLD", "scope": "external" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      arm("TELL", serde_json::json!(["emit", "TOLD", { "text": "hello" }]))
+                  ] } }
+            ],
+            "pages": []
+        }]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for (entity, id) in [("Secret", "r1"), ("Vault", "vault-row"), ("Open", "open-row")] {
+        cache.create(entity, &Value::object(ValueMap::from_iter([("id".into(), Value::from(id)), ("owner".into(), Value::from("bo"))]))).unwrap();
+    }
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+/// What `viewer`'s own step of `event` answers: in process, and as the viewer receives it.
+fn answered(viewer: &str, trait_name: &str, event: &str) -> (EventResponse, Result<EventResponse, KernelError>) {
+    let kernel = vault_kernel();
+    kernel.host_turn(Some(viewer)).bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::from(viewer))])));
+    let outcomes = kernel.host_turn(Some(viewer)).dispatch(trait_name, None, event, Value::Null).unwrap();
+    let mut full = EventResponse::from_process_results(&outcomes, trait_name, event);
+    kernel.stamp_emitted_sources(&mut full);
+    let view = kernel.client_view_for(full.clone(), Some(viewer));
+    (full, view)
+}
+
+fn text_of(response: &EventResponse) -> String {
+    serde_json::to_string(response).unwrap()
+}
+
+fn payload_in(response: &EventResponse, event: &str) -> Option<serde_json::Value> {
+    let emitted = response.emitted_events.iter().find(|e| e.event == event).unwrap_or_else(|| panic!("{event} is answered: {response:?}"));
+    emitted.payload.as_ref().map(|payload| serde_json::to_value(payload).unwrap())
+}
+
+#[test]
+fn a_writer_who_may_not_read_the_row_it_created_gets_success_without_it() {
+    let (full, view) = answered("ana", "Writer", "SAVE");
+    let view = view.unwrap();
+    assert!(text_of(&full).contains("s-bo"), "in-process consumers keep the row");
+    assert!(view.success);
+    assert_eq!(payload_in(&view, "SAVED"), None);
+    assert!(!text_of(&view).contains("s-bo"), "{}", text_of(&view));
+}
+
+#[test]
+fn control_a_writer_who_may_read_the_row_it_created_gets_it() {
+    let view = answered("bo", "Writer", "SAVE").1.unwrap();
+    assert_eq!(payload_in(&view, "SAVED").unwrap()["id"], "s-bo");
+    let results = view.effect_results.as_ref().expect("the persist is answered");
+    assert!(results.iter().any(|r| r.entity_type.as_deref() == Some("Secret") && r.data.is_some()), "{results:?}");
+}
+
+#[test]
+fn a_refused_before_row_leaves_and_the_readable_written_row_stays() {
+    let payload = payload_in(&answered("ana", "Writer", "CHANGE").1.unwrap(), "SAVED").unwrap();
+    assert!(payload.get("before").is_none(), "{payload}");
+    assert_eq!(payload["data"]["id"], "r1", "{payload}");
+}
+
+#[test]
+fn control_a_readable_before_row_stays_and_the_refused_written_row_leaves() {
+    let payload = payload_in(&answered("bo", "Writer", "CHANGE").1.unwrap(), "SAVED").unwrap();
+    assert!(payload.get("data").is_none(), "{payload}");
+    assert_eq!(payload["before"]["id"], "r1", "{payload}");
+}
+
+#[test]
+fn a_delete_tombstone_reaches_a_viewer_who_could_not_read_the_row() {
+    let payload = payload_in(&answered("ana", "Writer", "DROP").1.unwrap(), "SAVED").unwrap();
+    assert_eq!(payload, serde_json::json!({ "id": "r1", "deleted": true }));
+}
+
+#[test]
+fn a_batch_answers_only_the_operations_its_writer_may_read() {
+    let (full, view) = answered("ana", "Writer", "BATCH");
+    let view = text_of(&view.unwrap());
+    assert!(text_of(&full).contains("batch-bo"));
+    assert!(!view.contains("batch-bo"), "{view}");
+    assert!(view.contains("batch-ana"), "control: the writer's own operation: {view}");
+}
+
+#[test]
+fn rows_a_server_step_fetched_under_read_server_do_not_reach_the_viewer_that_caused_it() {
+    let (full, view) = answered("bo", "Writer", "READ_SEALED");
+    let view = text_of(&view.unwrap());
+    assert!(text_of(&full).contains("vault-row"), "the server trait reads them");
+    assert!(!view.contains("vault-row"), "{view}");
+}
+
+#[test]
+fn control_rows_a_server_step_fetched_of_an_open_entity_reach_the_viewer() {
+    let view = text_of(&answered("ana", "Writer", "READ_OPEN").1.unwrap());
+    assert!(view.contains("open-row"), "{view}");
+}
+
+#[test]
+fn a_row_of_an_open_entity_written_by_a_trait_of_an_owner_read_one_is_judged_by_its_own() {
+    let view = answered("ana", "Keeper", "KEEP").1.unwrap();
+    assert_eq!(payload_in(&view, "SAVED").unwrap()["id"], "desk-bo");
+}
+
+#[test]
+fn control_a_payload_that_is_no_row_is_delivered_untouched_under_an_owner_rule() {
+    let view = answered("ana", "Keeper", "SAY").1.unwrap();
+    assert_eq!(payload_in(&view, "SAID"), Some(serde_json::json!({ "text": "hello", "owner": "bo" })));
+}
+
+#[test]
+fn a_message_of_a_read_server_emitter_is_not_answered_to_a_client() {
+    let (full, view) = answered("ana", "Teller", "TELL");
+    assert!(full.emitted_events.iter().any(|e| e.event == "TOLD"), "in-process consumers keep it");
+    let view = view.unwrap();
+    assert!(!view.emitted_events.iter().any(|e| e.event == "TOLD"), "{view:?}");
+}
+
+#[test]
+fn an_answer_holding_a_row_that_cannot_be_judged_is_the_error() {
+    let view = answered("ana", "Writer", "BREAK").1;
+    assert!(view.is_err(), "{view:?}");
 }

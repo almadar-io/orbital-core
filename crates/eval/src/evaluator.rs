@@ -30,6 +30,7 @@
 //! ```
 
 pub mod context;
+pub mod form_outcomes;
 pub mod map_memo;
 pub mod literal_list;
 pub mod operators;

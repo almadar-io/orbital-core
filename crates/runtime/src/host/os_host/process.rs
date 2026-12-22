@@ -40,7 +40,7 @@ impl Drop for ProcTable {
         for (pid, child) in children.iter_mut() {
             if !outliving.contains(pid) {
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = std::process::Child::wait(child);
             }
         }
     }
@@ -58,7 +58,7 @@ impl ProcTable {
         let mut children = self.children.lock();
         for child in children.values_mut() {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = std::process::Child::wait(child);
         }
         children.clear();
         self.env.lock().clear();
@@ -424,7 +424,7 @@ fn reap(pid: i64, table: &Mutex<HashMap<i64, std::process::Child>>) -> Result<Va
             format!("pid {pid} was already reaped"),
         ));
     };
-    let status = child.wait().map_err(|e| io_error(op, &e))?;
+    let status = std::process::Child::wait(&mut child).map_err(|e| io_error(op, &e))?;
     let mut fields = Vec::new();
     if let Some(code) = status.code() {
         fields.push(("code", number(i64::from(code))));
@@ -823,7 +823,7 @@ fn stdin_count(args: &[Value], host: &OsHost<'_>) -> Result<usize, OsError> {
 fn stdin_read(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let count = stdin_count(args, host)?;
     let turn = host.handles.process.stdin_reads.ticket(STDIN_LINE);
-    turn.wait();
+    turn.block_for_turn();
     read_kept_or(&host.handles.process.stdin_kept, count, &mut std::io::stdin().lock()).0
 }
 

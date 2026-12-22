@@ -1175,7 +1175,7 @@ mod oauth_connect {
             let account = jwt_fixture()["serviceAccount"].to_string();
             let (now, _, store) = clocked();
             now.store(SA_NOW_MS, Ordering::SeqCst);
-            let _credentials = crate::credentials::Credentials::from_env(env_of(&[("SA_KEY", account)]))
+            let _credentials = crate::credentials::booted(env_of(&[("SA_KEY", account)]))
                 .with_encrypted_store(Arc::clone(&store))
                 .unwrap();
             store.connect(&jwt_grant(None), &Recording::new(vec![(200, SA_TOKEN)])).unwrap();
@@ -1186,7 +1186,7 @@ mod oauth_connect {
         #[test]
         fn control_a_stored_signing_key_shadows_the_environment() {
             let (_, _, store) = sa_store();
-            let _credentials = crate::credentials::Credentials::from_env(env_of(&[("SA_KEY", "not json".to_string())]))
+            let _credentials = crate::credentials::booted(env_of(&[("SA_KEY", "not json".to_string())]))
                 .with_encrypted_store(Arc::clone(&store))
                 .unwrap();
             store.connect(&jwt_grant(None), &Recording::new(vec![(200, SA_TOKEN)])).unwrap();
@@ -1199,7 +1199,7 @@ mod oauth_connect {
             let (now, _, store) = clocked();
             now.store(SA_NOW_MS, Ordering::SeqCst);
             let source = ("ALMADAR_CREDENTIALS_SOURCE", "store".to_string());
-            let _credentials = crate::credentials::Credentials::from_env(env_of(&[("SA_KEY", account), source]))
+            let _credentials = crate::credentials::booted(env_of(&[("SA_KEY", account), source]))
                 .with_encrypted_store(Arc::clone(&store))
                 .unwrap();
             let refused = store.connect(&jwt_grant(None), &Recording::new(vec![(200, SA_TOKEN)])).unwrap_err();
@@ -1642,7 +1642,7 @@ mod oauth_connect {
         #[test]
         fn a_refresh_token_held_only_in_the_environment_is_exchanged_like_a_stored_one() {
             let (_, _, store) = clocked();
-            let _credentials = crate::credentials::Credentials::from_env(env_of(&[("DRIVE_REFRESH", "env-refresh-0001".to_string())]))
+            let _credentials = crate::credentials::booted(env_of(&[("DRIVE_REFRESH", "env-refresh-0001".to_string())]))
                 .with_encrypted_store(Arc::clone(&store))
                 .unwrap();
             let post = Recording::new(vec![(200, KEPT)]);
@@ -1656,7 +1656,7 @@ mod oauth_connect {
         fn control_a_stored_refresh_token_shadows_the_environment() {
             let (_, _, store) = clocked();
             store.set("google", "DRIVE_REFRESH", "stored-refresh-0001", None).unwrap();
-            let _credentials = crate::credentials::Credentials::from_env(env_of(&[("DRIVE_REFRESH", "env-refresh-0001".to_string())]))
+            let _credentials = crate::credentials::booted(env_of(&[("DRIVE_REFRESH", "env-refresh-0001".to_string())]))
                 .with_encrypted_store(Arc::clone(&store))
                 .unwrap();
             let post = Recording::new(vec![(200, KEPT)]);
@@ -1669,7 +1669,7 @@ mod oauth_connect {
             let (_, _, store) = clocked();
             let source = ("ALMADAR_CREDENTIALS_SOURCE", "store".to_string());
             let _credentials =
-                crate::credentials::Credentials::from_env(env_of(&[("DRIVE_REFRESH", "env-refresh-0001".to_string()), source]))
+                crate::credentials::booted(env_of(&[("DRIVE_REFRESH", "env-refresh-0001".to_string()), source]))
                     .with_encrypted_store(Arc::clone(&store))
                     .unwrap();
             let silent = Recording::new(vec![]);

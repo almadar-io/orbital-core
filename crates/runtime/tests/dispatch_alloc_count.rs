@@ -314,7 +314,7 @@ fn the_resumable_engine_costs_no_more_than_straight_through_did() {
 /// kernel's own memory so it makes no ask.
 fn cascade_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     let cache = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), KernelConfig { runtime_rows_in_kernel: true, ..Default::default() });
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), { let mut c = KernelConfig::default(); c.runtime_rows_in_kernel = true; c });
     k.register_schema(counter_schema()).unwrap();
     (k, cache)
 }
@@ -1454,15 +1454,15 @@ fn projection_allocations(fillers: usize) -> usize {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        { let mut c = KernelConfig::default(); c.environment = RuntimeEnvironment::Server; c },
     );
     k.register_schema(projection_schema(fillers, false)).unwrap();
     let turn = k.program_turn();
     let outcomes = support::door::run(&turn, "Notice", None, "GO", Value::Null).unwrap();
     let response = || EventResponse::from_process_results(&outcomes, "Notice", "GO");
-    k.client_view(response());
+    k.client_view_for(response(), None).unwrap();
     let full = response();
-    let (n, view) = count(|| k.client_view(full));
+    let (n, view) = count(|| k.client_view_for(full, None).unwrap());
     assert!(view.emitted_events.is_empty(), "an emit no browser can use is dropped: {view:?}");
     n
 }
@@ -1483,12 +1483,12 @@ fn control_an_emit_a_render_pattern_names_still_reaches_the_browser() {
     let k = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
-        KernelConfig { environment: RuntimeEnvironment::Server, ..KernelConfig::default() },
+        { let mut c = KernelConfig::default(); c.environment = RuntimeEnvironment::Server; c },
     );
     k.register_schema(projection_schema(2, true)).unwrap();
     let turn = k.program_turn();
     let outcomes = support::door::run(&turn, "Notice", None, "GO", Value::Null).unwrap();
-    let view = k.client_view(EventResponse::from_process_results(&outcomes, "Notice", "GO"));
+    let view = k.client_view_for(EventResponse::from_process_results(&outcomes, "Notice", "GO"), None).unwrap();
     assert!(view.emitted_events.iter().any(|e| e.event == "NOTED"), "a pattern prop names NOTED, so it stays: {view:?}");
 }
 

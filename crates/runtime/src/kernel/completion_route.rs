@@ -144,13 +144,12 @@ impl crate::kernel::Turn<'_> {
         };
         let reply = self.post_dispatch(dispatch.asked_by_host(token), PostTo::Viewer);
         let mut on_ask = |asked| {
-            let _off = crate::kernel::scheduler::host_answer_scope();
             let replies = kernel.posted_requests(asked).iter().map(|pending| IoReply { id: pending.id, answer: answer(&pending.request) }).collect();
             kernel.answer_posted(asked, replies);
             OnAsk::Answered
         };
         match drive(kernel, token, &reply, &mut on_ask)? {
-            Driven::Replied => reply.wait(),
+            Driven::Replied => crate::kernel::scheduler::outcome(reply),
             Driven::Idle => {
                 kernel.owner_pool().withdraw(&reply);
                 Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into())

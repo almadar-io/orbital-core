@@ -1470,7 +1470,8 @@ pub(super) struct Dropped {
 }
 
 /// Drop everything `session` owned from the instance tables; the program session owns what is never dropped.
-pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionKey, now: f64) -> Dropped {
+/// `contain` runs each part of the drop so a part that fails loses none of what the others collected.
+pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionKey, now: f64, mut contain: impl FnMut(&str, &mut dyn FnMut())) -> Dropped {
     let InstanceTables {
         records,
         #[cfg(feature = "wire-drivers")]
@@ -1480,25 +1481,32 @@ pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionK
         return Dropped::default();
     };
     #[cfg(feature = "wire-drivers")]
-    sockets.end_session(id);
-    let mut held = std::collections::BTreeSet::new();
-    let mut rows = Vec::new();
-    let waiting = records
-        .drop_session(session)
-        .map(|record| {
-            if let Some(frames) = record.live.filter(|frames| frames.has_unsent()) {
-                records.keep_ended_live(id, *frames, now);
+    contain("sockets", &mut || sockets.end_session(id));
+    let mut dropped = Dropped::default();
+    let mut record = None;
+    contain("instances", &mut || record = records.drop_session(session));
+    let Some(mut record) = record else {
+        return dropped;
+    };
+    let mut unsent = record.live.take().filter(|frames| frames.has_unsent());
+    contain("live frames", &mut || {
+        if let Some(frames) = unsent.take() {
+            records.keep_ended_live(id, *frames, now);
+        }
+    });
+    contain("held instances", &mut || {
+        for state in record.states.instances() {
+            dropped.held.insert(state.trait_name.clone());
+            if let Some(row) = state.entity_id.as_deref() {
+                dropped.rows.push((state.trait_name.clone(), row.to_string()));
             }
-            for state in record.states.instances() {
-                held.insert(state.trait_name.clone());
-                if let Some(row) = state.entity_id.as_deref() {
-                    rows.push((state.trait_name.clone(), row.to_string()));
-                }
-            }
-            record.deferred_asks.into_iter().filter(|(_, asks)| !asks.is_empty()).map(|((trait_name, row), _)| (trait_name, session.held_key(&row))).collect()
-        })
-        .unwrap_or_default();
-    Dropped { held, waiting, rows }
+        }
+    });
+    contain("waiting rows", &mut || {
+        let asks = std::mem::take(&mut record.deferred_asks);
+        dropped.waiting.extend(asks.into_iter().filter(|(_, asks)| !asks.is_empty()).map(|((trait_name, row), _)| (trait_name, session.held_key(&row))));
+    });
+    dropped
 }
 
 /// Holds a dispatch's viewer locale; dropping it clears the slot. JS twin: `OrbitalEventRequest.locale`.
@@ -1975,6 +1983,81 @@ mod session_end_tests {
         open_row(&kernel, "ben", "solo");
         kernel.free_session("ben");
         assert_eq!(*watch.seen.lock().unwrap(), vec![false], "ana reads as ended while only ben's session ended");
+    }
+
+    /// An entity source whose first delete panics.
+    struct PanicsOnFirstDelete {
+        inner: InMemoryEntityCache,
+        panicked: std::sync::atomic::AtomicBool,
+    }
+
+    impl EntitySource for PanicsOnFirstDelete {
+        fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
+            self.inner.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
+            self.inner.find(entity_type, id)
+        }
+        fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.inner.write(entity_type, id, data)
+        }
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.inner.create(entity_type, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            assert!(self.panicked.swap(true, std::sync::atomic::Ordering::SeqCst), "the first delete panics");
+            self.inner.delete(entity_type, id)
+        }
+        fn clear(&self) {
+            self.inner.clear();
+        }
+        fn count(&self) -> Result<usize, String> {
+            self.inner.count()
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
+            self.inner.list(entity_type)
+        }
+    }
+
+    /// EXEC-DIST-9: a part of the instance drop that fails leaves what the other parts collected.
+    #[test]
+    fn a_failed_part_of_the_instance_drop_keeps_the_rows_and_waiting_entries_of_the_others() {
+        let dropped_without = |failing: &str| {
+            let kernel = kernel();
+            kernel.register_schema(keyed_rows_schema(false)).unwrap();
+            open_row(&kernel, "ana", "one");
+            fill_record(&kernel, &key("ana"));
+            let tables = InstanceTables {
+                records: Arc::clone(&kernel.records),
+                #[cfg(feature = "wire-drivers")]
+                sockets: Arc::clone(&kernel.tls),
+            };
+            let dropped = drop_session_instances(&tables, &key("ana"), 0.0, |step, work| {
+                if step != failing {
+                    work();
+                }
+            });
+            (!dropped.rows.is_empty(), !dropped.waiting.is_empty())
+        };
+        assert_eq!(dropped_without(""), (true, true), "control: a clean drop returns both");
+        assert_eq!(dropped_without("waiting rows"), (true, false));
+        assert_eq!(dropped_without("held instances"), (false, true));
+        assert_eq!(dropped_without("live frames"), (true, true));
+    }
+
+    /// EXEC-DIST-9: a panic deleting one keyed row's entity row leaves no other row of the session undeleted.
+    #[test]
+    fn a_panicking_row_delete_is_reported_and_the_sessions_other_rows_still_go() {
+        let source = Arc::new(PanicsOnFirstDelete { inner: InMemoryEntityCache::new(), panicked: Default::default() });
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source as Arc<dyn EntitySource>, Default::default());
+        kernel.register_schema(keyed_rows_schema(false)).unwrap();
+        open_row(&kernel, "ana", "one");
+        open_row(&kernel, "ana", "two");
+        assert!(entity_row(&kernel, "one") && entity_row(&kernel, "two"), "control: both entity rows exist");
+        kernel.free_session("ana");
+        assert_eq!([entity_row(&kernel, "one"), entity_row(&kernel, "two")].into_iter().filter(|kept| *kept).count(), 1, "only the row whose delete panicked stays");
+        assert_eq!(kernel.dispatches_crashed(), 1);
+        assert!(kernel.session_ended("ana"));
     }
 
     fn open_guest_for(kernel: &RuntimeKernel, opener: &str) {

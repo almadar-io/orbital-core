@@ -33,7 +33,7 @@ fn serve(program: OrbitalSchema) -> Served {
     let kernel = RuntimeKernel::new(
         RuntimeEnvironment::Server,
         store.clone(),
-        orbital_core_runtime::config::KernelConfig { service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>), ..Default::default() },
+        { let mut c = orbital_core_runtime::config::KernelConfig::default(); c.service_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>); c },
     );
     kernel.register_schema(program).unwrap();
     let handles = Arc::new(OsHandles::default());

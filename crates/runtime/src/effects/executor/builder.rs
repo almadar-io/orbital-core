@@ -178,3 +178,92 @@ impl EffectExecutor {
         self.delegate.as_ref()
     }
 }
+
+#[cfg(test)]
+mod in_step_copy_tests {
+    use super::*;
+
+    struct Inert;
+
+    impl ServiceHandler for Inert {
+        fn call(&self, _service: &str, _method: &str, _args: &Value, _key: Option<&str>, _caller: Option<&ServiceCaller>) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+
+        fn cancel(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl SubstrateHandler for Inert {
+        fn run(&self, _op: &str, _args: &[Value]) -> Result<Value, SubstrateFailure> {
+            Ok(Value::Null)
+        }
+    }
+
+    impl EffectDelegate for Inert {
+        fn delegate(&self, _effect: &Effect, _target: RuntimeEnvironment) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoLedger;
+
+    impl StepLedgerRef for NoLedger {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn in_step_copies_every_field_of_a_fully_set_executor() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let held = EffectExecutor::client()
+            .with_persistence(store.clone())
+            .with_fetch_handler(store)
+            .with_service_handler(Arc::new(Inert))
+            .with_call_canceller(Arc::new(Inert))
+            .with_substrate_handler(Arc::new(Inert))
+            .with_delegate(Arc::new(Inert))
+            .with_entity_policies(Arc::new(RwLock::new(Arc::new(EntityAccessTable::default()))))
+            .with_operator_sites(crate::kernel::program_snapshot::TableView::cell(Arc::new(RwLock::new(Arc::new(Default::default())))))
+            .with_trait_modes(Arc::new(|_: &str| None))
+            .with_host_contracts(Arc::new(|_: &[Value]| Ok(String::new())));
+        held.host_streams.lock().insert("stream".to_string());
+        held.set_asks_viewer(true);
+
+        let EffectExecutor {
+            environment,
+            persistence,
+            fetch_handler,
+            service_handler,
+            call_canceller,
+            substrate_handler,
+            delegate,
+            entity_policies,
+            operator_sites,
+            trait_modes,
+            host_streams,
+            asks_viewer,
+            host_contracts,
+        } = held.in_step(&NoLedger);
+
+        fn same<T: ?Sized>(copy: &Option<Arc<T>>, held: &Option<Arc<T>>) -> bool {
+            matches!((copy, held), (Some(copy), Some(held)) if Arc::ptr_eq(copy, held))
+        }
+        assert_eq!(environment, held.environment);
+        assert!(same(&persistence, &held.persistence));
+        assert!(same(&fetch_handler, &held.fetch_handler));
+        assert!(same(&service_handler, &held.service_handler));
+        assert!(same(&call_canceller, &held.call_canceller));
+        assert!(same(&substrate_handler, &held.substrate_handler));
+        assert!(same(&delegate, &held.delegate));
+        assert!(same(&entity_policies.map(|view| view.read()), &held.entity_policies.as_ref().map(|view| view.read())));
+        assert!(same(&operator_sites.map(|view| view.read()), &held.operator_sites.as_ref().map(|view| view.read())));
+        assert!(same(&trait_modes, &held.trait_modes));
+        assert!(Arc::ptr_eq(&host_streams, &held.host_streams));
+        assert!(Arc::ptr_eq(&asks_viewer, &held.asks_viewer));
+        assert!(same(&host_contracts, &held.host_contracts));
+    }
+}

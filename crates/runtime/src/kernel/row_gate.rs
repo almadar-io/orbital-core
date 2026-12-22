@@ -1,0 +1,1174 @@
+//! The one row filter: a row leaving the kernel is judged by its own entity's `@read`. Which values are rows comes
+//! only from the program's IR ([`RowSite`]) or the kernel's [`RowTag`], never from a payload's shape.
+
+use super::*;
+use crate::effects::response::ServerEffectKind;
+use crate::entity_access::{ReadFault, ReadScope};
+use orbital_core_base::bus_event::RowTag;
+use orbital_core_base::ir::types::{payload_tuple_slots, payload_type_shape, OirType};
+use orbital_core_base::language::program_types::program_type_field;
+use orbital_core_base::schema::types::{FieldDefinition, FieldType, PayloadField};
+use orbital_core_base::sealed::is_sealed_type;
+
+/// One step from a value towards a position that holds rows.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Step {
+    Field(Box<str>),
+    At(usize),
+    Each,
+    /// Every value of a map; `except` are an open object's declared keys.
+    Values(Box<[Box<str>]>),
+}
+
+/// The container declared at the end of a site's path.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Holds {
+    One,
+    List,
+    MapValues(Box<[Box<str>]>),
+}
+
+/// A position whose declared type is an entity. The rows' own nested positions are the entity's sites
+/// (`row_emit_sites[ENTITY_SITES]`), applied to each row kept.
+#[derive(Clone, PartialEq)]
+pub(crate) struct RowSite {
+    pub path: Box<[Step]>,
+    pub entity: Box<str>,
+    pub holds: Holds,
+}
+
+/// The key of `row_emit_sites` under which each entity's own sites are held; no trait is named empty.
+const ENTITY_SITES: &str = "";
+
+type TypeAliases = std::collections::BTreeMap<String, Vec<PayloadField>>;
+
+/// The type aliases a trait's declarations may name: its orbital's, then its program's.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Aliases<'a> {
+    pub orbital: Option<&'a TypeAliases>,
+    pub program: Option<&'a TypeAliases>,
+}
+
+struct SiteWalk<'a> {
+    entities: &'a HashMap<String, Arc<EntityDefinition>>,
+    policies: &'a EntityAccessTable,
+    linked: Option<&'a str>,
+    aliases: Aliases<'a>,
+    path: Vec<Step>,
+    /// The aliases being expanded, each with whether it was reached again inside itself.
+    open: Vec<(String, bool)>,
+    /// A by-name back reference was met, whose own positions no path can express.
+    by_name: bool,
+    out: Vec<RowSite>,
+}
+
+impl<'a> SiteWalk<'a> {
+    fn new(next: &'a super::program_snapshot::ProgramSnapshot, linked: Option<&'a str>, aliases: Aliases<'a>) -> Self {
+        SiteWalk {
+            entities: &next.entity_definitions,
+            policies: &next.entity_policies,
+            linked,
+            aliases,
+            path: Vec::new(),
+            open: Vec::new(),
+            by_name: false,
+            out: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, entity: &str) {
+        let mut path = self.path.clone();
+        let holds = match path.last() {
+            Some(Step::Each) => {
+                path.pop();
+                Holds::List
+            }
+            Some(Step::Values(except)) => {
+                let except = except.clone();
+                path.pop();
+                Holds::MapValues(except)
+            }
+            _ => Holds::One,
+        };
+        let site = RowSite { path: path.into_boxed_slice(), entity: Box::from(entity), holds };
+        if !self.out.contains(&site) {
+            self.out.push(site);
+        }
+    }
+
+    fn within<T>(&mut self, step: Step, walk: impl FnOnce(&mut Self) -> T) -> T {
+        self.path.push(step);
+        let out = walk(self);
+        self.path.pop();
+        out
+    }
+
+    fn payload(&mut self, field: &PayloadField) -> Result<(), String> {
+        let text = field.field_type.trim();
+        let list = text.starts_with('[');
+        if text != "union" {
+            if let Some(entity) = field.entity.as_deref().filter(|entity| !entity.starts_with('@')) {
+                if list {
+                    self.within(Step::Each, |walk| walk.push(entity));
+                } else {
+                    self.push(entity);
+                }
+                return Ok(());
+            }
+        }
+        // A union's variants and a tuple's slots ride `properties`; a variant's name is a tag, not a key.
+        if text == "union" && field.properties.as_ref().is_some_and(|p| !p.is_empty()) {
+            return field.properties.iter().flat_map(|p| p.iter()).try_for_each(|variant| self.payload(variant));
+        }
+        if let Some(slots) = payload_tuple_slots(field) {
+            return slots.into_iter().enumerate().try_for_each(|(at, slot)| self.within(Step::At(at), |walk| walk.payload(slot)));
+        }
+        if let Some(items) = field.items.as_deref() {
+            let step = if list || matches!(text, "array" | "list") {
+                Some(Step::Each)
+            } else if text.starts_with("Map<") || (text == "object" && field.properties.is_none() && field.additional_properties.is_none()) {
+                Some(Step::Values(Box::default()))
+            } else {
+                None
+            };
+            if let Some(step) = step {
+                return self.within(step, |walk| walk.payload(items));
+            }
+        }
+        if let Some(extra) = field.additional_properties.as_deref() {
+            let declared = field.properties.iter().flat_map(|p| p.iter()).map(|p| Box::from(p.name.as_str())).collect();
+            self.within(Step::Values(declared), |walk| walk.payload(extra))?;
+        }
+        match &field.properties {
+            Some(properties) if properties.is_empty() => {
+                if field.additional_properties.is_some() {
+                    return Ok(());
+                }
+                self.text(text)
+            }
+            Some(properties) => {
+                let members = |walk: &mut Self| {
+                    properties.iter().try_for_each(|p| walk.within(Step::Field(p.name.as_str().into()), |walk| walk.payload(p)))
+                };
+                if list {
+                    self.within(Step::Each, members)
+                } else {
+                    members(self)
+                }
+            }
+            None => match &field.relation {
+                Some(relation) => {
+                    if relation.is_to_many() {
+                        self.within(Step::Each, |walk| walk.related(&relation.entity))
+                    } else {
+                        self.related(&relation.entity)
+                    }
+                }
+                None if field.additional_properties.is_some() => Ok(()),
+                None => self.text(text),
+            },
+        }
+    }
+
+    /// A type written only as text.
+    fn text(&mut self, text: &str) -> Result<(), String> {
+        let text = text.trim().trim_end_matches('?');
+        if text.contains("@entity(") {
+            return Err(format!("`{text}` names no entity"));
+        }
+        if let Some(name) = text.strip_suffix(['*', '+']) {
+            return self.within(Step::Each, |walk| walk.named(name));
+        }
+        // A bare `array`, `json` or empty text declares no type at all, so it declares no row position.
+        match payload_type_shape(text) {
+            Ok(shape) => self.shape(&shape),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn shape(&mut self, shape: &OirType) -> Result<(), String> {
+        match shape {
+            OirType::Reference { entity } | OirType::Row { entity } => self.named(entity),
+            OirType::TypeRef { name } => self.named(name),
+            OirType::Optional { inner } => self.shape(inner),
+            OirType::Array { inner } => self.within(Step::Each, |walk| walk.shape(inner)),
+            OirType::Map { value, .. } => self.within(Step::Values(Box::default()), |walk| walk.shape(value)),
+            OirType::Tuple { items } => {
+                items.iter().enumerate().try_for_each(|(at, item)| self.within(Step::At(at), |walk| walk.shape(item)))
+            }
+            OirType::Var { name } => Err(format!("the type variable `${name}` is unbound")),
+            _ => Ok(()),
+        }
+    }
+
+    /// A declared relation's target is an entity whether or not it is registered yet.
+    fn related(&mut self, entity: &str) -> Result<(), String> {
+        if entity.starts_with('@') {
+            return self.named(entity);
+        }
+        self.push(entity);
+        Ok(())
+    }
+
+    fn named(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim_end_matches('?');
+        if name == "@entity" {
+            let linked = self.linked.ok_or_else(|| "`@entity` in a trait with no linked entity".to_string())?;
+            self.push(linked);
+            return Ok(());
+        }
+        // The payload of an event named at run time: no declared type to walk.
+        if name.starts_with("@payload(") {
+            return Ok(());
+        }
+        if name == "@user" {
+            // With no identity entity the position holds the viewer's id as text.
+            let entities = self.entities;
+            if let Some(identity) = entities.values().find(|def| def.identity) {
+                self.push(&identity.name);
+            }
+            return Ok(());
+        }
+        if self.entities.contains_key(name) || self.policies.contains_key(name) {
+            self.push(name);
+            return Ok(());
+        }
+        let aliases = self.aliases;
+        let alias = aliases.orbital.and_then(|a| a.get(name)).or_else(|| aliases.program.and_then(|a| a.get(name)));
+        let Some(members) = alias else {
+            let builtin = matches!(name, "entity" | "field" | "secret" | "EventAddress")
+                || FieldType::from_primitive_name(name).is_some()
+                || program_type_field(name).is_some()
+                || is_sealed_type(name);
+            return if builtin { Ok(()) } else { Err(format!("`{name}` is no entity, type alias or built-in type")) };
+        };
+        if let Some((_, again)) = self.open.iter_mut().find(|(open, _)| open == name) {
+            *again = true;
+            return Ok(());
+        }
+        let sites = self.out.len();
+        self.open.push((name.to_string(), false));
+        let walked = match members.as_slice() {
+            [only] if only.name.is_empty() => self.payload(only),
+            members => members.iter().try_for_each(|m| self.within(Step::Field(m.name.as_str().into()), |walk| walk.payload(m))),
+        };
+        let again = self.open.pop().is_some_and(|(_, again)| again);
+        walked?;
+        if again && self.out.len() > sites {
+            return Err(format!("the type `{name}` holds rows and contains itself: its nested rows cannot be judged"));
+        }
+        Ok(())
+    }
+
+    /// An entity's declared field. Its shape is inlined, so no alias is read; an opaque `object` declares no row.
+    fn field(&mut self, field: &FieldDefinition) -> Result<(), String> {
+        if field.field_type == FieldType::Field {
+            return Ok(());
+        }
+        if let Some(relation) = &field.relation {
+            return if relation.is_to_many() {
+                self.within(Step::Each, |walk| walk.related(&relation.entity))
+            } else {
+                self.related(&relation.entity)
+            };
+        }
+        match field.record.as_deref() {
+            Some("@entity") => self.named("@entity")?,
+            Some(record) if self.entities.contains_key(record) || self.policies.contains_key(record) => self.push(record),
+            _ => {}
+        }
+        if field.field_type == FieldType::Union {
+            match &field.properties {
+                Some(variants) if !variants.is_empty() => return variants.values().try_for_each(|v| self.field(v)),
+                _ => {
+                    let named = field.values.iter().flatten().any(|name| !is_sealed_type(name));
+                    self.by_name |= named;
+                    return Ok(());
+                }
+            }
+        }
+        if field.field_type == FieldType::Tuple {
+            return field.tuple_slots().into_iter().enumerate().try_for_each(|(at, slot)| self.within(Step::At(at), |walk| walk.field(slot)));
+        }
+        if let Some(items) = field.items.as_deref() {
+            if field.field_type == FieldType::Array {
+                return self.within(Step::Each, |walk| walk.field(items));
+            }
+            if field.properties.is_none() && field.additional_properties.is_none() {
+                return self.within(Step::Values(Box::default()), |walk| walk.field(items));
+            }
+        }
+        if let Some(extra) = field.additional_properties.as_deref() {
+            let declared = field.properties.iter().flat_map(|p| p.keys()).map(|k| Box::from(k.as_str())).collect();
+            self.within(Step::Values(declared), |walk| walk.field(extra))?;
+        }
+        for (name, property) in field.properties.iter().flat_map(|p| p.iter()) {
+            self.within(Step::Field(name.as_str().into()), |walk| walk.field(property))?;
+        }
+        Ok(())
+    }
+}
+
+/// Where a row of `entity` holds further rows.
+fn entity_sites(next: &super::program_snapshot::ProgramSnapshot, entity: &str) -> Result<Vec<RowSite>, KernelError> {
+    let mut walk = SiteWalk::new(next, Some(entity), Aliases::default());
+    let Some(definition) = next.entity_definitions.get(entity) else { return Ok(walk.out) };
+    for field in definition.fields.iter() {
+        let Some(name) = field.name.as_deref() else { continue };
+        let sites = walk.out.len();
+        walk.by_name = false;
+        let walked = walk.within(Step::Field(name.into()), |walk| walk.field(field));
+        let walked = walked.and_then(|()| {
+            if walk.by_name && walk.out.len() > sites {
+                Err("it holds rows and contains itself: its nested rows cannot be judged".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        walked.map_err(|why| KernelError::Internal(format!("entity `{entity}` field `{name}`: {why}")))?;
+    }
+    Ok(walk.out)
+}
+
+/// A persist's `{ id, deleted: true }` (a batch operation's carries its `action` and `entityType` too) is no row.
+fn is_tombstone(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else { return false };
+    matches!(fields.get("deleted"), Some(Value::Bool(true)))
+        && ["id", "deleted", "action", "entityType"].iter().filter(|key| fields.contains_key(**key)).count() == fields.len()
+}
+
+impl RuntimeKernel {
+    /// Record every entity's own row positions, once per registration, over all registered entities.
+    pub(super) fn register_entity_row_sites(next: &mut super::program_snapshot::ProgramSnapshot) -> Result<(), KernelError> {
+        let mut by_entity: HashMap<String, Vec<RowSite>> = HashMap::new();
+        for entity in next.entity_definitions.keys() {
+            let sites = entity_sites(next, entity)?;
+            if !sites.is_empty() {
+                by_entity.insert(entity.clone(), sites);
+            }
+        }
+        Arc::make_mut(&mut next.row_emit_sites).insert(ENTITY_SITES.to_string(), by_entity);
+        Ok(())
+    }
+
+    /// Record where `trait_def`'s emit contracts and its linked entity's fields hold rows, once at load.
+    pub(super) fn register_row_sites(
+        next: &mut super::program_snapshot::ProgramSnapshot,
+        trait_def: &TraitDefinition,
+        aliases: Aliases<'_>,
+    ) -> Result<(), KernelError> {
+        let linked = trait_def.linked_entity.as_deref();
+        let mut by_event: HashMap<String, Vec<RowSite>> = HashMap::new();
+        for contract in trait_def.emits.iter().flat_map(|emits| emits.iter()) {
+            let mut walk = SiteWalk::new(next, linked, aliases);
+            for field in contract.payload_schema.iter().flatten() {
+                let walked = if field.name.is_empty() {
+                    walk.payload(field)
+                } else {
+                    walk.within(Step::Field(field.name.as_str().into()), |walk| walk.payload(field))
+                };
+                walked.map_err(|why| {
+                    KernelError::Internal(format!("trait `{}` emit `{}` field `{}`: {why}", trait_def.name, contract.event, field.name))
+                })?;
+            }
+            if !walk.out.is_empty() {
+                by_event.insert(contract.event.clone(), walk.out);
+            }
+        }
+        let in_frame = match linked {
+            Some(linked) => entity_sites(next, linked)?,
+            None => Vec::new(),
+        };
+        let emit_table = Arc::make_mut(&mut next.row_emit_sites);
+        if by_event.is_empty() {
+            emit_table.remove(&trait_def.name);
+        } else {
+            emit_table.insert(trait_def.name.clone(), by_event);
+        }
+        let frame_table = Arc::make_mut(&mut next.row_frame_sites);
+        if in_frame.is_empty() {
+            frame_table.remove(&trait_def.name);
+        } else {
+            frame_table.insert(trait_def.name.clone(), in_frame);
+        }
+        Ok(())
+    }
+
+    /// THE filter: keep only what `viewer` may read of `value`, rows of `entity`. A list loses its refused rows; a
+    /// refused single row becomes `Value::Null`. A row that cannot be judged is the fault.
+    pub(crate) fn retain_rows(&self, entity: &str, value: &mut Value, viewer: &Value) -> Result<(), ReadFault> {
+        self.strip_value(value, &[], entity, &Holds::One, viewer, false)?;
+        Ok(())
+    }
+
+    /// `rows` without the refused ones, each kept row's own nested rows judged; `None` when nothing changes. A
+    /// non-object (a relation's id) is no row.
+    fn rows_kept(&self, entity: &str, rows: &[Value], viewer: &Value) -> Result<Option<Vec<Value>>, ReadFault> {
+        let objects: Vec<Value> = rows.iter().filter(|row| row.is_object()).cloned().collect();
+        if objects.is_empty() {
+            return Ok(None);
+        }
+        let mut judged = objects.clone();
+        self.retain_readable_by(entity, &mut judged, viewer)?;
+        let mut changed = judged.len() != objects.len();
+        if !changed && !self.holds_nested(entity) {
+            return Ok(None);
+        }
+        let mut judged = judged.into_iter().peekable();
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            if !row.is_object() {
+                kept.push(row.clone());
+            } else if judged.next_if(|next| next == row).is_some() {
+                let mut row = row.clone();
+                changed |= self.strip_nested(entity, &mut row, viewer)?;
+                kept.push(row);
+            }
+        }
+        Ok(changed.then_some(kept))
+    }
+
+    fn holds_nested(&self, entity: &str) -> bool {
+        self.program().row_emit_sites.get(ENTITY_SITES).is_some_and(|by_entity| by_entity.contains_key(entity))
+    }
+
+    /// The rows a kept row of `entity` holds, at the positions its declared fields give. Ends because each site
+    /// descends at least one field of a finite value.
+    fn strip_nested(&self, entity: &str, row: &mut Value, viewer: &Value) -> Result<bool, ReadFault> {
+        let program = self.program();
+        let sites = program.row_emit_sites.get(ENTITY_SITES).and_then(|by_entity| by_entity.get(entity));
+        let mut changed = false;
+        for site in sites.into_iter().flatten() {
+            changed |= self.strip_value(row, &site.path, &site.entity, &site.holds, viewer, true)?;
+        }
+        Ok(changed)
+    }
+
+    /// `items` with `strip` applied to each, copied only when one changes.
+    fn strip_items(
+        value: &mut Value,
+        strip: impl Fn(usize, &mut Value) -> Result<bool, ReadFault>,
+    ) -> Result<bool, ReadFault> {
+        let Some(items) = value.as_boxed_list() else { return Ok(false) };
+        let mut next: Option<Vec<Value>> = None;
+        for (at, item) in items.iter().enumerate() {
+            let mut item = item.clone();
+            let changed = strip(at, &mut item)?;
+            if changed && next.is_none() {
+                next = Some(items[..at].to_vec());
+            }
+            if let Some(next) = next.as_mut() {
+                next.push(item);
+            }
+        }
+        let Some(next) = next else { return Ok(false) };
+        *value = Value::array(next);
+        Ok(true)
+    }
+
+    /// The rows at `path` under `value`, judged; `value` is written only when something is refused. `drop_field`
+    /// removes the field a refused single row was in instead of leaving it null. Answers whether `value` changed.
+    fn strip_value(
+        &self,
+        value: &mut Value,
+        path: &[Step],
+        entity: &str,
+        holds: &Holds,
+        viewer: &Value,
+        drop_field: bool,
+    ) -> Result<bool, ReadFault> {
+        let Some((head, rest)) = path.split_first() else { return self.strip_held(value, entity, holds, viewer) };
+        match head {
+            Step::Each if value.as_boxed_list().is_some() => {
+                Self::strip_items(value, |_, item| self.strip_value(item, rest, entity, holds, viewer, drop_field))
+            }
+            Step::Each => self.strip_value(value, rest, entity, holds, viewer, drop_field),
+            Step::Field(_) if value.as_boxed_list().is_some() => {
+                Self::strip_items(value, |_, item| self.strip_value(item, path, entity, holds, viewer, drop_field))
+            }
+            Step::At(at) => Self::strip_items(value, |index, item| {
+                if index != *at {
+                    return Ok(false);
+                }
+                self.strip_value(item, rest, entity, holds, viewer, drop_field)
+            }),
+            Step::Field(name) => {
+                let Some(mut child) = value.get(name).cloned() else { return Ok(false) };
+                if !self.strip_value(&mut child, rest, entity, holds, viewer, drop_field)? {
+                    return Ok(false);
+                }
+                if let Some(fields) = value.as_object_mut() {
+                    if drop_field && rest.is_empty() && matches!(child, Value::Null) {
+                        fields.shift_remove(&**name);
+                    } else if let Some(slot) = fields.get_mut(&**name) {
+                        *slot = child;
+                    }
+                }
+                Ok(true)
+            }
+            Step::Values(except) => {
+                let mut changed = false;
+                for key in Self::map_keys(value, except) {
+                    let Some(mut child) = value.get(&key).cloned() else { continue };
+                    if !self.strip_value(&mut child, rest, entity, holds, viewer, drop_field)? {
+                        continue;
+                    }
+                    if let Some(slot) = value.as_object_mut().and_then(|fields| fields.get_mut(key.as_str())) {
+                        *slot = child;
+                        changed = true;
+                    }
+                }
+                Ok(changed)
+            }
+        }
+    }
+
+    fn map_keys(value: &Value, except: &[Box<str>]) -> Vec<String> {
+        let Some(fields) = value.as_object() else { return Vec::new() };
+        fields.keys().filter(|key| !except.iter().any(|e| &**e == key.as_str())).map(|key| key.as_str().to_string()).collect()
+    }
+
+    /// The end of a site's path: the container `holds` names, whose rows are judged.
+    fn strip_held(&self, value: &mut Value, entity: &str, holds: &Holds, viewer: &Value) -> Result<bool, ReadFault> {
+        if let Some(rows) = value.as_boxed_list() {
+            let Some(kept) = self.rows_kept(entity, rows, viewer)? else { return Ok(false) };
+            *value = Value::array(kept);
+            return Ok(true);
+        }
+        if let Holds::MapValues(except) = holds {
+            let mut changed = false;
+            for key in Self::map_keys(value, except) {
+                let Some(mut row) = value.get(&key).filter(|row| row.is_object()).cloned() else { continue };
+                let refused = self.row_unreadable(entity, &row, viewer)?;
+                if !refused && !self.strip_nested(entity, &mut row, viewer)? {
+                    continue;
+                }
+                let Some(fields) = value.as_object_mut() else { continue };
+                if refused {
+                    fields.shift_remove(key.as_str());
+                } else if let Some(slot) = fields.get_mut(key.as_str()) {
+                    *slot = row;
+                }
+                changed = true;
+            }
+            return Ok(changed);
+        }
+        if let Some(mut reference) = crate::row_query::as_row_set_marker(value) {
+            let entity = reference.entity_type.clone();
+            if !self.retain_ids(&entity, &mut reference, viewer)? {
+                return Ok(false);
+            }
+            *value = orbital_core_base::row_set::row_set_marker(&reference).map_err(|message| ReadFault { entity, message })?;
+            return Ok(true);
+        }
+        if !value.is_object() {
+            return Ok(false);
+        }
+        if self.row_unreadable(entity, value, viewer)? {
+            *value = Value::Null;
+            return Ok(true);
+        }
+        self.strip_nested(entity, value, viewer)
+    }
+
+    /// Whether `viewer` may not read the object `row` of `entity`.
+    fn row_unreadable(&self, entity: &str, row: &Value, viewer: &Value) -> Result<bool, ReadFault> {
+        let mut judged = vec![row.clone()];
+        self.retain_readable_by(entity, &mut judged, viewer)?;
+        Ok(judged.is_empty())
+    }
+
+    /// Keep the ids of `reference` whose rows `viewer` may read now. Answers whether any was dropped.
+    fn retain_ids(&self, entity: &str, reference: &mut orbital_core_base::row_set::RowSetRef, viewer: &Value) -> Result<bool, ReadFault> {
+        let before = reference.ids.len();
+        match self.client_read_gate(entity) {
+            ReadScope::Unscoped => return Ok(false),
+            ReadScope::Refused(_) => {
+                let changed = before > 0 || reference.total > 0;
+                reference.ids.clear();
+                reference.total = 0;
+                return Ok(changed);
+            }
+            ReadScope::Scoped(_) => {}
+        }
+        let mut ids = Vec::with_capacity(before);
+        let mut rows = Vec::with_capacity(before);
+        for id in &reference.ids {
+            if let Some(row) = self.io.find(entity, id).map_err(|message| ReadFault::unjudged(entity, crate::entity_access::Unjudged::Rows, &message))? {
+                ids.push(id.clone());
+                rows.push((*row).clone());
+            }
+        }
+        let mut judged = rows.clone();
+        self.retain_readable_by(entity, &mut judged, viewer)?;
+        let mut judged = judged.into_iter().peekable();
+        let kept: Vec<String> = ids.into_iter().zip(rows).filter(|(_, row)| judged.next_if(|kept| kept == row).is_some()).map(|(id, _)| id).collect();
+        if kept.len() == before {
+            return Ok(false);
+        }
+        reference.total = reference.total.saturating_sub(before - kept.len());
+        reference.ids = kept;
+        Ok(true)
+    }
+
+    /// One persisted row, unless it is a delete's tombstone. Answers whether it was refused.
+    fn row_refused(&self, entity: &str, row: &Value, viewer: &Value) -> Result<bool, ReadFault> {
+        Ok(!is_tombstone(row) && row.is_object() && self.row_unreadable(entity, row, viewer)?)
+    }
+
+    /// A `{ data, before }` envelope: each is one row, a refused one is removed.
+    fn strip_before_envelope(&self, entity: &str, envelope: &mut Value, viewer: &Value) -> Result<(), ReadFault> {
+        for key in ["data", "before"] {
+            let Some(row) = envelope.get(key) else { continue };
+            if self.row_refused(entity, row, viewer)? {
+                if let Some(fields) = envelope.as_object_mut() {
+                    fields.shift_remove(key);
+                }
+                continue;
+            }
+            let mut row = row.clone();
+            if self.strip_nested(entity, &mut row, viewer)? {
+                if let Some(slot) = envelope.as_object_mut().and_then(|fields| fields.get_mut(key)) {
+                    *slot = row;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A batch summary loses each refused operation; its counts stay.
+    fn strip_batch(&self, summary: &mut Value, viewer: &Value) -> Result<(), ReadFault> {
+        let Some(operations) = summary.get("operations").and_then(Value::as_boxed_list) else { return Ok(()) };
+        let mut kept = Vec::with_capacity(operations.len());
+        let mut changed = false;
+        for operation in operations {
+            let Some(entity) = operation.get("entityType").and_then(Value::as_str) else {
+                return Err(ReadFault { entity: String::new(), message: "a batch operation names no entityType".to_string() });
+            };
+            if !self.row_refused(entity, operation, viewer)? {
+                let mut operation = operation.clone();
+                changed |= self.strip_nested(entity, &mut operation, viewer)?;
+                kept.push(operation);
+            }
+        }
+        if changed || kept.len() < operations.len() {
+            if let Some(fields) = summary.as_object_mut() {
+                if let Some(slot) = fields.get_mut("operations") {
+                    *slot = Value::array(kept);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Strip an emit of `event` for `viewer`: by the source's [`RowTag`], else by the sites its trait's contract declares.
+    pub(crate) fn strip_payload(
+        &self,
+        source: Option<&BusEventSource>,
+        event: &str,
+        payload: &mut Option<Value>,
+        viewer: &Value,
+    ) -> Result<(), ReadFault> {
+        let Some(value) = payload.as_mut() else { return Ok(()) };
+        let Some(source) = source else { return Ok(()) };
+        match &source.rows {
+            Some(RowTag::Entity(entity)) if source.persist_before == Some(true) => self.strip_before_envelope(entity, value, viewer)?,
+            Some(RowTag::Entity(entity)) => {
+                if self.row_refused(entity, value, viewer)? {
+                    *payload = None;
+                } else {
+                    self.strip_nested(entity, value, viewer)?;
+                }
+            }
+            Some(RowTag::Batch) => self.strip_batch(value, viewer)?,
+            None => {
+                let program = self.program();
+                let sites = source.r#trait.as_deref().and_then(|t| program.row_emit_sites.get(t)).and_then(|events| events.get(event));
+                for site in sites.into_iter().flatten() {
+                    self.strip_value(value, &site.path, &site.entity, &site.holds, viewer, true)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Strip every row `response` carries to a client viewing as `viewer`.
+    pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: &Value) -> Result<(), ReadFault> {
+        for (entity, rows) in response.data.iter_mut().flatten() {
+            if let Some(kept) = self.rows_kept(entity, rows, viewer)? {
+                *rows = kept;
+            }
+        }
+        for (entity, reference) in response.data_refs.iter_mut().flatten() {
+            self.retain_ids(entity, reference, viewer)?;
+        }
+        for result in response.effect_results.iter_mut().flatten() {
+            if !result.success || !matches!(result.effect, ServerEffectKind::Persist | ServerEffectKind::Fetch) {
+                continue;
+            }
+            let Some(data) = result.data.as_mut() else { continue };
+            if result.action.as_deref() == Some("batch") {
+                self.strip_batch(data, viewer)?;
+                continue;
+            }
+            let Some(entity) = result.entity_type.as_deref() else { continue };
+            if result.effect == ServerEffectKind::Fetch {
+                self.retain_rows(entity, data, viewer)?;
+            } else if result.persist_before {
+                self.strip_before_envelope(entity, data, viewer)?;
+            } else if self.row_refused(entity, data, viewer)? {
+                result.data = None;
+            } else {
+                self.strip_nested(entity, data, viewer)?;
+            }
+        }
+        let mut at = 0;
+        while let Some(emitted) = response.emitted_events.get_mut(at) {
+            if !self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref())? {
+                response.emitted_events.remove(at);
+                continue;
+            }
+            self.strip_payload(emitted.source.as_ref(), &emitted.event, &mut emitted.payload, viewer)?;
+            at += 1;
+        }
+        if let Some(delta) = response.frames.as_mut() {
+            use crate::effects::frame_delta::FrameOp;
+            let program = self.program();
+            let strip = |frame: &str, fields: &mut ValueMap| -> Result<(), ReadFault> {
+                let trait_name = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
+                for site in program.row_frame_sites.get(trait_name).into_iter().flatten() {
+                    let Some((Step::Field(head), rest)) = site.path.split_first() else { continue };
+                    let Some(mut value) = fields.get(&**head).cloned() else { continue };
+                    if self.strip_value(&mut value, rest, &site.entity, &site.holds, viewer, false)? {
+                        if let Some(slot) = fields.get_mut(&**head) {
+                            *slot = value;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            for op in &mut delta.ops {
+                match op {
+                    FrameOp::Put { frame, fields } => strip(frame, fields)?,
+                    FrameOp::Set { frames } => {
+                        for (frame, fields) in frames {
+                            strip(frame, fields)?;
+                        }
+                    }
+                    FrameOp::Del { .. } | FrameOp::Clear | FrameOp::State { .. } => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The entity-level door of an item pushed or answered to a client. A source naming no registered trait is the
+    /// fault. An item holding no row (no [`RowTag`] and no declared site, or no payload) is withheld when its
+    /// emitter's entity, or for a tick that of any trait declaring it, is `@read none` or `@read server`. No row is
+    /// built and no rule runs.
+    pub(crate) fn item_admitted(&self, source: Option<&BusEventSource>, event: &str, payload: Option<&Value>) -> Result<bool, ReadFault> {
+        let program = self.program();
+        let unresolved = |named: &str| ReadFault {
+            entity: String::new(),
+            message: format!("item {event}: its emitting trait ({named}) does not resolve, so no viewer's read can be judged"),
+        };
+        let Some((source, name)) = source.and_then(|source| Some((source, source.r#trait.as_deref()?))) else {
+            return Err(unresolved("none named"));
+        };
+        let Some(emitter) = program.trait_definitions.get(name) else { return Err(unresolved(name)) };
+        let holds_row = source.rows.is_some()
+            || (payload.is_some() && program.row_emit_sites.get(name).is_some_and(|events| events.contains_key(event)));
+        if holds_row {
+            return Ok(true);
+        }
+        let closed = |def: &TraitDefinition| {
+            def.linked_entity
+                .as_deref()
+                .and_then(|entity| program.entity_policies.get(entity))
+                .is_some_and(|p| p.read_server.is_some() || p.waives(PersistOperation::Read))
+        };
+        let ticked_closed = source.tick.as_deref().is_some_and(|tick| {
+            self.traits_of_orbital(source.orbital.as_deref().unwrap_or_default()).iter().any(|name| {
+                program
+                    .trait_definitions
+                    .get(name)
+                    .is_some_and(|def| def.ticks.iter().flatten().any(|t| t.name.as_str() == tick) && closed(def))
+            })
+        });
+        Ok(!ticked_closed && !closed(emitter))
+    }
+
+    /// Each event item of a dispatch stream as `client` may receive it: a withheld one leaves, the others lose the
+    /// rows that client may not read, and one that cannot be judged is replaced by the fault.
+    pub fn strip_stream_items(&self, items: &mut Vec<crate::effects::live_push::StreamItem>, client: Option<&str>) {
+        use crate::effects::live_push::{StreamErrorData, StreamItemPayload};
+        let mut viewer = None;
+        items.retain_mut(|item| {
+            let StreamItemPayload::Event(emitted) = &mut item.payload else { return true };
+            let judged = match self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref()) {
+                Ok(false) => return false,
+                Ok(true) if emitted.payload.is_none() => return true,
+                Ok(true) => {
+                    let viewer = viewer.get_or_insert_with(|| self.host_turn(client).session_viewer().map_err(|e| e.to_string()));
+                    viewer.as_ref().map_err(String::clone).and_then(|viewer| {
+                        self.strip_payload(emitted.source.as_ref(), &emitted.event, &mut emitted.payload, viewer).map_err(|fault| fault.to_string())
+                    })
+                }
+                Err(fault) => Err(fault.to_string()),
+            };
+            if let Err(message) = judged {
+                item.payload = StreamItemPayload::Error(StreamErrorData { message });
+            }
+            true
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_access::Policy;
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    fn value(json: serde_json::Value) -> Value {
+        from_json_value(&json).unwrap()
+    }
+
+    fn ruled(rule: serde_json::Value) -> EntityAccessPolicies {
+        EntityAccessPolicies { read: Some(Policy::new(value(rule))), ..Default::default() }
+    }
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel
+            .build_program(|next, _| {
+                let policies = Arc::make_mut(&mut next.entity_policies);
+                policies.insert("Secret".into(), ruled(json!(["=", "@entity.owner", "@user.id"])));
+                policies.insert("Open".into(), ruled(json!(true)));
+                policies.insert("Broken".into(), ruled(json!(["+", 1, 1])));
+                policies.insert("Sealed".into(), EntityAccessPolicies { read_server: Some("internal".into()), ..Default::default() });
+                policies.insert("Unstated".into(), EntityAccessPolicies::default());
+                let board = from_json_value(&json!({ "name": "Board", "fields": [
+                    { "name": "secrets", "type": "relation", "relation": { "entity": "Secret" } }
+                ] }))
+                .unwrap();
+                Arc::make_mut(&mut next.entity_definitions).insert("Board".into(), Arc::new(board));
+                Ok(true)
+            })
+            .unwrap();
+        for (name, linked) in [("Boarding", "Board"), ("Closed", "Sealed"), ("Beating", "Secret")] {
+            let trait_def = from_json_value(&json!({
+                "name": name,
+                "linkedEntity": linked,
+                "emits": [{ "event": "SENT", "payloadSchema": [{ "name": "rows", "type": "[object]", "entity": "Secret" }, { "name": "one", "type": "object", "entity": "Secret" }] }],
+                "stateMachine": { "states": [], "events": [], "transitions": [] }
+            }))
+            .unwrap();
+            kernel.register_trait(Arc::new(trait_def)).unwrap();
+        }
+        kernel
+    }
+
+    fn ana() -> Value {
+        value(json!({ "id": "ana" }))
+    }
+
+    fn two_rows() -> serde_json::Value {
+        json!([{ "id": "1", "owner": "ana" }, { "id": "2", "owner": "bo" }])
+    }
+
+    fn filtered(entity: &str, json: serde_json::Value) -> Value {
+        let mut held = value(json);
+        kernel().retain_rows(entity, &mut held, &ana()).unwrap();
+        held
+    }
+
+    #[test]
+    fn a_list_loses_its_refused_rows() {
+        assert_eq!(filtered("Secret", two_rows()), value(json!([{ "id": "1", "owner": "ana" }])));
+    }
+
+    #[test]
+    fn control_readable_rows_and_non_rows_are_untouched() {
+        assert_eq!(filtered("Open", two_rows()), value(two_rows()));
+        assert_eq!(filtered("Secret", json!(["1", "2"])), value(json!(["1", "2"])));
+        assert_eq!(filtered("NoSuchEntity", two_rows()), value(two_rows()));
+    }
+
+    #[test]
+    fn a_refused_single_row_is_no_row() {
+        assert_eq!(filtered("Secret", json!({ "id": "2", "owner": "bo" })), Value::Null);
+    }
+
+    #[test]
+    fn read_server_and_an_unstated_read_withhold_every_row() {
+        for entity in ["Sealed", "Unstated"] {
+            assert_eq!(filtered(entity, two_rows()), value(json!([])), "{entity}");
+        }
+    }
+
+    #[test]
+    fn a_row_that_cannot_be_judged_is_the_fault() {
+        let mut held = value(two_rows());
+        assert!(kernel().retain_rows("Broken", &mut held, &ana()).is_err());
+    }
+
+    fn stripped(source: BusEventSource, json: serde_json::Value) -> Option<Value> {
+        let mut payload = Some(value(json));
+        kernel().strip_payload(Some(&source), "SENT", &mut payload, &ana()).unwrap();
+        payload
+    }
+
+    fn tagged(rows: RowTag, before: bool) -> BusEventSource {
+        BusEventSource { rows: Some(rows), persist_before: before.then_some(true), ..BusEventSource::from_trait("Other") }
+    }
+
+    #[test]
+    fn a_tagged_refused_row_and_before_row_are_removed() {
+        let secret = || RowTag::Entity("Secret".into());
+        assert_eq!(stripped(tagged(secret(), false), json!({ "id": "2", "owner": "bo" })), None);
+        let envelope = json!({ "data": { "id": "1", "owner": "ana" }, "before": { "id": "1", "owner": "bo" } });
+        assert_eq!(stripped(tagged(secret(), true), envelope), Some(value(json!({ "data": { "id": "1", "owner": "ana" } }))));
+    }
+
+    #[test]
+    fn control_a_tagged_readable_row_and_a_tombstone_stay() {
+        for row in [json!({ "id": "1", "owner": "ana" }), json!({ "id": "2", "deleted": true })] {
+            assert_eq!(stripped(tagged(RowTag::Entity("Secret".into()), false), row.clone()), Some(value(row)));
+        }
+    }
+
+    /// `Vault`'s rule is a negation: a row holding no `sealed` flag reads as unsealed, so an envelope judged as
+    /// one row would be kept whole.
+    fn stripped_before_result(before_sealed: bool) -> Option<Value> {
+        stripped_before_response(before_sealed, false)
+    }
+
+    /// `crossed`: the response went to a host as JSON and came back before it is stripped.
+    fn stripped_before_response(before_sealed: bool, crossed: bool) -> Option<Value> {
+        let kernel = kernel();
+        kernel
+            .build_program(|next, _| {
+                Arc::make_mut(&mut next.entity_policies).insert("Vault".into(), ruled(json!(["not", "@entity.sealed"])));
+                Ok(true)
+            })
+            .unwrap();
+        let result = crate::effects::response::ServerEffectResult {
+            effect: ServerEffectKind::Persist,
+            action: Some("update".into()),
+            entity_type: Some("Vault".into()),
+            name: None,
+            data: Some(value(json!({ "data": { "id": "1", "sealed": false }, "before": { "id": "1", "sealed": before_sealed } }))),
+            success: true,
+            denied: None,
+            error: None,
+            code: None,
+            target: None,
+            routed: None,
+            persist_before: true,
+        };
+        let mut response = EventResponse { effect_results: Some(vec![result]), ..Default::default() };
+        if crossed {
+            let wire = serde_json::to_string(&response).unwrap();
+            response = orbital_core_base::json_value::parse_deep_json(&wire, "response_json").unwrap();
+        }
+        kernel.strip_response(&mut response, &ana()).unwrap();
+        response.effect_results.and_then(|mut results| results.pop()).and_then(|result| result.data)
+    }
+
+    #[test]
+    fn a_response_that_crossed_json_still_loses_its_refused_before_row() {
+        assert_eq!(stripped_before_response(true, true), Some(value(json!({ "data": { "id": "1", "sealed": false } }))));
+    }
+
+    #[test]
+    fn control_a_response_that_crossed_json_keeps_its_readable_before_row() {
+        let both = json!({ "data": { "id": "1", "sealed": false }, "before": { "id": "1", "sealed": false } });
+        assert_eq!(stripped_before_response(false, true), Some(value(both)));
+    }
+
+    #[test]
+    fn a_refused_before_row_is_removed_from_a_persist_result() {
+        assert_eq!(stripped_before_result(true), Some(value(json!({ "data": { "id": "1", "sealed": false } }))));
+    }
+
+    #[test]
+    fn control_a_readable_before_row_is_kept_in_a_persist_result() {
+        let both = json!({ "data": { "id": "1", "sealed": false }, "before": { "id": "1", "sealed": false } });
+        assert_eq!(stripped_before_result(false), Some(value(both)));
+    }
+
+    #[test]
+    fn a_batch_loses_only_its_refused_operations() {
+        let summary = json!({ "completedCount": 2, "operations": [
+            { "action": "create", "entityType": "Secret", "id": "1", "owner": "ana" },
+            { "action": "create", "entityType": "Secret", "id": "2", "owner": "bo" }
+        ] });
+        let kept = json!({ "completedCount": 2, "operations": [{ "action": "create", "entityType": "Secret", "id": "1", "owner": "ana" }] });
+        assert_eq!(stripped(tagged(RowTag::Batch, false), summary), Some(value(kept)));
+    }
+
+    #[test]
+    fn an_untagged_emit_is_stripped_at_the_sites_its_contract_declares() {
+        let payload = json!({ "rows": two_rows(), "one": { "id": "2", "owner": "bo" }, "note": { "owner": "bo" } });
+        let kept = json!({ "rows": [{ "id": "1", "owner": "ana" }], "note": { "owner": "bo" } });
+        assert_eq!(stripped(BusEventSource::from_trait("Boarding"), payload.clone()), Some(value(kept)));
+        assert_eq!(stripped(BusEventSource::from_trait("Undeclared"), payload.clone()), Some(value(payload)), "control: no site, untouched");
+    }
+
+    #[test]
+    fn a_frame_field_of_rows_loses_the_refused_ones() {
+        use crate::effects::frame_delta::{FrameDelta, FrameOp};
+        let fields = || ValueMap::from_iter([("secrets".into(), value(two_rows())), ("other".into(), value(two_rows()))]);
+        let ops = vec![FrameOp::Put { frame: "Boarding".into(), fields: fields() }];
+        let mut response = EventResponse { frames: Some(FrameDelta { ops, ..Default::default() }), ..Default::default() };
+        kernel().strip_response(&mut response, &ana()).unwrap();
+        let Some(FrameOp::Put { fields, .. }) = response.frames.as_ref().and_then(|d| d.ops.first()) else { panic!("the op stays") };
+        assert_eq!(fields.get("secrets"), Some(&value(json!([{ "id": "1", "owner": "ana" }]))));
+        assert_eq!(fields.get("other"), Some(&value(two_rows())), "control: a field that is no site");
+    }
+
+    fn typed_kernel(payload: serde_json::Value, aliases: serde_json::Value) -> Result<Arc<RuntimeKernel>, KernelError> {
+        let kernel = kernel();
+        let aliases: TypeAliases = from_json_value(&aliases).unwrap();
+        let trait_def: TraitDefinition = from_json_value(&json!({
+            "name": "Typed",
+            "emits": [{ "event": "SENT", "payloadSchema": payload }],
+            "stateMachine": { "states": [], "events": [], "transitions": [] }
+        }))
+        .unwrap();
+        kernel.build_program(|next, _| {
+            let policies = Arc::make_mut(&mut next.entity_policies);
+            policies.insert("Vault".into(), ruled(json!(["not", "@entity.sealed"])));
+            policies.insert("Person".into(), ruled(json!(["=", "@entity.id", "@user.id"])));
+            for open in ["Org", "Team", "Node"] {
+                policies.insert(open.into(), ruled(json!(true)));
+            }
+            for definition in [
+                json!({ "name": "Person", "identity": true, "fields": [] }),
+                json!({ "name": "Org", "fields": [{ "name": "team", "type": "relation", "relation": { "entity": "Team" } }] }),
+                json!({ "name": "Team", "fields": [{ "name": "members", "type": "object", "items": { "type": "relation", "relation": { "entity": "Secret" } } }] }),
+                json!({ "name": "Node", "fields": [
+                    { "name": "next", "type": "relation", "relation": { "entity": "Node" } },
+                    { "name": "secret", "type": "relation", "relation": { "entity": "Secret" } }
+                ] }),
+            ] {
+                let definition: EntityDefinition = from_json_value(&definition).unwrap();
+                Arc::make_mut(&mut next.entity_definitions).insert(definition.name.clone(), Arc::new(definition));
+            }
+            RuntimeKernel::register_entity_row_sites(next)?;
+            RuntimeKernel::register_row_sites(next, &trait_def, Aliases { orbital: Some(&aliases), program: None })?;
+            Ok(true)
+        })?;
+        Ok(kernel)
+    }
+
+    fn typed(payload: serde_json::Value, aliases: serde_json::Value, sent: serde_json::Value) -> Value {
+        let mut held = Some(value(sent));
+        let kernel = typed_kernel(payload, aliases).unwrap();
+        kernel.strip_payload(Some(&BusEventSource::from_trait("Typed")), "SENT", &mut held, &ana()).unwrap();
+        held.unwrap()
+    }
+
+    fn mine() -> serde_json::Value {
+        json!({ "id": "1", "owner": "ana" })
+    }
+
+    fn theirs() -> serde_json::Value {
+        json!({ "id": "2", "owner": "bo" })
+    }
+
+    #[test]
+    fn a_map_loses_each_refused_value_and_keeps_the_readable_ones() {
+        let payload = |entity: &str| json!([{ "name": "m", "type": format!("Map<string,{entity}>"), "items": { "name": "", "type": entity } }]);
+        let negated = json!({ "m": { "a": { "sealed": false }, "b": { "sealed": true } } });
+        assert_eq!(typed(payload("Vault"), json!({}), negated), value(json!({ "m": { "a": { "sealed": false } } })));
+        let owned = json!({ "m": { "a": mine(), "b": theirs() } });
+        assert_eq!(typed(payload("Secret"), json!({}), owned.clone()), value(json!({ "m": { "a": mine() } })));
+        assert_eq!(typed(payload("Open"), json!({}), owned.clone()), value(owned), "control");
+    }
+
+    #[test]
+    fn an_open_objects_values_are_rows_and_its_declared_members_are_not() {
+        let payload = |entity: &str| {
+            json!([{ "name": "o", "type": "object", "properties": [{ "name": "title", "type": "object" }], "additionalProperties": { "name": "", "type": entity } }])
+        };
+        let sent = json!({ "o": { "title": theirs(), "a": mine(), "b": theirs() } });
+        assert_eq!(typed(payload("Secret"), json!({}), sent.clone()), value(json!({ "o": { "title": theirs(), "a": mine() } })));
+        assert_eq!(typed(payload("Open"), json!({}), sent.clone()), value(sent), "control");
+    }
+
+    #[test]
+    fn a_map_of_user_rows_is_judged_by_the_identity_entity() {
+        let payload = json!([{ "name": "u", "type": "Map<string,@user>", "items": { "name": "", "type": "@user" } }]);
+        let sent = json!({ "u": { "a": { "id": "ana" }, "b": { "id": "bo" }, "c": "bo" } });
+        assert_eq!(typed(payload, json!({}), sent), value(json!({ "u": { "a": { "id": "ana" }, "c": "bo" } })));
+    }
+
+    #[test]
+    fn a_rows_nested_rows_are_judged_two_levels_down() {
+        let payload = json!([{ "name": "org", "type": "object", "entity": "Org" }]);
+        let sent = |members| json!({ "org": { "id": "o", "team": { "id": "t", "members": members } } });
+        let held = typed(payload.clone(), json!({}), sent(json!({ "a": mine(), "b": theirs() })));
+        assert_eq!(held, value(sent(json!({ "a": mine() }))));
+        assert_eq!(typed(payload, json!({}), sent(json!({ "a": mine() }))), value(sent(json!({ "a": mine() }))), "control");
+    }
+
+    #[test]
+    fn a_struct_alias_member_that_is_an_entity_is_judged() {
+        let payload = json!([{ "name": "env", "type": "Env" }]);
+        let aliases = json!({ "Env": [{ "name": "note", "type": "Secret" }] });
+        assert_eq!(typed(payload.clone(), aliases.clone(), json!({ "env": { "note": theirs() } })), value(json!({ "env": {} })));
+        let readable = json!({ "env": { "note": mine() } });
+        assert_eq!(typed(payload, aliases, readable.clone()), value(readable), "control");
+    }
+
+    #[test]
+    fn a_self_referencing_entity_is_judged_at_every_depth() {
+        let payload = json!([{ "name": "node", "type": "object", "entity": "Node" }]);
+        let sent = |secret| json!({ "node": { "next": { "next": { "secret": secret } } } });
+        assert_eq!(typed(payload.clone(), json!({}), sent(theirs())), value(json!({ "node": { "next": { "next": {} } } })));
+        assert_eq!(typed(payload, json!({}), sent(mine())), value(sent(mine())), "control");
+    }
+
+    #[test]
+    fn a_self_referencing_alias_holding_rows_or_an_unknown_type_is_refused_at_load() {
+        let payload = json!([{ "name": "tree", "type": "Tree" }]);
+        let tree = |note: &str| json!({ "Tree": [{ "name": "note", "type": note }, { "name": "kids", "type": "[Tree]" }] });
+        assert!(typed_kernel(payload.clone(), tree("Secret")).is_err());
+        assert!(typed_kernel(payload.clone(), tree("string")).is_ok(), "control: a cycle holding no row");
+        assert!(typed_kernel(payload, json!({})).is_err(), "`Tree` names nothing");
+    }
+
+    fn admitted(trait_name: &str, event: &str) -> Result<bool, ReadFault> {
+        let message = value(json!({ "text": "hello", "owner": "bo" }));
+        kernel().item_admitted(Some(&BusEventSource::from_trait(trait_name)), event, Some(&message))
+    }
+
+    #[test]
+    fn a_row_less_message_of_a_read_server_entity_is_withheld() {
+        assert_eq!(admitted("Closed", "SAID"), Ok(false));
+    }
+
+    #[test]
+    fn control_a_row_less_message_under_an_owner_rule_is_delivered() {
+        assert_eq!(admitted("Beating", "SAID"), Ok(true));
+        assert_eq!(admitted("Closed", "SENT"), Ok(true), "a declared row site: its rows are judged, not the emitter");
+    }
+
+    #[test]
+    fn an_item_of_an_unresolved_trait_is_the_fault() {
+        assert!(admitted("Ghost", "SAID").is_err());
+        assert!(kernel().item_admitted(None, "SAID", None).is_err());
+    }
+
+    #[test]
+    fn control_a_relation_holding_an_id_is_untouched() {
+        let payload = json!([{ "name": "org", "type": "object", "entity": "Org" }]);
+        let sent = json!({ "org": { "id": "o", "team": "t1" } });
+        assert_eq!(typed(payload, json!({}), sent.clone()), value(sent));
+    }
+}

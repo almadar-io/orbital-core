@@ -4344,6 +4344,8 @@ mod hosted_step {
         Behind(std::sync::mpsc::Sender<Result<(), String>>),
         /// Run here up to its first ask, then dropped.
         Abandon,
+        /// As `Abandon`, and the host never reports.
+        Dropped,
         /// Posted; once it lands, answered with what the host says: `Some` its own failure.
         Ran(Option<&'static str>),
     }
@@ -4429,6 +4431,12 @@ mod hosted_step {
                         assert!(matches!(parked, Ok(Progress::Await { .. })), "the step parks on its read");
                         drop(parked);
                         done(Err("the host abandoned the step".to_string()));
+                    }
+                    Tail::Dropped => {
+                        let parked = self.kernel.program_turn().start_isolated_step(trait_name, row, event, payload, tick, frame);
+                        assert!(matches!(parked, Ok(Progress::Await { .. })), "the step parks on its read");
+                        drop(parked);
+                        drop(done);
                     }
                 }
                 return;
@@ -5016,9 +5024,14 @@ mod hosted_step {
 
     #[test]
     fn a_hosted_step_whose_host_fails_after_the_run_answers_the_hosts_error() {
-        let (got, _) = committed_with(labelled_guest(), show(), Tail::Ran(Some("no open leg l1")));
+        let request = json!({ "trait": "Bump", "from": "idle", "event": "BUMP", "payload": {} });
+        let (got, guest) = committed_with(bumping_guest(), request, Tail::Ran(Some("no open leg l1")));
         assert!(got["failure"].as_str().is_some_and(|why| why.contains("no open leg l1")), "{got}");
         assert!(got.get("step").is_none(), "{got}");
+        let bump = guest.program_turn().snapshot_trait("Bump", None);
+        assert_eq!(bump.state, "done", "{got}");
+        let entity = serde_json::to_value(&bump.entity).unwrap();
+        assert_eq!(entity["n"].as_f64(), Some(1.0), "the step's write stays: {entity}");
     }
 
     #[test]
@@ -5033,6 +5046,41 @@ mod hosted_step {
         let request = json!({ "trait": "Reader", "from": "idle", "event": "READ", "payload": {} });
         let (got, _) = committed_with(reading_guest(), request, Tail::Abandon);
         assert!(got["failure"].as_str().is_some_and(|why| why.contains("abandoned")), "{got}");
+    }
+
+    #[test]
+    fn a_hosted_step_its_host_drops_unreported_answers_its_asker_with_an_error() {
+        let request = json!({ "trait": "Reader", "from": "idle", "event": "READ", "payload": {} });
+        let (got, _) = committed_with(reading_guest(), request, Tail::Dropped);
+        assert!(got["failure"].as_str().is_some_and(|why| why.contains("without reporting")), "{got}");
+    }
+
+    #[test]
+    fn a_dry_hosted_step_its_host_drops_unreported_puts_the_guest_back() {
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = opener_granted(json!([
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                    ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ] },
+                { "from": "idle", "to": "idle", "event": "STEP", "effects": [
+                    ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Reader", "from": "idle", "event": "READ", "payload": {}, "entity": { "id": "stepped" } }]]
+                ] }
+            ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
+            let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+            kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: None, tail: Some(Tail::Dropped) }))));
+            let program: Value = from_json_value(&json!({ "program": reading_guest() })).unwrap();
+            crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
+            let held = || serde_json::to_value(&guest_kernel.program_turn().snapshot_trait("Reader", None).entity).unwrap();
+            let before = held();
+            let _ = guest_kernel.start_owners();
+            let _ = kernel.start_owners();
+            let _ = crate::support::door::run(&kernel.program_turn(), "Opener", None, "STEP", Value::Null);
+            guest_kernel.settle_host_work();
+            let _ = answered.send((before, held()));
+        });
+        let (before, after) = answer.recv_timeout(std::time::Duration::from_secs(5)).expect("the dropped step answers");
+        assert_eq!(after, before);
     }
 }
 

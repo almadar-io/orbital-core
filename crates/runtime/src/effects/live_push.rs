@@ -100,8 +100,8 @@ impl StreamItem {
     }
 }
 
-/// Who a live item goes to (`target` of the JS `LiveBroadcastItem`): `Peers`, every other connection whose viewer may read
-/// the item's row; `Origin`, only the connection of the request that made it (a running call's live message).
+/// Who a live item goes to (`target` of the JS `LiveBroadcastItem`): `Peers`, every other connection; `Origin`, only the
+/// connection of the request that made it (a running call's live message). Each gets the rows its viewer may read.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -153,16 +153,6 @@ pub struct HostDispatch {
 }
 
 impl LiveBroadcastItem {
-    /// The rows a viewer's `@read` judges for this item: the written row and the row as it was for a `before: true`
-    /// persist (its payload is the `{ data, before }` envelope, marked by `source.persist_before`), else the payload.
-    pub fn judged_rows(&self) -> Vec<Value> {
-        match (&self.payload, self.source.persist_before) {
-            (Some(Value::Object(envelope)), Some(true)) => ["data", "before"].iter().filter_map(|key| envelope.get(*key).cloned()).collect(),
-            (Some(Value::Object(fields)), _) => vec![Value::Object(fields.clone())],
-            _ => vec![Value::object(orbital_core_base::value::ValueMap::default())],
-        }
-    }
-
     /// The emits of program-wide traits a browser listens to ([`crate::kernel::RuntimeKernel::program_wide_emits`]): each
     /// goes to every connection but the request's own (EXEC-DIST-9).
     pub fn program_wide(emitted: Vec<EmittedEvent>, client_id: Option<&str>) -> Vec<Self> {
@@ -336,17 +326,12 @@ impl LiveBroadcastItem {
         Ok(Some(Value::object(fields)))
     }
 
-    /// Whether the connection `client_id` receives this item: an `Origin` item only the connection that made the
-    /// request; a `Peers` item every other connection whose viewer `readable` admits (the JS twin: `liveRecipients`).
-    pub fn delivered_to<E>(&self, client_id: Option<&str>, readable: impl FnOnce(&Self) -> Result<bool, E>) -> Result<bool, E> {
+    /// Whether this item is addressed to the connection `client_id`: an `Origin` item only to the connection that made
+    /// the request; a `Peers` item to every other one. What that connection may read of it is judged separately.
+    pub fn addressed_to(&self, client_id: Option<&str>) -> bool {
         match self.target {
-            LiveTarget::Origin => Ok(client_id.is_some() && self.origin_client_id.as_deref() == client_id),
-            LiveTarget::Peers => {
-                if client_id.is_some() && self.origin_client_id.as_deref() == client_id {
-                    return Ok(false);
-                }
-                readable(self)
-            }
+            LiveTarget::Origin => client_id.is_some() && self.origin_client_id.as_deref() == client_id,
+            LiveTarget::Peers => client_id.is_none() || self.origin_client_id.as_deref() != client_id,
         }
     }
 }
@@ -393,40 +378,39 @@ mod tests {
     #[test]
     fn a_program_wide_emit_made_in_a_completion_reaches_the_client_that_asked_and_its_peers() {
         let items = LiveBroadcastItem::program_wide_completion(vec![emitted("ANSWERED")], Some("a"));
-        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)), "the asker hears the answer");
-        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(true)), "a peer hears it too");
-        assert_eq!(items.iter().filter(|i| i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)).count(), 1, "the asker hears it once");
+        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.addressed_to(Some("a"))), "the asker hears the answer");
+        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.addressed_to(Some("b"))), "a peer hears it too");
+        assert_eq!(items.iter().filter(|i| i.addressed_to(Some("a"))).count(), 1, "the asker hears it once");
     }
 
     #[test]
     fn control_a_program_wide_emit_made_in_a_request_reaches_only_the_peers() {
         let items = LiveBroadcastItem::program_wide(vec![emitted("ANSWERED")], Some("a"));
-        assert!(!items.iter().any(|i| i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)), "the request's own answer carries it");
-        assert!(items.iter().any(|i| i.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(true)));
+        assert!(!items.iter().any(|i| i.addressed_to(Some("a"))), "the request's own answer carries it");
+        assert!(items.iter().any(|i| i.addressed_to(Some("b"))));
     }
 
     #[test]
     fn edge_a_program_wide_completion_no_client_asked_for_reaches_every_connection_once() {
         let items = LiveBroadcastItem::program_wide_completion(vec![emitted("TICKED")], None);
-        assert_eq!(items.iter().filter(|i| i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)).count(), 1);
+        assert_eq!(items.iter().filter(|i| i.addressed_to(Some("a"))).count(), 1);
     }
 
     #[test]
     fn an_origin_item_reaches_only_the_requesting_connection() {
         let live = item(LiveTarget::Origin, Some("a"));
-        assert!(live.delivered_to(Some("a"), |_| -> Result<bool, ()> { panic!("an origin item is not read-filtered") }) == Ok(true));
-        assert!(live.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(false));
-        assert!(live.delivered_to(None, |_| Ok::<_, ()>(true)) == Ok(false), "control: a connection with no client id is nobody's origin");
-        assert!(item(LiveTarget::Origin, None).delivered_to(None, |_| Ok::<_, ()>(true)) == Ok(false));
+        assert!(live.addressed_to(Some("a")));
+        assert!(!live.addressed_to(Some("b")));
+        assert!(!live.addressed_to(None), "control: a connection with no client id is nobody's origin");
+        assert!(!item(LiveTarget::Origin, None).addressed_to(None));
     }
 
     #[test]
-    fn a_peers_item_skips_its_own_connection_and_obeys_the_viewers_read_policy() {
+    fn a_peers_item_skips_its_own_connection() {
         let shared = item(LiveTarget::Peers, Some("a"));
-        assert!(shared.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(false));
-        assert!(shared.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(true));
-        assert!(shared.delivered_to(None, |_| Ok::<_, ()>(true)) == Ok(true));
-        assert!(shared.delivered_to(Some("b"), |_| Ok::<_, ()>(false)) == Ok(false), "control: a viewer who may not read the row is skipped");
+        assert!(!shared.addressed_to(Some("a")));
+        assert!(shared.addressed_to(Some("b")));
+        assert!(shared.addressed_to(None));
     }
 
     #[test]
@@ -435,8 +419,8 @@ mod tests {
         response.emitted_events = vec![EmittedEvent { external: None, event: "FILE_READ".to_string(), payload: None, source: Some(BusEventSource::from_trait("Reader")) }];
         let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(("r1".to_string()).into()))]));
         let item = LiveBroadcastItem::dispatched("Files".to_string(), "Reader", "READ_DONE", &payload, "singleton", response.clone(), "tab-1");
-        assert!(item.delivered_to(Some("tab-1"), |_| Ok::<_, ()>(false)) == Ok(true));
-        assert!(item.delivered_to(Some("tab-2"), |_| Ok::<_, ()>(true)) == Ok(false), "control: another tab does not get it");
+        assert!(item.addressed_to(Some("tab-1")));
+        assert!(!item.addressed_to(Some("tab-2")), "control: another tab does not get it");
         let wire = serde_json::to_value(&item).unwrap();
         assert_eq!(wire["dispatch"]["orbitalName"], "Files");
         assert_eq!(wire["dispatch"]["request"], serde_json::json!({ "event": "READ_DONE", "payload": { "key": "r1" }, "targetTrait": "Reader", "entityId": "singleton" }));
@@ -484,32 +468,29 @@ mod tests {
         );
     }
 
-    // P5: a host that hands the kernel the item as JSON (the TS host's liveItemDelivered) judges the same rows.
+    // P5: a host that hands the kernel the item as JSON keeps what the row filter reads.
     #[test]
-    fn a_before_persists_item_judges_its_written_and_prior_rows_after_a_json_round_trip() {
+    fn a_before_persists_item_keeps_its_row_marks_after_a_json_round_trip() {
         let payload = from_json_str::<Value>(r#"{"data":{"id":"n1","assignee":"bob"},"before":{"id":"n1","assignee":"amy"}}"#).unwrap();
         let response = EventResponse {
             emitted_events: vec![EmittedEvent {
                 event: "SAVED".to_string(),
                 payload: Some(payload),
-                source: Some(BusEventSource { persist_success: Some(true), persist_before: Some(true), ..BusEventSource::from_trait("Notes") }),
+                source: Some(BusEventSource {
+                    persist_success: Some(true),
+                    persist_before: Some(true),
+                    rows: Some(orbital_core_base::bus_event::RowTag::Entity("Note".into())),
+                    ..BusEventSource::from_trait("Notes")
+                }),
                 external: None,
             }],
             ..Default::default()
         };
         let items = LiveBroadcastItem::persisted(&response, Some("tab-1"));
         let back: LiveBroadcastItem = from_json_str(&serde_json::to_string(&items[0]).unwrap()).unwrap();
-        let assignees: Vec<String> = back.judged_rows().iter().map(|row| row.get_path("assignee").as_deref().and_then(|v| v.as_str()).unwrap_or_default().to_string()).collect();
-        assert_eq!(assignees, ["bob", "amy"]);
+        assert_eq!(back.source.persist_before, Some(true));
+        assert_eq!(back.source.rows, Some(orbital_core_base::bus_event::RowTag::Entity("Note".into())));
         assert_eq!(back.source.persist_success, None, "the persist mark is not carried to peers");
-    }
-
-    #[test]
-    fn control_a_plain_items_judged_row_is_its_payload() {
-        let mut item = item(LiveTarget::Peers, None);
-        item.payload = Some(from_json_str::<Value>(r#"{"id":"n1","assignee":"bob"}"#).unwrap());
-        assert_eq!(item.judged_rows().len(), 1);
-        assert_eq!(item.judged_rows()[0].get_path("assignee").as_deref().and_then(|v| v.as_str()), Some("bob"));
     }
 
     #[test]

@@ -128,7 +128,10 @@ impl RuntimeKernel {
                     PersistOperation::Update => (Value::object(ValueMap::default()), Existing::Check(&row)),
                     _ => (Value::Null, Existing::Check(&row)),
                 };
-                let viewer_ctx = match self.step_held_read_ctx(step, &crate::entity_access::directives_of(&policies, write), &viewer_ctx) {
+                let held_rules = crate::entity_access::held_rules_of(&policies, write);
+                let mut rules = crate::entity_access::directives_of(&policies, write);
+                rules.extend(&held_rules);
+                let viewer_ctx = match self.step_held_read_ctx(step, &rules, &viewer_ctx) {
                     Ok(bound) => bound,
                     Err(fault) => return fail(fault.to_string()),
                 };

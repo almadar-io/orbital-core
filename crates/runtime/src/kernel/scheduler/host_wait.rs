@@ -9,8 +9,9 @@ use crate::kernel::call::{CallSlot, State, Wake};
 #[cfg(feature = "std")]
 use crate::kernel::mount_barrier::{MountLineage, Until};
 use crate::kernel::owners::{ChildWait, OwnerPool};
-use crate::kernel::viewer_dispatch::ViewerReply;
-use crate::kernel::{KernelError, RuntimeKernel};
+use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart, ViewerReply};
+use crate::kernel::{KernelError, RuntimeKernel, Turn};
+use crate::resumable::{DispatchError, DispatchOutcomes, Progress};
 use orbital_core_base::sync::{Condvar, MutexGuard};
 use std::sync::Arc;
 
@@ -186,14 +187,114 @@ fn wait_on_host(pool: Option<&Arc<OwnerPool>>, ready: impl Fn() -> bool, wake_by
     serve_until(pool.map(|pool| &**pool), &ready, OnIdle::Block(Box::new(block))).map(|_| ())
 }
 
-/// Post the entry `start` begins to the program's mailbox and wait for its outcomes as a host thread
-/// ([`await_served_entry`]).
-pub(in crate::kernel) fn serve_entry(
-    turn: &crate::kernel::Turn<'_>,
-    name: crate::kernel::viewer_dispatch::DispatchName,
-    start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<crate::resumable::Progress<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> + Send + 'static,
-) -> Result<crate::resumable::DispatchOutcomes, KernelError> {
-    turn.run_here(name, start)
+/// The door a host's thread outside any turn sends its entries through and waits at; built only by [`Turn::host_entry`].
+pub(in crate::kernel) struct HostEntry<'a, 'k> {
+    turn: &'a Turn<'k>,
+}
+
+/// Where an entry's body leaves its value for the thread that waits on the entry.
+type EntryValue<R> = Arc<std::sync::Mutex<Option<R>>>;
+
+fn keep_value<R>(slot: &EntryValue<R>, value: R) -> Progress<DispatchOutcomes> {
+    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+    Progress::Done(Vec::new())
+}
+
+fn take_value<R>(slot: &EntryValue<R>) -> Result<R, KernelError> {
+    let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
+}
+
+impl<'k> Turn<'k> {
+    /// Refused from inside a turn, before anything is sent (EXEC-CONC-9a).
+    pub(in crate::kernel) fn host_entry(&self) -> Result<HostEntry<'_, 'k>, KernelError> {
+        outside_turn("the dispatch")?;
+        Ok(HostEntry { turn: self })
+    }
+
+    /// The one wait a drive makes, for a host's thread outside any turn (EXEC-CONC-9a).
+    pub(in crate::kernel) fn wait_as_host(&self, waits: &[ChildWait]) -> Result<(), KernelError> {
+        wait_for_a_child(&self.kernel().owners, waits)
+    }
+}
+
+impl HostEntry<'_, '_> {
+    /// Run the dispatch `start` begins to its end for a host's thread: a message to the program's mailbox, run in turns
+    /// bounded at [`crate::kernel::owners::UNITS_PER_TURN`] units by the calling-thread scheduler while this thread drains
+    /// until the reply lands; the kernel answers its asks itself. An entry nothing could answer while its caller waits (its own
+    /// turn holds the program's process, a step of this kernel runs on this thread) is refused, never run in place. A
+    /// kernel a host's own threads serve takes the same send and waits on the reply.
+    pub(in crate::kernel) fn run(
+        &self,
+        name: DispatchName,
+        start: impl for<'t> FnOnce(&Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        self.run_to(None, name, start)
+    }
+
+    /// [`Self::run`] for an entry addressed to `trait_name`'s keyed `row`: the message goes to that row's process
+    /// (P-058 L8b).
+    pub(in crate::kernel) fn run_to(
+        &self,
+        target: Option<(&str, &str)>,
+        name: DispatchName,
+        start: impl for<'t> FnOnce(&Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let (program, reply) = self.turn.send_entry_to(target, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, start)))?;
+        await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error)
+    }
+
+    /// [`Self::run_to`] for an event whose work takes the trait and event back ([`DispatchStart::event`]).
+    pub(in crate::kernel) fn event(
+        &self,
+        target: Option<(&str, &str)>,
+        trait_name: String,
+        event: String,
+        start: impl for<'t> FnOnce(&Turn<'t>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let (program, reply) = self.turn.send_entry_to(target, |prologue| {
+            DispatchStart::event(trait_name, event, move |turn, trait_name, event| prologue.enter(turn, move |entered| start(entered, trait_name, event)))
+        })?;
+        await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error)
+    }
+
+    /// Run `body`, one step of the program that ends with its value, as a message of the program's mailbox like
+    /// [`Self::run`] and give that value back: a process event, a tick, the first or last part of a client leg.
+    pub(in crate::kernel) fn value<R: Send + 'static>(
+        &self,
+        name: DispatchName,
+        body: impl for<'t> FnOnce(&Turn<'t>) -> Result<R, KernelError> + Send + 'static,
+    ) -> Result<R, KernelError> {
+        let slot: EntryValue<R> = Arc::default();
+        let put = Arc::clone(&slot);
+        self.run(name, move |turn| {
+            let value = body(turn)?;
+            Ok(keep_value(&put, value))
+        })?;
+        take_value(&slot)
+    }
+
+    /// [`Self::value`] for an event's body that takes the trait and event back.
+    pub(in crate::kernel) fn value_event<R: Send + 'static>(
+        &self,
+        trait_name: String,
+        event: String,
+        body: impl for<'t> FnOnce(&Turn<'t>, String, String) -> Result<R, KernelError> + Send + 'static,
+    ) -> Result<R, KernelError> {
+        let slot: EntryValue<R> = Arc::default();
+        let put = Arc::clone(&slot);
+        self.event(None, trait_name, event, move |turn, trait_name, event| {
+            let value = body(turn, trait_name, event)?;
+            Ok(keep_value(&put, value))
+        })?;
+        take_value(&slot)
+    }
+}
+
+/// Scopes one unit, which runs whole and waits for nothing: it sends its calls and suspends.
+pub(in crate::kernel) fn atomic_unit<R>(f: impl FnOnce() -> R) -> R {
+    let _unit = super::atomic_unit_scope();
+    f()
 }
 
 /// A host thread's wait until `until` holds for `lineage` (EXEC-SEED-7).
@@ -253,7 +354,7 @@ pub(in crate::kernel) fn wait_for_answer<T: Send + 'static>(pool: Option<&Arc<Ow
 }
 
 /// An outermost drive's wait for the first of its parked children's replies (EXEC-CONC-1a).
-pub(in crate::kernel) fn wait_for_a_child(pool: &Arc<OwnerPool>, waits: &[ChildWait]) -> Result<(), KernelError> {
+fn wait_for_a_child(pool: &Arc<OwnerPool>, waits: &[ChildWait]) -> Result<(), KernelError> {
     let landed = Arc::new(CallSlot::<()>::new("a run's wait on its children".to_string(), None));
     let signal = Arc::clone(&landed);
     RuntimeKernel::when_a_child_ready(waits, Box::new(move || signal.fill(Ok(()))));
@@ -262,7 +363,7 @@ pub(in crate::kernel) fn wait_for_a_child(pool: &Arc<OwnerPool>, waits: &[ChildW
 
 /// The result of a dispatch sent to the Program mailbox of a kernel a host serves: a pool run by the calling thread is
 /// drained for on this thread until the reply lands, a pool of scheduler threads is waited on.
-pub(in crate::kernel) fn await_served_entry(kernel: &RuntimeKernel, reply: ViewerReply) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
+fn await_served_entry(kernel: &RuntimeKernel, reply: ViewerReply) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
     let pool = kernel.owner_pool();
     if let Err(refused) = wait_in_place_woken(pool, "the dispatch", || reply.ready(), |wake| (reply.landing())(wake), || {}) {
         pool.withdraw(&reply);
@@ -524,6 +625,49 @@ mod tests {
         fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
             false
         }
+    }
+
+    struct OpensTheHostDoor {
+        kernel: Arc<RuntimeKernel>,
+        seen: mpsc::Sender<Result<(), String>>,
+    }
+
+    impl Runnable for OpensTheHostDoor {
+        fn turn(&self) -> TurnEnd {
+            let opened = self.kernel.program_turn().host_entry().map(|_| ()).map_err(|refused| refused.to_string());
+            let _ = self.seen.send(opened);
+            TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            "opens the host door".to_string()
+        }
+        fn abandoned(&self) {}
+    }
+
+    #[test]
+    fn the_host_entry_door_refuses_a_caller_inside_a_turn() {
+        let (told, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = kernel();
+            let turn = Arc::new(OpensTheHostDoor { kernel: Arc::clone(&kernel), seen: told });
+            kernel.owner_pool().with_here_queue(|queue| {
+                queue.offer(turn);
+                queue.settle();
+            });
+        });
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(Err("the dispatch was entered from inside a turn".to_string())));
+    }
+
+    #[test]
+    fn control_the_host_entry_door_serves_a_host_thread() {
+        let (told, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = kernel();
+            let fold = DispatchName::Kernel(crate::kernel::viewer_dispatch::KernelEntry::Fold);
+            let served = kernel.program_turn().host_entry().and_then(|door| door.value(fold, |_| Ok(7u32)));
+            told.send(served.map_err(|refused| refused.to_string()))
+        });
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(Ok(7)));
     }
 
     #[test]

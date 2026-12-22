@@ -122,13 +122,6 @@ pub enum ContractQuery {
     StoreOf { entity: String },
     /// Every browser-stored entity and the store its rows live in: the object stores a browser host opens.
     BrowserStores,
-    /// `rows` of `entity` as `viewer` reads them: narrowed by the entity's declared `@read`, `@user` bound to the viewer
-    /// (`null`: no viewer).
-    ReadRows {
-        entity: String,
-        rows: Vec<Value>,
-        viewer: serde_json::Value,
-    },
     /// The answer a dispatch of `request` to `orbital` is owed by a kernel that holds no such orbital (a host with no
     /// program, or mid-swap): the response `open_request` refuses it with. An orbital the kernel holds is no question
     /// for this query; dispatch it.
@@ -374,21 +367,12 @@ impl RuntimeKernel {
                     .io
                     .stores_of(self.program().entity_definitions.iter().filter(|(_, d)| d.browser).map(|(name, _)| name.as_str())),
             ),
-            ContractQuery::ReadRows {
-                entity,
-                rows,
-                viewer,
-            } => self.read_rows_as(&entity, &rows, Some(&viewer), None, None),
         }
     }
 
     /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`None`: no viewer):
-    /// the rows a viewer reads, as JSON.
-    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: Option<&serde_json::Value>, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> Result<serde_json::Value, String> {
-        self.read_rows_through(&*self.io, entity, rows, viewer, meter, islands)
-    }
-
-    /// [`Self::read_rows_as`] with the memberships `@held` names read from `source`: a step passes its own view, so they park it.
+    /// the rows a viewer reads, as JSON. The memberships `@held` names are read from `source`: a step passes its own view, so
+    /// they park it.
     pub(crate) fn read_rows_through(&self, source: &dyn crate::entity_source::EntitySource, entity: &str, rows: &[Value], viewer: Option<&serde_json::Value>, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> Result<serde_json::Value, String> {
         let bindings = match viewer.filter(|v| !v.is_null()) {
             None => serde_json::json!({ "state": "idle" }),
@@ -1267,23 +1251,18 @@ mod tests {
     fn rows_are_narrowed_by_the_declared_read_policy_for_the_viewer() {
         let k = kernel();
         let rows = json!([{ "id": "1", "owner": "u1" }, { "id": "2", "owner": "u2" }]);
-        let mine = ask(
-            &k,
-            json!({ "kind": "readRows", "entity": "Note", "rows": rows, "viewer": { "id": "u1" } }),
-        );
-        assert_eq!(mine, json!([{ "id": "1", "owner": "u1" }]));
-        let all = ask(
-            &k,
-            json!({ "kind": "readRows", "entity": "Scratch", "rows": rows, "viewer": { "id": "u1" } }),
-        );
+        let typed: Vec<orbital_core_base::value::Value> = from_json_value(&rows).expect("rows");
+        let read = |entity: &str, viewer: Option<&serde_json::Value>| k.read_rows_through(&*k.io, entity, &typed, viewer, None, None).expect("read");
+        let u1 = json!({ "id": "u1" });
+        assert_eq!(read("Note", Some(&u1)), json!([{ "id": "1", "owner": "u1" }]));
+        let all = read("Scratch", Some(&u1));
         assert_eq!(
             all.as_array().unwrap().len(),
             2,
             "control: an entity with no @read keeps every row"
         );
-        let null_viewer = ask(&k, json!({ "kind": "readRows", "entity": "Note", "rows": rows, "viewer": null }));
-        let typed: Vec<orbital_core_base::value::Value> = from_json_value(&rows).expect("rows");
-        let no_viewer = k.read_rows_as("Note", &typed, None, None, None).expect("anonymous read");
+        let null_viewer = read("Note", Some(&serde_json::Value::Null));
+        let no_viewer = read("Note", None);
         assert_eq!(no_viewer, json!([]), "control: an anonymous read owns no row");
         assert_eq!(null_viewer, no_viewer);
     }
@@ -1311,9 +1290,9 @@ mod tests {
         k.register_schema(schema).unwrap();
         let rows: [orbital_core_base::value::Value; 1] = [from_json_value(&json!({ "id": "n1" })).expect("a row")];
         for viewer in [None, Some(json!({ "id": "u1" }))] {
-            let refused = k.read_rows_as("Secret", &rows, viewer.as_ref(), None, None).unwrap_err();
+            let refused = k.read_rows_through(&*k.io, "Secret", &rows, viewer.as_ref(), None, None).unwrap_err();
             assert!(refused.contains("declares `@read server`"), "{refused}");
-            assert_eq!(k.read_rows_as("Open", &rows, viewer.as_ref(), None, None).unwrap(), json!([{ "id": "n1" }]), "control");
+            assert_eq!(k.read_rows_through(&*k.io, "Open", &rows, viewer.as_ref(), None, None).unwrap(), json!([{ "id": "n1" }]), "control");
         }
     }
 }

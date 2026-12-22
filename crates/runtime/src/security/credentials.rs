@@ -1,12 +1,14 @@
-//! Credential resolution: the tenant credential store first, then the host env, as `configureFromStore`
-//! layers `{ ...env, ...store.snapshotEnv() }` in `@almadar/runtime`.
+//! Credential resolution: the tenant credential store first, then what the host handed in at boot: the values of the
+//! names the program declares ([`declared_credential_names`]). The host environment is never read on an ask.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use orbital_core_base::time_util::Instant;
 use std::time::Duration;
+
+use orbital_core_base::schema::types::{OrbitalSchema, TraitReference};
 
 use crate::credential_store::{CredentialTransport, EncryptedCredentialStore};
 use crate::secret_source::SecretSource;
@@ -27,9 +29,26 @@ const POISONED: &str = "credential cache lock poisoned";
 /// The service label a kernel-persisted credential carries in the encrypted store.
 const PERSISTED_SERVICE: &str = "kernel";
 
+/// The credential names `program` declares: every credential slot of its traits that names one (a literal, or a `secret`
+/// knob's default) and every inbound `verifies` credential. A name only known at run time is not declared.
+pub fn declared_credential_names(program: &OrbitalSchema) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = orbital_core_base::inbound::inbound_routes_of(program)
+        .into_iter()
+        .filter_map(|route| route.verifies.map(|verifies| verifies.credential))
+        .collect();
+    for reference in program.orbitals.iter().flat_map(|orbital| &orbital.traits) {
+        let TraitReference::Inline(definition) = reference else { continue };
+        if let Ok(definition) = serde_json::to_value(definition.as_ref()) {
+            names.extend(orbital_core_base::secrets::declared_credentials_in(&definition).0);
+        }
+    }
+    names
+}
+
 #[derive(Clone, Default)]
 pub struct Credentials {
-    env: HashMap<String, String>,
+    /// What the host handed in at boot ([`Self::hand_in`]), shared by every clone.
+    handed: Arc<RwLock<HashMap<String, String>>>,
     store: HashMap<String, String>,
     minted: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     users: Arc<Mutex<UserSlots>>,
@@ -43,24 +62,24 @@ pub struct Credentials {
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
-            .field("env_count", &self.env.len())
+            .field("handed_count", &self.handed.read().unwrap_or_else(PoisonError::into_inner).len())
             .field("store_count", &self.store.len())
             .finish_non_exhaustive()
     }
 }
 
 impl Credentials {
+    /// Takes the host settings from `env` and nothing else; a program's credentials arrive through [`Self::hand_in`].
     pub fn from_env(env: HashMap<String, String>) -> Self {
         let store_source = env.get(SOURCE_VAR).map(String::as_str) == Some("store");
-        Self {
-            store_source,
-            env,
-            store: HashMap::new(),
-            minted: Arc::default(),
-            users: Arc::default(),
-            encrypted: None,
-            grant_transport: None,
-        }
+        let credentials = Self { store_source, ..Self::default() };
+        credentials.hand_in(HOST_SETTING_VARS.iter().filter_map(|name| env.get(*name).map(|value| (name.to_string(), value.clone()))));
+        credentials
+    }
+
+    /// The values a host read at boot for the names a program declares. An explicit store entry shadows them.
+    pub fn hand_in(&self, values: impl IntoIterator<Item = (String, String)>) {
+        self.handed.write().unwrap_or_else(PoisonError::into_inner).extend(values);
     }
 
     pub fn from_process_env() -> Self {
@@ -68,12 +87,14 @@ impl Credentials {
     }
 
     /// The encrypted credential store (the twin of `@almadar/runtime` `CredentialStore`): a stored value shadows its
-    /// environment counterpart, and the kernel's credential administration asks reach it. The store is warmed here.
+    /// handed-in counterpart, and the kernel's credential administration asks reach it. The store is warmed here.
     pub fn with_encrypted_store(mut self, store: Arc<EncryptedCredentialStore>) -> Result<Self, String> {
         store.warm()?;
         if !self.store_source {
-            let env = self.env.clone();
-            store.answer_unstored_from(Box::new(move |name| env.get(name).filter(|value| !value.is_empty()).cloned()));
+            let handed = Arc::clone(&self.handed);
+            store.answer_unstored_from(Box::new(move |name| {
+                handed.read().unwrap_or_else(PoisonError::into_inner).get(name).filter(|value| !value.is_empty()).cloned()
+            }));
         }
         self.encrypted = Some(store);
         Ok(self)
@@ -91,14 +112,21 @@ impl Credentials {
         self
     }
 
-    pub fn get(&self, name: &str) -> Option<&str> {
-        let value = self.store.get(name).or_else(|| self.env.get(name))?;
-        if value.is_empty() {
-            None
-        } else {
-            Some(value)
-        }
+    pub fn get(&self, name: &str) -> Option<String> {
+        let value = match self.store.get(name) {
+            Some(value) => Some(value.clone()),
+            None => self.handed.read().unwrap_or_else(PoisonError::into_inner).get(name).cloned(),
+        };
+        value.filter(|value| !value.is_empty())
     }
+}
+
+/// A host that declares every name of `env` and hands it in.
+#[cfg(test)]
+pub(crate) fn booted(env: HashMap<String, String>) -> Credentials {
+    let credentials = Credentials::from_env(env.clone());
+    credentials.hand_in(env);
+    credentials
 }
 
 #[cfg(test)]
@@ -120,7 +148,7 @@ mod tests {
     #[test]
     fn the_encrypted_store_shadows_the_env_and_answers_the_kernels_administration_asks() {
         use crate::credential_store::MemoryCredentialRows;
-        let creds = Credentials::from_env(map(&[("STRIPE_KEY", "env-key")]))
+        let creds = booted(map(&[("STRIPE_KEY", "env-key")]))
             .with_encrypted_store(encrypted(Arc::new(MemoryCredentialRows::default())))
             .unwrap();
         assert_eq!(creds.secret("STRIPE_KEY").unwrap().as_deref(), Some("env-key"));
@@ -143,7 +171,7 @@ mod tests {
     #[test]
     fn under_store_source_a_credential_answers_from_the_store_and_a_missing_row_is_not_configured_never_the_env() {
         use crate::credential_store::MemoryCredentialRows;
-        let creds = Credentials::from_env(store_mode_env(&[]))
+        let creds = booted(store_mode_env(&[]))
             .with_encrypted_store(encrypted(Arc::new(MemoryCredentialRows::default())))
             .unwrap();
         assert_eq!(creds.secret("STRIPE_KEY").unwrap(), None, "the env value is hidden, not a fallback");
@@ -155,11 +183,11 @@ mod tests {
 
     #[test]
     fn under_store_source_a_host_setting_still_reads_the_env_and_a_host_with_no_store_answers_nothing() {
-        let creds = Credentials::from_env(store_mode_env(&[(HOST_SETTING_VARS[0], "admin,owner")]));
+        let creds = booted(store_mode_env(&[(HOST_SETTING_VARS[0], "admin,owner")]));
         assert_eq!(creds.secret(HOST_SETTING_VARS[0]).unwrap().as_deref(), Some("admin,owner"));
         assert_eq!(creds.secret(SOURCE_VAR).unwrap().as_deref(), Some("store"));
         assert_eq!(creds.secret("STRIPE_KEY").unwrap(), None);
-        let preloaded = Credentials::from_env(store_mode_env(&[])).with_store(map(&[("STRIPE_KEY", "preloaded")]));
+        let preloaded = booted(store_mode_env(&[])).with_store(map(&[("STRIPE_KEY", "preloaded")]));
         assert_eq!(preloaded.secret("STRIPE_KEY").unwrap().as_deref(), Some("preloaded"));
     }
 
@@ -171,7 +199,7 @@ mod tests {
         let cases = vector["cases"].as_array().unwrap();
         assert!(cases.len() >= 8);
         for case in cases {
-            let creds = Credentials::from_env(text(&case["env"])).with_store(text(&case["store"]));
+            let creds = booted(text(&case["env"])).with_store(text(&case["store"]));
             assert_eq!(creds.secret(case["name"].as_str().unwrap()).unwrap().as_deref(), case["answer"].as_str(), "{}", case["case"]);
         }
     }
@@ -179,14 +207,14 @@ mod tests {
     #[test]
     fn control_any_other_source_value_keeps_the_store_then_env_order() {
         for source in ["", "env", "Store"] {
-            let creds = Credentials::from_env(map(&[(SOURCE_VAR, source), ("STRIPE_KEY", "env-key")]));
+            let creds = booted(map(&[(SOURCE_VAR, source), ("STRIPE_KEY", "env-key")]));
             assert_eq!(creds.secret("STRIPE_KEY").unwrap().as_deref(), Some("env-key"), "{source}");
         }
     }
 
     #[test]
     fn control_a_host_with_no_encrypted_store_reports_none_and_refuses_writes() {
-        let creds = Credentials::from_env(map(&[("STRIPE_KEY", "env-key")]));
+        let creds = booted(map(&[("STRIPE_KEY", "env-key")]));
         assert_eq!(creds.credential_store_list().unwrap(), None);
         assert!(creds.credential_store_write("stripe", "STRIPE_KEY", "x").is_err());
         assert_eq!(creds.secret("STRIPE_KEY").unwrap().as_deref(), Some("env-key"));
@@ -194,16 +222,25 @@ mod tests {
 
     #[test]
     fn store_wins_over_env() {
-        let creds = Credentials::from_env(map(&[("OPENAI_API_KEY", "env-key")]))
+        let creds = booted(map(&[("OPENAI_API_KEY", "env-key")]))
             .with_store(map(&[("OPENAI_API_KEY", "store-key")]));
-        assert_eq!(creds.get("OPENAI_API_KEY"), Some("store-key"));
+        assert_eq!(creds.get("OPENAI_API_KEY").as_deref(), Some("store-key"));
     }
 
     #[test]
-    fn control_env_answers_when_the_store_has_no_entry() {
-        let creds = Credentials::from_env(map(&[("OPENAI_API_KEY", "env-key")]))
-            .with_store(map(&[("OTHER", "x")]));
-        assert_eq!(creds.get("OPENAI_API_KEY"), Some("env-key"));
+    fn a_name_the_host_environment_holds_but_nothing_handed_in_is_never_returned() {
+        let creds = Credentials::from_env(map(&[("UNDECLARED_KEY", "env-key")]));
+        assert_eq!(creds.get("UNDECLARED_KEY"), None);
+        assert_eq!(creds.secret("UNDECLARED_KEY"), Ok(None));
+        assert_eq!(creds.credential_env_tails(&["UNDECLARED_KEY".to_string()]), Ok(crate::credential_admin::EnvTails::Held { tails: Vec::new() }));
+    }
+
+    #[test]
+    fn control_a_declared_name_handed_in_at_boot_is_returned() {
+        let creds = Credentials::default();
+        creds.hand_in(map(&[("DECLARED_KEY", "handed")]));
+        assert_eq!(creds.get("DECLARED_KEY").as_deref(), Some("handed"));
+        assert_eq!(creds.secret("DECLARED_KEY").unwrap().as_deref(), Some("handed"));
     }
 
     #[test]
@@ -212,7 +249,7 @@ mod tests {
         let store = encrypted(Arc::new(MemoryCredentialRows::default()));
         store.set_labeled("kernel", "SESSION", "refresh-SECRET", None, Some("ada@example.com")).unwrap();
         store.set("kernel", "PLAIN", "v", None).unwrap();
-        let creds = Credentials::from_env(map(&[("ENV_ONLY", "env-key")])).with_encrypted_store(store).unwrap();
+        let creds = booted(map(&[("ENV_ONLY", "env-key")])).with_encrypted_store(store).unwrap();
         assert_eq!(creds.label_of("SESSION", None), Ok(Some("ada@example.com".to_string())));
         assert_ne!(creds.label_of("SESSION", None), creds.secret_of("SESSION", None), "the label is never the secret");
         assert_eq!(creds.label_of("PLAIN", None), Ok(None));
@@ -223,7 +260,7 @@ mod tests {
 
     #[test]
     fn an_empty_store_entry_revokes_the_env_value() {
-        let creds = Credentials::from_env(map(&[("OPENAI_API_KEY", "env-key")]))
+        let creds = booted(map(&[("OPENAI_API_KEY", "env-key")]))
             .with_store(map(&[("OPENAI_API_KEY", "")]));
         assert_eq!(creds.get("OPENAI_API_KEY"), None);
     }
@@ -235,7 +272,7 @@ mod tests {
 
     #[test]
     fn native_host_keeps_derived_tokens_until_expiry() {
-        let creds = Credentials::from_env(map(&[("KEY", "original")]));
+        let creds = booted(map(&[("KEY", "original")]));
         creds.store_secret("KEY", "token", 60_000).unwrap();
         assert_eq!(creds.secret("KEY").unwrap().as_deref(), Some("token"));
         creds.store_secret("KEY", "expired", 0).unwrap();
@@ -245,7 +282,7 @@ mod tests {
 
     #[test]
     fn user_credentials_are_isolated_per_principal_and_never_fall_back_to_the_app_value() {
-        let creds = Credentials::from_env(map(&[("KEY", "app-value")]));
+        let creds = booted(map(&[("KEY", "app-value")]));
         creds
             .persist_secret_of("KEY", "alice-value", Some("alice"))
             .unwrap();
@@ -299,7 +336,7 @@ mod tests {
 
     #[test]
     fn debug_never_exposes_credential_values() {
-        let creds = Credentials::from_env(map(&[("KEY", "env-secret")]))
+        let creds = booted(map(&[("KEY", "env-secret")]))
             .with_store(map(&[("KEY", "stored-secret")]));
         creds
             .store_secret("TOKEN", "minted-secret", 60_000)
@@ -312,7 +349,7 @@ mod tests {
 
     #[test]
     fn native_token_cache_follows_credential_authority() {
-        let first = Credentials::from_env(map(&[("KEY", "first-original")]));
+        let first = booted(map(&[("KEY", "first-original")]));
         first.store_secret("KEY", "first-token", 60_000).unwrap();
         let shared = first.clone();
         assert_eq!(
@@ -377,7 +414,7 @@ impl SecretSource for Credentials {
         if self.store_source && !HOST_SETTING_VARS.contains(&name) {
             return Ok(self.store.get(name).filter(|value| !value.is_empty()).cloned());
         }
-        Ok(self.get(name).map(str::to_string))
+        Ok(self.get(name))
     }
 
     fn store_secret(&self, name: &str, value: &str, ttl_ms: u64) -> Result<(), String> {
@@ -505,9 +542,10 @@ impl SecretSource for Credentials {
     }
 
     fn credential_env_tails(&self, names: &[String]) -> Result<crate::credential_admin::EnvTails, String> {
+        let handed = self.handed.read().unwrap_or_else(PoisonError::into_inner);
         let tails = names
             .iter()
-            .filter_map(|name| self.env.get(name).filter(|value| !value.is_empty()).map(|value| crate::credential_admin::EnvTail::of(name, value)))
+            .filter_map(|name| handed.get(name).filter(|value| !value.is_empty()).map(|value| crate::credential_admin::EnvTail::of(name, value)))
             .collect();
         Ok(crate::credential_admin::EnvTails::Held { tails })
     }

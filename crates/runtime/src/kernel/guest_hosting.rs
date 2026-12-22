@@ -217,9 +217,9 @@ pub trait GuestHost: Send + Sync {
         }
     }
     /// The dispatches this guest's host ran on its own for a viewer since the last call (a completion that ran in a
-    /// viewer's session), each `{ clientId, orbitalName, request, response }` as the host's live stream carries it: a
-    /// split guest's viewer folds them as it folds a served app's host-run dispatches (EXEC-DIST-8).
-    fn take_host_dispatches(&self) -> Vec<Value> {
+    /// viewer's session), as its live stream holds them, unjudged: the guest kernel cuts each to the split guest's viewer
+    /// before it leaves (EXEC-DIST-8). `None` in an item's place: the reader fell behind.
+    fn take_host_dispatches(&self) -> Vec<Option<crate::effects::LiveBroadcastItem>> {
         Vec::new()
     }
     /// Hold this guest's completions from now on for a `.lolo` kernel to run (`program/open { kernel: "lolo" }`)

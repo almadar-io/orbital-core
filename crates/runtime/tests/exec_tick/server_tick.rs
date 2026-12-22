@@ -290,16 +290,73 @@ fn the_tick_pass_names_the_declaring_orbital() {
     assert!(names.iter().all(|(orbital, _, _)| *orbital == "Board"));
 }
 
+/// `Watcher` hears `MOVED` from `Mover`, and `TURNED` from either of `Left` and `Right`; `Loose` also declares `MOVED`.
+fn relay_server() -> EmbeddedServer {
+    let cell = |name: &str, emits: &str, listens: Json| {
+        json!({ "name": name, "linkedEntity": "Cell", "emits": [{ "event": emits }], "listens": listens,
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } })
+    };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                cell("Mover", "MOVED", json!([])),
+                cell("Loose", "MOVED", json!([])),
+                cell("Left", "TURNED", json!([])),
+                cell("Right", "TURNED", json!([])),
+                cell("Watcher", "SEEN", json!([
+                    { "event": "MOVED", "source": { "kind": "trait", "trait": "Mover" } },
+                    { "event": "TURNED", "source": { "kind": "any" } }
+                ])),
+            ]
+        }]
+    }))
+    .unwrap();
+    EmbeddedServer::new(schema).unwrap()
+}
+
+fn posted(target: &str, event: &str, source: &str) -> EventRequest {
+    EventRequest {
+        event: event.to_string(),
+        target_trait: Some(target.to_string()),
+        source_trait: Some(source.to_string()),
+        tick: Some("beat".to_string()),
+        ..Default::default()
+    }
+}
+
+fn relayed_from(server: &EmbeddedServer, request: EventRequest) -> Option<String> {
+    server.tick_pause();
+    let queued = server.relay_tick("Board", &request, 0);
+    let mut items = server.wake(1_000).relayed;
+    assert_eq!(items.len(), usize::from(queued));
+    items.pop().and_then(|item| item.source.r#trait)
+}
+
+#[test]
+fn a_relayed_post_takes_its_source_from_the_program_not_the_sender() {
+    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "MOVED", "Loose")).as_deref(), Some("Mover"));
+}
+
+#[test]
+fn a_post_of_an_emission_its_target_does_not_hear_is_not_relayed() {
+    assert_eq!(relayed_from(&relay_server(), posted("Loose", "MOVED", "Mover")), None);
+}
+
+#[test]
+fn among_several_declared_emitters_the_post_only_chooses_one_of_them() {
+    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", "Right")).as_deref(), Some("Right"));
+    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", "Mover")), None);
+}
+
 #[test]
 fn the_server_relays_tick_stamped_dispatches_coalesced() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = relay_server();
     let stamped = |x: f64| EventRequest {
-        event: "MOVED".to_string(),
         payload: Some(Value::Number(x)),
         client_id: Some("tab-1".to_string()),
-        tick: Some("beat".to_string()),
-        source_trait: Some("Scoped".to_string()),
-        ..Default::default()
+        ..posted("Watcher", "MOVED", "Mover")
     };
     assert!(server.relay_tick("Board", &stamped(1.0), 1_000));
     assert!(server.relay_tick("Board", &stamped(2.0), 1_010));
@@ -318,10 +375,10 @@ fn the_server_relays_tick_stamped_dispatches_coalesced() {
 // host keeps no relay timer.
 #[test]
 fn the_next_wake_names_the_relay_windows_close() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let server = relay_server();
     server.tick_pause();
     assert_eq!(server.next_wake_in_ms(1_000), None, "a paused clock with no window open names no wake");
-    let stamped = EventRequest { event: "MOVED".to_string(), tick: Some("beat".to_string()), ..Default::default() };
+    let stamped = posted("Watcher", "MOVED", "Mover");
     assert!(server.relay_tick("Board", &stamped, 1_000));
     assert_eq!(server.next_wake_in_ms(1_030), Some(20));
     let woke = server.wake(1_050);

@@ -168,7 +168,8 @@ fn served_clocked(clock: Option<orbital_core_runtime::config::DispatchClock>) ->
 
 fn served_program(schema: OrbitalSchema, clock: Option<orbital_core_runtime::config::DispatchClock>) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let config = orbital_core_runtime::config::KernelConfig { clock, ..Default::default() };
+    let mut config = orbital_core_runtime::config::KernelConfig::default();
+    config.clock = clock;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());

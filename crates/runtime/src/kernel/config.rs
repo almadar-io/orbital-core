@@ -49,7 +49,7 @@ pub struct KernelConfig {
 
     /// The evaluation steps one unit (a trait's step, a render, a repaint pass) may take before it fails: a serving
     /// host sets [`SERVED_STEP_BUDGET`]; every other run keeps the default, [`COMMAND_LINE_STEP_BUDGET`].
-    pub step_budget: u64,
+    pub(crate) step_budget: u64,
 
     /// What registration does with the program check at load (EXEC-LOAD-3); [`LoadCheck::Enforce`] by default.
     pub load_check: LoadCheck,
@@ -163,11 +163,27 @@ impl KernelConfig {
         }
     }
 
+    /// The unit budget this kernel runs under.
+    pub fn step_budget(&self) -> u64 {
+        self.step_budget
+    }
+
     /// Create a config for the given environment.
     pub fn for_environment(environment: RuntimeEnvironment) -> Self {
         Self {
             environment,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_role_yields_its_declared_budget() {
+        assert_eq!(KernelConfig::for_role(KernelRole::Served).step_budget(), SERVED_STEP_BUDGET);
+        assert_eq!(KernelConfig::for_role(KernelRole::CommandLine).step_budget(), COMMAND_LINE_STEP_BUDGET);
     }
 }

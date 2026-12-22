@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod here;
 mod host_drive;
-pub(crate) use host_drive::{drive, refuse_in_turn, Driven, OnAsk};
+pub(crate) use host_drive::{drain_if_outside_turn, drain_posted, drive, outcome, refuse_in_turn, Driven, OnAsk};
 pub(crate) mod host_wait;
 pub(crate) mod pick;
 pub(crate) mod serve;

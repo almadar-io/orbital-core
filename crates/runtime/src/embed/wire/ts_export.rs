@@ -150,6 +150,9 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<GuardOutcomeWire>();
     collect.visit::<EvalTracedWire>();
     collect.visit::<TraceEffectsWire>();
+    collect.visit::<orbital_core_base::form::FormRulesWire>();
+    collect.visit::<orbital_core_base::form::FormValuesWire>();
+    collect.visit::<orbital_core_base::form::FormOutcomesWire>();
     collect.visit::<crate::embed::eval_wire::row_actions::RowActionOutcomeWire>();
     collect.visit::<orbital_core_base::viewer::Viewer>();
     collect.visit::<orbital_core_base::os_grants::OsGrants>();
@@ -1117,6 +1120,7 @@ const GUARDED: &[&str] = &[
     "GuardOutcomeWire",
     "EvalTracedWire",
     "RowActionOutcomeWire",
+    "FormOutcomesWire",
     "KvCheckWire",
     "KvEntryWire",
     "HostAskRouteWire",
@@ -1585,6 +1589,9 @@ fn every_wire_type_is_declared() {
         "EvalTracedWire",
         "EvalStepWire",
         "EvalStepKind",
+        "FormRulesWire",
+        "FormValuesWire",
+        "FormOutcomesWire",
         "KvEntryWire",
         "EventWire",
         "LoloToken",

@@ -177,12 +177,12 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: yes (type system).
-- **G-ORBITAL-CORE-434** [mechanical] — Dispatch, intake, render and store hot paths allocate per event and deep-clone immutable data (Rust Guidelines 18): held rows, outcomes, the GpuTable base and legs are cloned instead of shared; lookups build a key `String` per call (`client_origin.rs:83`); step_io Arcs are built eagerly; instant canonicalization walks twice; `quiet_now` is computed per session pass; `pattern_props` re-walks subtrees per level. Fix: `Arc` sharing, borrowed or nested-map keys, lazy step_io, one-pass canonicalization from the declared shape, one mutating strip pass; measured on `p_086_*`. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R066, R174). Open: (R066 remainder) with server legs, `ByTopology::of_legs` still deep-clones `DispatchLegs` and `ClientKernel::plan` clones legs (crates/runtime/src/client/client_kernel.rs); sharing needs an `Arc` in a serialized, TS-exported type (owner-decision). (R174) a store ask has no declared hashable identity, so `kept_answer`/`keep` in crates/runtime/src/kernel/store_park.rs scan the kept reads. Prevention rung: none (cost; held by the P-086 meter and bench gate).
+- **G-ORBITAL-CORE-434** [mechanical] — Dispatch, intake, render and store hot paths allocate per event and deep-clone immutable data (Rust Guidelines 18): held rows, outcomes, the GpuTable base and legs are cloned instead of shared; lookups build a key `String` per call (`client_origin.rs:83`); step_io Arcs are built eagerly; instant canonicalization walks twice; `quiet_now` is computed per session pass; `pattern_props` re-walks subtrees per level. Fix: `Arc` sharing, borrowed or nested-map keys, lazy step_io, one-pass canonicalization from the declared shape, one mutating strip pass; measured on `p_086_*`. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R066). Open: (R066 remainder) with server legs, `ByTopology::of_legs` still deep-clones `DispatchLegs` and `ClientKernel::plan` clones legs (crates/runtime/src/client/client_kernel.rs); sharing needs an `Arc` in a serialized, TS-exported type (owner-decision). Kept store reads (crates/runtime/src/kernel/store_park.rs) are indexed by a hash of borrowed fields; predicates are not hashed because `Value` has no `Hash`. Prevention rung: none (cost; held by the P-086 meter and bench gate).
   Severity: medium.
   Root cause: OK8.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-453** [mechanical] — Errors and missing values are read as empty or default in the runtime (EXEC-BOUND-2 "never reads broken state as empty"). Open occurrences (2026-12-22): (a) R036 `entity/relations` answers `display: ""` for an undeclared display (crates/eval/src/evaluator/operators/entity.rs:32; std atoms std-modal, std-board, std-form-advanced and std-event-log test for `""`; changing it changes an answer: owner-decision). (b) A declared locale with no catalog reads as no messages (crates/runtime/src/kernel/viewer_scope.rs:809, :825): a legal program, so it belongs to an `orb validate` warning. (c) A contained panic in a session end step is logged, but the step's rows and waiting entries are not cleaned up (crates/runtime/src/kernel/session_life.rs:319); `end()` has no failure route. The grepwall prevention rung below is not built. Prevention rung: (3) verifiers: a grepwall ban on unwrap_or_default/.ok()? over broken state in kernel crates.
+- **G-ORBITAL-CORE-453** [mechanical] — Errors and missing values are read as empty or default in the runtime (EXEC-BOUND-2 "never reads broken state as empty"). Open occurrences (2026-12-22): (a) R036 `entity/relations` answers `display: ""` for an undeclared display (crates/eval/src/evaluator/operators/entity.rs:32; std atoms std-modal, std-board, std-form-advanced and std-event-log test for `""`; changing it changes an answer: owner-decision). (b) A declared locale with no catalog reads as no messages (crates/runtime/src/kernel/viewer_scope.rs:809, :825): a legal program, so it belongs to an `orb validate` warning. (c) A row whose delete panics during a session end stays in the store, reported and not retried (crates/runtime/src/kernel/session_life.rs). Prevention rung: (3) verifiers: `no_new_broken_state_is_read_as_empty_in_the_kernel`.
   Severity: medium.
   Root cause: OK2.
   Evidence: finding.
@@ -192,7 +192,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-456** [mechanical] — Functions take many positional parameters or bare bool flags, with `#[allow(clippy::too_many_arguments)]` hiding it. Fix: parameter structs and enums (`StepSeed`, `RunSink`, `StatesMode`, `RunMode`, an enum for the `Some("")` sentinel) and drop the allows. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R160): crates/runtime/src/kernel/resumable/io_port_rows.rs:253 (left: some row asks branch on `!in_step()` and others on `at_hand()`; unifying changes behaviour). Prevention rung: (3) clippy too_many_arguments denied, no allow.
+- **G-ORBITAL-CORE-456** [mechanical] — The row asks in crates/runtime/src/kernel/resumable/io_port_rows.rs use two answerer predicates (`!in_step()` and `at_hand()`); unifying them changes behaviour and is being fixed (P-097 review finding R160). Prevention rung: none.
   Severity: low.
   Root cause: one-off.
   Evidence: finding.
@@ -655,6 +655,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Validate-preventable: no.
 
 - **G-ORBITAL-CORE-547** [owner-decision] — Field-level `@update` predicates are omitted by `directives_of` (`stores/entity_access.rs`), so `@held` in a field rule is never bound and a negated field rule admits the write. The full fix also newly admits members under positive field rules, which are refused today. Owner: orbital-core runtime. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a kernel test of a negated field rule naming `@held`.
+  - A `where:` or `@derived` that reads `@held` when no entity directive names that membership is evaluated unbound (same binding gap).
   Severity: high.
   Root cause: one-off.
   Evidence: finding.
@@ -744,7 +745,37 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-562`
+- **G-ORBITAL-CORE-562** [mechanical] — No test covers the panic containment of a hosted guest step's in-turn tail (owner 2026-12-22: the step stays committed and the host failure is reported). Owner: orbital-core runtime (`kernel/kernel_introspect.rs` `ended`, `finished`; `kernel/dispatch_run/entry.rs` `end_framed_run`). Reproduce: by reading, not run. Prevention rung: (3) verifiers: a kernel test of a panic in the tail.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-563** [mechanical] — The wait-cycle re-sweep does not reach a caller that waits in place on a host thread (`wait_holding`, not in `parked.turns`): if its callee parks after the message is queued, the cycle is not refused. Owner: orbital-core runtime (`kernel/owners/admission.rs`, `kernel/owners/mailbox.rs` `deposit`). Reproduce: by reading, not run. Proof test: a host thread holding a process calls a row that then parks on a frame whose driver keyed-dispatches back. Prevention rung: (3) verifiers: that case.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-564** [mechanical] — A keyed `program/dispatch` from a store driver to an input not addressed to a row lands in the program's mailbox whatever row its payload names, and no test covers it. Owner: orbital-core runtime (`kernel/dispatch_own.rs`, `kernel/owners/host_door.rs` `send_program_dispatch_in`). Reproduce: by reading, not run. Prevention rung: (3) verifiers: a test of a keyed driver dispatch to an unaddressed input.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-565** [owner-decision] — Under an unreadable membership the access probe (`access-check`) fails for any listed membership, while the matching write is judged when no rule it evaluates reads `@held`: the probe is stricter than the write (test `a_probe_fails_on_any_unreadable_membership_even_where_the_write_is_judged` pins it). Owner: orbital-core runtime (`kernel/host_effects.rs` `step_held_read_ctx`). Owner question: keep strict, or one narrowed judgment, which would let the probe answer `allowed` where a write touching a `where:` or field rule is unjudged. Reproduce: run that test. Prevention rung: (3) verifiers: that test.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-566** [mechanical] — Tests are missing for the unwaited-send marking: the host tick post (`embed/server.rs`) and the keyed guest leg `run_guest_later` (`host/native_host.rs`) are not observable from their test modules, and the hang test's failure before the fix was predicted, not run against the pre-fix kernel. Owner: orbital-core runtime tests. Reproduce: by reading. Prevention rung: none.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-567`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

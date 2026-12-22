@@ -405,7 +405,7 @@ fn emitted_names(response: &EventResponse) -> Vec<String> {
 
 fn viewed(server: &EmbeddedServer, event: &str, target: &str) -> (EventResponse, EventResponse) {
     let full = run(server, event, target);
-    let view = server.kernel().client_view(full.clone());
+    let view = server.kernel().client_view_for(full.clone(), None).unwrap();
     (full, view)
 }
 
@@ -434,7 +434,7 @@ fn control_a_client_listener_keeps_the_payload_fields_its_event_declares_though_
     let server = EmbeddedServer::new(from_json_value(&schema).unwrap()).unwrap();
     let mut full = run(&server, "GO", "Source");
     server.kernel().stamp_emitted_sources(&mut full);
-    let view = server.kernel().client_view(full);
+    let view = server.kernel().client_view_for(full, None).unwrap();
     let paint = view.emitted_events.iter().find(|e| e.event == "PAINT").expect("PAINT kept");
     let payload = serde_json::to_value(paint.payload.clone()).unwrap();
     assert_eq!(payload["reads"], json!("a-large-blob"), "a declared field is validated on delivery: {payload}");
@@ -538,7 +538,7 @@ fn a_server_fetch_mount_keeps_its_external_emit_for_a_client_listener() {
 
     let mut projected = full.clone();
     server.kernel().stamp_emitted_sources(&mut projected);
-    let projected = server.kernel().client_view(projected);
+    let projected = server.kernel().client_view_for(projected, None).unwrap();
     assert_eq!(emitted_names(&projected), ["TODOS_LOADED"], "{projected:?}");
 
     let client = EmbeddedKernel::new(schema, "todo-tab").unwrap();
@@ -719,7 +719,7 @@ fn browser_view_naming_no_client(stateful: bool) -> Json {
         ServerProgress::Done(response) => response,
         _ => panic!("GO asks the host nothing"),
     };
-    rows(&server.kernel().client_view(full))
+    rows(&server.kernel().client_view_for(full, None).unwrap())
 }
 
 #[test]
@@ -759,8 +759,39 @@ fn control_an_unversioned_delta_reaches_the_browser_whole() {
     if let Some(delta) = full.frames.as_mut() {
         delta.session = None;
     }
-    let view = server.kernel().client_view(full);
+    let view = server.kernel().client_view_for(full, None).unwrap();
     assert_eq!(rows(&view)["Holder"]["blob"], json!("a-large-held-value"), "a stateless host's browser carries the state back");
+}
+
+// A frame field holding rows is judged by the rows' own entity, not by the entity of the trait whose frame it is.
+fn shelf_frame() -> (Json, Json) {
+    let fields = json!([{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }]);
+    let listed = json!([{ "id": "1", "owner": "pub" }, { "id": "2", "owner": "bo" }]);
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Shelf", "persistence": "runtime", "read_policy": true, "fields": [
+                { "name": "id", "type": "string" },
+                { "name": "secrets", "type": "array", "items": { "type": "object", "record": "Secret" }, "default": listed }
+            ] },
+            "auxiliaryEntities": [{ "name": "Secret", "persistence": "runtime", "read_policy": ["=", "@entity.owner", "pub"], "fields": fields }],
+            "traits": [{ "name": "Holder", "linkedEntity": "Shelf", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "data-grid", "entity": "@entity.secrets" }]] }
+            ] } }]
+        }]
+    }))
+    .unwrap();
+    let server = EmbeddedServer::new(schema).unwrap();
+    let full = start(&server, mount_of("Holder"));
+    let view = server.kernel().client_view_for(full.clone(), None).unwrap();
+    (rows(&full), rows(&view))
+}
+
+#[test]
+fn a_frame_holding_a_list_of_rows_loses_the_rows_the_client_may_not_read() {
+    let (full, view) = shelf_frame();
+    assert_eq!(full["Holder"]["secrets"].as_array().map(Vec::len), Some(2), "{full}");
+    assert_eq!(view["Holder"]["secrets"], json!([{ "id": "1", "owner": "pub" }]), "{view}");
 }
 
 // EXEC-DIST-8 (G-CROSS-470): an emit kept for a client listener carries of its payload only the fields the browser's
@@ -795,7 +826,7 @@ fn painted_payload(whole: bool) -> (Json, Json) {
     let server = EmbeddedServer::new(payload_schema(whole)).unwrap();
     let mut full = run(&server, "GO", "Source");
     server.kernel().stamp_emitted_sources(&mut full);
-    let view = server.kernel().client_view(full.clone());
+    let view = server.kernel().client_view_for(full.clone(), None).unwrap();
     let payload = |response: &EventResponse| {
         let paint = response.emitted_events.iter().find(|e| e.event == "PAINT").expect("PAINT stays for the client listener");
         serde_json::to_value(paint.payload.clone()).unwrap()

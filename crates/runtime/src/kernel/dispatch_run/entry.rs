@@ -460,7 +460,7 @@ impl crate::kernel::Turn<'_> {
         let target = entity_id.map(|row| (trait_name, row));
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let (delivery, log) = (delivery.cloned(), log.cloned());
-        self.run_event_to(target, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
+        self.host_entry()?.event(target, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
     }
 
     /// A dispatch the program answers for and no viewer asked: an inbound hook's delivery. Its steps are program-session
@@ -481,7 +481,7 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let (trait_name, event_name) = (trait_name.to_string(), event_name.to_string());
-        self.run_event_to(None, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch_program(&trait_name, &event_name, payload))
+        self.host_entry()?.event(None, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch_program(&trait_name, &event_name, payload))
     }
 
     /// [`Self::dispatch_program`] as a resumable dispatch.
@@ -551,7 +551,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.map(str::to_string), event_name.to_string());
         let name = DispatchName::Each { event: event_name.clone() };
-        self.run_here(name, move |kernel| kernel.start_dispatch_each(&traits, entity_id.as_deref(), &event_name, payload, None, None))
+        self.host_entry()?.run(name, move |kernel| kernel.start_dispatch_each(&traits, entity_id.as_deref(), &event_name, payload, None, None))
     }
 
     /// [`Self::dispatch_each`] as a resumable dispatch.
@@ -634,7 +634,7 @@ impl crate::kernel::Turn<'_> {
             if !announced.is_empty() {
                 let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
                 let row = entity_id.map(str::to_string);
-                outcomes.extend(self.run_here(DispatchName::Announce { route: route.to_string() }, move |kernel| {
+                outcomes.extend(self.host_entry()?.run(DispatchName::Announce { route: route.to_string() }, move |kernel| {
                     kernel.start_dispatch_announce(announced, row.as_deref())
                 })?);
             }
@@ -645,7 +645,7 @@ impl crate::kernel::Turn<'_> {
             Some(route) => DispatchName::Mount { route: route.to_string() },
             None => DispatchName::Seeds,
         };
-        outcomes.extend(self.run_here(name, move |kernel| {
+        outcomes.extend(self.host_entry()?.run(name, move |kernel| {
             kernel.admit_entry()?;
             kernel.drive_entry(RuntimeKernel::continuation_of(kernel.run_of_mount(&seeds, &HashSet::new(), row.as_deref(), payload)?))
         })?);
@@ -679,7 +679,7 @@ impl crate::kernel::Turn<'_> {
             return Ok(None);
         };
         let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
-        Ok(Some((first, self.run_here(DispatchName::Announce { route: route.to_string() }, move |kernel| kernel.start_dispatch_announce(deliveries, None))?)))
+        Ok(Some((first, self.host_entry()?.run(DispatchName::Announce { route: route.to_string() }, move |kernel| kernel.start_dispatch_announce(deliveries, None))?)))
     }
 
     /// [`Self::dispatch_continuing`] as a resumable dispatch: it runs until it needs I/O it has no
@@ -1044,11 +1044,6 @@ impl crate::kernel::Turn<'_> {
             }
             done => Ok(done),
         }
-    }
-
-    /// The one wait a drive makes, for a host's thread outside any turn (EXEC-CONC-9a).
-    pub(in crate::kernel) fn wait_as_host(&self, waits: &[crate::kernel::owners::ChildWait]) -> Result<(), KernelError> {
-        crate::kernel::scheduler::host_wait::wait_for_a_child(&self.kernel().owners, waits)
     }
 
     /// A dispatch that gives up its wait on a store call never reads the driver's answer: the ask's frame ends here as an

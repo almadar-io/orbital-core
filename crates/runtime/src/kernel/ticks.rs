@@ -114,7 +114,7 @@ impl RuntimeKernel {
     /// Whether a `[background]` tick waits on a state its trait is in, read by the program's own message.
     pub(crate) fn awaits_background_tick(&self) -> Result<bool, KernelError> {
         let program = self.program_turn();
-        program.contain_dispatch(|| program.run_entry(DispatchName::Kernel(KernelEntry::BackgroundTickRead), |turn| Ok(!turn.pending_background_ticks().is_empty())))
+        program.contain_dispatch(|| program.host_entry()?.value(DispatchName::Kernel(KernelEntry::BackgroundTickRead), |turn| Ok(!turn.pending_background_ticks().is_empty())))
     }
 }
 
@@ -187,7 +187,7 @@ impl crate::kernel::Turn<'_> {
         self.contain_dispatch(move || {
             let (trait_name, entity_id, tick_name) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string());
             let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
-            self.run_entry(name, move |kernel| kernel.process_tick_in_turn(&trait_name, entity_id.as_deref(), &tick_name))
+            self.host_entry()?.value(name, move |kernel| kernel.process_tick_in_turn(&trait_name, entity_id.as_deref(), &tick_name))
         })
     }
 
@@ -479,7 +479,7 @@ impl crate::kernel::Turn<'_> {
         let mut dispatched =
             self.dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)?;
         if dispatched.outcome.executed {
-            dispatched.rerenders = self.run_entry(DispatchName::Kernel(KernelEntry::Rerender), |kernel| Ok(kernel.rerender_stale()))?;
+            dispatched.rerenders = self.host_entry()?.value(DispatchName::Kernel(KernelEntry::Rerender), |kernel| Ok(kernel.rerender_stale()))?;
         }
         Ok(dispatched)
         })
@@ -510,7 +510,7 @@ impl crate::kernel::Turn<'_> {
         self.contain_dispatch(move || {
             let (trait_name, tick_name) = (trait_name.to_string(), tick_name.to_string());
             let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
-            self.run_here_to(None, name, move |kernel| kernel.start_dispatch_tick(&trait_name, None, &tick_name))
+            self.host_entry()?.run_to(None, name, move |kernel| kernel.start_dispatch_tick(&trait_name, None, &tick_name))
         })
     }
 
@@ -536,7 +536,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<TickDispatch, KernelError> {
         let (trait_name, entity_id, tick_name, client_id) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string));
         let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
-        self.run_entry(name, move |kernel| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
+        self.host_entry()?.value(name, move |kernel| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
     }
 
     fn dispatch_tick_own_in_turn(
@@ -671,18 +671,18 @@ impl crate::kernel::Turn<'_> {
             });
             let (begin, event, payload) = (Arc::clone(names), emitted.clone(), ep.clone());
             let name = DispatchName::Tick { trait_name: names.trait_name.clone(), tick: names.tick_name.clone() };
-            let (begun, event, payload) = self.run_entry(name, move |kernel| {
+            let (begun, event, payload) = self.host_entry()?.value(name, move |kernel| {
                 let begun = kernel.begin_tick_emit(&begin.trait_name, begin.entity_id.as_deref(), &begin.tick_name, &begin.new_state, &event, &payload)?;
                 Ok((begun, event, payload))
             })?;
             let TickEmitBegun { queue, mode, seed_row } = begun;
             let row = Arc::clone(names);
             let name = DispatchName::Tick { trait_name: names.trait_name.clone(), tick: names.tick_name.clone() };
-            let outcomes = self.run_here(name, move |kernel| kernel.start_dispatch_announce(queue, row.entity_id.as_deref()))?;
+            let outcomes = self.host_entry()?.run(name, move |kernel| kernel.start_dispatch_announce(queue, row.entity_id.as_deref()))?;
             let finish = Arc::clone(names);
             let own = ProcessEventResult { effect_results: vec![er.clone()], ..outcome.clone() };
             let name = DispatchName::Tick { trait_name: names.trait_name.clone(), tick: names.tick_name.clone() };
-            let (dispatch, event, payload) = self.run_entry(name, move |kernel| {
+            let (dispatch, event, payload) = self.host_entry()?.value(name, move |kernel| {
                 let _stamp = kernel.begin_dispatch();
                 let response = kernel.response_for(&outcomes, &finish.trait_name, &event);
                 // The tick's own emit is a step the browser ran: a server listener of it is posted (EXEC-DIST-1, P-071).

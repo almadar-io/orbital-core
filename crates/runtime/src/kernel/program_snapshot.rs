@@ -10,6 +10,8 @@ use orbital_core_base::ir::types::DeclaredShape;
 pub(crate) type ProgramSlot = Arc<RwLock<Arc<ProgramSnapshot>>>;
 
 type SealedEmitFields = HashMap<String, HashMap<String, Vec<(String, String)>>>;
+type RowEmitSites = HashMap<String, HashMap<String, Vec<super::row_gate::RowSite>>>;
+type RowFrameSites = HashMap<String, Vec<super::row_gate::RowSite>>;
 type PayloadShapes = HashMap<String, HashMap<usize, (orbital_core_base::schema::types::PayloadField, crate::payload_validation::FieldShape)>>;
 
 /// Every table the registration of the program builds, and the caches derived from them (dropped with the snapshot).
@@ -48,6 +50,10 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) embed_index: Arc<EmbedIndex>,
     /// Per emitting trait and event, the payload fields its contract declares sealed, with the sealed type's name.
     pub(crate) sealed_emit_fields: Arc<SealedEmitFields>,
+    /// Per emitting trait and event, where the payload its contract declares holds rows.
+    pub(crate) row_emit_sites: Arc<RowEmitSites>,
+    /// Per trait, where its linked entity's frame fields hold rows.
+    pub(crate) row_frame_sites: Arc<RowFrameSites>,
     /// The listens of the orbitals a client program leaves out (EXEC-DIST-2).
     pub(crate) server_listens: Arc<Vec<ServerListen>>,
     /// The operator sites the registered programs carry (`_metadata.operatorSites`), additive across registrations: what
@@ -142,6 +148,8 @@ impl ProgramSnapshot {
             identity_fields: Arc::clone(&self.identity_fields),
             embed_index: Arc::clone(&self.embed_index),
             sealed_emit_fields: Arc::clone(&self.sealed_emit_fields),
+            row_emit_sites: Arc::clone(&self.row_emit_sites),
+            row_frame_sites: Arc::clone(&self.row_frame_sites),
             server_listens: Arc::clone(&self.server_listens),
             operator_sites: Arc::clone(&self.operator_sites),
             listeners: Arc::clone(&self.listeners),
@@ -386,5 +394,103 @@ impl RuntimeKernel {
         next.keeps_roster = next.schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some());
         *self.registry.program.write() = Arc::new(next);
         self.program_memo.forget_plans();
+    }
+}
+
+#[cfg(test)]
+mod next_copy_tests {
+    use super::*;
+
+    #[test]
+    fn the_next_draft_keeps_every_table_of_the_snapshot() {
+        let held = ProgramSnapshot {
+            kernel_grants: true,
+            keeps_roster: true,
+            nav_pages: NavPages(Value::array(vec![Value::Null])),
+            dispatch_kernel: Some(Arc::new(Default::default())),
+            ..ProgramSnapshot::default()
+        };
+        let ProgramSnapshot {
+            schemas,
+            trait_homes,
+            endpoint_traits,
+            boot_traits,
+            server_endpoint_traits,
+            endpoint_mounted_traits,
+            trait_definitions,
+            embedded_trait_refs,
+            callsite_readers,
+            entity_definitions,
+            fold_definitions,
+            entity_defaults,
+            entity_policies,
+            identity_fields,
+            embed_index,
+            sealed_emit_fields,
+            row_emit_sites,
+            row_frame_sites,
+            server_listens,
+            operator_sites,
+            listeners,
+            lazy_pending,
+            egress,
+            os_grants,
+            kernel_grants,
+            keeps_roster,
+            locales,
+            catalogs,
+            theme_presets,
+            nav_pages,
+            capture_children,
+            placement,
+            dispatch_kernel,
+            // Caches: a draft starts with none.
+            program_values: _,
+            row_shapes: _,
+            payload_shapes: _,
+            whole_rows: _,
+            field_stamps: _,
+            browser_reads: _,
+            config_defaults: _,
+            inputs_reflection: _,
+            page_placement: _,
+            server_listen_index: _,
+            emit_sources: _,
+            route_pages: _,
+        } = held.next();
+
+        assert!(Arc::ptr_eq(&schemas, &held.schemas));
+        assert!(Arc::ptr_eq(&trait_homes, &held.trait_homes));
+        assert!(Arc::ptr_eq(&endpoint_traits, &held.endpoint_traits));
+        assert!(Arc::ptr_eq(&boot_traits, &held.boot_traits));
+        assert!(Arc::ptr_eq(&server_endpoint_traits, &held.server_endpoint_traits));
+        assert!(Arc::ptr_eq(&endpoint_mounted_traits, &held.endpoint_mounted_traits));
+        assert!(Arc::ptr_eq(&trait_definitions, &held.trait_definitions));
+        assert!(Arc::ptr_eq(&embedded_trait_refs, &held.embedded_trait_refs));
+        assert!(Arc::ptr_eq(&callsite_readers, &held.callsite_readers));
+        assert!(Arc::ptr_eq(&entity_definitions, &held.entity_definitions));
+        assert!(Arc::ptr_eq(&fold_definitions, &held.fold_definitions));
+        assert!(Arc::ptr_eq(&entity_defaults, &held.entity_defaults));
+        assert!(Arc::ptr_eq(&entity_policies, &held.entity_policies));
+        assert!(Arc::ptr_eq(&identity_fields, &held.identity_fields));
+        assert!(Arc::ptr_eq(&embed_index, &held.embed_index));
+        assert!(Arc::ptr_eq(&sealed_emit_fields, &held.sealed_emit_fields));
+        assert!(Arc::ptr_eq(&row_emit_sites, &held.row_emit_sites));
+        assert!(Arc::ptr_eq(&row_frame_sites, &held.row_frame_sites));
+        assert!(Arc::ptr_eq(&server_listens, &held.server_listens));
+        assert!(Arc::ptr_eq(&operator_sites, &held.operator_sites));
+        assert!(Arc::ptr_eq(&listeners, &held.listeners));
+        assert!(Arc::ptr_eq(&lazy_pending, &held.lazy_pending));
+        assert!(Arc::ptr_eq(&egress, &held.egress));
+        assert!(Arc::ptr_eq(&os_grants, &held.os_grants));
+        assert_eq!(kernel_grants, held.kernel_grants);
+        assert_eq!(keeps_roster, held.keeps_roster);
+        assert!(Arc::ptr_eq(&locales, &held.locales));
+        assert!(Arc::ptr_eq(&catalogs, &held.catalogs));
+        assert!(Arc::ptr_eq(&theme_presets, &held.theme_presets));
+        assert_eq!(nav_pages.0, held.nav_pages.0);
+        assert!(Arc::ptr_eq(&capture_children, &held.capture_children));
+        assert!(Arc::ptr_eq(&placement, &held.placement));
+        assert!(matches!((&dispatch_kernel, &held.dispatch_kernel), (Some(copy), Some(held)) if Arc::ptr_eq(copy, held)));
     }
 }

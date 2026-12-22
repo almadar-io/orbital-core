@@ -493,7 +493,7 @@ fn recv(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let id = arg_i64(args, 0, op)?;
     let want = count_arg(args, 1, op)?.min(MAX_RECV);
     let turn = host.handles.net.reads.ticket(id);
-    turn.wait();
+    turn.block_for_turn();
     recv_from(&host.handles.net, id, stream_of(&host.handles.net.socks, id, op)?, want).0
 }
 
@@ -627,7 +627,7 @@ fn recvfrom(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     let id = arg_i64(args, 0, op)?;
     let want = count_arg(args, 1, op)?.min(MAX_RECV).min(MAX_DATAGRAM);
     let turn = host.handles.net.reads.ticket(id);
-    turn.wait();
+    turn.block_for_turn();
     recvfrom_from(&host.handles.net, id, datagram_of(&host.handles.net.socks, id, op)?, want).0
 }
 

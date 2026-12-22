@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::resumable::{CompletionKind, CompletionOutcome, CompletionPayload};
+use orbital_core_base::bus_event::RowTag;
 use orbital_core_base::ir::expr::{OirBinding, OirBindingRootRef};
 
 /// The consecutive top-level plain `persist` effects of `effects` from `start`: a write run. Effects nested in
@@ -318,8 +319,11 @@ pub(super) fn persist_completion_emit(
         EffectOutcome::NoOp(_) | EffectOutcome::Delegated(_) | EffectOutcome::HostAsked => return None,
     };
     let envelope = EffectResult::executed(Effect::Emit { event, payload });
-    Some(match result.outcome {
-        EffectOutcome::Executed => envelope.as_persist_success(matches!(effect, Effect::Persist { before: true, .. })),
+    Some(match (&result.outcome, effect) {
+        (EffectOutcome::Executed, Effect::Persist { entity_type, before, .. }) => {
+            envelope.as_persist_success(RowTag::Entity(entity_type.clone()), *before)
+        }
+        (EffectOutcome::Executed, Effect::PersistBatch { .. }) => envelope.as_persist_success(RowTag::Batch, false),
         _ => envelope,
     })
 }
@@ -410,6 +414,23 @@ mod absent_not_null_tests {
             &emitted(persist_completion_emit(&routes(), &delete, &done, &ctx)),
             "persist delete without id",
         );
+    }
+
+    #[test]
+    fn a_persist_success_names_the_rows_it_carries_and_a_failure_does_not() {
+        let ctx = BindingContext::new();
+        let batch = Effect::PersistBatch { ops: Value::array(Vec::new()), emit: Some(routes()), targets: None };
+        for (effect, rows) in [
+            (persist(PersistOperation::Create, None), RowTag::Entity("Task".into())),
+            (batch, RowTag::Batch),
+        ] {
+            let done = EffectResult::executed(effect.clone());
+            let success = persist_completion_emit(&routes(), &effect, &done, &ctx).expect("a completion");
+            assert_eq!((success.persist_success, success.rows), (true, Some(rows)));
+            let failed = EffectResult::failed(effect.clone(), "boom");
+            let failure = persist_completion_emit(&routes(), &effect, &failed, &ctx).expect("a completion");
+            assert_eq!((failure.persist_success, failure.rows), (false, None));
+        }
     }
 
     #[test]

@@ -154,6 +154,8 @@ pub mod viewer;
 pub mod sealed;
 #[path = "contract/validation_report.rs"]
 pub mod validation_report;
+#[path = "contract/form.rs"]
+pub mod form;
 #[path = "contract/dispatch_mode.rs"]
 pub mod dispatch_mode;
 #[path = "contract/client_origin.rs"]

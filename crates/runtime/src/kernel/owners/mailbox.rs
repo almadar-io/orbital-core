@@ -674,7 +674,10 @@ impl OwnerPool {
         match self.deposit(&id, OwnerMessage::Dispatch(message), how) {
             Ok(true) => self.start(id),
             Ok(false) => {}
-            Err((message, why)) => self.turn_away(&id, message, why),
+            Err(turned) => {
+                let (message, why) = *turned;
+                self.turn_away(&id, message, why);
+            }
         }
         waiting
     }
@@ -709,7 +712,8 @@ impl OwnerPool {
                 }
                 Ok(())
             }
-            Err((message, why)) => {
+            Err(turned) => {
+                let (message, why) = *turned;
                 self.turn_away(&id, message, why);
                 Err(why)
             }
@@ -743,7 +747,7 @@ impl OwnerPool {
     /// Put `message` in `id`'s mailbox as `how` says; answers whether the mailbox needs starting on a run queue, or the
     /// message back when it closes a wait cycle or the full mailbox refuses it. Judged and put under one lock, what the waits
     /// rest on walked off it: a park that starts waiting sees the message or refuses it here.
-    pub(super) fn deposit(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, how: Deposit) -> Result<bool, (OwnerMessage, Turned)> {
+    pub(super) fn deposit(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, how: Deposit) -> Result<bool, Box<(OwnerMessage, Turned)>> {
         let mut behind = super::admission::Behind::default();
         let mut message = message;
         loop {
@@ -752,9 +756,9 @@ impl OwnerPool {
                     return Err((message, from));
                 }
                 Ok(if self.closes_cycle(proc, &message, behind.of(proc)) {
-                    Err((message, Turned::Cycle))
+                    Err(Box::new((message, Turned::Cycle)))
                 } else if matches!(how, Deposit::Bounded) && proc.queue.len() >= MAILBOX_BOUND {
-                    Err((message, Turned::Full))
+                    Err(Box::new((message, Turned::Full)))
                 } else {
                     Ok(self.put_in(proc, message, how))
                 })

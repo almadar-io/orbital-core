@@ -34,7 +34,11 @@ fn outside(field: &str) -> serde_json::Value {
 }
 
 fn schema_creating_under(create_policy: serde_json::Value) -> OrbitalSchema {
-    let message = json!({
+    schema_with(create_policy, |_| {})
+}
+
+fn schema_with(create_policy: serde_json::Value, edit: impl FnOnce(&mut serde_json::Value)) -> OrbitalSchema {
+    let mut message = json!({
         "name": "ChatMessage", "persistence": "persistent", "collection": "chatmessages",
         "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                    { "name": "sender", "type": "string" }, { "name": "body", "type": "string" }],
@@ -42,6 +46,7 @@ fn schema_creating_under(create_policy: serde_json::Value) -> OrbitalSchema {
         "create_policy": create_policy,
         "update_policy": held()
     });
+    edit(&mut message);
     let member = json!({
         "name": "ChannelMember", "persistence": "persistent", "collection": "channelmembers",
         "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
@@ -72,7 +77,9 @@ fn schema_creating_under(create_policy: serde_json::Value) -> OrbitalSchema {
                     { "from": "idle", "to": "idle", "event": "READ_BARE", "effects": [["persist", "read", "ChatMessage", "a"], ["fetch", "Note", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "READ_PAIR_BARE", "effects": [["persist", "read", "ChatMessage", "a"], ["persist", "read", "ChatMessage", "b"], ["fetch", "Note", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "CHECK", "effects": [["access-check", { "entity": "ChatMessage", "action": "create", "row": "@payload.data", "identity": { "id": "ann" } }, route.clone()]] },
-                    { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "ChatMessage", "@payload.data", route]] }
+                    { "from": "idle", "to": "idle", "event": "EDIT", "effects": [["persist", "update", "ChatMessage", "@payload.data", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "DROP", "effects": [["persist", "delete", "ChatMessage", "@payload.id", { "where": ["fn", "row", ["array/includes", "@held.ChannelMember.channel", "@row.channel"]] }]] },
+                    { "from": "idle", "to": "idle", "event": "ADD","effects": [["persist", "create", "ChatMessage", "@payload.data", route]] }
                 ] } }],
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Chat" }] }]
         }]
@@ -322,6 +329,13 @@ fn control_g_cross_1300_a_membership_read_that_fails_still_refuses() {
     // A membership read that fails is a read that cannot be judged: the fetch fails, it never answers an empty list.
     let fetch = results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(matches!(fetch.outcome, EffectOutcome::Failed) && fetch.unevaluated && fetch.return_value.is_none(), "{fetch:?}");
+    assert_fixed_membership_failure(fetch);
+}
+
+/// The program is told which read failed, never what the store said.
+fn assert_fixed_membership_failure(result: &EffectResult) {
+    let error = result.error.as_deref().unwrap_or_default();
+    assert!(error.contains("`ChannelMember`") && error.contains("the membership read failed") && !error.contains("the store is down"), "{result:?}");
 }
 
 fn create_outside(memberships_fail: bool, channel: &str) -> (EffectResult, bool) {
@@ -337,6 +351,7 @@ fn a_create_under_a_negated_held_rule_is_refused_when_the_memberships_cannot_be_
     let (refused, landed) = create_outside(true, "c1");
     assert!(matches!(refused.outcome, EffectOutcome::Failed) && !landed, "{refused:?}");
     assert!(refused.unevaluated && refused.code.is_none(), "a fault is not a denial: {refused:?}");
+    assert_fixed_membership_failure(&refused);
 }
 
 #[test]
@@ -418,6 +433,7 @@ fn a_probe_fails_on_any_unreadable_membership_even_where_the_write_is_judged() {
     let (write, probe) = write_and_probe(schema_creating_under(json!(["or", own(), held()])), true, Some("ann"));
     assert!(matches!(write.outcome, EffectOutcome::Failed) && write.unevaluated, "{write:?}");
     assert!(failed_probe(&probe), "{probe:?}");
+    assert_fixed_membership_failure(&probe);
     let (write, probe) = write_and_probe(program_created_schema(), true, None);
     assert!(matches!(write.outcome, EffectOutcome::Executed), "the program's create asks no `@create`: {write:?}");
     assert!(failed_probe(&probe), "{probe:?}");
@@ -430,4 +446,80 @@ fn control_a_probe_answers_and_the_write_lands_when_the_memberships_read() {
         assert!(matches!(write.outcome, EffectOutcome::Executed), "{write:?}");
         assert_eq!(probe.return_value, Some(v(json!({ "allowed": true }))), "{probe:?}");
     }
+}
+
+/// `ChatMessage` whose entity `@update` never reads `@held`, its `body` under `rule` when there is one.
+fn body_ruled_schema(rule: Option<serde_json::Value>) -> OrbitalSchema {
+    schema_with(own(), |message| {
+        message["update_policy"] = json!(true);
+        if let Some(rule) = rule {
+            message["fields"][3]["update"] = json!({ "policy": rule });
+        }
+    })
+}
+
+fn edit_body(rule: serde_json::Value, session: &str) -> (EffectResult, bool) {
+    let data = json!({ "data": { "id": "a", "body": "edited" } });
+    let (_, results, host) = waiting_host_over(body_ruled_schema(Some(rule)), true, false, Some(session), "EDIT", data);
+    let persist = results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported");
+    let edited = host.find("chatmessages", "a").unwrap().unwrap().get_path("body").as_deref().and_then(Value::as_str) == Some("edited");
+    (persist, edited)
+}
+
+#[test]
+fn a_negated_field_rule_reads_the_memberships_no_entity_directive_names() {
+    let (refused, edited) = edit_body(outside("@held.ChannelMember.channel"), "ann");
+    assert!(refused.code == Some(ServerEffectCode::Denied) && !edited, "{refused:?}");
+    let (admitted, edited) = edit_body(outside("@held.ChannelMember.channel"), "cy");
+    assert!(matches!(admitted.outcome, EffectOutcome::Executed) && edited, "control: {admitted:?}");
+}
+
+#[test]
+fn a_positive_field_rule_admits_a_member_and_refuses_a_non_member() {
+    let (admitted, edited) = edit_body(held(), "ann");
+    assert!(matches!(admitted.outcome, EffectOutcome::Executed) && edited, "{admitted:?}");
+    let (refused, edited) = edit_body(held(), "cy");
+    assert!(refused.code == Some(ServerEffectCode::Denied) && !edited, "{refused:?}");
+}
+
+#[test]
+fn a_where_guard_reads_the_memberships_no_entity_directive_names() {
+    let drop_as = |session: &str| {
+        let schema = schema_with(own(), |message| message["delete_policy"] = json!(true));
+        let (_, results, host) = waiting_host_over(schema, true, false, Some(session), "DROP", json!({ "id": "a" }));
+        let persist = results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported");
+        (persist, host.find("chatmessages", "a").unwrap().is_none())
+    };
+    let (dropped, gone) = drop_as("ann");
+    assert!(matches!(dropped.outcome, EffectOutcome::Executed) && gone, "{dropped:?}");
+    let (refused, gone) = drop_as("cy");
+    assert!(matches!(refused.outcome, EffectOutcome::Failed) && !gone, "control: {refused:?}");
+}
+
+#[test]
+fn a_derived_field_reads_the_memberships_no_entity_directive_names() {
+    let add_as = |session: &str| {
+        let schema = schema_with(json!(true), |message| {
+            message["fields"].as_array_mut().unwrap().push(json!({ "name": "joined", "type": "boolean", "derived": held() }));
+        });
+        let data = json!({ "data": { "id": "n1", "channel": "c1", "sender": session, "body": "new" } });
+        let (_, results, host) = waiting_host_over(schema, true, false, Some(session), "ADD", data);
+        let persist = results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported");
+        assert!(matches!(persist.outcome, EffectOutcome::Executed), "{persist:?}");
+        let row = host.find("chatmessages", "n1").unwrap().unwrap();
+        row.get_path("joined").map(|joined| joined.into_owned())
+    };
+    assert_eq!(add_as("ann"), Some(Value::Bool(true)));
+    assert_eq!(add_as("cy"), Some(Value::Bool(false)), "control");
+}
+
+#[test]
+fn control_an_entity_with_no_field_rules_reads_no_membership_for_an_update() {
+    let asked = |rule: Option<serde_json::Value>| {
+        let data = json!({ "data": { "id": "a", "body": "edited" } });
+        let (asked, ..) = waiting_host_over(body_ruled_schema(rule), true, false, Some("ann"), "EDIT", data);
+        asked.iter().filter(|entity| *entity == "ChannelMember").count()
+    };
+    assert_eq!(asked(None), 0);
+    assert!(asked(Some(held())) > 0);
 }
