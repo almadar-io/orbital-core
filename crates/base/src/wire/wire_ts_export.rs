@@ -62,7 +62,7 @@ impl TS for Value {
 declared_by_hand!(
     ClientEffect,
     "ClientEffect",
-    "[\"render-ui\", string, JsonObject | null] | [\"navigate\", string] | [\"navigate\", string, { [key in string]: string } | null] | [\"navigate\", string, { [key in string]: string } | null, NavigateOptions] | [\"navigate-back\"] | [\"host-ask\", string, Array<JsonValue>] | [\"host-ask\", string, Array<JsonValue>, HostAskCompletion]",
+    "[\"render-ui\", string, JsonObject | string | null] | [\"navigate\", string] | [\"navigate\", string, { [key in string]: string } | null] | [\"navigate\", string, { [key in string]: string } | null, NavigateOptions] | [\"navigate-back\"] | [\"host-ask\", string, Array<JsonValue>] | [\"host-ask\", string, Array<JsonValue>, HostAskCompletion]",
     [NavigateOptions, HostAskCompletion]
 );
 declared_by_hand!(

@@ -1372,6 +1372,27 @@ fn committed_path() -> PathBuf {
         .join("../orbital-shell-typescript/core/src/generated/kernel-wire.ts")
 }
 
+/// G-CROSS-1297: a `render-ui` draws a pattern, one embedded trait (`@trait.X`), or clears its slot; the declaration names
+/// each content the kernel serializes.
+#[test]
+fn the_hand_declared_render_ui_names_every_content_the_kernel_serializes() {
+    use crate::effects::ClientEffect;
+    use orbital_core_base::value::{Value, ValueMap};
+    let decl = <ClientEffect as TS>::decl(&Config::default());
+    let tuple = decl.split('[').find(|tuple| tuple.starts_with("\"render-ui\"")).expect("a render-ui tuple").split(']').next().unwrap();
+    let contents: Vec<&str> = tuple.split(',').nth(2).expect("a content").split('|').map(str::trim).collect();
+    for config in [None, Some(Value::string("@trait.Child".to_string())), Some(Value::object(ValueMap::default()))] {
+        let wire = serde_json::to_value(ClientEffect::RenderUi { slot: "main".into(), config }).unwrap();
+        let named = match &wire[2] {
+            serde_json::Value::Null => "null",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Object(_) => "JsonObject",
+            other => panic!("a render-ui content is never {other}"),
+        };
+        assert!(contents.contains(&named), "{named} missing from {tuple}");
+    }
+}
+
 #[test]
 fn the_hand_declared_frame_op_names_every_op_the_kernel_serializes_at_its_length() {
     use crate::effects::frame_delta::FrameOp;
