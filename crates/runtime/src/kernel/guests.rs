@@ -1516,7 +1516,7 @@ fn guest_answer_unchecked(
     let moved: Vec<Value> = outcomes
         .iter()
         .zip(owners.iter())
-        .map(|((trait_name, result), (class, crossing))| {
+        .map(|((trait_name, result), step)| {
             let mut fields = vec![
                 ("trait", Value::string(trait_name.clone())),
                 (
@@ -1530,8 +1530,8 @@ fn guest_answer_unchecked(
                 ("from", Value::string(result.previous_state.clone())),
                 ("to", Value::string(result.new_state.clone())),
                 ("fired", Value::Bool(result.executed)),
-                ("owner", Value::string(*class)),
-                ("crossing", Value::Bool(*crossing)),
+                ("owner", Value::string(step.owner.as_str())),
+                ("crossing", Value::Bool(step.crossing)),
             ];
             if let Some(cost) = result.cost {
                 fields.push(("cost", cost_record(&cost, &result.notices)));

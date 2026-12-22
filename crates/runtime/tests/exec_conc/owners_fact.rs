@@ -99,7 +99,7 @@ fn each_outcome_reports_its_owner_and_whether_it_crossed() {
         .iter()
         .zip(owners.iter())
         .filter(|((_, r), _)| r.executed)
-        .map(|((t, r), (class, crossing))| (t.clone(), r.event.clone().unwrap_or_default(), *class, *crossing))
+        .map(|((t, r), step)| (t.clone(), r.event.clone().unwrap_or_default(), step.owner.as_str(), step.crossing))
         .collect();
     let of = |t: &str, e: &str| seen.iter().find(|(tt, ee, _, _)| tt == t && ee == e).map(|(_, _, c, x)| (*c, *x)).unwrap_or_else(|| panic!("no {t}.{e} in {seen:?}"));
     assert_eq!(of("View", "GO"), ("session", false), "the first step is the dispatch's own owner");

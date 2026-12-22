@@ -2,7 +2,8 @@
 //! mounts and the embedding hosts, each in the shape std-machine builds from the resolved program.
 
 use super::*;
-use orbital_core_base::schema::types::{ListenSource, StringOrArray};
+use orbital_core_base::collections::IndexMap;
+use orbital_core_base::schema::types::{ListenSource, StateMachine, StringOrArray};
 
 fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
@@ -10,6 +11,68 @@ fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
 
 fn texts(items: impl IntoIterator<Item = String>) -> Value {
     Value::array(items.into_iter().map(Value::string).collect::<Vec<Value>>())
+}
+
+/// One `(from, event)` group's arm: its target and whether it is guarded.
+struct Arm<'a> {
+    to: &'a str,
+    guarded: bool,
+}
+
+/// The arms by `(from, event)`, groups and arms in declaration order.
+fn arm_groups(machine: &StateMachine) -> IndexMap<(&str, &str), Vec<Arm<'_>>> {
+    let mut groups: IndexMap<(&str, &str), Vec<Arm<'_>>> = IndexMap::default();
+    for transition in &machine.transitions {
+        let from: &[String] = match &transition.from {
+            StringOrArray::Single(state) => std::slice::from_ref(state),
+            StringOrArray::Multiple(states) => states,
+        };
+        for state in from {
+            groups
+                .entry((state.as_str(), transition.event.as_str()))
+                .or_default()
+                .push(Arm { to: transition.to.as_str(), guarded: transition.guard.is_some() });
+        }
+    }
+    groups
+}
+
+/// An unguarded group answers one row per target.
+fn keep_distinct_targets(arms: &mut Vec<Arm<'_>>) {
+    if arms.iter().any(|arm| arm.guarded) {
+        return;
+    }
+    let mut targets: HashSet<&str> = HashSet::new();
+    arms.retain(|arm| targets.insert(arm.to));
+}
+
+fn payload_slots(machine: &StateMachine, event: &str) -> Value {
+    let slots = machine
+        .events
+        .iter()
+        .flatten()
+        .find(|declared| declared.key == event)
+        .and_then(|declared| declared.payload_schema.as_ref())
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|field| {
+                    let mut slot = ValueMap::default();
+                    slot.insert("name".into(), Value::string(field.name.as_str()));
+                    slot.insert("type".into(), Value::string(field.field_type.as_str()));
+                    slot.insert("required".into(), Value::Bool(field.required.unwrap_or(false)));
+                    if let Some(values) = &field.values {
+                        slot.insert("values".into(), texts(values.iter().cloned()));
+                    }
+                    if let Some(entity) = &field.entity {
+                        slot.insert("entity".into(), Value::string(AsRef::<str>::as_ref(entity)));
+                    }
+                    Value::object(slot)
+                })
+                .collect::<Vec<Value>>()
+        })
+        .unwrap_or_default();
+    Value::array(slots)
 }
 
 impl RuntimeKernel {
@@ -28,64 +91,18 @@ impl RuntimeKernel {
         for (orbital, traits) in self.declared_orbitals() {
             for def in traits {
                 let machine = &def.state_machine;
-                let mut arms: Vec<(String, &str, &str, bool)> = Vec::new();
-                for transition in &machine.transitions {
-                    let from: Vec<&str> = match &transition.from {
-                        StringOrArray::Single(state) => vec![state.as_str()],
-                        StringOrArray::Multiple(states) => states.iter().map(String::as_str).collect(),
-                    };
-                    for state in from {
-                        arms.push((state.to_string(), transition.event.as_str(), transition.to.as_str(), transition.guard.is_some()));
-                    }
-                }
-                let mut keys: Vec<(&str, &str)> = Vec::new();
-                for (from, event, _, _) in &arms {
-                    if !keys.contains(&(from.as_str(), *event)) {
-                        keys.push((from.as_str(), *event));
-                    }
-                }
-                for (from, event) in keys {
-                    let group: Vec<&(String, &str, &str, bool)> = arms.iter().filter(|arm| arm.0 == from && arm.1 == event).collect();
-                    let picked: Vec<&&(String, &str, &str, bool)> = if group.iter().any(|arm| arm.3) {
-                        group.iter().collect()
-                    } else {
-                        let mut targets: Vec<&str> = Vec::new();
-                        group.iter().filter(|arm| if targets.contains(&arm.2) { false } else { targets.push(arm.2); true }).collect()
-                    };
-                    let slots = machine
-                        .events
-                        .iter()
-                        .flatten()
-                        .find(|declared| declared.key == event)
-                        .and_then(|declared| declared.payload_schema.as_ref())
-                        .map(|fields| {
-                            fields
-                                .iter()
-                                .map(|field| {
-                                    let mut slot = ValueMap::default();
-                                    slot.insert("name".into(), Value::string(field.name.as_str()));
-                                    slot.insert("type".into(), Value::string(field.field_type.as_str()));
-                                    slot.insert("required".into(), Value::Bool(field.required.unwrap_or(false)));
-                                    if let Some(values) = &field.values {
-                                        slot.insert("values".into(), texts(values.iter().cloned()));
-                                    }
-                                    if let Some(entity) = &field.entity {
-                                        slot.insert("entity".into(), Value::string(AsRef::<str>::as_ref(entity)));
-                                    }
-                                    Value::object(slot)
-                                })
-                                .collect::<Vec<Value>>()
-                        })
-                        .unwrap_or_default();
-                    for arm in picked {
+                for ((from, event), mut arms) in arm_groups(machine) {
+                    keep_distinct_targets(&mut arms);
+                    let payload = payload_slots(machine, event);
+                    for arm in arms {
                         rows.push(record([
                             ("orbital", Value::string(orbital.as_str())),
                             ("trait", Value::string(def.name.as_str())),
-                            ("from", Value::string(arm.0.as_str())),
-                            ("event", Value::string(arm.1)),
-                            ("to", Value::string(arm.2)),
-                            ("guarded", Value::Bool(arm.3)),
-                            ("payload", Value::array(slots.clone())),
+                            ("from", Value::string(from)),
+                            ("event", Value::string(event)),
+                            ("to", Value::string(arm.to)),
+                            ("guarded", Value::Bool(arm.guarded)),
+                            ("payload", payload.clone()),
                         ]));
                     }
                 }

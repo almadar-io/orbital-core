@@ -91,6 +91,12 @@ pub(crate) struct RouteReply {
     pub(crate) _work: Option<super::store_park::BookedWork>,
 }
 
+/// Which of the program's own cascades a turn drives.
+enum OwnedRun {
+    Delivery { chain: Option<super::mount_barrier::LineageTicket> },
+    DueTick { waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64> },
+}
+
 /// Where a cascade's end goes.
 pub(crate) enum ReplyTo {
     /// A delivery's, a tick's or a due tick's cascade: the runner reports it, or, for a due tick a host's own pass
@@ -258,15 +264,19 @@ impl RuntimeKernel {
     /// A message's cascade (a delivery, a tick, a due tick), first at `(trait, row, event)`, driven as the program's own
     /// work: its keyed asks are booked as a completion's are, and the runner reports what it did.
     pub(crate) fn drive_owned(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, chain: Option<super::mount_barrier::LineageTicket>) {
-        self.drive_owned_waited(message, runner, first, progress, None, None, false, chain);
+        self.drive_owned_waited(message, runner, first, progress, OwnedRun::Delivery { chain });
     }
 
     /// A due tick's program-session firing driven on its turns; `waiter`, when a host's own pass waits on it, hears it.
     pub(crate) fn drive_due_tick(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>) {
-        self.drive_owned_waited(message, runner, (first.0, "", first.1), progress, waiter, asked_by_host, true, None);
+        self.drive_owned_waited(message, runner, (first.0, "", first.1), progress, OwnedRun::DueTick { waiter, asked_by_host });
     }
 
-    fn drive_owned_waited(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, waiter: Option<Box<super::owners::DueWaiter>>, asked_by_host: Option<u64>, due_tick: bool, chain: Option<super::mount_barrier::LineageTicket>) {
+    fn drive_owned_waited(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, first: (&str, &str, &str), progress: Progress<DispatchOutcomes>, run: OwnedRun) {
+        let (waiter, asked_by_host, due_tick, chain) = match run {
+            OwnedRun::Delivery { chain } => (None, None, false, chain),
+            OwnedRun::DueTick { waiter, asked_by_host } => (waiter, asked_by_host, true, None),
+        };
         let (trait_name, row, event) = first;
         let site = CallSite {
             orbital: None,
@@ -373,14 +383,12 @@ impl RuntimeKernel {
         };
         let flight = held.token.and_then(|token| held.program.upgrade().and_then(|program| program.host_runner()).map(|here| (token, here)));
         let pooled = flight.is_none() && runner.threads() && super::scheduler::on_scheduler_thread();
-        let driven = match flight {
-            Some(_) => crate::resumable::drive_turn_asking(self, message, progress),
-            None if pooled => crate::resumable::drive_turn_asking(self, message, progress),
-            None => {
-                let scope = &held.scope;
-                let answer = |ask: &Answering, request: &IoRequest| scope.answer(self, ask, request);
-                crate::resumable::drive_turn_parking_later(self, message, progress, &answer)
-            }
+        let driven = if flight.is_some() || pooled {
+            crate::resumable::drive_turn_asking(self, message, progress)
+        } else {
+            let scope = &held.scope;
+            let answer = |ask: &Answering, request: &IoRequest| scope.answer(self, ask, request);
+            crate::resumable::drive_turn_parking_later(self, message, progress, &answer)
         };
         let (continuation, parked) = match driven {
             Asking::Turn(Turn::Ended(result)) => return self.end_held(message, runner, held, result),

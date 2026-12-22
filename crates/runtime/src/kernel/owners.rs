@@ -17,7 +17,8 @@ pub(super) use clock_submit::ClockCommand;
 use std::collections::BTreeMap;
 
 /// The class of owner a trait's state belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OwnerClass {
     /// One instance per viewer's session.
     Session,
@@ -30,8 +31,15 @@ pub enum OwnerClass {
 /// One outcome's owner: its class, its id, and whether it crossed from its run's first owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeOwner {
-    pub class: &'static str,
+    pub class: OwnerClass,
     pub id: String,
+    pub crossing: bool,
+}
+
+/// The owner class an outcome's step ran on, and whether it crossed from its run's first owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerStep {
+    pub owner: OwnerClass,
     pub crossing: bool,
 }
 
@@ -111,10 +119,10 @@ impl RuntimeKernel {
         Value::object(ValueMap::from_iter([("traits".into(), Value::array(traits)), ("edges".into(), Value::array(edges))]))
     }
 
-    /// Each outcome's `(owner class, crossing)` in one dispatch's outcomes (EXEC-CONC-10), as both kernels report them:
+    /// Each outcome's [`OwnerStep`] in one dispatch's outcomes (EXEC-CONC-10), as both kernels report them:
     /// [`Self::outcome_owners_in`] for one run in no named session.
-    pub fn outcome_owners(&self, outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Vec<(&'static str, bool)> {
-        self.outcome_owners_in(outcomes, None, &[0]).into_iter().map(|owner| (owner.class, owner.crossing)).collect()
+    pub fn outcome_owners(&self, outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Vec<OwnerStep> {
+        self.outcome_owners_in(outcomes, None, &[0]).into_iter().map(|owner| OwnerStep { owner: owner.class, crossing: owner.crossing }).collect()
     }
 
     /// Each outcome's owner (EXEC-CONC-10), the one rule every answer and hop reports: a session's traits are one owner
@@ -127,7 +135,7 @@ impl RuntimeKernel {
         sessions: Option<&[Option<std::sync::Arc<str>>]>,
         starts: &[usize],
     ) -> Vec<OutcomeOwner> {
-        let ids: Vec<(&'static str, String)> = outcomes
+        let ids: Vec<(OwnerClass, String)> = outcomes
             .iter()
             .enumerate()
             .map(|(at, (trait_name, result))| {
@@ -141,14 +149,14 @@ impl RuntimeKernel {
                     OwnerClass::Row if !row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON => format!("{trait_name}#{row}"),
                     _ => trait_name.to_string(),
                 };
-                (class.as_str(), id)
+                (class, id)
             })
             .collect();
         ids.iter()
             .enumerate()
             .map(|(at, (class, id))| {
                 let start = starts.iter().rev().find(|start| **start <= at).copied().unwrap_or(0);
-                OutcomeOwner { class, id: id.clone(), crossing: ids.get(start).is_some_and(|(_, first)| first != id) }
+                OutcomeOwner { class: *class, id: id.clone(), crossing: ids.get(start).is_some_and(|(_, first)| first != id) }
             })
             .collect()
     }

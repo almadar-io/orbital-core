@@ -392,7 +392,6 @@ impl InMemoryEntityCache {
         }
     }
 
-    /// The store an entity's rows live in: its bound collection, else its name.
     /// A copy of every table's rows (pointer copies of the rows themselves) and the id counter, for [`Self::restore_rows`].
     pub(crate) fn copy_rows(&self) -> RowsCopy {
         let tables = self.data.read().iter().map(|(key, table)| (key.clone(), table.read().clone())).collect();
@@ -425,6 +424,7 @@ impl InMemoryEntityCache {
         }
     }
 
+    /// The store an entity's rows live in: its bound collection, else its name.
     fn store_key(&self, entity_type: &str) -> String {
         self.collections
             .read()

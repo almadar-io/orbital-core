@@ -14,7 +14,7 @@ pub(super) struct KernelI18n {
 }
 
 /// A `prob/*` seed source asking the kernel's host for four journaled random bytes.
-pub(super) fn entropy_from(io: Arc<IoPort>) -> EntropySource {
+pub(super) fn entropy_from(io: IoPort) -> EntropySource {
     EntropySource::new(move || {
         let raw = io.random(4)?;
         let bytes: [u8; 4] = raw.as_slice().try_into().map_err(|_| {
@@ -29,7 +29,7 @@ pub(super) fn entropy_from(io: Arc<IoPort>) -> EntropySource {
 
 /// The sealed-output boundary of a dispatch: an operator that draws entropy runs on entropy the kernel draws fresh and
 /// never journals, and the port journals only its output.
-pub(super) fn sealed_from(io: Arc<IoPort>) -> SealedOutputs {
+pub(super) fn sealed_from(io: IoPort) -> SealedOutputs {
     SealedOutputs::new(move |op, args, compute| io.sealed(op, args, compute))
 }
 
@@ -45,10 +45,6 @@ pub(super) fn table_key(session: Option<&str>) -> Option<SessionKey> {
             None
         }
     }
-}
-
-impl RuntimeKernel {
-
 }
 
 impl crate::kernel::Turn<'_> {

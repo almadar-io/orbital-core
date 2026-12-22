@@ -325,7 +325,7 @@ impl KernelIntrospect for StepKernel {
             rows.iter()
                 .map(|row| {
                     let rows = Value::array(row.rows.iter().map(|id| Value::string(id.as_str())).collect::<Vec<Value>>());
-                    let base = [("key", Value::string(row.key.as_str())), ("at", Value::Int(row.at as i64)), ("trait", Value::string(row.trait_name.as_str())), ("kind", Value::string(row.kind)), ("tick", Value::string(row.tick.as_str())), ("rows", rows)];
+                    let base = [("key", Value::string(row.key.as_str())), ("at", Value::Int(row.at as i64)), ("trait", Value::string(row.trait_name.as_str())), ("kind", Value::string(row.kind.as_str())), ("tick", Value::string(row.fires.as_str())), ("rows", rows)];
                     match &row.session {
                         Some(session) => {
                             let [a, b, c, d, e, f] = base;
@@ -1167,10 +1167,6 @@ fn asks_in(expr: &SExpression, out: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-impl RuntimeKernel {
-
 }
 
 impl crate::kernel::Turn<'_> {

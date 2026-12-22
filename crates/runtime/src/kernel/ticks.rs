@@ -595,6 +595,7 @@ impl crate::kernel::Turn<'_> {
             "dispatch_tick",
         );
         let mut emits = Vec::new();
+        let mut names = None;
         for er in outcome.effect_results.iter().filter(|er| !er.is_failed()) {
             let Effect::Emit {
                 event: emitted,
@@ -603,36 +604,45 @@ impl crate::kernel::Turn<'_> {
             else {
                 continue;
             };
-            let begin = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), outcome.new_state.clone(), emitted.clone(), ep.clone());
-            let begun = self.run_entry(move |kernel| kernel.begin_tick_emit(&begin.0, begin.1.as_deref(), &begin.2, &begin.3, &begin.4, &begin.5))?;
+            let names = names.get_or_insert_with(|| {
+                Arc::new(TickEmitNames {
+                    trait_name: trait_name.to_string(),
+                    entity_id: entity_id.map(str::to_string),
+                    tick_name: tick_name.to_string(),
+                    client_id: client_id.map(str::to_string),
+                    new_state: outcome.new_state.clone(),
+                })
+            });
+            let (begin, event, payload) = (Arc::clone(names), emitted.clone(), ep.clone());
+            let (begun, event, payload) = self.run_entry(move |kernel| {
+                let begun = kernel.begin_tick_emit(&begin.trait_name, begin.entity_id.as_deref(), &begin.tick_name, &begin.new_state, &event, &payload)?;
+                Ok((begun, event, payload))
+            })?;
             let TickEmitBegun { queue, mode, seed_row } = begun;
-            let row = entity_id.map(str::to_string);
-            let outcomes = self.run_here(move |kernel| kernel.start_dispatch_announce(queue, row.as_deref()))?;
-            let finish = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string), emitted.clone(), ep.clone());
+            let row = Arc::clone(names);
+            let outcomes = self.run_here(move |kernel| kernel.start_dispatch_announce(queue, row.entity_id.as_deref()))?;
+            let finish = Arc::clone(names);
             let own = ProcessEventResult { effect_results: vec![er.clone()], ..outcome.clone() };
-            let dispatch = self.run_entry(move |kernel| {
+            let (dispatch, event, payload) = self.run_entry(move |kernel| {
                 let _stamp = kernel.begin_dispatch();
-                let response = kernel.response_for(&outcomes, &finish.0, &finish.4);
+                let response = kernel.response_for(&outcomes, &finish.trait_name, &event);
                 // The tick's own emit is a step the browser ran: a server listener of it is posted (EXEC-DIST-1, P-071).
-                let outcomes: Vec<(String, ProcessEventResult)> = std::iter::once((finish.0.clone(), own)).chain(outcomes).collect();
-                Ok(kernel.finish_client_dispatch(LegSeed {
-                    trait_name: &finish.0,
-                    event: &finish.4,
-                    payload: finish.5.clone(),
-                    entity_id: finish.1.as_deref(),
-                    client_id: finish.3.as_deref(),
-                    tick: Some(&finish.2),
+                let outcomes: Vec<(String, ProcessEventResult)> = std::iter::once((finish.trait_name.clone(), own)).chain(outcomes).collect();
+                let dispatch = kernel.finish_client_dispatch(LegSeed {
+                    trait_name: &finish.trait_name,
+                    event: &event,
+                    payload: payload.clone(),
+                    entity_id: finish.entity_id.as_deref(),
+                    client_id: finish.client_id.as_deref(),
+                    tick: Some(&finish.tick_name),
                     mode,
                     seed_row: &seed_row,
                     outcomes: &outcomes,
                     response,
-                }))
+                });
+                Ok((dispatch, event, payload))
             })?;
-            emits.push(TickEmit {
-                event: emitted.clone(),
-                payload: ep.clone(),
-                dispatch,
-            });
+            emits.push(TickEmit { event, payload, dispatch });
         }
         Ok(emits)
     }
@@ -668,6 +678,15 @@ impl crate::kernel::Turn<'_> {
         self.emit_followup(trait_name, &source, handled, false, emitted, payload, &mut own, &mut fanned);
         Ok(TickEmitBegun { queue: own.into_iter().chain(fanned).collect(), mode, seed_row })
     }
+}
+
+/// What every entry of a tick's emits reads, copied once for all of them.
+struct TickEmitNames {
+    trait_name: String,
+    entity_id: Option<String>,
+    tick_name: String,
+    client_id: Option<String>,
+    new_state: String,
 }
 
 /// An emit of a tick read for its cascade ([`RuntimeKernel::begin_tick_emit`]).

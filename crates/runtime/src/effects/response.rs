@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use orbital_core_base::client_effect::ClientEffect;
 use orbital_core_base::identity::EventId;
 use orbital_core_base::effect_types::{Effect, EffectOutcome, EffectResult};
+use crate::kernel::owners::{OwnerClass, OwnerStep};
 
 /// The evaluator value of a delivery record `{ event, payload, source }` (`@event`); twin of
 /// `@almadar/core` `deliveryRecordValue`. `source` carries only the fields that are set.
@@ -660,7 +661,8 @@ pub struct TransitionHop {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
     /// The owner class the step ran on (`session`, `shared`, `row`), as `RuntimeKernel::outcome_owners` decides it.
-    pub owner: String,
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "string"))]
+    pub owner: OwnerClass,
     /// Whether the step ran on another owner than its dispatch's first step (EXEC-CONC-10).
     pub crossing: bool,
     /// The arm that fired, by its position among the state's arms for the event (declaration order).
@@ -696,12 +698,12 @@ pub struct HopObservation {
 impl TransitionHop {
     /// The executed hops among `outcomes`, in order, each with its owner from `owners` (one per outcome, decided over
     /// them all: `RuntimeKernel::hops_of`) and its effects only `with_effects` (P-049).
-    pub fn of_outcomes_owned(outcomes: &[(String, crate::process_result::ProcessEventResult)], owners: &[(&'static str, bool)], with_effects: bool) -> Vec<Self> {
+    pub fn of_outcomes_owned(outcomes: &[(String, crate::process_result::ProcessEventResult)], owners: &[OwnerStep], with_effects: bool) -> Vec<Self> {
         outcomes
             .iter()
             .zip(owners)
             .filter(|((_, result), _)| result.executed)
-            .map(|((trait_name, result), (owner, crossing))| {
+            .map(|((trait_name, result), step)| {
                 let guard_result = result
                     .fired_arm
                     .and_then(|arm| result.guards.iter().find(|g| g.arm == arm))
@@ -711,8 +713,8 @@ impl TransitionHop {
                     from: result.previous_state.clone(),
                     to: result.new_state.clone(),
                     event: result.event.clone(),
-                    owner: owner.to_string(),
-                    crossing: *crossing,
+                    owner: step.owner,
+                    crossing: step.crossing,
                     fired_arm: result.fired_arm,
                     guard_result,
                     effects: if with_effects { result.effect_runs.iter().map(HopEffect::of_run).collect() } else { Vec::new() },
@@ -757,6 +759,13 @@ impl HopEffect {
             nested: run.nested.as_ref().map(|runs| runs.iter().map(Self::of_run).collect()),
         }
     }
+}
+
+/// Which traits a folded answer's `states` names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatesMode {
+    All,
+    MovedOnly,
 }
 
 fn append_optional_vec<T>(target: &mut Option<Vec<T>>, source: Option<Vec<T>>) {
@@ -974,23 +983,21 @@ impl EventResponse {
     ) -> Self {
         Self::fold_outcomes(
             outcomes.iter().map(|(t, r)| (t.as_str(), r)),
-            seed_trait,
-            event_name,
-            false,
+            Some((seed_trait, event_name)),
+            StatesMode::All,
         )
     }
 
     /// [`Self::from_process_results`] for a host frame: `states` names only the traits a tick moved (P-015), so an
     /// unmoved tick builds no state entry.
     pub fn from_frame_results(outcomes: &[(String, crate::process_result::ProcessEventResult)]) -> Self {
-        Self::fold_outcomes(outcomes.iter().map(|(t, r)| (t.as_str(), r)), "", "", true)
+        Self::fold_outcomes(outcomes.iter().map(|(t, r)| (t.as_str(), r)), None, StatesMode::MovedOnly)
     }
 
     fn fold_outcomes<'a>(
         outcomes: impl Iterator<Item = (&'a str, &'a crate::process_result::ProcessEventResult)>,
-        seed_trait: &str,
-        event_name: &str,
-        moved_states_only: bool,
+        seed: Option<(&str, &str)>,
+        states: StatesMode,
     ) -> Self {
         let mut merged = EventResponse {
             success: true,
@@ -1038,14 +1045,14 @@ impl EventResponse {
                     cascade_truncated.push(dropped.clone());
                 }
             }
-            if !moved_states_only || result.previous_state != result.new_state {
+            if states == StatesMode::All || result.previous_state != result.new_state {
                 merged.states.insert(trait_name.to_string(), result.new_state.clone());
             }
             merged.transitioned =
                 merged.transitioned || (result.executed && result.failure.is_none());
 
             // The seed trait's first outcome is the seed's own step; a later event on that trait is not its guard.
-            if trait_name == seed_trait && !seed_seen {
+            if let Some((seed_trait, event_name)) = seed.filter(|(seed_trait, _)| *seed_trait == trait_name && !seed_seen) {
                 seed_seen = true;
                 if !result.executed {
                     merged
@@ -1208,9 +1215,7 @@ impl EventResponse {
         trait_name: &str,
         result: &crate::process_result::ProcessEventResult,
     ) -> Self {
-        // No seed/event context on the single-result path — pass a seed that can never
-        // match so `guard_failed` stays unset (ticks don't dispatch a named event).
-        Self::fold_outcomes(std::iter::once((trait_name, result)), "", "", false)
+        Self::fold_outcomes(std::iter::once((trait_name, result)), None, StatesMode::All)
     }
 }
 

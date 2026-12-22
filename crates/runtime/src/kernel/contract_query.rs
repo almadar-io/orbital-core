@@ -378,17 +378,16 @@ impl RuntimeKernel {
                 entity,
                 rows,
                 viewer,
-            } => self.read_rows_as(&entity, &rows, &viewer, None, None),
+            } => self.read_rows_as(&entity, &rows, Some(&viewer), None, None),
         }
     }
 
-    /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`null`: no
-    /// viewer): the rows a viewer reads, as JSON.
-    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: &serde_json::Value, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> Result<serde_json::Value, String> {
-        let bindings = if viewer.is_null() {
-            serde_json::json!({ "state": "idle" })
-        } else {
-            serde_json::json!({ "user": viewer, "state": "idle" })
+    /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`None`: no viewer):
+    /// the rows a viewer reads, as JSON.
+    pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: Option<&serde_json::Value>, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> Result<serde_json::Value, String> {
+        let bindings = match viewer.filter(|v| !v.is_null()) {
+            None => serde_json::json!({ "state": "idle" }),
+            Some(user) => serde_json::json!({ "user": user, "state": "idle" }),
         };
         let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity), entity, crate::entity_access::ReadSite::VIEWER)
             .policy()
@@ -1271,5 +1270,10 @@ mod tests {
             2,
             "control: an entity with no @read keeps every row"
         );
+        let null_viewer = ask(&k, json!({ "kind": "readRows", "entity": "Note", "rows": rows, "viewer": null }));
+        let typed: Vec<orbital_core_base::value::Value> = from_json_value(&rows).expect("rows");
+        let no_viewer = k.read_rows_as("Note", &typed, None, None, None).expect("anonymous read");
+        assert_eq!(no_viewer, json!([]), "control: an anonymous read owns no row");
+        assert_eq!(null_viewer, no_viewer);
     }
 }

@@ -1165,6 +1165,11 @@ fn a_tick_emit_reaches_its_listener_through_the_cascade() {
     assert!(tick.outcome.executed);
     assert_eq!(tick.emits.len(), 1, "one emit, one cascade");
     let emit = &tick.emits[0].dispatch;
+    assert_eq!(tick.emits[0].event, "BEAT");
+    assert_eq!(
+        tick.emits[0].payload,
+        from_json_value(&serde_json::json!({ "n": 1 })).unwrap()
+    );
     assert_eq!(
         emit.response.states.get("Listener").map(String::as_str),
         Some("heard")

@@ -65,6 +65,28 @@ impl Calendar {
     }
 }
 
+/// What a row of the kernel's clock table is (`clock/table` `kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockKind {
+    Interval,
+    Cron,
+    /// An armed row of a declared deadline tick.
+    Tick,
+    /// An armed event.
+    Deadline,
+}
+
+impl ClockKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interval => "interval",
+            Self::Cron => "cron",
+            Self::Tick => "tick",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
 enum Schedule {
     EveryPass,
     Interval {
@@ -89,15 +111,15 @@ struct Entry {
 
 impl Entry {
     /// The kind of its schedule and how many milliseconds after `now_ms` the next pass can fire it.
-    fn due_in(&self, now_ms: u64) -> (&'static str, u64) {
+    fn due_in(&self, now_ms: u64) -> (ClockKind, u64) {
         let left = |period: u64, accumulated: u64| match self.last_ms {
             None => 0,
             Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
         };
         match &self.schedule {
-            Schedule::EveryPass => ("interval", 0),
-            Schedule::Interval { interval_ms, accumulated_ms } => ("interval", left(*interval_ms, *accumulated_ms)),
-            Schedule::Cron { accumulated_ms, .. } => ("cron", left(CRON_CHECK_INTERVAL_MS, *accumulated_ms)),
+            Schedule::EveryPass => (ClockKind::Interval, 0),
+            Schedule::Interval { interval_ms, accumulated_ms } => (ClockKind::Interval, left(*interval_ms, *accumulated_ms)),
+            Schedule::Cron { accumulated_ms, .. } => (ClockKind::Cron, left(CRON_CHECK_INTERVAL_MS, *accumulated_ms)),
         }
     }
 }
@@ -266,8 +288,8 @@ impl TickClock {
     }
 
     /// Every declared interval and cron tick with how many milliseconds after `now_ms` its next pass can fire it, as
-    /// [`Self::next_due_among`] reads each: `(trait, tick, kind, in_ms)`, `kind` `"interval"` or `"cron"`. Empty while paused.
-    pub fn rows(&self, now_ms: u64) -> Vec<(String, String, &'static str, u64)> {
+    /// [`Self::next_due_among`] reads each: `(trait, tick, kind, in_ms)`, `kind` `Interval` or `Cron`. Empty while paused.
+    pub fn rows(&self, now_ms: u64) -> Vec<(String, String, ClockKind, u64)> {
         if self.paused {
             return Vec::new();
         }

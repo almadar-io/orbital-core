@@ -161,14 +161,14 @@ impl Drop for OpenCall {
 
 /// The store calls in flight, by the key of the ask whose driver answers them; shared by every kernel of a program.
 /// Their ages read the kernel's dispatch clock (`None`: the wall clock).
-/// The fourth table holds the landed reads kept for the `maxAgeMs` their reply carries (EXEC-STORE-8).
 #[derive(Clone, Default)]
-pub(crate) struct StoreCalls(
-    Arc<Mutex<Vec<OpenCall>>>,
-    Option<DispatchClock>,
-    Arc<Mutex<Option<Tap>>>,
-    Arc<Mutex<std::collections::VecDeque<Kept>>>,
-);
+pub(crate) struct StoreCalls {
+    open: Arc<Mutex<Vec<OpenCall>>>,
+    clock: Option<DispatchClock>,
+    tap: Arc<Mutex<Option<Tap>>>,
+    /// The landed reads kept for the `maxAgeMs` their reply carries (EXEC-STORE-8).
+    kept: Arc<Mutex<std::collections::VecDeque<Kept>>>,
+}
 
 /// A landed read kept until `until_ms` by the dispatch clock (EXEC-STORE-8), answered under its leader's `key`.
 struct Kept {
@@ -197,7 +197,7 @@ fn kept_for(key: &str, outcomes: &DispatchOutcomes) -> Option<f64> {
 impl std::fmt::Debug for StoreCalls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreCalls")
-            .field("in_flight", &self.0.lock().len())
+            .field("in_flight", &self.open.lock().len())
             .finish()
     }
 }
@@ -226,34 +226,34 @@ fn end_callers(mut call: OpenCall, down: &Down) {
 
 impl StoreCalls {
     pub(crate) fn clocked(clock: Option<DispatchClock>) -> Self {
-        Self(Arc::default(), clock, Arc::default(), Arc::default())
+        Self { clock, ..Self::default() }
     }
 
     /// Record every call's landing on the schedule `tap` follows, as `call-landed:<ask key>`; `None` stops.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn follow(&self, tap: Option<Tap>) {
-        *self.2.lock() = tap;
+        *self.tap.lock() = tap;
     }
 
     fn landing_of(&self, key: &str) -> Option<Landing> {
-        self.2.lock().clone().map(|tap| Landing { tap, label: key.to_string() })
+        self.tap.lock().clone().map(|tap| Landing { tap, label: key.to_string() })
     }
 
     fn now(&self) -> f64 {
-        match &self.1 {
+        match &self.clock {
             Some(clock) => clock(),
             None => orbital_core_base::time_util::now_millis_f64(),
         }
     }
 
     pub(crate) fn in_flight_count(&self) -> usize {
-        self.0.lock().len()
+        self.open.lock().len()
     }
 
     /// The age in whole milliseconds of the oldest open call, 0 when none; each call open past
     /// [`OPEN_CALL_REPORT_MS`] is logged once. The calls stay open.
     pub(crate) fn oldest_age_ms(&self) -> usize {
-        let mut open = self.0.lock();
+        let mut open = self.open.lock();
         if open.is_empty() {
             return 0;
         }
@@ -271,20 +271,20 @@ impl StoreCalls {
     }
 
     pub(crate) fn booking_count(&self) -> usize {
-        self.0.lock().iter().map(|call| call.work.len()).sum()
+        self.open.lock().iter().map(|call| call.work.len()).sum()
     }
 
     /// The program registered `drivers` again: their open calls end, each asker failing with the ask named. A
     /// registration replaces a driver orbital's definition, so the work booked under the old one answers nobody.
     pub(crate) fn end_driven_by(&self, drivers: &[String]) {
         let ended: Vec<OpenCall> = {
-            let mut open = self.0.lock();
+            let mut open = self.open.lock();
             let (ended, kept): (Vec<OpenCall>, Vec<OpenCall>) =
                 std::mem::take(&mut *open).into_iter().partition(|call| drivers.contains(&call.driver));
             *open = kept;
             ended
         };
-        self.3.lock().retain(|read| !drivers.contains(&read.driver));
+        self.kept.lock().retain(|read| !drivers.contains(&read.driver));
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its driver was registered again");
             let down = Down::ReRegistered(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
@@ -294,8 +294,8 @@ impl StoreCalls {
 
     /// The program was registered again: every open call ends, whatever its driver, each asker failing with the ask named.
     pub(crate) fn end_all(&self) {
-        let ended: Vec<OpenCall> = std::mem::take(&mut *self.0.lock());
-        self.3.lock().clear();
+        let ended: Vec<OpenCall> = std::mem::take(&mut *self.open.lock());
+        self.kept.lock().clear();
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: the program was registered again");
             let down = Down::ReRegistered(format!("the program was registered again before store driver {} replied to ask {}", call.driver, call.key));
@@ -308,7 +308,7 @@ impl StoreCalls {
     pub(crate) fn call_for(&self, ask: &StoreAsk) -> StoreCall {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
-        let mut open = self.0.lock();
+        let mut open = self.open.lock();
         if let IoRequest::WriteRows { batch, .. } = &ask.request {
             for call in open.iter_mut() {
                 if entity_of(&call.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)) {
@@ -316,7 +316,7 @@ impl StoreCalls {
                     call.keeps = false;
                 }
             }
-            self.3.lock().retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
+            self.kept.lock().retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
         }
         let shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some();
         if shares {
@@ -337,7 +337,7 @@ impl StoreCalls {
 
     /// A follower answered at once by a kept landed read identical to `ask` (EXEC-STORE-8); expired ones go first.
     fn kept_answer(&self, ask: &StoreAsk, now: f64) -> Option<StoreCall> {
-        let mut kept = self.3.lock();
+        let mut kept = self.kept.lock();
         kept.retain(|read| read.until_ms > now);
         let read = kept.iter().find(|read| read.driver == ask.driver && read.request == ask.request)?;
         let slot = Arc::new(StoreSlot::new(String::new(), self.landing_of(&ask.key)));
@@ -354,7 +354,7 @@ impl StoreCalls {
         let Some(ms) = kept_for(&call.key, outcomes) else {
             return;
         };
-        let mut kept = self.3.lock();
+        let mut kept = self.kept.lock();
         kept.retain(|read| !(read.driver == call.driver && read.request == call.request));
         if kept.len() >= READ_CACHE_ENTRIES {
             kept.pop_front();
@@ -372,7 +372,7 @@ impl StoreCalls {
     pub(crate) fn own(&self, ask: &StoreAsk) -> StoreCall {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
-        let mut open = self.0.lock();
+        let mut open = self.open.lock();
         Self::open(&mut open, ask, false, now, landing)
     }
 
@@ -396,7 +396,7 @@ impl StoreCalls {
     /// Every caller of `key` has `outcomes`: the driver replied in its own run, or failed (no reply).
     pub(crate) fn land(&self, key: &str, outcomes: &DispatchOutcomes) {
         let landed = {
-            let mut open = self.0.lock();
+            let mut open = self.open.lock();
             open.iter().position(|call| call.key == key).map(|at| open.remove(at))
         };
         if let Some(call) = landed {
@@ -408,7 +408,7 @@ impl StoreCalls {
     /// The driver's pass for call `key` failed, crashed or was refused: every caller of it ends for `down`.
     pub(crate) fn fail_call(&self, key: &str, down: &Down) {
         let failed = {
-            let mut open = self.0.lock();
+            let mut open = self.open.lock();
             open.iter().position(|call| call.key == key).map(|at| open.remove(at))
         };
         if let Some(call) = failed {
@@ -420,7 +420,7 @@ impl StoreCalls {
     /// reply at once when none is open.
     pub(crate) fn park(&self, call: &StoreCall) {
         let settled = {
-            let mut open = self.0.lock();
+            let mut open = self.open.lock();
             let Some(at) = open.iter().position(|c| c.key == call.key) else { return };
             open[at].parked = true;
             let done = open[at].work.is_empty();
@@ -438,7 +438,7 @@ impl StoreCalls {
             return;
         }
         let landed: Vec<OpenCall> = {
-            let mut open = self.0.lock();
+            let mut open = self.open.lock();
             let (landed, kept): (Vec<OpenCall>, Vec<OpenCall>) =
                 std::mem::take(&mut *open).into_iter().partition(|call| keys.contains(&call.key.as_str()));
             *open = kept;
@@ -453,7 +453,7 @@ impl StoreCalls {
     /// The driver's work for call `key` deferred the host ask `work`: the call waits for it too.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn book(&self, key: &str, work: &str) {
-        if let Some(call) = self.0.lock().iter_mut().find(|call| call.key == key) {
+        if let Some(call) = self.open.lock().iter_mut().find(|call| call.key == key) {
             call.work.push(work.to_string());
         }
     }
@@ -467,7 +467,7 @@ impl StoreCalls {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn answered(&self, key: &str, work: &str) {
         let settled = {
-            let mut open = self.0.lock();
+            let mut open = self.open.lock();
             let Some(at) = open.iter().position(|c| c.key == key) else { return };
             let call = &mut open[at];
             if let Some(one) = call.work.iter().position(|w| w == work) {
@@ -926,10 +926,10 @@ mod tests {
         let call = parked_read(&calls, "s1", "Project", "p1");
         set(&now, OPEN_CALL_REPORT_MS as u64 - 1);
         calls.oldest_age_ms();
-        assert!(!calls.0.lock()[0].reported);
+        assert!(!calls.open.lock()[0].reported);
         set(&now, OPEN_CALL_REPORT_MS as u64);
         assert_eq!(calls.oldest_age_ms(), OPEN_CALL_REPORT_MS as usize);
-        assert!(calls.0.lock()[0].reported);
+        assert!(calls.open.lock()[0].reported);
         assert!(!call.ready(), "a report ends nothing");
         assert_eq!((calls.in_flight_count(), calls.booking_count()), (1, 1));
     }

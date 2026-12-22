@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Which calls to another owner park the run instead of waiting for the reply.
+#[derive(Clone, Copy)]
+pub(super) struct RunMode {
+    /// A call to another owner a unit makes ends the unit, parked, instead of waiting for the reply (P5-4).
+    pub(super) parks: bool,
+    /// The run is a child of EXEC-CONC-1a, whose call parks the child whether or not its drive parks (P-058 L7).
+    pub(super) child: bool,
+}
+
+/// What the units of one seed share and add to.
+struct RunState<'a> {
+    visited: &'a mut DispatchVisits,
+    memory: &'a mut DispatchMemory,
+    outcomes: &'a mut DispatchOutcomes,
+}
+
+/// A delivery leaving for another owner: the row its key named, and who hears a refusal.
+struct Outbound {
+    item: CascadeItem,
+    at: Option<Box<(String, String)>>,
+    emitter: Option<String>,
+}
 
 impl RuntimeKernel {
 
@@ -200,10 +222,8 @@ impl RuntimeKernel {
 
 impl crate::kernel::Turn<'_> {
     /// One unit of the run: begin the next seed, or advance the seed in flight by one delivery.
-    /// `parks`: a call to another owner this unit makes ends the unit, parked, instead of waiting for the reply (P5-4).
-    /// `child`: the run is a child of EXEC-CONC-1a, whose call parks the child whether or not its drive parks (P-058 L7).
     /// `io`: the port as the step this unit runs in sees it; the context the unit steps in carries its ledger.
-    pub(super) fn unit(&self, run: &mut DispatchRun, parks: bool, child: bool, io: &crate::resumable::IoPort) -> Result<Flow, Fault> {
+    pub(super) fn unit(&self, run: &mut DispatchRun, mode: RunMode, io: &crate::resumable::IoPort) -> Result<Flow, Fault> {
         let DispatchRun {
             plans,
             preamble,
@@ -310,7 +330,7 @@ impl crate::kernel::Turn<'_> {
         let _unit = self.enter_unit(Arc::clone(&scope.context));
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
-        let stepped = self.step_seed(in_flight, outcomes, *isolated, parks, child, &scope);
+        let stepped = self.step_seed(in_flight, outcomes, *isolated, mode, &scope);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-end");
         program_deliveries.extend(std::mem::take(&mut *self.scratch().program_inbox.write()));
@@ -481,8 +501,7 @@ impl crate::kernel::Turn<'_> {
         seed: &mut SeedRun,
         outcomes: &mut DispatchOutcomes,
         isolated: bool,
-        parks: bool,
-        child: bool,
+        mode: RunMode,
         scope: &UnitScope,
     ) -> Result<Flow, Fault> {
         let isolated = &isolated;
@@ -501,7 +520,7 @@ impl crate::kernel::Turn<'_> {
         loop {
             break match stage {
                 Stage::Released(cascade) => {
-                    if !self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
+                    if !self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope)? {
                         *stage = Stage::MakeRows;
                     }
                     Ok(Flow::More)
@@ -541,7 +560,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 Stage::Made(made) => {
                     let super::MadeStage { cascade, owed } = &mut **made;
-                    let more = self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope);
+                    let more = self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope);
                     owed.extend(cascade.drops.drain(..));
                     if !more? {
                         let owed = std::mem::take(owed);
@@ -650,7 +669,7 @@ impl crate::kernel::Turn<'_> {
                     Ok(Flow::More)
                 }
                 Stage::Main(cascade) => {
-                    if self.cascade_unit(eid, cascade, visited, memory, outcomes, parks, child, scope)? {
+                    if self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope)? {
                         Ok(Flow::More)
                     } else {
                         Ok(Flow::Done)
@@ -681,11 +700,8 @@ impl crate::kernel::Turn<'_> {
             match self.cascade_unit(
                 eid,
                 &mut cascade,
-                visited,
-                memory,
-                outcomes,
-                false,
-                false,
+                RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes },
+                RunMode { parks: false, child: false },
                 &scope,
             ) {
                 Ok(true) => {}
@@ -798,15 +814,12 @@ impl crate::kernel::Turn<'_> {
     /// that is a call to another owner is sent, kept in the worklist as its pending call, and the unit returns
     /// `Fault::Suspended` with nothing committed; the next unit applies the call's reply first (P5-4). A `child` run's call
     /// does the same, so its siblings go on while it waits (P-058 L7).
-    pub(super) fn cascade_unit(
+    fn cascade_unit(
         &self,
         eid: &str,
         cascade: &mut Cascade,
-        visited: &mut DispatchVisits,
-        memory: &mut DispatchMemory,
-        outcomes: &mut Vec<(String, ProcessEventResult)>,
-        parks: bool,
-        child: bool,
+        RunState { visited, memory, outcomes }: RunState<'_>,
+        mode: RunMode,
         scope: &UnitScope,
     ) -> Result<bool, Fault> {
         if let Some(pending) = cascade.called.take() {
@@ -855,11 +868,11 @@ impl crate::kernel::Turn<'_> {
         let mut creates = false;
         if item.listen_key.is_none() && item.repaint.is_none() {
             // An item with no row of its own steps the run's row, as the cascade below reads it (EXEC-STEP-1a).
-            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
+            match self.unit_owner_in(&item.trait_name, Some(item.row.as_deref().unwrap_or(eid)), mode.parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
                 super::owners::UnitOwner::Send(pool, owner) => {
                     tracing::trace!(trait_name = %item.trait_name, row = %item.row.as_deref().unwrap_or(eid), event = %item.event, to = ?owner, from = ?self.owner_index(), "owner:send");
                     let emitter = RuntimeKernel::delivery_emitter(&item);
-                    self.send_unit(&pool, owner, item, None, emitter, cascade, visited, memory, scope);
+                    self.send_unit(&pool, owner, Outbound { item, at: None, emitter }, cascade, &RunState { visited, memory, outcomes }, scope);
                     return Ok(true);
                 }
                 super::owners::UnitOwner::Here => {}
@@ -919,11 +932,12 @@ impl crate::kernel::Turn<'_> {
                 }
                 Ok(row) => {
                     drop(key_steps);
-                    let here = match self.unit_owner_in(&item.trait_name, Some(&row), parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
+                    let here = match self.unit_owner_in(&item.trait_name, Some(&row), mode.parks, scope.session().map(|session| &**session)).map_err(Fault::from)? {
                         super::owners::UnitOwner::Send(pool, owner) => {
                             tracing::trace!(trait_name = %item.trait_name, row = %row, event = %item.event, to = ?owner, from = ?self.owner_index(), "owner:send");
                             let at = Box::new((item.trait_name.clone(), row));
-                            self.send_unit(&pool, owner, item, Some(at), Some(listen_key.emitter.clone()), cascade, visited, memory, scope);
+                            let outbound = Outbound { item, at: Some(at), emitter: Some(listen_key.emitter.clone()) };
+                            self.send_unit(&pool, owner, outbound, cascade, &RunState { visited, memory, outcomes }, scope);
                             return Ok(true);
                         }
                         super::owners::UnitOwner::Here => {
@@ -974,7 +988,7 @@ impl crate::kernel::Turn<'_> {
         let unit = UnitStep { item, row, keyed, queued_row, view, at_cap, delivered: memory.delivered(), room };
         let reply = match call {
             None => self.step_unit(unit, visited, &cascade.queue),
-            Some((pool, to)) if parks || child || self.host_runner().is_some() => {
+            Some((pool, to)) if mode.parks || mode.child || self.host_runner().is_some() => {
                 cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, visited, scope)));
                 return Err(Fault::Suspended);
             }
@@ -1008,23 +1022,21 @@ impl crate::kernel::Turn<'_> {
         &self,
         pool: &Arc<super::owners::OwnerPool>,
         to: super::process::ProcessId,
-        item: CascadeItem,
-        at: Option<Box<(String, String)>>,
-        emitter: Option<String>,
+        outbound: Outbound,
         cascade: &mut Cascade,
-        visited: &DispatchVisits,
-        memory: &DispatchMemory,
+        run: &RunState<'_>,
         scope: &UnitScope,
     ) {
+        let Outbound { item, at, emitter } = outbound;
         let (trait_name, event) = (item.trait_name.clone(), item.event.clone());
         let context = self.carrier_for_item(&scope.context, item.asker.as_ref(), item.asker_row.as_ref());
         let ticket = context.lineage().map(|lineage| lineage.ticket());
         let sent = super::owners::SentUnit {
             item,
             at,
-            visited: visited.clone(),
+            visited: run.visited.clone(),
             steps: cascade.steps,
-            memory: memory.clone(),
+            memory: run.memory.clone(),
             context,
             ticket,
         };

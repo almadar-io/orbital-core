@@ -10,10 +10,6 @@ use crate::resumable::{
     ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
 };
 
-impl RuntimeKernel {
-
-}
-
 impl crate::kernel::Turn<'_> {
     /// [`Self::resolve_rows`] with the reads it makes asked for the step `io` views: the store's handler asks through `io`.
     fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
@@ -33,7 +29,7 @@ impl crate::kernel::Turn<'_> {
             Some(rows) => crate::effects::executor::PersistenceHandler::list(&*rows, &read.entity),
             None => crate::effects::executor::PersistenceHandler::list(&*self.rows, &read.entity),
         }?;
-        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer, Some(&self.steps()), self.islands().as_ref())?;
+        let scoped = self.read_rows_as(&read.entity, &listed, read.viewer.as_ref(), Some(&self.steps()), self.islands().as_ref())?;
         let rows: Vec<Value> = orbital_core_base::json_value::from_json_value(&scoped).map_err(|e| format!("parse scoped rows: {e}"))?;
         Ok(RowPage { total: rows.len(), rows })
     }
@@ -72,7 +68,7 @@ impl crate::kernel::Turn<'_> {
             next_id: 0,
             store: None,
             seeds: None,
-            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned().unwrap_or(serde_json::Value::Null) })),
+            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned() })),
         })
     }
 

@@ -3662,7 +3662,7 @@ mod kernel_step {
         assert_eq!(rows.len(), 2, "{got}");
         assert_eq!(rows[0], json!({ "orbital": "A", "trait": "Prog", "stepOwner": "program", "per": null, "keyed": false }), "{got}");
         assert_eq!((rows[1]["trait"].as_str(), rows[1]["keyed"].as_bool(), rows[1]["stepOwner"].as_str()), (Some("Rows"), Some(true), Some("")), "{got}");
-        assert!(rows[1]["per"].is_array(), "{got}");
+        assert_eq!(rows[1]["per"], json!(["str/concat", "", "@payload.key"]), "{got}");
     }
 
     #[test]

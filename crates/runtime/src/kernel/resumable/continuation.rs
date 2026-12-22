@@ -278,10 +278,10 @@ pub struct ResolveContinuation {
     pub(crate) service_read: Option<Box<ServiceRead>>,
 }
 
-/// The entity a service read lists and the viewer (`null`: none) whose `@read` narrows it.
+/// The entity a service read lists and the viewer whose `@read` narrows it.
 pub(crate) struct ServiceRead {
     pub(crate) entity: String,
-    pub(crate) viewer: serde_json::Value,
+    pub(crate) viewer: Option<serde_json::Value>,
 }
 
 impl ResolveContinuation {

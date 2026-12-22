@@ -4,6 +4,7 @@
 
 use super::*;
 use super::resumable::DispatchOutcomes;
+use crate::tick_clock::ClockKind;
 
 /// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
 pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
@@ -12,9 +13,16 @@ pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 const ARMED_PREFIX: &str = "$armed:";
 const ARMED_ROW: &str = "$armed";
 
-/// The key an armed event's tick name carries; `None` for a declared tick.
-pub(super) fn armed_key(tick: &str) -> Option<&str> {
-    tick.strip_prefix(ARMED_PREFIX)
+/// What a tick name of the deadline table holds: a tick its trait declares, or the key of an armed event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadlineKey<'a> {
+    Declared,
+    Armed(&'a str),
+}
+
+/// [`ARMED_PREFIX`] is reserved: no declared tick's name begins with it.
+fn deadline_key(tick: &str) -> DeadlineKey<'_> {
+    tick.strip_prefix(ARMED_PREFIX).map_or(DeadlineKey::Declared, DeadlineKey::Armed)
 }
 
 /// The event the row armed under `key` names.
@@ -30,8 +38,9 @@ pub(crate) struct ClockRow {
     pub key: String,
     pub at: f64,
     pub trait_name: String,
-    pub kind: &'static str,
-    pub tick: String,
+    pub kind: ClockKind,
+    /// The tick the row fires, or the event for [`ClockKind::Deadline`].
+    pub fires: String,
     pub rows: Vec<String>,
     pub session: Option<String>,
 }
@@ -322,7 +331,7 @@ impl RuntimeKernel {
 impl RuntimeKernel {
     /// Whether `tick` names an armed event and no declared tick.
     pub fn is_armed_tick(&self, tick: &str) -> bool {
-        armed_key(tick).is_some()
+        matches!(deadline_key(tick), DeadlineKey::Armed(_))
     }
 
     /// Arm `event` for `trait_name` at the epoch instant `at` under `key`, held by the process of `session` (`None`: the
@@ -338,14 +347,13 @@ impl RuntimeKernel {
 
     /// Take `key`'s armed event off the table; answers whether one was armed.
     pub(crate) fn cancel_event(&self, key: &str) -> bool {
-        let tick = format!("{ARMED_PREFIX}{key}");
         let mut cancelled = false;
         for (process, (trait_name, name), row, _) in self.records.armed_table() {
-            if name.as_str() != tick {
+            if deadline_key(&name) != DeadlineKey::Armed(key) {
                 continue;
             }
             if let Some(session) = process.session() {
-                self.records.rearm_deadline(&session, trait_name.as_str(), &tick, row, None);
+                self.records.rearm_deadline(&session, trait_name.as_str(), name.as_str(), row, None);
                 cancelled = true;
             }
         }
@@ -365,7 +373,7 @@ impl RuntimeKernel {
     /// it: an event fires once, and its key is free to arm again at the same instant.
     pub(super) fn take_due_events(&self, trait_name: &str, tick: &str, now: f64) -> TakenEvents {
         let (mut events, mut failed) = (Vec::new(), Vec::new());
-        let Some(key) = armed_key(tick) else {
+        let DeadlineKey::Armed(key) = deadline_key(tick) else {
             failed.push(format!("clock/table: {tick} of {trait_name} is no armed event's tick"));
             return (events, failed);
         };
@@ -397,20 +405,20 @@ impl RuntimeKernel {
         for (trait_name, tick, kind, in_ms) in self.deadlines.clock.lock().rows(self.clock_monotonic_ms()) {
             let listed = self.entity_source.list(&self.tick_entity_type(&trait_name)).map_err(|error| format!("clock/table: the rows of {trait_name}'s {tick} tick could not be listed: {error}"))?;
             let covered = self.tick_rows(&trait_name, super::RUNTIME_SINGLETON, &listed).into_iter().filter_map(|row| row.entity_id).collect();
-            rows.push(ClockRow { key: format!("{trait_name}.{tick}"), at: now + in_ms as f64, trait_name, kind, tick, rows: covered, session: None });
+            rows.push(ClockRow { key: format!("{trait_name}.{tick}"), at: now + in_ms as f64, trait_name, kind, fires: tick, rows: covered, session: None });
         }
         if !self.tick_paused() {
             for (process, (trait_name, tick), (state_entity, entity_id), at) in self.records.armed_table() {
                 let session = process.viewer_arc().map(|viewer| viewer.to_string());
-                let (key, kind, fires, covered) = match armed_key(tick.as_str()) {
-                    Some(key) => {
+                let (key, kind, fires, covered) = match deadline_key(&tick) {
+                    DeadlineKey::Armed(key) => {
                         let event = armed_event(key, &entity_id)?;
-                        (key.to_string(), "deadline", event.to_string(), Vec::new())
+                        (key.to_string(), ClockKind::Deadline, event.to_string(), Vec::new())
                     }
-                    None if self.tick_runs(trait_name.as_str(), tick.as_str()) && !self.due_tick_held(trait_name.as_str(), tick.as_str()) => (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), tick.as_str()), "tick", tick.to_string(), vec![entity_id]),
-                    None => continue,
+                    DeadlineKey::Declared if self.tick_runs(trait_name.as_str(), tick.as_str()) && !self.due_tick_held(trait_name.as_str(), tick.as_str()) => (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), tick.as_str()), ClockKind::Tick, tick.to_string(), vec![entity_id]),
+                    DeadlineKey::Declared => continue,
                 };
-                rows.push(ClockRow { key, at, trait_name: trait_name.to_string(), kind, tick: fires, rows: covered, session });
+                rows.push(ClockRow { key, at, trait_name: trait_name.to_string(), kind, fires, rows: covered, session });
             }
         }
         rows.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| a.key.cmp(&b.key)));
@@ -745,7 +753,13 @@ mod clock_tests {
         kernel.arm_event(None, "k", "Pulse", "DONE", 1.0).unwrap();
         let rows = kernel.clock_rows().unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!((rows[0].key.as_str(), rows[0].kind, rows[0].tick.as_str()), ("k", "deadline", "DONE"));
+        assert_eq!((rows[0].key.as_str(), rows[0].kind, rows[0].fires.as_str()), ("k", ClockKind::Deadline, "DONE"));
+    }
+
+    #[test]
+    fn control_each_clock_kind_keeps_its_text() {
+        let kinds = [ClockKind::Interval, ClockKind::Cron, ClockKind::Tick, ClockKind::Deadline];
+        assert_eq!(kinds.map(ClockKind::as_str), ["interval", "cron", "tick", "deadline"]);
     }
 
     #[test]

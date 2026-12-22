@@ -122,8 +122,7 @@ impl crate::kernel::Turn<'_> {
                     &evaluator,
                     &mut effect_results,
                     &mut entity_data,
-                    &mut nested,
-                    keep_runs,
+                    keep_runs.then_some(&mut nested),
                 ) {
                     *self.scratch().render_scopes.write() = outer_scopes;
                     return Err(fault.into());
@@ -181,8 +180,7 @@ impl crate::kernel::Turn<'_> {
         evaluator: &Evaluator,
         effect_results: &mut Vec<EffectResult>,
         entity_data: &mut PendingSets,
-        nested: &mut Vec<EffectRun>,
-        keep_runs: bool,
+        mut nested: Option<&mut Vec<EffectRun>>,
     ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
         let secreted = self.with_operator_credentials(effect_expr, ctx, evaluator);
         let ctx = secreted.as_ref().unwrap_or(ctx);
@@ -220,7 +218,7 @@ impl crate::kernel::Turn<'_> {
                                 }
                             }
                             for body in items.iter().skip(2) {
-                                self.trace_child(body, &child_ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
+                                self.trace_child(body, &child_ctx, evaluator, effect_results, entity_data, nested.as_deref_mut())?;
                                 if effect_results.iter().any(is_thrown_failure) {
                                     break;
                                 }
@@ -228,7 +226,7 @@ impl crate::kernel::Turn<'_> {
                         }
                         "do" => {
                             for body in items.iter().skip(1) {
-                                self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
+                                self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested.as_deref_mut())?;
                                 if effect_results.iter().any(is_thrown_failure) {
                                     break;
                                 }
@@ -244,7 +242,7 @@ impl crate::kernel::Turn<'_> {
                                 };
                                 let branch = if holds { items.get(2) } else { items.get(3) };
                                 if let Some(branch) = branch {
-                                    self.trace_child(branch, ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
+                                    self.trace_child(branch, ctx, evaluator, effect_results, entity_data, nested.as_deref_mut())?;
                                 }
                             }
                         }
@@ -258,7 +256,7 @@ impl crate::kernel::Turn<'_> {
                                 };
                                 if holds {
                                     for body in items.iter().skip(2) {
-                                        self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested, keep_runs)?;
+                                        self.trace_child(body, ctx, evaluator, effect_results, entity_data, nested.as_deref_mut())?;
                                         if effect_results.iter().any(is_thrown_failure) {
                                             break;
                                         }
@@ -277,7 +275,7 @@ impl crate::kernel::Turn<'_> {
         self.exec_leaf_effect(effect_expr, ctx, evaluator, effect_results, entity_data)
     }
 
-    /// One body effect of a compound, run and recorded under it.
+    /// One body effect of a compound, run and, when the step keeps runs, recorded in `runs` under it.
     fn trace_child(
         &self,
         body: &SExpression,
@@ -285,15 +283,15 @@ impl crate::kernel::Turn<'_> {
         evaluator: &Evaluator,
         effect_results: &mut Vec<EffectResult>,
         entity_data: &mut PendingSets,
-        nested: &mut Vec<EffectRun>,
-        keep_runs: bool,
+        runs: Option<&mut Vec<EffectRun>>,
     ) -> Result<(), orbital_core_base::language_data::LanguageDataError> {
+        let Some(runs) = runs else {
+            return self.exec_effect_expr(body, ctx, evaluator, effect_results, entity_data, None);
+        };
         let before = effect_results.len();
         let mut inner = Vec::new();
-        self.exec_effect_expr(body, ctx, evaluator, effect_results, entity_data, &mut inner, keep_runs)?;
-        if keep_runs {
-            nested.push(effect_run(body, &effect_results[before..], is_compound(body).then_some(inner)));
-        }
+        self.exec_effect_expr(body, ctx, evaluator, effect_results, entity_data, Some(&mut inner))?;
+        runs.push(effect_run(body, &effect_results[before..], is_compound(body).then_some(inner)));
         Ok(())
     }
 
@@ -999,13 +997,13 @@ impl crate::kernel::Turn<'_> {
     /// replay from the journal draws the same values and two dispatches draw different ones. It asks through the
     /// port as the step in flight sees it, so the draw is journaled in that step.
     pub(super) fn prob_entropy(&self) -> EntropySource {
-        dispatch_scope::entropy_from(Arc::new(self.step_io()))
+        dispatch_scope::entropy_from(self.step_io())
     }
 
     /// The boundary a cryptographic operator that draws entropy runs through: the entropy is fresh and never journaled,
     /// the journal records the operator's output, and a replay returns it without running the operator.
     pub(super) fn sealed_outputs(&self) -> SealedOutputs {
-        dispatch_scope::sealed_from(Arc::new(self.step_io()))
+        dispatch_scope::sealed_from(self.step_io())
     }
 }
 
@@ -1119,10 +1117,6 @@ impl std::fmt::Display for EffectSite {
             (None, _) => f.write_str("no trait step in flight"),
         }
     }
-}
-
-impl RuntimeKernel {
-
 }
 
 impl crate::kernel::Turn<'_> {
@@ -1265,6 +1259,31 @@ mod seed_writer_step_tests {
         assert!(turn.step_is_seed_writer(), "control: the event entry of the seed writer");
         let _tick = turn.enter_tick_step();
         assert!(!turn.step_is_seed_writer(), "a tick of the seed writer");
+    }
+}
+
+#[cfg(test)]
+mod nested_run_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    #[test]
+    fn a_kept_step_records_each_compound_body_under_it_and_an_unkept_step_records_none() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let turn = kernel.program_turn();
+        let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!(["do", ["if", true, ["set", "@entity.n", 1]], ["when", false, ["set", "@entity.n", 2]]])).expect("an effect");
+        let effects = [effect];
+        let (_, _, runs, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, true).expect("runs");
+        let body = runs[0].nested.as_ref().expect("a compound");
+        assert_eq!(body.len(), 2);
+        assert_eq!(body[0].nested.as_ref().map(Vec::len), Some(1));
+        assert_eq!(body[1].nested.as_ref().map(Vec::len), Some(0));
+        let before = BUILT_RUNS.with(std::cell::Cell::get);
+        let (results, _, unkept, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, false).expect("runs");
+        assert_eq!(BUILT_RUNS.with(std::cell::Cell::get), before);
+        assert!(unkept.is_empty());
+        assert_eq!(results.len(), 1, "control: the unkept step still runs the set");
     }
 }
 

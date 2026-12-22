@@ -6,7 +6,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::{RuntimeKernel, RUNTIME_SINGLETON};
+use super::RUNTIME_SINGLETON;
 use orbital_core_base::value::{Value, ValueMap};
 
 const GUEST_VIEW: &str = "guest-view";
@@ -33,9 +33,6 @@ fn guest_view_painting(value: &Value, painter: &str) -> Option<(String, String)>
         Value::Array(items) => items.as_boxed().and_then(|items| items.iter().find_map(|item| guest_view_painting(item, painter))),
         _ => None,
     }
-}
-
-impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {

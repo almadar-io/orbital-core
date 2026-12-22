@@ -226,6 +226,27 @@ fn control_a_server_answer_with_no_outcomes_adds_none() {
     );
 }
 
+const SESSION_STEP: OwnerStep = OwnerStep { owner: OwnerClass::Session, crossing: false };
+
+/// Pin: the wire spells each owner class in lowercase.
+#[test]
+fn a_hop_owner_serializes_as_its_class_name() {
+    for (owner, text) in [(OwnerClass::Session, "session"), (OwnerClass::Shared, "shared"), (OwnerClass::Row, "row")] {
+        let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[OwnerStep { owner, crossing: true }], false);
+        let wire = serde_json::to_value(&hops[0]).unwrap();
+        assert_eq!((&wire["owner"], &wire["crossing"]), (&serde_json::json!(text), &serde_json::json!(true)));
+    }
+}
+
+/// Pin: a frame names only the traits that moved; a dispatch names every one.
+#[test]
+fn a_frame_answer_names_moved_states_only() {
+    let outcomes = [("Still".to_string(), empty_result("idle", true)), ("Moved".to_string(), empty_result("ready", true))];
+    let frame = EventResponse::from_frame_results(&outcomes);
+    assert_eq!(frame.states.keys().map(String::as_str).collect::<Vec<_>>(), ["Moved"]);
+    assert_eq!(EventResponse::from_process_results(&outcomes, "Still", "GO").states.len(), 2);
+}
+
 fn empty_result(new_state: &str, executed: bool) -> ProcessEventResult {
     ProcessEventResult {
         cost: None,
@@ -261,7 +282,7 @@ fn a_hop_names_its_fired_arm_without_entity_recording() {
     let mut fired = empty_result("editing", true);
     fired.event = Some("KEY".to_string());
     fired.fired_arm = Some(2);
-    let hops = TransitionHop::of_outcomes_owned(&[("Modes".to_string(), fired)], &[("session", false)], true);
+    let hops = TransitionHop::of_outcomes_owned(&[("Modes".to_string(), fired)], &[SESSION_STEP], true);
     assert_eq!(hops.len(), 1);
     assert_eq!(hops[0].fired_arm, Some(2));
     assert_eq!(hops[0].observed, None);
@@ -291,7 +312,7 @@ fn fired_with_one_effect() -> ProcessEventResult {
 /// A hop names what ran (trait, from, to, event, arm) for the client fold; its effects are a verifier's (P-049).
 #[test]
 fn a_hop_without_effect_recording_carries_its_identity_and_no_effects() {
-    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[("session", false)], false);
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[SESSION_STEP], false);
     assert_eq!(hops.len(), 1);
     assert_eq!((hops[0].trait_name.as_str(), hops[0].from.as_str(), hops[0].to.as_str(), hops[0].event.as_deref().unwrap_or_default()), ("Grid", "idle", "ready", "RASM_PLACE"));
     assert!(hops[0].effects.is_empty());
@@ -299,7 +320,7 @@ fn a_hop_without_effect_recording_carries_its_identity_and_no_effects() {
 
 #[test]
 fn control_a_hop_with_effect_recording_carries_its_effects() {
-    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[("session", false)], true);
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired_with_one_effect())], &[SESSION_STEP], true);
     assert_eq!(hops[0].effects.len(), 1);
 }
 
@@ -319,7 +340,7 @@ fn a_hop_reports_a_compound_effects_nested_effects() {
     let mut fired = empty_result("ready", true);
     fired.event = Some("GO".to_string());
     fired.effect_runs = vec![EffectRun { effect: S::Array(vec![S::string("do")].into()), nested: Some(vec![leaf("set"), leaf("emit")]), ..leaf("do") }, leaf("render-ui")];
-    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired)], &[("session", false)], true);
+    let hops = TransitionHop::of_outcomes_owned(&[("Grid".to_string(), fired)], &[SESSION_STEP], true);
     let nested = hops[0].effects[0].nested.as_ref().expect("a compound carries its nested list");
     assert_eq!(nested.iter().map(|e| e.effect_type.as_str()).collect::<Vec<_>>(), ["set", "emit"]);
     assert_eq!(hops[0].effects[1].nested, None);
@@ -329,7 +350,7 @@ fn a_hop_reports_a_compound_effects_nested_effects() {
 fn control_an_unfired_step_is_no_hop() {
     let mut blocked = empty_result("idle", false);
     blocked.event = Some("KEY".to_string());
-    assert!(TransitionHop::of_outcomes_owned(&[("Modes".to_string(), blocked)], &[("session", false)], true).is_empty());
+    assert!(TransitionHop::of_outcomes_owned(&[("Modes".to_string(), blocked)], &[SESSION_STEP], true).is_empty());
 }
 
 fn bulk_value(rows: usize) -> Value {

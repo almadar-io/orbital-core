@@ -539,7 +539,7 @@ impl crate::kernel::Turn<'_> {
                 self.io
                     .run_step_as(journal, std::mem::take(&mut c.reads), asker, |io| {
                         let _unit = crate::kernel::scheduler::atomic_unit_scope();
-                        self.unit(&mut c.run, parks, child, io)
+                        self.unit(&mut c.run, super::units::RunMode { parks, child }, io)
                     });
             let committed = std::mem::replace(&mut *self.scratch().suspended_commit.write(), outer_commit);
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();

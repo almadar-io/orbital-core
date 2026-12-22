@@ -1080,7 +1080,7 @@ impl crate::kernel::Turn<'_> {
         firing: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
-        if super::super::deadlines::armed_key(tick_name).is_some() {
+        if self.is_armed_tick(tick_name) {
             return self.start_armed_events(trait_name, tick_name);
         }
         self.ensure_trait_loaded(trait_name)?;

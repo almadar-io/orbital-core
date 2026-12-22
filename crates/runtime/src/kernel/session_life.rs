@@ -340,11 +340,16 @@ impl SessionLives {
     }
 
     /// Whether a session is quiet now: its streams have all dropped, or it never opened one and has been quiet past the
-    /// host's expiry, and nothing of its own runs or is pending.
-    fn quiet_now(&self) -> impl Fn(&str, &Life) -> bool {
-        let pending = self.pending.read().clone();
+    /// host's expiry, and nothing of its own runs or is pending. `None` while no lifetime is over, so a pass with nothing
+    /// to free collects nothing.
+    fn quiet_now(&self) -> Option<impl Fn(&str, &Life) -> bool> {
         let expiry = *self.unconnected_expiry_ms.read();
         let now = orbital_core_base::time_util::now_millis();
+        let over = move |life: &Life| life.active == 0 && (life.dropped || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry)));
+        if !self.lives.lock().values().any(over) {
+            return None;
+        }
+        let pending = self.pending.read().clone();
         let guest_busy: std::collections::HashSet<String> = self
             .guests
             .read()
@@ -356,10 +361,7 @@ impl SessionLives {
             .kernel()
             .map(|kernel| kernel.sessions_with_owner_mail())
             .unwrap_or_default();
-        move |session: &str, life: &Life| {
-            let ended = life.dropped || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry));
-            ended && life.active == 0 && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session) && !mailed.contains(session)
-        }
+        Some(move |session: &str, life: &Life| over(life) && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session) && !mailed.contains(session))
     }
 
     /// How many milliseconds until the first stream-less session's declared expiry passes; `None` with no expiry declared
@@ -378,7 +380,7 @@ impl SessionLives {
             .filter(|(_, life)| !life.opened && !life.dropped && life.active == 0)
             .filter_map(|(session, life)| {
                 let left = u64::try_from(life.idle_since_ms.saturating_add(expiry).saturating_sub(now)).unwrap_or(0);
-                let names = left > 0 || quiet(session.as_str(), life);
+                let names = left > 0 || quiet.as_ref().is_some_and(|quiet| quiet(session.as_str(), life));
                 busy |= !names;
                 names.then_some(left)
             })
@@ -433,7 +435,7 @@ impl SessionLives {
     fn free_quiet(&self) {
         self.prune_ended();
         let quiet: Vec<String> = {
-            let quiet = self.quiet_now();
+            let Some(quiet) = self.quiet_now() else { return };
             let mut lives = self.lives.lock();
             let chosen: Vec<String> = lives.iter().filter(|(session, life)| quiet(session.as_str(), *life)).map(|(session, _)| session.clone()).collect();
             let mut ending = self.ending.lock();
@@ -597,9 +599,6 @@ impl RuntimeKernel {
         self.session_lives.request_end(session)
     }
 
-    /// Run `session`'s asked-for end in its scheduler's turn (EXEC-DIST-9): the message its mailbox holds, or a mount that
-    /// must not overtake it. The turn is taken once no dispatch of the session waits on a call, so the session's
-    /// dispatch in hand ends first.
     /// The end message `session`'s mailbox runs on this, its scheduler kernel: it runs only if no dispatch of the session
     /// waits on a call, else answers `false` and is sent again; it never waits.
     pub(super) fn end_session_now(&self, session: &str) -> bool {
@@ -842,6 +841,19 @@ mod tests {
     fn control_a_request_during_end_is_refused() {
         let (_, refused) = end_with_reentering_host();
         assert!(refused, "a request entered the session while its end ran");
+    }
+
+    /// EXEC-DIST-9: a pass reads who is busy only once some lifetime is over.
+    #[test]
+    fn a_pass_with_no_lifetime_over_judges_no_session() {
+        let kernel = program();
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        assert!(kernel.session_lives.quiet_now().is_none(), "an open stream's lifetime is not over");
+        kernel.session_lives.lives.lock().get_mut("ana").expect("the stream's lifetime").dropped = true;
+        assert!(kernel.session_lives.quiet_now().is_some(), "control: a dropped lifetime is judged");
+        drop(stream);
+        assert!(kernel.session_ended("ana"));
     }
 
     /// Control: with no owners served, the stream's end frees its quiet session at once.

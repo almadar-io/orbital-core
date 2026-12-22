@@ -241,11 +241,12 @@ impl GpuTable {
     }
 }
 
-/// A running step's staged table and the snapshot it was cloned from, so its settle applies only what the step changed.
+/// A running step's staged table and the snapshot it started from, so its settle applies only what the step changed. Both
+/// share their source until written.
 #[derive(Debug)]
 struct Staging {
-    base: GpuTable,
-    table: GpuTable,
+    base: Arc<GpuTable>,
+    table: Arc<GpuTable>,
 }
 
 /// The run whose unit stages: its scratch's id.
@@ -253,7 +254,7 @@ pub(super) type StageKey = u64;
 
 #[derive(Debug, Default)]
 struct GpuInner {
-    committed: GpuTable,
+    committed: Arc<GpuTable>,
     /// Each running unit's staged copy, by its run's scratch id: a unit stages and settles its own, never another run's.
     staged: std::collections::HashMap<StageKey, Staging>,
     /// A keyed ask the host deferred, by host key: its op and what its answer does to the table once the completion
@@ -276,7 +277,7 @@ impl GpuState {
 
     fn seen<R>(&self, kernel: StageKey, f: impl FnOnce(&GpuTable) -> R) -> R {
         let inner = self.inner.lock();
-        f(inner.staged.get(&kernel).map_or(&inner.committed, |staging| &staging.table))
+        f(inner.staged.get(&kernel).map_or(&*inner.committed, |staging| &*staging.table))
     }
 
     fn staged<R>(&self, kernel: StageKey, f: impl FnOnce(&mut GpuTable) -> R) -> R {
@@ -284,16 +285,21 @@ impl GpuState {
         let inner = &mut *inner;
         let committed = &inner.committed;
         let staging = inner.staged.entry(kernel).or_insert_with(|| Staging {
-            base: committed.clone(),
-            table: committed.clone(),
+            base: Arc::clone(committed),
+            table: Arc::clone(committed),
         });
-        f(&mut staging.table)
+        f(Arc::make_mut(&mut staging.table))
     }
 
     pub(super) fn settle(&self, kernel: StageKey, committed: bool) {
         let mut inner = self.inner.lock();
         if let (Some(staging), true) = (inner.staged.remove(&kernel), committed) {
-            inner.committed.merge(&staging.base, &staging.table);
+            // Nothing else was committed since the step staged: its table is the merge.
+            if Arc::ptr_eq(&inner.committed, &staging.base) {
+                inner.committed = staging.table;
+            } else {
+                Arc::make_mut(&mut inner.committed).merge(&staging.base, &staging.table);
+            }
         }
     }
 
@@ -308,10 +314,17 @@ impl GpuState {
     /// Drop what `session` opened from the committed table and from every running step's staged one.
     fn session_ended(&self, session: &str) -> Vec<i64> {
         let mut inner = self.inner.lock();
-        let mut dead = inner.committed.end_session(session);
+        let end = |table: &mut Arc<GpuTable>| {
+            if table.holds_session(session) {
+                Arc::make_mut(table).end_session(session)
+            } else {
+                Vec::new()
+            }
+        };
+        let mut dead = end(&mut inner.committed);
         for staging in inner.staged.values_mut() {
-            dead.extend(staging.base.end_session(session));
-            dead.extend(staging.table.end_session(session));
+            dead.extend(end(&mut staging.base));
+            dead.extend(end(&mut staging.table));
         }
         dead.sort_unstable();
         dead.dedup();
@@ -326,10 +339,10 @@ impl GpuState {
     /// Apply a completion's change in the committed table and in every running step's staged one.
     fn completed(&self, change: impl Fn(&mut GpuTable) -> Result<(), OsError>) -> Result<(), OsError> {
         let mut inner = self.inner.lock();
-        change(&mut inner.committed)?;
+        change(Arc::make_mut(&mut inner.committed))?;
         for staging in inner.staged.values_mut() {
-            change(&mut staging.base)?;
-            change(&mut staging.table)?;
+            change(Arc::make_mut(&mut staging.base))?;
+            change(Arc::make_mut(&mut staging.table))?;
         }
         Ok(())
     }
@@ -1367,7 +1380,7 @@ mod owner_staging_tests {
     }
 
     fn committed(kernel: &RuntimeKernel) -> GpuTable {
-        kernel.gpu.inner.lock().committed.clone()
+        GpuTable::clone(&kernel.gpu.inner.lock().committed)
     }
 
     fn live_device(table: &GpuTable, id: i64) -> bool {
@@ -1386,6 +1399,23 @@ mod owner_staging_tests {
 
     fn adds_device(kernel: &RuntimeKernel, owner: &Owner, id: i64) {
         owner.staged_gpu(kernel, |table| table.add_device(id, 64, None)).expect("add device");
+    }
+
+    #[test]
+    fn a_staging_shares_the_committed_table_until_it_writes() {
+        let program = program();
+        seed_devices(&program, &[1]);
+        let a = Owner::new();
+        adds_device(&program, &a, 2);
+        {
+            let inner = program.gpu.inner.lock();
+            let staging = &inner.staged[&a.0.id()];
+            assert!(Arc::ptr_eq(&staging.base, &inner.committed), "staging copied the table it only diffs against");
+            assert!(!Arc::ptr_eq(&staging.table, &inner.committed));
+        }
+        a.settle_gpu(&program, true);
+        let table = committed(&program);
+        assert!(live_device(&table, 1) && live_device(&table, 2));
     }
 
     #[test]

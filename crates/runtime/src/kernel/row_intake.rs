@@ -67,7 +67,7 @@ impl RowCheck<'_> {
             return None;
         }
         let shape = self.shape(entity_type).ok().flatten()?;
-        canonical_instants(row, &shape.ty, &shape.named)
+        canonical_instants_at(row, &shape.ty, &shape.named)
     }
 
     /// Why `row` (the row `id` names) does not fit `entity_type`'s declaration, when it does not.
@@ -278,8 +278,6 @@ pub(crate) struct WholeRow {
 }
 
 impl WholeRow {
-    /// `row` made whole: a field it lacks, or holds as null while declaring no null, reads as its declared default; a required one with no default is a misfit.
-    /// `None` when the row already names every such field.
     /// Whether `row` has an unset defaulted field; an error when it lacks a required field.
     fn fills(&self, entity_type: &str, row: &Value) -> Result<bool, String> {
         let Value::Object(fields) = row else { return Ok(false) };
@@ -494,6 +492,17 @@ mod shape_tests {
             { "name": "meta", "type": "object", "properties": { "tag": { "type": "string" } } }
         ]));
         assert!(entity_row_type(&shaped).is_ok(), "control: a declared record has a shape");
+    }
+
+    #[test]
+    fn an_instant_in_another_spelling_is_rewritten_at_its_declared_position_only() {
+        let ty = OirType::Array { inner: Box::new(OirType::DateTime) };
+        let text = |s: &str| Value::string(s.to_string());
+        let offset = Value::array(vec![text("2026-01-01T01:00:00+01:00")]);
+        let rendered = Value::array(vec![text(&crate::mock_random::iso_from_ms(1_767_225_600_000.0))]);
+        assert_eq!(canonical_instants(&offset, &ty, &Default::default()), Some(rendered.clone()));
+        assert_eq!(canonical_instants(&rendered, &ty, &Default::default()), None, "control: already rendered");
+        assert_eq!(canonical_instants(&offset, &OirType::Number, &Default::default()), None, "control: not declared an instant");
     }
 
     #[test]

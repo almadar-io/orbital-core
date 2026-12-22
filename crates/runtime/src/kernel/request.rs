@@ -112,10 +112,6 @@ pub enum Opened {
     Run(Box<RequestRun>),
 }
 
-impl RuntimeKernel {
-
-}
-
 impl crate::kernel::Turn<'_> {
     /// Admit `request` into its session (EXEC-DIST-19), refused as every host names it.
     pub fn admit_or_refuse(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, RequestFailure> {

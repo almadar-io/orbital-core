@@ -281,13 +281,6 @@ impl orbital_core_eval::evaluator::context::StepRun for RunIdentity {
     }
 }
 
-/// The program's `[identity]` entity, as the sign-in needs it.
-struct IdentityDecl {
-    name: String,
-    runtime: bool,
-    fields: Vec<String>,
-}
-
 enum Refusal {
     Suspended,
     Failed { kind: &'static str, error: String },
@@ -299,16 +292,9 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refusal {
 
 impl RuntimeKernel {
 
-    fn identity_decl(&self) -> Option<IdentityDecl> {
-        let schemas = self.program().schemas.clone();
-        schemas.values().find_map(|schema| {
-            let def = orbital_core_base::policy::identity_entity_def(schema)?;
-            Some(IdentityDecl {
-                name: def.name.clone(),
-                runtime: def.persistence == Some(Persistence::Runtime),
-                fields: def.fields.iter().filter_map(|f| f.name.clone()).collect(),
-            })
-        })
+    /// The program's `[identity]` entity, as `program` declares it.
+    fn identity_def(program: &super::program_snapshot::ProgramSnapshot) -> Option<&EntityDefinition> {
+        program.schemas.values().find_map(|schema| orbital_core_base::policy::identity_entity_def(schema))
     }
 
     /// The `@user.roster` fact [`Self::session_user`] stamps: the program keeps an `[identity]` roster.
@@ -318,14 +304,14 @@ impl RuntimeKernel {
 
     /// The row of a `[runtime]` identity: its declared defaults, `id` the subject, and each declared field a verified
     /// claim of the same name carries. It lives in the session's binding.
-    fn runtime_identity_row(&self, decl: &IdentityDecl, subject: &str, verified: &Value) -> Value {
+    fn runtime_identity_row(&self, decl: &EntityDefinition, subject: &str, verified: &Value) -> Value {
         let mut row = ValueMap::default();
         if let Some(Value::Array(claims)) = verified.get("claims") {
             for claim in claims.view().iter() {
                 let (Some(Value::String(claim_name)), Some(value)) = (claim.get("name"), claim.get("value")) else {
                     continue;
                 };
-                if claim_name.as_str() != "id" && decl.fields.iter().any(|f| f == claim_name.as_str()) && !value.is_null() {
+                if claim_name.as_str() != "id" && decl.fields.iter().any(|f| f.name.as_deref() == Some(claim_name.as_str())) && !value.is_null() {
                     row.insert(claim_name.to_string().into(), value.clone());
                 }
             }
@@ -539,7 +525,8 @@ impl crate::kernel::Turn<'_> {
             None | Some(IdentityBinding::Anonymous) => Ok(self.sessions.anonymous.clone()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Ok(user),
             Some(IdentityBinding::Subject { subject, .. }) => {
-                let Some(decl) = self.identity_decl() else {
+                let program = self.program();
+                let Some(decl) = RuntimeKernel::identity_def(&program) else {
                     return Ok(subject_user(&subject, None));
                 };
                 let io = self.step_io();
@@ -722,10 +709,10 @@ impl crate::kernel::Turn<'_> {
             Some(Value::String(subject)) if !subject.is_empty() => subject.to_string(),
             _ => return Err(refused("unsealed", "the Verified names no subject")),
         };
-        let decl = self
-            .identity_decl()
+        let program = self.program();
+        let decl = RuntimeKernel::identity_def(&program)
             .ok_or_else(|| refused("no-identity", "the program declares no [identity] entity"))?;
-        let user = if decl.runtime {
+        let user = if decl.persistence == Some(Persistence::Runtime) {
             let row = self.runtime_identity_row(&decl, &subject, verified);
             Some(subject_user(&subject, Some(&row)))
         } else {
