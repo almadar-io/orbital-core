@@ -177,7 +177,6 @@ impl RuntimeKernel {
                 }
             }));
         }
-        self.settle_host_work();
     }
 }
 
@@ -213,6 +212,7 @@ mod tests {
     fn sealing(kernel: &Arc<RuntimeKernel>) -> mpsc::Receiver<Vec<ProcessId>> {
         let (tx, rx) = mpsc::channel();
         kernel.seal(InMemoryEntityCache::new().copy_rows(), Box::new(move |sealed| tx.send(sealed.records.into_iter().map(|copy| copy.key).filter(|key| !matches!(key, ProcessId::Program)).collect()).expect("the test listens")));
+        kernel.settle_host_work();
         rx
     }
 
@@ -240,6 +240,7 @@ mod tests {
         let kernel = held_process(&key);
         let (tx, restored) = mpsc::channel();
         kernel.unseal(Arc::new(sealed()), Box::new(move || tx.send(()).expect("the test listens")));
+        kernel.settle_host_work();
         assert!(restored.try_recv().is_err(), "a held row's record was restored outside its turn");
         release(&kernel, &key);
         assert_eq!(restored.recv_timeout(Duration::from_secs(5)), Ok(()));
@@ -272,6 +273,7 @@ mod tests {
         kernel.records.write_states_with(&key, |states| states.insert_state(state_of_ana()));
         let (tx, rx) = mpsc::channel();
         kernel.seal(InMemoryEntityCache::new().copy_rows(), Box::new(move |sealed| tx.send(sealed).expect("the test listens")));
+        kernel.settle_host_work();
         let sealed = rx.recv_timeout(Duration::from_secs(5)).expect("sealed");
         (kernel, key, Arc::new(sealed))
     }
@@ -279,6 +281,7 @@ mod tests {
     fn restored(kernel: &Arc<RuntimeKernel>, sealed: Arc<Sealed>) {
         let (tx, rx) = mpsc::channel();
         kernel.unseal(sealed, Box::new(move || tx.send(()).expect("the test listens")));
+        kernel.settle_host_work();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
     }
 

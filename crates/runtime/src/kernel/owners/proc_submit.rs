@@ -244,7 +244,6 @@ impl RuntimeKernel {
                 if start {
                     pool.start(id.clone());
                 }
-                self.settle_host_work();
             }
         }
     }

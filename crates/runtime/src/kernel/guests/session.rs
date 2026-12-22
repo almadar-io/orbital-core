@@ -21,6 +21,17 @@ pub(super) fn guest_failed(refused: AgentPortFailure) -> crate::effects::executo
     crate::effects::executor::SubstrateFailure { message: refused.error, errors: refused.errors }
 }
 
+impl RuntimeKernel {
+    /// Whether an opener's `program/open` built this kernel, however it is hosted and scheduled.
+    pub fn is_guest(&self) -> bool {
+        self.settings.ends_with_opener.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(in crate::kernel) fn mark_guest(&self) {
+        self.settings.ends_with_opener.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// A hosted guest no scheduler threads or host runner serve is served by its opener's scheduler, as a host-less one is
 /// (EXEC-CONC-7): a queue of its own has no thread while the opener's thread waits on the guest.
 pub(super) fn serve_hosted_by_opener(guest: &Arc<RuntimeKernel>, opener: &RuntimeKernel, name: &str) -> Result<(), crate::kernel::KernelError> {
@@ -34,8 +45,6 @@ pub(super) fn serve_hosted_by_opener(guest: &Arc<RuntimeKernel>, opener: &Runtim
 /// Run `work` as a message of the process that owns it: the client session `session`'s, else the program's (EXEC-CONC-7).
 pub(in crate::kernel) fn in_owner(kernel: &Arc<RuntimeKernel>, session: Option<&str>, work: impl for<'k> FnOnce(&crate::kernel::Turn<'k>) + Send + 'static) {
     kernel.post_host_run(session, false, Box::new(work));
-    // Posted from outside a turn (an I/O thread), a calling-thread queue has no other thread to run it; inside one this runs nothing.
-    kernel.settle_host_work();
 }
 
 /// Run `work` as a message of the guest's program process (EXEC-CONC-7): what reads the guest's state to decide, and

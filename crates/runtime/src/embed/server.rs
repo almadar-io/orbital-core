@@ -100,6 +100,8 @@ struct Flight {
     /// The `program/dispatch { reply }` asks among its requests, and the ones the kernel answers itself.
     waits: ReplyAsks,
     owed: Owed,
+    /// Names the run that asked, for the live messages of a streaming call among its requests.
+    ran_as_ref: Option<String>,
 }
 
 /// What a parked dispatch still owes once the host has answered it.
@@ -111,13 +113,15 @@ enum Owed {
         dispatch: u64,
         /// The opened request the dispatch runs: its session is held active until the dispatch ends (EXEC-DIST-9).
         run: Box<RequestRun>,
-        /// The trait a tick firing runs: its response is the tick's, which never reports a rejected seed.
-        tick: Option<String>,
+        /// The tick a firing runs: its response is the tick's, which never reports a rejected seed.
+        tick: Option<TickAsked>,
+        wire: bool,
     },
     /// The target of a keyed call the kernel runs: the call's own completion answers it.
     Work(Arc<KernelWork>),
-    /// A turn nobody posted (a delivery, a driver's pass, a unit one of those called): its own mailbox ends it.
-    Unposted,
+    /// A turn nobody posted (a delivery, a driver's pass, a unit one of those called): its own mailbox ends it. The
+    /// scope is its run's.
+    Unposted(CallScope),
 }
 
 impl Owed {
@@ -128,7 +132,7 @@ impl Owed {
                 session: run.session().map(str::to_string),
             },
             Owed::Work(work) => work.scope.clone(),
-            Owed::Unposted => CallScope { asker: AskerWire { client_id: None, locale: None }, session: None },
+            Owed::Unposted(scope) => scope.clone(),
         }
     }
 }
@@ -219,12 +223,26 @@ fn replied_request(orbital: String, site: CallSiteWire, key: &str, op: &str, arg
     Some(site_request(orbital, site, event, payload))
 }
 
+/// Where a fired tick's one peer relay is queued (EXEC-TICK-7), fixed by how it was posted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RelayedBy {
+    Mailbox,
+    Request,
+}
+
+struct TickAsked {
+    trait_name: String,
+    relayed_by: RelayedBy,
+}
+
 /// A dispatch posted to its process's mailbox whose reply or host asks are still to come.
 struct Posted {
     token: u64,
     reply: ViewerReply,
     run: Box<RequestRun>,
-    tick: Option<String>,
+    tick: Option<TickAsked>,
+    /// The caller's declared [`RequestCaller::wire`]: the dispatch stream is a browser's.
+    wire: bool,
 }
 
 type Stream = Vec<crate::effects::live_push::StreamItem>;
@@ -245,8 +263,6 @@ type Direct = Option<Result<Landed, u64>>;
 /// A server-role kernel and the dispatches it has in flight.
 pub struct EmbeddedServer {
     core: Core,
-    /// The coalesced relay of tick-stamped dispatches to the other clients.
-    tick_relay: Mutex<super::tick_relay::TickRelay>,
     /// The live streams the host reported open, by the id it closes them with: while one is open its session lives.
     streams: Mutex<HashMap<u64, SessionStream>>,
     /// The row source the kernel was built over, carried to its forks.
@@ -369,12 +385,13 @@ impl Core {
         self.untold.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Tell the host of each untold answer, off any turn so its callback may drive; inside one, the host call that
-    /// drains the turn tells.
+    /// Tell the host of each untold answer, off any turn so its callback may drive; inside one, the kernel's wake
+    /// tells it once the draining call leaves.
     fn tell_ready(&self) {
         if refuse_in_turn().is_err() {
-            return;
+            return self.kernel.owe_host();
         }
+        self.kernel.host_told();
         while self.untold.fetch_update(Ordering::AcqRel, Ordering::Acquire, |untold| untold.checked_sub(1)).is_ok() {
             if let Some(told) = self.on_ready.get() {
                 told();
@@ -413,13 +430,13 @@ impl Core {
         }
         let turn = in_message(message, self.kernel.host_turn(request.client_id.as_deref()));
         let run = match turn.open_request(orbital, &request, caller).map_err(Core::refused)? {
-            Opened::Answered(answer) => return Ok((ServerProgress::Done(*answer), Stream::new())),
+            Opened::Answered(answer) => return Ok((self.done(*answer, request.client_id.as_deref(), caller.wire)?, Stream::new())),
             Opened::Run(run) => run,
         };
         let turn_a = in_message(message, self.kernel.host_turn(run.runs_in()));
-        let _locale = turn_a.enter_locale(request.locale.as_deref()).map_err(|e| e.to_string())?;
+        let _locale = turn_a.enter_locale(run.locale()).map_err(|e| e.to_string())?;
         if let Some(tick) = request.run_tick.as_ref() {
-            return self.start_tick(message, ticket, tick, run);
+            return self.start_tick(message, ticket, tick, run, caller.wire);
         }
         let entity_id = run.entity_id.clone();
         let event = request.event.clone();
@@ -457,12 +474,12 @@ impl Core {
             }
         };
         let Some(start) = posting else {
-            return self.settle(message, Vec::new(), run, None);
+            return self.settle(message, Vec::new(), run, None, caller.wire);
         };
         let token = self.kernel.host_token().ok_or_else(|| dispatch_error(DispatchError::Kernel(KernelError::Internal("the embedded server's kernel has no host runner to park a dispatch's host asks under".to_string()))))?;
         let dispatch = ViewerDispatch::new(request.client_id.clone(), None, start).asked_by_host(token).in_locale(request.locale.as_deref());
         let reply = turn_a.post_dispatch(dispatch, PostTo::Viewer);
-        self.land(message, ticket, Posted { token, reply, run, tick: None })
+        self.land(message, ticket, Posted { token, reply, run, tick: None, wire: caller.wire })
     }
 
     /// A host call serves the scheduler until its dispatch replies or asks the host. Inside a message nothing is waited
@@ -499,13 +516,13 @@ impl Core {
 
     /// Finish a replied request as a message of its own process (EXEC-CONC-2), where its session state is read and written.
     fn post_conclusion(&self, posted: Posted, concluded: Concluded) {
-        let Posted { reply, run, tick, .. } = posted;
+        let Posted { reply, run, tick, wire, .. } = posted;
         let session = run.runs_in().map(str::to_string);
         let weak = self.weakly();
         let then: AnswerThen = Box::new(move |brought| {
             let Some(core) = weak.upgrade() else { return };
             let landed = match brought {
-                Ok((turn, replied)) => replied.map_err(dispatch_error).and_then(|outcomes| core.settle(Some(turn), outcomes, run, tick)),
+                Ok((turn, replied)) => replied.map_err(dispatch_error).and_then(|outcomes| core.settle(Some(turn), outcomes, run, tick, wire)),
                 Err(down) => Err(dispatch_error(DispatchError::Down(down))),
             };
             concluded(core, landed);
@@ -532,6 +549,7 @@ impl Core {
                 None => *at = Some(Ok(landed)),
             }
         }));
+        self.kernel.settle_host_work();
         let mut at = state.lock();
         if let Some(Ok(landed)) = at.take() {
             return landed;
@@ -543,8 +561,8 @@ impl Core {
 
     /// Keep the dispatch whose turn parked under `asked` as a flight, and hand the host its requests.
     fn park_flight(&self, asked: u64, posted: Posted) -> Landed {
-        let Posted { token, reply, run, tick } = posted;
-        self.park_owed(asked, token, Owed::Request { reply, dispatch: token, run, tick })
+        let Posted { token, reply, run, tick, wire } = posted;
+        self.park_owed(asked, token, Owed::Request { reply, dispatch: token, run, tick, wire })
     }
 
     /// The flight of the turn parked under `asked`, reached by the dispatch posted under `token`.
@@ -556,7 +574,9 @@ impl Core {
         let holds = self.kernel.posted_holds(asked) || asked != token;
         let waiting = waits.held.iter().map(|(_, key)| key.clone()).collect();
         let park = ParkGuard { kernel: Arc::clone(&self.kernel), token: Some(asked), waiting };
-        self.flights.lock().insert(flight, Flight { park, holds, waits, owed });
+        let streams = requests.iter().any(|pending| matches!(&pending.request, IoRequest::CallService { site: Some(site), .. } if site.emit.on_message.is_some()));
+        let ran_as_ref = streams.then(|| self.kernel.posted_run_ref(asked)).flatten();
+        self.flights.lock().insert(flight, Flight { park, holds, waits, owed, ran_as_ref });
         Ok((ServerProgress::Await { flight, requests }, Stream::new()))
     }
 
@@ -576,10 +596,11 @@ impl Core {
 
     fn hear_unposted(&self) {
         let core = self.weakly();
-        self.kernel.on_unposted_ask(Arc::new(move |asked| {
+        self.kernel.on_unposted_ask(Arc::new(move |asked, run| {
             let Some(core) = core.upgrade() else { return };
             let ticket = core.next_id();
-            core.answer_ready(ticket, core.park_owed(asked, asked, Owed::Unposted));
+            let scope = CallScope { asker: AskerWire { client_id: run.session.clone(), locale: run.locale }, session: run.session };
+            core.answer_ready(ticket, core.park_owed(asked, asked, Owed::Unposted(scope)));
             core.tell_ready();
         }));
     }
@@ -672,16 +693,15 @@ impl Core {
         asks
     }
 
-    fn start_tick(&self, message: Option<&crate::kernel::Turn<'_>>, ticket: Option<u64>, tick: &RunTick, run: Box<RequestRun>) -> Landed {
+    fn start_tick(&self, message: Option<&crate::kernel::Turn<'_>>, ticket: Option<u64>, tick: &RunTick, run: Box<RequestRun>, wire: bool) -> Landed {
         let event = run.request.event.as_str();
         if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() && !self.kernel.is_armed_tick(&tick.tick) {
-            return Ok((ServerProgress::Done(EventResponse::from_discovery(&[], &[], event, HashMap::new())), Stream::new()));
+            return Ok((self.done(EventResponse::from_discovery(&[], &[], event, HashMap::new()), run.request.client_id.as_deref(), wire)?, Stream::new()));
         }
         if !self.kernel.tick_runs(&tick.trait_name, &tick.tick) {
-            return Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()));
+            return Ok((self.done(EventResponse::success(""), run.request.client_id.as_deref(), wire)?, Stream::new()));
         }
         let token = self.kernel.host_token().ok_or_else(|| dispatch_error(DispatchError::Kernel(KernelError::Internal("the embedded server's kernel has no host runner to park a tick's host asks under".to_string()))))?;
-        let traited = Some(tick.trait_name.clone());
         // The program's own firing is its due-tick message; a session's tick leg is that session's dispatch (EXEC-CONC-0).
         let posted = |client: Option<String>, to: PostTo| {
             let (trait_name, tick_name, entity_id) = (tick.trait_name.clone(), tick.tick.clone(), run.request.entity_id.clone());
@@ -700,19 +720,21 @@ impl Core {
         };
         // A row's tick is its row's message; the program's own firing its due-tick message; a session's tick leg that
         // session's dispatch (EXEC-CONC-0).
-        let reply = match run.request.client_id.clone() {
-            None if run.request.entity_id.is_some() => posted(None, PostTo::Program),
+        // A due tick's end relays it where the kernel ends its cascade; every other tick is relayed by its request.
+        let (reply, relayed_by) = match run.request.client_id.clone() {
+            None if run.request.entity_id.is_some() => (posted(None, PostTo::Program), RelayedBy::Request),
             None => match self.kernel.post_due_tick(&tick.trait_name, &tick.tick, token, message) {
-                (_, Some(reply)) => reply,
+                (_, Some(reply)) => (reply, RelayedBy::Mailbox),
                 // The kernel logs and counts a tick it does not send (EXEC-CONC-0, EXEC-TICK-10).
                 (sent, None) => {
                     tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %tick.trait_name, tick = %tick.tick, ?sent, "a host's tick was not sent");
-                    return Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()));
+                    return Ok((self.done(EventResponse::success(""), None, wire)?, Stream::new()));
                 }
             },
-            Some(client) => posted(Some(client), PostTo::Viewer),
+            Some(client) => (posted(Some(client), PostTo::Viewer), RelayedBy::Request),
         };
-        self.land(message, ticket, Posted { token, reply, run, tick: traited })
+        let asked = TickAsked { trait_name: tick.trait_name.clone(), relayed_by };
+        self.land(message, ticket, Posted { token, reply, run, tick: Some(asked), wire })
     }
 
     /// The work a request posted behind its process's hold runs once the mailbox reaches it, admitted already, opened and
@@ -753,30 +775,48 @@ impl Core {
             return Err(self.missing_flight(flight));
         }
         match owed {
-            Owed::Request { reply, dispatch, run, tick } => self.land(None, None, Posted { token: dispatch, reply, run, tick }),
+            Owed::Request { reply, dispatch, run, tick, wire } => self.land(None, None, Posted { token: dispatch, reply, run, tick, wire }),
             // Its next asks come through `next()`; its end is the call's completion.
             Owed::Work(work) => {
                 self.watch_kernel_work(&work).map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
                 Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()))
             }
-            Owed::Unposted => Ok((ServerProgress::Done(EventResponse::success("")), Stream::new())),
+            Owed::Unposted(_) => Ok((ServerProgress::Done(EventResponse::success("")), Stream::new())),
         }
     }
 
-    fn settle(&self, message: Option<&crate::kernel::Turn<'_>>, outcomes: DispatchOutcomes, run: Box<RequestRun>, tick: Option<String>) -> Landed {
+    fn settle(&self, message: Option<&crate::kernel::Turn<'_>>, outcomes: DispatchOutcomes, run: Box<RequestRun>, tick: Option<TickAsked>, wire: bool) -> Landed {
         let host = self.kernel.host_turn(run.runs_in());
         let turn = match message {
             Some(message) => message.carrying(host),
             None => host,
         };
         let response = match &tick {
-            Some(trait_name) => self.finish_tick(&turn, &run, trait_name, &outcomes),
+            Some(TickAsked { trait_name, relayed_by }) => {
+                let response = self.finish_tick(&turn, &run, trait_name, &outcomes);
+                if *relayed_by == RelayedBy::Request {
+                    self.kernel.relay_admitted(&run, &outcomes);
+                }
+                response
+            }
             None => turn.finish_request(&run, &outcomes),
         };
-        let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
-        self.kernel.redact_stream_items(&mut stream);
-        self.kernel.strip_stream_items(&mut stream, run.request.client_id.as_deref());
-        Ok((ServerProgress::Done(response), stream))
+        let client = run.request.client_id.as_deref();
+        let stream = self.kernel.request_stream_items(&outcomes, &response, client, wire);
+        Ok((self.done(response, client, wire)?, stream))
+    }
+
+    /// A request's finished answer. A `wire` one carries its browser view, made here while the run's identity is still
+    /// on the response (EXEC-FIELD-3).
+    fn done(&self, mut response: EventResponse, client: Option<&str>, wire: bool) -> Result<ServerProgress, ServerRefusal> {
+        if wire {
+            let view = self.kernel.client_view_for(response.clone(), client).map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
+            response.client_view = Some(Box::new(view));
+        } else if client.is_some() {
+            // The host may hand this answer back as JSON to make its live items (`liveItemsCompletion`).
+            response.ran_as_ref = self.kernel.run_ref(&response.ran_as);
+        }
+        Ok(ServerProgress::Done(response))
     }
 
     fn next_id(&self) -> u64 {
@@ -971,7 +1011,6 @@ impl EmbeddedServer {
         let server = Self {
             core: Core::of(kernel),
             source,
-            tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
             inbound_open: Mutex::default(),
@@ -983,6 +1022,7 @@ impl EmbeddedServer {
     /// A server holding this one's registered program and none of its session ([`RuntimeKernel::fork_session`]):
     /// its mounted ticks and locales carry over, nothing a dispatch left does.
     pub fn fork_session(&self) -> Result<Self, EntryError> {
+        let _call = self.kernel.host_drain();
         let (host, config) = host_answered(Some(self.source.clone()));
         let source = host.clone();
         let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?;
@@ -991,7 +1031,6 @@ impl EmbeddedServer {
         let server = Self {
             core: Core::of(kernel),
             source,
-            tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
             inbound_open: Mutex::default(),
@@ -1002,6 +1041,7 @@ impl EmbeddedServer {
 
     /// A fresh control program using this app's entity policies; app routes, sessions and grants are not inherited.
     pub fn fork_program(&self, schema: OrbitalSchema) -> Result<Self, EntryError> {
+        let _call = self.kernel.host_drain();
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
@@ -1016,7 +1056,6 @@ impl EmbeddedServer {
         let server = Self {
             core: Core::of(kernel),
             source,
-            tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
             inbound_open: Mutex::default(),
@@ -1059,6 +1098,7 @@ impl EmbeddedServer {
     /// Put `rows` into the kernel's own store for `entity_type`, each under its `id`: how a host or a test
     /// gives a `[runtime]` entity rows, which are never a host ask.
     pub fn seed_rows(&self, entity_type: &str, rows: &[Value]) -> Result<(), String> {
+        let _call = self.kernel.host_drain();
         let rows = self.kernel.new_rows(entity_type, rows);
         if let Some(misfit) = self.kernel.rows_misfit(entity_type, &rows) {
             return Err(format!("seed_rows: {misfit}"));
@@ -1079,6 +1119,7 @@ impl EmbeddedServer {
     /// starts each as a `runTick` request to the orbital named. Same selection as the native host's tick pass for
     /// `[background]` ticks.
     pub fn tick_pass(&self, now_ms: u64) -> BTreeMap<String, Vec<FiredTick>> {
+        let _call = self.kernel.host_drain();
         let due = self.kernel.due_ticks_at(now_ms, || Calendar::at(self.kernel.clock_now() as i64));
         let mut by_orbital: BTreeMap<String, Vec<FiredTick>> = BTreeMap::new();
         for crate::tick_clock::TickRef { trait_name, tick } in due {
@@ -1099,11 +1140,11 @@ impl EmbeddedServer {
     /// next [`Self::wake`] can hand it anything, the declared ticks, the armed deadlines and the relay window alike;
     /// `None` while nothing is due ever. A host sleeps until then, and asks again after each request it posts.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        let _call = self.kernel.host_drain();
         let released = (!self.released.lock().is_empty()).then_some(0);
         self.kernel
             .next_wake_in_ms(now_ms)
             .into_iter()
-            .chain(self.tick_relay.lock().due_in_ms(now_ms))
             .chain(self.kernel.next_host_reply_due_in_ms())
             .chain(self.guests_next_wake_in_ms(now_ms))
             .chain(released)
@@ -1114,6 +1155,7 @@ impl EmbeddedServer {
     /// One wake of the program's clock at monotonic `now_ms`: the ticks due ([`Self::tick_pass`]), the relayed items
     /// whose window has closed and the live items the kernel published, the completions a reply or a timeout released, and the next wake.
     pub fn wake(&self, now_ms: u64) -> Wake {
+        let _call = self.kernel.host_drain();
         let ticks = self.tick_pass(now_ms);
         self.wake_guests();
         let relayed = self.take_relayed(now_ms);
@@ -1125,7 +1167,7 @@ impl EmbeddedServer {
     /// The items leaving this server at `now_ms`, taken once: the closed relay window's and the kernel's published ones.
     /// Every driver of [`Self::next_wake_in_ms`] takes them here; the host relays each through [`Self::live_release`].
     pub(super) fn take_relayed(&self, now_ms: u64) -> Vec<crate::effects::LiveBroadcastItem> {
-        let mut relayed = self.tick_relay.lock().flush_due(now_ms);
+        let mut relayed = self.kernel.take_relayed_ticks(now_ms);
         relayed.extend(self.kernel.take_published_live());
         relayed
     }
@@ -1160,6 +1202,7 @@ impl EmbeddedServer {
     /// The delivery whose handler event the host just evaluated: its answer, or an id the kernel keeps it open under until
     /// [`Self::inbound_settle`] answers it. The host's wake timer already names the instant the next tick is due.
     pub fn inbound_hold(&self, route: orbital_core_base::inbound::InboundRoute, emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>, error: Option<String>, now_ms: u64) -> Result<InboundHeld, String> {
+        let _call = self.kernel.host_drain();
         let tick_may_answer = !inbound_answered(&route, &emitted, error.as_deref()) && self.tick_may_answer(now_ms)?;
         if let Some(answer) = inbound_step(&route, &emitted, error.as_deref(), tick_may_answer) {
             return Ok(InboundHeld::Answer(answer));
@@ -1174,6 +1217,7 @@ impl EmbeddedServer {
     /// What the host's wake evaluated (`emitted`, the events the due ticks emitted) is added to every open delivery; those
     /// whose answer is now due are closed and returned.
     pub fn inbound_settle(&self, emitted: &[crate::kernel::contract_query::EmittedEventQuery], now_ms: u64) -> Result<Vec<InboundSettled>, String> {
+        let _call = self.kernel.host_drain();
         // The read below runs a message, so no lock is held across it; a delivery held meanwhile is left to the next call.
         let (judged, unanswered) = {
             let mut open = self.inbound_open.lock();
@@ -1258,90 +1302,64 @@ impl EmbeddedServer {
     /// `client` has mounted `traits` of `orbital`: their mount-scoped ticks fire while any client holds them. A request
     /// derives this itself ([`Self::start`]); a host calls it for a mount it makes outside a request.
     pub fn mount_client(&self, client: &str, orbital: &str, traits: Vec<String>) {
+        let _call = self.kernel.host_drain();
         self.kernel.mount_client(client, orbital, traits);
     }
 
     /// `client` has unmounted `traits` of `orbital`.
     pub fn unmount_client(&self, client: &str, orbital: &str, traits: Vec<String>) {
+        let _call = self.kernel.host_drain();
         self.kernel.unmount_client(client, orbital, traits);
     }
 
     /// `client` is gone: everything it had mounted is released. A session the kernel frees (EXEC-DIST-9) releases its
     /// client the same way.
     pub fn release_client(&self, client: &str) {
+        let _call = self.kernel.host_drain();
         self.kernel.release_client(client);
     }
 
-    /// Queue the tick-stamped dispatch `request` of `orbital`, at monotonic `now_ms`, for the coalesced peer relay:
-    /// newest per (origin client, orbital, event) wins, and the window's items come out of the [`Self::wake`] at its
-    /// close. The kernel names the item's source from the program: a `runTick` request relays that declared tick, with no
-    /// payload; any other relays its event and payload as the emission the program declares its target hears. `false`
-    /// for a request with no tick, or naming no declared tick or emission.
-    pub fn relay_tick(&self, orbital: &str, request: &EventRequest, now_ms: u64) -> bool {
-        let relayed = match (&request.run_tick, &request.tick) {
-            (Some(run), _) => self.kernel.relayed_tick_source(orbital, &run.trait_name, &run.tick).map(|source| {
-                (orbital_core_base::bus_event::tick_event_key(&run.tick), None, run.tick.clone(), source)
-            }),
-            (None, Some(tick)) => request
-                .target_trait
-                .as_deref()
-                .and_then(|target| self.kernel.relayed_emitter(orbital, target, &request.event, request.source_trait.as_deref()))
-                .map(|mut source| {
-                    // Marks a client's post: the row gate judges it by every emitter it may be.
-                    source.from_bridge = Some(true);
-                    (request.event.clone(), request.payload.clone(), tick.clone(), source)
-                }),
-            (None, None) => None,
-        };
-        let Some((event, payload, tick, mut source)) = relayed else { return false };
-        source.tick = Some(tick.into());
-        let item = crate::effects::LiveBroadcastItem {
-            event,
-            payload,
-            source,
-            origin_client_id: request.client_id.clone(),
-            target: crate::effects::LiveTarget::Peers,
-            dispatch: None,
-        };
-        self.tick_relay.lock().queue(orbital, item, now_ms);
-        true
-    }
-
-    /// The window's cadence in ms; the default is 50 (≈20 Hz).
+    /// The peer relay window's cadence in ms; the default is 50 (≈20 Hz).
     pub fn set_tick_relay_interval(&self, interval_ms: u64) {
-        self.tick_relay.lock().set_interval(interval_ms);
+        self.kernel.set_tick_relay_interval(interval_ms);
     }
 
     /// The kernel's mounts for a host start on `side` (EXEC-ENDPOINT-3).
     pub fn boot_mounts(&self, side: orbital_core_base::protocols::ProtocolSide) -> Vec<crate::effects::response::MountSeed> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.boot_mounts(side)
     }
 
     /// The answer to one [`crate::kernel::contract_query::ContractQuery`] about the registered program, as JSON.
     pub fn contract_query(&self, query: crate::kernel::contract_query::ContractQuery) -> Result<serde_json::Value, String> {
+        let _call = self.kernel.host_drain();
         self.kernel.contract_query(query)
     }
 
     /// The kernel's mounts for a client opening `route_path` (EXEC-ENDPOINT-3).
     pub fn page_circuit(&self, page: Option<&str>, route: Option<&str>) -> Result<crate::kernel::page_circuit::PageCircuit, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.page_circuit(page, route)
     }
 
     pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.route_mounts(route_path)
     }
 
     /// Add traits to the current mount without dropping those already mounted.
     pub fn mount(&self, traits: Vec<String>) {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.mount_traits(traits);
     }
 
     /// A new mount replacing the previous one.
     pub fn remount(&self, traits: Vec<String>) {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.remount_traits(traits);
     }
@@ -1350,6 +1368,7 @@ impl EmbeddedServer {
     /// not mounted yet is at its initial state, as the whole-orbital `states` of a response says); `""` for a trait the
     /// program does not declare.
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> String {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn
             .held_states(&[trait_name.to_string()], entity_id)
@@ -1364,6 +1383,7 @@ impl EmbeddedServer {
 
     /// Forget a dispatch the host gave up on.
     pub fn abandon(&self, flight: u64) -> bool {
+        let _call = self.kernel.host_drain();
         let ended = self.ended_flights.lock().remove(&flight).is_some();
         let parked = self.flights.lock().remove(&flight);
         let resolving = self.resolves.lock().remove(&flight);
@@ -1409,6 +1429,7 @@ impl EmbeddedServer {
         reference: &RowSetRef,
         client_id: Option<&str>,
     ) -> Result<ServerResolve, ServerRefusal> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.host_turn(client_id);
         let _admitted = turn.admit_or_refuse(client_id, false, false).map_err(Core::refused)?;
         let progress = turn
@@ -1424,6 +1445,7 @@ impl EmbeddedServer {
         entity: &str,
         viewer: Option<&serde_json::Value>,
     ) -> Result<ServerResolve, ServerRefusal> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.host_turn(None);
         let _admitted = turn.admit_or_refuse(None, false, false).map_err(Core::refused)?;
         let progress = turn.start_read_service_rows(entity, viewer).map_err(dispatch_error)?;
@@ -1436,6 +1458,7 @@ impl EmbeddedServer {
         flight: u64,
         replies: Vec<IoReply>,
     ) -> Result<ServerResolve, ServerRefusal> {
+        let _call = self.kernel.host_drain();
         let continuation = self
             .resolves
             .lock()
@@ -1525,6 +1548,7 @@ impl EmbeddedServer {
     /// [`Self::start`] for a caller the request does not describe: `input` admits only a declared external input of the
     /// request's trait, `wire` is a browser's request (EXEC-DIST). The kernel's `open_request` refuses what it refuses.
     pub fn start_as(&self, orbital: &str, mut request: EventRequest, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
+        let _call = self.kernel.host_drain();
         if let Some(ticket) = request.held_payload.take() {
             let payload = self.held.lock().payloads.remove(&ticket);
             request.payload = Some(payload.ok_or_else(|| ServerRefusal::of(Refusal::INVALID_REQUEST, format!("no completion payload is held as {ticket}")))?);
@@ -1561,6 +1585,7 @@ impl EmbeddedServer {
     /// The requests a host start on `side` runs (EXEC-ENDPOINT-3): the kernel's boot mounts, one mount batch per owning
     /// orbital in the order the kernel lists them, on the frame `entity_id`. The host sends them and chooses nothing.
     pub fn boot_requests(&self, side: orbital_core_base::protocols::ProtocolSide, entity_id: Option<&str>) -> Vec<(String, EventRequest)> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         let mut batches: Vec<(String, Vec<crate::effects::response::MountSeed>)> = Vec::new();
         for seed in turn.boot_mounts(side) {
@@ -1587,6 +1612,7 @@ impl EmbeddedServer {
     /// frame that made the call, for the tab and locale the asking dispatch served (the asker the kernel stamped on the
     /// ask). `None` when the site declares no route for the outcome or its trait has no orbital.
     pub fn completion_request(&self, completion: CompletionWire) -> Result<Option<(String, EventRequest)>, String> {
+        let _call = self.kernel.host_drain();
         if let CompletionWire::Substrate { site, key, op, args, outcome } = &completion {
             if let Some(gate) = self.kernel.reply_gate(key) {
                 return Ok(self.waited_completion(&gate, site, key, op, args, outcome.clone().into()));
@@ -1635,6 +1661,7 @@ impl EmbeddedServer {
     /// process's mailbox ran it; `None` while none is ready. The kernel runs the work, a resume before a later start, once
     /// its process is free; the host only takes answers, when [`Self::on_ready`] tells it.
     pub fn next(&self) -> Option<(u64, Result<ServerProgress, ServerRefusal>)> {
+        let _call = self.kernel.host_drain();
         self.drop_ended_flights();
         self.kernel.settle_host_work();
         let next = self.ready.lock().pop_front();
@@ -1646,15 +1673,23 @@ impl EmbeddedServer {
         next
     }
 
-    /// Tell `told` each time the answer of work that waited for its process is ready to take with [`Self::next`]: the
-    /// host waits on this, never polling.
+    /// Tell `told` each time [`Self::next`] has something to run or take: the host waits on this, never polling. A host
+    /// call tells it off any turn; an answer landing on an I/O worker tells it on that worker, where it only wakes the
+    /// host's thread.
     pub fn on_ready(&self, told: Arc<dyn Fn() + Send + Sync>) {
         self.on_ready.set(Some(told));
+        let slot = Arc::downgrade(&self.on_ready);
+        self.kernel.on_landed(Arc::new(move || {
+            if let Some(told) = slot.upgrade().and_then(|slot| slot.get()) {
+                told();
+            }
+        }));
     }
 
     /// A live stream of `client`'s session opened (EXEC-DIST-9): the session is not freed while one is open. Answers the
     /// id the host closes it with.
     pub fn open_session_stream(&self, client: &str) -> u64 {
+        let _call = self.kernel.host_drain();
         let id = self.next_id();
         let stream = self.kernel.open_session_stream(client);
         self.streams.lock().insert(id, stream);
@@ -1663,13 +1698,17 @@ impl EmbeddedServer {
 
     /// The stream `id` dropped; once a session's streams have all dropped and it is quiet, the kernel frees it.
     pub fn close_session_stream(&self, id: u64) -> bool {
+        let _call = self.kernel.host_drain();
         let stream = self.streams.lock().remove(&id);
-        stream.is_some()
+        let closed = stream.is_some();
+        drop(stream);
+        self.settle_after(closed)
     }
 
     /// A live stream of `client` opened, resumed after the frame `since` names (EXEC-DIST-9). Answers the id the host
     /// reads it and closes it with.
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Result<u64, String> {
+        let _call = self.kernel.host_drain();
         let stream = self.kernel.open_live_stream(client, since).ok_or_else(|| format!("{client}: not a session id, or its asked end has not run"))?;
         let id = self.next_id();
         self.live_streams.lock().insert(id, stream);
@@ -1678,6 +1717,7 @@ impl EmbeddedServer {
 
     /// The next frame live stream `id` sends, as JSON with its `id`; `null` when it has none now or is closed.
     pub fn live_stream_next(&self, id: u64) -> Result<String, String> {
+        let _call = self.kernel.host_drain();
         let next = match self.live_streams.lock().get_mut(&id) {
             Some(stream) => stream.next(&self.kernel).map_err(|error| error.to_string())?.map(|frame| (frame, stream.client_held())),
             None => None,
@@ -1690,13 +1730,17 @@ impl EmbeddedServer {
 
     /// The live stream `id` closed; the client's frames stay with its session for the next stream it opens.
     pub fn close_live_stream(&self, id: u64) -> bool {
+        let _call = self.kernel.host_drain();
         let stream = self.live_streams.lock().remove(&id);
-        stream.is_some()
+        let closed = stream.is_some();
+        drop(stream);
+        self.settle_after(closed)
     }
 
     /// Release `item` in its session's frame-version order and publish each released item to the clients' live windows (EXEC-DIST-9); answers the open live streams that have a frame to
     /// read, as a JSON array of ids.
     pub fn live_publish(&self, item_json: &str) -> Result<String, String> {
+        let _call = self.kernel.host_drain();
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
         let (_, clients) = self.kernel.live_release_reaching(item);
         to_js_readable_json(&self.streams_of(&clients.iter().map(String::as_str).collect()))
@@ -1706,6 +1750,7 @@ impl EmbeddedServer {
     /// ones now freed by this one included) in seal order, each published to the clients' live windows, and the ids of
     /// the open live streams with a frame to read.
     pub fn live_release(&self, item_json: &str) -> Result<String, String> {
+        let _call = self.kernel.host_drain();
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
         let (released, clients) = self.kernel.live_release_reaching(item);
         self.released_json(released, &clients.iter().map(String::as_str).collect())
@@ -1715,6 +1760,7 @@ impl EmbeddedServer {
     /// behind those versions are released to the clients' live windows, in frame-version order. Answers
     /// `{ items, streams }` as [`Self::live_release`] does.
     pub fn live_direct_answered(&self, delta_json: &str) -> Result<String, String> {
+        let _call = self.kernel.host_drain();
         let delta: crate::effects::FrameDelta = orbital_core_base::json_value::parse_deep_json(delta_json, "delta_json")?;
         let freed = self.kernel.live_direct_answered(&delta);
         let watching: Vec<Arc<str>> = self.live_streams.lock().values().map(LiveStream::client_held).collect();
@@ -1750,6 +1796,7 @@ impl EmbeddedServer {
     /// holds the process, or earlier work for it waits, its answers are queued and the kernel resumes it from
     /// [`Self::next`] (EXEC-CONC-1).
     pub fn resume(&self, flight: u64, replies: Vec<IoReply>) -> Result<ServerProgress, ServerRefusal> {
+        let _call = self.kernel.host_drain();
         self.drop_ended_flights();
         let resumed = self.resume_now(flight, replies);
         let resumed = self.settle_after(resumed);
@@ -1787,6 +1834,7 @@ impl EmbeddedServer {
     /// args } }` when the host must answer one more raw ask (call again with its outcome), or `{ "done": Settled }`
     /// with the program's outcome.
     pub fn tls_complete_json(&self, key: &str, outcome_json: &str) -> Result<String, String> {
+        let _call = self.kernel.host_drain();
         let outcome: Result<Value, OsError> = orbital_core_base::json_value::parse_deep_json::<Settled<Value, OsError>>(outcome_json, "outcome_json")?
             .into();
         #[cfg(feature = "wire-drivers")]
@@ -1863,16 +1911,10 @@ impl EmbeddedServer {
         self.kernel.os_grant_table().for_orbital(orbital).clone()
     }
 
-    /// [`RuntimeKernel::client_view_for`] over JSON: the `EventResponse` as `client_id` may receive it.
-    pub fn client_view_json(&self, response_json: &str, client_id: Option<&str>) -> Result<String, String> {
-        let response: crate::effects::response::EventResponse = orbital_core_base::json_value::parse_deep_json(response_json, "response_json")?;
-        let view = self.kernel.client_view_for(response, client_id).map_err(|e| e.to_string())?;
-        to_js_readable_json(&view)
-    }
-
     /// The `program/live` value the client `client_id` (none: the anonymous viewer) receives for a live item, without
     /// the rows it may not read; `None` when the item does not reach it.
     pub fn live_item_for_client(&self, item_json: &str, client_id: Option<&str>) -> Result<Option<String>, String> {
+        let _call = self.kernel.host_drain();
         let item: crate::effects::LiveBroadcastItem = orbital_core_base::json_value::parse_deep_json(item_json, "item_json")?;
         let received = match client_id {
             Some(client) => self.kernel.live_item_to(&item, client),
@@ -1953,13 +1995,16 @@ impl EmbeddedServer {
     /// Stamp on each call site of flight `flight`'s asks the tab and locale its dispatch serves, so a deferred
     /// outcome returns to them without the host keeping who asked.
     fn stamp_askers(&self, flight: u64, requests: &mut [PendingRequestWire]) {
-        let (asker, kernel_run) = match self.flights.lock().get(&flight) {
-            Some(held) => (held.owed.scope().asker, matches!(held.owed, Owed::Work(_) | Owed::Unposted)),
+        let (asker, kernel_run, ran_as_ref) = match self.flights.lock().get(&flight) {
+            Some(held) => (held.owed.scope().asker, matches!(held.owed, Owed::Work(_) | Owed::Unposted(_)), held.ran_as_ref.clone()),
             None => return,
         };
         for pending in requests.iter_mut() {
             if let Some(site) = pending.request.site_mut() {
                 site.asker = Some(asker.clone());
+                if site.emit.on_message.is_some() {
+                    site.ran_as_ref = ran_as_ref.clone();
+                }
                 // No host call named an orbital for work the kernel started: the site carries it.
                 if kernel_run && site.orbital.is_none() {
                     site.orbital = self.kernel.orbital_of_trait(&site.trait_name);
@@ -2629,11 +2674,28 @@ mod program_context_tests {
             core.hear_unposted();
             let reply = kernel.post_hit(None);
             kernel.settle_host_work();
-            let (flight, requests) = next_flight(&core).expect("the called unit's ask is handed over");
-            assert!(matches!(requests[..], [PendingRequest { request: IoRequest::CallService { .. }, .. }]), "{requests:?}");
-            let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
-            assert!(core.resume_now(flight, replies).is_ok());
-            kernel.settle_host_work();
+            let mut service_asks = 0;
+            for _ in 0..8 {
+                let Some((flight, requests)) = next_flight(&core) else { break };
+                let replies = requests
+                    .into_iter()
+                    .map(|pending| {
+                        let answer = match &pending.request {
+                            // The keyed row is not stored yet.
+                            IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
+                            IoRequest::CallService { .. } => {
+                                service_asks += 1;
+                                IoAnswer::Service(Ok(Value::Null))
+                            }
+                            other => panic!("the called unit makes no such ask: {other:?}"),
+                        };
+                        IoReply { id: pending.id, answer }
+                    })
+                    .collect();
+                assert!(core.resume_now(flight, replies).is_ok(), "flight {flight} is answered");
+                kernel.settle_host_work();
+            }
+            assert_eq!(service_asks, 1, "the called unit's ask is handed over");
             assert!(crate::kernel::scheduler::outcome(reply).is_ok(), "the delivery ends");
             assert!(core.flights.lock().is_empty(), "no flight is left held");
         });
@@ -2653,6 +2715,52 @@ mod program_context_tests {
 
     fn call_scope() -> CallScope {
         CallScope { asker: AskerWire::default(), session: None }
+    }
+
+    /// Ana's `tab-a` runs a streaming `call-service` on a `read_server` entity; one live message of it, sent as the host
+    /// sends it after `change`, and what `tab-a` then receives.
+    fn running_call_message(change: impl FnOnce(&RuntimeKernel)) -> Option<String> {
+        let schema = from_json_value(&json!({
+            "name": "Vault", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Vaults",
+                "entity": { "name": "Vault", "persistence": "runtime", "access_waivers": { "read_server": "read by the server's traits" }, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Teller", "linkedEntity": "Vault",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }], "transitions": [
+                        { "from": "idle", "to": "asking", "event": "TELL", "effects": [["call-service", "svc", "work", {}, { "emit": { "success": "DONE", "failure": "FAILED", "onMessage": "STEP" } }]] },
+                        { "from": "asking", "to": "idle", "event": "DONE" },
+                        { "from": "asking", "to": "idle", "event": "FAILED" }
+                    ] } }]
+            }]
+        }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        let kernel = server.kernel();
+        let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
+        let user = |id: &str| from_json_value::<Value>(&json!({ "id": id })).unwrap();
+        mounted(&server, "tab-a");
+        kernel.host_turn(Some("tab-a")).bind_test_identity(user("ana"));
+        let started = server.start_json("Vaults", &json!({ "event": "TELL", "targetTrait": "Teller", "clientId": "tab-a" }).to_string()).unwrap();
+        let started: Json = orbital_core_base::json_value::from_json_str(&started).unwrap();
+        let named = started.pointer("/requests/0/request/site/ranAsRef").and_then(Json::as_str).expect("the ask names its run").to_string();
+        change(kernel);
+        let item = kernel.live_message_item_json("Teller", "STEP", r#"{"n":1}"#, Some("tab-a"), Some(&named)).unwrap();
+        kernel.live_release(orbital_core_base::json_value::parse_deep_json(&item, "item_json").unwrap());
+        stream.next(kernel).unwrap().map(|sent| sent.item.event)
+    }
+
+    #[test]
+    fn a_running_calls_message_reaches_the_user_who_started_it_on_a_read_server_entity() {
+        assert_eq!(running_call_message(|_| {}), Some("STEP".to_string()));
+    }
+
+    #[test]
+    fn control_a_running_calls_message_is_withheld_after_that_tab_signs_in_as_someone_else() {
+        let next_user = |kernel: &RuntimeKernel| {
+            kernel.host_turn(Some("tab-a")).mirror_identity(&crate::effects::frame_delta::FrameIdentity::default());
+            kernel.host_turn(Some("tab-a")).bind_test_identity(from_json_value(&json!({ "id": "bea" })).unwrap());
+        };
+        assert_eq!(running_call_message(next_user), None);
     }
 
     fn never_done(id: u64) -> PendingRequest {
@@ -2743,6 +2851,324 @@ mod program_context_tests {
         assert!(matches!(server.resume(second, random_replies(second_requests)), Ok(ServerProgress::Done(_))));
     }
 
+    /// Post `GO` of `effect` as a dispatch nobody waits on, drain once, and hear the host's wake.
+    fn woken_by_an_unposted_turn(effect: Json, within: std::time::Duration) -> Result<(), std::sync::mpsc::RecvTimeoutError> {
+        let server = EmbeddedServer::new(program("App", "AppOrbital", "Note", "AppTrait", effect)).unwrap();
+        let (woke, heard) = std::sync::mpsc::channel();
+        server.on_ready(Arc::new(move || {
+            let _ = woke.send(());
+        }));
+        let start = crate::kernel::viewer_dispatch::event_start("AppTrait".to_string(), None, "GO".to_string(), Value::Null, None, None, None);
+        // Posted and drained as one host call, so the post itself tells nobody.
+        let call = server.kernel.host_drain();
+        drop(server.kernel.program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program));
+        server.kernel.settle_host_work();
+        drop(call);
+        heard.recv_timeout(within)
+    }
+
+    #[test]
+    fn an_answer_that_lands_while_no_host_call_is_in_progress_wakes_the_host() {
+        bounded(|| {
+            let server = calling_server("runtime", routed_call(json!({})), json!([]));
+            let (woke, heard) = std::sync::mpsc::channel();
+            server.on_ready(Arc::new(move || {
+                let _ = woke.send(());
+            }));
+            send_go(&server, None);
+            assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(4)), Ok(()));
+            assert_eq!(answer_as_host(&server), 1);
+            assert_eq!(server.get_state("AppTrait", None), "done");
+        });
+    }
+
+    /// `AppTrait`'s `GO` runs `effect`; `OK` moves it to `done`, `BAD` to `failed`.
+    fn calling_server(persistence: &str, effect: Json, ticks: Json) -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                // A persistent entity with no `@read` refuses a viewer's fetch before the store is asked.
+                "entity": { "name": "Doc", "persistence": persistence, "read_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "AppTrait", "linkedEntity": "Doc", "ticks": ticks, "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [effect] },
+                        { "from": "idle", "to": "done", "event": "OK" },
+                        { "from": "idle", "to": "failed", "event": "BAD" }
+                    ] } }]
+            }]
+        }))
+        .unwrap();
+        EmbeddedServer::new(schema).unwrap()
+    }
+
+    fn routed_call(extra: Json) -> Json {
+        let mut config = json!({ "emit": { "success": "OK", "failure": "BAD" } });
+        if let (Some(into), Some(from)) = (config.as_object_mut(), extra.as_object()) {
+            into.extend(from.clone());
+        }
+        json!(["call-service", "svc", "work", {}, config])
+    }
+
+    /// Send `GO` to `session` as a delivery nobody posted, and drain once.
+    fn send_go(server: &EmbeddedServer, session: Option<&str>) {
+        let start = crate::kernel::viewer_dispatch::event_start("AppTrait".to_string(), None, "GO".to_string(), Value::Null, None, None, None);
+        let dispatch = ViewerDispatch::new(None, None, start);
+        let _call = server.kernel.host_drain();
+        match session {
+            Some(session) => drop(server.kernel.host_turn(Some(session)).post_dispatch(dispatch, PostTo::Viewer)),
+            None => drop(server.kernel.program_turn().post_dispatch(dispatch, PostTo::Program)),
+        }
+        server.kernel.settle_host_work();
+    }
+
+    fn host_reply(pending: PendingRequest) -> IoReply {
+        let answer = match &pending.request {
+            IoRequest::CallService { .. } => IoAnswer::Service(Ok(Value::Null)),
+            IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(Vec::new())),
+            other => panic!("the fixture makes no such ask: {other:?}"),
+        };
+        IoReply { id: pending.id, answer }
+    }
+
+    /// Answer every flight the server hands over; how many there were.
+    fn answer_as_host(server: &EmbeddedServer) -> usize {
+        let mut flights = 0;
+        while let Some((_, progress)) = server.next() {
+            let (flight, requests) = awaiting(progress);
+            server.resume(flight, requests.into_iter().map(host_reply).collect()).unwrap();
+            flights += 1;
+        }
+        flights
+    }
+
+    #[test]
+    fn an_unposted_deliverys_store_read_is_answered_by_the_host() {
+        bounded(|| {
+            let server = calling_server("persistent", json!(["fetch", "Doc", { "emit": { "success": "OK", "failure": "BAD" } }]), json!([]));
+            send_go(&server, None);
+            let mut listed = 0;
+            let mut asked = Vec::new();
+            while let Some((_, mut progress)) = server.next() {
+                while let Ok(ServerProgress::Await { flight, requests }) = progress {
+                    listed += requests.iter().filter(|pending| matches!(pending.request, IoRequest::ListRows { .. })).count();
+                    asked.extend(requests.iter().map(|pending| format!("{:?}", pending.request)));
+                    let replies = requests.into_iter().map(|pending| match pending.request {
+                        // The step's own `@entity` row: the store holds none.
+                        IoRequest::ReadRow { .. } => IoReply { id: pending.id, answer: IoAnswer::Row(Ok(Value::Null)) },
+                        _ => host_reply(pending),
+                    });
+                    progress = server.resume(flight, replies.collect());
+                }
+                progress.unwrap();
+            }
+            let state = server.get_state("AppTrait", None);
+            assert_eq!((listed, state.as_str()), (1, "done"), "the host was asked: {asked:?}");
+        });
+    }
+
+    #[test]
+    fn a_tick_fired_steps_service_call_is_answered_by_the_host() {
+        bounded(|| {
+            let ticks = json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [routed_call(json!({}))] }]);
+            let server = calling_server("runtime", json!(["log", "go"]), ticks);
+            assert_eq!(server.kernel.send_due_tick("AppTrait", "beat"), crate::kernel::owners::DueTickSent::Sent);
+            server.kernel.settle_host_work();
+            assert_eq!(answer_as_host(&server), 1);
+            assert_eq!(server.get_state("AppTrait", None), "done");
+        });
+    }
+
+    fn state_of_ana(server: &EmbeddedServer) -> String {
+        server.kernel.host_turn(Some("ana")).held_states(&["AppTrait".to_string()], None).remove("AppTrait").unwrap_or_default()
+    }
+
+    #[test]
+    fn a_deliverys_keyed_completion_runs_in_the_deliverys_session() {
+        bounded(|| {
+            let server = calling_server("runtime", routed_call(json!({ "key": "k1" })), json!([]));
+            mounted(&server, "ana");
+            send_go(&server, Some("ana"));
+            let (_, progress) = server.next().expect("the delivery's ask is handed over");
+            let progress = progress.expect("an await");
+            let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { panic!("an await") };
+            let site = requests[0].request.site_mut().expect("a keyed ask has a call site").clone();
+            server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]).unwrap();
+            let completion = CompletionWire::Call { site, key: Some("k1".to_string()), outcome: CallOutcomeWire::Answered { ok: Value::Null } };
+            let (orbital, request) = server.completion_request(completion).unwrap().expect("the site routes success");
+            assert!(matches!(server.start(&orbital, request), Ok(ServerProgress::Done(_))));
+            assert_eq!(state_of_ana(&server), "done");
+            assert_eq!(server.get_state("AppTrait", None), "idle");
+        });
+    }
+
+    #[test]
+    fn a_deliverys_flight_is_refused_session_ended_when_its_session_ends() {
+        bounded(|| {
+            let server = calling_server("runtime", routed_call(json!({})), json!([]));
+            mounted(&server, "ana");
+            send_go(&server, Some("ana"));
+            let (_, progress) = server.next().expect("the delivery's ask is handed over");
+            let (flight, requests) = awaiting(progress);
+            server.kernel.free_session("ana");
+            let refused = server.resume(flight, requests.into_iter().map(host_reply).collect()).expect_err("the session ended");
+            assert_eq!(refused.code, orbital_core_base::failure::SessionRefusal::Ended.refusal().code);
+        });
+    }
+
+    #[test]
+    fn a_dropped_scratch_sessions_completion_is_refused_as_ended() {
+        bounded(|| {
+            let server = calling_server("runtime", routed_call(json!({ "key": "k1" })), json!([]));
+            let scratch = server.kernel.enter_scratch_session();
+            send_go(&server, scratch.scratch_id());
+            let (_, progress) = server.next().expect("the delivery's ask is handed over");
+            let progress = progress.expect("an await");
+            let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { panic!("an await") };
+            let site = requests[0].request.site_mut().expect("a keyed ask has a call site").clone();
+            server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]).unwrap();
+            drop(scratch);
+            server.kernel.settle_host_work();
+            let completion = CompletionWire::Call { site, key: Some("k1".to_string()), outcome: CallOutcomeWire::Answered { ok: Value::Null } };
+            let (orbital, request) = server.completion_request(completion).unwrap().expect("the site routes success");
+            assert!(request.client_id.is_some(), "the completion names the session that asked");
+            let refused = server.start(&orbital, request).expect_err("the scratch session is gone");
+            assert_eq!(refused.code, orbital_core_base::failure::SessionRefusal::Ended.refusal().code);
+        });
+    }
+
+    #[test]
+    fn control_a_turn_that_asks_nothing_off_the_host_thread_wakes_no_host() {
+        let woke = woken_by_an_unposted_turn(json!(["emit", "APP_DONE", {}]), std::time::Duration::from_millis(200));
+        assert!(woke.is_err(), "{woke:?}");
+    }
+
+    /// `GO` emits `LOCAL`, which no browser hears, from a trait the server runs; the stream and response event names.
+    fn streamed_and_answered(wire: bool) -> (Vec<String>, Vec<String>) {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Host", "linkedEntity": "Job", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "LOCAL", {}], ["call-service", "svc", "work", {}]] }]
+                } }]
+            }]
+        }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        mounted(&server, "tab-1");
+        let request = EventRequest { client_id: Some("tab-1".to_string()), ..asking_request() };
+        let (flight, requests) = awaiting(server.start_as("Main", request, RequestCaller { wire, client: Some(false), ..Default::default() }));
+        let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
+        let Ok(ServerProgress::Done(response)) = server.resume(flight, replies) else { panic!("the run ends") };
+        let stream = serde_json::to_value(&*server.dispatch_stream.lock()).unwrap();
+        let streamed = stream.as_array().expect("items").iter().filter(|item| item["type"] == "event").map(|item| item["data"]["event"].as_str().expect("an event name").to_string()).collect();
+        let view = server.kernel().client_view_for(response.clone(), Some("tab-1")).unwrap();
+        let answered = if wire { view } else { response };
+        (streamed, answered.emitted_events.into_iter().map(|emitted| emitted.event).collect())
+    }
+
+    #[test]
+    fn a_wire_requests_stream_carries_only_what_its_client_view_does() {
+        bounded(|| {
+            let (streamed, viewed) = streamed_and_answered(true);
+            assert!(!viewed.contains(&"LOCAL".to_string()), "the fixture's emit is one no browser hears: {viewed:?}");
+            assert_eq!(streamed, viewed);
+        });
+    }
+
+    #[test]
+    fn control_a_non_wire_requests_stream_keeps_every_event() {
+        bounded(|| {
+            let (streamed, answered) = streamed_and_answered(false);
+            assert!(streamed.contains(&"LOCAL".to_string()), "{streamed:?}");
+            assert_eq!(streamed, answered);
+        });
+    }
+
+    /// `Reader`'s `GO` waits on a service call, emits a row of `bo`'s and one event no browser hears, then fetches.
+    fn reading_server() -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "Park", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Doc", "read_policy": ["=", "@entity.owner", "@user.id"],
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
+                "traits": [
+                    { "name": "Reader", "linkedEntity": "Doc",
+                      "emits": [
+                          { "event": "LOADED", "scope": "external", "payloadSchema": [{ "name": "data", "type": "[object]", "entity": "Doc" }] },
+                          { "event": "SHOWN", "scope": "external", "payloadSchema": [{ "name": "data", "type": "[object]", "entity": "Doc" }] }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                              ["call-service", "svc", "work", {}],
+                              ["emit", "SHOWN", { "data": [{ "id": "doc-peer", "owner": "bo" }] }],
+                              ["emit", "LOCAL", {}],
+                              ["fetch", "Doc", { "emit": { "success": "LOADED" } }]] }] } },
+                    { "name": "Screen", "linkedEntity": "Doc", "dispatch": "client",
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "PING" }] } }],
+                "pages": [] }]
+        }))
+        .unwrap();
+        let server = EmbeddedServer::with_source(schema, Arc::new(crate::InMemoryEntityCache::new())).unwrap();
+        server.seed_rows("Doc",&[from_json_value(&json!({ "id": "doc-ana", "owner": "ana" })).unwrap(), from_json_value(&json!({ "id": "doc-bo", "owner": "bo" })).unwrap()]).unwrap();
+        server
+    }
+
+    fn mounted(server: &EmbeddedServer, client: &str) {
+        drop(server.kernel.host_turn(Some(client)).admit_or_refuse(Some(client), true, false).expect("a mount sets the session up"));
+    }
+
+    fn sign_in_as(server: &EmbeddedServer, id: &str) {
+        server.kernel.host_turn(Some("ana")).bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
+    }
+
+    /// `ana`'s `GO`, `meanwhile` run while it is parked on its service call.
+    fn parked_answer(wire: bool, meanwhile: impl FnOnce(&EmbeddedServer)) -> EventResponse {
+        let server = reading_server();
+        mounted(&server, "ana");
+        sign_in_as(&server, "ana");
+        let request = EventRequest { client_id: Some("ana".to_string()), target_trait: Some("Reader".to_string()), ..asking_request() };
+        let (flight, requests) = awaiting(server.start_as("Main", request, RequestCaller { wire, client: Some(false), ..Default::default() }));
+        meanwhile(&server);
+        let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
+        let Ok(ServerProgress::Done(response)) = server.resume(flight, replies) else { panic!("the run ends") };
+        response
+    }
+
+    #[test]
+    fn a_wire_answer_built_after_the_tab_signed_in_as_someone_else_is_the_version_span_alone() {
+        bounded(|| {
+            let response = parked_answer(true, |server| sign_in_as(server, "bo"));
+            let view = response.client_view.expect("a wire answer carries its view");
+            assert!(view.effect_results.is_none() && view.emitted_events.is_empty(), "{view:?}");
+            let view = serde_json::to_string(&view).unwrap();
+            assert!(!view.contains("doc-ana") && !view.contains("doc-bo"), "{view}");
+        });
+    }
+
+    #[test]
+    fn a_wire_answers_view_is_projected_and_the_full_answer_is_not() {
+        bounded(|| {
+            let response = parked_answer(true, |_| {});
+            let full = EventResponse { client_view: None, ..response.clone() };
+            let viewed = response.client_view.expect("a wire answer carries its view");
+            // `effectResults` still names every emit in the view (EXEC-DIST-8, EXEC-STEP-9); `emittedEvents` does not.
+            let hears_local = |answer: &EventResponse| answer.emitted_events.iter().any(|emitted| emitted.event == "LOCAL");
+            let (heard_full, heard_view) = (hears_local(&full), hears_local(&viewed));
+            let full = serde_json::to_string(&full).unwrap();
+            let view = serde_json::to_string(&viewed).unwrap();
+            assert!(heard_full && full.contains("doc-peer"), "control: {full}");
+            assert!(!heard_view && !view.contains("doc-peer"), "{view}");
+            assert!(view.contains("doc-ana"), "control: {view}");
+        });
+    }
+
+    #[test]
+    fn control_a_non_wire_answer_carries_no_client_view() {
+        bounded(|| assert!(parked_answer(false, |_| {}).client_view.is_none()));
+    }
+
     #[test]
     fn control_a_request_for_a_free_process_starts_at_once() {
         let server = asking_server();
@@ -2782,7 +3208,7 @@ mod program_context_tests {
         let request = EventRequest { client_id: client.map(str::to_string), ..asking_request() };
         let turn = server.kernel.host_turn(client);
         let Ok(Opened::Run(run)) = turn.open_request("Main", &request, RequestCaller::default()) else { panic!("the request opens a run") };
-        Posted { token: server.kernel.host_token().expect("the host answers"), reply, run, tick: None }
+        Posted { token: server.kernel.host_token().expect("the host answers"), reply, run, tick: None, wire: false }
     }
 
     #[test]
@@ -2840,6 +3266,7 @@ mod program_context_tests {
             let ended = crate::kernel::call::Down::Ended("the session ended".to_string());
             let posted = replied_at_once(&server, Some("ana"), ViewerReply::answered(Err(DispatchError::Down(ended))));
             assert!(server.kernel.send_end_session("ana"));
+            server.kernel.settle_host_work();
             let core = server.core.clone();
             server.kernel.post_host_run(None, false, Box::new(move |turn| {
                 drop(core.land(Some(turn), Some(7), posted));
@@ -3036,6 +3463,8 @@ mod program_context_tests {
 
     fn holding_after_queued_work(error: Option<String>) -> bool {
         let server = asking_server();
+        // A host with a wake drains on its own call, so only the delivery's own answer can run what is queued.
+        server.on_ready(Arc::new(|| {}));
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let into = Arc::clone(&ran);
         server.kernel.post_host_run(None, false, Box::new(move |_| into.store(true, Ordering::SeqCst)));
@@ -3068,7 +3497,8 @@ mod program_context_tests {
             assert_eq!(*queued.lock(), Some(1), "the end ran inside the turn that asked for it");
             assert!(server.kernel.queued_session_ends("ana").is_empty());
             assert!(server.kernel.send_end_session("bo"));
-            assert!(server.kernel.queued_session_ends("bo").is_empty(), "control: outside a turn it has run on return");
+            server.kernel.settle_host_work();
+            assert!(server.kernel.queued_session_ends("bo").is_empty(), "control: asked outside a turn, the host's drain runs it");
         });
     }
 
@@ -3233,13 +3663,76 @@ mod relayed_tick_tests {
         EmbeddedServer::new(schema).unwrap()
     }
 
-    fn relayed(server: &EmbeddedServer) -> crate::effects::LiveBroadcastItem {
+    fn post(server: &EmbeddedServer, request: EventRequest) {
+        let progress = server.start("Desk", request).unwrap();
+        assert!(matches!(progress, ServerProgress::Done(_)), "{progress:?}");
+    }
+
+    /// What the relay window holds once it closes.
+    fn window(server: &EmbeddedServer) -> Vec<crate::effects::LiveBroadcastItem> {
         server.tick_pause();
-        let request = tick_request(&FiredTick { trait_name: "Pulse".to_string(), tick: "beat".to_string() });
-        assert!(server.relay_tick("Desk", &request, 0));
-        let mut items = server.wake(DEFAULT_WINDOW_MS).relayed;
+        server.next_wake_in_ms(0);
+        server.wake(DEFAULT_WINDOW_MS).relayed
+    }
+
+    fn relayed(server: &EmbeddedServer) -> crate::effects::LiveBroadcastItem {
+        post(server, tick_request(&FiredTick { trait_name: "Pulse".to_string(), tick: "beat".to_string() }));
+        let mut items = window(server);
         assert_eq!(items.len(), 1);
         items.remove(0)
+    }
+
+    /// `Watcher`'s arm on `GO` is guarded by `guard`; it hears its own `GO`.
+    fn guarded(guard: bool) -> EmbeddedServer {
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
+            "name": "own", "typeContractVersion": 1, "locales": ["en"], "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Board", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Watcher", "linkedEntity": "Board", "emits": [{ "event": "GO" }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "guard": ["=", 1, if guard { 1 } else { 2 }] }] } }] }] }))
+        .unwrap();
+        EmbeddedServer::new(schema).unwrap()
+    }
+
+    fn go_stamped() -> EventRequest {
+        EventRequest { event: "GO".to_string(), target_trait: Some("Watcher".to_string()), tick: Some("beat".to_string()), ..Default::default() }
+    }
+
+    #[test]
+    fn an_admitted_tick_stamped_request_whose_step_ran_is_relayed() {
+        let server = guarded(true);
+        post(&server, go_stamped());
+        assert_eq!(window(&server).len(), 1);
+    }
+
+    #[test]
+    fn an_admitted_tick_with_no_matching_transition_is_still_relayed() {
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
+            "name": "own", "typeContractVersion": 1, "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Board", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Watcher", "linkedEntity": "Board", "emits": [{ "event": "GO" }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "other" }],
+                        "transitions": [{ "from": "other", "to": "other", "event": "GO" }] } }] }] }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        post(&server, go_stamped());
+        assert_eq!(window(&server).len(), 1);
+    }
+
+    #[test]
+    fn a_guard_rejected_tick_stamped_request_relays_nothing() {
+        let server = guarded(false);
+        post(&server, go_stamped());
+        assert!(window(&server).is_empty());
+    }
+
+    #[test]
+    fn a_refused_tick_stamped_request_relays_nothing() {
+        let server = guarded(true);
+        assert!(server.start("Desk", EventRequest { locale: Some("xx".to_string()), ..go_stamped() }).is_err());
+        assert!(window(&server).is_empty());
     }
 
     const DEFAULT_WINDOW_MS: u64 = crate::embed::tick_relay::DEFAULT_TICK_RELAY_INTERVAL_MS;
@@ -3258,13 +3751,12 @@ mod relayed_tick_tests {
     #[test]
     fn a_relayed_server_tick_takes_nothing_but_its_identity_from_the_handed_back_request() {
         let server = board(json!(true));
-        server.tick_pause();
         let mut request = tick_request(&FiredTick { trait_name: "Pulse".to_string(), tick: "beat".to_string() });
         request.event = "FORGED".to_string();
         request.payload = Some(Value::from("forged"));
         request.source_trait = Some("Other".to_string());
-        assert!(server.relay_tick("Desk", &request, 0));
-        let item = server.wake(DEFAULT_WINDOW_MS).relayed.remove(0);
+        post(&server, request);
+        let item = window(&server).remove(0);
         assert_eq!((item.event, item.payload, item.source.r#trait.as_deref()), (tick_event_key("beat"), None, Some("Pulse")));
     }
 
@@ -3287,7 +3779,6 @@ mod relayed_tick_tests {
         .unwrap();
         let server = EmbeddedServer::new(schema).unwrap();
         bind(&server, "ana");
-        server.tick_pause();
         let row = orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from("row-bo")), ("owner".into(), Value::from("bo"))]);
         let request = EventRequest {
             event: "MOVED".to_string(),
@@ -3298,8 +3789,9 @@ mod relayed_tick_tests {
             client_id: Some("bo".to_string()),
             ..Default::default()
         };
-        assert!(server.relay_tick("Desk", &request, 0));
-        let item = serde_json::to_string(&server.wake(DEFAULT_WINDOW_MS).relayed.remove(0)).unwrap();
+        mounted(&server, "bo");
+        post(&server, request);
+        let item = serde_json::to_string(&window(&server).remove(0)).unwrap();
         let frame = server.live_item_for_client(&item, Some("ana")).unwrap().expect("the item arrives");
         assert!(!frame.contains("row-bo"), "{frame}");
     }
@@ -3334,7 +3826,6 @@ mod relayed_tick_tests {
     fn peer_frame(event: &str, named: &str, peer: &str) -> Option<String> {
         let server = two_emitters();
         bind(&server, peer);
-        server.tick_pause();
         let row = orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from("row-bo")), ("owner".into(), Value::from("bo"))]);
         let request = EventRequest {
             event: event.to_string(),
@@ -3345,8 +3836,9 @@ mod relayed_tick_tests {
             client_id: Some("cy".to_string()),
             ..Default::default()
         };
-        assert!(server.relay_tick("Desk", &request, 0));
-        let item = serde_json::to_string(&server.wake(DEFAULT_WINDOW_MS).relayed.remove(0)).unwrap();
+        mounted(&server, "cy");
+        post(&server, request);
+        let item = serde_json::to_string(&window(&server).remove(0)).unwrap();
         server.live_item_for_client(&item, Some(peer)).unwrap()
     }
 
@@ -3378,6 +3870,10 @@ mod relayed_tick_tests {
     fn control_a_tick_with_no_peers_relays_to_no_stream() {
         let server = board(json!(true));
         assert!(publish(&server, &relayed(&server)).is_empty());
+    }
+
+    fn mounted(server: &EmbeddedServer, client: &str) {
+        drop(server.kernel.host_turn(Some(client)).admit_or_refuse(Some(client), true, false).expect("a mount sets the session up"));
     }
 
     fn bind(server: &EmbeddedServer, client: &str) {
@@ -3424,6 +3920,7 @@ mod relayed_tick_tests {
             origin_client_id: origin.map(str::to_string),
             target,
             dispatch: None,
+            ran_as_ref: None,
         };
         serde_json::to_string(&item).unwrap()
     }

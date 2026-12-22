@@ -214,6 +214,7 @@ impl RuntimeKernel {
     /// that trait and paints it itself (EXEC-DIST-4), so a host's paint of it is stale. In-process consumers keep the
     /// full response; call this after [`stamp_emitted_sources`](Self::stamp_emitted_sources).
     pub fn client_view(&self, mut response: EventResponse) -> EventResponse {
+        response.client_view = None;
         if let Some(delta) = response.frames.as_mut() {
             self.browser_frames(delta);
         }

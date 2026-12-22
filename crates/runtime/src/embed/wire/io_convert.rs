@@ -25,6 +25,7 @@ impl From<&CallSite> for CallSiteWire {
                 on_message: site.emit.on_message.clone(),
             },
             asker: None,
+            ran_as_ref: None,
         }
     }
 }

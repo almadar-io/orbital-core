@@ -30,15 +30,27 @@ pub(super) fn routed_mounts(
     })
 }
 
+/// [`routed_mounts`] in `guest`, its page's access decided for `viewer` when one asked.
+pub(super) fn routed_mounts_for(guest: &RuntimeKernel, viewer: Option<&crate::kernel::HostViewer>, route: Option<&str>, op: &str) -> Result<RoutedPage, AgentPortFailure> {
+    let turn = guest.program_turn();
+    let _as_viewer = viewer.map(|viewer| turn.enter_host_viewer(viewer));
+    routed_mounts(&turn, route, op)
+}
+
+/// Who a mount's answer is judged for: the visitor who asked it, else the program.
+pub(super) fn mounted_as(viewer: Option<&crate::kernel::HostViewer>) -> RanAs<'_> {
+    viewer.map_or(RanAs::PROGRAM, |viewer| RanAs::Session { entered: Some(viewer), held: None, session: None })
+}
+
 impl Mounter {
-    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, done: super::guest_hosting::MountDone) {
+    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, viewer: Option<&crate::kernel::HostViewer>, done: super::guest_hosting::MountDone) {
         match self {
             Mounter::Host(host) => {
                 let guest = host.kernel();
-                host.mount_later(route, crumb, seeds, payload, Box::new(move |mounted| in_guest(&guest, move |_| done(mounted))));
+                host.mount_later(route, crumb, seeds, payload, viewer, Box::new(move |mounted| in_guest(&guest, move |_| done(mounted))));
             }
             Mounter::Kernel(kernel) => {
-                let mount = super::viewer_dispatch::RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None };
+                let mount = super::viewer_dispatch::RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None, viewer: viewer.cloned() };
                 let guest = Arc::clone(kernel);
                 kernel
                     .post_route_mount(&kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: false })
@@ -107,8 +119,9 @@ impl Navigation {
     }
 
     pub(super) fn opened(self, mounter: Mounter) -> Result<Opened, AgentPortFailure> {
-        let Navigation { session, handle, route, rows, remount, mount, crumb, now } = self;
+        let Navigation { session, handle, route, rows, remount, mount, crumb, now, asked } = self;
         let guest = &session.kernel;
+        let viewer = asked.map(|asked| guest.program_turn().fixed_viewer(&asked));
         guest
             .ensure_route_loaded(&route)
             .map_err(|e| failure(format!("program/navigate: {e}")))?;
@@ -123,7 +136,7 @@ impl Navigation {
             mounts: routed,
             embedded,
             access,
-        } = routed_mounts(&guest.program_turn(), Some(route.as_str()), "program/navigate")?;
+        } = routed_mounts_for(guest, viewer.as_ref(), Some(route.as_str()), "program/navigate")?;
         if matches!(
             access,
             super::page_circuit::PageAccessVerdict::Denied { .. }
@@ -132,7 +145,7 @@ impl Navigation {
                 guest,
                 &std::collections::HashMap::new(),
                 &embedded,
-                Stepped { outcomes: &[], seed_trait: "", event: "INIT", ran_as: RanAs::PROGRAM },
+                Stepped { outcomes: &[], seed_trait: "", event: "INIT", ran_as: mounted_as(viewer.as_ref()) },
                 AnswerContext { guest: Some(&handle), page: Some((&[], None)), access: Some(&access), ..Default::default() },
             )
             .map(Opened::Answer);
@@ -147,6 +160,7 @@ impl Navigation {
         };
         let (mounting, mount_route, mount_seeds_of) = (Arc::clone(&session.kernel), resolved.clone(), fresh.clone());
         let stamp = mount.then(|| now.map(|now| mounting.program_turn().hold_stamp(now))).flatten();
+        let judged = viewer.clone();
         let answer_mounted = move |outcomes: crate::resumable::DispatchOutcomes| -> Result<Value, AgentPortFailure> {
             let _stamp = stamp;
             let guest = &session.kernel;
@@ -162,7 +176,7 @@ impl Navigation {
                 guest,
                 &orbitals,
                 &embedded,
-                Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: RanAs::PROGRAM },
+                Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: mounted_as(judged.as_ref()) },
                 AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
             )?;
             if let (false, Value::Object(fields)) = (mount, &mut answer) {
@@ -175,7 +189,7 @@ impl Navigation {
             return answer_mounted(Vec::new()).map(Opened::Answer);
         }
         let payload = mount_payload(&mounting.program_turn(), mount_route.as_deref(), &mount_seeds_of);
-        Ok(Opened::Mounting { mounter, route: mount_route, crumb, seeds: mount_seeds_of, payload, op: "program/navigate", then: Box::new(answer_mounted) })
+        Ok(Opened::Mounting { mounter, route: mount_route, crumb, program_seeds: Vec::new(), seeds: mount_seeds_of, viewer, payload, op: "program/navigate", then: Box::new(answer_mounted) })
     }
 }
 
@@ -184,15 +198,37 @@ impl Opened {
     fn start(self, done: super::guest_hosting::GuestLegDone) {
         match self {
             Opened::Answer(answer) => done(Ok(answer)),
-            Opened::Mounting { mounter, route, crumb, seeds, payload, op, then } => {
+            Opened::Mounting { mounter, route, crumb, program_seeds, seeds, viewer, payload, op, then } => {
                 let named = route.clone();
                 let done = owed(done);
-                mounter.mount_later(
-                    route.as_deref(),
-                    crumb.as_deref(),
-                    &seeds,
-                    payload,
-                    Box::new(move |mounted| done(mounted.map_err(|e| mount_failure(op, named.as_deref(), e)).and_then(then).map_err(guest_failed))),
+                let finish: super::guest_hosting::MountDone =
+                    Box::new(move |mounted| done(mounted.map_err(|e| mount_failure(op, named.as_deref(), e)).and_then(then).map_err(guest_failed)));
+                if program_seeds.is_empty() {
+                    return mounter.mount_later(route.as_deref(), crumb.as_deref(), &seeds, payload, viewer.as_ref(), finish);
+                }
+                // The program's own seeds run in a mount of their own, ahead of the visitor's: each has one identity.
+                mounter.clone().mount_later(
+                    None,
+                    None,
+                    &program_seeds,
+                    payload.clone(),
+                    None,
+                    Box::new(move |booted| match booted {
+                        Err(refused) => finish(Err(refused)),
+                        Ok(mut outcomes) => mounter.mount_later(
+                            route.as_deref(),
+                            crumb.as_deref(),
+                            &seeds,
+                            payload,
+                            viewer.as_ref(),
+                            Box::new(move |mounted| {
+                                finish(mounted.map(|page| {
+                                    outcomes.extend(page);
+                                    outcomes
+                                }))
+                            }),
+                        ),
+                    }),
                 );
             }
         }
@@ -261,6 +297,7 @@ impl crate::kernel::Turn<'_> {
         let name = guest_handle(handle, "program/navigate")?;
         let hosted = session.host.clone();
         let navigation = Navigation {
+            asked: self.visitor(session.opener_session.as_deref()),
             now: self.guest_now(hosted.is_some()),
             handle: name.to_string(),
             route,

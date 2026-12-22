@@ -727,6 +727,7 @@ mod tests {
         let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(key.into()))]));
         let emit = EffectResult::executed(Effect::Emit { event: event.to_string(), payload });
         let result = crate::process_result::ProcessEventResult {
+            ran_as: Default::default(),
             cost: None,
             notices: Vec::new(),
             event: Some("TIMER_DUE".to_string()),

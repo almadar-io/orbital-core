@@ -105,7 +105,7 @@ impl RuntimeKernel {
         if let Some(process) = table_key(Some(client)) {
             let gained = self.mount_ledger.write().mount(&process, orbital, traits.into_iter().map(Into::into));
             if gained {
-                self.wake_moved();
+                self.ticks_may_run_sooner();
             }
         }
     }

@@ -34,7 +34,7 @@
         fn register(&self, _: OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[MountSeed], _: Value, done: MountDone) {
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[MountSeed], _: Value, _: Option<&crate::kernel::HostViewer>, done: MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: GuestDispatch<'_>) {
@@ -101,8 +101,10 @@
 
     #[test]
     fn control_a_poll_after_the_pass_ran_posts_one() {
-        let (opener, _guest, passes) = opened();
+        let (opener, guest, passes) = opened();
         poll(&opener);
+        guest.settle_host_work();
         poll(&opener);
+        guest.settle_host_work();
         assert_eq!(passes.load(Ordering::SeqCst), 2);
     }

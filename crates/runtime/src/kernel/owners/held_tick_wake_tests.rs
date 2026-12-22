@@ -116,6 +116,7 @@
             let mut reply = super::super::viewer_dispatch::ViewerReply::answered(Ok(Default::default()));
             reply.for_ask = Some(for_ask);
             reply.then_posted(Arc::clone(&kernel), None, Box::new(move |landed| into.store(landed.is_ok(), Ordering::SeqCst)));
+            kernel.settle_host_work();
             ran
         };
         let other = post(super::process_drive::AskId::mint());
@@ -153,6 +154,7 @@
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let into = Arc::clone(&ran);
             reply.then_posted(Arc::clone(&kernel), None, Box::new(move |landed| into.store(landed.is_ok(), Ordering::SeqCst)));
+            kernel.settle_host_work();
             ran
         };
         let unrelated = post(kernel.program_turn());

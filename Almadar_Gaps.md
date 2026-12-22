@@ -651,6 +651,9 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   - Open occurrence (2026-12-22): guest open and navigate answers are judged as the program.
   - Open occurrence (2026-12-22): a wire leg's `clientId` selects the guest session whose rules judge live items (one `viewer_client` slot per guest, last writer wins).
   - Open occurrence (2026-12-22): response and stream row filtering depends on the host's `wire` flag (`orbital-shell-rust` `runtime.rs`, `OrbitalServerRuntime.ts`, default false), so an outside input route that omits it answers unjudged rows; the kernel should derive the filter from the request channel.
+  - Open occurrence (2026-12-22): rendered and host-ask argument values of `@read server` and `@read none` rows reach a client; the owner decides between two designs.
+  - Open occurrence (2026-12-22): a guest's `rendered` paints and `hostAsks` carry those values the same way.
+  - Open occurrence (2026-12-22): stored frames are replayed as they were judged at publish, not judged again for the reader.
   Severity: critical.
   Root cause: one-off.
   Evidence: finding.
@@ -909,7 +912,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-587`
+Next code: `G-ORBITAL-CORE-593`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.
@@ -1061,6 +1064,44 @@ Next code: `G-ORBITAL-CORE-587`
 - **G-ORBITAL-CORE-277** [mechanical] — `dispatch_alloc_count::an_unchanged_large_field_allocation_per_step_is_pinned` is not steady when the whole target runs under machine load: it read 6280 and 12552 extra bytes (pin 0) in 2 of 6 runs of `cargo test -p orbital-core-runtime --test dispatch_alloc_count` on 2026-12-01 after main was merged into the erlang branch (P-058), and 0 in the other four and whenever the test runs alone. The extra is a multiple of about 6276 bytes and far below the 64 KiB field, so the field is not copied; something allocates on the dispatching thread now and then during the longer loop, cause not found, and whether it predates the merge is not known. orbital-core (runtime, test or kernel). Reproduce: run the target several times while another build loads the machine. Prevention rung: none (a measurement that is not isolated from the process's other work). Severity: low. Root cause: OK7.
 
 ## Open gaps
+
+- **G-ORBITAL-CORE-587** [architectural] — A calling-thread host that never registers the landed hook holds landed work until its next call: C `orbital_kernel_on_landed` and JNI `nativeOnLanded` are optional, nothing refuses or logs when they are missing, and no mobile caller is in the tree. Owner: orbital-core runtime with orbital-ffi. Symptom: an answer that lands on a worker while the app is idle does not reach the UI until the user touches it. Reproduction: by reading. Prevention rung: a test that drains a real landed turn through the registered hook; make the hook required at init.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-588** [mechanical] — The run-reference table (`Kept`, 4096 entries, FIFO, `kernel/deleted_rows.rs`) evicts live names: a long stream's later items are judged as not causing, with no log, and no reference is minted on no_std. Owner: orbital-core runtime. Reproduction: by reading (a streaming call that outlives 4096 later runs). Prevention rung: a test; hold the identity with the open call or flight, or log the miss.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-589** [owner-decision] — A `program/dispatch` nobody asked for, into an unhosted guest, runs as an anonymous visitor, while `kernel/step` answers Program for the same case (EXEC-FIELD-4). Owner: orbital-core runtime (`kernel/guests/dispatch.rs` `guest_dispatch`). Symptom: an opener's tick or boot step is refused `@update server` and anonymous-closed writes in the guest. Reproduction: by reading. Prevention rung: a test over both doors.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-590** [owner-decision] — A visitor mount of a guest is two posts: the boot seeds run before the page's `$MOUNT` is announced (order against EXEC-SEED-7), and the mount is not atomic (other messages run between, and a failed second post leaves the first one's writes). Owner: orbital-core runtime (`kernel/guests/navigate.rs` `Opened::start`, `guests/open.rs`). Reproduction: by reading. Prevention rung: a test with a boot INIT that reads what a `$MOUNT` listener sets.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-591** [mechanical] — Two scheduling edges around host calls. Owner: orbital-core runtime (`kernel/session_life.rs`, `kernel/deadlines.rs`). Reproduction: by reading. Prevention rung: a test per case.
+  - `free_quiet_sessions` drains on its caller's thread.
+  - A session-expiry wake that gets earlier outside a host call is not told to the host.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-592** [mechanical] — On the local box a socket is refused while the row-store driver holds it: "socket refused: another owner has an operation in flight on it sock=162 op=os/send holder=RowsRowStoreDriver row store-242", then the same for `os/close`. Owner: orbital-core runtime (socket ownership), cause not diagnosed. Reproduction: the log of local box image 20261222222749, about 175 s after start (seen by another session). Prevention rung: none named until diagnosed.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CORE-412** [owner-decision] — A unit that runs past the step budget fails silently to the trait that started the chain: the error is logged, but the emitting trait hears no failure event, so a caller waiting on an answer hangs. On :4795 on 2026-12-20, Project Friday's GuestPlan (std-mock-seed DS_STORE) exceeded the 10M-step budget at 03:51:46Z and 03:52:27Z, and GuestSession waited forever for DATASET_PLANNED or DATASET_FAILED, so the launchpad never opened the app. std 6eba73e8e cut that plan's cost, but any other over-budget unit still hangs its caller. Owner: orbital-core runtime (dispatch, budget failure delivery), or std (callers declare a deadline): an owner call under "nothing implicit", because the kernel cannot pick an event to emit unless a `.lolo` line names one. Reproduce: a listener chain whose second unit loops past the budget; the first trait never hears it. Prevention rung: (3) verifier: a golden can assert a declared failure event when the budget is exceeded. Severity: high. Root cause: one-off. Evidence: observed. Validate-preventable: no.
 - **G-ORBITAL-CORE-413** [mechanical] — `eval::type_scope` `guaranteed_payload::walk` costs super-linear time on one large trait: on 2026-12-20 a single rasm trait's typing took 20 s+ on the browser main thread (before core bdf7c693 moved typing to a background worker), with the time inside `guaranteed_payload::walk`. Typing is now off the executing thread, but the background compile of such a trait still spends that time. Owner: orbital-core eval (`type_scope/guaranteed_payload`). Reproduce: type std-accounting-rasm's largest trait with `step_units_where` and profile. Prevention rung: none (performance); an allocation/time pin on a large-trait fixture. Severity: medium. Root cause: one-off. Evidence: observed. Validate-preventable: no.

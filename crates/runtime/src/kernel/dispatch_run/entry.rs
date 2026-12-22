@@ -145,7 +145,15 @@ impl RuntimeKernel {
         to: crate::kernel::viewer_dispatch::PostTo,
     ) -> crate::kernel::viewer_dispatch::ViewerReply {
         use crate::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch, ViewerReply};
-        let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload, locale } = mount;
+        let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload, locale, viewer } = mount;
+        // The one door of a visitor's mount (EXEC-FIELD-3), worn by the start so a resent one keeps it.
+        let as_asked = |start: DispatchStart| match viewer.clone() {
+            Some(viewer) => start.around(move |turn, run| {
+                let _as_viewer = turn.enter_host_viewer(&viewer);
+                run(turn)
+            }),
+            None => start,
+        };
         let mut payload = by.mount_payload(route.as_deref(), &seeds, payload);
         if let Err(error) = self.require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &mut payload) {
             return ViewerReply::answered(Err(error.into()));
@@ -164,10 +172,10 @@ impl RuntimeKernel {
                 Some(route) => DispatchName::Mount { route },
                 None => DispatchName::Seeds,
             };
-            DispatchStart::new(name, move |turn| match routed {
+            as_asked(DispatchStart::new(name, move |turn| match routed {
                 true => turn.start_dispatch_routed_seeds(&seeds, row.as_deref(), payload),
                 false => turn.start_dispatch_mount(&seeds, row.as_deref(), payload),
-            })
+            }))
         };
         let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>| {
             by.post_dispatch(ViewerDispatch::new(client_id.clone(), lineage, start).in_locale(locale.as_deref()), to)
@@ -182,7 +190,7 @@ impl RuntimeKernel {
         let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
             let row = entity_id;
-            DispatchStart::new(DispatchName::Announce { route: route_name }, move |turn| turn.start_dispatch_announce(announced, row.as_deref()))
+            as_asked(DispatchStart::new(DispatchName::Announce { route: route_name }, move |turn| turn.start_dispatch_announce(announced, row.as_deref())))
         };
         let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)));
         match announce.resend.clone() {
@@ -198,18 +206,14 @@ impl RuntimeKernel {
                         Err(error) => return outer.send(Err(error)),
                         Ok(announced) => announced,
                     };
-                    announce_lineage.when_settled(Box::new(move || {
-                        let Some(kernel) = kernel.upgrade() else { return };
-                        let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) => Some(id.clone()), _ => None };
-                        kernel.post_host_run(session.as_deref(), true, Box::new(move |_| {
-                            drop(announcing);
-                            let mut dispatch = ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref());
-                            dispatch.origin = origin;
-                            pool.resend(&resend, dispatch).when_ready(move |seeded| {
-                                outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
-                            });
-                        }));
-                        kernel.settle_host_work();
+                    let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) => Some(id.clone()), _ => None };
+                    announce_lineage.post_when_settled(kernel, session, Box::new(move |_| {
+                        drop(announcing);
+                        let mut dispatch = ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref());
+                        dispatch.origin = origin;
+                        pool.resend(&resend, dispatch).when_ready(move |seeded| {
+                            outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
+                        });
                     }));
                 });
                 waiting

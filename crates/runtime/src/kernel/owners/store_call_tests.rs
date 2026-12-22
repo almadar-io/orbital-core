@@ -1615,6 +1615,7 @@
                 std::thread::spawn(move || sink.complete(&site, &key, Ok(from_json_value(&json!({ "code": 0 })).unwrap()))).join().unwrap();
                 completed += 1;
             }
+            served.kernel.settle_host_work();
             if done() {
                 return;
             }
@@ -1999,6 +2000,7 @@
             })
             .expect("the test listens");
         }));
+        kernel.settle_host_work();
         answered.recv_timeout(std::time::Duration::from_secs(5)).expect("the continuation is answered")
     }
 
@@ -2028,6 +2030,7 @@
         let answered = Arc::clone(&ran);
         let reply = super::super::viewer_dispatch::ViewerReply::answered(Ok(Default::default()));
         reply.then_posted(Arc::clone(&kernel), Some("p".to_string()), Box::new(move |_| answered.lock().unwrap().push("p-answer")));
+        kernel.settle_host_work();
         assert_eq!(*ran.lock().unwrap(), ["p-answer", "p1"], "q ran before p's second entry");
         host_run(&kernel, &ran, "p", "p2");
         kernel.settle_host_work();

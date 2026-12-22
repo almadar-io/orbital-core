@@ -482,7 +482,7 @@ mod guest_ticker {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {

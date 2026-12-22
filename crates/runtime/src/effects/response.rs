@@ -533,6 +533,60 @@ pub struct EventResponse {
     pub transitions: Option<Vec<TransitionHop>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A `wire` request's answer as its browser may be told it, judged by the kernel while the run's identity is held
+    /// (EXEC-FIELD-3); the rest of the response is the host's own. Absent on every other answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_view: Option<Box<EventResponse>>,
+    /// The kernel's opaque name for who the run stepped as (EXEC-FIELD-3), so an answer handed back as JSON can still name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_as_ref: Option<String>,
+    /// Who the run stepped as: the kernel's own record, never sent, which the answer's doors judge rows with.
+    #[serde(skip)]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]
+    pub ran_as: crate::kernel::RunViewer,
+}
+
+/// What one effect of a step adds to its answer: the one reading of an effect result the answer and its stream share.
+pub(crate) enum ResponseEntry {
+    Effect(ClientEffectByTrait),
+    Emitted(EmittedEvent),
+}
+
+impl ResponseEntry {
+    /// An answer holding this entry alone.
+    pub(crate) fn alone(self) -> EventResponse {
+        let mut response = EventResponse { success: true, ..EventResponse::default() };
+        match self {
+            ResponseEntry::Effect(effect) => response.client_effects_by_trait = Some(vec![effect]),
+            ResponseEntry::Emitted(emitted) => response.emitted_events.push(emitted),
+        }
+        response
+    }
+}
+
+/// A failed client effect or `emit` reached no one: its operands never resolved, so it paints nothing.
+fn reached_no_one(er: &EffectResult) -> bool {
+    er.is_failed() && (matches!(er.effect, Effect::Emit { .. }) || ClientEffect::from_result(er).is_some())
+}
+
+/// The answer entry of the effect at `index` of `result`, the step of `trait_name`; `None` for one that sends a client
+/// nothing.
+pub(crate) fn response_entry(trait_name: &str, result: &crate::process_result::ProcessEventResult, index: usize) -> Option<ResponseEntry> {
+    let er = result.effect_results.get(index)?;
+    if reached_no_one(er) {
+        return None;
+    }
+    if let Some(effect) = ClientEffect::from_result_in(er, Some((trait_name, crate::process_result::frame_row(&result.entity_id)))) {
+        return Some(ResponseEntry::Effect(ClientEffectByTrait {
+            trait_name: trait_name.to_string(),
+            effect,
+            event: result.event.clone(),
+            from_state: result.event.as_ref().map(|_| result.previous_state.clone()),
+            callsite_payload: result.callsite_payload.clone(),
+            repaint: None,
+        }));
+    }
+    emitted_event(result, index).map(ResponseEntry::Emitted)
 }
 
 /// Mirrors `@almadar/core` `ExternalInputRequest`: a request on the outside-client
@@ -1019,6 +1073,9 @@ impl EventResponse {
         let mut seed_seen = false;
         for (trait_name, result) in outcomes {
             let trait_name: &str = trait_name;
+            if merged.ran_as.is_none() {
+                merged.ran_as = result.ran_as.clone();
+            }
             if let (Some(error), Some(event)) = (&result.failure, &result.event) {
                 rejections.push(TransitionRejection {
                     code: TransitionRejectionCode::EffectFailed,
@@ -1065,7 +1122,7 @@ impl EventResponse {
                         .get_or_insert_with(|| format!("{seed_trait}.{event_name}"));
                     if result.fired_arm.is_none() && result.failure.is_none() {
                         unfired_seed = Some(TransitionRejection {
-                            code: if result.guards.is_empty() { TransitionRejectionCode::NoMatchingTransition } else { TransitionRejectionCode::GuardRejected },
+                            code: if result.guard_rejected() { TransitionRejectionCode::GuardRejected } else { TransitionRejectionCode::NoMatchingTransition },
                             trait_name: Some(seed_trait.to_string()),
                             from: Some(result.previous_state.clone()),
                             event: Some(event_name.to_string()),
@@ -1080,41 +1137,34 @@ impl EventResponse {
             }
 
             for (index, er) in result.effect_results.iter().enumerate() {
-                // A failed client effect or `emit` reached no one: its operands never resolved, so it paints nothing.
-                if er.is_failed()
-                    && (matches!(er.effect, Effect::Emit { .. }) || ClientEffect::from_result(er).is_some())
-                {
+                if reached_no_one(er) {
                     continue;
                 }
-                if let Some(ce) = ClientEffect::from_result_in(er, Some((trait_name, crate::process_result::frame_row(&result.entity_id)))) {
-                    client_effects_by_trait.push(ClientEffectByTrait {
-                        trait_name: trait_name.to_string(),
-                        effect: ce,
-                        event: result.event.clone(),
-                        from_state: result.event.as_ref().map(|_| result.previous_state.clone()),
-                        callsite_payload: result.callsite_payload.clone(),
-                        repaint: None,
-                    });
-                    continue;
-                }
-                if let Some(emitted) = emitted_event(result, index) {
-                    let target = emitted.event.clone();
-                    emitted_events.push(emitted);
-                    effect_results.push(ServerEffectResult {
-                        effect: ServerEffectKind::Emit,
-                        action: None,
-                        entity_type: None,
-                        name: None,
-                        data: None,
-                        success: true,
-                        denied: None,
-                        error: None,
-                        code: None,
-                        target: Some(target),
-                        routed: None,
-                        persist_before: false,
-                    });
-                    continue;
+                match response_entry(trait_name, result, index) {
+                    Some(ResponseEntry::Effect(effect)) => {
+                        client_effects_by_trait.push(effect);
+                        continue;
+                    }
+                    Some(ResponseEntry::Emitted(emitted)) => {
+                        let target = emitted.event.clone();
+                        emitted_events.push(emitted);
+                        effect_results.push(ServerEffectResult {
+                            effect: ServerEffectKind::Emit,
+                            action: None,
+                            entity_type: None,
+                            name: None,
+                            data: None,
+                            success: true,
+                            denied: None,
+                            error: None,
+                            code: None,
+                            target: Some(target),
+                            routed: None,
+                            persist_before: false,
+                        });
+                        continue;
+                    }
+                    None => {}
                 }
                 if let Effect::Fetch { entity_type, .. } = &er.effect {
                     if matches!(er.outcome, EffectOutcome::Executed) {

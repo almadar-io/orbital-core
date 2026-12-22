@@ -712,7 +712,17 @@ pub(crate) mod tests {
         let (host, settled) = sinking_host(true);
         let session = guest_session(guest_program());
         assert!(matches!(host.answer(&crate::kernel::Answering::outside(), &guest_ask(session.clone(), "Work", Some("g1"))), IoAnswer::ServiceDeferred));
-        let (key, outcome) = settled.recv_timeout(std::time::Duration::from_secs(10)).expect("the guest settles");
+        // The test hosts this guest: its turns run on this thread's drain.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (key, outcome) = loop {
+            if let Some(live) = session.0.as_ref() {
+                live.kernel.settle_host_work();
+            }
+            if let Ok(settled) = settled.recv_timeout(std::time::Duration::from_millis(5)) {
+                break settled;
+            }
+            assert!(std::time::Instant::now() < deadline, "the guest never settles");
+        };
         assert_eq!(key, "g1");
         let outcome = outcome.expect("the guest dispatch succeeded");
         assert_eq!(moved_to(&outcome), Some(Value::string("done")));
@@ -798,7 +808,7 @@ pub(crate) mod tests {
         fn register(&self, _schema: OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, done: crate::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, _: Option<&crate::kernel::HostViewer>, done: crate::kernel::guest_hosting::MountDone) {
             done(Ok(Vec::new()))
         }
         fn dispatch_later(&self, ask: crate::kernel::guest_hosting::GuestDispatch<'_>) {

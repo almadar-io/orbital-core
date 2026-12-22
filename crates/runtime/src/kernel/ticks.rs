@@ -293,6 +293,7 @@ impl crate::kernel::Turn<'_> {
                 .is_some_and(|states| !states.is_empty() && !states.contains(&current_state))
         {
             return Ok(ProcessEventResult {
+                ran_as: self.run_viewer(),
                 cost: None,
                 notices: Vec::new(),
                 event: None,
@@ -340,6 +341,7 @@ impl crate::kernel::Turn<'_> {
         if not_due || tick.guard.as_ref().is_some_and(guard_fails) {
             {
                 return Ok(ProcessEventResult {
+                    ran_as: self.run_viewer(),
                     cost: None,
                     notices: Vec::new(),
                     event: None,
@@ -426,13 +428,14 @@ impl crate::kernel::Turn<'_> {
         };
 
         Ok(ProcessEventResult {
+            ran_as: self.run_viewer(),
             cost: None,
             notices: Vec::new(),
             event: None,
             executed: true,
             previous_state: current_state.clone(),
             new_state: current_state,
-            effects_executed: effect_results.len(),
+            effects_executed: u32::try_from(effect_results.len()).unwrap_or(u32::MAX),
             effect_results,
             entity_data: effective_entity,
             linked_entity: entity_type.to_string(),

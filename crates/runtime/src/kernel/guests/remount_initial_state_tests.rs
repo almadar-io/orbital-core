@@ -30,6 +30,7 @@
             mount: false,
             crumb: None,
             now: None,
+            asked: None,
         };
         let refused = match navigation.opened(Mounter::Kernel(guest)) {
             Ok(Opened::Answer(_) | Opened::Mounting { .. }) => None,

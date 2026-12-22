@@ -162,6 +162,7 @@ fn ask(host: &Host, event: &str, body: serde_json::Value) -> (String, CallSite) 
 fn answer(host: &Host, (key, site): (String, CallSite)) {
     let sink = Arc::clone(&host.sink);
     std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+    host.kernel.settle_host_work();
 }
 
 fn table(kernel: &RuntimeKernel, name: &str) -> u64 {

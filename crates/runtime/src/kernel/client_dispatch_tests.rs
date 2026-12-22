@@ -922,6 +922,7 @@ fn apply_server_response_dedupes_locally_delivered_echo() {
 #[test]
 fn already_delivered_from_includes_local_emits_and_seed() {
     let mut result = ProcessEventResult {
+        ran_as: Default::default(),
         cost: None,
         notices: Vec::new(),
         event: None,
@@ -3428,6 +3429,7 @@ fn note_item(payload: Value, persist_before: Option<bool>) -> crate::effects::Li
         origin_client_id: None,
         target: crate::effects::LiveTarget::Peers,
         dispatch: None,
+        ran_as_ref: None,
     }
 }
 
@@ -3667,10 +3669,8 @@ fn answered_and_streamed(viewer: &str, event: &str) -> (EventResponse, Vec<crate
     let outcomes = kernel.host_turn(Some(viewer)).dispatch("Writer", None, event, Value::Null).unwrap();
     let mut full = EventResponse::from_process_results(&outcomes, "Writer", event);
     kernel.stamp_emitted_sources(&mut full);
+    let stream = kernel.request_stream_items(&outcomes, &full, Some(viewer), true);
     let view = kernel.client_view_for(full, Some(viewer)).unwrap();
-    let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
-    kernel.redact_stream_items(&mut stream);
-    kernel.strip_stream_items(&mut stream, Some(viewer));
     (view, stream)
 }
 
@@ -3779,8 +3779,8 @@ fn the_causing_client_is_answered_its_row_less_message_of_a_read_server_emitter(
 fn the_causing_clients_dispatch_stream_keeps_its_row_less_message_of_a_read_server_emitter() {
     let kernel = vault_kernel();
     let outcomes = kernel.host_turn(Some("ana")).dispatch("Teller", None, "TELL", Value::Null).unwrap();
-    let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
-    kernel.strip_stream_items(&mut stream, Some("ana"));
+    let response = EventResponse::from_process_results(&outcomes, "Teller", "TELL");
+    let stream = kernel.request_stream_items(&outcomes, &response, Some("ana"), true);
     let told = |item: &crate::effects::live_push::StreamItem| matches!(&item.payload, crate::effects::live_push::StreamItemPayload::Event(e) if e.event == "TOLD");
     assert!(stream.iter().any(told));
 }
@@ -3795,6 +3795,7 @@ fn control_a_peer_is_not_sent_a_row_less_message_of_a_read_server_emitter() {
         origin_client_id: Some("ana".to_string()),
         target: crate::effects::LiveTarget::Peers,
         dispatch: None,
+        ran_as_ref: None,
     };
     assert!(kernel.live_item_to(&item, "bo").unwrap().is_none());
 }
@@ -3832,4 +3833,210 @@ fn an_anonymous_stream_is_not_sent_a_row_only_the_program_sessions_identity_may_
 fn control_an_anonymous_stream_is_sent_a_row_open_to_all() {
     let heard = anonymously_heard("Keeper", "KEEP");
     assert!(heard.contains("desk-bo"), "{heard}");
+}
+
+/// `Reader`'s `GO` waits on a service call, then fetches the `Doc` rows its run may read; `Screen`, run by the browser,
+/// is bound to them.
+fn parking_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "Park", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Doc", "read_policy": ["=", "@entity.owner", "@user.id"],
+                "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
+            "traits": [
+                { "name": "Reader", "linkedEntity": "Doc",
+                  "emits": [{ "event": "LOADED", "scope": "external", "payloadSchema": [{ "name": "data", "type": "[object]", "entity": "Doc" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["call-service", "svc", "work", {}], ["fetch", "Doc", { "emit": { "success": "LOADED" } }]] }] } },
+                { "name": "Screen", "linkedEntity": "Doc", "dispatch": "client",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "PING" }] } }],
+            "pages": [] }]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for owner in ["ana", "bo"] {
+        cache.create("Doc", &Value::object(ValueMap::from_iter([("id".into(), Value::from(format!("doc-{owner}").as_str())), ("owner".into(), Value::from(owner))]))).unwrap();
+    }
+    let config = KernelConfig {
+        service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>),
+        ..Default::default()
+    };
+    let cache = cache as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone(), config);
+    kernel.serve_here();
+    kernel.answer_calls_by_host();
+    kernel.register_schema(schema).unwrap();
+    (kernel, cache)
+}
+
+fn sign_in(kernel: &RuntimeKernel, session: &str, id: &str) {
+    kernel.host_turn(Some(session)).bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::from(id))])));
+}
+
+fn sign_out(kernel: &RuntimeKernel, session: &str) {
+    let key = super::dispatch_scope::table_key(Some(session)).expect("a plain session id");
+    kernel.records.set_identity(&key, super::identity_session::IdentityBinding::Anonymous);
+}
+
+/// `ana`'s `GO`, parked on its service call, `meanwhile` run before the host answers it.
+fn parked_read(meanwhile: impl FnOnce(&RuntimeKernel)) -> (Arc<RuntimeKernel>, Vec<(String, ProcessEventResult)>, EventResponse) {
+    use crate::kernel::scheduler::{drive, Driven, OnAsk};
+    use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart, PostTo, ViewerDispatch};
+    use crate::resumable::{IoAnswer, IoReply, IoRequest};
+    let (kernel, store) = parking_kernel();
+    sign_in(&kernel, "ana", "ana");
+    let name = DispatchName::Event { trait_name: "Reader".to_string(), event: "GO".to_string() };
+    let start = DispatchStart::new(name, |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Reader", None, "GO", Value::Null, None, None));
+    let token = kernel.host_token().expect("a host-answered kernel has a runner");
+    let reply = kernel.host_turn(Some("ana")).post_dispatch(ViewerDispatch::new(None, None, start).asked_by_host(token), PostTo::Viewer);
+    let mut meanwhile = Some(meanwhile);
+    loop {
+        match drive(&kernel, token, &reply, &mut |_| OnAsk::Handed).expect("a host drive outside any turn") {
+            Driven::Handed(asked) => {
+                if let Some(meanwhile) = meanwhile.take() {
+                    meanwhile(&kernel);
+                }
+                let replies = kernel
+                    .posted_requests(asked)
+                    .iter()
+                    .map(|pending| IoReply {
+                        id: pending.id,
+                        answer: match &pending.request {
+                            IoRequest::CallService { .. } => IoAnswer::Service(Ok(Value::Null)),
+                            other => crate::resumable::BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
+                        },
+                    })
+                    .collect();
+                assert!(kernel.answer_posted(asked, replies), "the dispatch was parked on the host");
+            }
+            Driven::Replied => break,
+            Driven::Idle => panic!("the posted dispatch neither ended nor asked the host"),
+        }
+    }
+    assert!(meanwhile.is_none(), "GO parked");
+    let outcomes = reply.wait().expect("the dispatch ended");
+    let mut full = EventResponse::from_process_results(&outcomes, "Reader", "GO");
+    kernel.stamp_emitted_sources(&mut full);
+    (kernel, outcomes, full)
+}
+
+/// The direct answer and the stream `ana`'s connection receives.
+fn received(kernel: &RuntimeKernel, outcomes: &[(String, ProcessEventResult)], full: EventResponse) -> [String; 2] {
+    let stream = kernel.request_stream_items(outcomes, &full, Some("ana"), true);
+    let view = kernel.client_view_for(full, Some("ana")).unwrap();
+    [text_of(&view), serde_json::to_string(&stream).unwrap()]
+}
+
+// EXEC-FIELD-3: a tab that is no longer the run's identity is answered with the version span alone.
+#[test]
+fn a_parked_runs_answer_after_its_session_signed_out_holds_no_rows() {
+    let (kernel, outcomes, full) = parked_read(|kernel| sign_out(kernel, "ana"));
+    for heard in received(&kernel, &outcomes, full) {
+        assert!(!heard.contains("doc-ana") && !heard.contains("doc-bo"), "{heard}");
+    }
+}
+
+#[test]
+fn a_parked_runs_answer_after_its_session_switched_user_holds_no_rows() {
+    let (kernel, outcomes, full) = parked_read(|kernel| sign_in(kernel, "ana", "bo"));
+    for heard in received(&kernel, &outcomes, full) {
+        assert!(!heard.contains("doc-ana") && !heard.contains("doc-bo"), "{heard}");
+    }
+}
+
+#[test]
+fn control_a_parked_runs_answer_holds_its_rows_when_nobody_signed_out() {
+    let (kernel, outcomes, full) = parked_read(|_| {});
+    for heard in received(&kernel, &outcomes, full) {
+        assert!(heard.contains("doc-ana") && !heard.contains("doc-bo"), "{heard}");
+    }
+}
+
+#[test]
+fn an_answer_naming_no_client_is_judged_as_the_session_that_asked() {
+    let (kernel, _, full) = parked_read(|_| {});
+    let view = text_of(&kernel.client_view_for(full, None).unwrap());
+    assert!(view.contains("doc-ana"), "{view}");
+}
+
+#[test]
+fn control_an_answer_read_back_from_json_naming_no_client_is_anonymous() {
+    let (kernel, _, full) = parked_read(|_| {});
+    let read_back: EventResponse = orbital_core_base::json_value::from_json_str(&text_of(&full)).unwrap();
+    let view = text_of(&kernel.client_view_for(read_back, None).unwrap());
+    assert!(!view.contains("doc-ana"), "{view}");
+}
+
+#[test]
+fn control_the_programs_own_answer_naming_no_client_is_anonymous() {
+    let kernel = vault_kernel();
+    kernel.program_turn().bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::from("bo"))])));
+    let outcomes = kernel.program_turn().dispatch("Writer", None, "SAVE", Value::Null).unwrap();
+    let mut full = EventResponse::from_process_results(&outcomes, "Writer", "SAVE");
+    kernel.stamp_emitted_sources(&mut full);
+    let view = text_of(&kernel.client_view_for(full, None).unwrap());
+    assert!(!view.contains("s-bo"), "{view}");
+}
+
+/// `Painter` and `Gone` run in the browser, `Lister` on the server; `page-1` mounts all but `Gone`.
+fn painting_kernel() -> Arc<RuntimeKernel> {
+    let paint = serde_json::json!(["render-ui", "main", { "type": "stack", "children": [] }]);
+    let idle = serde_json::json!([{ "name": "idle", "isInitial": true }]);
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "Paint", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Tile", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Lister", "linkedEntity": "Tile", "emits": [{ "event": "KEPT", "scope": "external" }, { "event": "UNHEARD" }],
+                  "stateMachine": { "states": idle, "transitions": [{ "from": "idle", "to": "idle", "event": "GO",
+                      "effects": [paint, ["emit", "UNHEARD", {}], ["emit", "KEPT", {}]] }] } },
+                { "name": "Painter", "linkedEntity": "Tile", "dispatch": "client",
+                  "stateMachine": { "states": idle, "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [paint] }] } },
+                { "name": "Gone", "linkedEntity": "Tile", "dispatch": "client", "emits": [{ "event": "LEFT", "scope": "external" }],
+                  "stateMachine": { "states": idle, "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "LEFT", {}]] }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Lister" }, { "ref": "Painter" }, { "ref": "Gone" }] }] }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    kernel.mount_client("page-1", "Main", ["Lister", "Painter"]);
+    kernel
+}
+
+type Heard = (Vec<EmittedEvent>, Vec<ClientEffect>);
+
+/// What `client`'s wire answer holds, what its stream holds, and what the step produced.
+fn painted(client: &str) -> (Heard, Heard, EventResponse) {
+    use crate::effects::live_push::StreamItemPayload;
+    let kernel = painting_kernel();
+    let mut outcomes = Vec::new();
+    for trait_name in ["Lister", "Painter", "Gone"] {
+        outcomes.extend(kernel.host_turn(Some(client)).dispatch(trait_name, None, "GO", Value::Null).unwrap());
+    }
+    let mut full = EventResponse::from_process_results(&outcomes, "Lister", "GO");
+    kernel.stamp_emitted_sources(&mut full);
+    let view = kernel.client_view_for(full.clone(), Some(client)).unwrap();
+    let (mut events, mut effects) = (Vec::new(), Vec::new());
+    for item in kernel.request_stream_items(&outcomes, &full, Some(client), true) {
+        match item.payload {
+            StreamItemPayload::Event(event) => events.push(event),
+            StreamItemPayload::Effect(effect) => effects.push(effect),
+            other => panic!("an event or effect item: {other:?}"),
+        }
+    }
+    let answered = view.client_effects().into_iter().cloned().collect();
+    ((view.emitted_events, answered), (events, effects), full)
+}
+
+#[test]
+fn a_wire_streams_items_are_what_its_response_holds() {
+    let (response, stream, full) = painted("page-1");
+    assert_eq!(stream, response);
+    assert!(response.0.len() < full.emitted_events.len() && response.1.len() < full.client_effects().len(), "the view dropped something: {response:?}");
+}
+
+#[test]
+fn control_a_wire_stream_keeps_the_emit_of_a_trait_its_page_mounted() {
+    let (_, (events, effects), _) = painted("page-1");
+    assert!(events.iter().any(|e| e.event == "KEPT") && !effects.is_empty(), "{events:?} {effects:?}");
 }

@@ -131,6 +131,25 @@
         assert_eq!(got.recv_timeout(std::time::Duration::from_secs(5)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     }
 
+    // EXEC-CONC-3: later work whose `done` is dropped uncalled on a worker mails the turn back and tells the host.
+    #[test]
+    fn a_later_work_dropped_uncalled_tells_the_host_and_ends_at_its_next_drain() {
+        let (kernel, mut join, dones, _admitted) = parked_join();
+        assert!(join.start(&kernel, &[waiting_work(1, &dones)]));
+        let done = dones.lock().pop().expect("started");
+        let (pool, who) = (Arc::clone(&join.parked.pool), join.parked.who.clone());
+        join.close(|parked, _| drop(parked));
+        let (woke, heard) = std::sync::mpsc::channel();
+        let woke = std::sync::Mutex::new(woke);
+        kernel.on_landed(Arc::new(move || {
+            let _ = woke.lock().map(|woke| woke.send(()));
+        }));
+        std::thread::spawn(move || drop(done)).join().expect("the drop returns");
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)), Ok(()), "the host was not told");
+        kernel.settle_host_work();
+        assert_eq!(pool.procs.with(&who, |proc| proc.asking).unwrap_or(0), 0, "the abandoned turn never ended");
+    }
+
     #[test]
     fn control_a_held_turn_is_given_back_when_its_answer_lands() {
         let (hold, done, got, _asking) = closed_with_hold();

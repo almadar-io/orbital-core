@@ -200,8 +200,25 @@ fn answer_and_wait(host: &Host, (key, site): (String, CallSite)) -> (String, Res
     let before = host.ran.lock().unwrap().len();
     let sink = Arc::clone(&host.sink);
     joined("the completion call returned", std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))));
-    until("the answer ran and every owner is idle", || host.ran.lock().unwrap().len() > before && !host.kernel.owner_work_in_flight());
+    until("the answer ran and every owner is idle", || {
+        host.kernel.settle_host_work();
+        host.ran.lock().unwrap().len() > before && !host.kernel.owner_work_in_flight()
+    });
     host.ran.lock().unwrap()[before].clone()
+}
+
+// EXEC-CONC-3: the thread that brings a keyed completion runs no turn of it; a host caller's drain does.
+#[test]
+fn a_completion_on_a_calling_thread_kernel_runs_only_on_a_host_callers_drain() {
+    let here = host(false);
+    let (key, site) = ask(&here, Some("s1"), "View", "ASK", json!({}));
+    let sink = Arc::clone(&here.sink);
+    joined("the completion call returned", std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))));
+    assert!(here.ran.lock().unwrap().is_empty(), "the answering thread ran the answer's turn");
+    until("the answer ran on this thread's drain", || {
+        here.kernel.settle_host_work();
+        !here.ran.lock().unwrap().is_empty()
+    });
 }
 
 fn field(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, row: Option<&str>, name: &str) -> serde_json::Value {

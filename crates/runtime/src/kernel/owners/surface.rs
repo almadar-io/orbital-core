@@ -206,6 +206,11 @@ impl RuntimeKernel {
         let runner = Arc::new(runner);
         let replaced = self.here_runner.take();
         self.here_runner.set(Some(Arc::clone(&runner)));
+        // A guest shares its opener's queue, not its bell.
+        #[cfg(feature = "std")]
+        if let Some(queue) = runner.shared_queue() {
+            queue.ring_also(self.host_wake());
+        }
         let runner: Arc<dyn OwnerRunner> = runner;
         self.serve_owners(Arc::downgrade(&runner));
         drop(replaced);

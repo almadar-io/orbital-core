@@ -41,6 +41,9 @@ pub(crate) fn store_row_id(entity_id: &str) -> &str {
 /// Result of processing an event through the runtime kernel.
 #[derive(Debug, Clone)]
 pub struct ProcessEventResult {
+    /// Who the step ran as, for the answer's doors (EXEC-FIELD-3).
+    pub ran_as: crate::kernel::RunViewer,
+
     /// Whether the transition was executed.
     pub executed: bool,
 
@@ -51,7 +54,7 @@ pub struct ProcessEventResult {
     pub new_state: String,
 
     /// Number of effects executed.
-    pub effects_executed: usize,
+    pub effects_executed: u32,
 
     /// Individual effect results.
     pub effect_results: Vec<EffectResult>,
@@ -120,6 +123,16 @@ pub struct ProcessEventResult {
 }
 
 impl ProcessEventResult {
+    /// EXEC-STEP-5: an arm declares the event and its guard refused it, as against no arm declaring it.
+    pub(crate) fn guard_rejected(&self) -> bool {
+        !self.executed && self.fired_arm.is_none() && self.failure.is_none() && !self.guards.is_empty()
+    }
+
+    /// The step ran and did not fail.
+    pub(crate) fn stepped(&self) -> bool {
+        self.executed && self.failure.is_none()
+    }
+
     /// The fields this step wrote, in write order, last write winning.
     pub fn written_values(&self) -> impl Iterator<Item = (&Shared<String>, &Value)> {
         self.written

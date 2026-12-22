@@ -427,6 +427,7 @@ fn mount_entries(route: Option<&str>, listening: bool) -> Vec<RecordedEntry> {
         entity_id: None,
         payload: orbital_core_base::value::Value::Null,
         locale: None,
+        viewer: None,
     };
     {
         let _viewer = served.kernel.host_turn(Some("a"));
@@ -532,7 +533,7 @@ fn control_a_host_run_still_records_host_run() {
 /// sent as a host sends it: the `(code, status)` it is refused with, or none when it ran.
 fn refusal_after_the_session(end: bool) -> Option<(&'static str, u16)> {
     let served = served(viewer_program_with(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Chain" }] }])));
-    let mount = orbital_core_runtime::kernel::viewer_dispatch::RouteMount { route: Some("/home".to_string()), crumb: None, seeds: Vec::new(), entity_id: None, payload: Value::Null, locale: None };
+    let mount = orbital_core_runtime::kernel::viewer_dispatch::RouteMount { route: Some("/home".to_string()), crumb: None, seeds: Vec::new(), entity_id: None, payload: Value::Null, locale: None, viewer: None };
     {
         let viewer = served.kernel.host_turn(Some("a"));
         served.kernel.post_route_mount(&viewer, mount, Some("a".to_string()), None, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().expect("the mount runs");
@@ -540,6 +541,7 @@ fn refusal_after_the_session(end: bool) -> Option<(&'static str, u16)> {
     let stream = served.kernel.open_live_stream("a", None).expect("a opens its live stream");
     if end {
         drop(stream);
+        served.kernel.settle_host_work();
         until("a's session ended", || served.kernel.session_ended("a"));
     }
     let kernel = Arc::clone(&served.kernel);
@@ -583,6 +585,7 @@ fn locale_read_by_a_mount(locale: Option<&str>) -> Option<Value> {
         entity_id: None,
         payload: Value::Null,
         locale: locale.map(str::to_string),
+        viewer: None,
     };
     let viewer = served.kernel.host_turn(Some("a"));
     let outcomes = served

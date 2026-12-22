@@ -178,7 +178,10 @@ fn a_cancelled_live_feed_whose_viewer_ended_leaves_no_requester_behind() {
     assert_eq!(stream_requesters(&served), before + 1, "the live feed is booked");
     assert!(served.handles.cancel_completion(&key), "cancel-call reached the open feed");
     wake_streams();
-    until("the viewer's session ended once its feed dropped", || table(&served.kernel, "endedSessions") == ended_before + 1);
+    until("the viewer's session ended once its feed dropped", || {
+        served.kernel.settle_host_work();
+        table(&served.kernel, "endedSessions") == ended_before + 1
+    });
     assert!(served.kernel.session_ended("v2"));
     assert_eq!(stream_requesters(&served), before, "the cancelled feed's requester was kept");
 }

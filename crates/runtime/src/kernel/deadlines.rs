@@ -86,6 +86,8 @@ pub(crate) struct ClockRow {
 pub(crate) struct Deadlines {
     instants_failed: std::sync::atomic::AtomicUsize,
     clock: orbital_core_base::sync::Mutex<crate::tick_clock::TickClock>,
+    /// How many times a declared tick was newly allowed to run sooner ([`RuntimeKernel::ticks_may_run_sooner`]).
+    sooner: std::sync::atomic::AtomicU64,
     #[cfg(feature = "std")]
     wake: Arc<HostWake>,
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -203,6 +205,7 @@ impl Default for Deadlines {
         Deadlines {
             instants_failed: Default::default(),
             clock: orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[])),
+            sooner: Default::default(),
             #[cfg(feature = "std")]
             wake: Arc::default(),
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -275,7 +278,44 @@ impl HostWake {
     }
 }
 
+/// What names the next wake, read from the kernel's tables only: no clock is read, so it needs no crash guard.
+pub(super) struct WakeWatch {
+    armed: Option<f64>,
+    relay_unasked: bool,
+    published: bool,
+    quiet_session: bool,
+    sooner: u64,
+}
+
 impl RuntimeKernel {
+    pub(super) fn wake_watch(&self) -> WakeWatch {
+        WakeWatch {
+            armed: self.earliest_armed(),
+            relay_unasked: self.tick_relay.lock().unasked_window_ms().is_some(),
+            published: self.has_published_live(),
+            quiet_session: self.session_lives.names_expiry(),
+            sooner: self.deadlines.sooner.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    /// Whether the next wake is named earlier now than when `was` was read.
+    pub(super) fn wake_earlier_than(&self, was: &WakeWatch) -> bool {
+        let now = self.wake_watch();
+        now.armed.is_some_and(|at| was.armed.is_none_or(|before| at < before))
+            || (now.relay_unasked && !was.relay_unasked)
+            || (now.published && !was.published)
+            || (now.quiet_session && !was.quiet_session)
+            || now.sooner != was.sooner
+    }
+
+    /// A declared tick may run sooner: it gained a holder, came on screen, or the clock came back.
+    pub(super) fn ticks_may_run_sooner(&self) {
+        if self.declares_ticks() {
+            self.deadlines.sooner.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.wake_moved();
+    }
+
     /// The bell this program's host sleeps on ([`HostWake`]).
     #[cfg(feature = "std")]
     pub fn host_wake(&self) -> Arc<HostWake> {
@@ -287,11 +327,41 @@ impl RuntimeKernel {
         self.deadlines.wake.ring();
     }
 
-    /// The next wake may have moved earlier: the host's bell rings, and a clock the kernel keeps is armed again.
+    /// The next wake may have moved earlier: the host's bell rings, a clock the kernel keeps is armed again, and a
+    /// calling-thread host is told of a relay window no ask has opened. No clock is read here: an armed row's instant is
+    /// compared where it is armed ([`Self::tell_armed_since`]).
     pub(super) fn wake_moved(&self) {
         self.ring_host();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.arm_kept_clock();
+        let relay_waits = self.tick_relay.lock().unasked_window_ms().is_some();
+        if relay_waits {
+            self.tell_earlier_wake();
+        }
+    }
+
+    fn tell_earlier_wake(&self) {
+        let _ = self.owner_pool().with_here_queue(|queue| queue.tell_earlier_wake());
+    }
+
+    /// The earliest armed instant, read only on a thread whose host would not hear of an earlier one by itself.
+    fn armed_watch(&self) -> Option<Option<f64>> {
+        let off_call = self.owner_pool().with_here_queue(|queue| !queue.drains_here()) == Some(true);
+        off_call.then(|| self.earliest_armed())
+    }
+
+    fn earliest_armed(&self) -> Option<f64> {
+        (!self.tick_paused()).then(|| self.next_deadline_ms()).flatten()
+    }
+
+    /// Tell the hosts when the earliest armed instant is now before the one `watch` read.
+    fn tell_armed_since(&self, watch: Option<Option<f64>>) {
+        let Some(was) = watch else { return };
+        let Some(at) = self.earliest_armed() else { return };
+        match was {
+            Some(was) if was <= at => {}
+            _ => self.tell_earlier_wake(),
+        }
     }
 
     /// Milliseconds on the process's monotonic clock: the `now` the kernel's own clock passes to [`Self::due_ticks_at`],
@@ -386,11 +456,16 @@ impl RuntimeKernel {
                         }
                     }
                 }
+                self.publish_relayed_ticks(self.monotonic_ms());
             });
             if let Err(cause) = ran {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "a pass of the kernel's clock crashed; the clock goes on");
                 let now = self.monotonic_ms();
                 self.deadlines.kept.lock().crashes.push_back(now);
+            }
+            // What the pass queued woke its queue's host; a crash it recorded or a hook's ticks queue nothing.
+            if !self.owner_pool().threads() {
+                self.ring_host();
             }
         }
         self.deadlines.kept.lock().passing = false;
@@ -401,7 +476,7 @@ impl RuntimeKernel {
     pub(super) fn reload_tick_clock(&self) {
         let programs = self.registered_programs();
         self.deadlines.clock.lock().redeclare(&programs);
-        self.wake_moved();
+        self.ticks_may_run_sooner();
     }
 
     /// One pass of the program's clock at monotonic `now_ms`, after freeing the sessions gone quiet: what
@@ -422,7 +497,11 @@ impl RuntimeKernel {
     /// can answer anything, the declared ticks, the armed deadlines and a quiet session's expiry alike; `None` while nothing is ever due (no tick
     /// declared, or the clock paused with no deadline armed). A host sleeps until then.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.next_tick_in_ms(now_ms).into_iter().chain(self.session_lives.next_expiry_in_ms()).min()
+        self.next_tick_in_ms(now_ms)
+            .into_iter()
+            .chain(self.session_lives.next_expiry_in_ms())
+            .chain(self.tick_relay_due_in_ms(now_ms))
+            .min()
     }
 
     /// [`Self::next_wake_in_ms`] without the quiet sessions' expiry, as [`Self::ticks_due`] passes them: a tick this
@@ -443,7 +522,7 @@ impl RuntimeKernel {
     pub(crate) fn set_on_screen(&self, trait_name: &str, on_screen: bool) {
         self.deadlines.clock.lock().set_on_screen(trait_name, on_screen);
         if on_screen {
-            self.wake_moved();
+            self.ticks_may_run_sooner();
         }
     }
 
@@ -456,7 +535,7 @@ impl RuntimeKernel {
     pub(crate) fn set_away(&self, away: bool) {
         self.deadlines.clock.lock().set_away(away);
         if !away {
-            self.wake_moved();
+            self.ticks_may_run_sooner();
         }
     }
 
@@ -513,7 +592,7 @@ impl RuntimeKernel {
     /// Restart the clock; the paused span is never counted.
     pub fn tick_resume(&self) {
         self.deadlines.clock.lock().resume();
-        self.wake_moved();
+        self.ticks_may_run_sooner();
     }
 
     pub fn tick_paused(&self) -> bool {
@@ -532,9 +611,11 @@ impl RuntimeKernel {
     /// moves; answers whether it replaced one.
     pub(crate) fn arm_event(&self, session: Option<&str>, key: &str, trait_name: &str, event: &str, at: f64) -> Result<bool, String> {
         let table = table_key(session).ok_or_else(|| "the session id is reserved".to_string())?;
+        let watch = self.armed_watch();
         let replaced = self.cancel_event(key);
         self.records.rearm_deadline(&table, trait_name, DeadlineKey::Armed(key.into()), DeadlineRow::Event(event.to_string()), Some(at));
         self.wake_moved();
+        self.tell_armed_since(watch);
         Ok(replaced)
     }
 
@@ -780,6 +861,7 @@ impl crate::kernel::Turn<'_> {
         let stepped_in = self.thread_session();
         let stepped_for = stepped_in.clone().or_else(|| self.thread_asker());
         let now = self.stamp_now();
+        let watch = self.kernel().armed_watch();
         for (def, state_entity, entity_id) in touched {
             let session = match self.kernel().owner_class(&def.name) {
                 super::owners::OwnerClass::Shared => None,
@@ -801,6 +883,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         self.kernel().wake_moved();
+        self.kernel().tell_armed_since(watch);
     }
 
     /// The instant `tick` is due on a row, or `None` when the row is not armed: its trait is outside the tick's states,
@@ -863,6 +946,26 @@ mod clock_tests {
 
     fn noon() -> crate::tick_clock::Calendar {
         crate::tick_clock::Calendar::at(43_200_000)
+    }
+
+    /// Fire `beat` under `guard` and take the relay window at its opening, just before its close, at it and after.
+    fn relayed_windows(guard: bool) -> Vec<usize> {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 3600000, "runsInBackground": true, "guard": ["=", 1, if guard { 1 } else { 2 }], "effects": [["log", "tick"]] }]));
+        let (sent, fired) = kernel.fire_due_tick("Pulse", "beat", None);
+        assert_eq!(sent, crate::kernel::owners::DueTickSent::Sent);
+        fired.expect("the firing answers").expect("the firing ends");
+        [0, 49, 50, 200].into_iter().map(|now| kernel.take_relayed_ticks(now).len()).collect()
+    }
+
+    // EXEC-TICK-7: a tick the program's mailbox fires is relayed by the kernel, with no host call.
+    #[test]
+    fn a_server_tick_fired_in_process_is_relayed_once_at_the_windows_close() {
+        assert_eq!(relayed_windows(true), [0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn a_server_tick_that_did_not_fire_relays_nothing() {
+        assert_eq!(relayed_windows(false), [0, 0, 0, 0]);
     }
 
     // P-058 step 11 W7b: a registered program's declared ticks are on its kernel's one clock, which names the next wake
@@ -951,6 +1054,28 @@ mod clock_tests {
         assert!(!kernel.keep_clock(), "unserved");
         kernel.serve_here();
         assert!(!kernel.keep_clock(), "served on the calling thread");
+    }
+
+    // EXEC-CONC-3: a tick the clock's pass queues on a calling-thread kernel tells the host to drain.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tick_a_kept_clock_queues_on_a_calling_thread_kernel_wakes_its_host() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 200, "runsInBackground": true, "effects": [["log", "tick"]] }]));
+        let held = Arc::downgrade(&kernel);
+        kernel.keep_guest_clock(Arc::new(move |ticks| {
+            if let Some(kernel) = held.upgrade() {
+                for TickRef { trait_name, tick } in ticks {
+                    kernel.send_due_tick(trait_name.as_str(), tick.as_str());
+                }
+            }
+        }));
+        let (told, woken) = std::sync::mpsc::channel();
+        let told = std::sync::Mutex::new(told);
+        kernel.on_landed(Arc::new(move || {
+            let _ = told.lock().unwrap().send(());
+        }));
+        assert!(woken.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "the queued tick woke no host");
+        kernel.stop_clock();
     }
 
     // A guest's kernel keeps its own clock: a served-here kernel hands its due ticks to the host's hook at the wake it names.
@@ -1309,6 +1434,73 @@ mod clock_tests {
         let seen = bell.generation();
         kernel.set_on_screen("Pulse", false);
         assert_eq!(bell.generation(), seen);
+    }
+
+    /// Runs `ran` on a served, hooked kernel with a deadline tick, and answers how often the hook was told; with
+    /// `armed` the row is armed before the hook is registered.
+    fn told_across_a_door(armed: bool, ran: &'static str) -> usize {
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = RuntimeKernel::new(
+                RuntimeEnvironment::Server,
+                Arc::new(InMemoryEntityCache::new()),
+                crate::config::KernelConfig { clock: Some(Arc::new(|| 1_800_000_000_000.0)), ..crate::config::KernelConfig::default() },
+            );
+            let program = serde_json::json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
+                "traits": [{ "name": "Timer", "linkedEntity": "Item",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }], "transitions": [
+                        { "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]]] },
+                        { "from": "armed", "to": "armed", "event": "PING" }
+                    ] },
+                    "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["set", "@entity.dueAt", null]] }] }] }] });
+            kernel.register_schema(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+            kernel.serve_here();
+            if armed {
+                kernel.host_turn(None).dispatch("Timer", None, "ARM", orbital_core_base::value::Value::Null).unwrap();
+                kernel.settle_host_work();
+            }
+            let tells = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let into = Arc::clone(&tells);
+            kernel.on_landed(Arc::new(move || {
+                into.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            {
+                let _call = kernel.host_drain();
+                kernel.host_turn(None).dispatch("Timer", None, ran, orbital_core_base::value::Value::Null).unwrap();
+                kernel.settle_host_work();
+                assert_eq!(tells.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing is told while the call is in progress");
+            }
+            let _ = answered.send(tells.load(std::sync::atomic::Ordering::SeqCst));
+        });
+        answer.recv_timeout(std::time::Duration::from_secs(5)).expect("the door did not end")
+    }
+
+    #[test]
+    fn a_wake_armed_during_a_draining_door_is_told_when_the_door_leaves() {
+        assert_eq!(told_across_a_door(false, "ARM"), 1);
+    }
+
+    #[test]
+    fn control_a_draining_door_that_moves_no_wake_earlier_tells_nothing() {
+        assert_eq!(told_across_a_door(true, "PING"), 0);
+    }
+
+    #[test]
+    fn control_a_hookless_hosts_door_drains_and_its_next_ask_names_the_wake() {
+        let kernel = registered(serde_json::json!([]));
+        kernel.serve_here();
+        let (ran, done) = std::sync::mpsc::channel();
+        {
+            let _call = kernel.host_drain();
+            kernel.arm_event(None, "soon", "Pulse", "GO", kernel.clock_now() + 60_000.0).unwrap();
+            kernel.post_host_run(None, false, Box::new(move |_| {
+                let _ = ran.send(());
+            }));
+        }
+        assert_eq!(done.try_recv(), Ok(()), "the leaving door ran what it queued");
+        assert!(kernel.next_wake_in_ms(0).is_some());
     }
 
     // Control: a sleep that names its next wake returns once it comes, with nothing rung.

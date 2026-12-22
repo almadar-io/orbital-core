@@ -100,15 +100,9 @@ impl LaterJoin {
             let landing = landing_on(&self.parked.pool);
             self.waiting.lock().landing = landing;
         }
-        let (waiting, lands) = (Arc::clone(&self.waiting), Arc::downgrade(&self.parked.pool));
+        let waiting = Arc::clone(&self.waiting);
         let landed: Arc<dyn Fn(crate::resumable::IoReply) + Send + Sync> = Arc::new(move |reply| {
-            if !LaterAnswers::land(&waiting, Some(reply)) {
-                return;
-            }
-            // Landed from another thread, a calling-thread queue has nothing else to run the turn it resumed.
-            if let Some(pool) = lands.upgrade().filter(|pool| !pool.threads()) {
-                let _ = pool.with_here_queue(super::scheduler::here::HereQueue::settle);
-            }
+            LaterAnswers::land(&waiting, Some(reply));
         });
         held.start_later(kernel, later, &self.parked.asked, &landed);
         if let Some(turn) = self.parked.turn.as_mut() {
@@ -353,7 +347,6 @@ impl RuntimeKernel {
         let pool_id = pool.id();
         // Held until the turn is back in its mailbox, so a calling-thread drain does not read the pool as idle.
         let landing = landing_on(&pool);
-        let lands = Arc::downgrade(&pool);
         let ask =super::process_drive::AskId::mint();
         let asked = super::process_drive::Answering::of(ask, turn.continuation.dispatch_id(), Some(pool_id), true);
         // Parked before the asks are handed to a thread: a refused hand-over drops it, which ends the turn.
@@ -386,12 +379,6 @@ impl RuntimeKernel {
             let held = held;
             let (parked, landing) = held;
             answer(parked);
-            // Landed from another thread, a calling-thread queue has nothing else to run the turn it resumed.
-            if let Some(pool) = lands.upgrade().filter(|pool| !pool.threads()) {
-                let _ = pool.with_here_queue(super::scheduler::here::HereQueue::settle);
-                // No host call waits for this rest: the host's wake is told what it left.
-                pool.ring_host();
-            }
             drop(landing);
         };
         // Its asks may wait on a dispatch whose store reads need the I/O pool (G-ORBITAL-CORE-368).

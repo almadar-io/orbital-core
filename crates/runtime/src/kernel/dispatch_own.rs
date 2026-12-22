@@ -233,6 +233,7 @@ mod tests {
     fn completed(served: &Served, session: Option<&str>) -> serde_json::Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
+            served.kernel.settle_host_work();
             let got = got_of(served, session);
             if !got.is_null() {
                 return got;

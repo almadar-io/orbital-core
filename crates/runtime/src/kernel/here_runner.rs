@@ -25,6 +25,13 @@ pub(crate) struct HostAsk {
     pub(crate) requests: Vec<PendingRequest>,
 }
 
+/// Whose run a parked turn is: its session (`None` for the program session) and locale.
+#[derive(Default)]
+pub(crate) struct RunScope {
+    pub(crate) session: Option<String>,
+    pub(crate) locale: Option<String>,
+}
+
 /// A turn parked on the host's answers to its asks, by the token its flight names: it is parked in its process's
 /// mailbox record ([`super::owners::HostParked`]), and the host's answers send it its rest.
 struct AskedTurn {
@@ -97,6 +104,21 @@ impl AskedTurn {
     fn askable(&self) -> bool {
         matches!(self.stage, AskStage::Askable(_))
     }
+
+    /// The session and locale the parked run steps in.
+    fn run_scope(&self) -> RunScope {
+        let AskStage::Askable(askable) = &self.stage else { return RunScope::default() };
+        askable.join.parked.turn.as_ref().map_or_else(RunScope::default, |turn| RunScope {
+            session: turn.continuation.run.session().map(str::to_string),
+            locale: turn.continuation.run.locale().map(str::to_string),
+        })
+    }
+
+    /// Who the parked run answers as.
+    fn run_viewer(&self) -> super::RunViewer {
+        let AskStage::Askable(askable) = &self.stage else { return super::RunViewer::default() };
+        askable.join.parked.turn.as_ref().map_or_else(super::RunViewer::default, |turn| turn.continuation.run.run_viewer())
+    }
 }
 
 /// Held by the rest a later work returns to: dropped with that rest, it removes the turn it registered if that one is still
@@ -157,8 +179,8 @@ pub(crate) struct HereRunner {
     reports_to: Mutex<HashMap<u64, Option<u64>>>,
     /// The live items not yet taken; `None` until the host says it sends them.
     published: Mutex<Option<Vec<LiveBroadcastItem>>>,
-    /// Told the token of a turn parked on host asks that no posted dispatch leads to.
-    unposted: super::handle_slot::HandleSlot<dyn Fn(u64) + Send + Sync>,
+    /// Told the token of a turn parked on host asks that no posted dispatch leads to, and whose run it is.
+    unposted: super::handle_slot::HandleSlot<dyn Fn(u64, RunScope) + Send + Sync>,
 }
 
 impl HereRunner {
@@ -166,7 +188,7 @@ impl HereRunner {
         HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default(), unposted: Default::default() }
     }
 
-    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    /// Whether this kernel's host takes the asks of a turn nobody posted: on every target, such a turn's asks are its.
     pub(crate) fn hears_unposted(&self) -> bool {
         self.unposted.get().is_some()
     }
@@ -214,12 +236,13 @@ impl HereRunner {
     /// Tell the hook of the turn parked on `asked`, once per park; `own` when no caller leads to it, so only a turn
     /// nobody posted is told. With no hook nobody can ever answer it: the turn ends.
     fn tell_unposted(&self, asked: u64, own: bool) {
-        let claimed = self.asked.lock().iter_mut().find(|entry| entry.token == asked && entry.askable() && !entry.told && (entry.unposted || !own)).map(|entry| entry.told = true).is_some();
-        if !claimed {
-            return;
-        }
+        let claimed = self.asked.lock().iter_mut().find(|entry| entry.token == asked && entry.askable() && !entry.told && (entry.unposted || !own)).map(|entry| {
+            entry.told = true;
+            entry.run_scope()
+        });
+        let Some(scope) = claimed else { return };
         match self.unposted.get() {
-            Some(told) => told(asked),
+            Some(told) => told(asked, scope),
             None => {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, token = asked, "a turn nobody posted asked a host that hears none; it ends");
                 drop(self.take_asked(asked, AskedTurn::askable));
@@ -268,6 +291,11 @@ impl HereRunner {
         self.asked.lock().iter().any(|asked| asked.token == token && asked.holds)
     }
 
+    /// Who the turn parked under `token` runs as; `None` when none is parked on it.
+    pub(crate) fn run_viewer_of(&self, token: u64) -> Option<super::RunViewer> {
+        self.asked.lock().iter().find(|asked| asked.token == token && asked.askable()).map(AskedTurn::run_viewer)
+    }
+
     pub(crate) fn requests_of(&self, token: u64) -> Vec<PendingRequest> {
         self.asked.lock().iter().find(|asked| asked.token == token && asked.askable()).map(|asked| asked.requests.clone()).unwrap_or_default()
     }
@@ -281,7 +309,6 @@ impl HereRunner {
     }
 
     /// [`Self::park_asked`] for a turn nobody posted, under a token of its own.
-    #[cfg(any(test, not(all(feature = "std", not(target_arch = "wasm32")))))]
     pub(crate) fn park_unposted(self: &Arc<Self>, kernel: &RuntimeKernel, message: &super::Turn<'_>, turn: YieldedTurn, frame: Option<String>, holds: bool, requests: Vec<PendingRequest>) {
         let token = self.new_token();
         self.park(kernel, message, turn, frame, HostAsk { token, holds, requests }, true);
@@ -391,7 +418,7 @@ impl RuntimeKernel {
         }
     }
 
-    pub(crate) fn on_unposted_ask(&self, told: Arc<dyn Fn(u64) + Send + Sync>) {
+    pub(crate) fn on_unposted_ask(&self, told: Arc<dyn Fn(u64, RunScope) + Send + Sync>) {
         if let Some(runner) = self.here_runner.get() {
             runner.unposted.set(Some(told));
         }
@@ -431,6 +458,11 @@ impl RuntimeKernel {
     /// The host asks the dispatch parked under `token` waits on.
     pub(crate) fn posted_requests(&self, token: u64) -> Vec<PendingRequest> {
         self.host_runner().map(|runner| runner.requests_of(token)).unwrap_or_default()
+    }
+
+    /// The wire name of who the dispatch parked under `token` runs as.
+    pub(crate) fn posted_run_ref(&self, token: u64) -> Option<String> {
+        self.run_ref(&self.host_runner()?.run_viewer_of(token)?)
     }
 
     /// The host's `replies` to the dispatch parked under `token`: it resumes with them; false when none is parked on it.
@@ -933,6 +965,78 @@ pub(super) mod tests {
             let _reply = kernel.post_hit(Some(token));
             kernel.settle_host_work();
             assert_eq!(kernel.host_runner().unwrap().asking_tokens().len(), 1);
+        });
+    }
+
+    /// Post a host run for `Line`'s row `row`; whether it has run once the queue is drained.
+    fn row_run(kernel: &RuntimeKernel, row: &str) -> Arc<AtomicBool> {
+        let ran = Arc::new(AtomicBool::default());
+        let into = Arc::clone(&ran);
+        kernel.post_process_run(crate::kernel::process::ProcessId::Row(kernel.row_owner("Line"), row.into()), Box::new(move |_| into.store(true, Ordering::Release)));
+        kernel.settle_host_work();
+        ran
+    }
+
+    // EXEC-CONC-1: one hold rule for every kind of process, a called unit's row included.
+    #[test]
+    fn a_called_units_row_runs_nothing_else_while_its_ask_is_out() {
+        bounded(|| {
+            let kernel = calling_kernel();
+            let watched = post(&kernel, "a", "HIT");
+            let asked = loop {
+                let told = told_after_serving(&kernel, &watched);
+                let [Notice::Asking(asked)] = told[..] else { panic!("told {told:?}") };
+                if kernel.posted_requests(asked).iter().any(|pending| matches!(pending.request, IoRequest::CallService { .. })) {
+                    break asked;
+                }
+                answer_asks(&kernel, asked);
+            };
+            let (same, other) = (row_run(&kernel, "k1"), row_run(&kernel, "k2"));
+            assert!(!same.load(Ordering::Acquire), "the parked row ran another message");
+            assert!(other.load(Ordering::Acquire), "control: another row runs meanwhile");
+            answer_asks(&kernel, asked);
+            service_parks(&kernel, &watched);
+            kernel.settle_host_work();
+            assert!(same.load(Ordering::Acquire), "the held message runs once the answer has landed");
+        });
+    }
+
+    struct RealService;
+
+    impl crate::effects::ServiceHandler for RealService {
+        fn call(&self, _: &str, _: &str, _: &Value, _: Option<&str>, _: Option<&crate::effects::executor::ServiceCaller>) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn cancel(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn control_a_kernel_whose_host_hears_no_unposted_turn_answers_it_from_its_own_port() {
+        bounded(|| {
+            let config = KernelConfig { service_handler: Some(Arc::new(RealService) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::default() };
+            let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
+            kernel.serve_here();
+            let schema = serde_json::json!({ "name": "own", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Worker", "linkedEntity": "Job", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["call-service", "svc", "work", {}, { "emit": { "success": "OK" } }]] },
+                        { "from": "idle", "to": "done", "event": "OK" }] } }]
+            }] });
+            kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
+            let start = crate::kernel::viewer_dispatch::event_start("Worker".to_string(), None, "GO".to_string(), Value::Null, None, None, None);
+            drop(kernel.program_turn().post_dispatch(crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, start), crate::kernel::viewer_dispatch::PostTo::Program));
+            loop {
+                kernel.settle_host_work();
+                if kernel.program_turn().held_states(&["Worker".to_string()], None).remove("Worker").as_deref() == Some("done") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
         });
     }
 

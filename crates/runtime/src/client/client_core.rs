@@ -324,6 +324,13 @@ impl ClientCore {
         self.driver.as_ref().map(|driver| driver.port().kernel())
     }
 
+    /// [`PortDriver::on_landed`]: `told` only wakes the host's loop, whose next [`Self::run`] drains; a restart keeps it.
+    pub fn on_landed(&self, told: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(driver) = &self.driver {
+            driver.on_landed(told);
+        }
+    }
+
     /// The bridge legs are posted through.
     pub fn bridge(&self) -> Option<Arc<dyn crate::client::bridge::ServerBridge>> {
         self.driver.as_ref().and_then(PortDriver::bridge)

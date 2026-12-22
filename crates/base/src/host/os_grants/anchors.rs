@@ -93,12 +93,25 @@ pub struct OsAnchors {
 /// keeps that answer, found or not, for the life of the host.
 #[cfg(feature = "std")]
 #[derive(Clone, Default)]
-pub struct ToolPaths(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Result<PathBuf, String>>>>);
+pub struct ToolPaths {
+    held: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Result<PathBuf, String>>>>,
+    search: ToolSearch,
+}
+
+/// The `PATH` bare command names are looked up on: the anchors' own boot environment, or, for a guest, its opener's,
+/// which the guest never reads (EXEC-CONC-7).
+#[cfg(feature = "std")]
+#[derive(Clone, Default, PartialEq, Eq)]
+enum ToolSearch {
+    #[default]
+    OwnEnv,
+    Opener(Option<String>),
+}
 
 #[cfg(feature = "std")]
 impl std::fmt::Debug for ToolPaths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_map().entries(held.iter()).finish()
     }
 }
@@ -106,9 +119,10 @@ impl std::fmt::Debug for ToolPaths {
 #[cfg(feature = "std")]
 impl PartialEq for ToolPaths {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-            || *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                == *other.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.search == other.search
+            && (std::sync::Arc::ptr_eq(&self.held, &other.held)
+                || *self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == *other.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 }
 
@@ -191,10 +205,10 @@ impl OsAnchors {
     /// it is asked and kept: the first absolute `PATH` directory holding an executable file of that name. A name that
     /// finds none stays unavailable.
     pub fn resolve_tool(&self, name: &str) -> Result<PathBuf, String> {
-        let mut held = self.tools.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = self.tools.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         held.entry(name.to_string())
             .or_insert_with(|| {
-                let path = self.env.get("PATH").filter(|p| !p.is_empty()).ok_or_else(|| format!("command {name:?} is unavailable: the boot environment has no PATH"))?;
+                let path = self.search_path().filter(|p| !p.is_empty()).ok_or_else(|| format!("command {name:?} is unavailable: the boot environment has no PATH"))?;
                 std::env::split_paths(path)
                     .filter(|dir| dir.is_absolute())
                     .map(|dir| dir.join(name))
@@ -207,7 +221,20 @@ impl OsAnchors {
     /// What boot resolved for the bare command `name`, or `None` when no program declared it: a name nobody declared is
     /// never looked up.
     pub fn declared_tool(&self, name: &str) -> Option<Result<PathBuf, String>> {
-        self.tools.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned()
+        self.tools.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name).cloned()
+    }
+
+    /// The command resolution of a guest opened by the holder of these anchors: its granted bare names are looked up on
+    /// this `PATH`, whatever environment the guest reads.
+    pub fn guest_tools(&self) -> ToolPaths {
+        ToolPaths { held: Default::default(), search: ToolSearch::Opener(self.search_path().map(str::to_string)) }
+    }
+
+    fn search_path(&self) -> Option<&str> {
+        match &self.tools.search {
+            ToolSearch::OwnEnv => self.env.get("PATH"),
+            ToolSearch::Opener(path) => path.as_deref(),
+        }
     }
 
     /// The running executable, or why this host cannot name it.

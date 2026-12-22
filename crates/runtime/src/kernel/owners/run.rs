@@ -656,9 +656,8 @@ impl OwnerPool {
             // A due tick runs as the pass ran it, not detached and not in place, in bounded turns that park on a call it
             // must wait for (P-058 L4).
             OwnerMessage::DueTick { trait_name, tick, waiter, asked_by_host, context } => {
-                let event = orbital_core_base::bus_event::tick_event_key(&tick);
                 match in_turn.sibling(Arc::clone(&context)).start_due_tick(&trait_name, &tick) {
-                    Ok(progress) => kernel.drive_due_tick(in_turn, runner, (&trait_name, &event), progress, waiter, asked_by_host),
+                    Ok(progress) => kernel.drive_due_tick(in_turn, runner, (&trait_name, &tick), progress, waiter, asked_by_host),
                     Err(error) => {
                         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, error = %error, "a due tick could not start");
                         if let Some(waiter) = waiter {

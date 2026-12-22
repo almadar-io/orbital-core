@@ -82,14 +82,6 @@ impl Session {
                 }
                 Err(e) => self.report::<()>(Err(e)),
             },
-            "framePause" => {
-                self.kernel.frame_pause();
-                Value::Null
-            }
-            "frameResume" => {
-                self.kernel.frame_resume();
-                Value::Null
-            }
             "tickCount" => json!(self.kernel.tick_count()),
             "getState" => json!(self.kernel.get_state(&s("trait"), entity.as_deref())),
             "snapshot" => serde_json::to_value(self.kernel.snapshot()).unwrap(),

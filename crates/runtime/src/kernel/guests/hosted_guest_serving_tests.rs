@@ -19,10 +19,29 @@
         let held = Arc::clone(&guest);
         std::thread::spawn(move || {
             in_owner(&opener, None, move |_| in_guest(&held, move |_| ran.send(()).expect("the test listens")));
+            opener.settle_host_work();
             drained.send(guest)
         });
         let _guest = over.recv_timeout(Duration::from_secs(5)).expect("the drain did not end");
         heard
+    }
+
+    // EXEC-CONC-3: posting into a guest runs none of its turns on the posting thread.
+    #[test]
+    fn a_guests_posted_turn_runs_on_its_draining_host_callers_thread() {
+        let (opener, guest) = (kernel(), kernel());
+        serve_hosted_by_opener(&guest, &opener, "guest-1").expect("the opener shares its queue");
+        let (ran, heard) = channel();
+        let held = Arc::clone(&guest);
+        let (posted, over) = channel();
+        std::thread::spawn(move || {
+            in_owner(&held, None, move |_| ran.send(std::thread::current().id()).expect("the test listens"));
+            posted.send(())
+        });
+        over.recv_timeout(Duration::from_secs(5)).expect("the post did not return");
+        assert!(heard.try_recv().is_err(), "the posting thread ran the guest's turn");
+        opener.settle_host_work();
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)), Ok(std::thread::current().id()));
     }
 
     #[test]

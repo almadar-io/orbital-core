@@ -53,6 +53,12 @@ struct Queue {
     running: Vec<ThreadId>,
     /// The host threads holding a raw run of a process now, one entry per run: its release makes that process runnable.
     holding: Vec<ThreadId>,
+    /// The threads that will run this queue's work before they leave it, one entry per drain or host call in progress.
+    draining: Vec<ThreadId>,
+    /// A draining thread queued work, so its host was not told: it is, if the last one leaves with work still queued.
+    owed: bool,
+    /// An ask or answer waits for the host, and no call has told it: the last drainer out does.
+    host_owed: bool,
     /// Turns parked on a later answer another thread will land.
     landing: usize,
     /// Runnables a program took off a queue (`sched/submit` `take`): on no queue until `run` runs them.
@@ -74,11 +80,29 @@ struct Following {
     queue: std::sync::Weak<HereQueue>,
 }
 
+type Hook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// One program's run queue and wake.
 #[derive(Default)]
 pub struct HereQueue {
     queue: Mutex<Queue>,
     turn_ended: Condvar,
+    /// The hosts' wakes, told when work becomes runnable that no draining thread will run: one per kernel that registered
+    /// (kernels share a queue), shared so a wake clones no list.
+    landed: Mutex<std::sync::Arc<Vec<(u64, Hook)>>>,
+    /// The bells of the kernels sharing the queue, for the host that sleeps on one of them.
+    #[cfg(feature = "std")]
+    bells: Mutex<Vec<std::sync::Weak<crate::kernel::HostWake>>>,
+}
+
+/// A thread's registration as a drainer of a queue: what it queues meanwhile wakes no host.
+#[must_use = "the thread drains the queue only while the registration is held"]
+struct Draining<'q>(&'q HereQueue);
+
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
 }
 
 /// A raw run a host thread holds on the queue: the thread it started on, which the queue's drain skips when it counts who
@@ -130,11 +154,146 @@ impl HereQueue {
         self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Kernel `kernel`'s wake: a later one of the same kernel replaces it, another kernel's stays.
+    pub(crate) fn on_landed(&self, kernel: u64, told: Hook) {
+        let replaced = {
+            let mut landed = self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let hooks = std::sync::Arc::make_mut(&mut landed);
+            match hooks.iter_mut().find(|(owner, _)| *owner == kernel) {
+                Some((_, hook)) => Some(std::mem::replace(hook, told)),
+                None => {
+                    hooks.push((kernel, told));
+                    None
+                }
+            }
+        };
+        drop(replaced);
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn ring_also(&self, bell: std::sync::Arc<crate::kernel::HostWake>) {
+        let mut bells = self.bells.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        bells.retain(|known| known.strong_count() > 0);
+        if !bells.iter().any(|known| std::ptr::eq(known.as_ptr(), std::sync::Arc::as_ptr(&bell))) {
+            bells.push(std::sync::Arc::downgrade(&bell));
+        }
+    }
+
+    /// The calling thread drains this queue until [`Self::leave`].
+    pub(crate) fn enter(&self) {
+        let me = std::thread::current().id();
+        self.lock().draining.push(me);
+    }
+
+    /// One registration of the calling thread ends. The last drainer out tells the host of work it queued and left.
+    pub(crate) fn leave(&self) {
+        let me = std::thread::current().id();
+        let wakes = {
+            let mut state = self.lock();
+            if let Some(at) = state.draining.iter().position(|thread| *thread == me) {
+                state.draining.swap_remove(at);
+            }
+            state.draining.is_empty() && {
+                let queued = std::mem::take(&mut state.owed) && state.ready.len() > 0;
+                std::mem::take(&mut state.host_owed) || queued
+            }
+        };
+        if wakes {
+            self.wake_host();
+        }
+    }
+
+    /// A host call of this thread ends. With no hook to tell, the thread's last registration first runs what is
+    /// runnable, waiting on nothing.
+    pub(crate) fn end_call(&self) {
+        let me = std::thread::current().id();
+        let unhooked = self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty();
+        if unhooked && !in_turn() && !std::thread::panicking() && self.lock().draining.iter().filter(|thread| **thread == me).count() == 1 {
+            let _ = self.drain(|| false, false, false, false);
+        }
+        self.leave();
+    }
+
+    /// Whether this thread is in a host call or drain.
+    pub(crate) fn drains_here(&self) -> bool {
+        let me = std::thread::current().id();
+        self.lock().draining.contains(&me)
+    }
+
+    /// Whether this thread's one host call compares the wake as it leaves: a hook hears it, and no turn holds the thread.
+    pub(crate) fn watches_wake(&self) -> bool {
+        let me = std::thread::current().id();
+        !self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+            && !in_turn()
+            && !std::thread::panicking()
+            && self.lock().draining.iter().filter(|thread| **thread == me).count() == 1
+    }
+
+    /// The next wake moved earlier: the hosts are told; a draining thread's host call tells them as it leaves.
+    pub(crate) fn tell_earlier_wake(&self) {
+        if !self.drains_here() {
+            self.tell();
+        }
+    }
+
+    /// The host has something to take that is no runnable: told now, or by the last drainer out when this thread drains.
+    pub(crate) fn owe_host(&self) {
+        let me = std::thread::current().id();
+        let wakes = {
+            let mut state = self.lock();
+            let drains = state.draining.contains(&me);
+            state.host_owed |= drains;
+            !drains
+        };
+        if wakes {
+            self.wake_host();
+        }
+    }
+
+    /// A host call is telling its host itself, so no drainer owes it that wake.
+    pub(crate) fn host_told(&self) {
+        self.lock().host_owed = false;
+    }
+
+    /// The one door onto the run queue: a thread that does not drain this queue wakes its host, with no lock held.
+    fn enqueue(&self, entry: Queued<Ready>) {
+        let me = std::thread::current().id();
+        let wakes = {
+            let mut state = self.lock();
+            state.ready.push(entry);
+            let drains = state.draining.contains(&me);
+            state.owed |= drains;
+            !drains
+        };
+        self.turn_ended.notify_all();
+        if wakes {
+            self.wake_host();
+        }
+    }
+
+    fn wake_host(&self) {
+        self.ring_bells();
+        self.tell();
+    }
+
+    fn ring_bells(&self) {
+        #[cfg(feature = "std")]
+        for bell in self.bells.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().filter_map(std::sync::Weak::upgrade) {
+            bell.ring();
+        }
+    }
+
+    fn tell(&self) {
+        let hooks = std::sync::Arc::clone(&self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        for (_, told) in hooks.iter() {
+            told();
+        }
+    }
+
     /// `run` has mail: a send only enqueues. A turn runs when a thread that waits picks ([`Self::drain_until`]).
     pub(crate) fn offer(&self, run: Ready) {
         let rank = run.rank();
-        self.lock().ready.push(Queued::new(run, rank));
-        self.turn_ended.notify_all();
+        self.enqueue(Queued::new(run, rank));
     }
 
     /// The runnables of `pool` waiting here as `(process, rank, arrival)`, in the order the pick rule takes them.
@@ -167,13 +326,14 @@ impl HereQueue {
 
     /// Put a runnable on the ready queue under the rank and arrival it holds.
     pub(crate) fn place(&self, entry: Queued<Ready>) {
-        self.lock().ready.push(entry);
-        self.turn_ended.notify_all();
+        self.enqueue(entry);
     }
 
     /// The runnable of `pool`'s `process` that was taken out: its mailbox runs one turn on this thread, and goes back on the queue
     /// when it still holds mail. `None` when no such runnable is kept aside.
     pub(crate) fn run_taken(&self, pool: u64, process: &str) -> Option<TurnEnd> {
+        self.enter();
+        let _draining = Draining(self);
         let mut state = self.lock();
         let at = state.taken.iter().position(|entry| entry.item.pool() == pool && entry.item.process() == process)?;
         let Queued { item: run, .. } = state.taken.remove(at);
@@ -202,6 +362,7 @@ impl HereQueue {
         if end == TurnEnd::More {
             let rank = run.rank();
             state.ready.push(Queued::new(run, rank));
+            state.owed = true;
         }
         self.turn_ended.notify_all();
         (state, end)
@@ -256,6 +417,9 @@ impl HereQueue {
         let me = std::thread::current().id();
         let others = |state: &Queue| state.running.iter().chain(&state.holding).any(|thread| *thread != me);
         let awaited = |state: &Queue| awaits_landings && state.landing > 0;
+        // Declared before the lock's guard, so it drops after it: leaving may call the host.
+        self.enter();
+        let _draining = Draining(self);
         let mut state = self.lock();
         loop {
             if ready() {
@@ -571,6 +735,78 @@ mod tests {
         assert_eq!(*saw.lock().unwrap(), Some(0), "the other queue's work ran inside this turn");
         b.settle();
         assert_eq!(turns.load(Ordering::SeqCst), 1, "control: outside a turn it runs");
+    }
+
+    /// A turn that offers a probe to `into`.
+    struct Offers {
+        into: Arc<HereQueue>,
+    }
+
+    impl Runnable for Offers {
+        fn turn(&self) -> TurnEnd {
+            self.into.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: Arc::default() }));
+            TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            "offers".to_string()
+        }
+        fn abandoned(&self) {}
+    }
+
+    fn counting_hook(queue: &HereQueue) -> Arc<AtomicUsize> {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let into = Arc::clone(&wakes);
+        queue.on_landed(0, Arc::new(move || {
+            into.fetch_add(1, Ordering::SeqCst);
+        }));
+        wakes
+    }
+
+    // M2: two kernels on one queue are both told; a kernel's later wake replaces its own.
+    #[test]
+    fn a_second_kernels_wake_replaces_no_other_kernels() {
+        let queue = HereQueue::default();
+        let (opener, guest, replaced) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        for (kernel, count) in [(1, &replaced), (1, &opener), (2, &guest)] {
+            let into = Arc::clone(count);
+            queue.on_landed(kernel, Arc::new(move || {
+                into.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: Arc::default() }));
+        assert_eq!((opener.load(Ordering::SeqCst), guest.load(Ordering::SeqCst), replaced.load(Ordering::SeqCst)), (1, 1, 0));
+    }
+
+    // H1c: a turn of one queue that queues into another wakes the other's host.
+    #[test]
+    fn a_turn_of_one_queue_mailing_into_another_wakes_its_host() {
+        let (a, b) = (HereQueue::default(), Arc::new(HereQueue::default()));
+        let wakes = counting_hook(&b);
+        a.offer(Arc::new(Offers { into: b.clone() }));
+        assert_eq!(a.drain_until(|| false), Drained::Idle);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn control_a_draining_threads_own_enqueue_wakes_nobody() {
+        let queue = Arc::new(HereQueue::default());
+        queue.enter();
+        let wakes = counting_hook(&queue);
+        queue.offer(Arc::new(Offers { into: queue.clone() }));
+        queue.settle();
+        queue.leave();
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_drainer_that_leaves_its_own_work_queued_wakes_the_host_once() {
+        let queue = HereQueue::default();
+        let wakes = counting_hook(&queue);
+        queue.enter();
+        queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: Arc::default() }));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        queue.leave();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 
     // Control: with no landing awaited, an empty queue is idle at once.

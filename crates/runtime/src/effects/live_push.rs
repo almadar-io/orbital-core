@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
 use orbital_core_base::client_effect::ClientEffect;
-use crate::effects::response::{emitted_event, EventRequest, EventResponse};
+use crate::effects::response::{EventRequest, EventResponse};
 use orbital_core_base::value::Value;
 use orbital_core_base::value_serialize::{to_value, ValueSerializeError};
 
@@ -50,18 +50,10 @@ pub struct StreamItem {
 }
 
 impl StreamItem {
-    pub fn of_outcomes(outcomes: &[(String, crate::ProcessEventResult)]) -> Vec<Self> {
-        let mut items = Vec::new();
-        for (trait_name, result) in outcomes {
-            for (index, effect_result) in result.effect_results.iter().enumerate() {
-                if let Some(effect) = ClientEffect::from_result_in(effect_result, Some((trait_name.as_str(), crate::process_result::frame_row(&result.entity_id)))) {
-                    items.push(Self::effect(effect));
-                } else if let Some(emitted) = emitted_event(result, index) {
-                    items.push(Self::event(emitted));
-                }
-            }
-        }
-        items
+    /// The effect and event items `view` holds.
+    pub(crate) fn of_view(view: EventResponse) -> impl Iterator<Item = Self> {
+        let effects = view.client_effects_by_trait.into_iter().flatten().map(|entry| Self::effect(entry.effect));
+        effects.chain(view.emitted_events.into_iter().map(Self::event))
     }
 
     fn event(event: EmittedEvent) -> Self {
@@ -135,6 +127,10 @@ pub struct LiveBroadcastItem {
     /// response and never runs it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<HostDispatch>,
+    /// The kernel's opaque name for who the run that made the item stepped as (EXEC-FIELD-3); only that kernel reads it,
+    /// and an item with none, or one it no longer holds, is nobody's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_as_ref: Option<String>,
 }
 
 /// A dispatch the host ran on its own, as the `{ type: dispatch }` `/api/events` frame carries it.
@@ -160,6 +156,7 @@ impl LiveBroadcastItem {
                 origin_client_id: client_id.map(str::to_string),
                 target: LiveTarget::Peers,
                 dispatch: None,
+                ran_as_ref: None,
             })
             .collect()
     }
@@ -191,6 +188,7 @@ impl LiveBroadcastItem {
                     origin_client_id: client_id.map(str::to_string),
                     target: LiveTarget::Peers,
                     dispatch: None,
+                    ran_as_ref: None,
                 })
             })
             .collect()
@@ -205,9 +203,10 @@ impl LiveBroadcastItem {
         event: &str,
         payload: &Value,
         entity_id: &str,
-        response: EventResponse,
+        mut response: EventResponse,
         client_id: &str,
     ) -> Self {
+        let ran_as_ref = response.ran_as_ref.take();
         let request = EventRequest {
             event: event.to_string(),
             payload: (!matches!(payload, Value::Null)).then(|| payload.clone()),
@@ -221,6 +220,7 @@ impl LiveBroadcastItem {
             source: BusEventSource::from_trait(trait_name.to_string()),
             origin_client_id: Some(client_id.to_string()),
             target: LiveTarget::Origin,
+            ran_as_ref,
             dispatch: Some(HostDispatch { orbital_name, request, response: Box::new(response) }),
         }
     }
@@ -234,17 +234,13 @@ impl LiveBroadcastItem {
             origin_client_id: client_id,
             target: LiveTarget::Origin,
             dispatch: None,
+            ran_as_ref: None,
         }
     }
 
     /// The item as a `program/live` stream event: `{ event, payload?, source }`, the `/api/events` frame without its
     /// transport fields, or `{ type: dispatch, orbitalName, request, response }` for a dispatch the host ran on its own.
     pub fn frame_value(&self) -> Result<Value, ValueSerializeError> {
-        if tracing::enabled!(target: "almadar:runtime:mem", tracing::Level::DEBUG) {
-            if let Err(error) = self.log_written_bytes() {
-                tracing::warn!(target: "almadar:runtime:mem", event = %self.event, %error, "live item bytes not counted");
-            }
-        }
         let mut fields = orbital_core_base::value::ValueMap::new();
         if let Some(dispatch) = &self.dispatch {
             fields.insert("type".to_string().into(), Value::string("dispatch"));
@@ -259,40 +255,6 @@ impl LiveBroadcastItem {
         }
         fields.insert("source".to_string().into(), to_value(&self.source)?);
         Ok(Value::object(fields))
-    }
-
-    /// The bytes this item's parts write out in full: what the feed's text of it costs.
-    fn log_written_bytes(&self) -> Result<(), serde_json::Error> {
-        match &self.dispatch {
-            Some(d) => {
-                let r = &d.response;
-                let emits = r.emitted_events.iter().map(|e| Ok(format!("{}={}", e.event, written_bytes(e)?))).collect::<Result<Vec<String>, serde_json::Error>>()?;
-                let mut fields: Vec<(u64, String)> = Vec::new();
-                let mut add = |frame: &str, map: &orbital_core_base::value::ValueMap| -> Result<(), serde_json::Error> {
-                    for (name, value) in map.iter() {
-                        fields.push((written_bytes(value)?, format!("{frame}.{name}")));
-                    }
-                    Ok(())
-                };
-                for op in r.frames.iter().flat_map(|delta| delta.ops.iter()) {
-                    match op {
-                        crate::effects::frame_delta::FrameOp::Put { frame, fields } => add(frame, fields)?,
-                        crate::effects::frame_delta::FrameOp::Set { frames } => frames.iter().try_for_each(|(frame, fields)| add(frame, fields))?,
-                        _ => {}
-                    }
-                }
-                fields.sort_by_key(|field| std::cmp::Reverse(field.0));
-                let largest: Vec<String> = fields.iter().take(4).map(|(bytes, name)| format!("{name}={bytes}")).collect();
-                let session = r.frames.as_ref().is_some_and(|delta| delta.session.is_some());
-                let (request, frames, data, effects) = (written_bytes(&d.request)?, written_bytes(&r.frames)?, written_bytes(&r.data)?, written_bytes(&r.client_effects_by_trait)?);
-                tracing::debug!(target: "almadar:runtime:mem", event = %self.event, request, frames, session, largest = %largest.join(","), data, effects, emits = %emits.join(","), "live item bytes (dispatch)");
-            }
-            None => {
-                let payload = written_bytes(&self.payload)?;
-                tracing::debug!(target: "almadar:runtime:mem", event = %self.event, payload, "live item bytes");
-            }
-        }
-        Ok(())
     }
 
     /// The item as a guest-host wire item (`take_host_dispatches`): `{ kind: dispatch, clientId, target: origin,
@@ -331,23 +293,6 @@ impl LiveBroadcastItem {
     }
 }
 
-/// The length of `value`'s JSON text, counted without building it.
-fn written_bytes<T: Serialize + ?Sized>(value: &T) -> Result<u64, serde_json::Error> {
-    struct Count(u64);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len() as u64;
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, value)?;
-    Ok(count.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +306,7 @@ mod tests {
             origin_client_id: origin.map(str::to_string),
             target,
             dispatch: None,
+            ran_as_ref: None,
         }
     }
 
@@ -513,18 +459,6 @@ mod tests {
         assert_eq!(orphan.host_item_value(), None, "control: a dispatch no client can fold is dropped, not an error");
     }
 
-    // EXEC-CALL-1: the byte count of a part that cannot be written is the writer's error, not zero bytes.
-    #[test]
-    fn a_part_that_cannot_be_written_is_an_error_not_zero_bytes() {
-        let unwritable = std::collections::BTreeMap::from([((1, 2), 3)]);
-        assert!(written_bytes(&unwritable).is_err());
-    }
-
-    #[test]
-    fn control_a_writable_part_is_counted_as_its_json_text() {
-        assert_eq!(written_bytes("ab").unwrap(), 4);
-    }
-
     #[test]
     fn control_a_frame_keeps_its_source_and_an_undeclared_payload_stays_absent() {
         let Value::Object(frame) = item(LiveTarget::Peers, None).frame_value().unwrap() else { panic!("not an object") };
@@ -541,6 +475,7 @@ mod tests {
             origin_client_id: Some("client-1".to_string()),
             target: LiveTarget::Peers,
             dispatch: None,
+            ran_as_ref: None,
         };
         let json = serde_json::to_string(&item).unwrap();
         let back: LiveBroadcastItem = from_json_str(&json).unwrap();

@@ -11,6 +11,7 @@ use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::effects::{ServiceCaller, ServiceHandler, SubstrateFailure, SubstrateHandler};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use parking_lot::Mutex;
 use serde_json::{json, Value as Json};
@@ -209,6 +210,22 @@ fn settle(kernel: &RuntimeKernel) {
     kernel.settle_host_work();
 }
 
+/// The host of a calling-thread kernel: drain, then sleep on the kernel's bell until an answer lands, until `done`.
+fn settle_until(kernel: &RuntimeKernel, done: impl Fn() -> bool) {
+    let bell = kernel.host_wake();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let seen = bell.generation();
+        kernel.settle_host_work();
+        if done() {
+            return;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        assert!(!left.is_zero(), "the work never ran");
+        bell.sleep(seen, Some(left));
+    }
+}
+
 /// Wait until the row has run the mail ahead of this: its mailbox is in order, and admits nothing while a turn of it
 /// waits on an ask, so a later dispatch's own reply comes after.
 fn row_ran(kernel: &RuntimeKernel, trait_name: &str, row: &str) {
@@ -380,7 +397,7 @@ fn proc_submit_post_to_the_program_delivers_to_its_program_wide_trait() {
     assert_eq!(held(&kernel, "Desk", None, "me"), Json::Null, "control: Desk has not run ME");
     let got = submit(&kernel, json!([{ "post": { "id": "program", "trait": "Desk", "message": { "event": "ME" } } }]));
     assert_eq!(got["value"]["failed"], Json::Null, "{got}");
-    settle(&kernel);
+    settle_until(&kernel, || held(&kernel, "Desk", None, "me") != Json::Null);
     assert_eq!(held(&kernel, "Desk", None, "me")["id"], json!("program"), "Desk ran the posted ME");
 }
 
@@ -701,7 +718,7 @@ fn sentinel_monitoring(id: &str) -> Arc<RuntimeKernel> {
 fn proc_down_a_program_trait_monitor_hears_it() {
     let kernel = sentinel_monitoring("Line#r9");
     submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
-    settle(&kernel);
+    settle_until(&kernel, || held(&kernel, "Sentinel", None, "down") != Json::Null);
     let down = held(&kernel, "Sentinel", None, "down");
     assert_eq!((down["id"].clone(), down["reason"].clone()), (json!("Line#r9"), json!("ended")), "{down}");
 }
@@ -761,7 +778,7 @@ fn proc_down_a_monitored_session_that_ends_notifies_with_ended() {
     let cmds = from_json_value::<Value>(&json!({ "cmds": [{ "monitor": { "id": "session:tab-a" } }] })).unwrap();
     door::run(&kernel.program_turn(), "Sentinel", None, "MON", cmds).expect("the sentinel monitors the session");
     kernel.free_session("tab-a");
-    settle(&kernel);
+    settle_until(&kernel, || held(&kernel, "Sentinel", None, "down") != Json::Null);
     let down = held(&kernel, "Sentinel", None, "down");
     assert_eq!(down["reason"], json!("ended"), "{down}");
 }
@@ -830,7 +847,44 @@ impl ServiceHandler for Settling {
     }
 }
 
-// A keyed call is answered on a thread of its own: a settle there does not wait for its own answer.
+// EXEC-CONC-3: the I/O worker that answers an ask runs no turn; the reply lands on the host thread that drains.
+#[test]
+fn every_turn_of_a_calling_thread_kernel_runs_on_a_host_callers_thread() {
+    let (entered, began) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let mut config = KernelConfig::default();
+    config.substrate_handler = Some(Arc::new(Gated { entered, release: Mutex::new(released) }) as Arc<dyn SubstrateHandler>);
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+    kernel.register_schema(program()).expect("the program registers");
+    kernel.serve_here();
+    let start = event_start("Desk".to_string(), None, "INIT".to_string(), Value::Null, None, None, None);
+    let reply = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer);
+    let (ran_on, heard) = std::sync::mpsc::channel();
+    reply.when_ready(move |_| {
+        let _ = ran_on.send(std::thread::current().id());
+    });
+    kernel.settle_host_work();
+    began.recv_timeout(std::time::Duration::from_secs(5)).expect("the ask began");
+    release.send(()).expect("the ask is waiting");
+    assert!(heard.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "a turn ran with no host call in progress");
+    let mut ran = None;
+    let bell = kernel.host_wake();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ran.is_none() {
+        let seen = bell.generation();
+        kernel.settle_host_work();
+        ran = heard.try_recv().ok();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        assert!(!left.is_zero(), "the dispatch never ended");
+        if ran.is_none() {
+            bell.sleep(seen, Some(left));
+        }
+    }
+    assert_eq!(ran, Some(std::thread::current().id()));
+    assert_eq!(kernel.program_turn().snapshot_trait("Desk", None).state, "booted");
+}
+
+// A step's keyed call runs on a scoped thread while the step's other ask is out: a settle there waits for neither.
 #[test]
 fn a_keyed_service_handler_that_settles_returns() {
     let (returned, heard) = std::sync::mpsc::channel();
@@ -845,7 +899,8 @@ fn a_keyed_service_handler_that_settles_returns() {
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "Runner", "linkedEntity": "Job",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["call-service", "svc", "work", {}, { "key": "job", "emit": { "success": "DONE" } }]] },
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["call-service", "svc", "work", {}, { "key": "job", "emit": { "success": "DONE" } }],
+                            ["program/inputs", { "owners": true }, { "emit": { "success": "DONE", "failure": "DONE" } }]] },
                         { "from": "idle", "to": "idle", "event": "DONE" }] } }] }] }))
             .unwrap(),
         )

@@ -100,17 +100,6 @@ fn valid_env_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('=') && !name.contains('\0')
 }
 
-fn lookup_env(host: &OsHost<'_>, name: &str) -> Result<Option<String>, std::io::Error> {
-    if let Some(entry) = host.handles.process.env.lock().get(name) {
-        return Ok(entry.clone());
-    }
-    match std::env::var(name) {
-        Ok(v) => Ok(Some(v)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => Err(std::io::Error::other(e.to_string())),
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Inherit,
@@ -300,7 +289,7 @@ fn spawn(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
                         if !host.grants.allows(&orbital_core_base::os_grants::OsRequirement::inherited_env(name)) {
                             return Err(denied(op, &format!("environment {name} is not granted")));
                         }
-                        match lookup_env(host, name).map_err(|e| io_error(op, &e))? {
+                        match host.handles.env_value(name) {
                             Some(v) => {
                                 vars.insert(name.to_string(), v);
                             }
@@ -659,7 +648,7 @@ fn getenv(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
     if !host.grants.env_allows(name) {
         return Err(denied(op, &format!("environment {name} is not granted")));
     }
-    let value = lookup_env(host, name).map_err(|e| io_error(op, &e))?;
+    let value = host.handles.env_value(name);
     // An unset variable has no `value` key, as the operator table declares (`{ value? }`), not a null one.
     Ok(object(value.map(|value| ("value", Value::string(value))).into_iter().collect()))
 }
@@ -691,9 +680,13 @@ fn setenv(args: &[Value], host: &OsHost<'_>, set: bool) -> Result<Value, OsError
 }
 
 fn environ(host: &OsHost<'_>) -> Value {
-    let mut names: BTreeSet<String> = std::env::vars_os()
-        .filter_map(|(k, _)| k.into_string().ok())
-        .filter(|k| host.grants.env_allows(k))
+    let mut names: BTreeSet<String> = host
+        .handles
+        .anchors
+        .env
+        .pairs()
+        .filter(|(k, _)| host.grants.env_allows(k))
+        .map(|(k, _)| k.to_string())
         .collect();
     for (name, value) in host.handles.process.env.lock().iter() {
         if value.is_some() && host.grants.env_allows(name) {

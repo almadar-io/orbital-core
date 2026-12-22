@@ -859,7 +859,10 @@ impl ClientPort {
     /// Drain what was posted on the calling thread, at monotonic `now_ms`, until every job waits on an answer. A run
     /// that finds another thread draining returns at once; that thread drains this run's inputs too.
     pub fn run(&self, now_ms: u64) {
+        let _call = self.kernel.embedded.kernel().host_drain();
         loop {
+            // The turns landed answers left: this run is the host's only call, so no later one is waited for.
+            self.kernel.embedded.kernel().settle_host_work();
             if self.draining.swap(true, Ordering::AcqRel) {
                 return;
             }

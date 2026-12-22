@@ -707,7 +707,8 @@ mod tests {
             orbital_core_base::json_value::from_json_value(&serde_json::json!({ "type": "string" })).unwrap();
         let here = config_field_carried_type(&knob).unwrap();
         let there = std::thread::spawn(move || config_field_carried_type(&knob).unwrap()).join().unwrap();
-        assert_eq!(here, OirType::String);
+        // No default and not `required`: the knob may be unset.
+        assert_eq!(here, OirType::optional(OirType::String));
         assert_eq!(there, here);
     }
 

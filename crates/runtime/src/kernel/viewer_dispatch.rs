@@ -407,6 +407,8 @@ pub struct RouteMount {
     pub payload: orbital_core_base::value::Value,
     /// The locale the viewer's request carried: both dispatches of the mount (the announce and the seeds) read it.
     pub locale: Option<String>,
+    /// The visitor both dispatches of the mount step as; `None`: whoever the posted session is.
+    pub viewer: Option<super::HostViewer>,
 }
 
 /// Where a host posts a dispatch it begins (P-058 step 11 W9): the kernel sends it there, or runs it where it is.
@@ -462,14 +464,12 @@ impl ViewerReply {
     /// Once the result lands, post `then` with it to `session`'s process of `on`: it runs as that process's message,
     /// never where the result landed, and hears `Down::Ended` if it is dropped unrun.
     pub fn then_posted(self, on: Arc<RuntimeKernel>, session: Option<String>, then: AnswerThen) {
-        let poster = Arc::clone(&on);
         let for_ask = self.for_ask;
         let origin = self.origin.clone();
         self.when_ready(move |reply| {
             let answer = AnswerContinuation { rest: Some((then, reply)), for_ask, origin };
-            poster.post_answer(session.as_deref(), answer);
+            on.post_answer(session.as_deref(), answer);
         });
-        on.settle_host_work();
     }
 
     /// Whether the dispatch's result has landed.
@@ -635,6 +635,24 @@ mod tests {
         drop((held, asking));
         kernel.settle_host_work();
         assert_eq!(*heard.lock().unwrap(), Some((true, Ok(()))), "control: it runs once the turn has ended");
+    }
+
+    // EXEC-CONC-3: a reply posted off any turn tells the host.
+    #[test]
+    fn an_answer_posted_off_any_turn_tells_the_host() {
+        let kernel = kernel();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let into = Arc::clone(&wakes);
+        kernel.on_landed(Arc::new(move || {
+            into.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let (heard, then) = hearing();
+        let on = Arc::clone(&kernel);
+        std::thread::spawn(move || landed().then_posted(on, None, then)).join().expect("posted");
+        assert_eq!(*heard.lock().unwrap(), None, "it ran on the posting thread");
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1, "the host was not told");
+        kernel.settle_host_work();
+        assert_eq!(*heard.lock().unwrap(), Some((true, Ok(()))));
     }
 
     #[test]

@@ -287,6 +287,9 @@ pub struct CallSiteWire {
     /// Who the asking dispatch served, stamped by the kernel on the ask: a deferred outcome's request is theirs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asker: Option<AskerWire>,
+    /// Names the run that made a streaming call; the host echoes it with each of the call's live messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_as_ref: Option<String>,
 }
 
 /// The tab and locale a deferred ask's outcome returns to (EXEC-QUEUE-10).

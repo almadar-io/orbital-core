@@ -429,6 +429,13 @@ pub trait ServerBridge: Send + Sync {
     /// A bridge whose requests carry no credential (an in-process kernel) ignores it.
     fn set_bearer(&self, _bearer: Option<String>) {}
 
+    /// Call `told` whenever an answer lands off the host's thread on a kernel this bridge runs in process; it is called on
+    /// the answering thread and only wakes the host's loop. A bridge whose server runs elsewhere has none.
+    fn on_landed(&self, _told: Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Run the turns landed answers left on the kernel this bridge runs in process.
+    fn settle_landed(&self) {}
+
     /// Run one scheduled tick of `trait_name` (effects + guard) against the in-memory
     /// entity and return the resulting client effects, so a game's per-frame/interval
     /// `set` effects advance the entity locally. Only the in-process [`KernelBridge`]
@@ -643,6 +650,7 @@ impl KernelBridge {
     /// Seed entity rows so a subsequent INIT `fetch`/`list` on `entity_type` returns them; a row that contradicts
     /// the entity's declaration refuses the seed. Call before `init_all_traits_blocking`.
     pub fn seed(&self, entity_type: &str, rows: Vec<Value>) -> Result<(), String> {
+        let _call = self.kernel.host_drain();
         seed_into(&self.kernel, &self.entities, entity_type, &rows)
     }
 
@@ -737,13 +745,23 @@ impl KernelBridge {
 }
 
 impl ServerBridge for KernelBridge {
+    fn on_landed(&self, told: Arc<dyn Fn() + Send + Sync>) {
+        self.kernel.on_landed(told);
+    }
+
+    fn settle_landed(&self) {
+        self.kernel.settle_host_work();
+    }
+
     fn hold_replay_identity(&self, user: Value) -> Result<(), String> {
+        let _call = self.kernel.host_drain();
         let held = self.kernel.program_turn().hold_replay_identity(user)?;
         *self.replay_identity.lock().map_err(|_| "the replay identity lock is poisoned".to_string())? = Some(held);
         Ok(())
     }
 
     fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, BridgeError> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.resolve_rows(reference).map_err(BridgeError::Server)
     }
@@ -755,6 +773,7 @@ impl ServerBridge for KernelBridge {
         orbital: &str,
         request: &EventRequest,
     ) -> Result<EventResponse, BridgeError> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         let Some(seeds) = request.mount.as_ref().filter(|seeds| !seeds.is_empty() || request.route.is_some()) else {
             return self.send_event_in(
@@ -794,6 +813,7 @@ impl ServerBridge for KernelBridge {
         trait_name: Option<&str>,
         payload: Value,
     ) -> Result<EventResponse, BridgeError> {
+        let _call = self.kernel.host_drain();
         self.send_event_in(orbital, event, entity_id, trait_name, payload, None)
     }
 
@@ -803,6 +823,7 @@ impl ServerBridge for KernelBridge {
         from: &str,
         entity: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> Result<(), BridgeError> {
+        let _call = self.kernel.host_drain();
         seed_trait_into(&self.kernel, trait_name, from, entity).map_err(BridgeError::Server)
     }
 
@@ -817,6 +838,7 @@ impl ServerBridge for KernelBridge {
         tick_name: &str,
         entity_id: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         let result = turn
             .process_tick(trait_name, entity_id, tick_name)
@@ -875,6 +897,29 @@ mod tests {
     fn read(b: &KernelBridge) -> (String, String) {
         let response = b.send_event_with_options("Main", "READ", None, Some("Read"), Value::Null).unwrap();
         (b.kernel.program_turn().held_states(&["Read".to_string()], None)["Read"].clone(), format!("{response:?}"))
+    }
+
+    #[test]
+    fn a_bridge_wakes_its_host_on_a_landed_answer_and_runs_the_turn_when_the_host_settles_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+        let b = bridge(dir.path(), &file);
+        let (woke, heard) = std::sync::mpsc::channel();
+        ServerBridge::on_landed(&b, Arc::new(move || {
+            let _ = woke.send(());
+        }));
+        let (ran, done) = std::sync::mpsc::channel();
+        assert!(heard.try_recv().is_err(), "control: nothing is queued, nobody is woken");
+        std::thread::scope(|answering| {
+            answering.spawn(|| b.kernel.post_host_run(None, false, Box::new(move |_| {
+                let _ = ran.send(());
+            })));
+        });
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)), Ok(()));
+        assert!(done.try_recv().is_err(), "the hook runs no turn");
+        b.settle_landed();
+        assert_eq!(done.try_recv(), Ok(()));
     }
 
     #[test]

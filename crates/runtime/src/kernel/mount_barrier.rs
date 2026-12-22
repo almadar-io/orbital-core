@@ -140,6 +140,16 @@ impl MountLineage {
         self.when(Until::Settled, wake);
     }
 
+    /// Once no ticket is open, post `work` ahead of the starts waiting in `session`'s mailbox: the thread that closed the
+    /// last ticket runs none of it.
+    pub(super) fn post_when_settled(&self, kernel: std::sync::Weak<super::RuntimeKernel>, session: Option<Arc<str>>, work: super::owners::HostWork) {
+        self.when_settled(Box::new(move || {
+            if let Some(kernel) = kernel.upgrade() {
+                kernel.post_host_run(session.as_deref(), true, work);
+            }
+        }));
+    }
+
     /// Look at every waiter again: work of the lineage changed without a ticket closing (a completion was held).
     pub fn notify(&self) {
         let met = self.state.lock().take_met();
@@ -322,10 +332,16 @@ mod tests {
         let lineage = Arc::new(MountLineage::default());
         let ticket = lineage.ticket();
         let ran = Arc::new(AtomicUsize::new(0));
-        let (on, follow_up) = (Arc::clone(&kernel), counting(&ran));
-        lineage.when_settled(Box::new(move || on.post_host_run(None, false, Box::new(move |_| follow_up()))));
-        drop(ticket);
+        let follow_up = counting(&ran);
+        lineage.post_when_settled(Arc::downgrade(&kernel), None, Box::new(move |_| follow_up()));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let into = Arc::clone(&wakes);
+        kernel.on_landed(Arc::new(move || {
+            into.fetch_add(1, Ordering::SeqCst);
+        }));
+        std::thread::spawn(move || drop(ticket)).join().unwrap();
         assert_eq!((ran.load(Ordering::SeqCst), lineage.watching()), (0, 0));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "the host was not told");
         kernel.settle_host_work();
         assert_eq!(ran.load(Ordering::SeqCst), 1);
     }

@@ -56,7 +56,7 @@ pub(crate) use dispatch::run_session_later;
 use grants_lazy::{check_open_env, gets_program_port, lazy_from, passed_grants};
 #[cfg(test)]
 use grants_lazy::withhold_grants;
-use navigate::{mount_payload, open_in_guest, routed_mounts, seed_rows};
+use navigate::{mount_payload, mounted_as, open_in_guest, routed_mounts, routed_mounts_for, seed_rows};
 use open::{parse_open_program, seed_guest_rows, view_page};
 pub(super) use options::{guest_handle, guest_option, session_option};
 use options::{client_kernel_option, crumb_needs_route, crumb_option, draw_seed_option, env_option, failure, flag_option, guest_address, guest_ask, guest_refusal, guest_row, invalid, leg_option, log_option, named_guest, parse_address, program_payload, refuse_awaiting_sidecar, route_option, route_refused, serve_option, withhold_option};
@@ -103,8 +103,8 @@ pub struct GuestSession {
     pub(crate) snapshots: Arc<super::guest_snapshots::Snapshots>,
     /// A client-role guest (`program/open { role: "client" }`): its dispatches answer the legs it plans.
     pub(crate) client: Option<ClientGuest>,
-    /// Who a hosted dispatch steps as and its answer is judged for: set on the per-dispatch copy of the session, never
-    /// on the stored one (G-CROSS-939).
+    /// Who a dispatch steps as and its answer is judged for, hosted or not: set on the per-dispatch copy of the session,
+    /// never on the stored one (G-CROSS-939).
     host_viewer: Option<super::HostViewer>,
     /// The open plain `.lolo` legs, shared by every copy of the session.
     pub(crate) plain_legs: PlainLegs,
@@ -328,8 +328,9 @@ struct HostScope {
 struct GuestRun {
     session: GuestSession,
     viewer: Option<Arc<str>>,
-    /// The identity the run was fixed with when it was entered; its answer is judged for it.
-    held: Option<Arc<super::identity_session::RunIdentity>>,
+    /// A run in a named guest session: that session's identity when its first step is posted, after any end it waits
+    /// for; its answer is judged for it. A run naming none steps and is judged as the session's `host_viewer`.
+    named_identity: Option<Arc<super::identity_session::RunIdentity>>,
     targets: GuestTargets,
     /// The targets still to be dispatched to.
     pending: VecDeque<String>,
@@ -455,6 +456,7 @@ struct RoutedPage {
 
 /// Who runs a guest's route mount (EXEC-SEED-7: its `$MOUNT` listeners run first): the guest's host, or, with none, the
 /// guest's own kernel through its mailbox.
+#[derive(Clone)]
 enum Mounter {
     Host(Arc<dyn super::guest_hosting::GuestHost>),
     Kernel(Arc<RuntimeKernel>),
@@ -471,7 +473,11 @@ enum Opened {
         mounter: Mounter,
         route: Option<String>,
         crumb: Option<String>,
+        /// The program's own seeds, mounted first and alone when `viewer` asked for the rest.
+        program_seeds: Vec<MountSeed>,
         seeds: Vec<MountSeed>,
+        /// Who `seeds` and the route's `$MOUNT` step as; `None`: the program.
+        viewer: Option<super::HostViewer>,
         payload: Value,
         op: &'static str,
         then: AnswerMounted,
@@ -488,6 +494,8 @@ struct Navigation {
     mount: bool,
     crumb: Option<String>,
     now: Option<f64>,
+    /// Who asked, read where it was asked.
+    asked: Option<super::HostViewer>,
 }
 
 /// The part of an open that reads and writes the guest.
@@ -567,6 +575,7 @@ struct GuestBuild {
     route: Option<String>,
     mount: bool,
     asker_now: Option<f64>,
+    asked: Option<super::HostViewer>,
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
     guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
@@ -596,6 +605,7 @@ struct GuestBoot {
     route: Option<String>,
     mount: bool,
     asker_now: Option<f64>,
+    asked: Option<super::HostViewer>,
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
     guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
@@ -629,6 +639,7 @@ struct OpenedGuest {
     resolved: Option<String>,
     embedded: std::collections::HashSet<String>,
     access: super::page_circuit::PageAccessVerdict,
+    viewer: Option<super::HostViewer>,
 }
 
 #[cfg(test)]

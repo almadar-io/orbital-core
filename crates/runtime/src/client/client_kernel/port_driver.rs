@@ -117,6 +117,8 @@ pub struct PortDriver {
     lazy: Option<Arc<dyn crate::LazySource>>,
     keeper: Option<Arc<dyn PortKeeper>>,
     feed: Mutex<FeedSlot>,
+    /// The host's wake, held so a client started afresh tells it too.
+    landed: crate::kernel::handle_slot::HandleSlot<dyn Fn() + Send + Sync>,
 }
 
 /// The open stream. No stream is drained or dropped while the slot is locked.
@@ -136,7 +138,17 @@ impl PortDriver {
         bridge: Option<Arc<dyn ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone())?, bridge, schema, lazy, keeper: None, feed: Mutex::default() })
+        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone())?, bridge, schema, lazy, keeper: None, feed: Mutex::default(), landed: Default::default() })
+    }
+
+    /// The one hook of a host that drives this port from its own loop: `told` is called on the answering thread when an
+    /// answer lands for the client's kernel or the bridge's, and only wakes that loop, whose next [`Self::run`] drains.
+    pub fn on_landed(&self, told: Arc<dyn Fn() + Send + Sync>) {
+        self.port.kernel().embedded().on_landed(Arc::clone(&told));
+        if let Some(bridge) = &self.bridge {
+            bridge.on_landed(Arc::clone(&told));
+        }
+        self.landed.set(Some(told));
     }
 
     /// A new client of the same program on the same bridge, holding what this one's host kept and the credential it told:
@@ -146,6 +158,9 @@ impl PortDriver {
         if let Some(keeper) = &self.keeper {
             next.post(keeper.kept());
             next = next.keeping(Arc::clone(keeper));
+        }
+        if let Some(told) = self.landed.get() {
+            next.on_landed(told);
         }
         if let Some(credential) = self.port.kernel().embedded().kernel().host_credential() {
             next.post(ClientIn::Credential { credential, subject: self.port.settled_subject() });
@@ -199,6 +214,9 @@ impl PortDriver {
     /// its register says there is no host, and a lazy file it cannot read fails the navigation by name.
     pub fn run(&self, now_ms: u64) -> Vec<PortWork> {
         let mut work = Vec::new();
+        if let Some(bridge) = &self.bridge {
+            bridge.settle_landed();
+        }
         self.post_feed();
         loop {
             self.port.run(now_ms);
@@ -330,6 +348,56 @@ impl PortDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_driver() -> PortDriver {
+        let program = serde_json::json!({ "name": "Idle", "typeContractVersion": 1, "orbitals": [{
+            "name": "PageOrbital",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Title", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+        }] });
+        let driver = PortDriver::new(orbital_core_base::json_value::from_json_value(&program).expect("a program"), "c1", None, None).expect("a driver");
+        driver.run(0);
+        driver
+    }
+
+    /// With no host call in progress an answer lands on a worker: the host's loop is woken, and its next run alone
+    /// completes the work.
+    fn woken_and_completed(driver: &PortDriver, heard: &std::sync::mpsc::Receiver<()>) {
+        let kernel = driver.port().kernel().embedded().kernel();
+        let (ran, done) = std::sync::mpsc::channel();
+        assert!(heard.try_recv().is_err(), "control: nothing is queued, nobody is woken");
+        std::thread::scope(|answering| {
+            answering.spawn(move || kernel.post_host_run(None, false, Box::new(move |_| {
+                let _ = ran.send(());
+            })));
+        });
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)), Ok(()));
+        assert!(done.try_recv().is_err(), "the hook runs no turn");
+        driver.run(0);
+        assert_eq!(done.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_landed_answer_wakes_the_hosts_loop_and_its_next_run_completes_the_work() {
+        let driver = idle_driver();
+        let (woke, heard) = std::sync::mpsc::channel();
+        driver.on_landed(Arc::new(move || {
+            let _ = woke.send(());
+        }));
+        woken_and_completed(&driver, &heard);
+    }
+
+    #[test]
+    fn a_client_started_afresh_still_wakes_the_hosts_loop() {
+        let driver = idle_driver();
+        let (woke, heard) = std::sync::mpsc::channel();
+        driver.on_landed(Arc::new(move || {
+            let _ = woke.send(());
+        }));
+        let next = driver.afresh().expect("a new client");
+        next.run(0);
+        woken_and_completed(&next, &heard);
+    }
 
     fn identity() -> FrameIdentity {
         serde_json::from_str(r#"{"user":{"sub":"u1"}}"#).expect("a frame identity")

@@ -110,6 +110,11 @@ impl RequestRun {
         }
     }
 
+    /// The locale the request's run enters, whatever its plan (EXEC-SEED-1); `None` leaves it to the session and program.
+    pub fn locale(&self) -> Option<&str> {
+        self.request.locale.as_deref()
+    }
+
     /// The admission the run holds, for a host that queues the run behind a process a parked dispatch holds.
     pub fn admitted(&self) -> &RequestSession {
         &self._admitted
@@ -418,6 +423,7 @@ impl crate::kernel::Turn<'_> {
         }
         self.kernel().stamp_hops(&mut response, outcomes);
         self.kernel().stamp_emitted_sources(&mut response);
+        self.kernel().relay_admitted(run, outcomes);
         response
     }
 

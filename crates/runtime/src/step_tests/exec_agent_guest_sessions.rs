@@ -232,6 +232,13 @@ fn opening_a_guest_mounts_its_page_and_its_fetch_answers_from_the_guests_own_row
 }
 
 #[test]
+fn an_opened_guests_kernel_answers_that_it_is_a_guest_and_its_openers_does_not() {
+    let (kernel, handle, _) = opened();
+    assert!(!kernel.is_guest(), "control: the program's own kernel");
+    assert!(kernel.guest_kernel(&handle).expect("the guest is open").is_guest());
+}
+
+#[test]
 fn a_guest_dispatch_advances_the_guest_and_answers_its_states_paint_and_outcomes() {
     let (kernel, _, _) = opened();
     let after = run(&kernel, "ADD");
@@ -981,6 +988,7 @@ fn closed_tab_with_guest_work(busy: bool) -> (Arc<RuntimeKernel>, String, Arc<Gu
     let work = Arc::new(GuestWork(std::sync::atomic::AtomicBool::new(busy)));
     kernel.guest_kernel(&handle).unwrap().set_session_pending(work.clone());
     drop(stream);
+    kernel.settle_host_work();
     (kernel, handle, work)
 }
 
@@ -2254,7 +2262,7 @@ mod host_ticks_unwatched_guests {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
@@ -2319,14 +2327,37 @@ mod host_ticks_unwatched_guests {
         let counts = Arc::new(Counts::default());
         let kernel = hosted_opener(&counts);
         let handle = open_ticking(&kernel);
+        let guest = kernel.guest_kernel(&handle).expect("the guest is open");
         let polls = std::cell::Cell::new(0);
         until("the clock handed its host due ticks while a viewer polled", || {
             kernel.guest_live_pass(&handle).unwrap();
             polls.set(polls.get() + 1);
+            // The clock's thread may still be offering the guest's mailbox as the poll returns: this host thread drains it.
+            until("the poll's pass ran", || {
+                guest.settle_host_work();
+                counts.passes.load(Ordering::SeqCst) >= polls.get()
+            });
             std::thread::sleep(std::time::Duration::from_millis(5));
             counts.dues.load(Ordering::SeqCst) >= 3
         });
         assert_eq!(counts.passes.load(Ordering::SeqCst), polls.get(), "each poll is one host pass, and the pass fires no tick");
+    }
+
+    #[test]
+    fn a_pass_posted_while_the_guests_process_is_held_runs_at_the_next_poll() {
+        let counts = Arc::new(Counts::default());
+        let kernel = hosted_opener(&counts);
+        let mut quiet = ticking_guest();
+        quiet["orbitals"][0]["traits"][0]["ticks"] = json!([]);
+        crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", from_json_value(&json!({ "program": quiet })).unwrap()).unwrap();
+        let handle = entity(&kernel)["guest"].as_str().unwrap().to_string();
+        let guest = kernel.guest_kernel(&handle).expect("the guest is open");
+        let claim = guest.host_run_or_post(None, || Err(())).expect("the guest's process is free");
+        kernel.guest_live_pass(&handle).unwrap();
+        assert_eq!(counts.passes.load(Ordering::SeqCst), 0, "control: the held process runs no pass");
+        drop(claim);
+        kernel.guest_live_pass(&handle).unwrap();
+        assert_eq!(counts.passes.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -4311,6 +4342,38 @@ mod guest_tick {
         assert!(covered.iter().all(|row| row.as_str().is_some_and(|id| !id.is_empty())), "each row is named by its id: {covered:?}");
     }
 
+    /// The events a tick pass answered, of a tick no session asked for emitting `BEAT`; `access` adds to its entity.
+    fn beaten(access: serde_json::Value) -> Vec<String> {
+        let mut guest = ticking_guest();
+        let orbital = &mut guest["orbitals"][0];
+        if !access.is_null() {
+            orbital["entity"]["access_waivers"] = access;
+        }
+        orbital["traits"][0]["ticks"][0]["effects"] = json!([["emit", "BEAT", { "text": "beat" }]]);
+        orbital["traits"][0]["emits"] = json!([{ "event": "BEAT", "scope": "external", "payloadSchema": [{ "name": "text", "type": "string" }] }]);
+        let kernel = ticking_with(json!({ "guest": "@entity.guest", "emit": emit() }), guest);
+        for _ in 0..3 {
+            let got = run(&kernel, "TICK")["got"].clone();
+            if got["ran"].as_array().is_some_and(|ran| !ran.is_empty()) {
+                return got["emitted"].as_array().map(|all| all.iter().filter_map(|one| one["event"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+            }
+        }
+        panic!("no pass ran the tick: {}", entity(&kernel));
+    }
+
+    // A row-less event of an emitter no client reads is not the own of a receiver that caused nothing.
+    #[test]
+    fn a_tick_pass_answers_no_row_less_event_of_a_closed_emitter() {
+        let events = beaten(json!({ "read_server": "read by the server's traits" }));
+        assert!(!events.contains(&"BEAT".to_string()), "{events:?}");
+    }
+
+    #[test]
+    fn control_a_tick_pass_answers_an_open_emitters_event() {
+        let events = beaten(serde_json::Value::Null);
+        assert!(events.contains(&"BEAT".to_string()), "{events:?}");
+    }
+
     #[test]
     fn edge_a_tick_pass_of_a_guest_that_is_not_open_is_refused_by_name() {
         let kernel = ticking(json!({ "guest": "no-such-guest", "emit": emit() }));
@@ -4369,7 +4432,7 @@ mod hosted_step {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
@@ -5799,6 +5862,10 @@ mod guest_anonymous_writes {
 
     /// An opener whose trait is a `boot` trait, so each of its steps is the opener's program acting.
     fn boot_opener(transitions: serde_json::Value) -> Arc<RuntimeKernel> {
+        boot_opener_over(roster_guest(), transitions)
+    }
+
+    fn boot_opener_over(guest: serde_json::Value, transitions: serde_json::Value) -> Arc<RuntimeKernel> {
         let mut all = vec![
             open_transition(),
             json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] }),
@@ -5820,7 +5887,7 @@ mod guest_anonymous_writes {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.register_schema(schema).unwrap();
         assert!(kernel.program_wide("Opener"), "the opener steps as its program");
-        let program: Value = from_json_value(&json!({ "program": roster_guest() })).unwrap();
+        let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         kernel
     }
@@ -5849,16 +5916,131 @@ mod guest_anonymous_writes {
         assert_eq!(native("Main.Composer.ADD_TICKET", Some("visitor")), "wrote");
     }
 
-    #[test]
-    fn control_the_guests_own_program_step_writes() {
-        assert_eq!(native("Main.Booter.SEED", None), "wrote");
+    /// [`roster_guest`] whose boot page's `Booter`, routed page `/`'s `Composer` and page `/second`'s `Poster` each
+    /// write a Note as they mount.
+    fn seeding_guest() -> serde_json::Value {
+        let mut guest = roster_guest();
+        let init = json!({ "from": "idle", "to": "idle", "event": "INIT", "effects": [
+            ["persist", "create", "Note", { "body": "hi" }, { "emit": { "success": "WROTE", "failure": "NOT_WRITTEN" } }]
+        ] });
+        let orbital = &mut guest["orbitals"][0];
+        let traits = orbital["traits"].as_array_mut().unwrap();
+        for seeded in traits.iter_mut() {
+            seeded["stateMachine"]["transitions"].as_array_mut().unwrap().push(init.clone());
+        }
+        let mut poster = traits[0].clone();
+        poster["name"] = json!("Poster");
+        traits.push(poster);
+        orbital["pages"].as_array_mut().unwrap().push(json!({ "name": "Second", "path": "/second", "traits": [{ "ref": "Poster" }] }));
+        guest
     }
 
-    // A host's `program/dispatch` naming no session is the guest program's own step, whichever session the opener runs
-    // in: the opener's session is the host's, never one of the guest's (EXEC-IDENTITY-3; project-friday-m1-2's sign-in
-    // was refused "not-program-session" when a viewer-session opener's dispatch ran under that session).
+    /// The guest [`seeding_guest`] as a visitor's run of the opener leaves it, signed in there as `subject` when one is
+    /// named: opened on `/`, then, with `navigate`, taken to `/second`.
+    fn visited(subject: Option<&str>, navigate: bool) -> Arc<RuntimeKernel> {
+        let kernel = opener(json!([
+            open_transition(),
+            { "from": "idle", "to": "idle", "event": "NAV", "effects": [["program/navigate", { "guest": "@entity.guest", "route": "/second" }, { "emit": emit() }]] }
+        ]));
+        if let Some(subject) = subject {
+            kernel.host_turn(Some("visitor")).bind_test_identity(from_json_value(&json!({ "id": subject })).unwrap());
+        }
+        let program: Value = from_json_value(&json!({ "program": seeding_guest() })).unwrap();
+        // The turn's session, not the reply's tab, is who the opener's step runs as.
+        crate::support::door::run(&kernel.host_turn(Some("visitor")), "Opener", None, "GO", program).unwrap();
+        if navigate {
+            crate::support::door::run(&kernel.host_turn(Some("visitor")), "Opener", None, "NAV", Value::Null).unwrap();
+        }
+        let after = entity_in(&kernel, "visitor");
+        assert!(after["refused"].is_null(), "{after}");
+        let handle = after["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {after}"));
+        kernel.guest_kernel(handle).expect("the guest is open")
+    }
+
+    fn state_in(guest: &RuntimeKernel, trait_name: &str) -> String {
+        guest.program_turn().snapshot_trait(trait_name, None).state.to_string()
+    }
+
     #[test]
-    fn a_dispatch_from_a_viewer_session_opener_naming_no_session_is_the_guests_program_step() {
+    fn a_signed_out_visitors_open_is_refused_the_routed_pages_write_and_the_boot_page_still_writes() {
+        let guest = visited(None, false);
+        assert_eq!(state_in(&guest, "Composer"), "refused");
+        assert_eq!(state_in(&guest, "Booter"), "wrote");
+    }
+
+    #[test]
+    fn control_a_signed_in_visitors_open_writes_both() {
+        let guest = visited(Some("ana"), false);
+        assert_eq!(state_in(&guest, "Composer"), "wrote");
+        assert_eq!(state_in(&guest, "Booter"), "wrote");
+    }
+
+    // EXEC-FIELD-1, EXEC-FIELD-4: only a `boot` trait's mount is the program acting; a page trait's, in a signed-out
+    // program session, is anonymous whoever opened it.
+    #[test]
+    fn control_an_open_no_one_asked_mounts_in_the_signed_out_program_session() {
+        let kernel = boot_opener_over(seeding_guest(), json!([]));
+        let after = entity(&kernel);
+        let guest = kernel.guest_kernel(after["guest"].as_str().unwrap()).expect("the guest is open");
+        assert_eq!(state_in(&guest, "Composer"), "refused");
+        assert_eq!(state_in(&guest, "Booter"), "wrote");
+    }
+
+    #[test]
+    fn a_signed_out_visitors_navigate_is_refused_the_pages_write() {
+        assert_eq!(state_in(&visited(None, true), "Poster"), "refused");
+    }
+
+    #[test]
+    fn control_a_signed_in_visitors_navigate_writes() {
+        assert_eq!(state_in(&visited(Some("ana"), true), "Poster"), "wrote");
+    }
+
+    // No one asked, so no viewer is entered: the mount reads the guest program session's own identity, which an
+    // anonymous viewer entered for the turn would have replaced.
+    #[test]
+    fn control_a_navigate_no_one_asked_mounts_in_the_guests_own_program_session() {
+        let kernel = boot_opener_over(seeding_guest(), json!([
+            { "from": "idle", "to": "idle", "event": "NAV", "effects": [["program/navigate", { "guest": "@entity.guest", "route": "/second" }, { "emit": emit() }]] }
+        ]));
+        let after = entity(&kernel);
+        let guest = kernel.guest_kernel(after["guest"].as_str().unwrap()).expect("the guest is open");
+        guest.program_turn().bind_test_identity(from_json_value(&json!({ "id": "p" })).unwrap());
+        crate::support::door::run(&kernel.program_turn(), "Opener", None, "NAV", Value::Null).unwrap();
+        assert_eq!(state_in(&guest, "Poster"), "wrote");
+    }
+
+    // The opener program's dispatch is not a step the guest program starts: with no user of its own it is anonymous.
+    #[test]
+    fn an_opener_programs_dispatch_naming_no_session_is_refused_the_write_as_anonymous() {
+        assert_eq!(native("Main.Booter.SEED", None), "refused");
+    }
+
+    #[test]
+    fn control_create_anyone_opens_the_opener_programs_dispatch() {
+        assert_eq!(native("Main.Composer.ADD_TICKET", None), "wrote");
+    }
+
+    #[test]
+    fn control_the_guests_own_program_step_writes() {
+        let mut guest = roster_guest();
+        guest["orbitals"][0]["traits"][1]["stateMachine"]["transitions"].as_array_mut().unwrap().push(
+            json!({ "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                ["persist", "create", "Note", { "body": "hi" }, { "emit": { "success": "WROTE", "failure": "NOT_WRITTEN" } }]
+            ] }),
+        );
+        let kernel = boot_opener_over(guest, json!([]));
+        let after = entity(&kernel);
+        let handle = after["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {after}"));
+        let opened = kernel.guest_kernel(handle).expect("the guest is open");
+        assert_eq!(opened.program_turn().snapshot_trait("Booter", None).state.to_string(), "wrote");
+    }
+
+    // A host's `program/dispatch` naming no session runs in the guest's program session, whichever session the opener
+    // runs in: the opener's session is the host's, never one of the guest's (EXEC-IDENTITY-3; project-friday-m1-2's
+    // sign-in was refused "not-program-session" when a viewer-session opener's dispatch ran under that session).
+    #[test]
+    fn a_viewer_session_openers_dispatch_naming_no_session_runs_in_the_guests_program_session() {
         let guest = json!({
             "name": "Signer", "typeContractVersion": 1,
             "orbitals": [{
@@ -5924,6 +6106,39 @@ mod guest_anonymous_writes {
     fn a_committed_guest_step_of_a_signed_out_viewer_is_refused_the_write_alike() {
         let answer = committed("Composer", "ADD_NOTE", Some("visitor"));
         assert!(answer.to_string().contains(REFUSAL), "{answer}");
+    }
+
+    /// The answer of `kernel/submit` committing the guest's `Booter.SEED` for a visitor's run of the opener, signed in
+    /// there as `subject` when one is named.
+    fn committed_by_a_visitor(subject: Option<&str>) -> serde_json::Value {
+        let request = json!({ "trait": "Booter", "from": "idle", "event": "SEED", "payload": {} });
+        let kernel = opener_granted(json!([
+            open_transition(),
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload"]] }
+        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
+        if let Some(subject) = subject {
+            kernel.host_turn(Some("visitor")).bind_test_identity(from_json_value(&json!({ "id": subject })).unwrap());
+        }
+        let program: Value = from_json_value(&json!({ "program": roster_guest() })).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("visitor")), "Opener", None, "GO", program).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("visitor")), "Opener", None, "ASK", Value::Null).unwrap();
+        let after = entity_in(&kernel, "visitor");
+        assert!(after["refused"].is_null(), "{after}");
+        after["got"].clone()
+    }
+
+    #[test]
+    fn a_signed_out_visitors_committed_step_naming_no_session_is_refused_the_write() {
+        let answer = committed_by_a_visitor(None);
+        assert!(answer.to_string().contains(REFUSAL), "{answer}");
+    }
+
+    #[test]
+    fn control_a_signed_in_visitors_committed_step_naming_no_session_writes() {
+        let answer = committed_by_a_visitor(Some("ana"));
+        assert!(!answer.to_string().contains(REFUSAL), "{answer}");
+        assert_eq!(answer["value"]["answers"][0]["step"]["fired"], true, "{answer}");
     }
 
     #[test]
@@ -6367,8 +6582,8 @@ mod navigate_into_a_calling_back_guest {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core_runtime::effects::response::MountSeed], payload: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
-            let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: self.locale.map(str::to_string) };
+        fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core_runtime::effects::response::MountSeed], payload: Value, viewer: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+            let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: self.locale.map(str::to_string), viewer: viewer.cloned() };
             self.kernel
                 .post_route_mount(&self.kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: true })
                 .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
@@ -6722,7 +6937,7 @@ mod guest_credential_read {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {

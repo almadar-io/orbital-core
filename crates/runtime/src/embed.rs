@@ -9,7 +9,7 @@ pub mod eval_wire;
 mod client_gpu;
 mod fold_order;
 pub mod host_port;
-mod tick_relay;
+pub(crate) mod tick_relay;
 pub mod memory;
 pub mod server;
 pub mod wire;
@@ -574,18 +574,21 @@ impl EmbeddedKernel {
 
     /// [`RuntimeKernel::seed_cached_identity`]: the identity the browser kept, taken only while no server frame set one.
     pub fn seed_cached_identity(&self, identity: &crate::effects::frame_delta::FrameIdentity) -> bool {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel().program_turn();
         turn.seed_cached_identity(identity)
     }
 
     /// [`RuntimeKernel::seed_cached_locale`]: the locale the browser kept, taken only while this client holds none.
     pub fn seed_cached_locale(&self, code: &str) -> bool {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel().program_turn();
         turn.seed_cached_locale(code)
     }
 
     /// [`RuntimeKernel::session_identity_frame`]: the identity this client holds, for the browser to keep.
     pub fn session_identity_frame(&self) -> Option<crate::effects::frame_delta::FrameIdentity> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel().program_turn();
         turn.session_identity_frame()
     }
@@ -595,6 +598,12 @@ impl EmbeddedKernel {
     }
 
     pub fn kernel_arc(&self) -> Arc<RuntimeKernel> { Arc::clone(&self.kernel) }
+
+    /// Call `told` whenever an answer lands off the host's thread, so the host drains
+    /// ([`RuntimeKernel::settle_host_work`]). It is called on the answering thread: it only wakes the host.
+    pub fn on_landed(&self, told: Arc<dyn Fn() + Send + Sync>) {
+        self.kernel.on_landed(told);
+    }
 
     pub fn entities(&self) -> &Arc<InMemoryEntityCache> {
         &self.entities
@@ -628,6 +637,7 @@ impl EmbeddedKernel {
     /// first needs it), so the frames its session sends for that page's traits are this kernel's own. A program whose
     /// orbitals are all registered already is loaded.
     pub fn register_lazy(&self, mut schema: OrbitalSchema) -> Result<(), EntryError> {
+        let _call = self.kernel.host_drain();
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
@@ -643,6 +653,7 @@ impl EmbeddedKernel {
     /// Load the pending lazy orbital `orbital` from `schema`, the file its host read (EXEC-LOAD-2), as [`Self::register_lazy`]
     /// loads a program: its traits then dispatch and its ticks run.
     pub fn load_lazy_orbital(&self, orbital: &str, mut schema: OrbitalSchema) -> Result<(), String> {
+        let _call = self.kernel.host_drain();
         orbital_core_eval::link::link(&mut schema).map_err(|e| crate::kernel::KernelError::LinkFailed(e).to_string())?;
         self.kernel.load_orbital_from(orbital, crate::LazyProgram { schema }).map_err(|e| e.to_string())?;
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
@@ -725,6 +736,7 @@ impl EmbeddedKernel {
         event: &str,
         payload: Value,
     ) -> Result<DispatchWire, String> {
+        let _call = self.kernel.host_drain();
         let orbital = &self.owning_orbital(trait_name)?;
         let dispatch = self
             .kernel
@@ -787,22 +799,26 @@ impl EmbeddedKernel {
 
     /// The kernel's mounts for a host start on `side` (EXEC-ENDPOINT-3).
     pub fn boot_mounts(&self, side: orbital_core_base::protocols::ProtocolSide) -> Vec<MountSeed> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.boot_mounts(side)
     }
 
     /// The kernel's mounts for a client opening `route_path` (EXEC-ENDPOINT-3).
     pub fn page_circuit(&self, page: Option<&str>, route: Option<&str>) -> Result<crate::kernel::page_circuit::PageCircuit, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.page_circuit(page, route)
     }
 
     /// The answer to one [`crate::kernel::contract_query::ContractQuery`] about the registered program, as JSON.
     pub fn contract_query(&self, query: crate::kernel::contract_query::ContractQuery) -> Result<serde_json::Value, String> {
+        let _call = self.kernel.host_drain();
         self.kernel.contract_query(query)
     }
 
     pub fn route_mounts(&self, route_path: &str) -> Vec<MountSeed> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.route_mounts(route_path)
     }
@@ -842,6 +858,7 @@ impl EmbeddedKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<MountWire, String> {
+        let _call = self.kernel.host_drain();
         let mut batch = MountBatch::open(&self.kernel.program_turn(), route, crumb, seeds, entity_id, payload)?;
         if let Some(route) = route {
             batch.announced = self.announce(route, crumb)?;
@@ -1073,6 +1090,7 @@ impl EmbeddedKernel {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
+        let _call = self.kernel.host_drain();
         let mut applied = self.fold_answer(Arc::new(response.clone()), Arc::new(already_delivered.clone()));
         self.fold_order.end_all();
         if let Ok(applied) = &mut applied {
@@ -1108,6 +1126,7 @@ impl EmbeddedKernel {
     /// An emit delivered to its declared listeners for a host that folds as it goes (the native client), as
     /// [`Self::apply_server_response`] is for an answer: another client's persist reaches its declared listeners here.
     pub fn apply_peer_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
+        let _call = self.kernel.host_drain();
         let applied = self.fold_emit(emitted, fold_order::EmitOrigin::Peer);
         self.fold_order.end_all();
         applied
@@ -1115,6 +1134,7 @@ impl EmbeddedKernel {
 
     /// [`Self::apply_peer_emit`] for a live message of this client's own running call (its emitter's own arm ran as that call's progress dispatch).
     pub fn apply_origin_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
+        let _call = self.kernel.host_drain();
         let applied = self.fold_emit(emitted, fold_order::EmitOrigin::Own);
         self.fold_order.end_all();
         applied
@@ -1132,6 +1152,7 @@ impl EmbeddedKernel {
     /// state takes every field. A seed the browser runs itself is neither named nor carried, as in any mount: the host has no
     /// copy of it to rebuild (EXEC-DIST-10).
     pub fn reseed_leg_for(&self, seeds: &[MountSeed], entity_id: Option<&str>, stateful: bool) -> EventRequest {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         let mut traits: Vec<crate::effects::response::TraitFrom> = Vec::new();
         let mut rows = ValueMap::default();
@@ -1212,6 +1233,7 @@ impl EmbeddedKernel {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
+        let _call = self.kernel.host_drain();
         self.fold_answer(Arc::new(response.clone()), Arc::new(already_delivered.clone()))
     }
 
@@ -1258,6 +1280,7 @@ impl EmbeddedKernel {
 
     /// What a painter at version `since` of this kernel's frames is missing: nothing when current, else the snapshot.
     pub fn frames_since(&self, since: u64) -> Result<crate::effects::FrameDelta, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.frames_since(since).ok_or_else(|| "this kernel keeps no frame record".to_string())
     }
@@ -1265,6 +1288,7 @@ impl EmbeddedKernel {
     /// One host frame of the tick clock at monotonic `now_ms`: every due tick runs at most once.
     /// `None` when nothing fired and nothing failed.
     pub fn frame(&self, now_ms: u64) -> Result<Option<FrameWire>, String> {
+        let _call = self.kernel.host_drain();
         Ok(self
             .frame_with(now_ms, |orbital, dispatch| self.dispatch_wire(orbital, dispatch), |wire| &mut wire.response)?
             .map(|parts| FrameWire {
@@ -1291,6 +1315,7 @@ impl EmbeddedKernel {
     /// [`Self::frame`] for the client role: the emit cascades stay [`ClientDispatch`]es, which the client kernel posts
     /// and folds itself (no wire flight is opened).
     pub fn frame_client(&self, now_ms: u64) -> Result<Option<FrameParts<(String, ClientDispatch)>>, String> {
+        let _call = self.kernel.host_drain();
         self.frame_with(now_ms, |orbital, dispatch| Ok((orbital.to_string(), dispatch)), |(_, dispatch)| &mut dispatch.response)
     }
 
@@ -1473,6 +1498,7 @@ impl EmbeddedKernel {
 
     /// The config the kernel binds as `@config` for a registered trait (render markers resolve against it).
     pub fn trait_config(&self, trait_name: &str) -> Result<TraitConfigWire, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn
             .trait_config(trait_name)
@@ -1484,6 +1510,7 @@ impl EmbeddedKernel {
     /// The `@user` the kernel binds for this client's session ([`crate::kernel::Turn::session_viewer`]): an error when it
     /// cannot be read, never an absent viewer. `signed_in` says whether that session is bound to a subject.
     pub fn session_viewer(&self) -> Result<crate::kernel::SessionViewerWire, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.session_viewer_wire().map_err(|e| e.to_string())
     }
@@ -1496,6 +1523,7 @@ impl EmbeddedKernel {
     /// The state a trait instance holds: its current one, or its initial one while nothing has touched it (as after a
     /// mount restarts it); `""` for a trait the program does not declare.
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> String {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn
             .held_states(&[trait_name.to_string()], entity_id)
@@ -1505,6 +1533,7 @@ impl EmbeddedKernel {
 
     /// Every unambiguous trait's state plus the resolved theme, canvas theme and motion.
     pub fn snapshot(&self) -> SnapshotWire {
+        let _call = self.kernel.host_drain();
         let mut states = serde_json::Map::new();
         let mut ambiguous_traits = Vec::new();
         let owners = self.trait_owners();
@@ -1534,11 +1563,13 @@ impl EmbeddedKernel {
     }
 
     pub fn set_theme_mode(&self, mode: ThemeMode) {
+        let _call = self.kernel.host_drain();
         self.kernel.set_theme_mode(mode);
     }
 
     /// The page's locale `i18n/t` paints in when a dispatch names none; the program carries its own messages.
     pub fn set_viewer_locale(&self, locale: Option<String>) -> Result<(), crate::kernel::KernelError> {
+        let _call = self.kernel.host_drain();
         self.kernel.set_viewer_locale(locale)
     }
 
@@ -1565,6 +1596,7 @@ impl EmbeddedKernel {
         &self,
         reference: &orbital_core_base::row_set::RowSetRef,
     ) -> Result<crate::row_query::RowPage, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         turn.resolve_rows(reference)
     }
@@ -1572,6 +1604,7 @@ impl EmbeddedKernel {
     /// Seed `entity_type` rows into the entity cache; each row's own `id` is honored, and a blank stamp or default is
     /// set as a create sets it (EXEC-DATA-1).
     pub fn seed(&self, entity_type: &str, rows: Vec<Value>) -> Result<(), String> {
+        let _call = self.kernel.host_drain();
         let rows = self.kernel.new_rows(entity_type, &rows);
         if let Some(misfit) = self.kernel.created_rows_misfit(entity_type, &rows) {
             return Err(format!("seed: {misfit}"));
@@ -1589,6 +1622,7 @@ impl EmbeddedKernel {
     /// The page it replaces is gone: the answer is the traits it had entered that the new mount does not hold, with the
     /// legs that release them on their hosts. The new mount has entered none yet ([`Self::enter`]).
     pub fn remount(&self, traits: Vec<String>) -> Result<Vec<Left>, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         let listed = self.kernel.dispatch_kernel_mounts();
         // Refused before anything is released.
@@ -1612,6 +1646,7 @@ impl EmbeddedKernel {
     /// had entered are entered again without their seeds, so a lifecycle event never runs twice for one mount.
     /// A page entered under another bound locale than the one it was mounted under is a new mount (EXEC-SEED-9).
     pub fn enter(&self, route_path: Option<&str>, mount_key: &str, traits: Vec<String>) -> Result<Entered, String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         let keyed = match turn.session_locale() {
             Some(locale) => format!("{mount_key}{LOCALE_MOUNT_MARK}{locale}"),
@@ -1693,6 +1728,7 @@ impl EmbeddedKernel {
 
     /// Every trait the page entered leaves (the page closes): the legs that release them on their hosts.
     pub fn leave(&self) -> Vec<Left> {
+        let _call = self.kernel.host_drain();
         let key = self.mount_key.lock().take();
         let held = self.entered.lock().clone();
         *self.departed.lock() = key.map(|key| (key, held));
@@ -1703,6 +1739,7 @@ impl EmbeddedKernel {
     /// [`Self::leave`] for the page entered under `mount_key` only: a page that closes after the next page of the same
     /// kernel entered (one kernel per program, its lazy pages loaded into it) already left then, and leaves nothing.
     pub fn leave_mount(&self, mount_key: &str) -> Vec<Left> {
+        let _call = self.kernel.host_drain();
         let held = self.mount_key.lock().clone();
         let page = held.as_deref().map(|held| held.split_once(LOCALE_MOUNT_MARK).map_or(held, |(page, _)| page));
         if page != Some(mount_key) {
@@ -1748,6 +1785,7 @@ impl EmbeddedKernel {
 
     /// Add traits to the current mount without dropping those already mounted.
     pub fn mount(&self, traits: Vec<String>) -> Result<(), String> {
+        let _call = self.kernel.host_drain();
         let turn = self.kernel.program_turn();
         self.record_page_mount(&traits)?;
         turn.mount_traits(traits);
@@ -1757,6 +1795,7 @@ impl EmbeddedKernel {
     /// Traits leaving the mount: their ticks stop and nothing stays held for them. The answer is the legs that release
     /// the traits the page had entered on their hosts.
     pub fn unmount(&self, traits: Vec<String>) -> Result<Vec<Left>, String> {
+        let _call = self.kernel.host_drain();
         Ok(self.unmount_owned(self.owned_traits(&traits)?))
     }
 
@@ -1776,11 +1815,13 @@ impl EmbeddedKernel {
 
     /// The host's report of whether `trait_name`'s rendered output is on screen (its `[visible]` ticks).
     pub fn set_trait_on_screen(&self, trait_name: &str, on_screen: bool) {
+        let _call = self.kernel.host_drain();
         self.kernel.set_on_screen(trait_name, on_screen);
     }
 
     /// The host's report that its viewer is away (the page is hidden) or back (EXEC-TICK-4, [`TickClock::set_away`]).
     pub fn set_away(&self, away: bool) {
+        let _call = self.kernel.host_drain();
         self.kernel.set_away(away);
     }
 }
@@ -2037,5 +2078,19 @@ mod tests {
         assert!(embedded.kernel.trait_mounted("A"));
         embedded.unmount(vec!["A".to_string()]).unwrap();
         assert!(!embedded.kernel.trait_mounted("A"));
+    }
+
+    #[test]
+    fn a_hook_on_the_embedded_kernel_hears_an_answer_landing() {
+        let embedded = ticking();
+        let (woke, heard) = std::sync::mpsc::channel();
+        embedded.on_landed(Arc::new(move || {
+            let _ = woke.send(());
+        }));
+        assert!(heard.try_recv().is_err(), "registering wakes nobody");
+        std::thread::scope(|answering| {
+            answering.spawn(|| embedded.kernel.post_host_run(None, false, Box::new(|_| {})));
+        });
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)), Ok(()));
     }
 }

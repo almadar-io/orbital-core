@@ -194,7 +194,8 @@ fn sorted(value: &Json) -> Json {
     }
 }
 
-/// A kernel answer as the replay hands it to the web shell: posting reads no frames, and the shell would paint them.
+/// A kernel answer as the replay hands it to the web shell: posting reads no frames, and the shell would paint them,
+/// nor the run name, which its kernel mints at random and only that kernel reads.
 fn replayable(mut value: Json) -> Json {
     strip_frames(&mut value);
     value
@@ -205,6 +206,7 @@ fn strip_frames(value: &mut Json) {
         Json::Object(fields) => {
             if fields.contains_key("success") && fields.contains_key("transitioned") {
                 fields.remove("frames");
+                fields.remove("ranAsRef");
             }
             fields.values_mut().for_each(strip_frames);
         }

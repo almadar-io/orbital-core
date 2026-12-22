@@ -117,6 +117,11 @@ impl RunContext {
         self.asker.as_ref()
     }
 
+    /// Who the run steps as, when a session asked for it.
+    pub(crate) fn asked_identity(&self) -> Option<Arc<super::identity_session::RunIdentity>> {
+        self.session.as_ref().or(self.asker.as_ref()).and(self.identity.clone())
+    }
+
     /// The row that viewer's own step ran in; `None` outside a program-session step a viewer asked for.
     pub(crate) fn asker_row(&self) -> Option<&Arc<str>> {
         self.asker_row.as_ref()

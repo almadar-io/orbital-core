@@ -68,7 +68,10 @@ fn viewer_reaches_a_row(kernel: &Arc<RuntimeKernel>) -> (String, String, Vec<(St
         let outcomes = crate::support::door::run(&turn, "Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
         outcomes.iter().filter(|(_, r)| r.executed).map(|(name, r)| (name.clone(), r.new_state.clone())).collect()
     };
-    until("the row stepped", || state(kernel, None, "Line", Some("k1")) == "done" && !kernel.owner_work_in_flight());
+    until("the row stepped", || {
+        kernel.settle_host_work();
+        state(kernel, None, "Line", Some("k1")) == "done" && !kernel.owner_work_in_flight()
+    });
     let desk = state(kernel, Some("viewer"), "Desk", None);
     (desk, state(kernel, None, "Line", Some("k1")), steps)
 }

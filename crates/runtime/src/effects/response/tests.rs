@@ -265,6 +265,7 @@ fn a_frame_answer_names_moved_states_only() {
 
 fn empty_result(new_state: &str, executed: bool) -> ProcessEventResult {
     ProcessEventResult {
+        ran_as: Default::default(),
         cost: None,
         notices: Vec::new(),
         event: None,
@@ -392,7 +393,7 @@ fn persist_batch(rows: usize) -> Effect {
 
 fn result_with(effects: Vec<EffectResult>) -> ProcessEventResult {
     let mut result = empty_result("idle", true);
-    result.effects_executed = effects.len();
+    result.effects_executed = u32::try_from(effects.len()).unwrap();
     result.effect_results = effects;
     result
 }

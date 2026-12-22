@@ -179,6 +179,16 @@ fn control_a_server_role_guest_answers_no_legs() {
 }
 
 #[test]
+fn a_client_role_guests_kernel_answers_that_it_is_a_guest_and_its_openers_does_not() {
+    let case = cases().into_iter().find(|c| c["name"] == "notes-listener-retarget").unwrap();
+    let kernel = opener();
+    let after = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "mount": false } }));
+    let guest = kernel.guest_kernel(after["guest"].as_str().expect("the guest opened")).expect("the handle names a guest");
+    assert!(guest.is_guest());
+    assert!(!kernel.is_guest());
+}
+
+#[test]
 fn edge_a_client_role_guest_is_opened_unmounted_and_names_its_topology() {
     let case = cases().into_iter().find(|c| c["name"] == "notes-listener-retarget").unwrap();
     let kernel = opener();

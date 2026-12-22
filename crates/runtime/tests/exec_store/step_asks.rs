@@ -26,7 +26,7 @@ fn schema_of(transitions: serde_json::Value) -> OrbitalSchema {
             "name": format!("{name}Orbital"),
             "entity": { "name": name, "persistence": "persistent", "collection": name.to_lowercase(),
                 "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
-                "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string", "default": "" }] },
+                "fields": [{ "name": "id", "type": "string" }, { "name": "label", "type": "string", "default": "r1" }] },
             "traits": traits
         })
     };

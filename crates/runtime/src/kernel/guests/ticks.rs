@@ -237,12 +237,12 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
         &session.kernel,
         &orbitals,
         &embedded,
-        Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "", ran_as: RanAs::PROGRAM },
+        Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "", ran_as: RanAs::Each(&vec![None; outcomes.len()]) },
         AnswerContext { guest: Some(handle), rerenders: &rerenders, ..Default::default() },
     )
     .map_err(|refused| refused.error)?;
     if let Value::Object(fields) = &mut answer {
-        fields.insert("dispatches".into(), Value::Array(judged_items(session, dispatches, fault).into()));
+        fields.insert("dispatches".into(), Value::Array(judged_items(session, &host.kernel(), dispatches, fault).into()));
         if !runs.is_empty() {
             fields.insert("runs".into(), Value::Array(runs.into()));
         }
@@ -261,15 +261,16 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
 }
 
 /// The guest host's live items as the guest's viewer may read them, in order, judged by the guest kernel, which owns
-/// their rows. An item that cannot be judged stays behind and `fault` says why.
-fn judged_items(session: &GuestSession, items: Vec<Option<crate::effects::LiveBroadcastItem>>, fault: &mut Option<String>) -> Vec<Value> {
+/// their rows; `minter` is the host's kernel, which built them. An item that cannot be judged stays behind and `fault`
+/// says why.
+fn judged_items(session: &GuestSession, minter: &crate::kernel::RuntimeKernel, items: Vec<Option<crate::effects::LiveBroadcastItem>>, fault: &mut Option<String>) -> Vec<Value> {
     let viewer = session.viewer_client.lock().clone();
     items
         .into_iter()
         .filter_map(|item| {
             let Some(item) = item else { return Some(crate::effects::LiveBroadcastItem::host_resync()) };
             let judged = match viewer.as_deref() {
-                Some(client) => session.kernel.live_item_to(&item, client),
+                Some(client) => session.kernel.live_item_to_minted_by(&item, client, minter),
                 None => session.kernel.anonymous_item(item),
             };
             match judged {
@@ -312,6 +313,8 @@ impl crate::kernel::Turn<'_> {
             ));
         };
         let ready = session.painted.lock().pop_front();
+        let polled = Arc::clone(&session.kernel);
+        let _call = polled.host_drain();
         // A pass runs what is due when it starts, so one not yet started serves every later poll (EXEC-CONC-16).
         if !session.pass_queued.swap(true, Ordering::AcqRel) {
             let queued = PassQueued(Arc::clone(&session.pass_queued));
@@ -340,6 +343,8 @@ impl crate::kernel::Turn<'_> {
                 }
             });
         }
+        // A host door ends by running what is runnable, a pass an earlier poll posted to a then held process included.
+        polled.settle_host_work();
         match ready {
             Some(item) => item.map(GuestTicks::Painted),
             None => Ok(GuestTicks::Idle),

@@ -3765,6 +3765,23 @@ mod kernel_effects {
             }
         }
 
+        /// The host of the opener's calling-thread kernel: drain, then sleep on its bell until the guest's run settles.
+        fn host_settles(session: &Session, settled: &mpsc::Receiver<Settle>, what: &str) -> Settle {
+            let kernel = session.server.kernel();
+            let bell = kernel.host_wake();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let seen = bell.generation();
+                kernel.settle_host_work();
+                if let Ok(settle) = settled.try_recv() {
+                    return settle;
+                }
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "{what}");
+                bell.sleep(seen, Some(left));
+            }
+        }
+
         fn native() -> (NativeHost, mpsc::Receiver<Settle>) {
             let handles = Arc::new(OsHandles::default());
             let (tx, rx) = mpsc::channel();
@@ -3880,7 +3897,7 @@ mod kernel_effects {
                 "the running guest is a pending ask of its key: {pending:?}"
             );
             assert!(!response.emitted_events.iter().any(|e| e.event == "DONE"), "the asking dispatch does not carry the answer: {:?}", response.emitted_events);
-            let (site, key, outcome) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles later");
+            let (site, key, outcome) = host_settles(&session, &settled, "the guest settles later");
             let (event, payload) = substrate_completion_event(&site, &key, outcome).expect("the call site routes the outcome");
             assert_eq!(event, "DONE");
             assert_eq!(payload.get("key"), Some(&Value::string("k1")));
@@ -3915,7 +3932,7 @@ mod kernel_effects {
                 IoRequest::Guest { .. } => host.answer(&orbital_core_runtime::kernel::Answering::outside(), request),
                 other => panic!("the fixture asks for {other:?}"),
             });
-            let (_, _, outcome) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles");
+            let (_, _, outcome) = host_settles(session, &settled, "the guest settles");
             let payload = outcome.expect("the guest dispatch ran");
             match payload.get("emitted") {
                 Some(Value::Array(emitted)) => emitted.view().to_vec(),

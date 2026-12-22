@@ -169,40 +169,50 @@ fn guest_answer_unchecked(
     Ok(Value::object(answer))
 }
 
-/// Removes from each emitted payload the rows whoever its step ran as may not read; the event itself stays.
+/// Removes from each emitted payload the rows whoever its step ran as may not read. The event stays for the identity
+/// that caused it; to any other it passes the entity-level gate ([`RuntimeKernel::item_admitted`]).
 fn judge_emitted(
     kernel: &RuntimeKernel,
     outcomes: &[(String, ProcessEventResult)],
     ran_as: RanAs<'_>,
-    emitted: &mut [EmittedEvent],
+    emitted: &mut Vec<EmittedEvent>,
 ) -> Result<(), AgentPortFailure> {
-    let strip = |events: &mut [EmittedEvent], entered: Option<&crate::kernel::HostViewer>, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, session: Option<&str>| -> Result<(), AgentPortFailure> {
+    let strip = |events: &mut Vec<EmittedEvent>, receiver: Receiver, entered: Option<&crate::kernel::HostViewer>, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, session: Option<&str>| -> Result<(), AgentPortFailure> {
         if events.is_empty() {
             return Ok(());
         }
         let user = kernel.step_user(entered, held, session).map_err(|e| failure(e.to_string()))?;
-        for item in events {
-            // An item whose source does not resolve is the fault every door raises (R19); the causing opener keeps the rest.
-            kernel
-                .item_admitted(item.source.as_ref(), &item.event, item.payload.as_ref(), Receiver::Causing)
-                .map_err(|fault| failure(fault.to_string()))?;
+        let mut at = 0;
+        while let Some(item) = events.get_mut(at) {
+            // An item whose source does not resolve is the fault every door raises (R19).
+            if !kernel
+                .item_admitted(item.source.as_ref(), &item.event, item.payload.as_ref(), receiver)
+                .map_err(|fault| failure(fault.to_string()))?
+            {
+                events.remove(at);
+                continue;
+            }
             kernel
                 .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, &user)
                 .map_err(|fault| failure(fault.to_string()))?;
+            at += 1;
         }
         Ok(())
     };
     match ran_as {
         RanAs::ServerJudged => Ok(()),
-        RanAs::Session { entered, held, session } => strip(emitted, entered, held, session),
+        RanAs::Session { entered, held, session } => strip(emitted, Receiver::Causing, entered, held, session),
         RanAs::Each(sessions) => {
-            let mut rest = emitted;
+            let mut rest = std::mem::take(emitted).into_iter();
             for (outcome, session) in outcomes.iter().zip(sessions) {
                 let made = EventResponse::from_process_results(std::slice::from_ref(outcome), "", "").emitted_events.len();
-                let (own, after) = std::mem::take(&mut rest).split_at_mut(made);
-                strip(own, None, None, session.as_deref())?;
-                rest = after;
+                let mut own: Vec<EmittedEvent> = rest.by_ref().take(made).collect();
+                // A tick no session asked for is no receiver's own.
+                let receiver = if outcome.1.ran_as.is_none() { Receiver::Other } else { Receiver::Causing };
+                strip(&mut own, receiver, None, None, session.as_deref())?;
+                emitted.append(&mut own);
             }
+            emitted.extend(rest);
             Ok(())
         }
     }

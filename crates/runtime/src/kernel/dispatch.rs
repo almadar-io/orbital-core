@@ -602,6 +602,7 @@ impl crate::kernel::Turn<'_> {
         if *self.scratch().guards_only.read() {
             drop(unit_steps);
             return Ok(ProcessEventResult {
+                ran_as: self.run_viewer(),
                 cost: None,
                 notices: Vec::new(),
                 event: None,
@@ -746,12 +747,13 @@ impl crate::kernel::Turn<'_> {
             self.record_renders(trait_name, entity_id, sources, &mut effect_results, &ctx);
 
             Ok(ProcessEventResult {
+                ran_as: self.run_viewer(),
                 cost: None,
                 notices: Vec::new(),
                 executed: true,
                 previous_state: current_state.current_state.clone(),
                 new_state,
-                effects_executed: effect_results.len(),
+                effects_executed: u32::try_from(effect_results.len()).unwrap_or(u32::MAX),
                 effect_results,
                 entity_data: effective_entity,
                 linked_entity: entity_type.to_string(),
@@ -838,6 +840,7 @@ impl crate::kernel::Turn<'_> {
             }
 
             Ok(ProcessEventResult {
+                ran_as: self.run_viewer(),
                 cost: None,
                 notices: Vec::new(),
                 event: None,

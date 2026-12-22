@@ -119,20 +119,33 @@ pub struct GuestStepLater<'a> {
     pub held: Option<&'a str>,
     pub frame: Option<IsolatedFrame>,
     /// Who the kernel fixed this step to run as; a host passes it through, inside [`Self::into_start`].
-    pub viewer: Option<super::HostViewer>,
+    pub asker: StepAsker,
     pub done: StepDone,
+}
+
+/// Who a hosted guest's single step runs as, named where the asker is known (EXEC-FIELD-3).
+pub enum StepAsker {
+    /// The guest program started the step itself.
+    Program,
+    /// A visitor's step, signed in or not.
+    Viewer(super::HostViewer),
+    /// The open leg's, fixed when it began; the host posts the step in that leg.
+    Leg,
 }
 
 impl GuestStepLater<'_> {
     /// The start a host posts for this step, and where its answer goes.
     pub fn into_start(self) -> (super::viewer_dispatch::DispatchStart, StepDone) {
-        let GuestStepLater { trait_name, row, event, payload, tick, frame, viewer, done, .. } = self;
+        let GuestStepLater { trait_name, row, event, payload, tick, frame, asker, done, .. } = self;
         let mut start = super::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
-        if let Some(viewer) = viewer {
-            start = start.around(move |turn, run| {
-                let _as_viewer = turn.enter_host_viewer(&viewer);
-                run(turn)
-            });
+        match asker {
+            StepAsker::Viewer(viewer) => {
+                start = start.around(move |turn, run| {
+                    let _as_viewer = turn.enter_host_viewer(&viewer);
+                    run(turn)
+                });
+            }
+            StepAsker::Program | StepAsker::Leg => {}
         }
         (start, done)
     }
@@ -149,8 +162,8 @@ pub trait GuestHost: Send + Sync {
     fn deferred_denials(&self) -> Vec<(String, u64)>;
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
     /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`, answered through `done` once
-    /// the mount lands (G-ORBITAL-CORE-366).
-    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, done: MountDone);
+    /// the mount lands (G-ORBITAL-CORE-366). Both dispatches step as `viewer` when the mount was asked by one.
+    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, viewer: Option<&super::HostViewer>, done: MountDone);
     /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row), answered through `done` once it
     /// lands. With `viewer`, the run steps as the host's viewer that made the dispatch ([`super::Turn::enter_host_viewer`]);
     /// its binding lives in that run only.

@@ -2,7 +2,9 @@
 //! only from the program's IR ([`RowSite`]) or the kernel's [`RowTag`], never from a payload's shape.
 
 use super::*;
-use crate::effects::response::ServerEffectKind;
+use crate::effects::live_push::StreamItem;
+use crate::effects::response::{response_entry, EventResponse, ServerEffectKind};
+use crate::process_result::ProcessEventResult;
 use crate::entity_access::{ReadFault, ReadScope};
 use orbital_core_base::bus_event::RowTag;
 use orbital_core_base::ir::types::{payload_tuple_slots, payload_type_shape, OirType};
@@ -876,29 +878,37 @@ impl RuntimeKernel {
         Ok(!ticked_closed && !closed(emitter))
     }
 
-    /// Each event item of `client`'s own dispatch stream as it may receive it: the others lose the
-    /// rows that client may not read, and one that cannot be judged is replaced by the fault.
-    pub fn strip_stream_items(&self, items: &mut Vec<crate::effects::live_push::StreamItem>, client: Option<&str>) {
-        use crate::effects::live_push::{StreamErrorData, StreamItemPayload};
-        let mut viewer = None;
-        items.retain_mut(|item| {
-            let StreamItemPayload::Event(emitted) = &mut item.payload else { return true };
-            let judged = match self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref(), Receiver::Causing) {
-                Ok(false) => return false,
-                Ok(true) if emitted.payload.is_none() => return true,
-                Ok(true) => {
-                    let viewer = viewer.get_or_insert_with(|| self.connection_viewer(client).map_err(|e| e.to_string()));
-                    viewer.as_ref().map_err(String::clone).and_then(|viewer| {
-                        self.strip_payload(emitted.source.as_ref(), &emitted.event, &mut emitted.payload, viewer).map_err(|fault| fault.to_string())
-                    })
-                }
-                Err(fault) => Err(fault.to_string()),
-            };
-            if let Err(message) = judged {
-                item.payload = StreamItemPayload::Error(StreamErrorData { message });
+    /// The stream items of a request, in execution order: each effect the answer is folded from, holding only the rows
+    /// the run's viewer may read, through the answer's own browser view ([`Self::client_view_for`]) when `wire`.
+    /// `response` is the run's unprojected answer; an item that cannot be judged is the fault.
+    pub fn request_stream_items(&self, outcomes: &[(String, ProcessEventResult)], response: &EventResponse, client: Option<&str>, wire: bool) -> Vec<StreamItem> {
+        self.stream_items_through(outcomes, &response.ran_as, |one| {
+            if wire {
+                return self.client_view_for(one, client);
             }
-            true
-        });
+            self.judged_answer(one, client)
+        })
+    }
+
+    fn stream_items_through(
+        &self,
+        outcomes: &[(String, ProcessEventResult)],
+        ran_as: &RunViewer,
+        door: impl Fn(EventResponse) -> Result<EventResponse, KernelError>,
+    ) -> Vec<StreamItem> {
+        let mut items = Vec::new();
+        for (trait_name, result) in outcomes {
+            for index in 0..result.effect_results.len() {
+                let Some(entry) = response_entry(trait_name, result, index) else { continue };
+                let mut one = EventResponse { ran_as: ran_as.clone(), ..entry.alone() };
+                self.stamp_emitted_sources(&mut one);
+                match door(one) {
+                    Ok(view) => items.extend(StreamItem::of_view(view)),
+                    Err(error) => items.push(StreamItem::error(error.to_string())),
+                }
+            }
+        }
+        items
     }
 }
 

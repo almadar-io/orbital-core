@@ -15,6 +15,9 @@ use {
 };
 use orbital_core_base::bus_event::UNMOUNT_EVENT;
 
+#[path = "../support/mod.rs"]
+mod support;
+
 fn trait_with_tick(name: &str, emit: &str, background: bool, applies_to: Option<Json>) -> Json {
     let mut tick = json!({ "name": "beat", "interval": 10, "effects": [["emit", emit, {}]] });
     if background {
@@ -327,36 +330,108 @@ fn posted(target: &str, event: &str, source: &str) -> EventRequest {
     }
 }
 
-fn relayed_from(server: &EmbeddedServer, request: EventRequest) -> Option<String> {
+fn post(server: &EmbeddedServer, request: EventRequest) {
+    let progress = server.start("Board", request).unwrap();
+    assert!(matches!(progress, ServerProgress::Done(_)), "{progress:?}");
+}
+
+/// The emitter of each item the post's relay window holds.
+fn relayed_from(server: &EmbeddedServer, request: EventRequest) -> Vec<Option<String>> {
     server.tick_pause();
-    let queued = server.relay_tick("Board", &request, 0);
-    let mut items = server.wake(1_000).relayed;
-    assert_eq!(items.len(), usize::from(queued));
-    items.pop().and_then(|item| item.source.r#trait)
+    post(server, request);
+    server.next_wake_in_ms(0);
+    server.wake(1_000).relayed.into_iter().map(|item| item.source.r#trait).collect()
 }
 
 #[test]
 fn a_relayed_post_takes_its_source_from_the_program_not_the_sender() {
-    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "MOVED", "Loose")).as_deref(), Some("Mover"));
+    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "MOVED", "Loose")), [Some("Mover".to_string())]);
 }
 
 #[test]
 fn a_post_of_an_emission_its_target_does_not_hear_is_not_relayed() {
-    assert_eq!(relayed_from(&relay_server(), posted("Loose", "MOVED", "Mover")), None);
+    assert_eq!(relayed_from(&relay_server(), posted("Loose", "MOVED", "Mover")), Vec::<Option<String>>::new());
 }
 
 #[test]
 fn among_several_declared_emitters_the_post_says_which_of_them_fired() {
     for named in ["Right", "Left"] {
-        assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", named)).as_deref(), Some(named));
+        assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", named)), [Some(named.to_string())]);
     }
 }
 
 #[test]
 fn among_several_declared_emitters_a_post_naming_none_of_them_is_not_relayed() {
-    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", "Mover")), None);
+    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", "Mover")), Vec::<Option<String>>::new());
     let unnamed = EventRequest { source_trait: None, ..posted("Watcher", "TURNED", "Left") };
-    assert_eq!(relayed_from(&relay_server(), unnamed), None);
+    assert_eq!(relayed_from(&relay_server(), unnamed), Vec::<Option<String>>::new());
+}
+
+/// The relay items of one due tick no client asked for, over a trait `ana` and `bo` mounted and signed in to, whose
+/// guard admits only `admitted`'s run.
+fn due_tick_relayed_when_only(admitted: &str) -> usize {
+    let mut schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Pulse", "linkedEntity": "Cell", "emits": [{ "event": "PULSED" }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                "ticks": [{ "name": "beat", "interval": 10, "guard": ["=", "@user.id", admitted], "effects": [["emit", "PULSED", {}]] }]
+            }]
+        }]
+    }))
+    .unwrap();
+    schema.orbitals.extend(support::identity::program(&[]).orbitals);
+    let server = EmbeddedServer::new(schema).unwrap();
+    for client in ["ana", "bo"] {
+        let signed = support::identity::sign_in_server(&server, client, client, json!({}));
+        assert!(signed.success, "{:?}", signed.error);
+        start_done(&server, mount_request(client, "Pulse"));
+    }
+    server.tick_pause();
+    post(&server, tick("Pulse", None));
+    server.next_wake_in_ms(0);
+    server.wake(1_000).relayed.len()
+}
+
+// EXEC-TICK-7: one item per fired tick, when any of its runs stepped. Each session is the rejected one once, so
+// whichever runs first, one of the two bodies has a rejected run ahead of the stepped one.
+#[test]
+fn a_due_tick_whose_first_session_is_guard_rejected_still_relays_when_another_stepped() {
+    for admitted in ["ana", "bo"] {
+        assert_eq!(due_tick_relayed_when_only(admitted), 1, "only {admitted}'s run stepped");
+    }
+}
+
+#[test]
+fn control_a_due_tick_no_session_could_step_relays_nothing() {
+    assert_eq!(due_tick_relayed_when_only("cy"), 0);
+}
+
+/// The relay items of one due tick over rows `a` and `b`, of which only `running` was started.
+fn due_tick_relayed_over_rows(running: Option<&str>) -> usize {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.seed_rows("Cell", &[row("a"), row("b")]).unwrap();
+    if let Some(running) = running {
+        start_done(&server, EventRequest { entity_id: Some(running.to_string()), ..start("InRunning") });
+    }
+    server.tick_pause();
+    post(&server, tick("InRunning", None));
+    server.next_wake_in_ms(0);
+    server.wake(1_000).relayed.len()
+}
+
+#[test]
+fn a_due_tick_over_rows_relays_once_when_any_row_stepped() {
+    for running in ["a", "b"] {
+        assert_eq!(due_tick_relayed_over_rows(Some(running)), 1, "only row {running} stepped");
+    }
+}
+
+#[test]
+fn control_a_due_tick_no_row_could_step_relays_nothing() {
+    assert_eq!(due_tick_relayed_over_rows(None), 0);
 }
 
 #[test]
@@ -367,17 +442,21 @@ fn the_server_relays_tick_stamped_dispatches_coalesced() {
         client_id: Some("tab-1".to_string()),
         ..posted("Watcher", "MOVED", "Mover")
     };
-    assert!(server.relay_tick("Board", &stamped(1.0), 1_000));
-    assert!(server.relay_tick("Board", &stamped(2.0), 1_010));
+    start_done(&server, mount_request("tab-1", "Watcher"));
+    post(&server, stamped(1.0));
+    server.next_wake_in_ms(1_000);
+    post(&server, stamped(2.0));
     assert!(server.wake(1_049).relayed.is_empty(), "the window is still open");
     let items = server.wake(1_050).relayed;
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].payload, Some(Value::Number(2.0)));
     server.set_tick_relay_interval(20);
-    assert!(server.relay_tick("Board", &stamped(3.0), 2_000));
+    post(&server, stamped(3.0));
+    server.next_wake_in_ms(2_000);
     assert_eq!(server.wake(2_020).relayed.len(), 1);
-    let unstamped = EventRequest { tick: None, ..stamped(4.0) };
-    assert!(!server.relay_tick("Board", &unstamped, 3_000), "control: no tick, no relay");
+    post(&server, EventRequest { tick: None, ..stamped(4.0) });
+    server.next_wake_in_ms(3_000);
+    assert!(server.wake(3_050).relayed.is_empty(), "control: no tick, no relay");
 }
 
 // P-058 step 11 W10: the relay window's close is an instant on the kernel's clock, so the next wake names it and a
@@ -387,8 +466,8 @@ fn the_next_wake_names_the_relay_windows_close() {
     let server = relay_server();
     server.tick_pause();
     assert_eq!(server.next_wake_in_ms(1_000), None, "a paused clock with no window open names no wake");
-    let stamped = posted("Watcher", "MOVED", "Mover");
-    assert!(server.relay_tick("Board", &stamped, 1_000));
+    post(&server, posted("Watcher", "MOVED", "Mover"));
+    assert_eq!(server.next_wake_in_ms(1_000), Some(50));
     assert_eq!(server.next_wake_in_ms(1_030), Some(20));
     let woke = server.wake(1_050);
     assert_eq!(woke.relayed.len(), 1);
@@ -400,7 +479,7 @@ fn the_next_wake_names_the_relay_windows_close() {
 fn control_an_unstamped_request_names_no_wake() {
     let server = EmbeddedServer::new(schema()).unwrap();
     server.tick_pause();
-    assert!(!server.relay_tick("Board", &EventRequest { event: "MOVED".to_string(), ..Default::default() }, 0));
+    post(&server, start("Scoped"));
     assert_eq!(server.next_wake_in_ms(0), None);
 }
 

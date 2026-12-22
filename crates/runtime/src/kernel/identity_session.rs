@@ -126,6 +126,11 @@ impl std::fmt::Debug for RunIdentity {
 }
 
 impl RunIdentity {
+    /// Whether the run was entered for a host's viewer.
+    pub(super) fn for_host_viewer(&self) -> bool {
+        self.host_viewer.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// `key`'s binding for the run: the one it holds, else `live` read now and held from then on.
     fn fixed(&self, key: &SessionKey, live: impl FnOnce() -> Option<IdentityBinding>) -> Option<IdentityBinding> {
         let mut held = self.bindings.lock();
@@ -153,6 +158,24 @@ impl RunIdentity {
         let Some(viewer) = &self.viewer else { return true };
         let binding = held.first.iter().chain(held.more.iter()).find(|(session, _)| session == viewer);
         !matches!(binding, Some((_, Some(IdentityBinding::Subject { .. }))))
+    }
+
+    /// Whether the run steps for `session`.
+    pub(super) fn steps_for(&self, session: &SessionKey) -> bool {
+        self.viewer.as_ref() == Some(session)
+    }
+
+    /// Whether a session bound as `now` is the identity the run holds for the session it steps for.
+    pub(super) fn is_identity_of(&self, now: Option<IdentityBinding>) -> bool {
+        fn subject(binding: Option<&IdentityBinding>) -> Option<&str> {
+            match binding {
+                Some(IdentityBinding::Subject { subject, .. }) => Some(subject),
+                Some(IdentityBinding::Anonymous) | None => None,
+            }
+        }
+        let held = self.bindings.lock();
+        let own = self.viewer.as_ref().and_then(|viewer| held.first.iter().chain(held.more.iter()).find(|(session, _)| session == viewer));
+        subject(own.and_then(|(_, binding)| binding.as_ref())) == subject(now.as_ref())
     }
 
     /// `key`'s bound locale or theme key for the run: the one it holds, else `live` read now and held from then on.
@@ -401,7 +424,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// A client kernel takes the server's bound identity as its own `@user` (EXEC-IDENTITY-4).
-    pub(super) fn mirror_identity(&self, identity: &FrameIdentity) {
+    pub(crate) fn mirror_identity(&self, identity: &FrameIdentity) {
         let binding = match &identity.user {
             None => IdentityBinding::Anonymous,
             Some(user) => match user.get("id") {
@@ -496,18 +519,14 @@ impl crate::kernel::Turn<'_> {
     /// step's asker holds (the run's fixed binding, else the session's now), anonymous when it holds none.
     pub fn host_viewer(&self, opener: Option<&str>) -> HostViewer {
         let who = self.thread_asker().or_else(|| self.thread_session());
-        let key = table_key(who.as_deref());
-        let binding = key.as_ref().and_then(|key| {
-            let live = || self.kernel().records.identity(key);
-            match self.run_identity() {
-                Some(run) => run.fixed(key, live),
-                None => live(),
-            }
-        });
-        HostViewer {
-            binding: binding.unwrap_or(IdentityBinding::Anonymous),
-            opener_asks: who.is_some() && key == table_key(opener),
-        }
+        self.kernel().asking_viewer(who.as_deref(), self.run_identity().as_deref(), opener)
+    }
+
+    /// Who a mount this turn asks of the guest `opener` opened runs as; `None` when no one asked it, so the guest's
+    /// program acts (EXEC-FIELD-3).
+    pub(in crate::kernel) fn visitor(&self, opener: Option<&str>) -> Option<HostViewer> {
+        let asked = self.thread_asker().is_some() || self.thread_session().is_some() || self.steps_for_host_viewer();
+        asked.then(|| self.host_viewer(opener))
     }
 
     /// Enters a run whose program session steps as `viewer` until the guard drops: the dispatch a hosted guest runs
@@ -810,6 +829,22 @@ fn object_of<const N: usize>(fields: [(&str, Value); N]) -> Value {
 }
 
 impl RuntimeKernel {
+    /// Who `who`, asking in `run`, is to a guest `opener` opened from this kernel.
+    pub(super) fn asking_viewer(&self, who: Option<&str>, run: Option<&RunIdentity>, opener: Option<&str>) -> HostViewer {
+        let key = table_key(who);
+        let binding = key.as_ref().and_then(|key| {
+            let live = || self.records.identity(key);
+            match run {
+                Some(run) => run.fixed(key, live),
+                None => live(),
+            }
+        });
+        HostViewer {
+            binding: binding.unwrap_or(IdentityBinding::Anonymous),
+            opener_asks: who.is_some() && key == table_key(opener),
+        }
+    }
+
     /// The identity a run in `session` starting now is fixed with (EXEC-FIELD-3), held to judge what it answers.
     pub(super) fn run_start_identity(&self, session: Option<&str>) -> Arc<RunIdentity> {
         let viewer = session.map(Arc::from);

@@ -355,7 +355,7 @@ fn getenv_needs_a_grant_and_answers_no_value_when_unset() {
         ..OsGrants::default()
     };
     let set = call(&g, &h, OsOp::Getenv, vec![s("PATH")]).expect("get");
-    assert!(matches!(field(&set, "value"), Value::String(_)));
+    assert_eq!(field(&set, "value").as_str(), std::env::var("PATH").ok().as_deref(), "control: the host program reads its own environment");
     let unset = call(&g, &h, OsOp::Getenv, vec![s("ZZ_NEVER_SET_X")]).expect("get");
     // The table declares `{ value? }`: an unset variable answers no `value` key, never a null a `string` field refuses.
     assert!(unset.as_object().is_some_and(|o| !o.contains_key("value")), "{unset:?}");

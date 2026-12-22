@@ -354,6 +354,7 @@ impl GuestBuild {
             route: self.route,
             mount: self.mount,
             asker_now: self.asker_now,
+            asked: self.asked,
             opener_session: self.opener_session,
             owner: self.owner,
             guests: self.guests,
@@ -412,6 +413,7 @@ impl GuestBuild {
                 if self.env.iter().any(|(_, value)| value.is_some()) {
                     guest.set_os_anchors(orbital_core_base::os_grants::OsAnchors {
                         env: orbital_core_base::os_grants::EnvSnapshot::default().overlaid(&self.env),
+                        tools: self.opener.os_anchors().guest_tools(),
                         ..Default::default()
                     });
                 }
@@ -421,7 +423,7 @@ impl GuestBuild {
                 (guest, Some(source))
             }
         };
-        guest.settings.ends_with_opener.store(true, std::sync::atomic::Ordering::Relaxed);
+        guest.mark_guest();
         guest.set_runs_client_traits(!self.split);
         if self.lolo {
             guest.hold_mail_for_opener();
@@ -478,6 +480,7 @@ impl GuestBoot {
             route,
             mount,
             asker_now,
+            asked,
             opener_session,
             owner,
             guests,
@@ -485,6 +488,7 @@ impl GuestBoot {
             settler,
         } = self;
         let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
+        let viewer = asked.map(|asked| guest.program_turn().fixed_viewer(&asked));
         let arenas = seed_opened_guest(&guest, seed_writer, rows.as_ref(), handed)?;
         let mut seeds = guest.program_turn().boot_mounts(ProtocolSide::Server);
         let RoutedPage {
@@ -492,8 +496,9 @@ impl GuestBoot {
             mounts: routed,
             embedded,
             access,
-        } = routed_mounts(&guest.program_turn(), route.as_deref(), "program/open")?;
+        } = routed_mounts_for(&guest, viewer.as_ref(), route.as_deref(), "program/open")?;
         let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
+        let booted = seeds.len();
         if !split {
             for seed in routed {
                 if !seeds.iter().any(|held| held.r#trait == seed.r#trait) {
@@ -516,7 +521,13 @@ impl GuestBoot {
                 false => (stamp, None),
             }
         };
-        let (later_route, later_seeds) = (resolved.clone(), seeds.clone());
+        let (later_route, mut later_seeds) = (resolved.clone(), seeds.clone());
+        // Only the routed page is the visitor's: the boot pages' seeds are the program's own.
+        let visiting = viewer.clone().filter(|_| resolved.is_some() || seeds.len() > booted);
+        let program_seeds: Vec<MountSeed> = match visiting {
+            Some(_) => later_seeds.drain(..booted).collect(),
+            None => Vec::new(),
+        };
         let opened = OpenedGuest {
             stamp,
             handle,
@@ -542,13 +553,16 @@ impl GuestBoot {
             resolved,
             embedded,
             access,
+            viewer,
         };
         match later {
             Some((mounter, payload)) => Ok(Opened::Mounting {
                 mounter,
                 route: later_route,
                 crumb: None,
+                program_seeds,
                 seeds: later_seeds,
+                viewer: visiting,
                 payload,
                 op: "program/open",
                 then: Box::new(move |outcomes| opened.answer(outcomes)),
@@ -585,6 +599,7 @@ impl OpenedGuest {
             resolved,
             embedded,
             access,
+            viewer,
         } = self;
         let _stamp = stamp;
         if !split {
@@ -617,7 +632,7 @@ impl OpenedGuest {
             &opened_kernel,
             &orbitals,
             &embedded,
-            Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: RanAs::PROGRAM },
+            Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: mounted_as(viewer.as_ref()) },
             AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
         )?;
         if let Value::Object(fields) = &mut answer {
@@ -760,7 +775,9 @@ impl crate::kernel::Turn<'_> {
             .and_then(|own| own.upgrade())
             .ok_or_else(|| failure("program/open: this kernel has ended"))?;
         let hostless = hosting.is_none();
+        let asked = self.visitor(opener_session.as_deref());
         let build = GuestBuild {
+            asked,
             hosting,
             integrations,
             cwd,

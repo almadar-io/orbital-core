@@ -477,6 +477,7 @@ impl crate::kernel::Turn<'_> {
                 Err(refused) => return done(Err(guest_failed(refused))),
             };
             let kernel = embedded.kernel_arc();
+            kernel.mark_guest();
             if let Some(seed) = &draw_seed {
                 kernel.seed_draws(seed);
             }

@@ -329,6 +329,11 @@ impl SessionLives {
                 kernel.live_order.lock().remove(session);
             }
         });
+        self.contain_end_step(session, "run names", || {
+            if let Some(kernel) = self.kernel() {
+                kernel.release_runs(&key);
+            }
+        });
         self.contain_end_step(session, "mounts", || self.mounts.write().release(&key));
         self.contain_end_step(session, "arenas", || {
             if let Some(kernel) = self.kernel() {
@@ -420,6 +425,11 @@ impl SessionLives {
             .map(|kernel| kernel.sessions_with_owner_mail())
             .unwrap_or_default();
         Some(move |session: &str, life: &Life| over(life) && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session) && !mailed.contains(session))
+    }
+
+    /// Whether some stream-less, idle session is waiting out its expiry: read without the clock.
+    pub(super) fn names_expiry(&self) -> bool {
+        self.unconnected_expiry_ms.read().is_some() && self.lives.lock().values().any(|life| !life.opened && !life.dropped && life.active == 0)
     }
 
     /// How many milliseconds until the first stream-less session's declared expiry passes; `None` with no expiry declared
@@ -520,7 +530,7 @@ impl SessionLives {
     /// session and for one this kernel never set up (G-CROSS-706), and makes nothing for it.
     fn admit(&self, client: &str, mounting: bool) -> Result<std::collections::BTreeSet<String>, SessionEnded> {
         let mut lives = self.lives.lock();
-        if !mounting && self.end_asked(client) {
+        if self.scratch_dropped(client) || (!mounting && self.end_asked(client)) {
             return Err(SessionEnded::ended(client));
         }
         let restored = if self.ended.read().contains_key(client) {
@@ -637,7 +647,7 @@ impl RuntimeKernel {
     /// declares it; `None`, the default, never frees such a session.
     pub fn set_unconnected_session_expiry(&self, expiry: Option<std::time::Duration>) {
         *self.session_lives.unconnected_expiry_ms.write() = expiry.map(|expiry| i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX));
-        self.session_lives.free_quiet();
+        self.free_quiet_sessions();
     }
 
     /// How long an ended session's mark is kept (K4, G-ORBITAL-CORE-081): the longest a client may be away and still
@@ -650,7 +660,9 @@ impl RuntimeKernel {
     /// Free every quiet session whose streams have dropped or whose unconnected expiry passed: a host calls it when
     /// work it reported pending ends, and on each tick pass.
     pub fn free_quiet_sessions(&self) {
+        let _call = self.host_drain();
         self.session_lives.free_quiet();
+        self.settle_host_work();
     }
 
     /// Whether this kernel's host reports a finite ask in flight ([`SessionPending::work_in_flight`]).
@@ -670,7 +682,12 @@ impl RuntimeKernel {
 
     /// Ask for `session`'s end (EXEC-DIST-9); `false` when it ended here, its host no longer serving the kernel.
     pub(super) fn request_session_end(&self, session: &str) -> bool {
-        self.session_lives.request_end(session)
+        let _call = self.host_drain();
+        let posted = self.session_lives.request_end(session);
+        if posted {
+            self.settle_host_work();
+        }
+        posted
     }
 
     /// Ask for `session`'s end and hand `then` whether it has run, holding no thread and draining nothing: a message to
@@ -1257,17 +1274,20 @@ mod tests {
         kernel.session_lives.lives.lock().get_mut("ana").expect("the stream's lifetime").dropped = true;
         assert!(kernel.session_lives.quiet_now().is_some(), "control: a dropped lifetime is judged");
         drop(stream);
+        kernel.settle_host_work();
         assert!(kernel.session_ended("ana"));
     }
 
-    /// Control: with no owners served, the stream's end frees its quiet session at once.
+    /// Control: with no owners served, the stream's end frees its quiet session at the host's next drain.
     #[test]
     fn control_a_quiet_session_with_no_owners_is_freed_when_its_stream_drops() {
         let kernel = program();
         let stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         drop(stream);
+        kernel.settle_host_work();
         assert!(kernel.session_ended("ana"));
+        assert!(tombstone(&kernel, "ana").is_some(), "the drain ran the end");
     }
 
     #[test]
@@ -1283,6 +1303,42 @@ mod tests {
     #[test]
     fn control_an_idle_kernel_owes_no_work() {
         assert!(!program().work_owed());
+    }
+
+    fn told(kernel: &RuntimeKernel) -> Arc<std::sync::atomic::AtomicUsize> {
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let into = Arc::clone(&wakes);
+        kernel.on_landed(Arc::new(move || {
+            into.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        wakes
+    }
+
+    // EXEC-CONC-3: a stream dropped on another thread runs no turn there; its host is told and runs the end.
+    #[test]
+    fn a_stream_dropped_off_the_host_thread_ends_nothing_until_the_host_drains() {
+        let kernel = program();
+        let stream = kernel.open_session_stream("ana");
+        ask_in(&kernel, "ana");
+        let wakes = told(&kernel);
+        std::thread::spawn(move || drop(stream)).join().expect("the drop returns");
+        // An asked-for end already refuses the session, so `session_ended` holds before it runs: the mark shows it ran.
+        assert!(tombstone(&kernel, "ana").is_none(), "the end ran on the dropping thread");
+        assert!(kernel.session_lives.end_asked("ana"), "control: the end is asked for and still to run");
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) > 0, "the host was not told");
+        kernel.settle_host_work();
+        assert!(tombstone(&kernel, "ana").is_some(), "the host's drain ran the end");
+        assert!(!kernel.session_lives.end_asked("ana"));
+    }
+
+    #[test]
+    fn control_a_host_door_that_posts_and_drains_wakes_nobody() {
+        let kernel = program();
+        ask_in(&kernel, "ana");
+        let wakes = told(&kernel);
+        kernel.free_session("ana");
+        assert!(kernel.session_ended("ana"));
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// An ended session leaves no push-order entry behind (EXEC-DIST-9).
@@ -1303,6 +1359,7 @@ mod tests {
         kernel.live_release(push("ben"));
         assert_eq!(kernel.live_order.lock().len(), 2, "control: each session has an entry while it lives");
         drop(stream);
+        kernel.settle_host_work();
         assert!(kernel.session_ended("ana"));
         assert!(!kernel.live_order.lock().contains_key("ana"));
         assert!(kernel.live_order.lock().contains_key("ben"), "control: another session keeps its entry");
@@ -1317,8 +1374,9 @@ mod tests {
         ask_in(&kernel, "ana");
         assert_eq!(kernel.armed_rows(), 1, "the session armed its row");
         drop(stream);
+        kernel.settle_host_work();
         assert!(kernel.session_ended("ana"));
-        assert_eq!(kernel.armed_rows(), 0, "the freed session's deadline row is still armed");
+        assert_eq!(kernel.armed_rows(), 0,"the freed session's deadline row is still armed");
         assert_eq!(kernel.next_deadline_ms(), None);
     }
 
@@ -1665,6 +1723,7 @@ mod tests {
         let stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
         drop(stream);
+        kernel.settle_host_work();
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
     }
 }

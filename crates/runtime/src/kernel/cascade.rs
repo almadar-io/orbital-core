@@ -255,18 +255,6 @@ impl RuntimeKernel {
         *payload = Some(Value::object(redacted));
     }
 
-    /// [`Self::redact_sealed_payload`] for the events of a dispatch stream.
-    pub fn redact_stream_items(&self, items: &mut [crate::effects::live_push::StreamItem]) {
-        for item in items {
-            let crate::effects::live_push::StreamItemPayload::Event(emitted) = &mut item.payload else {
-                continue;
-            };
-            if let Some(trait_name) = emitted.source.as_ref().and_then(|source| source.r#trait.clone()) {
-                self.redact_sealed_payload(&trait_name, &emitted.event, &mut emitted.payload);
-            }
-        }
-    }
-
     /// Complete the source of each event `response` carries with the emitter's identity: orbital, the ids
     /// the schema carries, and the id of the emit contract. A client matches a `listens` source on these.
     pub fn stamp_emitted_sources(&self, response: &mut EventResponse) {

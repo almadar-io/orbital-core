@@ -34,6 +34,29 @@ impl Drop for StartClaim {
     }
 }
 
+/// A host call in progress on this thread ([`RuntimeKernel::host_drain`]). The rule: when the last call leaves a
+/// calling-thread queue, runnable work is either told to the host's hook or, with no hook, has been run by that call.
+/// No door returns the next wake, so a hook is also told when the call leaves with an earlier one.
+#[must_use = "the call is in progress only while this is held"]
+pub(crate) struct HostDrain<'k> {
+    kernel: &'k RuntimeKernel,
+    watch: Option<super::super::deadlines::WakeWatch>,
+    runner: Option<Arc<dyn OwnerRunner>>,
+    /// The registration is the entering thread's.
+    _thread: core::marker::PhantomData<*const ()>,
+}
+
+impl Drop for HostDrain<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.runner.as_ref().and_then(|runner| runner.here_queue()) {
+            if queue.watches_wake() && self.watch.as_ref().is_some_and(|was| self.kernel.wake_earlier_than(was)) {
+                queue.owe_host();
+            }
+            queue.end_call();
+        }
+    }
+}
+
 /// How a host start found its process.
 pub enum HostSlot {
     /// The process was busy: the start's work is posted behind what holds it.
@@ -48,11 +71,7 @@ impl RuntimeKernel {
     /// mailbox (EXEC-STORE-4), behind the pass that asked.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn mail_completion(&self, owner: ProcessId, run: OwnerCompletion) {
-        let pool = self.owner_pool();
-        pool.mail(owner, OwnerMessage::Completion(run));
-        if !pool.threads() {
-            let _ = pool.with_here_queue(|queue| queue.settle());
-        }
+        self.owner_pool().mail(owner, OwnerMessage::Completion(run));
     }
 
     /// Run the first pass of a store ask's driver as the first message of the ask's frame mailbox (EXEC-STORE-4), so every
@@ -67,12 +86,7 @@ impl RuntimeKernel {
     /// Send `session`'s end to its scheduler's mailbox (EXEC-DIST-9), past the bound: an end is never refused. `false`
     /// once the host that served the kernel stopped: it ends where it is.
     pub(crate) fn send_end_session(&self, session: &str) -> bool {
-        let sent = self.mail_end_session(session, None);
-        if sent {
-            // Inside a turn this runs nothing: the drain the turn is in takes the end.
-            self.settle_host_work();
-        }
-        sent
+        self.mail_end_session(session, None)
     }
 
     /// Send `session`'s end without waiting or draining for it: the slot says when it has run. `None` once the host that
@@ -184,6 +198,17 @@ impl RuntimeKernel {
         Ok(HostSlot::Posted)
     }
 
+    /// Register the host call this thread is in, held from before it posts until it has drained.
+    pub(crate) fn host_drain(&self) -> HostDrain<'_> {
+        let runner = self.owner_pool().runner();
+        let mut watch = None;
+        if let Some(queue) = runner.as_ref().and_then(|runner| runner.here_queue()) {
+            queue.enter();
+            watch = queue.watches_wake().then(|| self.wake_watch());
+        }
+        HostDrain { kernel: self, watch, runner, _thread: core::marker::PhantomData }
+    }
+
     /// Run the host work that is runnable now on this thread, when no scheduler thread serves this kernel's mailboxes. It
     /// waits for no ask's answer: a caller that owns a reply waits on that reply.
     pub fn settle_host_work(&self) {
@@ -191,6 +216,22 @@ impl RuntimeKernel {
         if !pool.threads() {
             let _ = pool.with_here_queue(|queue| queue.settle());
         }
+    }
+
+    /// Call `told` whenever work becomes runnable on a calling-thread kernel that no draining thread will run, so the host
+    /// drains. It is called on whatever thread queued the work, inside another queue's turn too: it only wakes the host.
+    pub(crate) fn on_landed(&self, told: Arc<dyn Fn() + Send + Sync>) {
+        let pool = self.owner_pool();
+        let _ = pool.with_here_queue(|queue| queue.on_landed(pool.id(), told));
+    }
+
+    /// Something waits for the host to take that no host call has told it of ([`Self::on_landed`]'s wake carries it).
+    pub(crate) fn owe_host(&self) {
+        let _ = self.owner_pool().with_here_queue(|queue| queue.owe_host());
+    }
+
+    pub(crate) fn host_told(&self) {
+        let _ = self.owner_pool().with_here_queue(|queue| queue.host_told());
     }
 }
 
@@ -434,5 +475,100 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         self.kernel().self_ref.read().clone()?.upgrade()
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::Receiver;
+
+    fn served() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let program = serde_json::json!({ "name": "door", "typeContractVersion": 1, "orbitals": [{
+            "name": "Door",
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Pulse", "linkedEntity": "Beat",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }] });
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+        kernel.serve_here();
+        kernel
+    }
+
+    fn told(kernel: &RuntimeKernel) -> Arc<AtomicUsize> {
+        let tells = Arc::new(AtomicUsize::new(0));
+        let into = Arc::clone(&tells);
+        kernel.on_landed(Arc::new(move || {
+            into.fetch_add(1, Ordering::SeqCst);
+        }));
+        tells
+    }
+
+    fn enqueue(kernel: &RuntimeKernel) -> Receiver<()> {
+        let (ran, done) = std::sync::mpsc::channel();
+        kernel.post_host_run(None, false, Box::new(move |_| {
+            let _ = ran.send(());
+        }));
+        done
+    }
+
+    #[test]
+    fn a_door_that_enqueues_after_its_last_settle_leaves_nothing_runnable_untold() {
+        let kernel = served();
+        let tells = told(&kernel);
+        let door = kernel.host_drain();
+        kernel.settle_host_work();
+        let done = enqueue(&kernel);
+        assert_eq!(tells.load(Ordering::SeqCst), 0);
+        drop(door);
+        assert_eq!(tells.load(Ordering::SeqCst), 1);
+        assert!(done.try_recv().is_err(), "a hooked host drains, not the leaving door");
+    }
+
+    #[test]
+    fn a_hookless_hosts_door_drains_what_it_enqueued_before_it_returns() {
+        let kernel = served();
+        let door = kernel.host_drain();
+        kernel.settle_host_work();
+        let own = enqueue(&kernel);
+        assert!(own.try_recv().is_err(), "a send only enqueues");
+        drop(door);
+        assert_eq!(own.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn control_a_door_that_enqueued_nothing_tells_nobody() {
+        let kernel = served();
+        let tells = told(&kernel);
+        drop(kernel.host_drain());
+        assert_eq!(tells.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_earlier_wake_armed_off_the_host_thread_tells_the_host() {
+        let kernel = served();
+        let tells = told(&kernel);
+        let at = kernel.clock_now() + 60_000.0;
+        kernel.arm_event(None, "first", "Pulse", "GO", at).unwrap();
+        assert_eq!(tells.load(Ordering::SeqCst), 1);
+    }
+
+    // No door returns the next wake, so one armed inside a host call is told as the call leaves.
+    #[test]
+    fn control_a_wake_armed_in_a_host_call_is_told_once_at_its_end_and_a_later_one_not_at_all() {
+        let kernel = served();
+        let tells = told(&kernel);
+        let now = kernel.clock_now();
+        {
+            let _door = kernel.host_drain();
+            kernel.arm_event(None, "first", "Pulse", "GO", now + 60_000.0).unwrap();
+            assert_eq!(tells.load(Ordering::SeqCst), 0, "nothing is told while the call is in progress");
+        }
+        assert_eq!(tells.load(Ordering::SeqCst), 1);
+        kernel.arm_event(None, "later", "Pulse", "GO", now + 120_000.0).unwrap();
+        assert_eq!(tells.load(Ordering::SeqCst), 1, "a later instant moves no wake earlier");
     }
 }

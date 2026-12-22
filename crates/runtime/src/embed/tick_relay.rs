@@ -10,10 +10,10 @@ pub const DEFAULT_TICK_RELAY_INTERVAL_MS: u64 = 50;
 
 type Key = (Option<String>, String, String);
 
-pub(super) struct TickRelay {
+pub(crate) struct TickRelay {
     interval_ms: u64,
     pending: Vec<(Key, LiveBroadcastItem)>,
-    /// The monotonic instant the open window closes.
+    /// The monotonic instant the open window closes; unset until the clock is first asked about queued items.
     due_at_ms: Option<u64>,
 }
 
@@ -28,35 +28,42 @@ impl Default for TickRelay {
 }
 
 impl TickRelay {
-    pub(super) fn set_interval(&mut self, interval_ms: u64) {
+    /// The length of a window that items wait for and no ask has opened.
+    pub(crate) fn unasked_window_ms(&self) -> Option<u64> {
+        (!self.pending.is_empty() && self.due_at_ms.is_none()).then_some(self.interval_ms)
+    }
+
+    pub(crate) fn set_interval(&mut self, interval_ms: u64) {
         self.interval_ms = interval_ms;
     }
 
-    /// Queue `item` of `orbital` at monotonic `now_ms`. The first item opens a window that closes one interval later;
-    /// items queued while it is open join it.
-    pub(super) fn queue(&mut self, orbital: &str, item: LiveBroadcastItem, now_ms: u64) {
+    /// Queue `item` of `orbital`. Items queued while a window is open join it.
+    pub(crate) fn queue(&mut self, orbital: &str, item: LiveBroadcastItem) {
         let key = (
             item.origin_client_id.clone(),
             orbital.to_string(),
             item.event.clone(),
         );
-        if self.pending.is_empty() {
-            self.due_at_ms = Some(now_ms + self.interval_ms);
-        }
         match self.pending.iter_mut().find(|(held, _)| *held == key) {
             Some((_, slot)) => *slot = item,
             None => self.pending.push((key, item)),
         }
     }
 
-    /// How long after monotonic `now_ms` the open window closes; `None` with no window open.
-    pub(super) fn due_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.due_at_ms.map(|due| due.saturating_sub(now_ms))
+    /// How long after monotonic `now_ms` the window closes; `None` with nothing queued. The first ask after the
+    /// first queued item opens the window, one interval long.
+    pub(crate) fn due_in_ms(&mut self, now_ms: u64) -> Option<u64> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let due = *self.due_at_ms.get_or_insert(now_ms + self.interval_ms);
+        Some(due.saturating_sub(now_ms))
     }
 
     /// The window's items at monotonic `now_ms` once it has closed, in the order each key first arrived; nothing
     /// before then.
-    pub(super) fn flush_due(&mut self, now_ms: u64) -> Vec<LiveBroadcastItem> {
+    pub(crate) fn flush_due(&mut self, now_ms: u64) -> Vec<LiveBroadcastItem> {
+        self.due_in_ms(now_ms);
         match self.due_at_ms {
             Some(due) if due <= now_ms => self.flush(),
             _ => Vec::new(),
@@ -87,6 +94,7 @@ mod tests {
             origin_client_id: client.map(str::to_string),
             target: LiveTarget::Peers,
             dispatch: None,
+            ran_as_ref: None,
         }
     }
 
@@ -94,10 +102,10 @@ mod tests {
     #[test]
     fn newest_per_key_wins_and_the_first_item_opens_the_window() {
         let mut relay = TickRelay::default();
-        relay.queue("World", tick(Some("a"), "MOVED", 1.0), 100);
+        relay.queue("World", tick(Some("a"), "MOVED", 1.0));
         assert_eq!(relay.due_in_ms(100), Some(50));
-        relay.queue("World", tick(Some("a"), "MOVED", 2.0), 120);
-        relay.queue("World", tick(Some("b"), "MOVED", 9.0), 130);
+        relay.queue("World", tick(Some("a"), "MOVED", 2.0));
+        relay.queue("World", tick(Some("b"), "MOVED", 9.0));
         assert_eq!(relay.due_in_ms(130), Some(20), "a joining item keeps the window's close");
         assert!(relay.flush_due(149).is_empty(), "nothing before the window closes");
         let items = relay.flush_due(150);
@@ -113,10 +121,11 @@ mod tests {
         assert_eq!(relay.due_in_ms(0), None, "no window open, no wake");
         assert!(relay.flush_due(1_000).is_empty());
         relay.set_interval(80);
-        relay.queue("World", tick(None, "MOVED", 1.0), 0);
+        relay.queue("World", tick(None, "MOVED", 1.0));
+        assert_eq!(relay.due_in_ms(0), Some(80));
         assert_eq!(relay.flush_due(80).len(), 1);
         assert_eq!(relay.due_in_ms(80), None, "a flushed window is closed");
-        relay.queue("World", tick(None, "MOVED", 3.0), 200);
+        relay.queue("World", tick(None, "MOVED", 3.0));
         assert_eq!(relay.due_in_ms(200), Some(80));
         assert!(relay.flush_due(280)[0].origin_client_id.is_none());
     }
@@ -124,9 +133,10 @@ mod tests {
     #[test]
     fn different_events_and_orbitals_are_different_keys() {
         let mut relay = TickRelay::default();
-        relay.queue("World", tick(Some("a"), "MOVED", 1.0), 0);
-        relay.queue("World", tick(Some("a"), "TURNED", 1.0), 0);
-        relay.queue("Other", tick(Some("a"), "MOVED", 1.0), 0);
+        relay.queue("World", tick(Some("a"), "MOVED", 1.0));
+        relay.queue("World", tick(Some("a"), "TURNED", 1.0));
+        relay.queue("Other", tick(Some("a"), "MOVED", 1.0));
+        assert_eq!(relay.due_in_ms(0), Some(50));
         assert_eq!(relay.flush_due(50).len(), 3);
     }
 }

@@ -71,6 +71,10 @@ pub(super) struct StepKernel {
     asking: Option<crate::resumable::IoPort>,
     /// The mailbox message the step runs in.
     mailbox: Option<StepMailbox>,
+    /// Who the asking step begins or addresses a leg as.
+    asker: Option<Arc<str>>,
+    /// The asking step's run: who it steps as.
+    run: Option<Arc<super::identity_session::RunIdentity>>,
 }
 
 /// The message a step runs in: the record itself for a read that ends with its message, or the pool and process it names
@@ -673,15 +677,15 @@ impl StepKernel {
         if stepping_self && !committing {
             return Err(format!("{op}: a step of \"self\" always commits; step it with kernel/commit"));
         }
-        let (step_kernel, step_host, embedded): (Arc<RuntimeKernel>, Option<Arc<dyn super::guest_hosting::GuestHost>>, _) = if stepping_self {
-            (self.proc_kernel_of(op, Some("self"))?, None, Default::default())
+        let (step_kernel, step_host, embedded, plain_legs, opener_session): (Arc<RuntimeKernel>, Option<Arc<dyn super::guest_hosting::GuestHost>>, _, _, _) = if stepping_self {
+            (self.proc_kernel_of(op, Some("self"))?, None, Default::default(), Default::default(), None)
         } else {
             let session = self
                 .guests
                 .upgrade()
                 .and_then(|open| open.read().get(handle).cloned())
                 .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle))?;
-            (Arc::clone(&session.kernel), session.host.clone(), session.embedded_traits())
+            (Arc::clone(&session.kernel), session.host.clone(), session.embedded_traits(), session.plain_legs.clone(), session.opener_session.clone())
         };
         use orbital_core_base::operator_options::{KernelSubmitCommit, KernelStepRequest, OptionError};
         let read = if committing {
@@ -718,6 +722,12 @@ impl StepKernel {
             None => None,
             Some(run) if leg.is_some() => Some(run.clone()),
             Some(_) => return Err(format!("{op}: a held completion's `run` is stepped inside the leg settle handed it to; name `leg`")),
+        };
+        // A plain leg steps as who the kernel fixed when it began, for its beginner only; a held completion's step
+        // carries the run that asked (EXEC-FIELD-3).
+        let leg_viewer = match &leg {
+            Some(leg) => plain_legs.admit(leg, self.asker.as_deref()).map_err(|refused| format!("{op}: {refused}"))?.filter(|_| held_run.is_none()),
+            None => None,
         };
         // EXEC-DIST-9: the step runs in that client session, as a guest dispatch naming it does (G-ORBITAL-CORE-266).
         let session = match &request.session {
@@ -834,6 +844,21 @@ impl StepKernel {
         }
         let kernel = step_kernel;
         let host = step_host;
+        // A visitor's step on a guest, outside a leg and naming none of its sessions, is that viewer's, fixed here
+        // (EXEC-FIELD-3); only a step no one asked for is the guest program's.
+        let visiting = leg.is_none() && session.is_none() && (self.asker.is_some() || self.run.as_ref().is_some_and(|run| run.for_host_viewer()));
+        let visitor = if visiting {
+            let asked = self.proc_kernel_of(op, None)?.asking_viewer(self.asker.as_deref(), self.run.as_deref(), opener_session.as_deref());
+            Some(kernel.program_turn().fixed_viewer(&asked))
+        } else {
+            None
+        };
+        let step_asker = match (leg_viewer, &visitor) {
+            (Some(viewer), _) => super::guest_hosting::StepAsker::Viewer(viewer),
+            (None, Some(viewer)) => super::guest_hosting::StepAsker::Viewer(viewer.clone()),
+            (None, None) if leg.is_some() => super::guest_hosting::StepAsker::Leg,
+            (None, None) => super::guest_hosting::StepAsker::Program,
+        };
         let in_leg_host = host.clone();
         let held = held_run.clone();
         let run = move |done: StepDone| {
@@ -914,6 +939,7 @@ impl StepKernel {
                 // EXEC-DIST-9: a step in a client session is that session's message.
                 let start: crate::kernel::dispatch_run::OwnStart = Box::new(move |turn: &crate::kernel::Turn<'_>| {
                     let mut run_out = None;
+                    let _as_viewer = visitor.as_ref().map(|viewer| turn.enter_host_viewer(viewer));
                     let answered = settled(step(turn, None, Some(&mut run_out)));
                     match run_out {
                         Some((run, tail)) => OwnNext::Run(run, Box::new(move |turn: &crate::kernel::Turn<'_>, ran| OwnNext::Done(tail(turn, ran).map_err(submit_failure)))),
@@ -1007,6 +1033,7 @@ impl StepKernel {
                 leg: leg.as_deref(),
                 held: held.as_deref(),
                 frame: Some(frame),
+                asker: step_asker,
                 done: ended,
             });
         };
@@ -1786,7 +1813,7 @@ impl crate::kernel::Turn<'_> {
         // EXEC-FIELD-4: the step is this kernel's, so whether it is the program acting and who it steps as are this
         // kernel's own, never those of the run that asked for it on this thread.
         let program = match input.tick {
-            Some(_) => self.thread_session().is_none(),
+            Some(_) => self.thread_session().is_none() && !self.steps_for_host_viewer(),
             None => {
                 let (acting, continues) = self.program_session_step(input.trait_name);
                 acting || continues
@@ -2245,7 +2272,7 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
 impl crate::kernel::Turn<'_> {
     /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
     pub(super) fn step_kernel(&self) -> StepKernel {
-        StepKernel { state: Arc::clone(&self.kernel().introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message) }
+        StepKernel { state: Arc::clone(&self.kernel().introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message), asker: self.leg_asker(), run: self.run_identity() }
     }
 
     /// [`Self::step_kernel`] as a step's `kernel/*` operators read it: it asks through the step's own port.
@@ -2872,6 +2899,22 @@ mod tests {
         assert_eq!(missing, Err("kernel/index: no open guest 'no-such' (it was never opened or is closed)".to_string()));
     }
 
+    /// The host of a calling-thread kernel: drain, then sleep on the kernel's bell until the answer arrives.
+    fn drained<T>(kernel: &RuntimeKernel, rx: &std::sync::mpsc::Receiver<T>) -> T {
+        let bell = kernel.host_wake();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let seen = bell.generation();
+            kernel.settle_host_work();
+            if let Ok(answer) = rx.try_recv() {
+                return answer;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "the posted write ran");
+            bell.sleep(seen, Some(left));
+        }
+    }
+
     #[test]
     fn a_submit_advance_posted_from_an_io_thread_is_run() {
         let kernel = kernel();
@@ -2890,7 +2933,7 @@ mod tests {
                 let _ = tx.send((answer, resume));
             }));
         });
-        let (answer, resume) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the posted write ran");
+        let (answer, resume) = drained(&kernel, &rx);
         let turn = kernel.program_turn();
         let OwnNext::Done(Ok(done)) = resume(&turn, answer) else {
             panic!("the list ends once the guest's write has answered");
@@ -2914,14 +2957,16 @@ mod tests {
         let OwnNext::Wait(work, resume) = (SubmitChain { rest, answers: Vec::new() }).next(&turn) else {
             panic!("a guest's write is a later ask of the asker's turn");
         };
+        drop(turn);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             work.start(Box::new(move |answer| {
                 let _ = tx.send(answer);
             }))
         });
-        let answer = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the posted write ran");
+        let answer = drained(&kernel, &rx);
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "the guest's answer ran the asker's command");
+        let turn = kernel.program_turn();
         let OwnNext::Done(Ok(done)) = resume(&turn, answer) else {
             panic!("the list ends once the guest's write has answered");
         };
@@ -3046,7 +3091,7 @@ mod tests {
         fn register(&self, _: orbital_core_base::schema::types::OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, done: crate::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, _: Option<&crate::kernel::HostViewer>, done: crate::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: crate::kernel::guest_hosting::GuestDispatch<'_>) {

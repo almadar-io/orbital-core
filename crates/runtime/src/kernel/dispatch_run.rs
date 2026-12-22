@@ -299,6 +299,15 @@ impl DispatchRun {
         self.context.session()
     }
 
+    pub(crate) fn locale(&self) -> Option<&str> {
+        self.locale.as_deref()
+    }
+
+    /// [`crate::kernel::Turn::run_viewer`] of a run no thread is stepping.
+    pub(crate) fn run_viewer(&self) -> crate::kernel::RunViewer {
+        crate::kernel::RunViewer::of(self.context.asked_identity())
+    }
+
     /// The reply slot of the call to another owner the run's seed in flight is parked on (P5-4).
     pub(crate) fn parked_owner_call(&self) -> Option<&Arc<super::owners::CalledSlot>> {
         match &self.seed.as_ref()?.stage {

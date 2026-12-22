@@ -698,7 +698,10 @@ fn drive_chained(away: Away, viewer: &str) -> Chained {
     }
     match away {
         Away::Never => std::mem::forget(stream),
-        Away::StreamDropsMidway => drop(stream),
+        Away::StreamDropsMidway => {
+            drop(stream);
+            kernel.settle_host_work();
+        }
         Away::Freed => {
             std::mem::forget(stream);
             kernel.free_session(viewer);
