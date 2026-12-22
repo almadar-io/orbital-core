@@ -6,8 +6,26 @@ use super::*;
 /// `@derived` recompute reads these before the store, so the pushed path sees the run's own earlier writes.
 pub(super) type RunRows = HashMap<(String, String), Option<Value>>;
 
-/// Why a write has no plan: the message, and the code a failed persist carries (`None` for a plain failure).
-pub(super) type Refusal = (String, Option<ServerEffectCode>);
+/// How a failed persist is reported: a server code, the `unevaluated` mark of a rule that could not be judged, or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefusedAs {
+    Code(ServerEffectCode),
+    Unevaluated,
+    Plain,
+}
+
+impl RefusedAs {
+    pub(super) fn of(result: &EffectResult) -> Self {
+        match result.code {
+            Some(code) => Self::Code(code),
+            None if result.unevaluated => Self::Unevaluated,
+            None => Self::Plain,
+        }
+    }
+}
+
+/// Why a write has no plan.
+pub(super) type Refusal = (String, RefusedAs);
 
 /// One evaluated persist, ready to be sent to the store as a conditional write.
 pub(super) struct PreparedWrite {

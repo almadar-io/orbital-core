@@ -629,21 +629,27 @@ fn guest_refusal(
     }
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) struct SessionAsk<'a> {
+    pub(crate) targets: &'a [String],
+    pub(crate) event: &'a str,
+    pub(crate) payload: &'a Value,
+    pub(crate) row: Option<&'a str>,
+    pub(crate) leg: Option<&'a Value>,
+    pub(crate) reply: Option<&'a crate::resumable::GuestReply>,
+}
+
 /// Run `event` with `payload` to each of `targets` in the guest `session`, its asks answered in `scope`, and answer
 /// `done` with what it moved, painted and emitted: the host side of a guest dispatch. No thread waits on it.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) fn run_session_later(
     session: &GuestSession,
-    targets: &[String],
-    event: &str,
-    payload: &Value,
-    row: Option<&str>,
-    leg: Option<&Value>,
-    reply: Option<&crate::resumable::GuestReply>,
+    ask: SessionAsk<'_>,
     asked: &crate::kernel::Answering,
     scope: Arc<dyn AskScope>,
     done: super::guest_hosting::GuestLegDone,
 ) {
+    let SessionAsk { targets, event, payload, row, leg, reply } = ask;
     // Run off the asking turn, the guest's work logs under its own tags.
     let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
     // A guest over its own rows resolves its grants against this process, placed by a message of the guest's own.
@@ -733,7 +739,7 @@ impl HostedDispatch {
 fn moved_answer(session: &GuestSession, outcomes: &[(String, ProcessEventResult)], seed_trait: &str, event: &str) -> Result<Value, AgentPortFailure> {
     let embedded = session.route.read().embedded.clone();
     let orbitals = painter_orbitals(&session.kernel, outcomes);
-    guest_answer(&session.kernel, &orbitals, None, None, &embedded, outcomes, seed_trait, event, None, &[])
+    guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes, seed_trait, event }, AnswerContext::default())
 }
 
 fn guest_failed(refused: AgentPortFailure) -> crate::effects::executor::SubstrateFailure {
@@ -906,7 +912,7 @@ fn client_dispatch_answer(
     let kernel = embedded.kernel();
     let orbitals = painter_orbitals(kernel, &ran);
     let embeds = step.route.read().embedded.clone();
-    let mut answer = guest_answer(kernel, &orbitals, None, None, &embeds, &ran, &step.trait_name, &step.event, None, &[])?;
+    let mut answer = guest_answer(kernel, &orbitals, &embeds, Stepped { outcomes: &ran, seed_trait: &step.trait_name, event: &step.event }, AnswerContext::default())?;
     if let Value::Object(fields) = &mut answer {
         fields.insert("seedRow".into(), step.seed_row);
     }
@@ -930,6 +936,15 @@ fn client_answer(embedded: &crate::embed::EmbeddedKernel, (mut answer, legs, awa
 enum GuestTargets {
     Named(Vec<String>),
     Handling,
+}
+
+/// What one dispatch into a guest delivers, and to whom.
+struct GuestDelivery<'a> {
+    targets: GuestTargets,
+    event: &'a str,
+    payload: Value,
+    row: Option<String>,
+    leg: Option<Value>,
 }
 
 /// The host answer a guest dispatch runs under, and the scope that answers its asks.
@@ -996,8 +1011,8 @@ impl GuestRun {
             },
         };
         self.seed_trait = targets.first().cloned().unwrap_or_default();
-        if let (GuestAsk::Request { route, crumb, mount }, Some(client)) = (&self.ask, self.viewer.as_deref()) {
-            match guest_event_request(client, &targets, &self.event, &self.payload, self.row.as_deref(), route.clone(), crumb.clone(), mount.clone()) {
+        if let (GuestAsk::Request(page), Some(client)) = (&self.ask, self.viewer.as_deref()) {
+            match guest_event_request(client, &targets, &self.event, &self.payload, self.row.as_deref(), page.clone()) {
                 Ok(mut request) => {
                     request.locale = self.locale.clone();
                     self.request = Some(request);
@@ -1259,7 +1274,7 @@ impl TickPass {
         let embedded = self.session.route.read().embedded.clone();
         let orbitals = painter_orbitals(guest, &self.outcomes);
         let seed_trait = self.outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
-        let mut answer = guest_answer(guest, &orbitals, None, None, &embedded, &self.outcomes, &seed_trait, "", None, &[])?;
+        let mut answer = guest_answer(guest, &orbitals, &embedded, Stepped { outcomes: &self.outcomes, seed_trait: &seed_trait, event: "" }, AnswerContext::default())?;
         stamp_owners(&mut answer, &guest.outcome_owners_in(&self.outcomes, Some(&self.stepped_in), &self.starts), &self.stepped_in, self.viewer.is_some());
         if let Value::Object(fields) = &mut answer {
             fields.insert("ran".into(), Value::array(self.ran));
@@ -1342,8 +1357,16 @@ fn guest_row(args: &[Value]) -> Result<Option<String>, AgentPortFailure> {
 /// client's `request` (with its `route` and `mount`), run as a host runs one, or the session's `end`.
 enum GuestAsk {
     Dispatch,
-    Request { route: Option<String>, crumb: Option<String>, mount: Option<Vec<MountSeed>> },
+    Request(RequestPage),
     End,
+}
+
+/// The page a client request names.
+#[derive(Clone)]
+struct RequestPage {
+    route: Option<String>,
+    crumb: Option<String>,
+    mount: Option<Vec<MountSeed>>,
 }
 
 /// The `crumb` option of a route mount: the crumb of the navigate that opened the route, as text. Absent: none.
@@ -1359,7 +1382,7 @@ fn guest_ask(options: Option<&Value>, viewer: Option<&str>) -> Result<GuestAsk, 
     let Some(Value::Object(options)) = options else {
         return Ok(GuestAsk::Dispatch);
     };
-    let flag = |name: &str| flag_option(options.get(name), "program/dispatch", name, |m| failure(m)).map(|flag| flag.unwrap_or(false));
+    let flag = |name: &str| flag_option(options.get(name), "program/dispatch", name, failure).map(|flag| flag.unwrap_or(false));
     let (request, end) = (flag("request")?, flag("end")?);
     let route = route_option(options.get("route"), "program/dispatch: a request's")?;
     let mount = match options.get("mount") {
@@ -1388,7 +1411,7 @@ fn guest_ask(options: Option<&Value>, viewer: Option<&str>) -> Result<GuestAsk, 
         (false, false, _) => Ok(GuestAsk::Dispatch),
         (true, true, _) => Err(failure("program/dispatch: a request and a session's end are two calls")),
         (_, _, None) => Err(failure("program/dispatch: `request` and `end` act for a client session: name its `session`")),
-        (true, false, Some(_)) => Ok(GuestAsk::Request { route, crumb, mount }),
+        (true, false, Some(_)) => Ok(GuestAsk::Request(RequestPage { route, crumb, mount })),
         (false, true, Some(_)) => Ok(GuestAsk::End),
     }
 }
@@ -1476,10 +1499,9 @@ fn guest_event_request(
     event: &str,
     payload: &Value,
     row: Option<&str>,
-    route: Option<String>,
-    crumb: Option<String>,
-    mount: Option<Vec<MountSeed>>,
+    page: RequestPage,
 ) -> Result<crate::effects::response::EventRequest, AgentPortFailure> {
+    let RequestPage { route, crumb, mount } = page;
     let target_trait = match (targets, &mount) {
         ([target], None) => Some(target.clone()),
         ([], Some(_)) => None,
@@ -1835,39 +1857,47 @@ pub(super) fn paints_of(
     (rendered, navigations)
 }
 
+/// What ran in a guest: its outcomes, and the seed trait and event they answer.
+struct Stepped<'a> {
+    outcomes: &'a [(String, ProcessEventResult)],
+    seed_trait: &'a str,
+    event: &'a str,
+}
+
+/// What a guest answer says beyond its step; the default says nothing more.
+#[derive(Default)]
+struct AnswerContext<'a> {
+    guest: Option<&'a str>,
+    page: Option<(&'a [String], Option<&'a str>)>,
+    access: Option<&'a super::page_circuit::PageAccessVerdict>,
+    rerenders: &'a [super::Rerender],
+}
+
 /// A guest step's answer, its rows checked against their declarations as a client checks the rows of a served response
 /// (G-ORBITAL-CORE-134): one program, one verdict on both paths.
 fn guest_answer(
     kernel: &RuntimeKernel,
     orbitals: &std::collections::HashMap<String, String>,
-    guest: Option<&str>,
-    page: Option<(&[String], Option<&str>)>,
     embedded: &std::collections::HashSet<String>,
-    outcomes: &[(String, ProcessEventResult)],
-    seed_trait: &str,
-    event: &str,
-    access: Option<&super::page_circuit::PageAccessVerdict>,
-    rerenders: &[super::Rerender],
+    stepped: Stepped<'_>,
+    context: AnswerContext<'_>,
 ) -> Result<Value, AgentPortFailure> {
-    let response = EventResponse::from_process_results(outcomes, seed_trait, event);
+    let response = EventResponse::from_process_results(stepped.outcomes, stepped.seed_trait, stepped.event);
     if let Some(misfit) = kernel.response_rows_misfit(&response) {
         return Err(failure(format!("the guest's step answers a row that does not fit its declaration: {misfit}")));
     }
-    guest_answer_unchecked(kernel, orbitals, guest, page, embedded, outcomes, seed_trait, event, access, rerenders)
+    guest_answer_unchecked(kernel, orbitals, embedded, stepped, context)
 }
 
 fn guest_answer_unchecked(
     kernel: &RuntimeKernel,
     orbitals: &std::collections::HashMap<String, String>,
-    guest: Option<&str>,
-    page: Option<(&[String], Option<&str>)>,
     embedded: &std::collections::HashSet<String>,
-    outcomes: &[(String, ProcessEventResult)],
-    seed_trait: &str,
-    event: &str,
-    access: Option<&super::page_circuit::PageAccessVerdict>,
-    rerenders: &[super::Rerender],
+    stepped: Stepped<'_>,
+    context: AnswerContext<'_>,
 ) -> Result<Value, AgentPortFailure> {
+    let Stepped { outcomes, seed_trait, event } = stepped;
+    let AnswerContext { guest, page, access, rerenders } = context;
     let mut response = EventResponse::from_process_results(outcomes, seed_trait, event);
     kernel.stamp_emitted_sources(&mut response);
     response.fold_rerenders(rerenders);
@@ -2042,14 +2072,9 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
     let mut answer = guest_answer(
         &session.kernel,
         &orbitals,
-        Some(handle),
-        None,
         &embedded,
-        &outcomes,
-        &seed_trait,
-        "",
-        None,
-        &rerenders,
+        Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "" },
+        AnswerContext { guest: Some(handle), rerenders: &rerenders, ..Default::default() },
     )
     .map_err(|refused| refused.error)?;
     if let Value::Object(fields) = &mut answer {
@@ -2234,14 +2259,9 @@ impl Navigation {
             return guest_answer(
                 guest,
                 &std::collections::HashMap::new(),
-                Some(&handle),
-                Some((&[], None)),
                 &embedded,
-                &[],
-                "",
-                "INIT",
-                Some(&access),
-                &[],
+                Stepped { outcomes: &[], seed_trait: "", event: "INIT" },
+                AnswerContext { guest: Some(&handle), page: Some((&[], None)), access: Some(&access), ..Default::default() },
             )
             .map(Opened::Answer);
         }
@@ -2269,14 +2289,9 @@ impl Navigation {
             let mut answer = guest_answer(
                 guest,
                 &orbitals,
-                Some(&handle),
-                Some((&page, resolved.as_deref())),
                 &embedded,
-                &outcomes,
-                &seed_trait,
-                "INIT",
-                Some(&access),
-                &[],
+                Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT" },
+                AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
             )?;
             if let (false, Value::Object(fields)) = (mount, &mut answer) {
                 let unmounted = fresh
@@ -2632,12 +2647,7 @@ impl RuntimeKernel {
                         let step = ClientStep { route, orbital: orbital.clone(), trait_name: trait_name.clone(), event: event.clone(), seed_row };
                         let planning = Arc::clone(&embedded);
                         embedded.kernel_arc().dispatch_with_server_leg_later(
-                            &orbital,
-                            &trait_name,
-                            None,
-                            &event,
-                            payload,
-                            Some(embedded.client_id()),
+                            super::ClientFire { orbital: &orbital, trait_name: &trait_name, entity_id: None, event: &event, payload, client_id: Some(embedded.client_id()) },
                             Box::new(move |dispatch| {
                                 let answered = dispatch
                                     .map_err(|e| failure(format!("program/dispatch: {e}")))
@@ -3177,14 +3187,9 @@ impl OpenedGuest {
         let mut answer = guest_answer(
             &opened_kernel,
             &orbitals,
-            Some(&handle),
-            Some((&page, resolved.as_deref())),
             &embedded,
-            &outcomes,
-            &seed_trait,
-            "INIT",
-            Some(&access),
-            &[],
+            Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT" },
+            AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
         )?;
         if let (Some(client), Value::Object(fields)) = (client, &mut answer) {
             add_client_fields(fields, client, client_islands)?;
@@ -3676,14 +3681,9 @@ impl crate::kernel::Turn<'_> {
                     let mut answer = guest_answer(
                         &kernel,
                         &std::collections::HashMap::new(),
-                        Some(&handle),
-                        Some((&page, resolved.as_deref())),
                         &embeds,
-                        &[],
-                        "",
-                        "INIT",
-                        Some(&access),
-                        &[],
+                        Stepped { outcomes: &[], seed_trait: "", event: "INIT" },
+                        AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
                     )?;
                     if let Value::Object(fields) = &mut answer {
                         let seeds = seeds
@@ -3757,7 +3757,7 @@ impl crate::kernel::Turn<'_> {
         let session = self.guest(handle, "program/navigate")?;
         let rows = options.get("rows").filter(|rows| !matches!(rows, Value::Null)).cloned();
         let remount = matches!(options.get("remount"), Some(Value::Bool(true)));
-        let mount = flag_option(options.get("mount"), "program/navigate", "mount", |m| failure(m))?.unwrap_or(true);
+        let mount = flag_option(options.get("mount"), "program/navigate", "mount", failure)?.unwrap_or(true);
         let crumb = crumb_option(options.get("crumb"), "program/navigate")?;
         let name = guest_handle(handle, "program/navigate")?;
         let hosted = session.host.clone();
@@ -3925,16 +3925,8 @@ impl crate::kernel::Turn<'_> {
                         "program/dispatch: only a program-session step names the session an inbound delivery runs as (not-program-session)",
                     ));
                 }
-                return self.run_in_guest(
-                    &session,
-                    handle,
-                    GuestTargets::Named(Vec::new()),
-                    "",
-                    Value::Null,
-                    None,
-                    Some(Value::object(ask)),
-                    args,
-                );
+                let delivery = GuestDelivery { targets: GuestTargets::Named(Vec::new()), event: "", payload: Value::Null, row: None, leg: Some(Value::object(ask)) };
+                return self.run_in_guest(&session, handle, delivery, args);
             }
         }
         // A `.lolo` leg's begin and finish name the leg or held completion they open or answer, not an address.
@@ -3975,7 +3967,7 @@ impl crate::kernel::Turn<'_> {
             _ => None,
         };
         let row = guest_row(args)?;
-        self.run_in_guest(&session, handle, targets, event, payload, row, leg, args)
+        self.run_in_guest(&session, handle, GuestDelivery { targets, event, payload, row, leg }, args)
     }
 
     /// A plain guest dispatch run by a `.lolo` kernel: `lolo: "begin"` opens it as a leg on the guest's host for the
@@ -4011,7 +4003,7 @@ impl crate::kernel::Turn<'_> {
                 let (outcomes, seed_trait, event) = host.finish_plain(leg).map_err(failure)?;
                 let embedded = session.route.read().embedded.clone();
                 let orbitals = painter_orbitals(&session.kernel, &outcomes);
-                guest_answer(&session.kernel, &orbitals, None, None, &embedded, &outcomes, &seed_trait, &event, None, &[])
+                guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: &event }, AnswerContext::default())
             }
             Some("abandon") => abandon_leg(host.as_ref(), options),
             other => Err(failure(format!("program/dispatch: a plain leg's lolo is \"begin\", \"finish\" or \"abandon\", not {other:?}"))),
@@ -4042,7 +4034,7 @@ impl crate::kernel::Turn<'_> {
         let outcome = match (text("answer"), text("refuse")) {
             (Some(given), None) => answer(given)
                 .map_err(failure)?
-                .refuse_unprovided(|op| crate::resumable::unprovided_message(op)),
+                .refuse_unprovided(crate::resumable::unprovided_message),
             (None, Some(reason)) => RelayedAnswer::Refused {
                 error: reason.to_string(),
                 kind: orbital_core_base::failure::FailureKind::Unavailable.as_str().to_string(),
@@ -4062,20 +4054,15 @@ impl crate::kernel::Turn<'_> {
             return guest_answer(
                 &session.kernel,
                 &std::collections::HashMap::new(),
-                None,
-                None,
                 &session.route.read().embedded.clone(),
-                &[],
-                "",
-                "",
-                None,
-                &[],
+                Stepped { outcomes: &[], seed_trait: "", event: "" },
+                AnswerContext::default(),
             );
         };
         let target = ask.completion.map(|c| c.trait_name).unwrap_or_default();
         let payload = self.kernel().copy_into(session, &payload)?;
         refuse_awaiting_sidecar(&payload)?;
-        self.run_in_guest(session, handle, GuestTargets::Named(vec![target]), &event, payload, row, None, args)
+        self.run_in_guest(session, handle, GuestDelivery { targets: GuestTargets::Named(vec![target]), event: &event, payload, row, leg: None }, args)
     }
 
     /// A leg answered in the asking dispatch is guest work the opener's turn parks on (EXEC-CONC-2), answered once the guest's
@@ -4091,13 +4078,10 @@ impl crate::kernel::Turn<'_> {
         &self,
         session: &GuestSession,
         handle: &Value,
-        targets: GuestTargets,
-        event: &str,
-        payload: Value,
-        row: Option<String>,
-        leg: Option<Value>,
+        delivery: GuestDelivery<'_>,
         args: &[Value],
     ) -> Result<Value, AgentPortFailure> {
+        let GuestDelivery { targets, event, payload, row, leg } = delivery;
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         let carried;
         let session = if session.host.is_some() {
@@ -4128,18 +4112,7 @@ impl crate::kernel::Turn<'_> {
             };
             return self
                 .step_io()
-                .guest(
-                    name.to_string(),
-                    crate::resumable::GuestKernel(Some(session.clone())),
-                    targets,
-                    event.to_string(),
-                    payload,
-                    row,
-                    grants,
-                    leg,
-                    reply,
-                    args.to_vec(),
-                )
+                .guest(crate::resumable::GuestDispatch { guest: name.to_string(), kernel: crate::resumable::GuestKernel(Some(session.clone())), targets, event: event.to_string(), payload, row, grants, leg, reply, call: args.to_vec() })
                 .map(|answer| answer.unwrap_or(Value::Null))
                 .map_err(|refused| AgentPortFailure {
                     error: refused.message,
@@ -4349,10 +4322,10 @@ impl crate::kernel::Turn<'_> {
         if let Some(asked) = credentials {
             answer = self.with_guest_credentials(answer, &session, &asked)?;
         }
-        if flag_option(denials.as_ref(), "program/inputs", "denials", |m| failure(m))? == Some(true) {
+        if flag_option(denials.as_ref(), "program/inputs", "denials", failure)? == Some(true) {
             answer = self.with_guest_denials(answer, &session)?;
         }
-        if flag_option(schedule.as_ref(), "program/inputs", "schedule", |m| failure(m))? == Some(true) {
+        if flag_option(schedule.as_ref(), "program/inputs", "schedule", failure)? == Some(true) {
             answer = with_served_schedule(answer, &session)?;
         }
         Ok(answer)

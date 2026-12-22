@@ -356,6 +356,8 @@ fn defer(
     })
 }
 
+type SecretSource<'s> = &'s dyn Fn(&str, Option<&str>) -> Result<Option<String>, String>;
+
 /// An `os/` ask's host and its arguments with paths anchored and credential segments filled, or the answer that
 /// refuses it.
 fn resolve_ask<'h, 'a>(host: Option<&'h OsHost<'a>>, request: &IoRequest) -> Result<(&'h OsHost<'a>, Vec<Value>), IoAnswer> {
@@ -370,8 +372,7 @@ fn resolve_ask<'h, 'a>(host: Option<&'h OsHost<'a>>, request: &IoRequest) -> Res
         Err(error) => return Err(IoAnswer::Os(Err(error))),
     };
     let held = |name: &str, owner: Option<&str>| host.secrets.ok_or_else(|| "no credential source is configured".to_string())?.secret_of(name, owner);
-    let source: Option<&dyn Fn(&str, Option<&str>) -> Result<Option<String>, String>> =
-        host.secrets.map(|_| &held as &dyn Fn(&str, Option<&str>) -> Result<Option<String>, String>);
+    let source: Option<SecretSource<'_>> = host.secrets.map(|_| &held as SecretSource<'_>);
     match orbital_core_base::os::resolve_credential_segments(*op, &resolved, principal.as_deref(), source) {
         Ok(resolved) => Ok((host, resolved)),
         Err(error) => Err(IoAnswer::Os(Err(error))),

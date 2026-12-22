@@ -379,7 +379,7 @@ impl RuntimeKernel {
             let Some(payload) = emitted.payload.as_ref() else { continue };
             for gate in &calls {
                 let wanted = &gate.wanted;
-                let named = if wanted.events.is_empty() { !inputs.contains(&emitted.event) } else { wanted.events.iter().any(|e| *e == emitted.event) };
+                let named = if wanted.events.is_empty() { !inputs.contains(&emitted.event) } else { wanted.events.contains(&emitted.event) };
                 if !named || payload.get(wanted.field.as_str()) != Some(&wanted.value) {
                     continue;
                 }

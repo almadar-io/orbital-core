@@ -95,7 +95,7 @@ impl RuntimeKernel {
             if !boot {
                 return;
             }
-            for name in page.traits.iter().flatten().filter_map(|t| t.trait_name()) {
+            for name in page.listed_traits() {
                 if !out.iter().any(|n| n == name) {
                     out.push(name.to_string());
                 }

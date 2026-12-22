@@ -738,7 +738,7 @@ impl crate::kernel::Turn<'_> {
         let decl = RuntimeKernel::identity_def(&program)
             .ok_or_else(|| refused("no-identity", "the program declares no [identity] entity"))?;
         let user = if decl.persistence == Some(Persistence::Runtime) {
-            let row = self.kernel().runtime_identity_row(&decl, &subject, verified);
+            let row = self.kernel().runtime_identity_row(decl, &subject, verified);
             Some(subject_user(&subject, Some(&row)))
         } else {
             let io = self.step_io();

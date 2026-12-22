@@ -469,6 +469,16 @@ pub(crate) type ClientDispatchDone = Box<dyn FnOnce(Result<ClientDispatch, Kerne
 /// What a browser kernel's own `$MOUNT` made later answers.
 pub(crate) type AnnounceDone = Box<dyn FnOnce(Result<Option<ClientDispatch>, KernelError>) + Send + 'static>;
 
+/// The event [`RuntimeKernel::dispatch_with_server_leg_later`] dispatches.
+pub(crate) struct ClientFire<'a> {
+    pub(crate) orbital: &'a str,
+    pub(crate) trait_name: &'a str,
+    pub(crate) entity_id: Option<&'a str>,
+    pub(crate) event: &'a str,
+    pub(crate) payload: Value,
+    pub(crate) client_id: Option<&'a str>,
+}
+
 enum ClientCascade {
     /// The host runs the step: the browser posts it and steps nothing.
     HostRuns,
@@ -501,16 +511,8 @@ fn post_step(
 impl RuntimeKernel {
     /// [`crate::kernel::Turn::dispatch_with_server_leg`] as messages of the program's mailbox, answered through `done`
     /// once the last has run: nothing waits in place for any of them.
-    pub(crate) fn dispatch_with_server_leg_later(
-        self: &Arc<Self>,
-        orbital: &str,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event: &str,
-        payload: Value,
-        client_id: Option<&str>,
-        done: ClientDispatchDone,
-    ) {
+    pub(crate) fn dispatch_with_server_leg_later(self: &Arc<Self>, fire: ClientFire<'_>, done: ClientDispatchDone) {
+        let ClientFire { orbital, trait_name, entity_id, event, payload, client_id } = fire;
         let kernel = Arc::clone(self);
         let (orbital, trait_name, event) = (orbital.to_string(), trait_name.to_string(), event.to_string());
         let (entity_id, client_id) = (entity_id.map(str::to_string), client_id.map(str::to_string));
@@ -795,7 +797,7 @@ impl crate::kernel::Turn<'_> {
         self.kernel().program()
             .dispatch_kernel
             .as_ref()
-            .filter(|kernel| kernel.trait_name != begun.trait_name && !kernel.mount.iter().any(|name| *name == begun.trait_name))
+            .filter(|kernel| kernel.trait_name != begun.trait_name && !kernel.mount.contains(&begun.trait_name))
             .map_or(ClientCascade::Native, |kernel| ClientCascade::Through(kernel.trait_name.clone()))
     }
 
@@ -1775,7 +1777,7 @@ impl crate::kernel::Turn<'_> {
                     .unwrap_or_else(|| trait_name.to_string()),
                 None => continue,
             };
-            if !row.as_object().is_some_and(|o| !o.is_empty()) {
+            if row.as_object().is_none_or(|o| o.is_empty()) {
                 continue;
             }
             let carried_id = row

@@ -72,15 +72,10 @@ pub trait PersistenceHandler: Send + Sync {
     fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
         None
     }
-    /// `ctx` with `@held` bound for the access `directives` of a write (`entity_access::bind_held`). A handler that holds
-    /// no store of memberships leaves the binding unresolved, so a directive naming `@held` refuses.
-    fn bind_held<'a>(&self, _directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
+    /// `ctx` with `@held` bound for the access `directives` of a persist, which a failed membership read fails. A handler
+    /// that holds no store of memberships leaves the binding unresolved, so a directive naming `@held` refuses.
+    fn bind_held_read<'a>(&self, _directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
         Ok(std::borrow::Cow::Borrowed(ctx))
-    }
-
-    /// [`Self::bind_held`] for a `persist read`, which a failed membership read fails.
-    fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
-        self.bind_held(directives, ctx).map_err(|message| crate::entity_access::ReadFault { entity: String::new(), message })
     }
 }
 

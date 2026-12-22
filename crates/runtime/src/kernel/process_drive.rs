@@ -485,7 +485,7 @@ impl RuntimeKernel {
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
                 let (holds, frame) = (held.holds_its_process() && continuation.holds_process(), held.frame());
-                return here.park_asked(self, message, token, YieldedTurn::of(message, continuation, held), frame, holds, requests);
+                return here.park_asked(self, message, YieldedTurn::of(message, continuation, held), frame, crate::kernel::here_runner::HostAsk { token, holds, requests });
             }
         };
         self.yield_held(message, held, continuation, parked);

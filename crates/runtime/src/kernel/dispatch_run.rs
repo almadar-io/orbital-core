@@ -92,7 +92,7 @@ enum Stage {
         /// The `kernel/submit` queue directives the seed steps staged, applied when the queue is formed.
         directives: Vec<(String, bool)>,
         /// The drops the `ROW_INIT`s of the keyed rows the seed made owe, judged once the seed has stepped (EXEC-STEP-1a).
-        owed: Option<Box<VecDeque<keyed_rows::RowDrop>>>,
+        owed: Option<Box<OwedDrops>>,
     },
     /// The keyed rows the seed is addressed to that its scopes hold no instance of yet are made next (EXEC-STEP-1a).
     MakeRows,
@@ -106,10 +106,13 @@ enum Stage {
 
 impl Stage {
     /// The seed's scopes, from the first, owing `owed`.
-    fn scopes(owed: Option<Box<VecDeque<keyed_rows::RowDrop>>>) -> Self {
+    fn scopes(owed: Option<Box<OwedDrops>>) -> Self {
         Stage::Scopes { idx: 0, own: Vec::new(), fanned: Vec::new(), drops: VecDeque::new(), directives: Vec::new(), owed }
     }
 }
+
+/// Boxed behind its own type: an inline queue would grow [`Stage`], which the layout pins hold.
+struct OwedDrops(VecDeque<keyed_rows::RowDrop>);
 
 /// [`Stage::Made`]'s cascade of `ROW_INIT`s and the drops they owe.
 struct MadeStage {

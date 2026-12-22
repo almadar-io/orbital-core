@@ -151,7 +151,7 @@ impl From<IoRequestWire> for IoRequest {
                 event,
                 payload,
                 row,
-                grants: Box::new(grants),
+                grants,
                 leg,
                 key,
                 site: site.map(CallSite::from),
@@ -297,7 +297,7 @@ impl From<&IoRequest> for IoRequestWire {
                 event: event.clone(),
                 payload: payload.clone(),
                 row: row.clone(),
-                grants: (**grants).clone(),
+                grants: grants.clone(),
                 leg: leg.clone(),
                 key: key.clone(),
                 site: site.as_ref().map(CallSiteWire::from),
@@ -382,10 +382,10 @@ impl From<&IoAnswer> for IoAnswerWire {
                     .into(),
             },
             IoAnswer::Prompt(r) => Self::Prompt {
-                result: r.as_ref().map(Clone::clone).map_err(ModelFailureWire::from).into(),
+                result: r.clone().map_err(|failure| ModelFailureWire::from(&failure)).into(),
             },
             IoAnswer::Embed(r) => Self::Embed {
-                result: r.as_ref().map(Clone::clone).map_err(ModelFailureWire::from).into(),
+                result: r.clone().map_err(|failure| ModelFailureWire::from(&failure)).into(),
             },
             IoAnswer::Tab(r) => Self::Tab {
                 result: r.clone().into(),

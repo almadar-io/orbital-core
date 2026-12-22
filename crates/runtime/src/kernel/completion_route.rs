@@ -191,7 +191,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(refusal) = crate::kernel::awaiting_sidecar_refusal(&payload) {
             return Err(DispatchError::Kernel(KernelError::PayloadInvalid(refusal.to_string())));
         }
-        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), event, payload, None, None, program_step)
+        self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), event, payload, Default::default(), program_step)
     }
 
     #[cfg(not(target_arch = "wasm32"))]

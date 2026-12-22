@@ -515,7 +515,7 @@ impl crate::kernel::Turn<'_> {
                         return Ok(());
                     }
                 };
-                let result = self.kernel().effect_executor.execute(&effect, ctx);
+                let result = self.kernel().effect_executor.execute(effect, ctx);
                 match emit.as_ref().filter(|routes| !routes.is_empty()) {
                     Some(routes) => {
                         let result = result.with_declared_routes(routes);
@@ -533,13 +533,13 @@ impl crate::kernel::Turn<'_> {
             } if !routes.is_empty() => {
                 let result = self
                     .kernel().effect_executor
-                    .execute(&effect, ctx)
+                    .execute(effect, ctx)
                     .with_declared_routes(routes);
-                let completion = persist_completion_emit(routes, &effect, &result, ctx);
+                let completion = persist_completion_emit(routes, effect, &result, ctx);
                 push_with_completion(effect_results, result, completion);
             }
             Effect::CallService { emit, .. } => {
-                self.exec_call_service(&effect, emit, ctx, effect_results)
+                self.exec_call_service(effect, emit, ctx, effect_results)
             }
             // A browser kernel's `kv/` store is its host's (IndexedDB), asked as a host-ask once the asking orbital's
             // grant covers it; a server kernel's is the native kv answerer, which checks the same grant.
@@ -547,7 +547,7 @@ impl crate::kernel::Turn<'_> {
                 if self.kernel().effect_executor.environment().is_client() =>
             {
                 use orbital_core_base::os_grants::{KvMode, OsRequirement};
-                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                if let Some(resolved) = resolved_or_failed(effect, ctx, effect_results, || self.effect_site()) {
                     let (orbital, _) = self.caller_position();
                     let store = match &resolved {
                         Effect::Os { args, .. } => args.first().and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -558,14 +558,14 @@ impl crate::kernel::Turn<'_> {
                         effect_results.push(EffectResult::host_asked(resolved));
                     } else {
                         let denied = format!("no kv grant covers {} on store {store:?}", mode.name());
-                        self.exec_call(&effect, emit.as_ref(), ctx, effect_results, CallShape::OS, |e, _| EffectResult::failed(e.clone(), &denied));
+                        self.exec_call(effect, emit.as_ref(), ctx, effect_results, CallShape::OS, |e, _| EffectResult::failed(e.clone(), &denied));
                     }
                 }
             }
             // A browser kernel's fetch is its host's, asked as a host-ask as `kv/` is, once the kernel's own egress policy
             // admits the url. The host answers a host ask once, so a streamed fetch (read with `os/recv`) is refused here.
             Effect::Os { op: orbital_core_base::os::OsOp::Fetch, emit, .. } if self.kernel().effect_executor.environment().is_client() => {
-                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                if let Some(resolved) = resolved_or_failed(effect, ctx, effect_results, || self.effect_site()) {
                     let (orbital, _) = self.caller_position();
                     let args = match &resolved {
                         Effect::Os { args, .. } => args.clone(),
@@ -580,12 +580,12 @@ impl crate::kernel::Turn<'_> {
                     };
                     match refusal {
                         None => effect_results.push(EffectResult::host_asked(resolved)),
-                        Some(message) => self.exec_call(&effect, emit.as_ref(), ctx, effect_results, CallShape::OS, |e, _| EffectResult::failed(e.clone(), &message)),
+                        Some(message) => self.exec_call(effect, emit.as_ref(), ctx, effect_results, CallShape::OS, |e, _| EffectResult::failed(e.clone(), &message)),
                     }
                 }
             }
             Effect::Os { emit, .. } => self.exec_call(
-                &effect,
+                effect,
                 emit.as_ref(),
                 ctx,
                 effect_results,
@@ -594,7 +594,7 @@ impl crate::kernel::Turn<'_> {
             ),
             Effect::BrowserPrompt { emit, .. } | Effect::BrowserEmbed { emit, .. } => self
                 .exec_call(
-                    &effect,
+                    effect,
                     emit.as_ref(),
                     ctx,
                     effect_results,
@@ -602,7 +602,7 @@ impl crate::kernel::Turn<'_> {
                     |e, key| self.run_on_device_model(e, key),
                 ),
             Effect::BrowserTab { emit, .. } => self.exec_call(
-                &effect,
+                effect,
                 emit.as_ref(),
                 ctx,
                 effect_results,
@@ -610,7 +610,7 @@ impl crate::kernel::Turn<'_> {
                 |e, _| self.run_browser_tab(e),
             ),
             Effect::AccessCheck { emit, .. } => self.exec_call(
-                &effect,
+                effect,
                 emit.as_ref(),
                 ctx,
                 effect_results,
@@ -619,19 +619,19 @@ impl crate::kernel::Turn<'_> {
             ),
             // A browser kernel's page is its host's: the facts are asked as a host-ask once the kernel has checked their names.
             Effect::BrowserPageFacts { emit, .. } if self.kernel().effect_executor.environment().is_client() => {
-                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                if let Some(resolved) = resolved_or_failed(effect, ctx, effect_results, || self.effect_site()) {
                     let checked = match &resolved {
                         Effect::BrowserPageFacts { fields, .. } => super::effect_bindings::page_fact_fields(fields).map(|_| ()),
                         _ => Ok(()),
                     };
                     match checked {
                         Ok(()) => effect_results.push(EffectResult::host_asked(resolved)),
-                        Err(message) => self.exec_call(&effect, emit.as_ref(), ctx, effect_results, CallShape::PAGE_FACTS, |e, _| EffectResult::failed(e.clone(), &message)),
+                        Err(message) => self.exec_call(effect, emit.as_ref(), ctx, effect_results, CallShape::PAGE_FACTS, |e, _| EffectResult::failed(e.clone(), &message)),
                     }
                 }
             }
             Effect::BrowserPageFacts { emit, .. } => self.exec_call(
-                &effect,
+                effect,
                 emit.as_ref(),
                 ctx,
                 effect_results,
@@ -639,30 +639,30 @@ impl crate::kernel::Turn<'_> {
                 |e, _| self.run_page_facts(e),
             ),
             Effect::Custom { name, .. } if orbital_core_base::viewer::is_identity_effect(name) => {
-                self.exec_identity(&effect, ctx, effect_results)
+                self.exec_identity(effect, ctx, effect_results)
             }
             Effect::Custom { name, .. } if orbital_core_base::viewer::is_theme_effect(name) => {
-                self.exec_theme(&effect, ctx, effect_results)
+                self.exec_theme(effect, ctx, effect_results)
             }
             Effect::Custom { name, .. } if orbital_core_base::viewer::is_locale_effect(name) => {
-                self.exec_locale(&effect, ctx, effect_results)
+                self.exec_locale(effect, ctx, effect_results)
             }
             Effect::Custom { name, emit, .. }
                 if orbital_core_base::agent_ports::is_agent_port_operator(name) =>
             {
-                self.exec_agent_port(&effect, emit, ctx, effect_results)
+                self.exec_agent_port(effect, emit, ctx, effect_results)
             }
             Effect::Custom { name, emit, .. } if name == "program/tick" => {
-                self.exec_agent_port(&effect, emit, ctx, effect_results)
+                self.exec_agent_port(effect, emit, ctx, effect_results)
             }
             Effect::Custom {
                 emit: Some(op_emit),
                 ..
             } if !op_emit.is_empty() || op_emit.on_message.is_some() => {
-                self.exec_substrate_op(&effect, op_emit, ctx, effect_results)
+                self.exec_substrate_op(effect, op_emit, ctx, effect_results)
             }
             Effect::Custom { .. } => {
-                let Some(resolved) = resolved_custom_or_failed(&effect, ctx, effect_results) else {
+                let Some(resolved) = resolved_custom_or_failed(effect, ctx, effect_results) else {
                     return Ok(());
                 };
                 effect_results.push(self.execute_gated(&resolved, ctx));
@@ -672,7 +672,7 @@ impl crate::kernel::Turn<'_> {
             | Effect::CredentialForget { emit, .. }
             | Effect::CredentialConnect { emit, .. }
             | Effect::CredentialAdmin { emit, .. } => self.exec_call(
-                &effect,
+                effect,
                 emit.as_ref(),
                 ctx,
                 effect_results,
@@ -681,7 +681,7 @@ impl crate::kernel::Turn<'_> {
             ),
             // An emit resolves now, against this leaf's scope (`let` locals, earlier sets), as JS does at emit time.
             Effect::CancelCall { .. } | Effect::Emit { .. } | Effect::Log { .. } => {
-                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                if let Some(resolved) = resolved_or_failed(effect, ctx, effect_results, || self.effect_site()) {
                     let result = self.kernel().effect_executor.execute(&resolved, ctx);
                     if let (Effect::CancelCall { key }, EffectOutcome::Executed) = (&resolved, &result.outcome) {
                         let keys: Vec<&str> = match key {
@@ -699,14 +699,14 @@ impl crate::kernel::Turn<'_> {
                 if let Some(scope) = ctx.local_scope() {
                     self.scratch().render_scopes.write().push((effect_results.len(), scope));
                 }
-                effect_results.push(self.kernel().effect_executor.execute(&effect, ctx));
+                effect_results.push(self.kernel().effect_executor.execute(effect, ctx));
             }
             Effect::Navigate { .. } | Effect::Despawn { .. } => {
-                if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
+                if let Some(resolved) = resolved_or_failed(effect, ctx, effect_results, || self.effect_site()) {
                     effect_results.push(self.kernel().effect_executor.execute(&resolved, ctx));
                 }
             }
-            _ => effect_results.push(self.kernel().effect_executor.execute(&effect, ctx)),
+            _ => effect_results.push(self.kernel().effect_executor.execute(effect, ctx)),
         }
         Ok(())
     }

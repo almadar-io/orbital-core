@@ -55,6 +55,19 @@ pub(crate) fn unwinding() -> bool {
     unwinding
 }
 
+/// The first listener a `$MOUNT` announce served, with its outcomes.
+type AnnouncedMount = (String, DispatchOutcomes);
+
+/// Due tick rows of one session and asker, each `(state entity, row)`.
+type SessionRows = (Option<Arc<str>>, Option<Arc<str>>, Vec<(String, String)>);
+
+/// What a delivered dispatch records of its sender.
+#[derive(Default)]
+pub(crate) struct Traced<'a> {
+    pub(crate) delivery: Option<&'a DeliveryRecord>,
+    pub(crate) log: Option<&'a DispatchLog>,
+}
+
 impl crate::kernel::Turn<'_> {
     /// Run a dispatch a host entered on its own thread, a panic in it contained (owner 2026-12-01, "contain per
     /// dispatch"): it answers `crashed` and the kernel serves the next one. A dispatch nested in one this turn runs, or
@@ -647,7 +660,7 @@ impl crate::kernel::Turn<'_> {
         &self,
         route: &str,
         crumb: Option<&str>,
-    ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
+    ) -> Result<Option<AnnouncedMount>, KernelError> {
         self.contain_dispatch(move || self.announce_browser_run_mount_uncontained(route, crumb))
     }
 
@@ -655,7 +668,7 @@ impl crate::kernel::Turn<'_> {
         &self,
         route: &str,
         crumb: Option<&str>,
-    ) -> Result<Option<(String, Vec<(String, ProcessEventResult)>)>, KernelError> {
+    ) -> Result<Option<AnnouncedMount>, KernelError> {
         let browser_run = self.kernel().browser_run_traits();
         let deliveries: VecDeque<CascadeItem> = self
             .route_mount_deliveries(route, crumb)?
@@ -680,7 +693,7 @@ impl crate::kernel::Turn<'_> {
         delivery: Option<&DeliveryRecord>,
         log: Option<&DispatchLog>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch_as(trait_name, entity_id, event_name, payload, delivery, log, false)
+        self.start_dispatch_as(trait_name, entity_id, event_name, payload, Traced { delivery, log }, false)
     }
 
     /// [`Self::start_dispatch`] for the completion of a keyed ask: `program_step` is whether the step that made the ask
@@ -691,10 +704,10 @@ impl crate::kernel::Turn<'_> {
         entity_id: Option<&str>,
         event_name: &str,
         mut payload: Value,
-        delivery: Option<&DeliveryRecord>,
-        log: Option<&DispatchLog>,
+        traced: Traced<'_>,
         program_step: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let Traced { delivery, log } = traced;
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
         self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
@@ -1162,7 +1175,7 @@ impl crate::kernel::Turn<'_> {
             continuation.children.extend(runs.into_iter().map(RuntimeKernel::continuation_of));
             return self.drive_entry(continuation);
         }
-        let mut by_session: Vec<(Option<Arc<str>>, Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
+        let mut by_session: Vec<SessionRows> = Vec::new();
         for (session, state_entity, row) in due {
             let asker = match &session {
                 Some(_) => None,
@@ -1268,9 +1281,16 @@ impl crate::kernel::Turn<'_> {
         event_name: &str,
         payload: Value,
         tick: Option<&str>,
-        frame: Option<super::guest_hosting::IsolatedFrame>,
+        mut frame: Option<super::guest_hosting::IsolatedFrame>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        let continuation = self.isolated_continuation(trait_name, row, event_name, payload, tick, frame)?;
+        let continuation = match frame.as_mut().and_then(|frame| frame.admit.take()) {
+            Some(admit) => {
+                self.admit_entry()?;
+                let Some(admitted) = admit(self) else { return Ok(Progress::Done(Default::default())) };
+                self.isolated_continuation(trait_name, admitted.row.as_deref(), event_name, admitted.payload, tick, Some(admitted.frame))?
+            }
+            None => self.isolated_continuation(trait_name, row, event_name, payload, tick, frame)?,
+        };
         self.drive_entry(continuation)
     }
 

@@ -183,12 +183,7 @@ impl MountRun {
         let (entity_id, payload) = (self.batch.entity_id.clone(), self.batch.seed_payload.clone());
         let (trait_name, event) = (seed.r#trait.clone(), seed.event.as_str().to_string());
         embedded.kernel.dispatch_with_server_leg_later(
-            &orbital.clone(),
-            &trait_name,
-            entity_id.as_deref(),
-            &event,
-            payload,
-            Some(&embedded.client_id),
+            crate::kernel::ClientFire { orbital: &orbital.clone(), trait_name: &trait_name, entity_id: entity_id.as_deref(), event: &event, payload, client_id: Some(&embedded.client_id) },
             Box::new(move |dispatch| {
                 let mut run = self;
                 let wire = dispatch.map_err(|e| e.to_string()).and_then(|dispatch| run.embedded.dispatch_wire(&orbital, dispatch));

@@ -25,13 +25,8 @@ impl EntitySourceHandler {
         Arc::clone(&self.program.read())
     }
 
-    /// `ctx` with `@held` bound for `directives`, the memberships read through this handler's own source.
-    fn held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
-        crate::entity_access::bind_held(directives, &self.snapshot().identity_fields, &*self.source, ctx)
-    }
-
-    /// [`Self::held`] for a read, which a failed or still awaited membership read fails: nothing that depends on the
-    /// memberships is asked.
+    /// `ctx` with `@held` bound for `directives`, the memberships read through this handler's own source. A failed or still
+    /// awaited membership read is its fault: nothing that depends on the memberships is asked.
     fn held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
         match crate::entity_access::bind_held_read(directives, &self.snapshot().identity_fields, &*self.source, ctx) {
             (_, Some(fault)) => Err(fault),
@@ -112,9 +107,6 @@ impl PersistenceHandler for EntitySourceHandler {
     }
     fn in_step(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
         self.stepped(step).map(|handler| handler as Arc<dyn PersistenceHandler>)
-    }
-    fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
-        self.held(directives, ctx)
     }
     fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
         self.held_read(directives, ctx)

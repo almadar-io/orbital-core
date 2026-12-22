@@ -2737,6 +2737,7 @@ mod access_check_effects {
         run_on(server, go(None), |request| panic!("an access check asks the host nothing, asked {request:?}")).0
     }
 
+    /// EXEC-FIELD-7
     #[test]
     fn a_read_check_of_a_row_the_policy_cannot_judge_fails_and_answers_no_verdict() {
         let failed = judged_read("odd");
@@ -2787,6 +2788,7 @@ mod access_check_effects {
         held_probe(action, channel, json!({ "id": "u1" }), memberships).0
     }
 
+    /// EXEC-FIELD-7
     #[test]
     fn a_write_probe_whose_membership_read_fails_fails_the_probe() {
         for action in ["create", "update", "delete"] {
@@ -2831,6 +2833,7 @@ mod access_check_effects {
         }
     }
 
+    /// EXEC-FIELD-7
     #[test]
     fn a_write_probe_of_a_row_the_policy_cannot_judge_fails_and_answers_no_verdict() {
         let mut program = serde_json::to_value(policed_program(check("Note", "create", "odd", json!({ "id": "u1" })))).unwrap();

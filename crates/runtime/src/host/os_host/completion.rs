@@ -794,13 +794,13 @@ struct HeldRun {
 enum HeldWork {
     Tick { trait_name: String, tick: String },
     /// `offered`: a `.lolo` kernel was told of it, so it no longer counts as held on its lineage.
-    Completion { parked: ParkedCompletion, offered: bool },
+    Completion { parked: Box<ParkedCompletion>, offered: bool },
 }
 
 /// A held run taken to be begun.
 pub enum TakenRun {
     Tick { trait_name: String, tick: String },
-    Completion(ParkedCompletion),
+    Completion(Box<ParkedCompletion>),
 }
 
 fn waiting_completion(held: &HeldRun) -> Option<&ParkedCompletion> {
@@ -1320,7 +1320,7 @@ impl KernelCompletionSink {
             .filter_map(|held| match held.what {
                 HeldWork::Completion { mut parked, .. } => {
                     parked.held = None;
-                    Some((held.run, parked))
+                    Some((held.run, *parked))
                 }
                 HeldWork::Tick { .. } => None,
             })
@@ -1551,7 +1551,7 @@ impl crate::kernel::owners::OwnerRunner for KernelCompletionSink {
     /// still open is read from its receiver's record by the mailbox itself.
     fn completion_waits(&self, key: &str, session_waits: &dyn Fn(&str) -> bool) -> bool {
         let session = self.requesters.lock().get(key).and_then(|(requester, _, _)| requester.session_held());
-        session.is_some_and(|session| session_waits(&*session))
+        session.is_some_and(|session| session_waits(&session))
     }
 
     fn hold_due_tick_for_driver(&self, trait_name: &str, tick: &str) -> bool {
@@ -1698,12 +1698,7 @@ impl KernelCompletionSink {
             context,
             receiver: receiver.clone(),
         };
-        let sent = kernel.mail_completion(receiver, completion);
-        if let Err(refused) = sent {
-            let crate::kernel::owners::OwnerCompletion { key, receipt, .. } = refused;
-            let _receipt = receipt;
-            self.drop_completion(&key, Down::Refused(format!("the completion of `{key}` was refused: no owner's mailbox took it")));
-        }
+        kernel.mail_completion(receiver, completion);
     }
 
     /// A completion nothing can take: counted, logged, and its waiter (the store call that booked it) hears `down`; the
@@ -1896,7 +1891,7 @@ impl KernelCompletionSink {
                     let session = requester.session_held();
                     let counted = lineage.as_ref().map(|lineage| Arc::new(lineage.hold_completion()));
                     let completion = ParkedCompletion { site: site.clone(), key: key.to_string(), event, payload, failed, requester, ticket: ticket.map(Arc::new), held: counted };
-                    parked.push(HeldRun { run: self.next_run(), what: HeldWork::Completion { parked: completion, offered: false } });
+                    parked.push(HeldRun { run: self.next_run(), what: HeldWork::Completion { parked: Box::new(completion), offered: false } });
                     drop(held);
                     // A session that ended since the check above had its release run before this was held.
                     if let Some(session) = session.filter(|session| kernel.session_ended(session)) {
@@ -2395,7 +2390,7 @@ mod tests {
     fn held_after_ana_ends() -> Vec<String> {
         let (sink, kernel) = served_sink();
         sink.park_completions();
-        sink.parked.lock().as_mut().expect("parking").extend(["ana", "ben"].map(|session| HeldRun { run: sink.next_run(), what: HeldWork::Completion { parked: held_for(session), offered: false } }));
+        sink.parked.lock().as_mut().expect("parking").extend(["ana", "ben"].map(|session| HeldRun { run: sink.next_run(), what: HeldWork::Completion { parked: Box::new(held_for(session)), offered: false } }));
         kernel.set_session_pending(Arc::new(OsSessionPending::new(crate::os_host::OsHandles::default().completions.clone(), sink.clone())));
         kernel.free_session("ana");
         // The end runs in the session's owner turn (EXEC-CONC-11): a second end queued behind it answers once it has run.
@@ -2409,7 +2404,7 @@ mod tests {
             .iter()
             .filter_map(|offered| offered.get("run").and_then(|run| run.as_str()))
             .filter_map(|run| match sink.take_held(run)? {
-                TakenRun::Completion(parked) => Some(parked),
+                TakenRun::Completion(parked) => Some(*parked),
                 TakenRun::Tick { .. } => None,
             })
             .collect()
@@ -2431,7 +2426,7 @@ mod tests {
 
     #[test]
     fn held_runs_are_offered_in_arrival_order() {
-        let completion = |session| HeldWork::Completion { parked: held_for(session), offered: false };
+        let completion = |session| HeldWork::Completion { parked: Box::new(held_for(session)), offered: false };
         let (offered, arrived) = offered_order(vec![completion("ana"), held_tick(), completion("ben")]);
         assert_eq!(offered, arrived);
     }

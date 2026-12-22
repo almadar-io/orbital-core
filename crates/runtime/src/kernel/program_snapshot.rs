@@ -9,6 +9,9 @@ use orbital_core_base::ir::types::DeclaredShape;
 /// The slot holding the program's current snapshot, shared by design with every kernel of the program.
 pub(crate) type ProgramSlot = Arc<RwLock<Arc<ProgramSnapshot>>>;
 
+type SealedEmitFields = HashMap<String, HashMap<String, Vec<(String, String)>>>;
+type PayloadShapes = HashMap<String, HashMap<usize, (orbital_core_base::schema::types::PayloadField, crate::payload_validation::FieldShape)>>;
+
 /// Every table the registration of the program builds, and the caches derived from them (dropped with the snapshot).
 #[derive(Default)]
 pub(crate) struct ProgramSnapshot {
@@ -44,7 +47,7 @@ pub(crate) struct ProgramSnapshot {
     /// Inverse of every registered trait's embeds (§158), rebuilt over the whole trait set.
     pub(crate) embed_index: Arc<EmbedIndex>,
     /// Per emitting trait and event, the payload fields its contract declares sealed, with the sealed type's name.
-    pub(crate) sealed_emit_fields: Arc<HashMap<String, HashMap<String, Vec<(String, String)>>>>,
+    pub(crate) sealed_emit_fields: Arc<SealedEmitFields>,
     /// The listens of the orbitals a client program leaves out (EXEC-DIST-2).
     pub(crate) server_listens: Arc<Vec<ServerListen>>,
     /// The operator sites the registered programs carry (`_metadata.operatorSites`), additive across registrations: what
@@ -82,7 +85,7 @@ pub(crate) struct ProgramSnapshot {
     /// Each entity's declared row shape, built on its first row check.
     pub(crate) row_shapes: RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>,
     /// Each declared payload field's shape by trait, then by the field's place in this program, built on its first check.
-    pub(crate) payload_shapes: RwLock<HashMap<String, HashMap<usize, (orbital_core_base::schema::types::PayloadField, crate::payload_validation::FieldShape)>>>,
+    pub(crate) payload_shapes: RwLock<PayloadShapes>,
     /// What makes a stored row of each entity whole, built on its first row check (G-ORBITAL-CORE-376).
     pub(crate) whole_rows: RwLock<HashMap<String, Option<Arc<super::row_intake::WholeRow>>>>,
     /// Each entity's field stamps (its fields' meta), built on its first rendering step.
@@ -247,7 +250,7 @@ impl ProgramSnapshot {
         let mut listed = HashSet::new();
         self.each_inline_page(|page| {
             if page.is_route() {
-                listed.extend(page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string));
+                listed.extend(page.listed_traits().map(str::to_string));
             }
         });
         listed

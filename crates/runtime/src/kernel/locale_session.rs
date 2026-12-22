@@ -27,7 +27,7 @@ impl crate::kernel::Turn<'_> {
             }
             _ => return Err(("invalid", "locale/set takes one locale code string".to_string())),
         };
-        if code.is_empty() || !self.kernel().program().locales.iter().any(|declared| *declared == code) {
+        if code.is_empty() || !self.kernel().program().locales.contains(&code) {
             return Err(("undeclared-locale", format!("locale/set: `{code}` is not one of the program's `locales`")));
         }
         // `ifUnbound`: a restore (the viewer's kept language on a page's open) never undoes the session's own pick.

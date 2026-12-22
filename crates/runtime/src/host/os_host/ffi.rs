@@ -21,19 +21,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The libraries this program instance has loaded, by the library string its grant names.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct FfiTable {
     #[cfg(feature = "ffi")]
     libraries: Arc<Mutex<HashMap<String, Arc<libloading::Library>>>>,
-}
-
-impl Default for FfiTable {
-    fn default() -> Self {
-        Self {
-            #[cfg(feature = "ffi")]
-            libraries: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
 }
 
 impl FfiTable {

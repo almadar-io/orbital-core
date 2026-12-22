@@ -493,7 +493,7 @@ pub fn played_effect(run: &EffectRun) -> PlayedEffect {
         Some([serde_json::Value::String(head), args @ ..]) => (
             head.clone(),
             args.iter()
-                .map(|a| from_json_value(&a).unwrap_or(Value::Null))
+                .map(|a| from_json_value(a).unwrap_or(Value::Null))
                 .collect(),
         ),
         _ => (String::new(), Vec::new()),

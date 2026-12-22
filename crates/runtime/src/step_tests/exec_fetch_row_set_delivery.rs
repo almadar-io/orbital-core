@@ -595,6 +595,7 @@ fn control_resolve_rows_omits_a_row_the_policy_judges_hidden() {
     assert_eq!(page.total, 3);
 }
 
+/// EXEC-FETCH-4a: the reference-resolve door.
 #[test]
 fn resolve_rows_of_a_read_server_entity_is_refused_to_the_viewer_of_a_server_traits_ref() {
     let mut program = serde_json::to_value(schema(json!({ "deliver": "ids" }), "persistent")).unwrap();

@@ -303,8 +303,9 @@ impl StoreCalls {
 
     /// The call for a step's `ask`: a follower of an identical read whose driver has parked on its own work, or a call
     /// of its own. A write stops every call reading an entity it writes from taking followers. The call's frame is then
-    /// part of `origin`'s works too.
-    pub(crate) fn call_for(&self, ask: &StoreAsk, origin: &Origin) -> StoreCall {
+    /// part of `origin`'s works too. A join is a wait: `cycle` names the refusal when the open call's frame waits on
+    /// `origin` (EXEC-CONC-14), and the follower ends refused.
+    pub(crate) fn call_for(&self, ask: &StoreAsk, origin: &Origin, cycle: impl Fn(&str) -> Option<Down>) -> StoreCall {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
         let mut open = self.open.lock();
@@ -318,18 +319,36 @@ impl StoreCalls {
             self.kept.lock().retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
         }
         let shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some();
-        if shares {
+        let mut judged: Option<String> = None;
+        while shares {
             if let Some(call) = self.kept_answer(ask, now) {
                 return call;
             }
-            if let Some(call) = open
+            let Some(call) = open
                 .iter_mut()
                 .find(|call| call.shares && call.parked && call.driver == ask.driver && call.request == ask.request)
-            {
-                let slot = Arc::new(StoreSlot::new(String::new(), landing));
-                call.callers.push(Arc::clone(&slot));
-                call.origin.join(origin);
-                return StoreCall { key: call.key.clone(), slot, follows: true };
+            else {
+                break;
+            };
+            match judged.take() {
+                Some(key) if key == call.key => {
+                    let slot = Arc::new(StoreSlot::new(String::new(), landing));
+                    call.callers.push(Arc::clone(&slot));
+                    call.origin.join(origin);
+                    return StoreCall { key, slot, follows: true };
+                }
+                _ => {
+                    // Judged off the calls' lock, which is never held over a process's.
+                    let key = call.key.clone();
+                    drop(open);
+                    if let Some(refusal) = cycle(&key) {
+                        let slot = Arc::new(StoreSlot::new(String::new(), landing));
+                        slot.fill(Err(refusal));
+                        return StoreCall { key: ask.key.clone(), slot, follows: true };
+                    }
+                    judged = Some(key);
+                    open = self.open.lock();
+                }
             }
         }
         Self::open(&mut open, ask, shares, now, landing, origin.clone())
@@ -573,7 +592,7 @@ mod tests {
 
     /// A read whose driver deferred work `w-<key>` and has parked on it.
     fn parked_read(calls: &StoreCalls, key: &str, entity: &str, id: &str) -> StoreCall {
-        let call = calls.call_for(&ask(key, read(entity, id)), &Origin::root());
+        let call = calls.call_for(&ask(key, read(entity, id)), &Origin::root(), |_| None);
         calls.book(key, &format!("w-{key}"));
         calls.park(&call);
         call
@@ -583,7 +602,7 @@ mod tests {
     fn an_identical_read_in_flight_is_followed_and_answered_by_the_leaders_reply() {
         let calls = StoreCalls::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
-        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root());
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None);
         assert!(!lead.follows());
         assert!(follow.follows());
         assert_eq!(follow.key(), "s1");
@@ -598,8 +617,8 @@ mod tests {
     fn control_a_different_read_leads_its_own() {
         let calls = StoreCalls::default();
         let _first = parked_read(&calls, "s1", "Project", "p1");
-        assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root()).follows());
-        assert!(!calls.call_for(&ask("s3", read("Task", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root(), |_| None).follows());
+        assert!(!calls.call_for(&ask("s3", read("Task", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
@@ -607,33 +626,33 @@ mod tests {
         let calls = StoreCalls::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         calls.land("s1", &DispatchOutcomes::default());
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn a_write_to_the_entity_stops_a_read_in_flight_from_taking_followers() {
         let calls = StoreCalls::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
-        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root());
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| None);
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn control_a_write_to_another_entity_keeps_the_read_shared() {
         let calls = StoreCalls::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
-        let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root());
-        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).key(), "s1");
+        let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root(), |_| None);
+        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).key(), "s1");
     }
 
     #[test]
     fn a_leader_whose_driver_failed_ends_its_followers_with_none() {
         let calls = StoreCalls::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
-        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root());
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None);
         calls.land("s1", &DispatchOutcomes::default());
         assert_eq!(follow.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
-        assert!(!calls.call_for(&ask("s3", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s3", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     fn reply(key: &str) -> DispatchOutcomes {
@@ -682,7 +701,7 @@ mod tests {
     #[test]
     fn a_reply_emitted_outside_the_asks_lineage_reaches_the_ask_by_its_key() {
         let calls = StoreCalls::default();
-        let leg = calls.call_for(&ask("s1", read("Person", "p1")), &Origin::root());
+        let leg = calls.call_for(&ask("s1", read("Person", "p1")), &Origin::root(), |_| None);
         calls.offer(&reply("s1"));
         assert!(one_reply(&leg));
     }
@@ -692,7 +711,7 @@ mod tests {
         let calls = StoreCalls::default();
         let own = calls.own(&ask("w1", read("Person", "p2")));
         let lead = parked_read(&calls, "s1", "Person", "p1");
-        let follow = calls.call_for(&ask("s2", read("Person", "p1")), &Origin::root());
+        let follow = calls.call_for(&ask("s2", read("Person", "p1")), &Origin::root(), |_| None);
         assert!(follow.follows());
         calls.offer(&reply("w1"));
         calls.offer(&reply("s1"));
@@ -705,7 +724,7 @@ mod tests {
     #[test]
     fn control_a_reply_naming_another_ask_leaves_the_ask_waiting() {
         let calls = StoreCalls::default();
-        let leg = calls.call_for(&ask("s1", read("Person", "p1")), &Origin::root());
+        let leg = calls.call_for(&ask("s1", read("Person", "p1")), &Origin::root(), |_| None);
         calls.offer(&reply("s9"));
         assert!(!leg.ready());
     }
@@ -733,23 +752,23 @@ mod tests {
     #[test]
     fn a_write_never_shares() {
         let calls = StoreCalls::default();
-        let first = calls.call_for(&ask("w1", write("Project")), &Origin::root());
+        let first = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| None);
         calls.book("w1", "w");
         calls.park(&first);
-        assert!(!calls.call_for(&ask("w2", write("Project")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("w2", write("Project")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn a_read_whose_leader_is_still_running_its_driver_leads_its_own() {
         let calls = StoreCalls::default();
-        let _running = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root());
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        let _running = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), |_| None);
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn a_call_parked_with_no_booked_work_ends_at_once_with_no_reply() {
         let calls = StoreCalls::default();
-        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root());
+        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), |_| None);
         calls.park(&call);
         assert_eq!(call.reply().map(|r| r.map(|o| o.len())), Some(Ok(0)));
         assert_eq!(calls.in_flight_count(), 0);
@@ -758,7 +777,7 @@ mod tests {
     #[test]
     fn a_parked_call_ends_with_no_reply_once_its_last_booked_work_is_answered() {
         let calls = StoreCalls::default();
-        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root());
+        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), |_| None);
         calls.book("s1", "k1");
         calls.book("s1", "k2");
         calls.park(&call);
@@ -771,7 +790,7 @@ mod tests {
     #[test]
     fn control_work_booked_again_under_the_same_key_while_its_completion_runs_keeps_the_call_open() {
         let calls = StoreCalls::default();
-        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root());
+        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), |_| None);
         calls.book("s1", "read");
         calls.park(&call);
         let running = calls.booked("s1", "read");
@@ -783,7 +802,7 @@ mod tests {
     #[test]
     fn control_a_call_whose_work_is_answered_before_it_parks_waits_for_the_park() {
         let calls = StoreCalls::default();
-        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root());
+        let call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), |_| None);
         calls.book("s1", "k1");
         drop(calls.booked("s1", "k1"));
         assert!(!call.ready());
@@ -795,7 +814,7 @@ mod tests {
     fn a_driver_registered_again_ends_its_open_calls_naming_each_ask() {
         let calls = StoreCalls::default();
         let lead = parked_read(&calls, "s1", "Project", "p1");
-        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root());
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None);
         calls.end_driven_by(&["Rows".to_string()]);
         for call in [&lead, &follow] {
             let ended = call.reply().expect("the call ended").expect_err("with no reply");
@@ -828,7 +847,7 @@ mod tests {
         calls.land("s1", &DispatchOutcomes::default());
         let settled = parked_read(&calls, "s2", "Project", "p2");
         drop(calls.booked("s2", "w-s2"));
-        let failed = calls.call_for(&ask("s3", read("Project", "p3")), &Origin::root());
+        let failed = calls.call_for(&ask("s3", read("Project", "p3")), &Origin::root(), |_| None);
         calls.book("s3", "w-s3");
         calls.land("s3", &DispatchOutcomes::default());
         let ended = parked_read(&calls, "s4", "Project", "p4");
@@ -842,7 +861,7 @@ mod tests {
     fn a_caller_that_gives_up_ends_only_its_own_call() {
         let calls = StoreCalls::default();
         let _lead = parked_read(&calls, "s1", "Project", "p1");
-        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root());
+        let follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None);
         follow.give_up();
         assert!(follow.ready());
         assert_eq!(calls.in_flight_count(), 1);
@@ -935,7 +954,7 @@ mod tests {
         let (calls, now) = clocked_calls(1_000);
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         set(&now, 1_400);
-        let _follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root());
+        let _follow = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None);
         assert_eq!(calls.oldest_age_ms(), 400);
     }
 
@@ -981,7 +1000,7 @@ mod tests {
 
     /// Read `id` of `entity` under `key` and land `outcomes` for it.
     fn landed_read(calls: &StoreCalls, key: &str, entity: &str, id: &str, outcomes: &DispatchOutcomes) {
-        let _call = calls.call_for(&ask(key, read(entity, id)), &Origin::root());
+        let _call = calls.call_for(&ask(key, read(entity, id)), &Origin::root(), |_| None);
         calls.land(key, outcomes);
     }
 
@@ -990,7 +1009,7 @@ mod tests {
     fn a_landed_read_answers_an_identical_read_within_its_replys_max_age() {
         let calls = StoreCalls::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
-        let again = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root());
+        let again = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None);
         assert!(again.follows());
         assert_eq!(again.key(), "s1");
         assert!(again.ready());
@@ -1001,16 +1020,16 @@ mod tests {
     #[test]
     fn a_reply_offered_outside_the_call_is_kept_as_one_landed_in_it() {
         let calls = StoreCalls::default();
-        let _call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root());
+        let _call = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), |_| None);
         calls.offer(&found("s1"));
-        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).key(), "s1");
+        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).key(), "s1");
     }
 
     #[test]
     fn control_a_reply_with_no_max_age_is_not_kept() {
         let calls = StoreCalls::default();
         landed_read(&calls, "s1", "Project", "p1", &found_for("s1", None));
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
@@ -1018,7 +1037,7 @@ mod tests {
         for ms in [0.0, 0.5, 1.5] {
             let calls = StoreCalls::default();
             landed_read(&calls, "s1", "Project", "p1", &found_for("s1", Some(ms)));
-            assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows(), "{ms}");
+            assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows(), "{ms}");
         }
     }
 
@@ -1026,24 +1045,24 @@ mod tests {
     fn control_a_kept_read_answers_no_different_read() {
         let calls = StoreCalls::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
-        assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root()).follows());
-        assert!(!calls.call_for(&StoreAsk { driver: "Other".into(), ..ask("s3", read("Project", "p1")) }, &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p2")), &Origin::root(), |_| None).follows());
+        assert!(!calls.call_for(&StoreAsk { driver: "Other".into(), ..ask("s3", read("Project", "p1")) }, &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn a_write_to_the_entity_drops_its_kept_reads() {
         let calls = StoreCalls::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
-        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root());
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| None);
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn control_a_write_to_another_entity_keeps_the_kept_read() {
         let calls = StoreCalls::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
-        let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root());
-        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).key(), "s1");
+        let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root(), |_| None);
+        assert_eq!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).key(), "s1");
     }
 
     #[test]
@@ -1051,25 +1070,25 @@ mod tests {
         let (calls, now) = clocked_calls(1_000);
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         set(&now, 30_999);
-        assert!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows(), "still inside its max age");
+        assert!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows(), "still inside its max age");
         set(&now, 31_000);
-        assert!(!calls.call_for(&ask("s3", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s3", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn a_read_whose_entity_was_written_while_it_was_in_flight_is_not_kept() {
         let calls = StoreCalls::default();
-        let _lead = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root());
-        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root());
+        let _lead = calls.call_for(&ask("s1", read("Project", "p1")), &Origin::root(), |_| None);
+        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| None);
         calls.land("s1", &found("s1"));
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
     fn a_failed_read_is_not_kept() {
         let calls = StoreCalls::default();
         landed_read(&calls, "s1", "Project", "p1", &reply("s1"));
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
@@ -1077,7 +1096,7 @@ mod tests {
         let calls = StoreCalls::default();
         let _own = calls.own(&ask("s1", read("Project", "p1")));
         calls.land("s1", &found("s1"));
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
@@ -1085,7 +1104,7 @@ mod tests {
         let calls = StoreCalls::default();
         landed_read(&calls, "s1", "Project", "p1", &found("s1"));
         calls.end_driven_by(&["Rows".to_string()]);
-        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| None).follows());
     }
 
     #[test]
@@ -1095,8 +1114,8 @@ mod tests {
             let key = format!("s{n}");
             landed_read(&calls, &key, "Project", &format!("p{n}"), &found(&key));
         }
-        assert!(!calls.call_for(&ask("x0", read("Project", "p0")), &Origin::root()).follows());
+        assert!(!calls.call_for(&ask("x0", read("Project", "p0")), &Origin::root(), |_| None).follows());
         let last = format!("p{READ_CACHE_ENTRIES}");
-        assert!(calls.call_for(&ask("x1", read("Project", &last)), &Origin::root()).follows());
+        assert!(calls.call_for(&ask("x1", read("Project", &last)), &Origin::root(), |_| None).follows());
     }
 }

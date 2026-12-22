@@ -558,7 +558,7 @@ impl<'a> Walk<'a> {
         use OperatorTypeRefKind as K;
         match (value, ty) {
             (SExpression::Array(items), Some(OperatorTypeRef::Tagged(K::Array { of })))
-                if data && !items.first().and_then(SExpression::as_str).is_some_and(|head| get_operator(head).is_some()) =>
+                if data && items.first().and_then(SExpression::as_str).is_none_or(|head| get_operator(head).is_none()) =>
             {
                 for (index, item) in items.iter().enumerate() {
                     self.within(Seg::Index(index), |walk| walk.value(item, Some(&**of), data));

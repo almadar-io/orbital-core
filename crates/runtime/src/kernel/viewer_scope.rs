@@ -706,7 +706,7 @@ impl RuntimeKernel {
         self.held_read_from(port.as_ref().unwrap_or(&self.io), directives, ctx)
     }
 
-    fn held_read_from<'a>(&self, source: &dyn EntitySource, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+    pub(crate) fn held_read_from<'a>(&self, source: &dyn EntitySource, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
         match crate::entity_access::bind_held_read(directives, &self.program().identity_fields, source, ctx) {
             (_, Some(fault)) => Err(fault),
             (bound, None) => Ok(bound),

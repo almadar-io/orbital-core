@@ -894,11 +894,11 @@ impl ProcessRecords {
     }
 
     /// The deliveries postponed for `instance`, in arrival order.
-    pub(super) fn take_postponed(&self, session: &SessionKey, instance: &(String, String)) -> Vec<Box<super::owners::SentUnit>> {
+    pub(super) fn take_postponed(&self, session: &SessionKey, instance: &(String, String)) -> VecDeque<Box<super::owners::SentUnit>> {
         if !self.read(session, |record| !record.postponed.is_empty()).unwrap_or(false) {
-            return Vec::new();
+            return VecDeque::new();
         }
-        self.write(session, |record| record.postponed.remove(instance).map(Vec::from_iter).unwrap_or_default())
+        self.write(session, |record| record.postponed.remove(instance).unwrap_or_default())
     }
 
     pub(super) fn postponed_holds(&self, session: &SessionKey, instance: &(String, String)) -> bool {
@@ -1401,23 +1401,18 @@ impl Renders {
 
     /// The repaints of `process`'s renders. They run with its instances taken out of the record, so the readers they
     /// call reach the record as any other would.
-    pub(super) fn stale(
-        &self,
-        meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
-        islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>,
-        process: &SessionKey,
-        mine: impl Fn(&str) -> Option<String>,
-        reads_live: impl Fn(&str) -> bool,
-        entity_now: impl Fn(&str, &str) -> Option<Value>,
-        user_now: Option<&Value>,
-        locale_now: Option<&Value>,
-        rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
-        rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
-    ) -> Vec<crate::render_store::Stale> {
+    pub(super) fn stale<M, L, E, RU, RL>(&self, process: &SessionKey, reads: crate::render_store::StaleReads<'_, M, L, E, RU, RL>) -> Vec<crate::render_store::Stale>
+    where
+        M: Fn(&str) -> Option<String>,
+        L: Fn(&str) -> bool,
+        E: Fn(&str, &str) -> Option<Value>,
+        RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
+        RL: Fn(&BindingContext, &Value) -> BindingContext,
+    {
         let Some(mut lent) = self.records.write_existing(ProcessRef::of(process), |record| record.renders.lend()) else {
             return Vec::new();
         };
-        let out = lent.stale(&self.shared, crate::render_store::StaleReads { meter, islands, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale });
+        let out = lent.stale(&self.shared, reads);
         self.records.write(process, |record| record.renders.take_back(lent));
         out
     }

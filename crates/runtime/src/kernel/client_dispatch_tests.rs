@@ -3365,7 +3365,7 @@ fn two_client_dispatches_never_read_each_others_outcomes() {
         .into_iter()
         .map(|name| {
             let (sent, answer) = std::sync::mpsc::channel();
-            kernel.dispatch_with_server_leg_later("Main", name, None, "BUMP", Value::Null, None, Box::new(move |ran| {
+            kernel.dispatch_with_server_leg_later(super::ClientFire { orbital: "Main", trait_name: name, entity_id: None, event: "BUMP", payload: Value::Null, client_id: None }, Box::new(move |ran| {
                 let _ = sent.send(ran);
             }));
             (name, answer)
@@ -3451,6 +3451,7 @@ fn pushed_from(emitter: Option<&str>) -> (bool, bool) {
     (stream.next(&kernel).is_err(), anonymous.next(&kernel).is_err())
 }
 
+/// EXEC-FETCH-4a: the live-push door.
 #[test]
 fn a_live_item_of_an_unknown_trait_is_a_reported_fault_not_a_delivery() {
     assert_eq!(pushed_from(Some("Ghost")), (true, true));
@@ -3476,6 +3477,7 @@ fn a_live_push_of_an_entity_with_no_read_rule_reaches_no_peer() {
     assert!(pushed_to_a_peer(serde_json::json!({})).is_empty());
 }
 
+/// EXEC-FETCH-4a: the live-push door.
 #[test]
 fn a_read_server_row_is_never_pushed_to_a_client() {
     assert!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read_server": "read before a viewer exists" } })).is_empty());

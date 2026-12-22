@@ -71,6 +71,9 @@ impl SecretSource for StepCredentials {
     }
 }
 
+/// One scripted `os/` answer: its place in the step's `answers`, its operator, and the outcome until an ask takes it.
+type ScriptedOs = (usize, OsOp, Option<Result<Value, OsError>>);
+
 /// The host answers a replayed step scripts in its `answers` (G-CROSS-468): each is one ask's answer as a host gives
 /// it. An `os/` answer is plain ids and all, so the kernel unwraps, mints, budgets and routes exactly as it does live; an
 /// answer naming a client host ask (`runsOn: client`, G-STD-370) returns through the ask's declared completion as the web
@@ -79,7 +82,7 @@ impl SecretSource for StepCredentials {
 /// ended, through [`RuntimeKernel::dispatch_route`]; a host ask's answer is delivered the same way.
 #[derive(Default)]
 pub struct StepAnswers {
-    scripted: Mutex<Vec<(usize, OsOp, Option<Result<Value, OsError>>)>>,
+    scripted: Mutex<Vec<ScriptedOs>>,
     host: Mutex<Vec<(usize, String, Option<RelayedAnswer>)>>,
     pending: Mutex<Vec<(usize, String, bool)>>,
     deferred: Mutex<Vec<(CallSite, String, Deferred)>>,
@@ -248,7 +251,7 @@ pub fn trait_definitions(resolved: &OrbitalSchema) -> BTreeMap<String, Arc<Trait
 }
 
 fn to_value(json: &serde_json::Value) -> Result<Value, String> {
-    from_json_value(&json)
+    from_json_value(json)
         .map_err(|e| format!("Failed to convert JSON to evaluator value: {e}"))
 }
 
@@ -422,7 +425,7 @@ fn played_emits(outcome: &StepOutcome, timestamp: u64) -> Result<Vec<PlayedEmit>
             let payload =
                 match &e.payload {
                     serde_json::Value::Null => None,
-                    p => Some(from_json_value::<Value>(&p).map_err(|err| {
+                    p => Some(from_json_value::<Value>(p).map_err(|err| {
                         StepRefusal::new(format!("emit {} payload: {err}", e.event))
                     })?),
                 };
@@ -683,18 +686,24 @@ fn post_fire(
     turn.post_answered(dispatch, answer)
 }
 
+/// The kernel a replay with no live host runs on, and what answers its asks.
+pub struct ReplayParts<'a> {
+    pub kernel: &'a RuntimeKernel,
+    pub credentials: &'a StepCredentials,
+    pub answers: &'a StepAnswers,
+}
+
 /// The dispatch of a replay with no live host: asks answered by [`step_answer`], then each scripted deferring answer and
 /// each scripted client host answer delivered as its completion, in the order the asks were made, until none is left.
 pub fn replay_dispatch(
-    kernel: &RuntimeKernel,
-    credentials: &StepCredentials,
-    answers: &StepAnswers,
+    parts: &ReplayParts<'_>,
     trait_name: &str,
     fire: StepFire<'_>,
     payload: Value,
     session: Option<&str>,
     cost: bool,
 ) -> Result<DispatchOutcomes, String> {
+    let &ReplayParts { kernel, credentials, answers } = parts;
     let turn = match session {
         Some(session) => kernel.host_turn(Some(session)),
         None => kernel.program_turn(),
@@ -880,26 +889,36 @@ fn client_refusal_text(refused: crate::effects::response::EventResponse) -> Stri
     format!("{code}: {}", refused.error.unwrap_or_default())
 }
 
+/// Runs one step's firing: its trait, what it fires, its payload, `settleMs` and session.
+pub type StepDispatch<'d> = dyn FnMut(&str, StepFire<'_>, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String> + 'd;
+
+/// What one [`play_steps`] call plays its steps with.
+pub struct StepSetup<'a> {
+    pub clock: &'a StepClock,
+    pub credentials: &'a StepCredentials,
+    pub answers: &'a StepAnswers,
+    pub trait_defs: &'a BTreeMap<String, Arc<TraitDefinition>>,
+    pub live: bool,
+    pub keep_states: bool,
+    pub record_entity_after: bool,
+}
+
 /// What every step of one [`play_steps`] call is played with.
 struct Playing<'a> {
     kernel: &'a RuntimeKernel,
-    clock: &'a StepClock,
-    credentials: &'a StepCredentials,
-    answers: &'a StepAnswers,
-    trait_defs: &'a BTreeMap<String, Arc<TraitDefinition>>,
+    setup: &'a StepSetup<'a>,
     known: &'a BTreeMap<String, (String, DispatchMode)>,
-    live: bool,
-    keep_states: bool,
 }
 
 fn play_step(
     playing: &Playing<'_>,
     i: usize,
     step: &serde_json::Value,
-    dispatch: &mut dyn FnMut(&str, StepFire<'_>, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
+    dispatch: &mut StepDispatch<'_>,
     partial: &mut Vec<StepOutcome>,
 ) -> Result<StepResult, String> {
-    let &Playing { kernel, clock, credentials, answers, trait_defs, known, live, keep_states } = playing;
+    let &Playing { kernel, setup, known } = playing;
+    let &StepSetup { clock, credentials, answers, trait_defs, live, keep_states, record_entity_after: _ } = setup;
     let field = |key: &str| {
         step[key]
             .as_str()
@@ -1147,19 +1166,13 @@ fn every_state(kernel: &crate::kernel::Turn<'_>) -> BTreeMap<String, String> {
 /// The report is a [`StepReport`].
 pub fn play_steps(
     kernel: &RuntimeKernel,
-    clock: &StepClock,
-    credentials: &StepCredentials,
-    answers: &StepAnswers,
-    trait_defs: &BTreeMap<String, Arc<TraitDefinition>>,
+    setup: &StepSetup<'_>,
     steps: &[serde_json::Value],
-    live: bool,
-    keep_states: bool,
-    record_entity_after: bool,
-    dispatch: &mut dyn FnMut(&str, StepFire<'_>, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
+    dispatch: &mut StepDispatch<'_>,
 ) -> Result<StepReport, StepRefusal> {
-    kernel.set_record_entity_after(record_entity_after);
+    kernel.set_record_entity_after(setup.record_entity_after);
     let known = kernel.program_turn().trait_snapshot(None);
-    let playing = Playing { kernel, clock, credentials, answers, trait_defs, known: &known, live, keep_states };
+    let playing = Playing { kernel, setup, known: &known };
     let mut reports = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let mut partial: Vec<StepOutcome> = Vec::new();
@@ -1249,17 +1262,8 @@ mod tests {
         let steps = steps.as_array().unwrap().clone();
         let credentials = StepCredentials::new();
         let answers = StepAnswers::new();
-        play_steps(
-            &kernel,
-            &clock,
-            &credentials,
-            &answers,
-            &defs,
-            &steps,
-            false,
-            true,
-            true,
-            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false),
+        play_steps(&kernel, &StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live: false, keep_states: true, record_entity_after: true }, &steps,
+            &mut |t, e, p, _, s| replay_dispatch(&ReplayParts { kernel: &kernel, credentials: &credentials, answers: &answers }, t, e, p, s, false),
         )
         .map(|report| serde_json::to_value(report).unwrap())
     }
@@ -1293,17 +1297,8 @@ mod tests {
         let steps = steps.as_array().unwrap().clone();
         let credentials = StepCredentials::new();
         let answers = StepAnswers::new();
-        play_steps(
-            &kernel,
-            &clock,
-            &credentials,
-            &answers,
-            &defs,
-            &steps,
-            false,
-            true,
-            true,
-            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false),
+        play_steps(&kernel, &StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live: false, keep_states: true, record_entity_after: true }, &steps,
+            &mut |t, e, p, _, s| replay_dispatch(&ReplayParts { kernel: &kernel, credentials: &credentials, answers: &answers }, t, e, p, s, false),
         )
         .map(|report| serde_json::to_value(report).unwrap())
         .map_err(|r| r.error)
@@ -1418,9 +1413,9 @@ mod tests {
         let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
         let posted = std::cell::RefCell::new(None);
         let steps = vec![serde_json::json!({ "trait": trait_name, "event": "ASK", "session": session })];
-        let _ = play_steps(&kernel, &clock, &credentials, &answers, &defs, &steps, false, true, true, &mut |t, e, p, _, s| {
+        let _ = play_steps(&kernel, &StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live: false, keep_states: true, record_entity_after: true }, &steps, &mut |t, e, p, _, s| {
             *posted.borrow_mut() = Some(s.map(str::to_string));
-            replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false)
+            replay_dispatch(&ReplayParts { kernel: &kernel, credentials: &credentials, answers: &answers }, t, e, p, s, false)
         });
         posted.into_inner().flatten()
     }
@@ -1995,8 +1990,8 @@ mod tests {
         let defs = trait_definitions(&schema);
         kernel.register_schema(schema).unwrap();
         let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
-        play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, keep_states, true,
-            &mut |t, e, p, _, s| replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false))
+        play_steps(&kernel, &StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live: false, keep_states, record_entity_after: true }, steps.as_array().unwrap(),
+            &mut |t, e, p, _, s| replay_dispatch(&ReplayParts { kernel: &kernel, credentials: &credentials, answers: &answers }, t, e, p, s, false))
         .expect("the steps play")
     }
 
@@ -2038,9 +2033,9 @@ mod tests {
             kernel.register_schema(schema).unwrap();
             let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
             let mut seen = false;
-            play_steps(&kernel, &clock, &credentials, &answers, &defs, steps.as_array().unwrap(), false, false, ask, &mut |t, e, p, _, s| {
+            play_steps(&kernel, &StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live: false, keep_states: false, record_entity_after: ask }, steps.as_array().unwrap(), &mut |t, e, p, _, s| {
                 seen |= kernel.records_entity_after();
-                replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false)
+                replay_dispatch(&ReplayParts { kernel: &kernel, credentials: &credentials, answers: &answers }, t, e, p, s, false)
             })
             .expect("the steps play");
             seen
@@ -2096,21 +2091,12 @@ mod tests {
             { "trait": "Modes", "from": "NORMAL", "event": "KEY", "payload": { "key": "i" } },
             { "trait": "Modes", "from": "NORMAL", "event": "KEY", "payload": { "key": "v" } }
         ]);
-        let report = play_steps(
-            &kernel,
-            &clock,
-            &credentials,
-            &answers,
-            &defs,
-            steps.as_array().unwrap(),
-            false,
-            true,
-            true,
+        let report = play_steps(&kernel, &StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live: false, keep_states: true, record_entity_after: true }, steps.as_array().unwrap(),
             &mut |t, e, p, _, s| {
                 if serde_json::to_value(&p).unwrap()["key"] == "i" {
                     Err("Payload validation failed for event 'KEY': key (wrong-type)".to_string())
                 } else {
-                    replay_dispatch(&kernel, &credentials, &answers, t, e, p, s, false)
+                    replay_dispatch(&ReplayParts { kernel: &kernel, credentials: &credentials, answers: &answers }, t, e, p, s, false)
                 }
             },
         )

@@ -135,7 +135,7 @@ pub enum ContractQuery {
     #[serde(rename_all = "camelCase")]
     DispatchRefusal {
         orbital: String,
-        request: crate::effects::response::EventRequest,
+        request: Box<crate::effects::response::EventRequest>,
         #[serde(default)]
         input: bool,
         #[serde(default)]
@@ -385,6 +385,11 @@ impl RuntimeKernel {
     /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`None`: no viewer):
     /// the rows a viewer reads, as JSON.
     pub(crate) fn read_rows_as(&self, entity: &str, rows: &[Value], viewer: Option<&serde_json::Value>, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> Result<serde_json::Value, String> {
+        self.read_rows_through(&*self.io, entity, rows, viewer, meter, islands)
+    }
+
+    /// [`Self::read_rows_as`] with the memberships `@held` names read from `source`: a step passes its own view, so they park it.
+    pub(crate) fn read_rows_through(&self, source: &dyn crate::entity_source::EntitySource, entity: &str, rows: &[Value], viewer: Option<&serde_json::Value>, meter: Option<&Arc<orbital_core_eval::evaluator::steps::StepMeter>>, islands: Option<&orbital_core_eval::evaluator::islands::RunIslands>) -> Result<serde_json::Value, String> {
         let bindings = match viewer.filter(|v| !v.is_null()) {
             None => serde_json::json!({ "state": "idle" }),
             Some(user) => serde_json::json!({ "user": user, "state": "idle" }),
@@ -401,7 +406,7 @@ impl RuntimeKernel {
         if let Some(islands) = islands {
             ctx.set_islands(islands.clone());
         }
-        let ctx = self.held_read_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx).map_err(|fault| fault.to_string())?;
+        let ctx = self.held_read_from(source, &policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx).map_err(|fault| fault.to_string())?;
         let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;
         let scoped = orbital_core_base::js_readable::to_js_readable_json(&scoped)?;
         from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))

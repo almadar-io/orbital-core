@@ -385,11 +385,13 @@ pub(crate) fn drive_turn_asking(kernel: &crate::kernel::RuntimeKernel, message: 
     turn_loop(kernel, message, progress, None)
 }
 
+type TurnAnswer<'a> = &'a (dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Sync);
+
 fn turn_loop(
     kernel: &crate::kernel::RuntimeKernel,
     message: &crate::kernel::Turn<'_>,
     mut progress: Progress<DispatchOutcomes>,
-    answer: Option<&(dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Sync)>,
+    answer: Option<TurnAnswer<'_>>,
 ) -> Asking {
     loop {
         match progress {

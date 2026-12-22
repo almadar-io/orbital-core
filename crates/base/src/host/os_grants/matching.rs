@@ -241,7 +241,26 @@ pub(super) fn family_narrow<G: GrantFamily>(asker: &[G], guest: &[G]) -> Vec<G> 
 
 impl OsGrants {
     pub fn is_empty(&self) -> bool {
-        OsGrants { config_gated: Vec::new(), ..self.clone() } == OsGrants::default()
+        // Exhaustive, so a new family does not compile until it is answered here.
+        let OsGrants { fs, exec, net, env, stdio, sys, desktop, dev, mem, kernel, ffi, gpu, proc, sched, clock, credentials, kv, anchored, config_gated: _ } = self;
+        fs.is_empty()
+            && exec.is_empty()
+            && net.is_empty()
+            && env.is_empty()
+            && stdio.is_empty()
+            && sys.is_empty()
+            && desktop.is_empty()
+            && dev.is_empty()
+            && mem.is_empty()
+            && kernel.is_empty()
+            && ffi.is_empty()
+            && gpu.is_empty()
+            && proc.is_empty()
+            && sched.is_empty()
+            && clock.is_empty()
+            && credentials.is_empty()
+            && kv.is_empty()
+            && anchored.is_empty()
     }
 
     /// Adds every entry of `other` this set does not already hold; a glob or target already present gains

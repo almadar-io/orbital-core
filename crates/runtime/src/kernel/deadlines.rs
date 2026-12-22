@@ -10,6 +10,9 @@ use orbital_core_base::value::Shared;
 /// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
 pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 
+/// The rows one session holds due, each its state entity and entity id.
+type SessionRows = (Option<Arc<str>>, Vec<(String, String)>);
+
 /// How an armed event's tick is named where it leaves the table as text (a due tick handed to a host, and handed back).
 const ARMED_PREFIX: &str = "$armed:";
 
@@ -721,7 +724,7 @@ impl RuntimeKernel {
             }
             return taken;
         }
-        let mut by_session: Vec<(Option<Arc<str>>, Vec<(String, String)>)> = Vec::new();
+        let mut by_session: Vec<SessionRows> = Vec::new();
         for (armed, state_entity, row) in self.take_due_rows(&trait_name, &tick, deadline_now) {
             match by_session.iter_mut().find(|(held, _)| *held == armed) {
                 Some((_, rows)) => rows.push((state_entity, row)),

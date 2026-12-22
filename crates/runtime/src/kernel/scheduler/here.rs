@@ -278,7 +278,7 @@ impl HereQueue {
                                 Some(false) => {}
                                 None => state.stalled = Some(Self::arm_stall(queue)),
                             }
-                        } else if !serves && !(awaits_landings && state.landing > 0) {
+                        } else if !(serves || awaits_landings && state.landing > 0) {
                             return Drained::Idle;
                         }
                     }
@@ -293,7 +293,7 @@ impl HereQueue {
                 state = self.run_locked(state, run).0;
                 continue;
             }
-            if !serves && !(awaits_landings && state.landing > 0) && !others(&state) {
+            if !(serves || awaits_landings && state.landing > 0 || others(&state)) {
                 return Drained::Idle;
             }
             if !sleeps {

@@ -4330,6 +4330,8 @@ mod hosted_step {
     struct ReadingHost {
         kernel: Arc<RuntimeKernel>,
         reads: Arc<AtomicUsize>,
+        /// `Some`: a handed step is posted to the guest's mailbox, behind this event when one is named. `None`: run here.
+        interposed: Option<Option<(&'static str, &'static str)>>,
     }
 
     impl GuestHost for ReadingHost {
@@ -4374,6 +4376,16 @@ mod hosted_step {
         }
         fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
             let orbital_core_runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, frame, done, .. } = ask;
+            if let Some(before) = self.interposed {
+                use orbital_core_runtime::kernel::viewer_dispatch::{event_start, isolated_step_start, PostTo, ViewerDispatch};
+                let turn = self.kernel.program_turn();
+                let post = |start| turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Guest { calls_back: false });
+                if let Some((moved, event_in)) = before {
+                    post(event_start(moved.to_string(), None, event_in.to_string(), Value::Null, None, None, None)).when_ready(|_| {});
+                }
+                let start = isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
+                return post(start).when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
+            }
             done((|| -> Result<DispatchOutcomes, String> {
                 let mut progress = self.kernel.program_turn().start_isolated_step(trait_name, row, event, payload, tick, frame).map_err(|e| format!("{e:?}"))?;
                 loop {
@@ -4442,7 +4454,7 @@ mod hosted_step {
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         if hosted {
             let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
-            kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads) }))));
+            kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads), interposed: None }))));
         }
         let program: Value = from_json_value(&json!({ "program": reading_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
@@ -4482,11 +4494,54 @@ mod hosted_step {
             { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.answers.0.step"]] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
-        kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default() }))));
+        kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: None }))));
         let program: Value = from_json_value(&json!({ "program": bumping_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         let got = run(&kernel, "STEP");
         (got, guest_kernel.program_turn().snapshot_trait("Bump", None).state)
+    }
+
+    /// A delivery whose listen guard reads `@entity.n = 0`, stepped on a hosted guest whose host runs `interposed` first.
+    fn guarded_delivery(interposed: Option<(&'static str, &'static str)>) -> serde_json::Value {
+        let kernel = opener_granted(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] },
+            { "from": "idle", "to": "idle", "event": "STEP", "effects": [
+                ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Bump", "from": "idle", "delivery": { "at": 0 }, "payload": {} }]]
+            ] }
+        ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
+        let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: Some(interposed) }))));
+        let mut guest = bumping_guest();
+        let bump = &mut guest["orbitals"][0]["traits"][0];
+        bump["listens"] = json!([{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" }, "guard": ["=", "@entity.n", 0] }]);
+        bump["stateMachine"]["transitions"].as_array_mut().unwrap().push(json!({ "from": "idle", "to": "idle", "event": "HEARD" }));
+        let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
+        let _ = guest_kernel.start_owners();
+        let _ = kernel.start_owners();
+        run(&kernel, "STEP")["got"].clone()
+    }
+
+    fn bounded_delivery(interposed: Option<(&'static str, &'static str)>) -> serde_json::Value {
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = answered.send(guarded_delivery(interposed));
+        });
+        answer.recv_timeout(std::time::Duration::from_secs(5)).expect("the hosted delivery answers")
+    }
+
+    #[test]
+    fn a_hosted_steps_listen_guard_is_judged_in_the_guests_own_step_message() {
+        let got = bounded_delivery(Some(("Bump", "BUMP")));
+        assert_eq!(got["delivered"], json!(false), "{got}");
+    }
+
+    #[test]
+    fn control_a_hosted_delivery_with_nothing_in_between_is_delivered() {
+        let got = bounded_delivery(None);
+        assert_eq!(got["delivered"], json!(true), "{got}");
     }
 
     fn faced_guest() -> serde_json::Value {
@@ -4505,7 +4560,7 @@ mod hosted_step {
             ] }
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
-        kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::default() }))));
+        kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::default(), interposed: None }))));
         let program: Value = from_json_value(&json!({ "program": faced_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         entity(&kernel)["got"].clone()
@@ -4520,7 +4575,7 @@ mod hosted_step {
             ] }
         ]), held, opener_egress, KernelConfig::default());
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
-        kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default() }))));
+        kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: Arc::clone(&guest_kernel), reads: Arc::default(), interposed: None }))));
         let payload: Value = from_json_value(&json!({ "program": program })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
@@ -4798,7 +4853,7 @@ mod hosted_step {
         ]), json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }] }));
         if hosted {
             let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
-            kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads) }))));
+            kernel.set_guest_hosting(Arc::new(ReadingHosting(Arc::new(ReadingHost { kernel: guest_kernel, reads: Arc::clone(&reads), interposed: None }))));
         }
         let program: Value = from_json_value(&json!({ "program": asking_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();

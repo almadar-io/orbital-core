@@ -38,8 +38,12 @@ struct Points {
     expected: std::collections::VecDeque<String>,
     /// The mailboxes holding a recorded message the recording does not run yet, as `(pool, process, wake)`: each woken when it moves.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    refused: Vec<(u64, String, Box<dyn FnOnce() + Send>)>,
+    refused: Vec<Refused>,
 }
+
+/// One mailbox held back: `(pool, process, wake)`.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+type Refused = (u64, String, Box<dyn FnOnce() + Send>);
 
 pub use super::process::{RecordedEntry, RecordedMessage};
 

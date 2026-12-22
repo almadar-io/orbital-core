@@ -4,7 +4,7 @@ use super::*;
 use super::persist_batch::{holds_written, is_replacement};
 use crate::row_query::NotExpressible;
 use crate::entity_access::{
-    admit_write, check_update_write, plan_write, read_gate, Denied, EntityAccessPolicies, Existing, Planned, ReadScope, WritePlan,
+    admit_write, check_update_write, plan_write, read_gate, AccessDenied, Denied, EntityAccessPolicies, Existing, Planned, ReadScope, WritePlan,
     ReadSite, WriteActor, WriteMode,
 };
 
@@ -77,14 +77,12 @@ impl EffectExecutor {
     }
 
     /// The failure of a write that did not happen. A refused row key is a refused argument (EXEC-STEP-7).
-    pub(super) fn failed_write(effect: Effect, message: &str, code: Option<ServerEffectCode>) -> EffectResult {
-        let failed = match code {
-            Some(ServerEffectCode::NoRowKey) => ArgError::Refused(message.to_string()).into_result(effect),
-            _ => EffectResult::failed(effect, message),
-        };
+    pub(super) fn failed_write(effect: Effect, message: &str, code: RefusedAs) -> EffectResult {
         match code {
-            Some(code) => failed.with_code(code),
-            None => failed,
+            RefusedAs::Code(code @ ServerEffectCode::NoRowKey) => ArgError::Refused(message.to_string()).into_result(effect).with_code(code),
+            RefusedAs::Code(code) => EffectResult::failed(effect, message).with_code(code),
+            RefusedAs::Unevaluated => EffectResult::unevaluated(effect, message),
+            RefusedAs::Plain => EffectResult::failed(effect, message),
         }
     }
 
@@ -95,11 +93,11 @@ impl EffectExecutor {
         existing: Value,
         entity_type: &str,
         entity_id: &str,
-        code: &mut Option<ServerEffectCode>,
+        code: &mut RefusedAs,
     ) -> Result<Value, String> {
         match row_where {
             Some(guard) if !guard.matches(&existing) => {
-                *code = Some(ServerEffectCode::NotFound);
+                *code = RefusedAs::Code(ServerEffectCode::NotFound);
                 Err(format!("{entity_type} {entity_id} not found"))
             }
             _ => Ok(existing),
@@ -112,12 +110,12 @@ impl EffectExecutor {
         persistence: &dyn PersistenceHandler,
         entity_type: &str,
         entity_id: &str,
-        code: &mut Option<ServerEffectCode>,
+        code: &mut RefusedAs,
     ) -> Result<Value, String> {
         match persistence.find(entity_type, entity_id)? {
             Some(row) => Ok(row),
             None => {
-                *code = Some(ServerEffectCode::NotFound);
+                *code = RefusedAs::Code(ServerEffectCode::NotFound);
                 Err(format!("{entity_type} {entity_id} not found"))
             }
         }
@@ -143,11 +141,12 @@ impl EffectExecutor {
     }
 
     /// A refused plan as the message and the code a failed persist carries.
-    fn refusal(denied: Denied) -> Refusal {
+    pub(super) fn refusal(denied: Denied) -> Refusal {
         match denied {
-            Denied::Access(denied) | Denied::Unjudged(denied) => (denied.into_message(), Some(ServerEffectCode::Denied)),
-            Denied::Missing(message) => (message, None),
-            Denied::Derived(message) => (message, Some(ServerEffectCode::DerivedFailed)),
+            Denied::Access(denied) => (denied.into_message(), RefusedAs::Code(ServerEffectCode::Denied)),
+            Denied::Unjudged(denied) => (denied.into_message(), RefusedAs::Unevaluated),
+            Denied::Missing(message) => (message, RefusedAs::Plain),
+            Denied::Derived(message) => (message, RefusedAs::Code(ServerEffectCode::DerivedFailed)),
         }
     }
 
@@ -159,7 +158,7 @@ impl EffectExecutor {
         if policies.is_none() && self.entity_policies.is_some() {
             return Err((
                 format!("`{entity_type}` is not an entity of this program, so nothing was written"),
-                Some(ServerEffectCode::UndeclaredEntity),
+                RefusedAs::Code(ServerEffectCode::UndeclaredEntity),
             ));
         }
         let actor = Self::write_actor(policies.is_some(), ctx);
@@ -175,7 +174,7 @@ impl EffectExecutor {
                         let held = (entity_type.to_string(), entity_id);
                         basis = match view.get(&held) {
                             Some(row) => row.clone(),
-                            None => persistence.find(entity_type, &held.1).map_err(|message| (message, None))?,
+                            None => persistence.find(entity_type, &held.1).map_err(|message| (message, RefusedAs::Plain))?,
                         };
                         key = Some(held);
                     }
@@ -256,7 +255,7 @@ impl EffectExecutor {
     }
 
     /// A write's rules refused it, or could not be evaluated: the failure's code comes from the typed refusal.
-    pub(super) fn refused(denied: Denied, code: &mut Option<ServerEffectCode>) -> String {
+    pub(super) fn refused(denied: Denied, code: &mut RefusedAs) -> String {
         let (message, refused_as) = Self::refusal(denied);
         *code = refused_as;
         message
@@ -270,7 +269,7 @@ impl EffectExecutor {
         entity_type: &str,
         entity_id: &str,
         guard: Option<&RowPredicate>,
-        code: &mut Option<ServerEffectCode>,
+        code: &mut RefusedAs,
     ) -> Result<Value, String> {
         if let Some(guard) = guard {
             if let RowWriteOutcome::Updated { before, .. } | RowWriteOutcome::Deleted { before } =
@@ -294,16 +293,16 @@ impl EffectExecutor {
             }
             (RowWriteOutcome::Updated { row, .. }, PersistOperation::Update | PersistOperation::Upsert) => Ok(row),
             (RowWriteOutcome::DuplicateId, _) => {
-                *code = Some(ServerEffectCode::DuplicateId);
+                *code = RefusedAs::Code(ServerEffectCode::DuplicateId);
                 Err(format!("{entity_type} {entity_id} already exists"))
             }
             (RowWriteOutcome::Deleted { .. }, PersistOperation::Delete) => Ok(Value::Null),
             (RowWriteOutcome::NotFound, _) => {
-                *code = Some(ServerEffectCode::NotFound);
+                *code = RefusedAs::Code(ServerEffectCode::NotFound);
                 Err(format!("{entity_type} {entity_id} not found"))
             }
             (RowWriteOutcome::Refused, _) => {
-                *code = Some(ServerEffectCode::Denied);
+                *code = RefusedAs::Code(ServerEffectCode::Denied);
                 Err(format!(
                     "@{operation:?} denied: the declared access policy for `{entity_type}` rejected this row"
                 ))
@@ -344,7 +343,7 @@ impl EffectExecutor {
         &self,
         write: PushedArgs<'_>,
         ctx: &BindingContext,
-        code: &mut Option<ServerEffectCode>,
+        code: &mut RefusedAs,
         written: &mut Written,
     ) -> Option<Result<Value, String>> {
         let PushedArgs { persistence, operation, entity_type, entity_id, data, policy, declared_required, row_where } = write;
@@ -428,7 +427,7 @@ impl EffectExecutor {
 
     /// The row a store answered for a create or upsert: one with no string id cannot be addressed or undone.
     fn identified(entity_type: &str, row: Value) -> Result<Value, String> {
-        if !row.as_object().and_then(|o| o.get("id")).and_then(Value::as_str).is_some_and(|id| !id.is_empty()) {
+        if row.as_object().and_then(|o| o.get("id")).and_then(Value::as_str).is_none_or(|id| id.is_empty()) {
             return Err(format!("{entity_type}: the store wrote a row and answered it without a string id"));
         }
         Ok(row)
@@ -470,7 +469,7 @@ impl EffectExecutor {
         persistence: &dyn PersistenceHandler,
         entity_type: &str,
         data: &Value,
-        code: &mut Option<ServerEffectCode>,
+        code: &mut RefusedAs,
         written: &mut Written,
     ) -> Result<Value, String> {
         let key = Self::row_key_ref(PersistOperation::Create, None, data);
@@ -490,7 +489,7 @@ impl EffectExecutor {
                 });
             }
             if persistence.find(entity_type, id)?.is_some() {
-                *code = Some(ServerEffectCode::DuplicateId);
+                *code = RefusedAs::Code(ServerEffectCode::DuplicateId);
                 return Err(format!("{entity_type} {id} already exists"));
             }
         }
@@ -513,11 +512,11 @@ impl EffectExecutor {
         entity_type: &str,
         data: &Value,
         ctx: &BindingContext,
-        code: &mut Option<ServerEffectCode>,
+        code: &mut RefusedAs,
         written: &mut Written,
     ) -> Result<Value, String> {
         let Some(id) = Self::row_key(PersistOperation::Upsert, None, data) else {
-            *code = Some(ServerEffectCode::NoRowKey);
+            *code = RefusedAs::Code(ServerEffectCode::NoRowKey);
             return Err(format!("persist upsert {entity_type}: the row names no id"));
         };
         let id = id.as_str();
@@ -661,11 +660,11 @@ impl EffectExecutor {
         entity_type: &str,
         entity_id: &str,
         ctx: &BindingContext,
-        code: &mut Option<ServerEffectCode>,
+        code: &mut RefusedAs,
     ) -> Result<Value, String> {
         let policy = match read_gate(policies, entity_type, ReadSite::of(ctx)) {
             ReadScope::Refused(message) => {
-                *code = Some(ServerEffectCode::Denied);
+                *code = RefusedAs::Code(ServerEffectCode::Denied);
                 return Err(message);
             }
             ReadScope::Scoped(policy) => Some(policy),
@@ -674,7 +673,7 @@ impl EffectExecutor {
         let mut rows = vec![persistence.read(entity_type, entity_id)?];
         crate::entity_access::apply_read_access(&mut rows, policy.as_ref(), None, ctx, entity_type).map_err(|fault| fault.to_string())?;
         rows.pop().ok_or_else(|| {
-            *code = Some(ServerEffectCode::Denied);
+            *code = RefusedAs::Code(ServerEffectCode::Denied);
             format!("@Read denied: the declared `@read` of `{entity_type}` hides this row")
         })
     }
@@ -722,13 +721,17 @@ impl EffectExecutor {
                     Err(fault) => {
                         let message = fault.to_string();
                         self.log_store_failure("Persist", entity_type, &message);
-                        return Self::failed_write(effect, &message, None);
+                        return Self::failed_write(effect, &message, RefusedAs::Plain);
                     }
                 }
             } else {
-                match persistence.bind_held(&directives, ctx) {
+                match persistence.bind_held_read(&directives, ctx) {
                     Ok(bound) => bound,
-                    Err(message) => return EffectResult::failed(effect, &message),
+                    Err(fault) => {
+                        let (message, code) = Self::refusal(Denied::Unjudged(AccessDenied(fault.to_string())));
+                        self.log_store_failure("Persist", entity_type, &message);
+                        return Self::failed_write(effect, &message, code);
+                    }
                 }
             };
             let ctx = &*bound;
@@ -762,7 +765,7 @@ impl EffectExecutor {
                 },
             };
 
-            let mut code: Option<ServerEffectCode> = None;
+            let mut code = RefusedAs::Plain;
             let declared_required: &[String] = match policies {
                 Some(policies) => &policies.required_fields,
                 None => &[],
@@ -778,14 +781,14 @@ impl EffectExecutor {
                 }
                 PersistOperation::Read => match self.resolve_update_id(id, resolved_data, ctx) {
                     Err(e) => {
-                        code = Some(ServerEffectCode::NoRowKey);
+                        code = RefusedAs::Code(ServerEffectCode::NoRowKey);
                         Err(e)
                     }
                     Ok(entity_id) => self.read_row(persistence.as_ref(), policies, entity_type, &entity_id, ctx, &mut code),
                 },
                 PersistOperation::Update => match self.resolve_update_id(id, resolved_data, ctx) {
                     Err(e) => {
-                        code = Some(ServerEffectCode::NoRowKey);
+                        code = RefusedAs::Code(ServerEffectCode::NoRowKey);
                         Err(e)
                     }
                     Ok(entity_id) => match if Self::names_ruled_field(policies, resolved_data) {
@@ -827,11 +830,11 @@ impl EffectExecutor {
                 },
                 PersistOperation::Delete => match self.resolve_id(id, ctx) {
                     Err(e) => {
-                        code = Some(ServerEffectCode::NoRowKey);
+                        code = RefusedAs::Code(ServerEffectCode::NoRowKey);
                         Err(e)
                     }
                     Ok(entity_id) if entity_id.is_empty() => {
-                        code = Some(ServerEffectCode::NoRowKey);
+                        code = RefusedAs::Code(ServerEffectCode::NoRowKey);
                         Err(NO_ROW_KEY.to_string())
                     }
                     Ok(entity_id) => match self.pushed_write(

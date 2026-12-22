@@ -76,7 +76,7 @@ pub enum RequestPlan {
     /// A declared external input of the trait.
     Input { trait_name: String },
     /// The event to the trait the request names.
-    Targeted { trait_name: String, delivery: Option<DeliveryRecord>, log: Option<DispatchLog> },
+    Targeted { trait_name: String, delivery: Option<DeliveryRecord> },
     /// A mount batch: the seeds asked for, those the session has not already seeded, those of them this server answers,
     /// and the rows it restored.
     Mount { seeds: Vec<MountSeed>, unseeded: Vec<MountSeed>, answered: Vec<MountSeed>, restored_rows: ValueMap, owed: std::collections::HashSet<String> },
@@ -118,7 +118,7 @@ impl RequestRun {
 
 /// A request answered before any dispatch, or opened to run.
 pub enum Opened {
-    Answered(EventResponse),
+    Answered(Box<EventResponse>),
     Run(Box<RequestRun>),
 }
 
@@ -188,10 +188,7 @@ impl RuntimeKernel {
             }
         }
         // EXEC-TICK-5: the one firing of a `[runtime]` singleton covers no row, which a `.lolo` kernel's item names `""`.
-        let rows: Vec<String> = covered.into_iter().map(|row| match row.entity_id {
-            Some(id) => id,
-            None => String::new(),
-        }).collect();
+        let rows: Vec<String> = covered.into_iter().map(|row| row.entity_id.unwrap_or_default()).collect();
         Ok(LegRecord::of(
             [
                 ("kind", Value::from("tick")),
@@ -233,7 +230,7 @@ impl RuntimeKernel {
         let entity_id = Value::from(run.entity_id.clone());
         let payload = run.payload.clone();
         Ok(match &run.plan {
-            RequestPlan::Targeted { delivery: Some(_), .. } | RequestPlan::Targeted { log: Some(_), .. } => {
+            RequestPlan::Targeted { delivery, .. } if delivery.is_some() || request.dispatch_log.is_some() => {
                 return Err(RequestFailure::of("UNSUPPORTED", 400, "program/dispatch: a leg continuing a delivered dispatch does not run on the .lolo kernel yet"))
             }
             RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => LegRecord::of(
@@ -311,18 +308,18 @@ impl crate::kernel::Turn<'_> {
             let locale = refused.rejections.as_ref().and_then(|r| r.first()).is_some_and(|r| r.code == TransitionRejectionCode::LocaleNotDeclared);
             return match locale {
                 true => Err(RequestFailure::of("LOCALE_NOT_DECLARED", 400, refused.error.unwrap_or_default())),
-                false => Ok(Opened::Answered(refused)),
+                false => Ok(Opened::Answered(Box::new(refused))),
             };
         }
         if let Some(released) = self.kernel().release_request(orbital, request) {
-            return Ok(Opened::Answered(released));
+            return Ok(Opened::Answered(Box::new(released)));
         }
         let detail = match routed {
             Some(detail) => detail,
             None => route()?,
         };
         if let Some(refusal) = request.payload.as_ref().and_then(super::awaiting_sidecar_refusal) {
-            return Ok(Opened::Answered(EventResponse::error(refusal)));
+            return Ok(Opened::Answered(Box::new(EventResponse::error(refusal))));
         }
         let admitted = self.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), caller.wire)?;
         self.kernel().record_request_mount(orbital, request);
@@ -332,11 +329,11 @@ impl crate::kernel::Turn<'_> {
         };
         let _in_session = session.as_deref().map(|session| self.enter_session(session));
         if let Some(answer) = self.answer_frames_since(request) {
-            return Ok(Opened::Answered(answer));
+            return Ok(Opened::Answered(Box::new(answer)));
         }
         if caller.channel() == crate::effects::response::RequestChannel::Client {
             if let Some(refused) = self.unmountable_start(orbital, request) {
-                return Ok(Opened::Answered(refused));
+                return Ok(Opened::Answered(Box::new(refused)));
             }
         }
         if caller.input && request.target_trait.is_none() {
@@ -352,13 +349,13 @@ impl crate::kernel::Turn<'_> {
         let plan = if caller.input {
             let trait_name = request.target_trait.clone().unwrap_or_default();
             if let Some(rejected) = rejected(&[(trait_name.as_str(), request.event.as_str())]) {
-                return Ok(Opened::Answered(rejected));
+                return Ok(Opened::Answered(Box::new(rejected)));
             }
             RequestPlan::Input { trait_name }
         } else if let Some(seeds) = request.mount_batch().filter(|seeds| !seeds.is_empty()) {
             let targets: Vec<(&str, &str)> = seeds.iter().map(|seed| (seed.r#trait.as_str(), seed.event.as_str())).collect();
             if let Some(rejected) = rejected(&targets) {
-                return Ok(Opened::Answered(rejected));
+                return Ok(Opened::Answered(Box::new(rejected)));
             }
             let plan = self.prepare_mount(&restored, seeds, request.traits.as_deref(), request.entity_by_trait.as_ref(), Some(&entity_id));
             let answered = self.kernel().answered_mount_seeds(&plan.unseeded, &plan.owed);
@@ -371,9 +368,9 @@ impl crate::kernel::Turn<'_> {
                 return Err(RequestFailure::of(refusal.code, refusal.status, format!("Trait not found: {trait_name}")));
             }
             if let Some(rejected) = rejected(&[(trait_name.as_str(), request.event.as_str())]) {
-                return Ok(Opened::Answered(rejected));
+                return Ok(Opened::Answered(Box::new(rejected)));
             }
-            RequestPlan::Targeted { trait_name, delivery: request.delivery.clone().map(|delivery| delivery.resolved(request.payload.as_ref())), log: request.dispatch_log.clone() }
+            RequestPlan::Targeted { trait_name, delivery: request.delivery.clone().map(|delivery| delivery.resolved(request.payload.as_ref())) }
         } else {
             let handlers = match request.traits.as_ref() {
                 Some(declared) => declared.iter().map(|carried| carried.r#trait.clone()).collect(),
@@ -382,7 +379,7 @@ impl crate::kernel::Turn<'_> {
             let held = self.held_states(&detail.traits, Some(&entity_id));
             let targets: Vec<(&str, &str)> = handlers.iter().map(|handler| (handler.as_str(), request.event.as_str())).collect();
             if let Some(rejected) = rejected(&targets) {
-                return Ok(Opened::Answered(rejected));
+                return Ok(Opened::Answered(Box::new(rejected)));
             }
             RequestPlan::Discover { handlers, held }
         };

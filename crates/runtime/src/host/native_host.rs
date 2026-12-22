@@ -107,7 +107,7 @@ pub(crate) fn run_guest_later(ask: &Answering, request: &IoRequest, done: crate:
         }
         None => Arc::new(HostedAsks),
     };
-    crate::kernel::run_guest_session_later(session, targets, event, payload, row, leg, reply, ask, scope, done);
+    crate::kernel::run_guest_session_later(session, crate::kernel::GuestSessionAsk { targets, event, payload, row, leg, reply }, ask, scope, done);
 }
 
 /// A keyed guest events request: its dispatch posted, `done` answered once it lands (G-ORBITAL-CORE-366).

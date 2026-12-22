@@ -163,10 +163,8 @@ impl RuntimeKernel {
         // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
         driver.run.context.carry_detached();
         self.store_calls.join_origin(call.key(), &origin);
-        match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone(), context, origin }) {
-            Ok(()) => StoreLeg { ask, driver: None, seed, call, round: None },
-            Err(pass) => StoreLeg { ask, driver: Some(pass.driver), seed, call, round: None },
-        }
+        self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone(), context, origin });
+        StoreLeg { ask, driver: None, seed, call, round: None }
     }
 
 
@@ -280,7 +278,7 @@ impl crate::kernel::Turn<'_> {
         name: crate::kernel::viewer_dispatch::DispatchName,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
-        self.await_entry(target, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, start)))
+        self.send_and_serve(target, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, start)))
     }
 
     /// [`Self::run_here_to`] for an event whose work takes the trait and event back ([`DispatchStart::event`]).
@@ -291,12 +289,12 @@ impl crate::kernel::Turn<'_> {
         event: String,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
-        self.await_entry(target, |prologue| {
+        self.send_and_serve(target, |prologue| {
             DispatchStart::event(trait_name, event, move |turn, trait_name, event| prologue.enter(turn, move |entered| start(entered, trait_name, event)))
         })
     }
 
-    fn await_entry(&self, target: Option<(&str, &str)>, make: impl FnOnce(EntryPrologue) -> DispatchStart) -> Result<DispatchOutcomes, KernelError> {
+    fn send_and_serve(&self, target: Option<(&str, &str)>, make: impl FnOnce(EntryPrologue) -> DispatchStart) -> Result<DispatchOutcomes, KernelError> {
         // The posted entry serves the tab its posting turn's host scope serves.
         let client = self.thread_context().host().and_then(|host| host.client()).map(|client| client.to_string());
         match self.post_entry_to(client, target, make) {
@@ -328,7 +326,7 @@ impl crate::kernel::Turn<'_> {
         // The send reads its mailbox from the posting turn's session, not from the dispatch.
         let _session = session.as_deref().map(|name| self.enter_session(name));
         // A refused entry drops `done`, which answers.
-        let posted = self.post_entry_to(session, None, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, move |entered| entry(entered))));
+        let posted = self.post_entry_to(session, None, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, entry)));
         if let Entry::Sent { reply, .. } = posted {
             reply.when_ready(|_| ());
         }
@@ -495,12 +493,11 @@ impl crate::kernel::Turn<'_> {
             }
             #[cfg(feature = "wire-drivers")]
             if let Some(leg) = c.socket.take() {
-                match self.kernel().drive_socket_leg(*leg) {
+                match self.kernel().drive_socket_leg(leg) {
                     crate::kernel::tls_sockets::LegStep::Ask(leg, request) => {
-                        let mut asks = crate::resumable::Asks::new();
-                        asks.push(request);
+                        let asks: crate::resumable::Asks = vec![request];
                         c.pending = number_requests(&mut c.next_id, asks);
-                        c.socket = Some(Box::new(leg));
+                        c.socket = Some(leg);
                         let requests = c.pending.clone();
                         return Ok(Progress::Await { continuation: c, requests });
                     }
@@ -655,7 +652,7 @@ impl crate::kernel::Turn<'_> {
                             held.lock().extend(traits);
                         }
                         let origin = self.origin();
-                        let call = self.kernel().store_calls.call_for(&ask, &origin);
+                        let call = self.kernel().store_calls.call_for(&ask, &origin, |frame| self.kernel().owner_pool().join_refusal(frame, &origin));
                         if call.follows() {
                             legs.push_back(StoreLeg { ask, driver: None, seed: None, call, round: None });
                             continue;

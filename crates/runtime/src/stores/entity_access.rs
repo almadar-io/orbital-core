@@ -1349,6 +1349,7 @@ fn resolve_memberships(
             (None, _) => Some(Vec::new()),
             (Some(_), None) => {
                 tracing::warn!(entity = %entity, "`@held` names an entity with no relation field to the identity entity; policy refuses");
+                fault.get_or_insert_with(|| ReadFault { entity: entity.clone(), message: "no relation field to the identity entity".into() });
                 None
             }
             (Some(viewer), Some(field)) => match memberships_of(source, entity, field, viewer) {
@@ -1452,18 +1453,8 @@ pub fn directives_of(policies: &EntityAccessPolicies, operation: PersistOperatio
 }
 
 /// `ctx` with `@held` bound for `directives` ([`resolve_held`]): the one door every site that evaluates or compiles an
-/// access policy passes its context through. `ctx` itself, no store read, when no directive names `@held`; an `Err` when
-/// the memberships are still awaited.
-pub fn bind_held<'a>(
-    directives: &[&Value],
-    identity_fields: &HashMap<String, String>,
-    source: &dyn crate::entity_source::EntitySource,
-    ctx: &'a BindingContext,
-) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
-    bind_memberships(directives, identity_fields, source, ctx).map(|(bound, _)| bound).map_err(|waiting| waiting.message)
-}
-
-/// [`bind_held`] for a read, which a failed or still awaited membership read fails: the context, and that fault.
+/// access policy passes its context through. `ctx` itself, no store read, when no directive names `@held`. A failed or
+/// still awaited membership read, or an entity `@held` cannot key by the viewer, comes back as the fault.
 pub fn bind_held_read<'a>(
     directives: &[&Value],
     identity_fields: &HashMap<String, String>,

@@ -1,0 +1,569 @@
+//! EXEC-CONC-14: one wait-for graph. A wait that could never be woken is refused; a message nobody awaits only queues.
+//! Both sides of every cycle are real parks reached through the public door.
+
+use orbital_core_base::effect_types::RuntimeEnvironment;
+use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, ViewerDispatch};
+use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink, OsCompletionSink};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use serde_json::{json, Value as Json};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const REFUSAL: &str = "EXEC-CONC-14";
+const INNER: Duration = Duration::from_secs(3);
+
+fn bounded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let body = std::thread::spawn(move || {
+        let _ = tx.send(run());
+    });
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(done) => done,
+        Err(RecvTimeoutError::Timeout) => panic!("a wait was never woken"),
+        Err(RecvTimeoutError::Disconnected) => std::panic::resume_unwind(body.join().expect_err("the body panicked")),
+    }
+}
+
+struct Served {
+    kernel: Arc<RuntimeKernel>,
+    sink: Arc<KernelCompletionSink>,
+    asked: Arc<Mutex<Vec<(String, CallSite)>>>,
+    _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+}
+
+/// A kernel whose host runs its owners; every keyed, routed `os/*` ask is recorded and deferred.
+fn serve(program: Json) -> Served {
+    let schema: OrbitalSchema = from_json_value(&program).expect("the program reads");
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    kernel.register_schema(schema).expect("the program registers");
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        handles.clone(),
+    ));
+    let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
+    let answer: Arc<dyn CompletionAnswerer> = {
+        let asked = Arc::clone(&asked);
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
+            IoRequest::Os { key: Some(key), site: Some(site), .. } => {
+                asked.lock().unwrap().push((key.clone(), site.clone()));
+                IoAnswer::ServiceDeferred
+            }
+            other => native.answer(ask, other),
+        })
+    };
+    let sink = Arc::new(KernelCompletionSink::new(
+        kernel.clone(),
+        answer,
+        Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
+    ));
+    handles.completions.set_sink(sink.clone());
+    Served { kernel, sink, asked, _handles: handles }
+}
+
+fn payload(value: Json) -> Value {
+    from_json_value(&value).unwrap()
+}
+
+type Reply = Receiver<Result<DispatchOutcomes, DispatchError>>;
+
+/// `event` to `trait_name`'s `row` from a host thread of its own.
+fn post(served: &Served, trait_name: &'static str, row: Option<&'static str>, event: &'static str, body: Json) -> Reply {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let kernel = Arc::clone(&served.kernel);
+    std::thread::spawn(move || {
+        let _ = tx.send(crate::support::door::run(&kernel.program_turn(), trait_name, row, event, payload(body)));
+    });
+    rx
+}
+
+fn answered(reply: &Reply, what: &str) -> DispatchOutcomes {
+    reply.recv_timeout(INNER).unwrap_or_else(|_| panic!("{what} was never answered")).unwrap_or_else(|e| panic!("{what} failed: {e}"))
+}
+
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + INNER;
+    while !ready() {
+        assert!(Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn asks(served: &Served, count: usize) {
+    until("the driver asked", || served.asked.lock().unwrap().len() >= count);
+}
+
+/// Time for a posted message to reach the mailbox it waits in; nothing public names that instant.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+fn complete(served: &Served, at: usize) {
+    let (key, site) = served.asked.lock().unwrap()[at].clone();
+    let sink = Arc::clone(&served.sink);
+    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+}
+
+fn field(served: &Served, trait_name: &str, row: Option<&str>, name: &str) -> Json {
+    serde_json::to_value(&served.kernel.program_turn().snapshot_trait(trait_name, row).entity).unwrap()[name].clone()
+}
+
+fn note(served: &Served, trait_name: &str, row: Option<&str>) -> String {
+    field(served, trait_name, row, "note").as_str().unwrap_or_default().to_string()
+}
+
+fn key_schema() -> Json {
+    json!([{ "name": "key", "type": "string" }])
+}
+
+fn job() -> Json {
+    json!({ "name": "Job", "persistence": "runtime", "fields": [
+        { "name": "id", "type": "string" },
+        { "name": "peer", "type": "string", "default": "" },
+        { "name": "note", "type": "string", "default": "" }] })
+}
+
+fn routes() -> Json {
+    json!({ "emit": { "success": "OK", "failure": "NO" } })
+}
+
+fn answered_routes(states: &str) -> [Json; 2] {
+    [
+        json!({ "from": states, "to": states, "event": "OK", "effects": [["set", "@entity.note", "ok"]] }),
+        json!({ "from": states, "to": states, "event": "NO", "effects": [["set", "@entity.note", "@payload.error"]] }),
+    ]
+}
+
+/// A trait whose only use is to give `triggers` of its listener a row key.
+fn feeder() -> Json {
+    json!({ "name": "Feeder", "linkedEntity": "Job",
+        "emits": [{ "event": "FEED", "scope": "external", "payloadSchema": key_schema() }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } })
+}
+
+fn keyed_listen(trigger: &str) -> Json {
+    json!([{ "event": "FEED", "triggers": trigger, "key": "@payload.key", "source": { "kind": "trait", "trait": "Feeder" } }])
+}
+
+/// The keyed `boot` trait `Node`: `GO`/`GO2` read a stored row and hold `Node`'s row meanwhile; `GOT` runs `on_got`;
+/// `PING` is a declared input that runs `on_ping`.
+fn node(on_got: Json, on_ping: Json) -> Json {
+    let fetch = |entity: &str| json!(["fetch", entity, { "id": "@payload.id", "emit": { "success": "GOT", "failure": "MISSED" } }]);
+    let remember = json!(["set", "@entity.peer", "@payload.peer"]);
+    let fresh = json!(["set", "@entity.note", ""]);
+    let [ok, no] = answered_routes("idle");
+    let ping = if on_ping.as_array().is_some_and(|effects| effects.iter().any(|e| e[0] == "fetch")) { "reading" } else { "idle" };
+    json!({ "name": "Node", "linkedEntity": "Job", "listens": keyed_listen("PING"),
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }],
+            "events": [{ "key": "PING", "name": "PING", "input": true, "payloadSchema": key_schema() }],
+            "transitions": [
+                { "from": "idle", "to": "reading", "event": "GO", "effects": [fresh.clone(), remember.clone(), fetch("Ticket")] },
+                { "from": "idle", "to": "reading", "event": "GO2", "effects": [fresh, remember, fetch("Note")] },
+                { "from": "reading", "to": "idle", "event": "GOT", "effects": on_got },
+                { "from": "reading", "to": "idle", "event": "MISSED", "effects": [["set", "@entity.note", "@payload.error"]] },
+                { "from": "idle", "to": ping, "event": "PING", "effects": on_ping },
+                ok, no] } })
+}
+
+/// A store driver orbital: `on_read` runs for `ROW_READ`; `WAITED`, `TOLD` and `UNTOLD` run as given.
+fn driver(name: &str, entity: &str, on_read: Json, on_waited: Json) -> Json {
+    let found = json!(["emit", "ROW_FOUND", { "key": "@entity.ask", "row": { "id": "t1", "title": "from the driver" } }]);
+    let failed = json!(["emit", "STORE_FAILED", { "key": "@entity.ask", "message": "@payload.error" }]);
+    json!({ "name": name,
+        "entity": { "name": entity, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "ask", "type": "string", "default": "" }] },
+        "traits": [{ "name": format!("{name}Driver"), "linkedEntity": entity,
+            "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "WAIT_FAILED", "name": "WAIT_FAILED" }, { "key": "TOLD", "name": "TOLD" }, { "key": "UNTOLD", "name": "UNTOLD" }],
+                "transitions": [
+                    { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": on_read },
+                    { "from": "ready", "to": "ready", "event": "WAITED", "effects": on_waited },
+                    { "from": "ready", "to": "ready", "event": "WAIT_FAILED", "effects": [failed.clone()] },
+                    { "from": "ready", "to": "ready", "event": "TOLD", "effects": [found] },
+                    { "from": "ready", "to": "ready", "event": "UNTOLD", "effects": [failed] }] } }],
+        "pages": [{ "name": name, "path": "", "protocol": "boot", "traits": [{ "ref": format!("{name}Driver") }] }] })
+}
+
+fn ask_key() -> Json {
+    json!(["set", "@entity.ask", "@payload.key"])
+}
+
+fn found() -> Json {
+    json!(["emit", "ROW_FOUND", { "key": "@entity.ask", "row": { "id": "t1", "title": "from the driver" } }])
+}
+
+fn os_wait() -> Json {
+    json!(["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }])
+}
+
+/// Read once the test completes its `os/wait`.
+fn waiting(name: &str, entity: &str) -> Json {
+    driver(name, entity, json!([ask_key(), os_wait()]), json!([found()]))
+}
+
+/// Dispatches `PING` to the row `peer` before it answers.
+fn tells(peer: &str) -> Json {
+    json!(["program/dispatch", "Work.Node.PING", { "key": peer }, { "emit": { "success": "TOLD", "failure": "UNTOLD" } }])
+}
+
+fn stored(entity: &str, store: &str) -> Json {
+    json!({ "name": format!("{entity}s"),
+        "entity": { "name": entity, "persistence": "persistent", "store": store, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+        "traits": [], "pages": [] })
+}
+
+fn work(traits: Vec<Json>) -> Json {
+    let refs: Vec<Json> = traits.iter().map(|t| json!({ "ref": t["name"] })).collect();
+    json!({ "name": "Work", "entity": job(), "traits": traits, "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": refs }] })
+}
+
+fn program(orbitals: Vec<Json>) -> Json {
+    json!({ "name": "wait-graph", "typeContractVersion": 1, "orbitals": orbitals })
+}
+
+fn store_program_with(traits: Vec<Json>, rows: Json, notes: Json) -> Served {
+    serve(program(vec![stored("Ticket", "Rows"), stored("Note", "Notes"), work(traits), rows, notes]))
+}
+
+fn store_program(node: Json, rows: Json, notes: Json) -> Served {
+    store_program_with(vec![node, feeder()], rows, notes)
+}
+
+/// [`node`] whose landed read asks `program/dispatch` of `PING` at the row `peer`: the row is asking (`Proc.asking`)
+/// until that dispatch ends.
+fn crossing() -> Served {
+    let ask = json!([["program/dispatch", "Work.Node.PING", { "key": "@entity.peer" }, routes()]]);
+    store_program(node(ask, json!([])), waiting("Rows", "Mirror"), waiting("Notes", "Echo"))
+}
+
+// Control: the same queueing at a held row with no way back is answered.
+#[test]
+fn control_one_row_dispatching_to_a_free_peer_is_answered() {
+    bounded(|| {
+        let served = crossing();
+        run_crossed(&served, "k2", "k3");
+        assert_eq!(note(&served, "Node", Some("k1")), "ok");
+        assert_eq!(note(&served, "Node", Some("k2")), "ok");
+    });
+}
+
+fn got() -> Json {
+    json!([["set", "@entity.note", "got"]])
+}
+
+/// Each driver dispatches `PING` at a row once its `os/wait` completes.
+fn crossed_drivers(rows_peer: &str) -> Served {
+    let telling = |name: &str, entity: &str, peer: &str| driver(name, entity, json!([ask_key(), os_wait()]), json!([tells(peer)]));
+    store_program(node(got(), json!([])), telling("Rows", "Mirror", rows_peer), telling("Notes", "Echo", "k1"))
+}
+
+/// k1 and k2 each hold their row on a read of their own, landed k1's first.
+fn run_crossed(served: &Served, first_peer: &str, second_peer: &str) {
+    let first = post(served, "Node", Some("k1"), "GO", json!({ "id": "a", "peer": first_peer }));
+    asks(served, 1);
+    let second = post(served, "Node", Some("k2"), "GO2", json!({ "id": "b", "peer": second_peer }));
+    asks(served, 2);
+    complete(served, 0);
+    settle();
+    complete(served, 1);
+    answered(&first, "k1's read");
+    answered(&second, "k2's read");
+}
+
+// A call is admitted to a row held on its own store read (EXEC-CONC-13), so a driver's dispatch into one is answered.
+#[test]
+fn control_a_driver_dispatch_into_an_unrelated_row_is_answered() {
+    bounded(|| {
+        let served = crossed_drivers("k3");
+        run_crossed(&served, "", "");
+        assert_eq!(note(&served, "Node", Some("k1")), "got");
+        assert_eq!(note(&served, "Node", Some("k2")), "got");
+    });
+}
+
+/// `Desk.GO` calls `Node`'s `GO`, so the row is a called unit whose read holds its instance (`Proc.instances`) and the
+/// program waits on that call (`Proc.waits`). The `Rows` driver reads a `Note` before it answers; `Notes` runs `inner`.
+fn nested(inner: Json) -> Served {
+    let outer = driver(
+        "Rows",
+        "Mirror",
+        json!([ask_key(), ["fetch", "Note", { "id": "inner", "emit": { "success": "TOLD", "failure": "UNTOLD" } }]]),
+        json!([]),
+    );
+    let fields = json!([{ "name": "key", "type": "string" }, { "name": "id", "type": "string" }, { "name": "peer", "type": "string" }]);
+    let desk = json!({ "name": "Desk", "linkedEntity": "Job",
+        "emits": [{ "event": "READ", "scope": "external", "payloadSchema": fields }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "READ", { "key": "k1", "id": "a", "peer": "" }]] }] } });
+    let mut row = node(got(), json!([]));
+    row["listens"].as_array_mut().expect("Node listens").push(json!({ "event": "READ", "triggers": "GO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }));
+    store_program_with(vec![row, feeder(), desk], outer, driver("Notes", "Echo", inner, json!([])))
+}
+
+// Cycle: the program waits on its call to k1; k1 waits on the outer frame, that on the inner one; the inner driver's
+// dispatch to k1 is for the held program and carries that call.
+#[test]
+fn a_nested_drivers_read_dispatching_back_to_the_outer_asker_is_refused() {
+    bounded(|| {
+        let served = nested(json!([ask_key(), tells("k1")]));
+        answered(&post(&served, "Desk", None, "GO", json!({})), "Desk.GO");
+        assert!(note(&served, "Node", Some("k1")).contains(REFUSAL), "{}", note(&served, "Node", Some("k1")));
+    });
+}
+
+// Control for the nested read.
+#[test]
+fn control_a_nested_read_with_no_dispatch_back_is_answered() {
+    bounded(|| {
+        let served = nested(json!([ask_key(), found()]));
+        answered(&post(&served, "Desk", None, "GO", json!({})), "Desk.GO");
+        assert_eq!(note(&served, "Node", Some("k1")), "got");
+    });
+}
+
+fn same_read() -> Json {
+    json!([["fetch", "Ticket", { "id": "same", "emit": { "success": "GOT", "failure": "MISSED" } }]])
+}
+
+// No join happens (k1's driver has not ended its pass): k1's frame asks a dispatch, the program waits on its call to k2
+// (`Proc.waits`), k2's own driver dispatches to k2 through that held program.
+#[test]
+fn a_dispatch_from_a_read_the_program_waits_on_is_refused() {
+    bounded(|| {
+        let rows = driver("Rows", "Mirror", json!([ask_key(), tells("k2")]), json!([]));
+        let served = store_program(node(got(), same_read()), rows, waiting("Notes", "Echo"));
+        answered(&post(&served, "Node", Some("k1"), "GO", json!({ "id": "same", "peer": "" })), "k1's read");
+        assert!(note(&served, "Node", Some("k2")).contains(REFUSAL), "{}", note(&served, "Node", Some("k2")));
+    });
+}
+
+// Control: an identical read from an unrelated row follows the open call.
+#[test]
+fn control_an_identical_read_from_an_unrelated_row_follows_the_call() {
+    bounded(|| {
+        let served = store_program(node(got(), json!([])), waiting("Rows", "Mirror"), waiting("Notes", "Echo"));
+        let first = post(&served, "Node", Some("k1"), "GO", json!({ "id": "same", "peer": "" }));
+        asks(&served, 1);
+        let second = post(&served, "Node", Some("k3"), "GO", json!({ "id": "same", "peer": "" }));
+        settle();
+        assert_eq!(served.asked.lock().unwrap().len(), 1, "the second read did not follow the first");
+        complete(&served, 0);
+        answered(&first, "k1's read");
+        answered(&second, "k3's read");
+        assert_eq!(note(&served, "Node", Some("k1")), "got");
+        assert_eq!(note(&served, "Node", Some("k3")), "got");
+    });
+}
+
+fn ask_tick() -> Json {
+    json!(["program/tick", { "emit": { "success": "TICKED", "failure": "REFUSED" } }])
+}
+
+/// `Line` (its own orbital and entity, so `Pulse`'s ticks cover none of its rows) is a keyed row whose `GO` runs `go`. `Pulse.beat` (due) runs `beat`; `Pulse.touch` (never due on its own)
+/// sends `WORK` to `Line` k1, as `Pulse`'s `PING` does.
+fn ticked(go: Json, got: Json, beat: Json, rows: Json) -> Served {
+    let work_k1 = json!(["emit", "WORK", { "key": "k1" }]);
+    let line = json!({ "name": "Line", "linkedEntity": "Beat",
+        "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Clock", "trait": "Pulse" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "reading" }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] },
+            { "from": "idle", "to": "idle", "event": "GO", "effects": go },
+            { "from": "idle", "to": "reading", "event": "READ", "effects": same_read() },
+            { "from": "reading", "to": "idle", "event": "GOT", "effects": got },
+            { "from": "reading", "to": "idle", "event": "MISSED", "effects": [["set", "@entity.note", "@payload.error"]] },
+            { "from": "idle", "to": "idle", "event": "TICKED", "effects": [["set", "@entity.note", "ticked"]] },
+            { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.note", "@payload.error"]] }] } });
+    let pulse = json!({ "name": "Pulse", "linkedEntity": "Tock",
+        "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": key_schema() }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "PING", "effects": [work_k1.clone()] },
+            { "from": "idle", "to": "idle", "event": "SEEN", "effects": [["set", "@entity.note", "seen"]] },
+            { "from": "idle", "to": "idle", "event": "UNSEEN", "effects": [["set", "@entity.note", "@payload.error"]] }] },
+        "ticks": [
+            { "name": "beat", "interval": 1, "runsInBackground": true, "effects": [beat] },
+            { "name": "touch", "interval": 3_600_000, "runsInBackground": true, "effects": [work_k1] }] });
+    let clock = json!({ "name": "Clock",
+        "entity": { "name": "Tock", "persistence": "runtime", "fields": [
+            { "name": "id", "type": "string" },
+            { "name": "count", "type": "number", "default": 0 },
+            { "name": "note", "type": "string", "default": "" }] },
+        "traits": [pulse],
+        "pages": [{ "name": "Clocked", "path": "", "protocol": "boot", "traits": [{ "ref": "Pulse" }] }] });
+    let lines = json!({ "name": "Lines",
+        "entity": { "name": "Beat", "persistence": "runtime", "fields": [
+            { "name": "id", "type": "string" },
+            { "name": "count", "type": "number", "default": 0 },
+            { "name": "note", "type": "string", "default": "" }] },
+        "traits": [line],
+        "pages": [{ "name": "Lined", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] });
+    let served = serve(program(vec![stored("Ticket", "Rows"), stored("Note", "Notes"), clock, lines, rows, driver("Notes", "Echo", json!([ask_key(), found()]), json!([]))]));
+    let noon = || orbital_core_runtime::tick_clock::Calendar::at(43_200_000);
+    assert!(served.kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
+    past_interval(&served);
+    served
+}
+
+fn past_interval(served: &Served) {
+    let from = served.kernel.monotonic_ms();
+    while served.kernel.monotonic_ms() < from + 2 {
+        std::thread::yield_now();
+    }
+}
+
+fn plain_ticked() -> Served {
+    ticked(json!([ask_tick()]), json!([]), json!(["set", "@entity.count", ["+", "@entity.count", 1]]), waiting("Rows", "Mirror"))
+}
+
+/// The `Rows` driver waits, then books a second wait that is never completed (so its call stays open and takes
+/// followers) and asks a tick pass before it answers.
+fn ticking_driver(beat: Json) -> Served {
+    let again = json!(["os/wait", 7, { "key": "again", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]);
+    let tick = json!(["program/tick", { "emit": { "success": "TOLD", "failure": "UNTOLD" } }]);
+    let rows = driver("Rows", "Mirror", json!([ask_key(), os_wait()]), json!([again, tick]));
+    ticked(json!([]), json!([["set", "@entity.note", "got"]]), beat, rows)
+}
+
+fn run_ticking(served: &Served) {
+    let row = post(served, "Line", Some("k1"), "READ", json!({}));
+    asks(served, 1);
+    complete(served, 0);
+    answered(&row, "k1's read");
+}
+
+// Cycle: the frame is asking (`Proc.asking`, `Asker.wait` = the tick); the beat's identical read follows the frame's own
+// call, so the program's turn waits on that frame (`Proc.waits`) and the frame on the tick.
+#[test]
+fn an_asked_tick_whose_fetch_joins_the_askers_own_read_is_refused() {
+    bounded(|| {
+        let beat = json!(["fetch", "Ticket", { "id": "same", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]);
+        let served = ticking_driver(beat);
+        run_ticking(&served);
+        let (row, tick) = (note(&served, "Line", Some("k1")), note(&served, "Pulse", None));
+        assert!(row.contains(REFUSAL) || tick.contains(REFUSAL), "row: {row} / tick: {tick}");
+    });
+}
+
+// Control: the pass's tick reading another entity runs.
+#[test]
+fn control_an_asked_tick_reading_another_row_runs() {
+    bounded(|| {
+        let beat = json!(["fetch", "Note", { "id": "other", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]);
+        let served = ticking_driver(beat);
+        run_ticking(&served);
+        assert_eq!(note(&served, "Line", Some("k1")), "got");
+        let deadline = Instant::now() + INNER;
+        while note(&served, "Pulse", None).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(note(&served, "Pulse", None), "seen");
+    });
+}
+
+// A tick part that calls the row suspended on that tick's ask re-enters its step: refused (EXEC-CONC-13, EXEC-TICK-6).
+#[test]
+fn an_asked_tick_with_a_part_on_the_askers_own_row_is_refused_as_a_self_wait() {
+    bounded(|| {
+        let served = ticked(json!([ask_tick()]), json!([]), json!(["emit", "WORK", { "key": "k1" }]), waiting("Rows", "Mirror"));
+        answered(&post(&served, "Line", Some("k1"), "GO", json!({})), "k1's GO");
+        let refusal = note(&served, "Line", Some("k1"));
+        assert!(refusal.contains("EXEC-CONC-14"), "{refusal}");
+        assert_eq!(field(&served, "Line", Some("k1"), "count"), Json::Null, "the part never ran on the waiting row");
+    });
+}
+
+/// Line k1 waiting on an asked pass whose `beat` is handed out.
+fn waiting_on_tick() -> (Served, Reply) {
+    let served = plain_ticked();
+    assert!(served.kernel.hand_tick_out("Pulse", "beat"));
+    let row = post(&served, "Line", Some("k1"), "GO", json!({}));
+    settle();
+    assert!(row.try_recv().is_err(), "the pass went on past an open firing");
+    (served, row)
+}
+
+// Cycle: k1 asks a tick pass (`Proc.asking`, waits the tick); `PING` parks the program on a call to k1, which queues; the
+// tick cannot run behind the held program. The program's wait extends to k1 (`record_wait`, `askers`).
+#[test]
+fn a_call_from_the_program_to_a_row_waiting_on_an_asked_tick_is_refused() {
+    bounded(|| {
+        let (served, row) = waiting_on_tick();
+        let ping = post(&served, "Pulse", None, "PING", json!({}));
+        let told = format!("{:?}", ping.recv_timeout(INNER).expect("the call is refused, not queued"));
+        assert!(told.contains(REFUSAL), "{told}");
+        served.kernel.tick_handed_back("Pulse", "beat");
+        answered(&row, "k1's GO");
+        assert_eq!(note(&served, "Line", Some("k1")), "ticked");
+    });
+}
+
+// Control: a wait extended to a tick asker (the refused call's) is gone once that work lands: after the pass is
+// answered, and again after the next firing, a fresh call to the former waiter is answered.
+#[test]
+fn control_a_message_to_a_former_waiter_after_its_work_landed_is_answered() {
+    bounded(|| {
+        let (served, row) = waiting_on_tick();
+        let refused = post(&served, "Pulse", None, "PING", json!({}));
+        let told = format!("{:?}", refused.recv_timeout(INNER).expect("the call is refused, not queued"));
+        assert!(told.contains(REFUSAL), "{told}");
+        served.kernel.tick_handed_back("Pulse", "beat");
+        answered(&row, "k1's GO");
+
+        answered(&post(&served, "Pulse", None, "PING", json!({})), "the PING after the landed pass");
+        until("the first fresh PING stepped k1", || field(&served, "Line", Some("k1"), "count") == json!(1));
+
+        past_interval(&served);
+        answered(&post(&served, "Line", Some("k1"), "GO", json!({})), "k1's second GO");
+        assert_eq!(field(&served, "Pulse", None, "count").as_f64(), Some(2.0), "the beat did not fire again");
+        answered(&post(&served, "Pulse", None, "PING", json!({})), "the PING after the next firing");
+        until("the second fresh PING stepped k1", || field(&served, "Line", Some("k1"), "count") == json!(2));
+    });
+}
+
+// Control (1): a program dispatch posted by no work of the wait queues; it is not refused.
+#[test]
+fn control_a_program_dispatch_to_a_row_waiting_on_an_asked_tick_queues() {
+    bounded(|| {
+        let (served, row) = waiting_on_tick();
+        let (tx, sent) = std::sync::mpsc::channel();
+        let kernel = Arc::clone(&served.kernel);
+        std::thread::spawn(move || {
+            let start = event_start("Line".into(), Some("k1".into()), "WORK".into(), Value::Null, None, None, None);
+            let dispatch = ViewerDispatch::new(None, None, start).addressed_to("Line", "k1");
+            let ran = match kernel.program_turn().send_program_dispatch(dispatch) {
+                Ok(reply) => reply.wait().map_err(|e| e.to_string()),
+                Err(_) => Err("answered back to run in place".to_string()),
+            };
+            let _ = tx.send(ran);
+        });
+        settle();
+        assert!(sent.try_recv().is_err(), "the dispatch did not queue behind the wait");
+        served.kernel.tick_handed_back("Pulse", "beat");
+        answered(&row, "k1's GO");
+        let ran = sent.recv_timeout(INNER).expect("the queued dispatch ran");
+        assert!(ran.is_ok(), "{ran:?}");
+        until("the dispatch stepped the row", || field(&served, "Line", Some("k1"), "count") == json!(1));
+    });
+}
+
+// Control (3): the next firing of the same tick is not the finished one.
+#[test]
+fn control_the_next_firing_of_the_same_tick_is_not_refused() {
+    bounded(|| {
+        let beat = json!(["set", "@entity.count", ["+", "@entity.count", 1]]);
+        let served = ticked(json!([ask_tick()]), json!([]), beat, waiting("Rows", "Mirror"));
+        for round in 0..2 {
+            answered(&post(&served, "Line", Some("k1"), "GO", json!({})), "k1's GO");
+            assert_eq!(note(&served, "Line", Some("k1")), "ticked", "round {round}");
+            assert_eq!(field(&served, "Pulse", None, "count").as_f64(), Some(f64::from(round + 1)), "the beat did not fire");
+            past_interval(&served);
+        }
+    });
+}

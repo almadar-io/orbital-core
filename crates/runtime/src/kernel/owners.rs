@@ -760,6 +760,15 @@ struct DueTickBook {
     next: std::collections::HashMap<(String, String), VecDeque<OwnerMessage>>,
 }
 
+/// How a posted due tick is waited on.
+struct WaitedTick {
+    lineage: Option<Arc<super::mount_barrier::MountLineage>>,
+    for_ask: Option<super::process_drive::AskId>,
+    asked_by_host: Option<u64>,
+    report: bool,
+    origin: Origin,
+}
+
 /// What a chain's end left of its tick's firing.
 enum FiringStep {
     Open,
@@ -922,6 +931,8 @@ const PROGRAM_DISPATCHES: &str = "";
 
 /// The parks a pool keeps named for its report: enough for one dispatch's chain of calls.
 const PARK_LOG: usize = 64;
+
+const WAIT_CYCLE: &str = "a message reached a process that waits for work the message is part of (EXEC-CONC-14)";
 
 /// Run one mailbox message (owner 2026-11-30 night, R3) or one dispatch in place (owner 2026-12-01), a panic in it caught
 /// and answered with its cause.
@@ -1361,7 +1372,7 @@ fn admitted_for(turn: &crate::kernel::Turn<'_>) -> Option<super::process_drive::
 
 /// The process a host's run for `session` belongs to: the session's, else the program's.
 fn host_process(session: Option<&str>) -> ProcessId {
-    session.map_or(ProcessId::Program, |session| ProcessId::viewer(session))
+    session.map_or(ProcessId::Program, ProcessId::viewer)
 }
 
 /// Why a message ends without running ([`OwnerPool::end_unrun`]).
@@ -1482,7 +1493,7 @@ pub enum HostSlot {
 /// are held at once.
 #[derive(Default)]
 struct Procs {
-    map: orbital_core_base::sync::RwLock<std::collections::HashMap<ProcessId, Arc<Slot>>>,
+    map: orbital_core_base::sync::RwLock<hashbrown::HashMap<ProcessId, Arc<Slot>>>,
     next_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -2168,30 +2179,29 @@ impl OwnerPool {
     }
 
     fn refuse_all(self: &Arc<Self>, refused: Vec<(ProcessId, OwnerMessage)>) {
-        const WHY: &str = "a message reached a process that waits for work the message is part of (EXEC-CONC-14)";
         for (process, message) in refused {
             match message {
                 OwnerMessage::Dispatch(message) => Self::refuse_wait_cycle(&process, message),
                 OwnerMessage::Call(_, call) => call.refuse(KernelError::SelfWait(format!("a call reached {}, which waits for work the call is part of (EXEC-CONC-14)", process.spelled()))),
                 OwnerMessage::DueTick { trait_name, tick, waiter: Some(waiter), .. } => {
-                    waiter.reply.send(Err(KernelError::SelfWait(WHY.to_string()).into()));
+                    waiter.reply.send(Err(KernelError::SelfWait(WAIT_CYCLE.to_string()).into()));
                     let step = self.due_ticks.book.lock().chain_ended(&(trait_name, tick));
                     self.firing_moved(step);
                 }
                 OwnerMessage::Tick { trait_name, tick, due: true, .. } => {
-                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), trait_name = %trait_name, tick = %tick, why = WHY, "owner:tick-part-refused");
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), trait_name = %trait_name, tick = %tick, why = WAIT_CYCLE, "owner:tick-part-refused");
                     self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let step = self.due_ticks.book.lock().chain_ended(&(trait_name, tick));
                     self.firing_moved(step);
                 }
-                OwnerMessage::Pass(pass) => self.refuse_call_of(pass.call.key(), WHY.to_string()),
-                OwnerMessage::Completion(completion) => self.refuse_call_of(&completion.key, WHY.to_string()),
+                OwnerMessage::Pass(pass) => self.refuse_call_of(pass.call.key(), WAIT_CYCLE.to_string()),
+                OwnerMessage::Completion(completion) => self.refuse_call_of(&completion.key, WAIT_CYCLE.to_string()),
                 OwnerMessage::Answer { answer, .. } => {
-                    tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WHY, "owner:answer-refused");
+                    tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WAIT_CYCLE, "owner:answer-refused");
                     drop(answer);
                 }
                 OwnerMessage::HostRun { work, .. } => {
-                    tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WHY, "owner:host-work-refused");
+                    tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WAIT_CYCLE, "owner:host-work-refused");
                     drop(work);
                 }
                 message @ (OwnerMessage::DueTick { waiter: None, .. } | OwnerMessage::Tick { due: false, .. } | OwnerMessage::Deliver(_) | OwnerMessage::Continue(..) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. }) => {
@@ -2253,6 +2263,25 @@ impl OwnerPool {
                 works.extend(proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()));
             }
         });
+        self.resting_on(works)
+    }
+
+    /// The refusal of a follower of `origin`'s works joining the open store call `frame` when that call's frame waits,
+    /// directly or through what it waits on, for one of them (EXEC-CONC-14). Holds one process lock at a time.
+    pub(crate) fn join_refusal(&self, frame: &str, origin: &Origin) -> Option<super::call::Down> {
+        let slot = self.procs.map.read().get(&super::process::ProcessRef::StoreCall(frame)).cloned()?;
+        let (direct, works) = {
+            let proc = slot.proc.lock();
+            if proc.dead {
+                return None;
+            }
+            (proc.waits_on(origin), proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect::<Vec<_>>())
+        };
+        (direct || self.resting_on(works).iter().any(|work| origin.part_of(work))).then(|| super::call::Down::Refused(WAIT_CYCLE.to_string()))
+    }
+
+    /// `works`, and what that work waits on in turn.
+    fn resting_on(&self, mut works: Vec<Work>) -> Vec<Work> {
         let mut at = 0;
         while at < works.len() {
             let work = works[at].clone();
@@ -3087,7 +3116,7 @@ impl OwnerPool {
             }
             let sent_again = due.as_ref().filter(|firing| !firing.part).map(|firing| Restarted::Tick(firing.tick.0.clone(), firing.tick.1.clone()));
             if let Some(what) = sent_again.filter(|what| self.due_ticks.crashed(what)) {
-                self.give_up(&what, &cause);
+                self.give_up(&what, cause);
             }
         }
         if let Some(began) = began {
@@ -3457,13 +3486,12 @@ impl RuntimeKernel {
     /// hand and in arrival order with its others; the answer to an ask a store driver's `frame` made goes to that frame's
     /// mailbox (EXEC-STORE-4), behind the pass that asked.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn mail_completion(&self, owner: ProcessId, run: OwnerCompletion) -> Result<(), OwnerCompletion> {
+    pub(crate) fn mail_completion(&self, owner: ProcessId, run: OwnerCompletion) {
         let pool = self.owner_pool();
         pool.mail(owner, OwnerMessage::Completion(run));
         if !pool.threads() {
             let _ = pool.with_here_queue(|queue| queue.settle());
         }
-        Ok(())
     }
 
     /// The rest of a cascade this kernel's turn yielded runs as this owner's next turn, ahead of its other mail (P5-1b).
@@ -3491,11 +3519,10 @@ impl RuntimeKernel {
     /// Run the first pass of a store ask's driver as the first message of the ask's frame mailbox (EXEC-STORE-4), so every
     /// completion of the frame's asks runs after the pass has ended; the mailbox steps on the row kernel the frame's key
     /// chose.
-    pub(crate) fn send_driver_pass(&self, pass: super::store_park::DriverPass) -> Result<(), super::store_park::DriverPass> {
+    pub(crate) fn send_driver_pass(&self, pass: super::store_park::DriverPass) {
         let pool = self.owner_pool();
         let frame = ProcessId::store_call(pass.call.key());
         pool.mail(frame, OwnerMessage::Pass(Box::new(pass)));
-        Ok(())
     }
 
 
@@ -3610,10 +3637,11 @@ impl RuntimeKernel {
 
     /// [`Self::fire_due_tick`] posted, not waited for: a host fires every due tick, then waits on their replies.
     pub fn post_fired_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
-        self.post_waited_tick(trait_name, tick, lineage, None, None, false, Origin::root())
+        self.post_waited_tick(trait_name, tick, WaitedTick { lineage, for_ask: None, asked_by_host: None, report: false, origin: Origin::root() })
     }
 
-    fn post_waited_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>, for_ask: Option<super::process_drive::AskId>, asked_by_host: Option<u64>, report: bool, origin: Origin) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
+    fn post_waited_tick(&self, trait_name: &str, tick: &str, waited: WaitedTick) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
+        let WaitedTick { lineage, for_ask, asked_by_host, report, origin } = waited;
         let pool = self.owner_pool();
         let (reply, waiting) = pool.viewer_dispatches_reply_to();
         let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()), for_ask, report, origin });
@@ -4386,7 +4414,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(asker) = for_ask.and_then(|ask| self.kernel().owner_pool().asker_origin(ask)) {
             origin.join(&asker);
         }
-        self.kernel().post_waited_tick(trait_name, tick, lineage, for_ask, self.parked_asker_host(), true, origin)
+        self.kernel().post_waited_tick(trait_name, tick, WaitedTick { lineage, for_ask, asked_by_host: self.parked_asker_host(), report: true, origin })
     }
 
     /// The refusal of a dispatch posted from a thread that waits on itself (EXEC-CONC-14).

@@ -65,7 +65,7 @@ pub(crate) struct MeterPool(orbital_core_base::sync::Mutex<Vec<Arc<orbital_core_
 
 impl MeterPool {
     fn take(&self) -> Arc<orbital_core_eval::evaluator::steps::StepMeter> {
-        self.0.lock().pop().unwrap_or_else(orbital_core_eval::evaluator::steps::StepMeter::new)
+        self.0.lock().pop().unwrap_or_default()
     }
 
     fn give(&self, meter: Arc<orbital_core_eval::evaluator::steps::StepMeter>) {

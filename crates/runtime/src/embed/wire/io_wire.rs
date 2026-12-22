@@ -122,7 +122,7 @@ pub enum IoRequestWire {
         payload: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         row: Option<String>,
-        grants: orbital_core_base::os_grants::OsGrants,
+        grants: Box<orbital_core_base::os_grants::OsGrants>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leg: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,7 +553,7 @@ pub enum ServerProgressWire {
 pub enum NextWire {
     Started {
         ticket: u64,
-        progress: ServerProgressWire,
+        progress: Box<ServerProgressWire>,
     },
     Failed {
         ticket: u64,

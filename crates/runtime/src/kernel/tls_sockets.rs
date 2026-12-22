@@ -25,6 +25,7 @@ use orbital_core_base::os_grants::NetKind;
 use orbital_core_base::sync::Mutex;
 use rustls::RootCertStore;
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 
 /// How many tombstones of sockets the host confirmed closed are kept; past it the oldest goes, and an operation on its
 /// id meets the host's own `closed`.
@@ -674,14 +675,12 @@ struct OsAsk<'a> {
 
 /// How a socket leg goes on: a raw ask the dispatch makes of the host, or the call's answer to journal.
 pub(crate) enum LegStep {
-    Ask(SocketLeg, IoRequest),
+    Ask(Box<SocketLeg>, IoRequest),
     Done(Exchange),
 }
 
-enum Next {
-    Ask(Stage, IoRequest),
-    Done(IoAnswer),
-}
+/// `Continue`: the next raw ask and the stage that reads its answer. `Break`: the call's answer.
+type Next = ControlFlow<IoAnswer, (Stage, IoRequest)>;
 
 impl SocketLeg {
     /// The host's answer to the leg's raw ask.
@@ -769,7 +768,7 @@ impl RuntimeKernel {
     }
 
     /// Drive `leg` until it needs the host or has the call's answer.
-    pub(crate) fn drive_socket_leg(&self, mut leg: SocketLeg) -> LegStep {
+    pub(crate) fn drive_socket_leg(&self, mut leg: Box<SocketLeg>) -> LegStep {
         let ask = match SocketLeg::parts(&leg.request) {
             Ok(ask) => ask,
             Err(error) => return LegStep::Done(Exchange::new(leg.request.clone(), os_answer(Err(error)))),
@@ -796,7 +795,7 @@ impl RuntimeKernel {
                         self.tls.park(key, conn.sock(), side);
                         conn.mark_parked(side);
                     }
-                    Next::Done(IoAnswer::ServiceDeferred)
+                    Next::Break(IoAnswer::ServiceDeferred)
                 }
                 Some(IoAnswer::Os(out)) => {
                     let outcome = out
@@ -816,7 +815,7 @@ impl RuntimeKernel {
                         Some(key) => self.tls.park_plain(key, sock, hold),
                         None => self.tls.plain.lock().end(sock, hold),
                     }
-                    Next::Done(IoAnswer::ServiceDeferred)
+                    Next::Break(IoAnswer::ServiceDeferred)
                 }
                 Some(answer) => {
                     let closed = ask.op == OsOp::Close && matches!(&answer, IoAnswer::Os(Ok(_)));
@@ -826,21 +825,21 @@ impl RuntimeKernel {
                         if closed { plain.end_socket(sock) } else { Vec::new() }
                     };
                     left.iter().for_each(|key| self.tls.unpark(key));
-                    Next::Done(answer)
+                    Next::Break(answer)
                 }
                 None => {
                     self.tls.plain.lock().end(sock, hold);
-                    Next::Done(os_answer(Err(fail(ask.op, OsErrorKind::Io, "the host answered nothing"))))
+                    Next::Break(os_answer(Err(fail(ask.op, OsErrorKind::Io, "the host answered nothing"))))
                 }
             },
-            Stage::Ended => Next::Done(os_answer(Err(OsError::new(OsErrorKind::Io, "the socket call already ended")))),
+            Stage::Ended => Next::Break(os_answer(Err(OsError::new(OsErrorKind::Io, "the socket call already ended")))),
         };
         match next {
-            Next::Ask(stage, request) => {
+            Next::Continue((stage, request)) => {
                 leg.stage = stage;
                 LegStep::Ask(leg, request)
             }
-            Next::Done(answer) => {
+            Next::Break(answer) => {
                 let request = leg.request.clone();
                 LegStep::Done(Exchange::new(request, answer))
             }
@@ -853,19 +852,19 @@ impl RuntimeKernel {
             OsOp::TlsUpgrade | OsOp::TcpConnect => {
                 let mut run = match self.handshake_of(op, args, orbital) {
                     Ok(run) => Box::new(run),
-                    Err(error) => return Next::Done(os_answer(Err(error))),
+                    Err(error) => return Next::Break(os_answer(Err(error))),
                 };
                 let sock = match op {
                     OsOp::TlsUpgrade => {
                         let Some(id) = sock_id(args.first()) else {
-                            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"))));
+                            return Next::Break(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"))));
                         };
                         if self.tls.contains(id) {
-                            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket is already TLS"))));
+                            return Next::Break(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket is already TLS"))));
                         }
                         let checked = self.tls.plain.lock().begin(id, op, leg.owner.as_ref(), None);
                         match checked {
-                            Err(refused) => return Next::Done(os_answer(Err(refused))),
+                            Err(refused) => return Next::Break(os_answer(Err(refused))),
                             Ok(hold) => self.tls.plain.lock().end(id, hold),
                         }
                         Some(Value::Number(id as f64))
@@ -877,7 +876,7 @@ impl RuntimeKernel {
             }
             _ => match sock_id(args.first()) {
                 Some(sock) if self.tls.contains(sock) => self.leg_traffic(leg, ask, Vec::new()),
-                Some(sock) if self.tls.tombstoned(sock, op) => Next::Done(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket")))),
+                Some(sock) if self.tls.tombstoned(sock, op) => Next::Break(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket")))),
                 sock => self.leg_plain(leg, ask, sock),
             },
         }
@@ -888,11 +887,11 @@ impl RuntimeKernel {
     fn leg_plain(&self, leg: &SocketLeg, ask: OsAsk<'_>, sock: Option<i64>) -> Next {
         let OsAsk { op, key, site, .. } = ask;
         let Some(sock) = sock else {
-            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"))));
+            return Next::Break(os_answer(Err(fail(op, OsErrorKind::Invalid, "the socket must be an open handle"))));
         };
         match self.tls.plain.lock().begin(sock, op, leg.owner.as_ref(), key) {
-            Err(refused) => Next::Done(os_answer(Err(refused))),
-            Ok(hold) => Next::Ask(Stage::Plain { sock, hold, keyed: key.is_some() && site.is_some() }, leg.request.clone()),
+            Err(refused) => Next::Break(os_answer(Err(refused))),
+            Ok(hold) => Next::Continue((Stage::Plain { sock, hold, keyed: key.is_some() && site.is_some() }, leg.request.clone())),
         }
     }
 
@@ -925,7 +924,7 @@ impl RuntimeKernel {
                     continue;
                 }
             };
-            return Next::Ask(Stage::Handshake(run), request);
+            return Next::Continue((Stage::Handshake(run), request));
         }
     }
 
@@ -935,23 +934,23 @@ impl RuntimeKernel {
             .unwrap_or_else(|| Err(fail(op, OsErrorKind::Tls, "the handshake ended with no outcome")));
         let Handshaken { sock, stream } = match outcome {
             Ok(done) => done,
-            Err(error) => return Next::Done(os_answer(Err(error))),
+            Err(error) => return Next::Break(os_answer(Err(error))),
         };
         let Some(id) = sock_id(Some(&sock)) else {
-            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Io, "the host answered a socket that is not a handle"))));
+            return Next::Break(os_answer(Err(fail(op, OsErrorKind::Io, "the host answered a socket that is not a handle"))));
         };
         let negotiated = stream
             .alpn_protocol()
             .map(|name| String::from_utf8_lossy(&name).into_owned());
         let Some((client, inbox, eof_seen)) = stream.into_session() else {
-            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Tls, "the handshake ended with no session"))));
+            return Next::Break(os_answer(Err(fail(op, OsErrorKind::Tls, "the handshake ended with no session"))));
         };
         self.tls.open(Conn::new(id, client, inbox, eof_seen));
         let mut answer = ValueMap::from_iter([("sock".into(), sock)]);
         if let Some(name) = negotiated {
             answer.insert("alpn".into(), Value::string(name));
         }
-        Next::Done(os_answer(Ok(Value::object(answer))))
+        Next::Break(os_answer(Ok(Value::object(answer))))
     }
 
     /// The send's credential segments are filled in here, each credential asked of the host by name as one of the
@@ -969,18 +968,18 @@ impl RuntimeKernel {
         let resolved = orbital_core_base::os::resolve_credential_segments(op, args, principal, Some(&source));
         if let Some((name, who)) = missing.into_inner() {
             let request = IoRequest::Secret { name: name.clone(), principal: who.clone() };
-            return Next::Ask(Stage::Credentials { asked: (name, who), held }, request);
+            return Next::Continue((Stage::Credentials { asked: (name, who), held }, request));
         }
         let resolved = match resolved {
             Ok(resolved) => resolved,
-            Err(error) => return Next::Done(os_answer(Err(error))),
+            Err(error) => return Next::Break(os_answer(Err(error))),
         };
         let (traffic, plain) = match traffic_of(op, &resolved) {
             Ok(traffic) => traffic,
-            Err(error) => return Next::Done(os_answer(Err(error))),
+            Err(error) => return Next::Break(os_answer(Err(error))),
         };
         let Some(conn) = sock_id(args.first()).and_then(|sock| self.tls.conn(sock)) else {
-            return Next::Done(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket"))));
+            return Next::Break(os_answer(Err(fail(op, OsErrorKind::Closed, "not an open socket"))));
         };
         let step = conn.begin(traffic, &plain, leg.owner.as_ref(), key);
         self.leg_conn_step(ask, conn, traffic.side(), step, true)
@@ -990,7 +989,7 @@ impl RuntimeKernel {
         match step {
             ConnStep::Done(outcome) => {
                 self.tls.settle(&conn);
-                Next::Done(os_answer(outcome))
+                Next::Break(os_answer(outcome))
             }
             ConnStep::Ask { op, args } => {
                 let OsAsk { key, site, .. } = ask;
@@ -1003,7 +1002,7 @@ impl RuntimeKernel {
                     principal: None,
                     orbital: None,
                 };
-                Next::Ask(Stage::Traffic { conn, side, raw: op, keyed }, request)
+                Next::Continue((Stage::Traffic { conn, side, raw: op, keyed }, request))
             }
         }
     }

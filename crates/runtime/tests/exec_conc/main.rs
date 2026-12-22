@@ -16,3 +16,4 @@ mod child_calls;
 mod program_dispatches;
 mod resolve_rows;
 mod viewer_delivery;
+mod wait_graph;

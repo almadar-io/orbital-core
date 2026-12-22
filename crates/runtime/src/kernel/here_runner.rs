@@ -18,6 +18,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+/// The asks a turn parks on: the token its flight names, whether it holds its process, and the requests.
+pub(crate) struct HostAsk {
+    pub(crate) token: u64,
+    pub(crate) holds: bool,
+    pub(crate) requests: Vec<PendingRequest>,
+}
+
 /// A turn parked on the host's answers to its asks, by the token its flight names: it is parked in its process's
 /// mailbox record ([`super::owners::HostParked`]), and the host's answers send it its rest.
 struct AskedTurn {
@@ -236,7 +243,8 @@ impl HereRunner {
     /// the host's answers come back through [`Self::answer_asked`]. Later work the host does not start
     /// ([`host_starts_later`]) is started here, and the asks after it are handed over without waiting for it to land;
     /// later work after a host ask starts once the host has answered that ask.
-    pub(crate) fn park_asked(self: &Arc<Self>, kernel: &RuntimeKernel, message: &super::Turn<'_>, token: u64, turn: YieldedTurn, frame: Option<String>, holds: bool, requests: Vec<PendingRequest>) {
+    pub(crate) fn park_asked(self: &Arc<Self>, kernel: &RuntimeKernel, message: &super::Turn<'_>, turn: YieldedTurn, frame: Option<String>, ask: HostAsk) {
+        let HostAsk { token, holds, requests } = ask;
         let Some(own) = kernel.self_ref.read().as_ref().and_then(std::sync::Weak::upgrade) else {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a turn asked the host on a kernel no host holds; its dispatch ends");
             return;
@@ -536,7 +544,7 @@ pub(super) mod tests {
         let runner = Arc::new(HereRunner::on(Some(Default::default())));
         let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: crate::kernel::process::Origin::root() };
         let requests = requests.into_iter().zip(1..).map(|(request, id)| PendingRequest { id: crate::resumable::RequestId::from_raw(id), request }).collect();
-        runner.park_asked(&kernel, &kernel.program_turn(), 7, turn, None, false, requests);
+        runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token: 7, holds: false, requests });
         runner.requests_of(7)
     }
 
@@ -568,7 +576,7 @@ pub(super) mod tests {
             let turn = held_turn(&kernel);
             let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
             let token = runner.new_token();
-            runner.park_asked(&kernel, &kernel.program_turn(), token, turn, None, false, requests);
+            runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token, holds: false, requests });
             kernel.settle_host_work();
             (runner.is_asking(token), runner.requests_of(token).len())
         })
@@ -753,7 +761,7 @@ pub(super) mod tests {
         let turn = held_turn(kernel);
         let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
         let token = runner.new_token();
-        runner.park_asked(kernel, &kernel.program_turn(), token, turn, None, false, mixed_batch(started));
+        runner.park_asked(kernel, &kernel.program_turn(), turn, None, HostAsk { token, holds: false, requests: mixed_batch(started) });
         for _ in 0..5 {
             kernel.settle_host_work();
             if !runner.is_asking(token) {
@@ -836,7 +844,7 @@ pub(super) mod tests {
         runner.link(8, 7);
         runner.link(9, 8);
         let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: crate::kernel::process::Origin::root() };
-        runner.park_asked(&kernel, &kernel.program_turn(), 9, turn, None, false, vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }]);
+        runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token: 9, holds: false, requests: vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }] });
         assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Notice::Asking(9)]);
         assert_eq!(runner.asking_under(7), Some(9));
         runner.unlink(8);
@@ -870,7 +878,7 @@ pub(super) mod tests {
             let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
             let token = runner.new_token();
             let (done, requests) = later_then_host(true);
-            runner.park_asked(&kernel, &kernel.program_turn(), token, turn, None, false, requests);
+            runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token, holds: false, requests });
             assert_eq!(runner.requests_of(token).len(), 1, "the ask after the later work is handed over");
             assert!(runner.answer_asked(token, vec![IoReply { id: crate::resumable::RequestId::from_raw(2), answer: host_answer(&IoRequest::Clock) }]));
             assert!(!runner.is_asking(token) && runner.asked.lock().len() == 1, "the turn still waits for its later work");
@@ -887,7 +895,7 @@ pub(super) mod tests {
             let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
             let token = runner.new_token();
             let (done, requests) = later_then_host(false);
-            runner.park_asked(&kernel, &kernel.program_turn(), token, turn, None, false, requests);
+            runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token, holds: false, requests });
             assert!(!runner.is_asking(token), "the host has nothing to answer");
             assert!(runner.drop_asked(token), "the drop finds the turn");
             land(&done);
@@ -907,7 +915,7 @@ pub(super) mod tests {
             let Some(AskedTurn { stage: AskStage::Askable(mut askable), .. }) = runner.take_asked(asked, AskedTurn::askable) else { panic!("no turn parked under {asked}") };
             let token = runner.new_token();
             let (done, requests) = later_then_host(false);
-            runner.park_asked(&kernel, &kernel.program_turn(), token, askable.join.parked.turn.take().expect("parked"), None, false, requests);
+            runner.park_asked(&kernel, &kernel.program_turn(), askable.join.parked.turn.take().expect("parked"), None, HostAsk { token, holds: false, requests });
             if abandon {
                 assert!(runner.drop_asked(token), "the drop finds the turn");
             }
@@ -943,7 +951,7 @@ pub(super) mod tests {
             let token = runner.new_token();
             let (done, mut requests) = later_then_host(false);
             requests.insert(if read_first { 0 } else { 1 }, unkeyed_read(2));
-            runner.park_asked(&kernel, &kernel.program_turn(), token, turn, None, false, requests);
+            runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token, holds: false, requests });
             let before = (done.lock().is_some(), runner.requests_of(token).len());
             let failed = orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Unsupported, "no read".to_string());
             assert!(runner.answer_asked(token, vec![IoReply { id: crate::resumable::RequestId::from_raw(2), answer: IoAnswer::Os(Err(failed)) }]));
@@ -977,7 +985,7 @@ pub(super) mod tests {
                 runner.drop_asked(token);
             }
             let requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }];
-            runner.park_asked(&kernel, &kernel.program_turn(), token, askable.join.parked.turn.take().expect("parked"), None, false, requests);
+            runner.park_asked(&kernel, &kernel.program_turn(), askable.join.parked.turn.take().expect("parked"), None, HostAsk { token, holds: false, requests });
             (runner.is_asking(token), told_after_serving(&kernel, &watched))
         })
     }
@@ -1014,7 +1022,7 @@ pub(super) mod tests {
         let starting = runner.register_starting(token, true, LaterParked::default());
         let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: crate::kernel::process::Origin::root() };
         let requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }];
-        runner.park_asked(kernel, &kernel.program_turn(), token, turn, None, false, requests);
+        runner.park_asked(kernel, &kernel.program_turn(), turn, None, HostAsk { token, holds: false, requests });
         starting
     }
 
@@ -1044,7 +1052,7 @@ pub(super) mod tests {
         // A turn with no held driver starts no later work, so it is dropped.
         let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: crate::kernel::process::Origin::root() };
         let requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: unkeyed_guest() }];
-        runner.park_asked(&kernel, &kernel.program_turn(), 7, turn, None, true, requests);
+        runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token: 7, holds: true, requests });
         assert!(runner.asked.lock().is_empty());
     }
 

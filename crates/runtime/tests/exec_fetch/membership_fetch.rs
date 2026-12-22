@@ -25,12 +25,21 @@ fn held() -> serde_json::Value {
 }
 
 fn schema() -> OrbitalSchema {
+    schema_creating_under(json!(["and", ["=", ["object/get", "@entity", "sender"], "@user.id"], held()]))
+}
+
+/// Refuses a create in a channel the viewer holds: admits whenever `@held` reads as nothing.
+fn outside(field: &str) -> serde_json::Value {
+    json!(["not", ["array/includes", ["default", field, []], ["object/get", "@entity", "channel"]]])
+}
+
+fn schema_creating_under(create_policy: serde_json::Value) -> OrbitalSchema {
     let message = json!({
         "name": "ChatMessage", "persistence": "persistent", "collection": "chatmessages",
         "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                    { "name": "sender", "type": "string" }, { "name": "body", "type": "string" }],
         "read_policy": held(),
-        "create_policy": ["and", ["=", ["object/get", "@entity", "sender"], "@user.id"], held()]
+        "create_policy": create_policy
     });
     let member = json!({
         "name": "ChannelMember", "persistence": "persistent", "collection": "channelmembers",
@@ -72,8 +81,12 @@ fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
 }
 
 fn kernel_over(source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
+    kernel_of(schema(), source)
+}
+
+fn kernel_of(schema: OrbitalSchema, source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, Default::default());
-    kernel.register_schema(schema()).unwrap();
+    kernel.register_schema(schema).unwrap();
     identity::enable(&kernel, &[]);
     for session in ["ann", "bob", "cy"] {
         identity::sign_in_as(&kernel, session, session, json!({}));
@@ -213,6 +226,10 @@ fn exec_fetch_7_a_name_that_is_not_a_string_fails_the_fetch() {
 /// One request of `session` on a kernel whose rows a host holds, every row ask waiting for the host's answer: the entity
 /// each round asked for, and the effects' results. `ChannelMember` reads fail when `memberships_fail`.
 fn over_a_waiting_host(pushed_down: bool, memberships_fail: bool, session: &str, event: &str, payload: serde_json::Value) -> (Vec<String>, Vec<EffectResult>, Arc<InMemoryEntityCache>) {
+    waiting_host_over(schema(), pushed_down, memberships_fail, session, event, payload)
+}
+
+fn waiting_host_over(schema: OrbitalSchema, pushed_down: bool, memberships_fail: bool, session: &str, event: &str, payload: serde_json::Value) -> (Vec<String>, Vec<EffectResult>, Arc<InMemoryEntityCache>) {
     // A host answers by store name.
     let (host, rows) = (Arc::new(InMemoryEntityCache::new()), InMemoryEntityCache::new());
     seed(&rows);
@@ -221,7 +238,7 @@ fn over_a_waiting_host(pushed_down: bool, memberships_fail: bool, session: &str,
             host.create(store, &row).unwrap();
         }
     }
-    let kernel = kernel_over(Arc::new(HostAnswered));
+    let kernel = kernel_of(schema, Arc::new(HostAnswered));
     if pushed_down {
         for entity in ["ChatMessage", "ChannelMember", "Note"] {
             kernel.set_query_capabilities(entity, QueryCapabilities::full());
@@ -294,4 +311,37 @@ fn control_g_cross_1300_a_membership_read_that_fails_still_refuses() {
     // A membership read that fails is a read that cannot be judged: the fetch fails, it never answers an empty list.
     let fetch = results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(matches!(fetch.outcome, EffectOutcome::Failed) && fetch.unevaluated && fetch.return_value.is_none(), "{fetch:?}");
+}
+
+fn create_outside(memberships_fail: bool, channel: &str) -> (EffectResult, bool) {
+    let data = json!({ "data": { "id": "n1", "channel": channel, "sender": "ann", "body": "new" } });
+    let schema = schema_creating_under(outside("@held.ChannelMember.channel"));
+    let (_, results, host) = waiting_host_over(schema, true, memberships_fail, "ann", "ADD", data);
+    let persist = results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported");
+    (persist, host.find("chatmessages", "n1").unwrap().is_some())
+}
+
+#[test]
+fn a_create_under_a_negated_held_rule_is_refused_when_the_memberships_cannot_be_read() {
+    let (refused, landed) = create_outside(true, "c1");
+    assert!(matches!(refused.outcome, EffectOutcome::Failed) && !landed, "{refused:?}");
+    assert!(refused.unevaluated && refused.code.is_none(), "a fault is not a denial: {refused:?}");
+}
+
+#[test]
+fn control_a_negated_held_rule_judges_when_the_memberships_read() {
+    let (refused, landed) = create_outside(false, "c1");
+    assert!(refused.code == Some(ServerEffectCode::Denied) && !refused.unevaluated && !landed, "{refused:?}");
+    let (created, landed) = create_outside(false, "c3");
+    assert!(matches!(created.outcome, EffectOutcome::Executed) && landed, "{created:?}");
+}
+
+#[test]
+fn a_create_under_a_held_rule_over_an_entity_with_no_identity_relation_is_refused() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = kernel_of(schema_creating_under(outside("@held.Note.owner")), cache.clone() as Arc<dyn EntitySource>);
+    seed(&cache);
+    let refused = add(&kernel, "ann", "n1", "c1", "ann");
+    assert!(matches!(refused.outcome, EffectOutcome::Failed) && refused.unevaluated, "{refused:?}");
+    assert!(cache.find("ChatMessage", "n1").unwrap().is_none());
 }

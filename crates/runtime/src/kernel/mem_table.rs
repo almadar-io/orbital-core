@@ -66,7 +66,7 @@ impl SharedBlock {
     /// One op on the aligned 8-byte cell at `offset`, under the block's lock. A frozen block answers loads only.
     fn atomic(&self, offset: u64, op: Atomic) -> Result<Value, OsError> {
         let mut bytes = self.bytes.lock();
-        if offset % 8 != 0 {
+        if !offset.is_multiple_of(8) {
             return Err(refuse(OsErrorKind::Invalid, "an atomic cell is 8-byte aligned"));
         }
         let outside = || refuse(OsErrorKind::Invalid, "the atomic cell is outside the block");

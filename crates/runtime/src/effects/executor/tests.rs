@@ -3434,7 +3434,7 @@ mod unreadable_pre_image {
         fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
             self.0.list(entity_type)
         }
-        fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
+        fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
             if directives.is_empty() {
                 return Ok(std::borrow::Cow::Borrowed(ctx));
             }

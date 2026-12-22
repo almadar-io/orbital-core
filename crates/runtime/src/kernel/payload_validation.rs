@@ -133,7 +133,7 @@ pub(crate) fn field_shape(
     payload_field_shape_with_entity(field, &|name| entity_row(name).is_some())
         .map(payload_view)
         .and_then(|shape| rows_inlined(shape, entity_row))
-        .and_then(|shape| DeclaredShape::with_resolver(None, shape, &|name: &str| Ok(resolve(name)?.map(payload_view))))
+        .and_then(|shape| DeclaredShape::with_resolver(None, shape, |name: &str| Ok(resolve(name)?.map(payload_view))))
         .map(std::sync::Arc::new)
         .map_err(|error| error.to_string())
 }

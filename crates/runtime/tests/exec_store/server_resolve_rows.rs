@@ -6,7 +6,7 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use crate::support::identity;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerResolve};
-use orbital_core_runtime::resumable::{BlockingHost, IoReply, IoRequest};
+use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoReply, IoRequest};
 use {orbital_core_runtime::row_query::{row_id, QueryCapabilities, RowPage}, orbital_core_base::row_set::RowSetRef};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
@@ -17,7 +17,11 @@ fn v(j: &Json) -> Value {
 }
 
 fn schema() -> OrbitalSchema {
-    from_json_value(&json!({
+    from_json_value(&schema_json()).unwrap()
+}
+
+fn schema_json() -> Json {
+    json!({
         "name": "rsr",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
@@ -39,8 +43,7 @@ fn schema() -> OrbitalSchema {
                 }
             }]
         }]
-    }))
-    .unwrap()
+    })
 }
 
 fn store() -> InMemoryEntityCache {
@@ -266,4 +269,80 @@ fn a_service_read_returns_the_rows_the_viewer_may_read_and_none_for_a_viewer_the
     let (denied, _) = read_service(&server, &store, Some(&json!({ "id": "nobody" })));
     assert!(denied.rows.is_empty(), "control: a viewer owning no row reads none: {:?}", ids(&denied));
     assert_eq!(server.in_flight(), 0);
+}
+
+fn held_server() -> (EmbeddedServer, InMemoryEntityCache) {
+    let mut program = schema_json();
+    let orbital = &mut program["orbitals"][0];
+    orbital["entity"]["fields"].as_array_mut().unwrap().push(json!({ "name": "channel", "type": "string" }));
+    orbital["entity"]["read_policy"] = json!(["array/includes", "@held.ChannelMember.channel", ["object/get", "@entity", "channel"]]);
+    orbital["auxiliaryEntities"] = json!([{
+        "name": "ChannelMember", "persistence": "persistent",
+        "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
+                   { "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }],
+        "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture", "delete": "test fixture" }
+    }]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    identity::enable(server.kernel(), &[]);
+    let store = InMemoryEntityCache::new();
+    for (id, channel) in [("t1", "c1"), ("t2", "c2")] {
+        store.write("Ticket", id, &v(&json!({ "id": id, "channel": channel }))).unwrap();
+    }
+    store.write("ChannelMember", "m1", &v(&json!({ "id": "m1", "channel": "c1", "member": "ann" }))).unwrap();
+    (server, store)
+}
+
+fn asks_of(request: &IoRequest, entity: &str) -> bool {
+    matches!(request, IoRequest::ListRows { entity_type, .. } | IoRequest::QueryRows { entity_type, .. } if entity_type == entity)
+}
+
+#[test]
+fn an_entity_read_under_held_parks_on_its_memberships() {
+    let (server, store) = held_server();
+    let (page, log) = read_service(&server, &store, Some(&json!({ "id": "ann" })));
+    assert_eq!(ids(&page), vec!["t1"]);
+    assert!(log.iter().any(|r| asks_of(r, "ChannelMember")), "{log:?}");
+    assert_eq!(server.in_flight(), 0);
+}
+
+#[test]
+fn control_an_entity_read_under_held_gives_a_non_member_nothing() {
+    let (server, store) = held_server();
+    let (page, _) = read_service(&server, &store, Some(&json!({ "id": "bob" })));
+    assert!(page.rows.is_empty(), "{:?}", ids(&page));
+}
+
+#[test]
+fn an_entity_read_under_held_fails_when_the_memberships_cannot_be_read() {
+    let (server, store) = held_server();
+    let mut progress = server.read_entity_rows("Ticket", Some(&json!({ "id": "ann" }))).unwrap();
+    for _ in 0..8 {
+        let ServerResolve::Await { flight, requests } = progress else { panic!("a failed membership read is never a page") };
+        let mut asked_memberships = false;
+        let replies = requests
+            .iter()
+            .map(|p| {
+                let answer = match &p.request {
+                    r @ IoRequest::ListRows { .. } if asks_of(r, "ChannelMember") => {
+                        asked_memberships = true;
+                        IoAnswer::Rows(Err("down".to_string()))
+                    }
+                    r @ IoRequest::QueryRows { .. } if asks_of(r, "ChannelMember") => {
+                        asked_memberships = true;
+                        IoAnswer::Page(Err("down".to_string()))
+                    }
+                    request => BlockingHost { source: &store as &dyn EntitySource, service: None, substrate: None }.answer(request),
+                };
+                IoReply { id: p.id, answer }
+            })
+            .collect();
+        match server.resume_resolve(flight, replies) {
+            Ok(next) => progress = next,
+            Err(_) => {
+                assert!(asked_memberships, "the flight ends on the membership failure");
+                return;
+            }
+        }
+    }
+    panic!("the flight does not settle");
 }

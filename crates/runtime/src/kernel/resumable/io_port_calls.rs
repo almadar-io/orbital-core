@@ -3,6 +3,20 @@
 use super::*;
 use orbital_core_base::os_grants::OsGrants;
 
+/// The arguments of [`IoPort::guest`]; `call` is the operator's own, kept for a deferred answer.
+pub(crate) struct GuestDispatch {
+    pub(crate) guest: String,
+    pub(crate) kernel: GuestKernel,
+    pub(crate) targets: Vec<String>,
+    pub(crate) event: String,
+    pub(crate) payload: Value,
+    pub(crate) row: Option<String>,
+    pub(crate) grants: OsGrants,
+    pub(crate) leg: Option<Value>,
+    pub(crate) reply: Option<GuestReply>,
+    pub(crate) call: Vec<Value>,
+}
+
 impl IoPort {
     /// `batch` when it touches kernel-owned `[runtime]` rows: all of them are written in the kernel's memory
     /// (journaled inside a step); a batch that also touches a host-store entity is refused and writes nothing.
@@ -540,19 +554,8 @@ impl IoPort {
     /// One guest session dispatch the host runs, journaled. Keyed (the call carries a key and a declared route), the
     /// host answers deferred and the outcome arrives as a keyed event of the call site's routes, `Ok(None)`; unkeyed, the
     /// host answers the outcome in place, `Ok(Some(answer))`. A host that runs no guest answers a failure.
-    pub(crate) fn guest(
-        &self,
-        guest: String,
-        kernel: GuestKernel,
-        targets: Vec<String>,
-        event: String,
-        payload: Value,
-        row: Option<String>,
-        grants: OsGrants,
-        leg: Option<Value>,
-        reply: Option<GuestReply>,
-        call: Vec<Value>,
-    ) -> Result<Option<Value>, SubstrateFailure> {
+    pub(crate) fn guest(&self, dispatch: GuestDispatch) -> Result<Option<Value>, SubstrateFailure> {
+        let GuestDispatch { guest, kernel, targets, event, payload, row, grants, leg, reply, call } = dispatch;
         let (key, site) = match self.substrate_site() {
             (Some(key), Some(site)) => (Some(key), Some(site)),
             _ => (None, None),

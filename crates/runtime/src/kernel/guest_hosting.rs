@@ -61,6 +61,17 @@ pub struct IsolatedFrame {
     pub(crate) enter: bool,
     /// The row the step began from, for the asker to read back.
     pub(crate) before: Arc<Mutex<Option<Value>>>,
+    /// The checks made before a hosted step's run, judged by the turn that runs it.
+    pub(crate) admit: Option<Admission>,
+}
+
+pub(crate) type Admission = Box<dyn for<'k> FnOnce(&crate::kernel::Turn<'k>) -> Option<Admitted> + Send>;
+
+/// A hosted step that passed its checks; `None` in its place answered without a run.
+pub(crate) struct Admitted {
+    pub(crate) row: Option<String>,
+    pub(crate) payload: Value,
+    pub(crate) frame: IsolatedFrame,
 }
 
 /// Where a hosted guest's mount is answered.

@@ -1,6 +1,7 @@
 //! Runs of persists and batches: preparing the pushed write, finishing it, and flushing.
 
 use super::*;
+use crate::entity_access::{AccessDenied, Denied};
 
 impl EffectExecutor {
     /// Decide how one evaluated persist is sent to the store: as a conditional write (`Push`), refused here
@@ -17,12 +18,15 @@ impl EffectExecutor {
         let table = self.access_table();
         let policies = table.get(entity_type);
         let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
-        let bound = match persistence.bind_held(&directives, ctx) {
+        let bound = match persistence.bind_held_read(&directives, ctx) {
             Ok(bound) => bound,
-            Err(message) => return PersistPrep::Refused(Box::new(EffectResult::failed(effect, &message))),
+            Err(fault) => {
+                let (message, code) = Self::refusal(Denied::Unjudged(AccessDenied(fault.to_string())));
+                return PersistPrep::Refused(Box::new(Self::failed_write(effect, &message, code)));
+            }
         };
         let ctx = &*bound;
-        let refuse = |effect: Effect, e: String, code: Option<ServerEffectCode>| {
+        let refuse = |effect: Effect, e: String, code: RefusedAs| {
             PersistPrep::Refused(Box::new(Self::failed_write(effect, &e, code)))
         };
         if operation == PersistOperation::Read {
@@ -80,7 +84,7 @@ impl EffectExecutor {
                 };
                 let row_id = match row_id {
                     Ok(row_id) => row_id,
-                    Err(e) => return refuse(effect, e, Some(ServerEffectCode::NoRowKey)),
+                    Err(e) => return refuse(effect, e, RefusedAs::Code(ServerEffectCode::NoRowKey)),
                 };
                 if operation == PersistOperation::Update && Self::names_ruled_field(policies, &data) {
                     return legacy("ruled-field");
@@ -120,7 +124,7 @@ impl EffectExecutor {
 
     /// The persist result of the outcome the store answered for a prepared write.
     pub(super) fn finish_push(prepared: &PreparedWrite, outcome: RowWriteOutcome) -> EffectResult {
-        let mut code: Option<ServerEffectCode> = None;
+        let mut code = RefusedAs::Plain;
         let applied = Self::applied(&outcome);
         match Self::outcome_value(
             outcome,
@@ -139,11 +143,7 @@ impl EffectExecutor {
                 let entry = Self::unrestored_entry(&prepared.entity_type, written);
                 let e = Self::with_unrestored(e, entry.into_iter().collect());
                 error!(entity_type = %prepared.entity_type, error = %e, "Persist effect failed");
-                let failed = EffectResult::failed(prepared.effect.clone(), &e);
-                match code {
-                    Some(code) => failed.with_code(code),
-                    None => failed,
-                }
+                Self::failed_write(prepared.effect.clone(), &e, code)
             }
         }
     }
@@ -173,7 +173,7 @@ impl EffectExecutor {
         let mut pending: Vec<(usize, PreparedWrite)> = Vec::new();
         let mut run_rows = RunRows::new();
         let stops = |result: &EffectResult, effect: &Effect| {
-            result.unevaluated && !effect.emit_routes().is_some_and(|routes| routes.failure.is_some())
+            result.unevaluated && effect.emit_routes().is_none_or(|routes| routes.failure.is_none())
         };
         for (k, effect) in effects.iter().enumerate() {
             let Effect::Persist {
@@ -432,7 +432,7 @@ impl EffectExecutor {
                             "Batch operation [{action}, {entity}] failed: invalid id {:?}, which is not text",
                             tuple[2]
                         );
-                        return Self::failed_write(effect, &message, Some(ServerEffectCode::NoRowKey))
+                        return Self::failed_write(effect, &message, RefusedAs::Code(ServerEffectCode::NoRowKey))
                             .with_batch_failure(parsed.len(), 0);
                     };
                     Some(id.to_string())
@@ -457,7 +457,7 @@ impl EffectExecutor {
             guard: None,
             before: false,
         };
-        let batch_failure = |k: usize, b: &BatchOp, detail: &str, code: Option<ServerEffectCode>| {
+        let batch_failure = |k: usize, b: &BatchOp, detail: &str, code: RefusedAs| {
             if !persistence.suspended() {
                 error!(entity_type = %b.entity, operation = %b.action, index = k, error = %detail, "Persist batch refused");
             }
@@ -480,7 +480,7 @@ impl EffectExecutor {
                 PersistPrep::Push(p) => prepared.push(*p),
                 PersistPrep::Refused(refused) => {
                     let detail = refused.error.clone().unwrap_or_else(|| "not executed".to_string());
-                    return batch_failure(k, b, &detail, refused.code);
+                    return batch_failure(k, b, &detail, RefusedAs::of(&refused));
                 }
                 PersistPrep::Legacy => {
                     pushable = false;
@@ -519,7 +519,7 @@ impl EffectExecutor {
                                     }
                                 }
                             }
-                            return batch_failure(k, b, &detail, result.code);
+                            return batch_failure(k, b, &detail, RefusedAs::of(&result));
                         }
                         completed.push(batch_entry(b, &result));
                     }
@@ -557,7 +557,7 @@ impl EffectExecutor {
                 Ok(pre) => pre,
                 Err(detail) => {
                     let detail = Self::with_unrestored(detail, Self::compensate(persistence.as_ref(), &parsed, &applied));
-                    return batch_failure(k, b, &detail, None);
+                    return batch_failure(k, b, &detail, RefusedAs::Plain);
                 }
             };
             let mut written = Written::Nothing;
@@ -589,7 +589,7 @@ impl EffectExecutor {
                 let detail = result.error.clone().unwrap_or_else(|| "not executed".to_string());
                 unrestored.extend(Self::compensate(persistence.as_ref(), &parsed, &applied));
                 let detail = Self::with_unrestored(detail, unrestored);
-                return batch_failure(k, b, &detail, result.code);
+                return batch_failure(k, b, &detail, RefusedAs::of(&result));
             }
             completed.push(batch_entry(b, &result));
         }

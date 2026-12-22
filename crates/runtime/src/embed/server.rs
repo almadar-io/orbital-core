@@ -235,11 +235,8 @@ type Landed = Result<(ServerProgress, Stream), ServerRefusal>;
 type Concluded = Box<dyn FnOnce(Core, Landed) + Send>;
 
 /// Where a host call's own conclusion stands: still in its process's mailbox, made, or left to be taken by its ticket.
-enum Direct {
-    Waiting,
-    Made(Landed),
-    Queued(u64),
-}
+/// `None`: in the mailbox; `Ok`: made; `Err`: left to its ticket.
+type Direct = Option<Result<Landed, u64>>;
 
 /// A server-role kernel and the dispatches it has in flight.
 pub struct EmbeddedServer {
@@ -412,7 +409,7 @@ impl Core {
         }
         let turn = in_message(message, self.kernel.host_turn(request.client_id.as_deref()));
         let run = match turn.open_request(orbital, &request, caller).map_err(Core::refused)? {
-            Opened::Answered(answer) => return Ok((ServerProgress::Done(answer), Stream::new())),
+            Opened::Answered(answer) => return Ok((ServerProgress::Done(*answer), Stream::new())),
             Opened::Run(run) => run,
         };
         let turn_a = in_message(message, self.kernel.host_turn(run.runs_in()));
@@ -435,8 +432,8 @@ impl Core {
                 let name = DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() };
                 Some(boxed_start(name, move |turn| turn.start_dispatch(&trait_name, Some(entity_id.as_str()), &event, payload, None, None)))
             }
-            RequestPlan::Targeted { trait_name, delivery, log } => {
-                let (trait_name, delivery, log) = (trait_name.clone(), delivery.clone(), log.clone());
+            RequestPlan::Targeted { trait_name, delivery } => {
+                let (trait_name, delivery, log) = (trait_name.clone(), delivery.clone(), run.request.dispatch_log.clone());
                 let name = DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() };
                 Some(boxed_start(name, move |turn| turn.start_dispatch(&trait_name, Some(entity_id.as_str()), &event, payload, delivery.as_ref(), log.as_ref())))
             }
@@ -515,12 +512,12 @@ impl Core {
     /// A host call's own replied request: answered here when its conclusion's turn ran at once, else `Queued` behind
     /// what holds its process.
     fn conclude_now(&self, ticket: Option<u64>, posted: Posted) -> Landed {
-        let state = Arc::new(Mutex::new(Direct::Waiting));
+        let state: Arc<Mutex<Direct>> = Arc::new(Mutex::new(None));
         let into = Arc::clone(&state);
         self.post_conclusion(posted, Box::new(move |core, landed| {
             let mut at = into.lock();
             let queued = match *at {
-                Direct::Queued(ticket) => Some(ticket),
+                Some(Err(ticket)) => Some(ticket),
                 _ => None,
             };
             match queued {
@@ -528,15 +525,15 @@ impl Core {
                     drop(at);
                     core.answer_ready(ticket, landed);
                 }
-                None => *at = Direct::Made(landed),
+                None => *at = Some(Ok(landed)),
             }
         }));
         let mut at = state.lock();
-        if let Direct::Made(landed) = std::mem::replace(&mut *at, Direct::Waiting) {
+        if let Some(Ok(landed)) = at.take() {
             return landed;
         }
         let ticket = ticket.unwrap_or_else(|| self.next_id());
-        *at = Direct::Queued(ticket);
+        *at = Some(Err(ticket));
         Ok((ServerProgress::Queued { ticket }, Stream::new()))
     }
 
@@ -1851,7 +1848,7 @@ impl EmbeddedServer {
     /// [`Self::next`] over JSON: `null` while nothing can start, else a `NextWire` naming the ticket.
     pub fn next_json(&self) -> Result<String, ServerRefusal> {
         let next = self.next().map(|(ticket, started)| match started {
-            Ok(progress) => NextWire::Started { ticket, progress: self.started_wire(&progress) },
+            Ok(progress) => NextWire::Started { ticket, progress: Box::new(self.started_wire(&progress)) },
             Err(error) => NextWire::Failed { ticket, code: error.code.to_string(), status: error.status, error: error.into() },
         });
         to_js_readable_json(&next).map_err(ServerRefusal::from)
@@ -2114,6 +2111,7 @@ pub fn tick_request(fired: &FiredTick) -> EventRequest {
         event: orbital_core_base::bus_event::tick_event_key(&fired.tick),
         run_tick: Some(RunTick { trait_name: fired.trait_name.clone(), tick: fired.tick.clone() }),
         target_trait: Some(fired.trait_name.clone()),
+        source_trait: Some(fired.trait_name.clone()),
         tick: Some(fired.tick.clone()),
         ..Default::default()
     }

@@ -800,7 +800,7 @@ pub fn lower_object_filter(filter: &Value) -> std::borrow::Cow<'_, Value> {
                 vec![
                     Value::String(("object/get".to_string()).into()),
                     Value::String(("@entity".to_string()).into()),
-                    Value::String(field.clone().into()),
+                    Value::String(field.clone()),
                 ]
                 .into(),
             ),

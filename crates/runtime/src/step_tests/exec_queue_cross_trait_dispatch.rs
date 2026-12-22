@@ -486,7 +486,7 @@ fn take_offered(sink: &orbital_core_runtime::os_host::completion::KernelCompleti
         .iter()
         .filter_map(|offered| offered.get("run").and_then(|run| run.as_str()))
         .filter_map(|run| match sink.take_held(run)? {
-            TakenRun::Completion(parked) => Some(parked),
+            TakenRun::Completion(parked) => Some(*parked),
             TakenRun::Tick { .. } => None,
         })
         .collect()

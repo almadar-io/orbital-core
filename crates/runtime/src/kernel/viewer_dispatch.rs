@@ -270,6 +270,9 @@ impl ViewerThread {
 
 type Reply = Result<DispatchOutcomes, DispatchError>;
 
+/// Takes the wake to run once a result lands.
+pub(crate) type Landing = Box<dyn FnOnce(Box<dyn FnOnce() + Send>)>;
+
 /// What a host does with a posted dispatch's answer: the turn that brings it and the answer, or, for a continuation
 /// dropped unrun, only why, with no turn to read state on.
 pub type AnswerThen = Box<dyn for<'a, 'k> FnOnce(Result<(&'a super::Turn<'k>, Reply), Down>) + Send>;
@@ -284,6 +287,10 @@ pub(crate) struct AnswerContinuation {
 }
 
 impl AnswerContinuation {
+    pub(crate) fn new(then: AnswerThen, reply: Reply) -> Self {
+        AnswerContinuation { rest: Some((then, reply)), for_ask: None, origin: super::process::Origin::root() }
+    }
+
     pub(crate) fn run(mut self, turn: &super::Turn<'_>) {
         if let Some((then, reply)) = self.rest.take() {
             then(Ok((turn, reply)));
@@ -418,7 +425,7 @@ impl ViewerReply {
     }
 
     /// Runs the wake it is given once the result lands, at once when it has, leaving the result here.
-    pub(crate) fn landing(&self) -> Box<dyn FnOnce(Box<dyn FnOnce() + Send>)> {
+    pub(crate) fn landing(&self) -> Landing {
         let slot = Arc::clone(&self.slot);
         Box::new(move |wake| slot.when_ready(wake))
     }

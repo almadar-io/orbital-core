@@ -129,18 +129,17 @@ impl crate::kernel::Turn<'_> {
         let entity_type_of = |trait_name: &str| {
             self.kernel().linked_entity_of(trait_name).unwrap_or_else(|| trait_name.to_string())
         };
-        let stale = self.kernel().renders.stale(
-            Some(&steps),
-            islands.as_ref(),
-            &session_key,
+        let stale = self.kernel().renders.stale(&session_key, crate::render_store::StaleReads {
+            meter: Some(&steps),
+            islands: islands.as_ref(),
             mine,
-            |trait_name| {
+            reads_live: |trait_name: &str| {
                 let entity_type = entity_type_of(trait_name);
                 registered.entity_definitions
                     .get(&entity_type)
                     .is_none_or(|d| d.shared || d.is_client_resident())
             },
-            |trait_name, entity_id| {
+            entity_now: |trait_name: &str, entity_id: &str| {
                 let entity_type = entity_type_of(trait_name);
                 let slot = self.kernel().frame_slot(trait_name, &entity_type, entity_id);
                 let own = self.kernel().shared_intrinsic_fields(&entity_type).map(|_| self.kernel().own_frame_slot(trait_name, entity_id));
@@ -159,9 +158,9 @@ impl crate::kernel::Turn<'_> {
                 (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },
-            user.as_ref(),
-            locale.as_ref(),
-            |trait_name, flushed, user| {
+            user_now: user.as_ref(),
+            locale_now: locale.as_ref(),
+            rebind_user: |trait_name: &str, flushed: &BindingContext, user: &Value| {
                 let mut ctx = flushed.clone();
                 ctx.set_user(user.clone());
                 let def = registered.trait_definitions.get(trait_name).cloned();
@@ -170,12 +169,12 @@ impl crate::kernel::Turn<'_> {
                 }
                 ctx
             },
-            |flushed, _| {
+            rebind_locale: |flushed: &BindingContext, _: &Value| {
                 let mut ctx = flushed.clone();
                 self.apply_viewer_i18n(&mut ctx);
                 ctx
             },
-        );
+        });
         stale
             .into_iter()
             .filter_map(|(trait_name, entity_id, repaints, faults)| {

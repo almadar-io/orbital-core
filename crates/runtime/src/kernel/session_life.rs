@@ -493,7 +493,7 @@ impl SessionLives {
         let quiet: Vec<String> = {
             let Some(quiet) = self.quiet_now() else { return };
             let mut lives = self.lives.lock();
-            let chosen: Vec<String> = lives.iter().filter(|(session, life)| quiet(session.as_str(), *life)).map(|(session, _)| session.clone()).collect();
+            let chosen: Vec<String> = lives.iter().filter(|(session, life)| quiet(session.as_str(), life)).map(|(session, _)| session.clone()).collect();
             let mut ending = self.ending.lock();
             for session in &chosen {
                 lives.remove(session);

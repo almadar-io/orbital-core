@@ -3171,3 +3171,43 @@ fn fourth_family_added_by_one_line_unions_atoms_and_validates() {
     assert!(ProbeGrant::allows(&held, ProbeKind::Touch));
     assert!(!ProbeGrant::allows(&[probe("eye", &[ProbeKind::Touch])], ProbeKind::Touch), "control: a kind under another target");
 }
+
+#[test]
+fn is_empty_answers_without_cloning_and_agrees_per_family() {
+    assert!(OsGrants::default().is_empty());
+    let none = OsGrants::default;
+    let anchored = |anchored: AnchoredGrants| OsGrants { anchored, ..none() };
+    let singles = [
+        ("fs", OsGrants { fs: vec![FsGrant { glob: "/a".into(), modes: vec![FsMode::Read] }], ..none() }),
+        ("exec", OsGrants { exec: vec!["git".into()], ..none() }),
+        ("net", OsGrants { net: vec![NetGrant { target: "a:1".into(), kinds: vec![NetKind::Tcp] }], ..none() }),
+        ("env", OsGrants { env: vec!["A".into()], ..none() }),
+        ("stdio", OsGrants { stdio: vec![StdioKind::In], ..none() }),
+        ("sys", OsGrants { sys: vec![SysKind::Cpu], ..none() }),
+        ("desktop", OsGrants { desktop: vec![DesktopKind::Notify], ..none() }),
+        ("dev", OsGrants { dev: vec![DevGrant { target: "irq:1".into(), kinds: vec![DevKind::Wait] }], ..none() }),
+        ("mem", OsGrants { mem: vec![MemGrant { target: "arena:8".into(), kinds: vec![MemKind::Free] }], ..none() }),
+        ("kernel", kernel_grants(&[("queue", &[KernelKind::Reorder])])),
+        ("ffi", ffi_grants(&[("lib", "f", "() -> i32")])),
+        ("gpu", gpu_grants("device:8", vec![GpuKind::Open])),
+        ("proc", OsGrants { proc: vec![ProcGrant { target: "introspect".into(), kinds: vec![ProcKind::Read] }], ..none() }),
+        ("sched", OsGrants { sched: vec![SchedGrant { target: "introspect".into(), kinds: vec![SchedKind::Read] }], ..none() }),
+        ("clock", OsGrants { clock: vec![ClockGrant { target: "introspect".into(), kinds: vec![ClockKind::Read] }], ..none() }),
+        ("credentials", OsGrants { credentials: vec![CredentialKind::Admin], ..none() }),
+        ("kv", OsGrants { kv: BTreeMap::from([("s".to_string(), vec![KvMode::Read])]), ..none() }),
+        ("anchored.fs", anchored(AnchoredGrants { fs: vec![AnchoredFsGrant { anchor: GrantAnchor::Cwd, glob: "a".into(), modes: vec![FsMode::Read] }], ..AnchoredGrants::default() })),
+        ("anchored.exec", anchored(AnchoredGrants { exec: vec![AnchoredExec { anchor: GrantAnchor::Exe, path: None }], ..AnchoredGrants::default() })),
+        (
+            "anchored.net",
+            anchored(AnchoredGrants {
+                net: vec![AnchoredNetGrant { host: NetPart::Literal("a".into()), port: NetPart::Literal("1".into()), kinds: vec![NetKind::Tcp] }],
+                ..AnchoredGrants::default()
+            }),
+        ),
+    ];
+    for (family, grants) in singles {
+        assert!(!grants.is_empty(), "{family}");
+    }
+    let gated = ConfigGatedUse { need: apply("math/add"), knobs: vec!["k".into()] };
+    assert!(OsGrants { config_gated: vec![gated], ..none() }.is_empty(), "a gated use grants nothing");
+}

@@ -221,6 +221,8 @@ pub mod guest_hosting;
 pub use guests::{GuestSession, GuestTicks};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) use guests::run_session_later as run_guest_session_later;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use guests::SessionAsk as GuestSessionAsk;
 pub(crate) use guests::serve_leg_later as serve_guest_leg_later;
 mod guest_controls;
 mod guest_snapshots;
@@ -1483,6 +1485,7 @@ pub(crate) mod scheduler;
 pub mod schedule;
 pub use view_record::{client_fold, FrameWrite, FramesApplied, FramesResync, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
 pub use client_leg::MountPlan;
+pub(crate) use client_leg::ClientFire;
 pub use session_life::{RequestSession, SessionActive, SessionEnded, SessionPending, SessionStream};
 mod program_queries;
 pub mod page_circuit;

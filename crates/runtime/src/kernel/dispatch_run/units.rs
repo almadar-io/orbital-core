@@ -569,7 +569,7 @@ impl crate::kernel::Turn<'_> {
                     owed.extend(cascade.drops.drain(..));
                     if !more? {
                         let owed = std::mem::take(owed);
-                        *stage = Stage::scopes((!owed.is_empty()).then(|| Box::new(owed)));
+                        *stage = Stage::scopes((!owed.is_empty()).then(|| Box::new(super::OwedDrops(owed))));
                     }
                     Ok(Flow::More)
                 }
@@ -588,7 +588,7 @@ impl crate::kernel::Turn<'_> {
                         self.kernel().reorder_queue(&mut queue, std::mem::take(directives));
                         let mut main = Cascade::new(queue);
                         if let Some(owed) = owed.take() {
-                            main.drops.extend(*owed);
+                            main.drops.extend(owed.0);
                         }
                         *stage = Stage::Main(main);
                         return Ok(Flow::More);
@@ -663,7 +663,7 @@ impl crate::kernel::Turn<'_> {
                         self.scratch().isolated_directives.write().extend(directed);
                     } else {
                         let mut repaints = followups.own;
-                        RuntimeKernel::share_repaints(&memory, &mut repaints);
+                        RuntimeKernel::share_repaints(memory, &mut repaints);
                         own.extend(repaints);
                         fanned.extend(followups.fanned);
                         directives.extend(directed);
@@ -1089,7 +1089,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn begin_sent(&self, sent: super::owners::SentUnit, run: &mut DispatchRun) -> SeedRun {
         let super::owners::SentUnit { item, at: _, visited, steps, memory, context, ticket: _ } = sent;
         let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
-        run.context = Box::new(context.as_run(false, identity));
+        *run.context = context.as_run(false, identity);
         run.locale = context.locale().cloned();
         SeedRun {
             now: context.now(),
@@ -1489,7 +1489,7 @@ impl crate::kernel::Turn<'_> {
             cascade.steps += 1;
         }
         let mut own = own;
-        RuntimeKernel::share_repaints(&memory, &mut own);
+        RuntimeKernel::share_repaints(memory, &mut own);
         for mut item in own.into_iter().rev() {
             // A same-trait cascade stays on the row that made it (EXEC-STEP-1a), a queued singleton row included.
             if keyed || queued_row {
