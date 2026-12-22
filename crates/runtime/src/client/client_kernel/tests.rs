@@ -1,6 +1,6 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use super::*;
-use crate::support::client::{Client, Failure, Settled};
+use crate::support::client::{Client, Settled};
 use crate::entity_source::EntitySource;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::ValueMap;
@@ -2909,7 +2909,8 @@ fn edge_g_cross_1306_a_waiting_page_opens_and_a_denied_one_is_left() {
     assert!(verdicts(&taken(&port)).is_empty(), "a sign-in being restored again leaves the open page");
     port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.run(0);
-    assert_eq!(verdicts(&taken(&port)), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")]);
+    // A credential that settles otherwise than before is another viewer: the kernel names the path, the host starts afresh on it.
+    assert_eq!(viewer_changes(&taken(&port)), [Some("/vault".to_string())]);
 }
 
 /// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.

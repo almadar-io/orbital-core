@@ -567,3 +567,30 @@ fn control_an_entity_declaring_created_at_keeps_the_stamp_order_a_store_that_can
     let queries = unordered_queries(true);
     assert!(queries.iter().all(|(_, limit)| limit.is_none()), "the window stays in the kernel: {queries:?}");
 }
+
+/// A reference made under the owner policy, resolved where `@read` answers no verdict for a `t2` scored -1 and false
+/// for one scored -2.
+fn resolved_with_t2_scored(score: i64) -> Result<orbital_core_runtime::row_query::RowPage, String> {
+    let (k, _) = seeded(RuntimeEnvironment::Server, schema(json!({ "deliver": "ids" }), "persistent"));
+    let reference = reference_of(&k);
+    let mut program = serde_json::to_value(schema(json!({ "deliver": "ids" }), "persistent")).unwrap();
+    program["orbitals"][0]["entity"]["read_policy"] = json!(["if", ["=", ["object/get", "@entity", "score"], -1], ["object/get", "@entity", "owner"],
+        ["if", ["=", ["object/get", "@entity", "score"], -2], false, ["=", ["object/get", "@entity", "owner"], "@user.id"]]]);
+    let (judging, cache) = seeded(RuntimeEnvironment::Server, from_json_value(&program).unwrap());
+    cache.write("Ticket", "t2", &v(&json!({ "id": "t2", "status": "open", "score": score, "owner": "u1" }))).unwrap();
+    judging.program_turn().resolve_rows(&reference)
+}
+
+#[test]
+fn resolve_rows_with_a_row_the_policy_cannot_judge_fails() {
+    let resolved = resolved_with_t2_scored(-1);
+    assert!(resolved.as_ref().is_err_and(|e| e.contains("@Read failed")), "{resolved:?}");
+}
+
+#[test]
+fn control_resolve_rows_omits_a_row_the_policy_judges_hidden() {
+    let page = resolved_with_t2_scored(-2).unwrap();
+    let ids: Vec<_> = page.rows.iter().map(orbital_core_runtime::row_query::row_id).collect();
+    assert_eq!(ids, vec!["t5"]);
+    assert_eq!(page.total, 3);
+}

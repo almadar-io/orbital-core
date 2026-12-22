@@ -3475,6 +3475,23 @@ fn control_read_rows_of_an_admitted_entity_answers_the_rows() {
     assert_eq!(kernel.read_rows_as("Note", &rows, None, None, None).unwrap(), serde_json::json!([{ "id": "n1" }]));
 }
 
+/// `read_rows_as` under a `@read` that answers no verdict for `odd` and false otherwise.
+fn read_rows_judged(kind: &str) -> Result<serde_json::Value, String> {
+    let policy = serde_json::json!({ "read_policy": ["if", ["=", "@entity.kind", "odd"], "@entity.kind", false] });
+    guarded_kernel(policy, Arc::new(InMemoryEntityCache::new())).read_rows_as("Note", &[note_of(kind)], None, None, None)
+}
+
+#[test]
+fn read_rows_with_a_row_the_policy_cannot_judge_fails() {
+    let read = read_rows_judged("odd");
+    assert!(read.as_ref().is_err_and(|e| e.contains("@Read failed")), "{read:?}");
+}
+
+#[test]
+fn control_read_rows_omits_a_row_the_policy_judges_hidden() {
+    assert_eq!(read_rows_judged("plain").unwrap(), serde_json::json!([]));
+}
+
 fn fetched_notes(kind: &str) -> Result<usize, crate::effects::executor::FetchError> {
     let cache = Arc::new(InMemoryEntityCache::new());
     cache.create("Note", &note_of(kind)).unwrap();

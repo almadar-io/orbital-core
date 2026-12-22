@@ -229,14 +229,14 @@ pub struct TraitSurface {
 }
 
 /// Whether `value` (an effect) writes a `guest-view` node, read without writing it (G-ORBITAL-CORE-376).
-fn holds_guest_view<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+fn holds_guest_view<T: serde::Serialize + ?Sized>(value: &T) -> Result<bool, orbital_core_base::serde_walk::WalkError> {
     use orbital_core_base::serde_walk::{walk, Step};
     let (mut typed, mut found) = (false, false);
     walk(value, &mut |step| {
         found |= typed && step == (Step::Str { at: None, text: "guest-view" });
         typed = step == Step::Key("type");
-    });
-    found
+    })?;
+    Ok(found)
 }
 
 /// What a host reads of the whole program: every registered trait in name order, and the browser-stored entities.
@@ -477,6 +477,13 @@ impl RuntimeKernel {
                 });
             }
         }
+        let mut paints_guest_views = false;
+        for effect in machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()) {
+            if holds_guest_view(effect).map_err(|e| format!("effects of {trait_name}: {e}"))? {
+                paints_guest_views = true;
+                break;
+            }
+        }
         let listens = def
             .listens
             .iter()
@@ -527,10 +534,7 @@ impl RuntimeKernel {
                 .iter()
                 .find(|s| s.is_initial == Some(true))
                 .map(|s| s.name.to_string()),
-            paints_guest_views: machine
-                .transitions
-                .iter()
-                .any(|t| t.effects.iter().flatten().any(holds_guest_view)),
+            paints_guest_views,
             events,
             emits,
             listens,

@@ -209,18 +209,11 @@ pub(in crate::kernel) fn wait_for_lineage(pool: &Arc<OwnerPool>, lineage: &Mount
 struct TimedOut<T>(std::sync::Weak<CallSlot<T>>);
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-impl<T: Send + 'static> TimedOut<T> {
-    fn fill(slot: std::sync::Weak<CallSlot<T>>) {
-        if let Some(slot) = slot.upgrade() {
-            slot.fill(Err(Down::Timeout));
-        }
-    }
-}
-
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 impl<T: Send + 'static> super::Runnable for TimedOut<T> {
     fn turn(&self) -> super::TurnEnd {
-        Self::fill(self.0.clone());
+        if let Some(slot) = self.0.upgrade() {
+            slot.fill(Err(Down::Timeout));
+        }
         super::TurnEnd::Empty
     }
 
@@ -228,11 +221,12 @@ impl<T: Send + 'static> super::Runnable for TimedOut<T> {
         "answer-timeout".to_string()
     }
 
-    // No scheduler thread took it: a worker ends the call, so its waiter is not left forever.
+    // No scheduler thread will run this turn, so the waiter is told that here rather than left waiting.
     fn abandoned(&self) {
-        let slot = self.0.clone();
-        if let Err(error) = crate::os_host::workers::Workers::shared().submit(move || Self::fill(slot)) {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "an answer's timeout could not be posted");
+        if let Some(slot) = self.0.upgrade() {
+            let why = "no scheduler thread ran an answer's timeout";
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "{why}");
+            slot.fill(Err(Down::Crashed(why.to_string())));
         }
     }
 }
@@ -610,17 +604,29 @@ mod tests {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn another_deadline_fires_after(wake_holds: Duration) -> bool {
         let slot = Arc::new(CallSlot::<()>::new("a timed-out answer".to_string(), None));
-        slot.when_ready(Box::new(move || std::thread::sleep(wake_holds)));
-        let waited = Arc::clone(&slot);
-        let waiter = std::thread::spawn(move || wait_for_answer(None, &waited, Some(Duration::from_millis(10))).map_err(|e| e.to_string()));
-        std::thread::sleep(Duration::from_millis(2));
+        let (started, waking) = mpsc::channel();
+        slot.when_ready(Box::new(move || {
+            let _ = started.send(());
+            std::thread::sleep(wake_holds);
+        }));
+        let (told, done) = mpsc::channel();
+        std::thread::spawn(move || told.send(wait_for_answer(None, &slot, Some(Duration::from_millis(10))).map_err(|e| e.to_string())));
+        waking.recv_timeout(Duration::from_secs(5)).expect("the answer never timed out");
         let (sent, fired) = mpsc::channel();
-        Clock::shared().after_run(Duration::from_millis(40), move || {
+        Clock::shared().after_run(Duration::from_millis(10), move || {
             let _ = sent.send(());
         });
         let fired = fired.recv_timeout(Duration::from_millis(400)).is_ok();
-        assert_eq!(waiter.join().expect("the waiter ends"), Ok(()));
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(Ok(())), "the waiter never ended");
         fired
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn an_answers_timeout_no_scheduler_thread_takes_is_delivered_as_a_failure() {
+        let slot = Arc::new(CallSlot::<()>::new("an unscheduled timeout".to_string(), None));
+        TimedOut(Arc::downgrade(&slot)).abandoned();
+        assert!(matches!(slot.reply(), Some(Err(Down::Crashed(_)))), "the waiter was not told");
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

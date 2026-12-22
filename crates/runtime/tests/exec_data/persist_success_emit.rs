@@ -2,6 +2,7 @@
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
+use orbital_core_runtime::entity_source::EntitySource;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
 use serde_json::{json, Value as Json};
@@ -272,4 +273,49 @@ fn control_an_update_without_before_still_fires_the_row_flat() {
     let out = send(&k, "UPDATE");
     assert_eq!(out[0].1["title"], json!("second"));
     assert!(out[0].1.get("before").is_none());
+}
+
+/// `persist read` of the row `n1`, titled `title`, under a `@read` that answers no verdict for `odd` and false otherwise.
+fn persist_read_of(title: &str) -> Vec<(String, Json)> {
+    let emit = json!({ "emit": { "success": "SAVED", "failure": "SAVE_FAILED" } });
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "persist-read-judged",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": {
+                "name": "Note", "persistence": "persistent", "collection": "notes",
+                "read_policy": ["if", ["=", "@entity.title", "odd"], "@entity.title", false],
+                "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }]
+            },
+            "traits": [{
+                "name": "Notes", "linkedEntity": "Note",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [arm("READ", json!([["persist", "read", "Note", "n1", emit]]))]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let cache = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
+    let kernel = crate::support::TestKernel::server().source(cache.clone()).register(schema);
+    cache.write("Note", "n1", &from_json_value::<Value>(&json!({ "id": "n1", "title": title })).unwrap()).unwrap();
+    send(&kernel, "READ")
+}
+
+#[test]
+fn a_persist_read_whose_row_cannot_be_judged_fails_through_its_failure_route() {
+    let out = persist_read_of("odd");
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, "SAVE_FAILED");
+    assert!(out[0].1["error"].as_str().is_some_and(|e| e.contains("@Read failed")), "{out:?}");
+    assert!(out[0].1.get("code").is_none(), "a fault is not a denial: {out:?}");
+}
+
+#[test]
+fn control_a_persist_read_of_a_judged_hidden_row_is_denied() {
+    let out = persist_read_of("plain");
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, "SAVE_FAILED");
+    assert_eq!(out[0].1["code"], json!("denied"), "{out:?}");
 }

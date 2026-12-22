@@ -2728,6 +2728,30 @@ mod access_check_effects {
         assert_eq!(payload_of(&anonymous, "OK"), json!({ "allowed": false }), "edge: a null viewer is nobody");
     }
 
+    /// An access check of a row under a `@read` that answers no verdict for the owner `odd` and false otherwise.
+    fn judged_read(owner: &str) -> EventResponse {
+        let mut program = serde_json::to_value(policed_program(check("Note", "read", owner, json!({ "id": "u1" })))).unwrap();
+        program["orbitals"][0]["entity"]["read_policy"] =
+            json!(["if", ["=", ["object/get", "@entity", "ownerId"], "odd"], ["object/get", "@entity", "ownerId"], false]);
+        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+        run_on(server, go(None), |request| panic!("an access check asks the host nothing, asked {request:?}")).0
+    }
+
+    #[test]
+    fn a_read_check_of_a_row_the_policy_cannot_judge_fails_and_answers_no_verdict() {
+        let failed = judged_read("odd");
+        let error = payload_of(&failed, "BAD");
+        assert!(error["error"].as_str().is_some_and(|e| e.contains("@Read failed")), "{error}");
+        assert!(emitted(&failed).iter().all(|(event, _)| *event != "OK"));
+    }
+
+    #[test]
+    fn control_a_read_check_of_a_row_the_policy_judges_hidden_answers_denied() {
+        let answered = judged_read("u2");
+        assert_eq!(payload_of(&answered, "OK"), json!({ "allowed": false }));
+        assert!(emitted(&answered).iter().all(|(event, _)| *event != "BAD"));
+    }
+
     #[test]
     fn an_entity_with_no_policy_allows_every_viewer() {
         let (open, _) = verdict(check("Open", "create", "u9", Json::Null), None);

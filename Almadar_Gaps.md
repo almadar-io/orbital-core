@@ -621,7 +621,49 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-537`
+- **G-ORBITAL-CORE-537** [architectural] — A dispatch can be posted with no trait or event name: `ViewerDispatch::new` leaves `named` unset and `.naming(..)` is optional. Owner: orbital-core runtime (`kernel/viewer_dispatch.rs`; posters include `kernel/client_leg.rs` `post_step`, `kernel/dispatch_run/drive.rs`, `kernel/here_runner.rs`; also orbital-shell-rust `runtime.rs`). Symptom: the schedule record (`kernel/owners.rs`) holds a dispatch entry naming no trait and no event, other than the route and `$MOUNT` cases, so the unit of work cannot be told from the record. Reproduction: by reading; record a schedule over an isolated client step. Prevention rung: none in validate; make the name a required argument of the constructor.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-538** [architectural] — A host's due hook can block the scheduler thread that calls it. Owner: orbital-core runtime (`kernel/deadlines.rs` `run_clock_pass`, `kernel/guests.rs` `keep_guest_clock`, `GuestHost::due` in `kernel/guest_hosting.rs`). Symptom: `GuestHost::due` is an arbitrary host callback run inside the clock's pass on a scheduler thread; a host that waits in it holds that thread and the work queued behind it. Reproduction: by reading; a `GuestHost` whose `due` sleeps under a guest with a tick. Prevention rung: none in validate; hand the due ticks to the host as a message or ask it cannot block on.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-539** [architectural] — Scratch session ids share the clients' name space and their dropped records pile up. Owner: orbital-core runtime (`kernel/session_life.rs` `dropped_scratch`, `kernel/viewer_scope.rs` `enter_scratch_session`). Symptom: each clientless wire request leaves a `dropped_scratch` record kept for the ended-session expiry (seven days by default); ids are `scratch-<n>` and nothing stops a client naming its own session so, so the kernel can mint the same id and end the client's session when the scratch guard drops. Reproduction: by reading; open a client session named `scratch-0`, then send one request naming no client. Prevention rung: none in validate; a session key kind a client cannot spell.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-540** [owner-decision] — The dispatch answer still carries a `guardFailed` text field beside the structured `rejections`. Owner: orbital-core runtime (`effects/response.rs` `guard_failed`), with std `net/atoms/std-http-dispatch.lolo`, whose `DispatchWire` type declares the field. Symptom: one fact is sent twice, once as `"<Trait>.<event>"` text; removing it needs the std wire type and its goldens to change. Reproduction: dispatch an event the seed trait's guard rejects and read the answer. Prevention rung: none.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-541** [architectural] — `get_state` answers an empty string, not an error, for a trait the program does not declare. Owner: orbital-core runtime (`embed/server.rs` `get_state`), orbital-ffi (`kernel_c_api.rs` `orbital_kernel_get_state`), orbital-shell-typescript (`runtime/kernel/src/client/state-book.ts`). Symptom: the C ABI returns `""` with no error set, and the web state book reads `""` as the trait's initial state (taking the first declared state when none is marked), so a missing answer reads as a real state. Reproduction: by reading; call `orbital_kernel_get_state` with an unknown trait name. Prevention rung: none in validate; answer absent or an error, and have the state book report it.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-542** [architectural] — A live item whose read judgement fails takes no sequence number, so the client's numbering shows no gap where it was. Owner: orbital-core runtime (`kernel/live.rs` `live_publish`, `LiveFrames::fail`). Symptom: the stream is handed only the first unread failure, later ones are discarded, and a reopen resumes over contiguous numbers, so the client cannot tell which items it lost or that it lost more than one. Reproduction: by reading; publish two items whose rows cannot be judged to one open client, then reopen its stream. Prevention rung: none in validate; number the failed item so the loss is visible.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-543** [owner-decision] — The read gate has edges where a row can reach a viewer no policy names, or vanish with no error. Owner: orbital-core runtime. Occurrences: (1) an entity declaring `@read server` with no predicate is read in full through `readRows` and reference resolve, because `ReadSite::VIEWER` is not a client step (`stores/entity_access.rs` `read_gate`, `kernel/contract_query.rs` `read_rows_as`, `kernel/source_handler.rs` `resolve_rows`); (2) `is_declared()` omits `read_server`, so an entity declaring only `@read server` is treated as declaring nothing and can take a sibling's policies on the same collection (`stores/entity_access.rs` `resolve_collection_inheritance`); (3) live items addressed to the origin client are not read-filtered, nor are direct responses (`effects/live_push.rs` `delivered_to`); (4) `live_item_visible_to` answers true when the item's trait or entity does not resolve (`kernel/viewer_scope.rs`); (5) a policy with an unresolved binding compiles to constant false, so its rows disappear silently (`stores/row_query/compile.rs` `compile_predicate`). Reproduction: by reading; for (1), ask `readRows` of an entity declaring only `@read server`. Prevention rung: none until the intended rule for each is ruled; then kernel tests per door.
+  Severity: high.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-544`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

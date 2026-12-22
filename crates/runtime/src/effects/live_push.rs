@@ -193,7 +193,7 @@ impl LiveBroadcastItem {
     }
 
     /// The `persist` effect's success emits of `response`: each goes to every connection but the request's own.
-    pub fn persisted(response: &EventResponse, client_id: Option<&str>) -> Vec<Self> {
+    pub(crate) fn persisted(response: &EventResponse, client_id: Option<&str>) -> Vec<Self> {
         response
             .emitted_events
             .iter()

@@ -811,7 +811,8 @@ fn test_fetch_filter_resolves_frame_ref_against_issuing_context() {
                 filter,
                 ctx,
                 entity_type,
-            );
+            )
+            .expect("the read is judged");
             Ok(FetchPage {
                 total: rows.len(),
                 rows,
@@ -908,7 +909,8 @@ fn test_fetch_policy_predicate_stays_row_scoped() {
                 filter,
                 ctx,
                 entity_type,
-            );
+            )
+            .expect("the read is judged");
             Ok(FetchPage {
                 total: rows.len(),
                 rows,

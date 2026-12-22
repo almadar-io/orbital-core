@@ -1373,7 +1373,7 @@ struct Proc {
     dead: bool,
     /// The instances parked called units hold (P-058 L2): no call to one runs until its unit's rest has run.
     instances: Vec<HeldInstance>,
-    /// The store calls each parked turn holding this process waits on, by the park's number.
+    /// The store calls each parked turn or host wait holding this process waits on, by the wait's number.
     waits: Vec<(u64, Vec<String>)>,
     /// When its queue last went from empty to holding mail, for waking mailboxes in arrival order.
     seq: u64,
@@ -1724,6 +1724,19 @@ struct HeldInstance {
     waits_on: Option<String>,
 }
 
+/// The wait a host thread stands in ([`OwnerPool::wait_holding`]).
+pub(in crate::kernel) struct WaitHolding {
+    pool: Arc<OwnerPool>,
+    id: u64,
+    holders: Vec<ProcessId>,
+}
+
+impl Drop for WaitHolding {
+    fn drop(&mut self) {
+        self.pool.forget_wait(self.id, self.holders.iter());
+    }
+}
+
 /// The process whose message waits on a host's synchronous answer `ask` until the guard drops.
 pub(crate) struct HostAnswering {
     pool: Arc<OwnerPool>,
@@ -1984,7 +1997,51 @@ impl OwnerPool {
         message.reply.send(Err(crate::kernel::Turn::refused_post().into()));
     }
 
-    /// Record that park `id` holds `process` until the store calls `frames` reply, and take out of its mailbox the
+    /// The keys of the store calls `run` has open with no reply yet: what a wait for it waits on.
+    fn open_frames(run: &crate::resumable::DispatchContinuation) -> Vec<String> {
+        run.open_store_calls().into_iter().filter(|(call, _)| !call.ready()).map(|(call, _)| call.key().to_string()).collect()
+    }
+
+    /// Record that wait `id` holds `holders` until the store calls `frames` reply, and take out of their mailboxes the
+    /// dispatches that serve one of them: the caller refuses those off every lock ([`Self::refuse_all`]).
+    fn record_wait(&self, id: u64, holders: &[ProcessId], frames: &[String]) -> Vec<(ProcessId, OwnerMessage)> {
+        let mut refused = Vec::new();
+        if !frames.is_empty() {
+            for process in holders {
+                refused.extend(self.wait_on_frames(process, id, frames).into_iter().map(|message| (process.clone(), message)));
+            }
+        }
+        refused
+    }
+
+    fn forget_wait<'a>(&self, id: u64, holders: impl Iterator<Item = &'a ProcessId>) {
+        for process in holders {
+            self.procs.with(process, |proc| proc.waits.retain(|(wait, _)| *wait != id));
+        }
+    }
+
+    fn refuse_all(refused: Vec<(ProcessId, OwnerMessage)>) {
+        for (process, message) in refused {
+            if let OwnerMessage::Dispatch(message) = message {
+                Self::refuse_wait_cycle(&process, message);
+            }
+        }
+    }
+
+    /// A host thread's wait in place for `run`: the processes its host hold and `session` keep wait on its store calls
+    /// until the guard drops, as a parked turn's do.
+    pub(in crate::kernel) fn wait_holding(self: &Arc<Self>, run: &crate::resumable::DispatchContinuation, session: Option<&SessionCallTurn>) -> WaitHolding {
+        let holders: Vec<ProcessId> = run.host_hold.as_deref().into_iter().chain(session).map(|held| held.process.clone()).collect();
+        let id = {
+            let mut parked = self.parked.lock();
+            parked.next += 1;
+            parked.next - 1
+        };
+        Self::refuse_all(self.record_wait(id, &holders, &Self::open_frames(run)));
+        WaitHolding { pool: Arc::clone(self), id, holders }
+    }
+
+    /// Record that wait `id` holds `process` until the store calls `frames` reply, and take out of its mailbox the
     /// dispatches that serve one of them.
     fn wait_on_frames(&self, process: &ProcessId, id: u64, frames: &[String]) -> Vec<OwnerMessage> {
         self.procs.with_or_new(process, |proc| {
@@ -2174,7 +2231,7 @@ impl OwnerPool {
 
     fn park_until(self: &Arc<Self>, who: ProcessId, mut turn: YieldedTurn, for_ask: Option<super::process_drive::AskId>, hold: Option<SessionCallTurn>, when_ready: impl FnOnce(super::store_park::Wake)) {
         turn.parked_ns = super::scheduler::clock_ns();
-        let frames: Vec<String> = turn.continuation.open_store_calls().into_iter().filter(|(call, _)| !call.ready()).map(|(call, _)| call.key().to_string()).collect();
+        let frames = Self::open_frames(&turn.continuation);
         let holders: Vec<ProcessId> = turn.session_turn.iter().chain(hold.iter()).map(|held| held.process.clone()).collect();
         let id = {
             let mut parked = self.parked.lock();
@@ -2183,23 +2240,14 @@ impl OwnerPool {
             parked.turns.push(ParkedTurn { id, who, turn, hold, for_ask });
             id
         };
-        let mut refused = Vec::new();
-        if !frames.is_empty() {
-            for process in &holders {
-                refused.extend(self.wait_on_frames(process, id, &frames).into_iter().map(|message| (process.clone(), message)));
-            }
-        }
+        let refused = self.record_wait(id, &holders, &frames);
         let pool = Arc::downgrade(self);
         when_ready(Box::new(move || {
             if let Some(pool) = pool.upgrade() {
                 pool.unpark(id);
             }
         }));
-        for (process, message) in refused {
-            if let OwnerMessage::Dispatch(message) = message {
-                Self::refuse_wait_cycle(&process, message);
-            }
-        }
+        Self::refuse_all(refused);
     }
 
     fn unpark(self: &Arc<Self>, id: u64) {
@@ -2210,9 +2258,7 @@ impl OwnerPool {
             woken
         };
         if let Some(ParkedTurn { who, mut turn, hold, for_ask, .. }) = woken {
-            for held in turn.session_turn.iter().chain(hold.iter()) {
-                self.procs.with(&held.process, |proc| proc.waits.retain(|(park, _)| *park != id));
-            }
+            self.forget_wait(id, turn.session_turn.iter().chain(hold.iter()).map(|held| &held.process));
             if !turn.abandoned {
                 let landed_ns = super::scheduler::clock_ns();
                 if turn.viewer {

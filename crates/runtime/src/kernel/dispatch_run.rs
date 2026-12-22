@@ -319,20 +319,6 @@ pub enum InboundStart {
 
 impl RuntimeKernel {
 
-    #[cfg(test)]
-    fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
-        tracing::error!(
-            target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
-            envelope = %envelope.id,
-            error = %error,
-            "envelope:dispatch-failed",
-        );
-        EnvelopeVerdict::Rejected(DeliverRefusal {
-            kind: DeliverRefusalKind::Down,
-            id: envelope.id.clone(),
-        })
-    }
-
     /// Post an inbound [`Envelope`] to this unit's kernel as a message of its program process (P-058 step 11 W13: a routed
     /// unit is a kernel process): the program's mailbox orders it among the program's work, the kernel runs it, and its
     /// verdict comes back on the reply. On the calling-thread scheduler the caller runs what is runnable before it returns.
@@ -403,33 +389,6 @@ impl EnvelopeReply {
 }
 
 impl crate::kernel::Turn<'_> {
-    #[cfg(test)]
-    /// Run an inbound [`Envelope`] as a fresh dispatch of `envelope.event` with `envelope.payload` at its target,
-    /// carrying the envelope's hop and causal id so the emits it makes continue the chain (EXEC-QUEUE-9). The
-    /// verdict is `Accepted` once the dispatch has run, `Duplicate` for an id already accepted from the sender,
-    /// `Rejected` for `hop-cap`, `unknown-instance`, or `down` when the dispatch itself failed.
-    pub(crate) fn dispatch_envelope(&self, envelope: Envelope) -> EnvelopeVerdict {
-        self.contain_dispatch(|| Ok::<_, KernelError>(self.dispatch_envelope_uncontained(&envelope)))
-            .unwrap_or_else(|error| RuntimeKernel::envelope_down(&envelope, &error))
-    }
-
-    #[cfg(test)]
-    fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
-        let early: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
-        let admission = Admission::default();
-        let ran = self.run_here(Self::envelope_start(Arc::clone(&early), Arc::clone(&admission), envelope.clone()));
-        if let Some(verdict) = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-            return verdict;
-        }
-        match ran {
-            Ok(_) => EnvelopeVerdict::Accepted,
-            Err(error) => {
-                release_admission(&admission);
-                RuntimeKernel::envelope_down(envelope, &error)
-            }
-        }
-    }
-
     /// [`RuntimeKernel::post_envelope`].
     pub fn post_envelope(&self, envelope: Envelope) -> EnvelopeReply {
         let judged: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
@@ -524,7 +483,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     #[cfg(test)]
-    /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
+    /// An inbound envelope as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
     pub(crate) fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
         if let Err(error) = self.kernel().program_turn().admit_entry() {

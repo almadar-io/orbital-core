@@ -538,7 +538,6 @@ mod tests {
 
     #[test]
     fn edge_a_host_that_refuses_the_program_or_names_an_unknown_topology_declares_nothing() {
-        use crate::client::bridge::HostTopology;
         let refusing = SyncServerBridge::new(answering_host(r#"{"success":false,"error":"no"}"#));
         assert!(matches!(refusing.register(&program()), Err(BridgeError::Server(_))));
         let unknown = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"holds"}"#));

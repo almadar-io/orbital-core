@@ -6132,7 +6132,7 @@ mod navigate_into_a_calling_back_guest {
     fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
         use orbital_core_runtime::entity_source::EntitySource;
         use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
-        use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoRequest};
+        use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes};
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
         kernel.register_schema(program).unwrap();

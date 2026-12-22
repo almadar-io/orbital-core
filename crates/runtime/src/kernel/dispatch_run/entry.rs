@@ -879,6 +879,7 @@ impl crate::kernel::Turn<'_> {
                         }
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                         self.schedule_point("reply-wait");
+                        let _wait = self.kernel().owner_pool().wait_holding(&parked, None);
                         if let Err(error) = self.wait_as_host(&[crate::kernel::owners::ChildWait::Owner(slot)]) {
                             self.observe_dispatch(&parked.run, Some(error.to_string()));
                             return Err(DispatchError::Kernel(error));
@@ -908,6 +909,7 @@ impl crate::kernel::Turn<'_> {
                             parked.held = session.map(Box::new);
                             return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                         }
+                        let _wait = self.kernel().owner_pool().wait_holding(&parked, session.as_ref());
                         if let Err(error) = self.wait_as_host(&waits) {
                             self.observe_dispatch(&parked.run, Some(error.to_string()));
                             return Err(DispatchError::Kernel(error));
@@ -942,6 +944,7 @@ impl crate::kernel::Turn<'_> {
                                 parked.held = session.map(Box::new);
                                 return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                             }
+                            let _wait = self.kernel().owner_pool().wait_holding(&parked, session.as_ref());
                             if let Err(error) = self.wait_as_host(&[crate::kernel::owners::ChildWait::Store(call.clone())]) {
                                 call.give_up();
                                 self.end_asking_frame(&parked);

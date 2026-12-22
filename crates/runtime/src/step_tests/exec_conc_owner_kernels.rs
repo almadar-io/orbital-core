@@ -1,7 +1,7 @@
 //! EXEC-CONC-10 (P-057 Phase 4): an owner kernel has its own step scope and journal over its parent's program
 //! and instance tables. Two owners' dispatches run in parallel, and what each commits is the one state every kernel of
 //! the program reads.
-use crate::support::served::{served_here_with, served_with};
+use crate::support::served::served_with;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::kernel::schedule::Schedule;

@@ -9,7 +9,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations, IsolatedFrame};
+use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations};
 use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::client::bridge::HostTopology;
 use orbital_core_runtime::embed::EmbeddedKernel;
