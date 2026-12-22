@@ -7,7 +7,7 @@ use orbital_core_base::sync::{Condvar, Mutex};
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::Schedule;
-use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchStart, PostTo, ViewerDispatch};
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchName, DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::{RuntimeKernel, Turn};
 use orbital_core_runtime::os_host::completion::KernelCompletionSink;
 use orbital_core_runtime::resumable::DispatchOutcomes;
@@ -137,7 +137,7 @@ fn go_reading(keyed: bool, twice: bool) -> Run {
 
 fn go_with(
     schema: OrbitalSchema,
-    start: impl for<'k> FnOnce(&Turn<'k>) -> Result<orbital_core_runtime::resumable::Progress<DispatchOutcomes>, orbital_core_runtime::resumable::DispatchError> + Send + 'static,
+    start: DispatchStart,
 ) -> Run {
     go_following(schema, false, start)
 }
@@ -146,7 +146,7 @@ fn go_with(
 fn go_following(
     schema: OrbitalSchema,
     follow: bool,
-    start: impl for<'k> FnOnce(&Turn<'k>) -> Result<orbital_core_runtime::resumable::Progress<DispatchOutcomes>, orbital_core_runtime::resumable::DispatchError> + Send + 'static,
+    start: DispatchStart,
 ) -> Run {
     let gate = Arc::new(Gate::default());
     let (kernel, sink) = harness(schema, gate.clone());
@@ -158,7 +158,7 @@ fn go_following(
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some("tab-a"));
         let _sink = sink;
-        if let Ok(outcomes) = turn.post_dispatch(ViewerDispatch::new(None, None, Box::new(start)), PostTo::Viewer).wait() {
+        if let Ok(outcomes) = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait() {
             let _ = tx.send(outcomes);
         }
     });
@@ -404,7 +404,7 @@ fn mount_seeds(traits: &[&str]) -> Vec<orbital_core_runtime::effects::response::
 
 #[test]
 fn a_mounts_seeds_on_two_traits_read_the_store_together() {
-    let run = go_with(mount_program(), |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null));
+    let run = go_with(mount_program(), DispatchStart::new(DispatchName::Seeds, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null)));
     let together = run.gate.entered_within(2, SETTLE);
     run.gate.release();
     assert_eq!(together, 2, "the second seed's read waited for the first seed's");
@@ -415,7 +415,7 @@ fn a_mounts_seeds_on_two_traits_read_the_store_together() {
 
 #[test]
 fn control_a_mount_of_one_trait_reads_once() {
-    let run = go_following(mount_program(), true, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null));
+    let run = go_following(mount_program(), true, DispatchStart::new(DispatchName::Seeds, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null)));
     let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
     let asked = *run.gate.asked.lock();
     run.schedule.run_free();
@@ -427,7 +427,7 @@ fn control_a_mount_of_one_trait_reads_once() {
 
 #[test]
 fn a_mounts_seeds_reading_the_same_row_share_one_driver_read() {
-    let run = go_following(mount_program_reading("t1"), true, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null));
+    let run = go_following(mount_program_reading("t1"), true, DispatchStart::new(DispatchName::Seeds, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "Other"]), None, Value::Null)));
     let held = hold_at_reply_wait(&run.schedule, || *run.gate.entered.lock() >= 1);
     let asked = *run.gate.asked.lock();
     run.schedule.run_free();
@@ -554,7 +554,7 @@ fn boot_mount_entries(ensure: bool) -> usize {
         .push(json!({ "from": "ready", "to": "ready", "event": "INIT", "effects": [] }));
     let schema = from_json_value(&schema).unwrap();
     let schema = if ensure { ensuring(schema) } else { schema };
-    let run = go_with(schema, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null));
+    let run = go_with(schema, DispatchStart::new(DispatchName::Seeds, |turn| turn.start_dispatch_mount(&mount_seeds(&["Reader", "RowsDriver"]), None, Value::Null)));
     run.gate.release();
     run.done.recv_timeout(SETTLE).expect("the mount ran to its end");
     run.gate.entered_within(3, Duration::ZERO)
@@ -592,8 +592,8 @@ fn two_mounts(schema: OrbitalSchema) -> (usize, Vec<usize>) {
         let turn = kernel.host_turn(Some("tab-a"));
         let _sink = sink;
         for _ in 0..2 {
-            let start = |turn: &Turn<'_>| turn.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null);
-            let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, Box::new(start)), PostTo::Viewer).wait();
+            let start = DispatchStart::new(DispatchName::Seeds, |turn: &Turn<'_>| turn.start_dispatch_mount(&mount_seeds(&["Reader"]), None, Value::Null));
+            let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait();
             let _ = tx.send(outcomes.map_err(|e| format!("{e:?}")));
         }
     });

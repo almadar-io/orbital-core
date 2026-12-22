@@ -2,6 +2,7 @@
 //! `kernel/*` read answers, and the `queue-front` and `queue-back` commands' directives a step stages and the cascade applies after it.
 
 use super::dispatch_run::OwnNext;
+use super::viewer_dispatch::{DispatchName, KernelEntry};
 use super::*;
 use orbital_core_base::os::OsOp;
 use orbital_core_base::os_grants::{ClockKind, KernelKind, OsRequirement, ProcKind, SchedKind};
@@ -841,7 +842,11 @@ impl StepKernel {
             // kernel's message.
             let hosted = host.is_some();
             let named = session.clone();
-            let step = move |process: &crate::kernel::Turn<'_>, later: Option<(Arc<RuntimeKernel>, Arc<orbital_core_base::sync::Mutex<Option<StepDone>>>)>, run_out: Option<&mut Option<SelfRun>>| -> Result<_, KernelError> {
+            let step_name = match &tick {
+                Some(tick) => DispatchName::Tick { trait_name: trait_name.clone(), tick: tick.clone() },
+                None => DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() },
+            };
+            let step = move|process: &crate::kernel::Turn<'_>, later: Option<(Arc<RuntimeKernel>, Arc<orbital_core_base::sync::Mutex<Option<StepDone>>>)>, run_out: Option<&mut Option<SelfRun>>| -> Result<_, KernelError> {
                 let _session = session.as_deref().map(|name| process.enter_session(name));
                 // A client request's lifecycle step runs with the payload the host's request runs with (EXEC-DIST-18): the
                 // params of the `route` its mount opens, which the session keeps; with none, those of the session's page.
@@ -910,7 +915,7 @@ impl StepKernel {
                         None => OwnNext::Done(answered.map_err(submit_failure)),
                     }
                 });
-                kernel.program_turn().post_own(named, start, Box::new(move |answered| done(answered.map_err(|failure| failure.message))));
+                kernel.program_turn().post_own(named, step_name, start, Box::new(move |answered| done(answered.map_err(|failure| failure.message))));
             } else {
                 // A hosted guest's step is handed to its host's later form; its answer comes when the step's message lands.
                 let slot = Arc::new(orbital_core_base::sync::Mutex::new(Some(done)));
@@ -2538,7 +2543,7 @@ impl crate::kernel::Turn<'_> {
             // Deferred work has no asking dispatch left to be a leg of: it is a new entry of the asker's mailbox.
             let kernel = step.proc_kernel_of("clock/submit", None).map_err(|message| invalid(&message))?;
             let session = chain.session.clone();
-            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn().post_own(session, Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
+            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn().post_own(session, DispatchName::Kernel(KernelEntry::ClockSubmit), Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
         } else {
             crate::resumable::GuestWorkOnce::own(Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()))
         };
@@ -2605,7 +2610,7 @@ impl crate::kernel::Turn<'_> {
         let (key, site) = key.zip(self.step_io().routed_os_site()).map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
         let work = if key.is_some() {
             // Deferred work has no asking dispatch left to be a leg of: it is a new entry of the asker's mailbox.
-            crate::resumable::GuestWorkOnce::later(Box::new(move |done| asking.program_turn().post_own(session, Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
+            crate::resumable::GuestWorkOnce::later(Box::new(move |done| asking.program_turn().post_own(session, DispatchName::Kernel(KernelEntry::ProcSubmit), Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
         } else {
             crate::resumable::GuestWorkOnce::own(Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()))
         };
@@ -2683,7 +2688,7 @@ impl crate::kernel::Turn<'_> {
                 super::process::ProcessId::Session(viewer) => Some(viewer.to_string()),
                 _ => None,
             };
-            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn().post_own(session, Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)), done)))
+            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn().post_own(session, DispatchName::Kernel(KernelEntry::KernelSubmit), Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)), done)))
         } else {
             crate::resumable::GuestWorkOnce::own(Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)))
         };
@@ -2879,7 +2884,8 @@ mod tests {
             }
         });
         let (tx, rx) = std::sync::mpsc::channel();
-        kernel.program_turn().post_own(None, start, Box::new(move |answer| {
+        let name = DispatchName::Event { trait_name: "T".to_string(), event: event.to_string() };
+        kernel.program_turn().post_own(None, name, start, Box::new(move |answer| {
             let _ = tx.send(answer);
         }));
         kernel.settle_host_work();

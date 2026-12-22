@@ -643,7 +643,8 @@ pub(super) mod tests {
 
     fn post(kernel: &RuntimeKernel, session: &str, event: &'static str) -> Watched {
         let token = kernel.host_token().expect("a host-answered kernel has a runner");
-        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
+        let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "View".to_string(), event: event.to_string() };
+        let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn| {
             let payload = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "key": "k1" })).unwrap();
             turn.start_dispatch("View", None, event, payload, None, None)
         });

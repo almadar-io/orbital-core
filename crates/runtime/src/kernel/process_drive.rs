@@ -411,7 +411,7 @@ impl RuntimeKernel {
         };
         let started = {
             let _now = self.io.kernel_answers().then(|| self.answer_kernel_now_in(entered.scratch()));
-            start(&entered)
+            start.run(&entered)
         };
         match started {
             Err(error) => self.end_held(message, runner, held, Err(error)),

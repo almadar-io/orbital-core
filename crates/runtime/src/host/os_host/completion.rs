@@ -3042,7 +3042,8 @@ mod tests {
         let kind = Value::object(ValueMap::from_iter([("kind".into(), Value::string("image".to_string()))]));
         turn.dispatch("Panel", row, "SET", kind).expect("the viewer set its kind");
         let row = row.map(str::to_string);
-        let start = Box::new(move |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", row.as_deref(), "GO", Value::Null, None, None));
+        let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "Panel".to_string(), event: "GO".to_string() };
+        let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", row.as_deref(), "GO", Value::Null, None, None));
         turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
         deferred.first()
     }
@@ -3057,7 +3058,8 @@ mod tests {
             turn.dispatch("Panel", Some(*row), "SET", kind).expect("the viewer set its kind");
         }
         let from = from.to_string();
-        let start = Box::new(move |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", Some(from.as_str()), "GO", Value::Null, None, None));
+        let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "Panel".to_string(), event: "GO".to_string() };
+        let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", Some(from.as_str()), "GO", Value::Null, None, None));
         turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
         deferred.first()
     }
@@ -3203,7 +3205,8 @@ mod tests {
         use crate::kernel::viewer_dispatch::{PostTo, ViewerDispatch};
         let turn = kernel.host_turn(Some("tab-1"));
         turn.bind_test_identity(viewer("ada"));
-        let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", None, "GO", Value::Null, None, None));
+        let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "Panel".to_string(), event: "GO".to_string() };
+        let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Panel", None, "GO", Value::Null, None, None));
         let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("GO ran to its end");
         bg_refusals(&outcomes)
     }
@@ -4213,7 +4216,8 @@ mod tests {
         let asked = {
             let turn = kernel.host_turn(Some("tab-1"));
             turn.bind_test_identity(viewer("bea"));
-            let start = Box::new(|turn: &crate::kernel::Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
+            let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "View".to_string(), event: "ASK".to_string() };
+            let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
             let outcomes = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
             assert_eq!(mark_of(&outcomes, "View").as_deref(), Some("bea"));
             asks.0.lock().clone().expect("the step deferred its keyed ask")
@@ -4268,7 +4272,8 @@ mod tests {
     /// completion has run.
     fn queue_later(kernel: &Arc<RuntimeKernel>, delivery: &Delivery) -> (crate::kernel::viewer_dispatch::ViewerReply, std::sync::mpsc::Sender<()>) {
         let (open, gate) = std::sync::mpsc::channel::<()>();
-        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
+        let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "Hook".to_string(), event: "LATER".to_string() };
+        let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn| {
             let _ = gate.recv();
             turn.start_dispatch_program("Hook", "LATER", Value::Null)
         });
@@ -4386,7 +4391,8 @@ mod tests {
         let route = kernel.inbound_route("deploy").expect("served");
         let wait = kernel.await_inbound(&route);
         let started = route.clone();
-        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_inbound(&started, [], "", None));
+        let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: started.trait_name.clone(), event: started.event.clone() };
+        let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn| turn.start_inbound(&started, [], "", None));
         let outcomes = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, Some(wait.lineage()), start), PostTo::Viewer).wait().expect("delivered");
         let complete = |trait_name: &str, row: &str, event: &str, key: String| {
             let mut at = site(Some(event), None);
@@ -4454,7 +4460,8 @@ mod tests {
         let post = |body: &'static str| {
             let wait = kernel.await_inbound(&route);
             let started = route.clone();
-            let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_inbound(&started, [], body, None));
+            let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: started.trait_name.clone(), event: started.event.clone() };
+            let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn| turn.start_inbound(&started, [], body, None));
             let outcomes = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, Some(wait.lineage()), start), PostTo::Viewer).wait().expect("delivered");
             (wait, outcomes)
         };
@@ -4535,7 +4542,8 @@ mod tests {
         let post = |body: &'static str| {
             let wait = kernel.await_inbound(&route);
             let started = route.clone();
-            let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_inbound(&started, [], body, None));
+            let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: started.trait_name.clone(), event: started.event.clone() };
+            let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn| turn.start_inbound(&started, [], body, None));
             let outcomes = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, Some(wait.lineage()), start), PostTo::Viewer).wait().expect("delivered");
             (wait, outcomes)
         };

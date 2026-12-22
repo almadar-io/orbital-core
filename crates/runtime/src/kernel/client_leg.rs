@@ -1,6 +1,7 @@
 //! The client role: server legs and their residence, seeds, awaiting traits, and folding the server's response.
 
 use super::*;
+use super::viewer_dispatch::{DispatchName, DispatchStart, KernelEntry};
 use super::viewer_scope::SelfSteps;
 
 /// What a mount runs ([`RuntimeKernel::prepare_mount`]): the seeds whose lifecycle event runs here, and the carried rows
@@ -531,7 +532,7 @@ impl RuntimeKernel {
                         post_step(
                             turn,
                             Some((begun.trait_name.as_str(), begun.eid.as_str())),
-                            Box::new(move |turn| turn.start_dispatch(&name, Some(&eid), &event, payload, None, None)),
+                            DispatchStart::new(DispatchName::Event { trait_name: name.clone(), event: event.clone() }, move |turn| turn.start_dispatch(&name, Some(&eid), &event, payload, None, None)),
                         )
                     }
                     ClientCascade::Through(kernel_trait) => {
@@ -539,7 +540,7 @@ impl RuntimeKernel {
                         post_step(
                             turn,
                             None,
-                            Box::new(move |turn| {
+                            DispatchStart::new(DispatchName::Event { trait_name: kernel_trait.clone(), event: "KERNEL_DISPATCH".into() }, move |turn| {
                                 let _collecting = collecting.map(|steps| turn.enter_collecting(steps));
                                 turn.start_dispatch(&kernel_trait, None, "KERNEL_DISPATCH", request, None, None)
                             }),
@@ -577,7 +578,7 @@ impl RuntimeKernel {
                     return done(Ok(None));
                 };
                 let announcing = super::dispatch_scope::Announcing::enter(&turn.kernel().records, turn.session_key());
-                let reply = post_step(turn, None, Box::new(move |turn| turn.start_dispatch_announce(deliveries, None)));
+                let reply = post_step(turn, None, DispatchStart::new(DispatchName::Announce { route: route.clone() }, move |turn| turn.start_dispatch_announce(deliveries, None)));
                 reply.when_ready(move |ran| {
                     drop(announcing);
                     match ran {
@@ -656,13 +657,15 @@ impl crate::kernel::Turn<'_> {
         client_id: Option<&str>,
     ) -> Result<ClientDispatch, KernelError> {
         let begin = (orbital.to_string(), trait_name.to_string(), entity_id.map(str::to_string), event.to_string(), client_id.map(str::to_string));
-        let begun = self.run_entry(move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
+        let name = DispatchName::Event { trait_name: begin.1.clone(), event: begin.3.clone() };
+        let begun = self.run_entry(name, move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
         let outcomes = match self.client_cascade(&begun) {
             ClientCascade::HostRuns => Vec::new(),
             ClientCascade::Through(kernel_trait) => self.run_client_dispatch_through(&begun, &kernel_trait)?,
             ClientCascade::Native => self.run_client_dispatch(&begun)?,
         };
-        self.run_entry(move |kernel| Ok(kernel.finish_begun_client_dispatch(begun, &outcomes)))
+        let name = DispatchName::Event { trait_name: begun.trait_name.clone(), event: begun.event.clone() };
+        self.run_entry(name, move |kernel| Ok(kernel.finish_begun_client_dispatch(begun, &outcomes)))
     }
 
     /// A begun client dispatch run by the program's `.lolo` kernel (`dispatchKernel`): KERNEL_DISPATCH to `kernel_trait`
@@ -674,7 +677,8 @@ impl crate::kernel::Turn<'_> {
         let collecting = SelfSteps::clone(&steps);
         let kernel_trait = kernel_trait.to_string();
         let ran = self.contain_dispatch(move || {
-            crate::kernel::scheduler::host_wait::serve_entry(self, move |turn| {
+            let name = DispatchName::Event { trait_name: kernel_trait.clone(), event: "KERNEL_DISPATCH".into() };
+            crate::kernel::scheduler::host_wait::serve_entry(self, name, move |turn| {
                 let _collecting = turn.enter_collecting(collecting);
                 turn.start_dispatch(&kernel_trait, None, "KERNEL_DISPATCH", request, None, None)
             })
@@ -1273,7 +1277,7 @@ impl crate::kernel::Turn<'_> {
         &self,
         body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> R + Send + 'static,
     ) -> Result<R, KernelError> {
-        self.contain_dispatch(move || self.run_entry(move |turn| Ok(body(turn))))
+        self.contain_dispatch(move || self.run_entry(DispatchName::Kernel(KernelEntry::Fold), move |turn| Ok(body(turn))))
     }
 
     /// [`Self::apply_server_response_with`] inside the message that runs it.

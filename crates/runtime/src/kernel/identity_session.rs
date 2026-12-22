@@ -822,7 +822,7 @@ mod run_identity_tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::RuntimeKernel;
     use crate::kernel::scheduler::{drive, Driven, OnAsk};
-    use crate::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch, ViewerReply};
+    use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart, PostTo, ViewerDispatch, ViewerReply};
     use crate::kernel::Turn;
     use crate::resumable::{DispatchOutcomes, HostAnswered, IoAnswer, IoReply, IoRequest, PendingRequest};
     use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -899,7 +899,8 @@ mod run_identity_tests {
     }
 
     fn parked_go(kernel: &RuntimeKernel) -> Parked {
-        let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("Page", None, "GO", Value::Null, None, None));
+        let name = DispatchName::Event { trait_name: "Page".to_string(), event: "GO".to_string() };
+        let start = DispatchStart::new(name, |turn: &Turn<'_>| turn.start_dispatch("Page", None, "GO", Value::Null, None, None));
         post_parked(kernel, "ana", start).unwrap_or_else(|_| panic!("GO parks on its ask"))
     }
 
@@ -1084,7 +1085,8 @@ mod run_identity_tests {
 
         fn ask_in(served: &Served, session: &str) -> (String, CallSite) {
             let turn = served.kernel.host_turn(Some(session));
-            let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
+            let name = DispatchName::Event { trait_name: "View".to_string(), event: "ASK".to_string() };
+            let start = DispatchStart::new(name, |turn: &Turn<'_>| turn.start_dispatch("View", None, "ASK", Value::Null, None, None));
             turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().expect("ASK ran to its end");
             served.asked.lock().unwrap().last().cloned().expect("the viewer's View deferred its ask")
         }
@@ -1156,7 +1158,8 @@ mod run_identity_tests {
 
         /// `GO` posted as `session`'s message, driven to its keyed call and dropped there: the ask's key.
         fn dropped_in(kernel: &RuntimeKernel, store: &Arc<dyn EntitySource>, session: &str) -> String {
-            let start: DispatchStart = Box::new(|turn: &Turn<'_>| turn.start_dispatch("Keyed", None, "GO", Value::Null, None, None));
+            let name = DispatchName::Event { trait_name: "Keyed".to_string(), event: "GO".to_string() };
+            let start = DispatchStart::new(name, |turn: &Turn<'_>| turn.start_dispatch("Keyed", None, "GO", Value::Null, None, None));
             let mut parked = post_parked(kernel, session, start).unwrap_or_else(|_| panic!("GO ended before its call"));
             loop {
                 let key = parked.requests.iter().find_map(|pending| match &pending.request {

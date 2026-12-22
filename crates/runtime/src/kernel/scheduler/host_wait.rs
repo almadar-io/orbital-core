@@ -190,9 +190,10 @@ fn wait_on_host(pool: Option<&Arc<OwnerPool>>, ready: impl Fn() -> bool, wake_by
 /// ([`await_served_entry`]).
 pub(in crate::kernel) fn serve_entry(
     turn: &crate::kernel::Turn<'_>,
+    name: crate::kernel::viewer_dispatch::DispatchName,
     start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<crate::resumable::Progress<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> + Send + 'static,
 ) -> Result<crate::resumable::DispatchOutcomes, KernelError> {
-    turn.run_here(start)
+    turn.run_here(name, start)
 }
 
 /// A host thread's wait until `until` holds for `lineage` (EXEC-SEED-7).

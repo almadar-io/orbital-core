@@ -8,7 +8,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::Schedule;
-use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchStart, PostTo, ViewerDispatch};
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchName, DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -245,7 +245,7 @@ fn dispatch_desk(served: &Served, session: Option<&str>, event: &str) -> Result<
     let turn = served.kernel.host_turn(session);
     if session.is_some() {
         let event = event.to_string();
-        let start: DispatchStart = Box::new(move |t| t.start_dispatch("Desk", None, &event, Value::Null, None, None));
+        let start: DispatchStart = DispatchStart::new(DispatchName::Event { trait_name: "Desk".into(), event: event.clone() }, move |t| t.start_dispatch("Desk", None, &event, Value::Null, None, None));
         return turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().map_err(|e| e.to_string());
     }
     let scope = served.sink.begin_dispatch();

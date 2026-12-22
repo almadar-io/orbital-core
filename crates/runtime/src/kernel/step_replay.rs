@@ -7,6 +7,7 @@ use orbital_core_base::json_value::{from_json_str, from_json_value};
 use std::prelude::v1::*;
 
 use crate::config::DispatchClock;
+use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart};
 use crate::kernel::{RuntimeKernel, TraitSnapshot};
 use crate::process_result::{EffectRun, EffectRunStatus, ProcessEventResult};
 use crate::program_machine::{
@@ -666,17 +667,19 @@ fn post_fire(
     answer: &dyn Fn(&IoRequest) -> IoAnswer,
 ) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
     let start_trait = trait_name.to_string();
-    let (named, start): (std::borrow::Cow<'_, str>, crate::kernel::viewer_dispatch::DispatchStart) = match fire {
+    let start = match fire {
         StepFire::Event(event) => {
             let (row, start_event) = (entity_id.map(str::to_string), event.to_string());
-            (event.into(), Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None)))
+            let name = DispatchName::Event { trait_name: trait_name.to_string(), event: event.to_string() };
+            DispatchStart::new(name, move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None))
         }
         StepFire::Tick(tick) => {
             let start_tick = tick.to_string();
-            (orbital_core_base::bus_event::tick_event_key(tick).into(), Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick)))
+            let name = DispatchName::Tick { trait_name: trait_name.to_string(), tick: tick.to_string() };
+            DispatchStart::new(name, move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick))
         }
     };
-    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, &named);
+    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start);
     turn.post_answered(dispatch, answer)
 }
 

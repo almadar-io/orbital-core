@@ -195,7 +195,7 @@ fn note_as(kernel: &Arc<RuntimeKernel>, session: &str) -> Begun {
     let (kernel, session) = (Arc::clone(kernel), session.to_string());
     std::thread::spawn(move || {
         let start = event_start("View".into(), None, "NOTE".into(), Value::Null, None, None, None);
-        let sent = kernel.host_turn(Some(session.as_str())).send_viewer_dispatch(ViewerDispatch::new(Some(session.clone()), None, start).naming("View", "NOTE"));
+        let sent = kernel.host_turn(Some(session.as_str())).send_viewer_dispatch(ViewerDispatch::new(Some(session.clone()), None, start));
         let _ = tx.send(match sent {
             Ok(reply) => reply.wait().map(|_| ()).map_err(|e| e.to_string()),
             Err(_) => Err("answered back to run in place".to_string()),

@@ -11,19 +11,84 @@ use std::sync::Arc;
 
 pub(crate) use super::viewer_scope::RunContext;
 
-/// What starts a dispatch: everything it reads is its own, so any thread may run it.
-pub type DispatchStart = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
+/// What a posted dispatch is, as its message records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchName {
+    Event { trait_name: String, event: String },
+    Tick { trait_name: String, tick: String },
+    Each { event: String },
+    /// A route mount's announce of its `$MOUNT`.
+    Announce { route: String },
+    /// A route mount's seeds.
+    Mount { route: String },
+    /// The seeds of a mount that names no route.
+    Seeds,
+    Kernel(KernelEntry),
+}
 
-/// The start of `event` delivered to `trait_name` (on `row`), as the viewer `viewer` when one is named: what a host posts
-/// through [`super::Turn::post_dispatch`] to run a step, never running it itself (G-ORBITAL-CORE-379).
+/// A message of the kernel's own that names no trait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelEntry {
+    Fold,
+    Rerender,
+    BackgroundTickRead,
+    ClockSubmit,
+    ProcSubmit,
+    KernelSubmit,
+}
+
+impl KernelEntry {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KernelEntry::Fold => "fold",
+            KernelEntry::Rerender => "rerender",
+            KernelEntry::BackgroundTickRead => "background-tick-read",
+            KernelEntry::ClockSubmit => "clock-submit",
+            KernelEntry::ProcSubmit => "proc-submit",
+            KernelEntry::KernelSubmit => "kernel-submit",
+        }
+    }
+}
+
+/// The work of a [`DispatchStart`]: everything it reads is its own, so any thread may run it.
+pub type StartFn = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
+
+/// What starts a dispatch, and its name: none is made without one.
+pub struct DispatchStart {
+    name: DispatchName,
+    run: StartFn,
+}
+
+impl DispatchStart {
+    pub fn new(name: DispatchName, run: impl for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> Self {
+        DispatchStart { name, run: Box::new(run) }
+    }
+
+    pub fn name(&self) -> &DispatchName {
+        &self.name
+    }
+
+    pub fn run(self, turn: &super::Turn<'_>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        (self.run)(turn)
+    }
+
+    /// The same work under the same name, run inside `wrap`.
+    pub fn around(self, wrap: impl for<'k> FnOnce(&super::Turn<'k>, StartFn) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> Self {
+        let DispatchStart { name, run } = self;
+        DispatchStart { name, run: Box::new(move |turn| wrap(turn, run)) }
+    }
+}
+
 /// `start` as a run its host wants measured (EXEC-COST-1): every step and authored effect of the run it begins is metered.
 pub fn measured_start(start: DispatchStart) -> DispatchStart {
-    Box::new(move |turn| {
+    start.around(|turn, run| {
         turn.measure();
-        start(turn)
+        run(turn)
     })
 }
 
+/// The start of `event` delivered to `trait_name` (on `row`), as the viewer `viewer` when one is named: what a host posts
+/// through [`super::Turn::post_dispatch`] to run a step, never running it itself (G-ORBITAL-CORE-379).
 pub fn event_start(
     trait_name: String,
     row: Option<String>,
@@ -33,7 +98,8 @@ pub fn event_start(
     log: Option<crate::effects::response::DispatchLog>,
     viewer: Option<super::HostViewer>,
 ) -> DispatchStart {
-    Box::new(move |turn| {
+    let name = DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() };
+    DispatchStart::new(name, move |turn| {
         let _as_viewer = viewer.as_ref().map(|viewer| turn.enter_host_viewer(viewer));
         turn.start_dispatch(&trait_name, row.as_deref(), &event, payload, delivery.as_ref(), log.as_ref())
     })
@@ -42,7 +108,8 @@ pub fn event_start(
 /// The start of `event` delivered to each of `traits` (on `row`) as one dispatch: what a host posts for a mount's
 /// lifecycle or a broadcast to the traits a page places (G-ORBITAL-CORE-379).
 pub fn each_event_start(traits: Vec<String>, row: Option<String>, event: String, payload: orbital_core_base::value::Value) -> DispatchStart {
-    Box::new(move |turn| turn.start_dispatch_each(&traits, row.as_deref(), &event, payload, None, None))
+    let name = DispatchName::Each { event: event.clone() };
+    DispatchStart::new(name, move |turn| turn.start_dispatch_each(&traits, row.as_deref(), &event, payload, None, None))
 }
 
 /// The start of one isolated step of `trait_name` on `row` (`kernel/step`, EXEC-METAL-7): `event` with `payload`, or the
@@ -55,7 +122,11 @@ pub fn isolated_step_start(
     tick: Option<String>,
     frame: Option<super::guest_hosting::IsolatedFrame>,
 ) -> DispatchStart {
-    Box::new(move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame))
+    let name = match &tick {
+        Some(tick) => DispatchName::Tick { trait_name: trait_name.clone(), tick: tick.clone() },
+        None => DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() },
+    };
+    DispatchStart::new(name, move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame))
 }
 
 /// A dispatch a host begins for a viewer, as a message carries it.
@@ -65,12 +136,6 @@ pub struct ViewerDispatch {
     pub(crate) start: DispatchStart,
     /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
     pub(crate) target: Option<(String, String)>,
-    /// The `(trait, event)` the dispatch starts with, when it starts with one: recorded with its message (G-CROSS-993).
-    pub(crate) named: Option<(String, String)>,
-    /// The route a mount's dispatch opens, when it is one: recorded with its message (G-CROSS-993).
-    pub(crate) route: Option<String>,
-    /// Whether it is that mount's announce of the route's `$MOUNT`, recorded as that event; else its seeds.
-    pub(crate) announces: bool,
     /// The host's thread that sent it while answering a parked turn's ask (P-058 W19b, EXEC-CONC-1): the asking process
     /// admits it beside that turn, as it admits a call, while this thread answers its ask.
     pub(crate) for_ask: Option<super::process_drive::AskId>,
@@ -91,20 +156,7 @@ impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, named: None, route: None, announces: false, for_ask: None, serves: None, asked_by_host: None, scope: None, locale: None, _ticket }
-    }
-
-    /// This dispatch as one that starts with `trait_name`'s `event`.
-    pub fn naming(mut self, trait_name: &str, event: &str) -> Self {
-        self.named = Some((trait_name.to_string(), event.to_string()));
-        self
-    }
-
-
-    /// This dispatch as one of the mount that opens `route`.
-    pub fn routing(mut self, route: &str) -> Self {
-        self.route = Some(route.to_string());
-        self
+        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, serves: None, asked_by_host: None, scope: None, locale: None, _ticket }
     }
 
     /// This dispatch with its host asks answered under `token` (a host-answered kernel's embedded server).
@@ -125,21 +177,10 @@ impl ViewerDispatch {
         self
     }
 
-    /// This dispatch as the announce of its route's `$MOUNT`.
-    pub fn announcing(mut self) -> Self {
-        self.announces = true;
-        self
-    }
-
     /// This dispatch addressed to `trait_name`'s keyed `row` (P-058 L8b): a host's thread sends it to that row's owner.
     pub fn addressed_to(mut self, trait_name: &str, row: &str) -> Self {
         self.target = Some((trait_name.to_string(), row.to_string()));
         self
-    }
-
-    /// The start, for a dispatch answered back to run where it is.
-    pub fn into_start(self) -> DispatchStart {
-        self.start
     }
 }
 

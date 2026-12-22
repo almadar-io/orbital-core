@@ -16,6 +16,7 @@ use crate::effects::response::MountSeed;
 use crate::embed::wire::{DispatchWire, RoutedLeg, StatefulLegWire};
 use serde::{Deserialize, Serialize};
 use crate::kernel::AwaitingTrait;
+use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::value::Value;
 
@@ -511,24 +512,6 @@ pub(crate) fn seed_trait_into(
     Ok(())
 }
 
-/// A dispatch the bridge posts: what starts it, owning everything it reads, and what its message records.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct PostedStart {
-    start: crate::kernel::viewer_dispatch::DispatchStart,
-    named: Option<(String, String)>,
-    route: Option<String>,
-}
-
-impl PostedStart {
-    fn of(
-        named: Option<(String, String)>,
-        route: Option<String>,
-        start: impl for<'k> FnOnce(&crate::kernel::Turn<'k>) -> Result<crate::resumable::Progress<crate::resumable::DispatchOutcomes>, crate::resumable::DispatchError> + Send + 'static,
-    ) -> Self {
-        PostedStart { start: Box::new(start), named, route }
-    }
-}
-
 /// In-process bridge: registers a schema in `crate::RuntimeKernel` and answers
 /// events directly (no HTTP). Used by the headless verifier (Layer 2) and embedded runs.
 pub struct KernelBridge {
@@ -599,7 +582,7 @@ impl KernelBridge {
     fn run(
         &self,
         locale: Option<&str>,
-        hosted: impl FnOnce() -> PostedStart,
+        hosted: impl FnOnce() -> crate::kernel::viewer_dispatch::DispatchStart,
         bare: impl FnOnce(&crate::kernel::Turn<'_>) -> Result<crate::resumable::DispatchOutcomes, crate::kernel::KernelError>,
     ) -> Result<crate::resumable::DispatchOutcomes, BridgeError> {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -619,7 +602,7 @@ impl KernelBridge {
     fn post_hosted(
         &self,
         host: &crate::native_host::NativeHost,
-        posted: PostedStart,
+        start: crate::kernel::viewer_dispatch::DispatchStart,
         locale: Option<&str>,
     ) -> Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError> {
         use crate::kernel::scheduler::{drive, host_answer_scope, refuse_in_turn, Driven, OnAsk};
@@ -628,14 +611,7 @@ impl KernelBridge {
         let token = kernel
             .host_token()
             .ok_or_else(|| crate::kernel::KernelError::Internal("the bridge's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
-        let PostedStart { start, named, route } = posted;
-        let mut dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token).in_locale(locale);
-        if let Some((trait_name, event)) = named.as_ref() {
-            dispatch = dispatch.naming(trait_name, event);
-        }
-        if let Some(route) = route.as_deref() {
-            dispatch = dispatch.routing(route);
-        }
+        let dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token).in_locale(locale);
         refuse_in_turn()?;
         let reply = kernel.program_turn().post_dispatch(dispatch, PostTo::Program);
         let driven = drive(kernel, token, &reply, &mut |asked| {
@@ -698,7 +674,8 @@ impl KernelBridge {
             locale,
             || {
                 let (named, entity_id, event, payload) = (trait_name.clone(), entity_id.map(str::to_string), event.to_string(), payload.clone());
-                PostedStart::of(Some((trait_name.clone(), event.clone())), None, move |turn| turn.start_dispatch(&named, entity_id.as_deref(), &event, payload, None, None))
+                let name = DispatchName::Event { trait_name: named.clone(), event: event.clone() };
+                DispatchStart::new(name, move |turn| turn.start_dispatch(&named, entity_id.as_deref(), &event, payload, None, None))
             },
             |turn| turn.dispatch(&trait_name, entity_id, event, payload.clone()),
         )?;
@@ -739,7 +716,8 @@ impl KernelBridge {
                 locale,
                 || {
                 let (handlers, entity_id, event, payload) = (handlers.clone(), entity_id.map(str::to_string), event.to_string(), payload.clone());
-                PostedStart::of(None, None, move |turn| turn.start_dispatch_each(&handlers, entity_id.as_deref(), &event, payload, None, None))
+                let name = DispatchName::Each { event: event.clone() };
+                DispatchStart::new(name, move |turn| turn.start_dispatch_each(&handlers, entity_id.as_deref(), &event, payload, None, None))
             },
                 |turn| turn.dispatch_each(&handlers, entity_id, event, payload.clone()),
             )?
@@ -784,7 +762,11 @@ impl ServerBridge for KernelBridge {
             request.locale.as_deref(),
             || {
                 let (route, crumb, seeds, entity_id, payload) = (request.route.clone(), request.crumb.clone(), seeds.clone(), entity_id.map(str::to_string), payload.clone());
-                PostedStart::of(None, request.route.clone(), move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &seeds, entity_id.as_deref(), payload))
+                let name = match route.clone() {
+                    Some(route) => DispatchName::Mount { route },
+                    None => DispatchName::Seeds,
+                };
+                DispatchStart::new(name, move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &seeds, entity_id.as_deref(), payload))
             },
             |turn| turn.dispatch_route_mount_crumbed(request.route.as_deref(), request.crumb.as_deref(), seeds, entity_id, payload.clone()),
         )?;

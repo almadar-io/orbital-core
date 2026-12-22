@@ -167,9 +167,9 @@ fn begin_on(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str,
         let turn = kernel.host_turn(Some(&viewer));
         let who = viewer.clone();
         let event_of = orbital_core_runtime::kernel::viewer_dispatch::event_start(trait_name.into(), None, event.into(), payload(body), None, None, None);
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = event_of.around(move |turn, run| {
             started.lock().unwrap().push(who);
-            event_of(turn)
+            run(turn)
         });
         let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),

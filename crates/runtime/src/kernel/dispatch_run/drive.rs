@@ -237,9 +237,10 @@ impl crate::kernel::Turn<'_> {
     /// kernel a host's own threads serve takes the same send and waits on the reply.
     pub(in crate::kernel) fn run_here(
         &self,
+        name: crate::kernel::viewer_dispatch::DispatchName,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
-        self.run_here_to(None, start)
+        self.run_here_to(None, name, start)
     }
 
     /// [`Self::run_here`] for an entry addressed to `trait_name`'s keyed `row`: the message goes to that row's process
@@ -247,11 +248,12 @@ impl crate::kernel::Turn<'_> {
     pub(in crate::kernel) fn run_here_to(
         &self,
         target: Option<(&str, &str)>,
+        name: crate::kernel::viewer_dispatch::DispatchName,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
         // The posted entry serves the tab its posting turn's host scope serves.
         let client = self.thread_context().host().and_then(|host| host.client()).map(|client| client.to_string());
-        match self.post_entry_to(client, target, start) {
+        match self.post_entry_to(client, target, name, start) {
             Entry::Sent { reply, program, .. } => crate::kernel::scheduler::host_wait::await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error),
             Entry::Refused(error) => Err(error),
         }
@@ -261,14 +263,15 @@ impl crate::kernel::Turn<'_> {
     /// sent reply, or the refusal of an entry nothing could answer.
     pub(in crate::kernel) fn post_entry(
         &self,
+        name: crate::kernel::viewer_dispatch::DispatchName,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Entry {
-        self.post_entry_to(None, None, start)
+        self.post_entry_to(None, None, name, start)
     }
 
     /// Post asker-turn work as a new entry of this kernel, a message of `session`'s process when one is named
     /// (EXEC-DIST-9), answering `done` when it ends.
-    pub(in crate::kernel) fn post_own(&self, session: Option<String>, start: OwnStart, done: crate::kernel::guest_hosting::GuestLegDone) {
+    pub(in crate::kernel) fn post_own(&self, session: Option<String>, name: crate::kernel::viewer_dispatch::DispatchName, start: OwnStart, done: crate::kernel::guest_hosting::GuestLegDone) {
         let done = crate::kernel::guests::owed(done);
         let entry = move |turn: &crate::kernel::Turn<'_>| -> Result<Progress<DispatchOutcomes>, DispatchError> {
             let mut continuation = RuntimeKernel::continuation_of(turn.run_of(Vec::new()));
@@ -279,7 +282,7 @@ impl crate::kernel::Turn<'_> {
         // The send reads its mailbox from the posting turn's session, not from the dispatch.
         let _session = session.as_deref().map(|name| self.enter_session(name));
         // A refused entry drops `done`, which answers.
-        if let Entry::Sent { reply, .. } = self.post_entry_to(session, None, entry) {
+        if let Entry::Sent { reply, .. } = self.post_entry_to(session, None, name, entry) {
             reply.when_ready(|_| ());
         }
     }
@@ -359,6 +362,7 @@ impl crate::kernel::Turn<'_> {
         &self,
         client: Option<String>,
         target: Option<(&str, &str)>,
+        name: crate::kernel::viewer_dispatch::DispatchName,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Entry {
         let (program, here) = match self.entry_program() {
@@ -368,10 +372,10 @@ impl crate::kernel::Turn<'_> {
                 None => return Entry::Refused(crate::kernel::Turn::refused_post()),
             },
         };
-        let sent: crate::kernel::viewer_dispatch::DispatchStart = {
+        let sent = {
             let program = Arc::clone(&program);
             let asked_at = *self.scratch().dispatch_now.read();
-            Box::new(move |entered| {
+            crate::kernel::viewer_dispatch::DispatchStart::new(name, move |entered| {
                 let entered = entered.on(&program);
                 let _stamp = asked_at.map(|now| entered.hold_stamp(now));
                 start(&entered)
@@ -392,10 +396,11 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::run_here`] and give that value back: a process event, a tick, the first or last part of a client leg.
     pub(in crate::kernel) fn run_entry<R: Send + 'static>(
         &self,
+        name: crate::kernel::viewer_dispatch::DispatchName,
         body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
     ) -> Result<R, KernelError> {
         let (entry, taken) = Self::valued_entry(body);
-        self.run_here(entry)?;
+        self.run_here(name, entry)?;
         taken()
     }
 
@@ -1158,12 +1163,14 @@ mod run_entry_tests {
     fn an_entry_whose_body_fails_gives_that_error_back() {
         let (kernel, _handles) = kernel();
         let failed = || crate::kernel::KernelError::Internal("no value".to_string());
-        let here = kernel.program_turn().run_entry(move |_| Err::<u32, _>(failed()));
+        let fold = crate::kernel::viewer_dispatch::DispatchName::Kernel(crate::kernel::viewer_dispatch::KernelEntry::Fold);
+        let here = kernel.program_turn().run_entry(fold, move |_| Err::<u32, _>(failed()));
         assert!(here.expect_err("the body failed").to_string().contains("no value"));
     }
 
     #[test]
     fn control_an_entry_run_in_place_gives_its_value_back() {
-        assert_eq!(kernel().0.program_turn().run_entry(|_| Ok(7u32)).expect("the entry ran"), 7);
+        let fold = crate::kernel::viewer_dispatch::DispatchName::Kernel(crate::kernel::viewer_dispatch::KernelEntry::Fold);
+        assert_eq!(kernel().0.program_turn().run_entry(fold, |_| Ok(7u32)).expect("the entry ran"), 7);
     }
 }

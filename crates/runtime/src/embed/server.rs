@@ -17,7 +17,7 @@ use orbital_core_base::row_set::RowSetRef;
 use crate::config::KernelConfig;
 use crate::tick_clock::Calendar;
 use crate::kernel::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
-use crate::kernel::viewer_dispatch::{AnswerThen, DispatchStart, Notice, PostTo, ViewerDispatch, ViewerReply};
+use crate::kernel::viewer_dispatch::{AnswerThen, DispatchName, DispatchStart, Notice, PostTo, ViewerDispatch, ViewerReply};
 use crate::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
 use crate::kernel::{Answering, AskId, EntryError, KernelError, LiveStream, RuntimeKernel, SessionStream};
 use crate::entity_source::EntitySource;
@@ -227,8 +227,6 @@ type Stream = Vec<crate::effects::live_push::StreamItem>;
 
 /// An answer with the dispatch stream it left.
 type Ready = std::collections::VecDeque<(u64, Result<ServerProgress, ServerRefusal>, Stream)>;
-/// A dispatch to post: how it starts, the trait and event it names, and its flight mark.
-type Posting = (DispatchStart, Option<(String, String)>, Option<String>);
 /// A completion's call site with the event and payload it fires.
 type Fired = (CallSiteWire, (String, Value));
 type Landed = Result<(ServerProgress, Stream), ServerRefusal>;
@@ -427,43 +425,41 @@ impl Core {
         let payload = run.payload.clone();
         let (route, crumb) = (request.route.clone(), request.crumb.clone());
         let (delivery, log) = (request.delivery.clone(), request.dispatch_log.clone());
-        let posting: Option<Posting> = match &run.plan {
+        let mounting = |route: &Option<String>| match route {
+            Some(route) => DispatchName::Mount { route: route.clone() },
+            None => DispatchName::Seeds,
+        };
+        let posting: Option<DispatchStart> = match &run.plan {
             RequestPlan::Input { trait_name } => {
                 let trait_name = trait_name.clone();
-                let named = Some((trait_name.clone(), event.clone()));
-                Some((boxed_start(move |turn| turn.start_dispatch(&trait_name, Some(entity_id.as_str()), &event, payload, None, None)), named, None))
+                let name = DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() };
+                Some(boxed_start(name, move |turn| turn.start_dispatch(&trait_name, Some(entity_id.as_str()), &event, payload, None, None)))
             }
             RequestPlan::Targeted { trait_name, delivery, log } => {
                 let (trait_name, delivery, log) = (trait_name.clone(), delivery.clone(), log.clone());
-                let named = Some((trait_name.clone(), event.clone()));
-                Some((boxed_start(move |turn| turn.start_dispatch(&trait_name, Some(entity_id.as_str()), &event, payload, delivery.as_ref(), log.as_ref())), named, None))
+                let name = DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() };
+                Some(boxed_start(name, move |turn| turn.start_dispatch(&trait_name, Some(entity_id.as_str()), &event, payload, delivery.as_ref(), log.as_ref())))
             }
             RequestPlan::Mount { seeds, .. } if seeds.is_empty() && route.is_some() => {
-                let routed = route.clone();
-                Some((boxed_start(move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &[], Some(entity_id.as_str()), payload)), None, routed))
+                Some(boxed_start(mounting(&route), move |turn| turn.start_dispatch_route_mount_crumbed(route.as_deref(), crumb.as_deref(), &[], Some(entity_id.as_str()), payload)))
             }
             RequestPlan::Mount { unseeded, .. } if unseeded.is_empty() => None,
             RequestPlan::Mount { unseeded, owed, .. } => {
-                let (unseeded, owed, routed) = (unseeded.clone(), owed.clone(), route.clone());
-                Some((boxed_start(move |turn| turn.start_dispatch_route_mount_owed(route.as_deref(), crumb.as_deref(), &unseeded, &owed, Some(entity_id.as_str()), payload)), None, routed))
+                let (unseeded, owed) = (unseeded.clone(), owed.clone());
+                Some(boxed_start(mounting(&route), move |turn| turn.start_dispatch_route_mount_owed(route.as_deref(), crumb.as_deref(), &unseeded, &owed, Some(entity_id.as_str()), payload)))
             }
             RequestPlan::Discover { handlers, .. } if handlers.is_empty() => None,
             RequestPlan::Discover { handlers, .. } => {
                 let handlers = handlers.clone();
-                Some((boxed_start(move |turn| turn.start_dispatch_each(&handlers, Some(entity_id.as_str()), &event, payload, delivery.as_ref(), log.as_ref())), None, None))
+                let name = DispatchName::Each { event: event.clone() };
+                Some(boxed_start(name, move |turn| turn.start_dispatch_each(&handlers, Some(entity_id.as_str()), &event, payload, delivery.as_ref(), log.as_ref())))
             }
         };
-        let Some((start, named, routed)) = posting else {
+        let Some(start) = posting else {
             return self.settle(message, Vec::new(), run, None);
         };
         let token = self.kernel.host_token().ok_or_else(|| dispatch_error(DispatchError::Kernel(KernelError::Internal("the embedded server's kernel has no host runner to park a dispatch's host asks under".to_string()))))?;
-        let mut dispatch = ViewerDispatch::new(request.client_id.clone(), None, start).asked_by_host(token).in_locale(request.locale.as_deref());
-        if let Some((trait_name, event)) = named.as_ref() {
-            dispatch = dispatch.naming(trait_name, event);
-        }
-        if let Some(route) = routed.as_deref() {
-            dispatch = dispatch.routing(route);
-        }
+        let dispatch = ViewerDispatch::new(request.client_id.clone(), None, start).asked_by_host(token).in_locale(request.locale.as_deref());
         let reply = turn_a.post_dispatch(dispatch, PostTo::Viewer);
         self.land(message, ticket, Posted { token, reply, run, tick: None })
     }
@@ -678,8 +674,9 @@ impl Core {
         // The program's own firing is its due-tick message; a session's tick leg is that session's dispatch (EXEC-CONC-0).
         let posted = |client: Option<String>, to: PostTo| {
             let (trait_name, tick_name, entity_id) = (tick.trait_name.clone(), tick.tick.clone(), run.request.entity_id.clone());
-            let start = boxed_start(move |turn| turn.start_dispatch_tick(&trait_name, entity_id.as_deref(), &tick_name));
-            let mut dispatch = ViewerDispatch::new(client, None, start).asked_by_host(token).in_locale(run.request.locale.as_deref()).naming(&tick.trait_name, event);
+            let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
+            let start = boxed_start(name, move |turn| turn.start_dispatch_tick(&trait_name, entity_id.as_deref(), &tick_name));
+            let mut dispatch = ViewerDispatch::new(client, None, start).asked_by_host(token).in_locale(run.request.locale.as_deref());
             if let (None, Some(row)) = (dispatch.client_id.as_ref(), run.request.entity_id.as_deref()) {
                 dispatch = dispatch.addressed_to(&tick.trait_name, row);
             }
@@ -2022,8 +2019,8 @@ impl From<ServerRefusal> for String {
     }
 }
 
-fn boxed_start(start: impl for<'k> FnOnce(&crate::kernel::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> DispatchStart {
-    Box::new(start)
+fn boxed_start(name: DispatchName, start: impl for<'k> FnOnce(&crate::kernel::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> DispatchStart {
+    DispatchStart::new(name, start)
 }
 
 fn dispatch_error(error: DispatchError) -> ServerRefusal {
@@ -2867,7 +2864,8 @@ mod program_context_tests {
                     Ok::<crate::kernel::owners::HostWork, ()>(Box::new(move |message| {
                         ran.lock().push(format!("{name} start"));
                         let into = Arc::clone(&ran);
-                        let start = boxed_start(move |turn| {
+                        let named = DispatchName::Event { trait_name: "Host".to_string(), event: "OK".to_string() };
+                        let start = boxed_start(named, move |turn| {
                             into.lock().push(format!("{name} dispatch"));
                             turn.start_dispatch("Host", None, "OK", Value::Null, None, None)
                         });

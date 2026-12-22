@@ -7,6 +7,7 @@
 use std::prelude::v1::*;
 
 use super::envelope::Origin;
+use super::viewer_dispatch::DispatchName;
 use super::*;
 use crate::effects::response::MountSeed;
 use crate::resumable::{
@@ -394,7 +395,11 @@ impl crate::kernel::Turn<'_> {
         let judged: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
         let id = envelope.id.clone();
         let admission = Admission::default();
-        let landing = match self.post_entry(Self::envelope_start(Arc::clone(&judged), Arc::clone(&admission), envelope)) {
+        let name = match envelope.to.trait_name.clone() {
+            Some(trait_name) => DispatchName::Event { trait_name, event: envelope.event.clone() },
+            None => DispatchName::Each { event: envelope.event.clone() },
+        };
+        let landing = match self.post_entry(name, Self::envelope_start(Arc::clone(&judged), Arc::clone(&admission), envelope)) {
             drive::Entry::Sent { reply, program, here } => {
                 if here && program.here_runner.get().is_some() {
                     (reply.landing())(super::scheduler::host_wait::queue_wake(program.owner_pool()));

@@ -50,7 +50,6 @@ impl Turn<'_> {
             let row = turn.addressed_dispatch_row(&own.trait_name, &own.event, &own.payload);
             let start = event_start(own.trait_name.clone(), Some(row.clone()), own.event.clone(), own.payload.clone(), None, None, None);
             let mut dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
-                .naming(&own.trait_name, &own.event)
                 .in_locale(asker.locale());
             dispatch.serves = serves;
             let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
@@ -524,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_self_dispatch_on_a_host_answered_kernel_has_its_targets_service_call_answered_by_the_host() {
-        use crate::kernel::viewer_dispatch::{DispatchStart, Notice, PostTo, ViewerDispatch};
+        use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart, Notice, PostTo, ViewerDispatch};
         let program = json!({ "name": "own", "typeContractVersion": 1, "orbitals": [{
             "name": "Desk",
             "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "object", "properties": { "ok": { "type": "boolean" } } }] },
@@ -548,7 +547,8 @@ mod tests {
             kernel.answer_calls_by_host();
             kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
             let token = kernel.host_token().expect("a host-answered kernel has a runner");
-            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Asker", None, "GO", Value::Null, None, None));
+            let name = DispatchName::Event { trait_name: "Asker".to_string(), event: "GO".to_string() };
+            let start = DispatchStart::new(name, |turn| turn.start_dispatch("Asker", None, "GO", Value::Null, None, None));
             let reply = kernel.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start).asked_by_host(token), PostTo::Viewer);
             let (told, heard) = std::sync::mpsc::channel();
             let mut services = 0;

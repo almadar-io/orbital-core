@@ -1,6 +1,7 @@
 //! Entry points: starting, continuing and resuming a dispatch, and the run each one builds.
 
 use super::*;
+use crate::kernel::viewer_dispatch::DispatchName;
 
 /// Whether runs open a peak window: while allocation metering is on.
 fn peaks_tracked() -> bool {
@@ -146,26 +147,31 @@ impl RuntimeKernel {
         let seeding: DispatchStart = {
             let row = entity_id.clone();
             let routed = route.is_some();
-            Box::new(move |turn| match routed {
+            let name = match route.clone() {
+                Some(route) => DispatchName::Mount { route },
+                None => DispatchName::Seeds,
+            };
+            DispatchStart::new(name, move |turn| match routed {
                 true => turn.start_dispatch_routed_seeds(&seeds, row.as_deref(), payload),
                 false => turn.start_dispatch_mount(&seeds, row.as_deref(), payload),
             })
         };
-        let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>, announces: bool| {
-            let dispatch = ViewerDispatch::new(client_id.clone(), lineage, start).in_locale(locale.as_deref());
-            let dispatch = if announces { dispatch.announcing() } else { dispatch };
-            by.post_dispatch(match route.as_deref() { Some(route) => dispatch.routing(route), None => dispatch }, to)
+        let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>| {
+            by.post_dispatch(ViewerDispatch::new(client_id.clone(), lineage, start).in_locale(locale.as_deref()), to)
+        };
+        let Some(route_name) = route.clone() else {
+            return post(seeding, lineage);
         };
         if announced.is_empty() {
-            return post(seeding, lineage, false);
+            return post(seeding, lineage);
         }
         let announce_lineage = Arc::new(super::mount_barrier::MountLineage::announcing(lineage.clone()));
         let announcing = Announcing::enter(&self.records, crate::kernel::dispatch_scope::table_key(client_id.as_deref()));
         let announcing_start: DispatchStart = {
             let row = entity_id;
-            Box::new(move |turn| turn.start_dispatch_announce(announced, row.as_deref()))
+            DispatchStart::new(DispatchName::Announce { route: route_name }, move |turn| turn.start_dispatch_announce(announced, row.as_deref()))
         };
-        let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)), true);
+        let announce = post(announcing_start, Some(Arc::clone(&announce_lineage)));
         match announce.resend.clone() {
             Some(resend) => {
                 let pool = Arc::clone(&self.owners);
@@ -182,7 +188,7 @@ impl RuntimeKernel {
                         let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) => Some(id.clone()), _ => None };
                         kernel.post_host_run(session.as_deref(), true, Box::new(move |_| {
                             drop(announcing);
-                            pool.resend(&resend, match route.as_deref() { Some(route) => ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref()).routing(route), None => ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref()) }).when_ready(move |seeded| {
+                            pool.resend(&resend, ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref())).when_ready(move |seeded| {
                                 outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
                             });
                         }));
@@ -437,7 +443,8 @@ impl crate::kernel::Turn<'_> {
         let target = entity_id.map(|row| (trait_name, row));
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let (delivery, log) = (delivery.cloned(), log.cloned());
-        self.run_here_to(target, move |kernel| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
+        let name = DispatchName::Event { trait_name: trait_name.clone(), event: event_name.clone() };
+        self.run_here_to(target, name, move |kernel| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
     }
 
     /// A dispatch the program answers for and no viewer asked: an inbound hook's delivery. Its steps are program-session
@@ -458,7 +465,8 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let (trait_name, event_name) = (trait_name.to_string(), event_name.to_string());
-        self.run_here(move |kernel| kernel.start_dispatch_program(&trait_name, &event_name, payload))
+        let name = DispatchName::Event { trait_name: trait_name.clone(), event: event_name.clone() };
+        self.run_here(name, move |kernel| kernel.start_dispatch_program(&trait_name, &event_name, payload))
     }
 
     /// [`Self::dispatch_program`] as a resumable dispatch.
@@ -527,7 +535,8 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let (traits, entity_id, event_name) = (traits.to_vec(), entity_id.map(str::to_string), event_name.to_string());
-        self.run_here(move |kernel| kernel.start_dispatch_each(&traits, entity_id.as_deref(), &event_name, payload, None, None))
+        let name = DispatchName::Each { event: event_name.clone() };
+        self.run_here(name, move |kernel| kernel.start_dispatch_each(&traits, entity_id.as_deref(), &event_name, payload, None, None))
     }
 
     /// [`Self::dispatch_each`] as a resumable dispatch.
@@ -606,16 +615,22 @@ impl crate::kernel::Turn<'_> {
             None => VecDeque::new(),
         };
         let mut outcomes = Vec::new();
-        if !announced.is_empty() {
-            let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
-            let row = entity_id.map(str::to_string);
-            outcomes.extend(self.run_here(move |kernel| {
-                kernel.start_dispatch_announce(announced, row.as_deref())
-            })?);
+        if let Some(route) = route {
+            if !announced.is_empty() {
+                let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
+                let row = entity_id.map(str::to_string);
+                outcomes.extend(self.run_here(DispatchName::Announce { route: route.to_string() }, move |kernel| {
+                    kernel.start_dispatch_announce(announced, row.as_deref())
+                })?);
+            }
         }
         self.declare_boot_mount(route, seeds, &payload);
         let (seeds, row) = (seeds.to_vec(), entity_id.map(str::to_string));
-        outcomes.extend(self.run_here(move |kernel| {
+        let name = match route {
+            Some(route) => DispatchName::Mount { route: route.to_string() },
+            None => DispatchName::Seeds,
+        };
+        outcomes.extend(self.run_here(name, move |kernel| {
             kernel.admit_entry()?;
             kernel.drive_entry(RuntimeKernel::continuation_of(kernel.run_of_mount(&seeds, &HashSet::new(), row.as_deref(), payload)?))
         })?);
@@ -649,7 +664,7 @@ impl crate::kernel::Turn<'_> {
             return Ok(None);
         };
         let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
-        Ok(Some((first, self.run_here(move |kernel| kernel.start_dispatch_announce(deliveries, None))?)))
+        Ok(Some((first, self.run_here(DispatchName::Announce { route: route.to_string() }, move |kernel| kernel.start_dispatch_announce(deliveries, None))?)))
     }
 
     /// [`Self::dispatch_continuing`] as a resumable dispatch: it runs until it needs I/O it has no
@@ -2099,7 +2114,7 @@ mod dispatch_peak_tests {
         let (kernel, _sink, _answer) = served();
         {
             let turn = kernel.host_turn(Some("tab-a"));
-            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None));
+            let start = DispatchStart::new(DispatchName::Event { trait_name: "Desk".into(), event: "LOOK".into() }, |turn| turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None));
             turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

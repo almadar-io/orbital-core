@@ -512,6 +512,10 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Validate-preventable: no.
 
 - **G-ORBITAL-CORE-515** [architectural] — The native shell request path drops the mount's `owed` seed set: `post_leg_for` passes only the unseeded seeds, and `RouteMount` (`kernel/viewer_dispatch.rs`) has no `owed`. A browser-run seed that owes the host (EXEC-DIST-2) is skipped on the native shell leg but stepped on the .lolo leg and the embedded server. Fix: `RouteMount` carries `owed`, or one kernel function turns a request plan into its start for every host. Owner: orbital-core runtime with orbital-shell-rust. Reproduce: not reproduced; mount a route with a browser-run seed that owes the host, on the native shell and on the embedded server. Prevention rung: (3) verifiers: a twin test of that mount across the hosts.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CORE-523** [mechanical] — Store work a database refuses at boot is retried with no pause. Seen on the local erlang box, 2026-12-22: a release deployed with the wrong database user logged "permission denied for schema public" about 18 times a second, and went on after a corrected release had replaced it, until the box was restarted. Which loop retries is not known (`ensure_retries` in kernel/dispatch_run/drive.rs is the first place to read), nor why the replaced release kept running. Owner: orbital-core, or the server host if the replaced release was never closed. Prevention rung: (3).
   Severity: medium.

@@ -13,7 +13,7 @@ pub fn run(turn: &Turn<'_>, trait_name: &str, row: Option<&str>, event: &str, pa
 /// [`run`] for the viewer `client`.
 pub fn run_as(turn: &Turn<'_>, client: Option<&str>, trait_name: &str, row: Option<&str>, event: &str, payload: Value) -> Result<DispatchOutcomes, DispatchError> {
     let start = event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, None);
-    let dispatch = ViewerDispatch::new(client.map(str::to_string), None, start).naming(trait_name, event);
+    let dispatch = ViewerDispatch::new(client.map(str::to_string), None, start);
     let dispatch = match row {
         Some(row) => dispatch.addressed_to(trait_name, row),
         None => dispatch,

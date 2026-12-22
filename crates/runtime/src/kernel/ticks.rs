@@ -2,6 +2,7 @@
 
 use super::*;
 use super::owners::DueTickSent;
+use super::viewer_dispatch::{DispatchName, KernelEntry};
 use orbital_core_base::agent_ports::AgentPortFailure;
 
 /// One row a firing of a tick covers: the row it frames (none for a `[runtime]` entity with no rows) and the entity id
@@ -113,7 +114,7 @@ impl RuntimeKernel {
     /// Whether a `[background]` tick waits on a state its trait is in, read by the program's own message.
     pub(crate) fn awaits_background_tick(&self) -> Result<bool, KernelError> {
         let program = self.program_turn();
-        program.contain_dispatch(|| program.run_entry(|turn| Ok(!turn.pending_background_ticks().is_empty())))
+        program.contain_dispatch(|| program.run_entry(DispatchName::Kernel(KernelEntry::BackgroundTickRead), |turn| Ok(!turn.pending_background_ticks().is_empty())))
     }
 }
 
@@ -139,7 +140,8 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// `program/tick`: one pass of the program's clock now. Each due tick is its own due-tick message, sent once the one
-    /// before it has ended (EXEC-TICK-9), and the asking turn parks until the last has; answered `{ ran: [{ trait, tick }] }`, or
+    /// before it has ended (EXEC-TICK-9), one whose firing is already open running after that firing, and the asking turn
+    /// parks until the last has; answered `{ ran: [{ trait, tick }] }`, or
     /// by the failure route naming each due tick that failed, crashed, was refused or given up.
     pub(super) fn tick_own(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
         if !args.is_empty() {
@@ -184,7 +186,8 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ProcessEventResult, KernelError> {
         self.contain_dispatch(move || {
             let (trait_name, entity_id, tick_name) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string());
-            self.run_entry(move |kernel| kernel.process_tick_in_turn(&trait_name, entity_id.as_deref(), &tick_name))
+            let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
+            self.run_entry(name, move |kernel| kernel.process_tick_in_turn(&trait_name, entity_id.as_deref(), &tick_name))
         })
     }
 
@@ -476,7 +479,7 @@ impl crate::kernel::Turn<'_> {
         let mut dispatched =
             self.dispatch_tick_unrepainted(orbital, trait_name, entity_id, tick_name, client_id)?;
         if dispatched.outcome.executed {
-            dispatched.rerenders = self.run_entry(|kernel| Ok(kernel.rerender_stale()))?;
+            dispatched.rerenders = self.run_entry(DispatchName::Kernel(KernelEntry::Rerender), |kernel| Ok(kernel.rerender_stale()))?;
         }
         Ok(dispatched)
         })
@@ -506,7 +509,8 @@ impl crate::kernel::Turn<'_> {
     pub(crate) fn dispatch_armed_tick(&self, trait_name: &str, tick_name: &str) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         self.contain_dispatch(move || {
             let (trait_name, tick_name) = (trait_name.to_string(), tick_name.to_string());
-            self.run_here_to(None, move |kernel| kernel.start_dispatch_tick(&trait_name, None, &tick_name))
+            let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
+            self.run_here_to(None, name, move |kernel| kernel.start_dispatch_tick(&trait_name, None, &tick_name))
         })
     }
 
@@ -531,7 +535,8 @@ impl crate::kernel::Turn<'_> {
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
         let (trait_name, entity_id, tick_name, client_id) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string));
-        self.run_entry(move |kernel| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
+        let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
+        self.run_entry(name, move |kernel| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
     }
 
     fn dispatch_tick_own_in_turn(
@@ -665,16 +670,19 @@ impl crate::kernel::Turn<'_> {
                 })
             });
             let (begin, event, payload) = (Arc::clone(names), emitted.clone(), ep.clone());
-            let (begun, event, payload) = self.run_entry(move |kernel| {
+            let name = DispatchName::Tick { trait_name: names.trait_name.clone(), tick: names.tick_name.clone() };
+            let (begun, event, payload) = self.run_entry(name, move |kernel| {
                 let begun = kernel.begin_tick_emit(&begin.trait_name, begin.entity_id.as_deref(), &begin.tick_name, &begin.new_state, &event, &payload)?;
                 Ok((begun, event, payload))
             })?;
             let TickEmitBegun { queue, mode, seed_row } = begun;
             let row = Arc::clone(names);
-            let outcomes = self.run_here(move |kernel| kernel.start_dispatch_announce(queue, row.entity_id.as_deref()))?;
+            let name = DispatchName::Tick { trait_name: names.trait_name.clone(), tick: names.tick_name.clone() };
+            let outcomes = self.run_here(name, move |kernel| kernel.start_dispatch_announce(queue, row.entity_id.as_deref()))?;
             let finish = Arc::clone(names);
             let own = ProcessEventResult { effect_results: vec![er.clone()], ..outcome.clone() };
-            let (dispatch, event, payload) = self.run_entry(move |kernel| {
+            let name = DispatchName::Tick { trait_name: names.trait_name.clone(), tick: names.tick_name.clone() };
+            let (dispatch, event, payload) = self.run_entry(name, move |kernel| {
                 let _stamp = kernel.begin_dispatch();
                 let response = kernel.response_for(&outcomes, &finish.trait_name, &event);
                 // The tick's own emit is a step the browser ran: a server listener of it is posted (EXEC-DIST-1, P-071).
@@ -784,7 +792,7 @@ fn run_in_due_order(
             match sent {
                 DueTickSent::Refused => tally.fail(&trait_name, &tick, "refused, the program's mailbox is full"),
                 DueTickSent::GivenUp => tally.fail(&trait_name, &tick, "given up on after crashing too often"),
-                // An unkeyed asker holds its process, which the open firing may need, so it never waits (EXEC-CONC-1).
+                DueTickSent::SelfWait => tally.fail(&trait_name, &tick, "self-wait: the asking turn is part of what this tick's open firing waits on (EXEC-CONC-14)"),
                 DueTickSent::Coalesced | DueTickSent::Sent => {}
             }
             continue;
@@ -872,13 +880,16 @@ mod tests {
                     { "from": "idle", "to": "idle", "event": "TICKED", "effects": [["set", "@entity.got", "@payload.value"]] }] } },
                 { "name": "Pulse", "linkedEntity": "Beat",
                   "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
-                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "PING", "effects": [["emit", "WORK", { "key": "k1" }]] }] },
                   "ticks": [
                       { "name": "beat", "interval": interval, "runsInBackground": true, "effects": [effect] },
                       { "name": "bell", "interval": interval, "runsInBackground": true, "effects": [["log", "bell"]] }] },
                 { "name": "Line", "linkedEntity": "Beat",
                   "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Pulse" } }],
-                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "WORK" },
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/tick", { "emit": { "success": "TICKED", "failure": "REFUSED" } }]] },
+                      { "from": "idle", "to": "idle", "event": "TICKED" }] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Pulse" }, { "ref": "Line" }] }] }] });
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
@@ -969,6 +980,65 @@ mod tests {
         let shape: Vec<_> = ran.iter().map(|entry| (entry.message, entry.tick.as_deref())).collect();
         assert_eq!(shape, [(RecordedMessage::DueTick, Some("beat")), (RecordedMessage::DueTick, Some("bell")), (RecordedMessage::Continue, None)], "{ran:?}");
         assert!(ran.iter().all(|entry| entry.process == ran[0].process), "the asker is on the ticks' own process: {ran:?}");
+    }
+
+    #[test]
+    fn an_asked_pass_runs_an_open_tick_after_its_firing_ends() {
+        let served = served(1);
+        assert!(served.kernel.hand_tick_out("Pulse", "beat"));
+        let answered = dispatched(&served.kernel, "Asker", None, "GO");
+        assert!(answered.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the pass went on past an open firing");
+        assert!(served.schedule.recorded().iter().all(|entry| entry.message != RecordedMessage::DueTick), "a tick ran over an open firing");
+        served.kernel.tick_handed_back("Pulse", "beat");
+        let outcomes = answered.recv_timeout(std::time::Duration::from_secs(5)).expect("the asker is resumed").expect("GO dispatches");
+        let got = outcomes.iter().rev().find(|(_, outcome)| outcome.event.as_deref() == Some("TICKED")).map(|(_, outcome)| value_to_json(&outcome.entity_data.to_value())["got"].clone());
+        assert_eq!(got, Some(both()));
+    }
+
+    #[test]
+    fn control_a_timer_send_over_an_open_firing_is_still_coalesced() {
+        let served = served(3_600_000);
+        assert!(served.kernel.hand_tick_out("Pulse", "beat"));
+        assert_eq!(served.kernel.send_due_tick("Pulse", "beat"), crate::kernel::owners::DueTickSent::Coalesced);
+        served.kernel.tick_handed_back("Pulse", "beat");
+        assert!(!served.kernel.due_ticks_open(), "a coalesced send was queued behind the firing");
+    }
+
+    #[test]
+    fn a_program_call_into_a_row_waiting_for_an_asked_tick_is_refused_as_a_self_wait() {
+        let served = served(1);
+        assert!(served.kernel.hand_tick_out("Pulse", "beat"));
+        let row = dispatched(&served.kernel, "Line", Some("k1"), "GO");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The row's turn is recorded once it has parked on its pass.
+        while !served.schedule.recorded().iter().any(|entry| format!("{entry:?}").contains("k1")) {
+            assert!(std::time::Instant::now() < deadline, "the row parks: {:?}", served.schedule.recorded());
+            std::thread::yield_now();
+        }
+        let ping = dispatched(&served.kernel, "Pulse", None, "PING").recv_timeout(std::time::Duration::from_secs(5)).expect("the call is refused, not queued");
+        let told = format!("{ping:?}");
+        assert!(told.contains("EXEC-CONC-14"), "{told}");
+        served.kernel.tick_handed_back("Pulse", "beat");
+        let outcomes = row.recv_timeout(std::time::Duration::from_secs(5)).expect("the row is resumed").expect("GO dispatches");
+        assert!(outcomes.iter().any(|(_, outcome)| outcome.event.as_deref() == Some("TICKED")), "{outcomes:?}");
+    }
+
+    #[test]
+    fn control_a_program_call_into_a_row_is_made_when_it_waits_on_no_tick() {
+        let served = served(3_600_000);
+        let ping = dispatched(&served.kernel, "Pulse", None, "PING").recv_timeout(std::time::Duration::from_secs(5)).expect("the call is answered");
+        let told = format!("{ping:?}");
+        assert!(ping.is_ok() && !told.contains("EXEC-CONC-14"), "{told}");
+    }
+
+    /// `event` dispatched to `trait_name`'s `row` from a thread of its own; its result arrives on the receiver.
+    fn dispatched(kernel: &Arc<RuntimeKernel>, trait_name: &'static str, row: Option<&'static str>, event: &'static str) -> std::sync::mpsc::Receiver<Result<DispatchOutcomes, crate::kernel::KernelError>> {
+        let kernel = Arc::clone(kernel);
+        let (done, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(kernel.program_turn().dispatch(trait_name, row, event, Value::Null));
+        });
+        answered
     }
 
     #[test]
@@ -1156,10 +1226,10 @@ mod tests {
 
     /// `event` posted to `Asker` as a host-answered server posts it, under a fresh token.
     fn posted_by_host(kernel: &Arc<RuntimeKernel>, event: &'static str) -> (u64, crate::kernel::viewer_dispatch::ViewerReply) {
-        use crate::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
+        use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart, PostTo, ViewerDispatch};
         kernel.answer_calls_by_host();
         let token = kernel.host_token().expect("a host-answered kernel has a runner");
-        let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Asker", None, event, Value::Null, None, None));
+        let start = DispatchStart::new(DispatchName::Event { trait_name: "Asker".into(), event: event.to_string() }, move |turn| turn.start_dispatch("Asker", None, event, Value::Null, None, None));
         (token, kernel.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start).asked_by_host(token), PostTo::Viewer))
     }
 

@@ -15,7 +15,7 @@ use orbital_core_runtime::client::bridge::HostTopology;
 use orbital_core_runtime::embed::EmbeddedKernel;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::effects::response::EventRequest;
-use orbital_core_runtime::kernel::viewer_dispatch::{event_start, isolated_step_start, DispatchStart, PostTo, ViewerDispatch};
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, isolated_step_start, DispatchName, DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, CallSite, DispatchError, DispatchOutcomes, IoRequest, Progress};
@@ -78,7 +78,7 @@ enum FromOpener {
 fn touch_from_an_openers_turn(opener: &Arc<RuntimeKernel>, guest: &Arc<RuntimeKernel>, key: &str, calls_back: bool) -> FromOpener {
     let (tx, rx) = std::sync::mpsc::channel();
     let (guest, key) = (Arc::clone(guest), key.to_string());
-    let start: DispatchStart = Box::new(move |opener_turn| {
+    let start: DispatchStart = DispatchStart::new(DispatchName::Event { trait_name: "Sender".into(), event: "SEND_TOUCH".into() }, move |opener_turn| {
         let payload: Value = from_json_value(&json!({ "key": key })).unwrap();
         let inner: DispatchStart = event_start("Sender".into(), None, "SEND_TOUCH".into(), payload, None, None, None);
         // The turn only sends; the guest's reply is waited for off the scheduler thread (G-ORBITAL-CORE-369).

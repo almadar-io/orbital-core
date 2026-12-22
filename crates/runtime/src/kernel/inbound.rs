@@ -1094,7 +1094,8 @@ pub fn inbound_start(
     credential: Option<String>,
     as_session: Option<String>,
 ) -> super::viewer_dispatch::DispatchStart {
-    Box::new(move |turn| {
+    let name = super::viewer_dispatch::DispatchName::Event { trait_name: route.trait_name.clone(), event: route.event.clone() };
+    super::viewer_dispatch::DispatchStart::new(name, move |turn| {
         let headers = headers.iter().map(|(name, value)| (name.as_str(), value.as_str()));
         match as_session.as_deref() {
             Some(session) if kernel.inbound_session(&route, Some(session)).is_some() => {

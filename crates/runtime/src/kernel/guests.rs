@@ -14,7 +14,7 @@ use std::prelude::v1::*;
 use super::guest_hosting::GuestIntegrations;
 use super::lazy::{LazyProgram, LazySource};
 use super::process_drive::AskScope;
-use super::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch, ViewerReply};
+use super::viewer_dispatch::{DispatchName, DispatchStart, PostTo, ViewerDispatch, ViewerReply};
 use super::RuntimeKernel;
 use crate::config::KernelConfig;
 use crate::effects::response::{EventResponse, MountSeed};
@@ -792,18 +792,14 @@ impl Drop for Owed {
 fn post_to_guest(
     turn: &crate::kernel::Turn<'_>,
     viewer: Option<&str>,
-    named: Option<(&str, &str)>,
-    row: Option<&str>,
+    target: Option<(&str, &str)>,
     start: DispatchStart,
     scope: Option<Arc<dyn AskScope>>,
     locale: Option<&str>,
 ) -> ViewerReply {
     let mut dispatch = ViewerDispatch::new(viewer.map(str::to_string), None, start).in_locale(locale);
-    if let Some((trait_name, event)) = named {
-        dispatch = dispatch.naming(trait_name, event);
-        if let Some(row) = row {
-            dispatch = dispatch.addressed_to(trait_name, row);
-        }
+    if let Some((trait_name, row)) = target {
+        dispatch = dispatch.addressed_to(trait_name, row);
     }
     if let Some(scope) = scope {
         dispatch = dispatch.answered_by(scope);
@@ -1076,15 +1072,15 @@ impl GuestRun {
         };
         posting.take_key_refusal();
         let (start_trait, start_row, start_event, payload) = (trait_name.clone(), self.row.clone(), self.event.clone(), self.payload.clone());
-        let start: DispatchStart = Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+        let name = DispatchName::Event { trait_name: start_trait.clone(), event: start_event.clone() };
+        let start = DispatchStart::new(name, move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
         let start = if self.cost { super::viewer_dispatch::measured_start(start) } else { start };
-        let unscoped = |start: DispatchStart| post_to_guest(&posting, viewer.as_deref(), Some((trait_name.as_str(), self.event.as_str())), self.row.as_deref(), start, None, self.locale.as_deref());
+        let unscoped = |start: DispatchStart| post_to_guest(&posting, viewer.as_deref(), self.row.as_deref().map(|row| (trait_name.as_str(), row)), start, None, self.locale.as_deref());
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         let reply = match &self.host {
             Some(host) => post_to_guest(
                 &turn.carrying(guest.program_turn()).answering(&host.answering),
                 None,
-                Some((trait_name.as_str(), self.event.as_str())),
                 None,
                 start,
                 Some(Arc::clone(&host.scope)),
@@ -1123,12 +1119,12 @@ impl GuestRun {
             (Some(_), _) | (None, None) => return self.advance(turn, done),
             (None, Some(target)) => {
                 let (start_trait, start_row, start_event) = (target.clone(), request.entity_id.clone(), request.event.clone());
-                let start: DispatchStart = Box::new(move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+                let name = DispatchName::Event { trait_name: start_trait.clone(), event: start_event.clone() };
+                let start = DispatchStart::new(name, move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
                 post_to_guest(
                     posting,
                     request.client_id.as_deref(),
-                    Some((target.as_str(), request.event.as_str())),
-                    request.entity_id.as_deref(),
+                    request.entity_id.as_deref().map(|row| (target.as_str(), row)),
                     start,
                     None,
                     request.locale.as_deref(),
@@ -1214,12 +1210,14 @@ impl TickPass {
             match self.due.pop_front() {
                 Some(super::deadlines::DueTick::Interval { trait_name, tick, rows }) => {
                     let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
-                    let start: DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
+                    let name = DispatchName::Tick { trait_name: start_trait.clone(), tick: start_tick.clone() };
+                    let start = DispatchStart::new(name, move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
                     break Firing { trait_name, tick, session: self.viewer.clone(), start, rows: rows.into_iter().map(Value::string).collect() };
                 }
                 Some(super::deadlines::DueTick::Armed { trait_name, tick, events }) => {
                     let start_trait = trait_name.clone();
-                    let start: DispatchStart = Box::new(move |turn| turn.start_taken_events(&start_trait, events));
+                    let name = DispatchName::Tick { trait_name: start_trait.clone(), tick: tick.clone() };
+                    let start = DispatchStart::new(name, move |turn| turn.start_taken_events(&start_trait, events));
                     break Firing { trait_name, tick, session: None, start, rows: Vec::new() };
                 }
                 Some(super::deadlines::DueTick::Rows { trait_name, tick, session, rows }) => {
@@ -1228,7 +1226,8 @@ impl TickPass {
                         .map(|(_, row)| Value::string(if row == super::RUNTIME_SINGLETON { String::new() } else { row.clone() }))
                         .collect::<Vec<_>>();
                     let (start_trait, start_tick) = (trait_name.clone(), tick.clone());
-                    let start: DispatchStart = Box::new(move |turn| turn.start_tick_rows(&start_trait, &start_tick, &rows));
+                    let name = DispatchName::Tick { trait_name: start_trait.clone(), tick: start_tick.clone() };
+                    let start = DispatchStart::new(name, move |turn| turn.start_tick_rows(&start_trait, &start_tick, &rows));
                     break Firing { trait_name, tick, session, start, rows: reported };
                 }
                 Some(super::deadlines::DueTick::Failed { trait_name, tick, message }) => guest.note_take_failed(&trait_name, &tick, &message),
@@ -1241,8 +1240,7 @@ impl TickPass {
         let Firing { trait_name, tick, session, start, rows } = firing;
         let posting = turn.carrying(guest.host_turn(session.as_deref()));
         let _stamp = self.now.map(|now| posting.hold_stamp(now));
-        let event = orbital_core_base::bus_event::tick_event_key(&tick);
-        let reply = post_to_guest(&posting, session.as_deref(), Some((trait_name.as_str(), event.as_str())), None, start, None, None);
+        let reply = post_to_guest(&posting, session.as_deref(), None, start, None, None);
         reply.when_ready(move |landed| {
             let guest = Arc::clone(&self.session.kernel);
             in_guest(&guest, move |turn| match ticked(landed, &trait_name, &tick) {

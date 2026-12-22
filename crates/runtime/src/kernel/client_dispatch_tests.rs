@@ -2701,7 +2701,8 @@ fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answere
     let turn = kernel.host_turn(Some("s1"));
     turn.bind_test_identity(signed_in_member());
     let made = payload_id("t-own");
-    let start = Box::new(move |turn: &crate::kernel::Turn<'_>| turn.start_dispatch("Viewer", None, "MADE", made, None, None));
+    let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "Viewer".into(), event: "MADE".into() };
+    let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn| turn.start_dispatch("Viewer", None, "MADE", made, None, None));
     let outcomes = turn.post_dispatch(crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, start), crate::kernel::viewer_dispatch::PostTo::Viewer).wait().unwrap();
     assert!(host_rows.find("invites", "m-t-own-u1").unwrap().is_some(), "the host keys the row by the store the ask names: {outcomes:?}");
 }

@@ -7,7 +7,7 @@ use crate::resumable::{
     IoRequest, Progress,
 };
 use super::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
-use super::viewer_dispatch::{PostTo, ViewerDispatch};
+use super::viewer_dispatch::{DispatchName, DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_base::failure::FailureKind;
 use orbital_core_base::os::OsError;
 
@@ -123,8 +123,9 @@ impl crate::kernel::Turn<'_> {
         let viewer = self.thread_asker().filter(|asker| self.thread_session().is_none() && kernel.browser_runs(&site.trait_name) && !kernel.session_ended(asker));
         let program_step = viewer.is_none() && self.route_program_step(site);
         let (start_site, event, payload) = (site.clone(), route.event.clone(), route.payload.clone());
-        let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
-        let dispatch = ViewerDispatch::new(viewer.as_deref().map(str::to_string), None, start).naming(&site.trait_name, &route.event).addressed_to(&site.trait_name, &site.entity_id);
+        let name = DispatchName::Event { trait_name: site.trait_name.clone(), event: route.event.clone() };
+        let start = DispatchStart::new(name, move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
+        let dispatch = ViewerDispatch::new(viewer.as_deref().map(str::to_string), None, start).addressed_to(&site.trait_name, &site.entity_id);
         match viewer {
             Some(viewer) => kernel.host_turn(Some(&viewer)).post_answered(dispatch, answer),
             None => self.post_answered(dispatch, answer),
@@ -473,7 +474,8 @@ mod tests {
             };
             let result = if from_a_turn {
                 let (inner, ran) = std::sync::mpsc::channel();
-                let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
+                let name = DispatchName::Event { trait_name: "Asker".to_string(), event: "DONE".to_string() };
+                let start = DispatchStart::new(name, move |turn| {
                     inner.send(run(turn)).unwrap();
                     Err(DispatchError::Down(crate::kernel::call::Down::NoReply))
                 });

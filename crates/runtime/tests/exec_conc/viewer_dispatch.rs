@@ -11,7 +11,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::owners::UNITS_PER_TURN;
 use orbital_core_runtime::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
-use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
+use orbital_core_runtime::kernel::viewer_dispatch::{each_event_start, DispatchName, DispatchStart, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest, Progress};
@@ -146,7 +146,8 @@ fn served(program: OrbitalSchema) -> Served {
         crate::support::answers(move |ask: &_, request: &IoRequest| {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
-                    let dispatch = ViewerDispatch::new(None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
+                    let start = DispatchStart::new(DispatchName::Event { trait_name: "Chain".into(), event: "SECOND".into() }, |_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default())));
+                    let dispatch = ViewerDispatch::new(None, None, start);
                     let ended = match program.host_turn(Some("tab-a")).answering(ask).send_viewer_dispatch(dispatch) {
                         Ok(reply) => if reply.wait().is_ok() { "ran" } else { "refused" },
                         Err(_) => "in place",
@@ -181,7 +182,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(viewer.as_str()));
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = orbital_core_runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), None, event.to_string(), payload(body), None, None, None);
-        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start).naming(trait_name, event)) {
+        let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
         };
@@ -403,6 +404,10 @@ fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_ke
 type Recorded = Vec<(String, RecordedMessage, Option<String>, Option<String>)>;
 
 fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
+    mount_entries(route, listening).into_iter().map(|entry| (entry.process, entry.message, entry.event, entry.route)).collect()
+}
+
+fn mount_entries(route: Option<&str>, listening: bool) -> Vec<RecordedEntry> {
     let mut program = viewer_program_json(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Chain" }] }]));
     if listening {
         program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!({ "name": "Arrive", "linkedEntity": "Job",
@@ -432,7 +437,7 @@ fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
             .expect("the mount runs");
     }
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
-    schedule.recorded().into_iter().map(|entry| (entry.process, entry.message, entry.event, entry.route)).collect()
+    schedule.recorded()
 }
 
 // G-CROSS-993 (Track D's ask): a mount's dispatch records the route it opens, so the .lolo kernel replays it as a mount.
@@ -445,6 +450,25 @@ fn a_route_mounts_dispatch_records_its_route() {
 #[test]
 fn control_a_mount_with_no_route_records_none() {
     assert_eq!(recorded_mount(None, false), [("session:a".to_string(), RecordedMessage::Dispatch, None, None)]);
+    let keys: Vec<Option<String>> = mount_entries(None, false).into_iter().map(|entry| entry.key).collect();
+    assert_eq!(keys, [Some("seeds".to_string())]);
+}
+
+// A dispatch delivered to each of several traits names no one of them: its entry records the event.
+#[test]
+fn a_dispatch_to_each_of_several_traits_records_its_event() {
+    let (served, schedule) = free_followed();
+    let (told, heard) = std::sync::mpsc::channel();
+    let kernel = Arc::clone(&served.kernel);
+    std::thread::spawn(move || {
+        let start = each_event_start(vec!["Chain".to_string()], None, "SECOND".to_string(), Value::Null);
+        let reply = kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, start)).ok().expect("sent to a's owner");
+        let _ = told.send(reply.wait().map(|_| ()).map_err(|error| error.to_string()));
+    });
+    assert_eq!(heard.recv_timeout(BOUND), Ok(Ok(())));
+    until("the dispatch is recorded", || !schedule.recorded().is_empty());
+    let events: Vec<(RecordedMessage, Option<String>)> = schedule.recorded().into_iter().map(|entry| (entry.message, entry.event)).collect();
+    assert_eq!(events, [(RecordedMessage::Dispatch, Some("SECOND".to_string()))]);
 }
 
 // G-CROSS-993 (Track D's ask): a route a trait listens on records its announce as `$MOUNT`, then its seeds.
@@ -478,7 +502,7 @@ fn an_answered_dispatch_records_only_its_input() {
     let (served, schedule) = free_followed();
     let send = || {
         let start = orbital_core_runtime::kernel::viewer_dispatch::event_start("Chain".to_string(), None, "SECOND".to_string(), Value::Null, None, None, None);
-        served.kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, start).naming("Chain", "SECOND")).ok().expect("sent to a's owner")
+        served.kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, start)).ok().expect("sent to a's owner")
     };
     let (told, heard) = std::sync::mpsc::channel();
     send().then_posted(Arc::clone(&served.kernel), Some("a".to_string()), Box::new(move |landed| told.send(landed.is_ok()).expect("the test listens")));
@@ -514,7 +538,7 @@ fn refusal_after_the_session(end: bool) -> Option<(&'static str, u16)> {
     let kernel = Arc::clone(&served.kernel);
     let answer = std::thread::spawn(move || {
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = orbital_core_runtime::kernel::viewer_dispatch::event_start("Chain".to_string(), None, "SECOND".to_string(), Value::Null, None, None, None);
-        let reply = kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, start).naming("Chain", "SECOND")).ok().expect("sent to a's owner");
+        let reply = kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, start)).ok().expect("sent to a's owner");
         reply.wait().err().map(|error| {
             let refusal = error.refusal();
             (refusal.code, refusal.status)
