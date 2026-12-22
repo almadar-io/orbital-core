@@ -24,7 +24,7 @@ pub use orbital_core_base::os_grants::*;
 use orbital_core_base::secret::Secret;
 use orbital_core_base::value::Value;
 use orbital_core_base::os::{family_of, OsError, OsErrorKind, OsFamily, OsOp};
-use crate::resumable::{CallSite, IoAnswer, IoRequest};
+use crate::resumable::{CallSite, IoAnswer, IoRequest, LaterDone};
 use orbital_core_base::sync::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -85,7 +85,7 @@ pub struct OsHandles {
     pub net: net::NetTable,
     pub ffi: ffi::FfiTable,
     /// The `gpu/` answerer the embedding host installed; `None` answers every `gpu/` ask `unsupported`.
-    pub gpu: orbital_core_base::sync::RwLock<Option<Arc<dyn orbital_core_base::gpu::GpuAnswerer>>>,
+    pub gpu: crate::kernel::handle_slot::HandleSlot<dyn orbital_core_base::gpu::GpuAnswerer>,
     pub completions: Arc<completion::Completions>,
     /// Where `~/` and `./` paths and grants are anchored: the user's home and the directory the program started in.
     pub anchors: OsAnchors,
@@ -101,7 +101,7 @@ impl Default for OsHandles {
             process: process::ProcTable::default(),
             net: net::NetTable::new(ids),
             ffi: ffi::FfiTable::default(),
-            gpu: orbital_core_base::sync::RwLock::new(None),
+            gpu: Default::default(),
             completions: Arc::default(),
             anchors: OsAnchors::of_process(),
             kv: crate::kv_host::KvStores::default(),
@@ -125,11 +125,11 @@ impl OsHandles {
 
     /// Install the `gpu/` answerer; until one is installed every `gpu/` ask answers `unsupported`.
     pub fn install_gpu(&self, answerer: Arc<dyn orbital_core_base::gpu::GpuAnswerer>) {
-        *self.gpu.write() = Some(answerer);
+        self.gpu.set(Some(answerer));
     }
 
     pub(crate) fn gpu_answerer(&self) -> Option<Arc<dyn orbital_core_base::gpu::GpuAnswerer>> {
-        self.gpu.read().clone()
+        self.gpu.get()
     }
 
     /// Drop the pending completion of a deferred keyed call, as `cancel-call` of its key does: the operation is
@@ -144,8 +144,132 @@ impl OsHandles {
         self.fs.clear();
         self.net.clear();
         self.ffi.clear();
-        if let Some(gpu) = self.gpu.read().as_ref() {
+        if let Some(gpu) = self.gpu.get() {
             gpu.close_all();
+        }
+    }
+}
+
+/// Takes the outcome of unkeyed later work.
+pub(super) type OsDone = Box<dyn FnOnce(Result<Value, OsError>) + Send>;
+
+/// A keyed call's completion route.
+pub(super) struct Keyed<'a> {
+    key: &'a str,
+    site: &'a CallSite,
+}
+
+/// Where later work's outcome goes: a keyed call's completion route ([`Keyed`]), whose caller may be refused, or the
+/// parked turn that waits on it ([`OsDone`]), which only ever hears it.
+pub(super) trait AnswerTarget: Sized {
+    type Started;
+    const KEYED: bool;
+
+    /// The call was refused before it started.
+    fn refused(self, error: OsError) -> Self::Started;
+
+    /// Run a call's blocking `work` as the job `schedule` starts. `rest` is what the call holds until its answer has
+    /// been handed on; `keep` takes it instead when a keyed call was cancelled.
+    fn run<T: Send + 'static>(
+        self,
+        op: OsOp,
+        completions: &Arc<completion::Completions>,
+        schedule: impl FnOnce(workers::Job) -> std::io::Result<()>,
+        work: impl FnOnce() -> (Result<Value, OsError>, T) + Send + 'static,
+        keep: impl FnOnce(T) + Send + 'static,
+    ) -> Self::Started;
+}
+
+/// An unkeyed call's answer, owed even when its job is dropped unrun.
+struct OwedAnswer {
+    op: OsOp,
+    done: Option<OsDone>,
+}
+
+impl OwedAnswer {
+    fn answer(mut self, outcome: Result<Value, OsError>) {
+        if let Some(done) = self.done.take() {
+            done(outcome);
+        }
+    }
+}
+
+impl Drop for OwedAnswer {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            done(Err(OsError::new(OsErrorKind::Crashed, format!("{}: the call ended without running", self.op.name()))));
+        }
+    }
+}
+
+impl AnswerTarget for Keyed<'_> {
+    type Started = Result<(), OsError>;
+    const KEYED: bool = true;
+
+    fn refused(self, error: OsError) -> Result<(), OsError> {
+        Err(error)
+    }
+
+    fn run<T: Send + 'static>(
+        self,
+        op: OsOp,
+        completions: &Arc<completion::Completions>,
+        schedule: impl FnOnce(workers::Job) -> std::io::Result<()>,
+        work: impl FnOnce() -> (Result<Value, OsError>, T) + Send + 'static,
+        keep: impl FnOnce(T) + Send + 'static,
+    ) -> Result<(), OsError> {
+        let Keyed { key, site } = self;
+        completion::Completions::spawn_later_keeping(
+            completions,
+            key,
+            site,
+            |run| schedule(workers::job(run)),
+            move |_| work(),
+            |completions, key, site, (outcome, _rest): (Result<Value, OsError>, T)| completions.deliver(key, site, outcome),
+            move |(_, rest)| keep(rest),
+        )
+        .map_err(|e| net::later_error(op, e, key))
+    }
+}
+
+impl AnswerTarget for OsDone {
+    type Started = ();
+    const KEYED: bool = false;
+
+    fn refused(self, error: OsError) {
+        self(Err(error))
+    }
+
+    fn run<T: Send + 'static>(
+        self,
+        op: OsOp,
+        _completions: &Arc<completion::Completions>,
+        schedule: impl FnOnce(workers::Job) -> std::io::Result<()>,
+        work: impl FnOnce() -> (Result<Value, OsError>, T) + Send + 'static,
+        _keep: impl FnOnce(T) + Send + 'static,
+    ) {
+        // Held beside the job too, so a refused schedule answers its own error rather than the dropped job's.
+        let owed = Arc::new(Mutex::new(Some(OwedAnswer { op, done: Some(self) })));
+        let in_job = Arc::clone(&owed);
+        let job: workers::Job = Box::new(move |refused| {
+            let taken = in_job.lock().take();
+            let Some(owed) = taken else { return };
+            if let Some(error) = refused {
+                return owed.answer(Err(net::io_error(op, &error)));
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                Ok((outcome, rest)) => {
+                    owed.answer(outcome);
+                    drop(rest);
+                }
+                Err(_) => owed.answer(Err(OsError::new(OsErrorKind::Crashed, format!("{}: the host's work crashed", op.name())))),
+            }
+        });
+        if let Err(error) = schedule(job) {
+            let unanswered = owed.lock().take();
+            if let Some(owed) = unanswered {
+                owed.answer(Err(net::io_error(op, &error)));
+            }
         }
     }
 }
@@ -232,35 +356,39 @@ fn defer(
     })
 }
 
-/// Answer an [`IoRequest::Os`]. With no host every op is `denied`: the `os/` family is closed by default.
-pub fn answer_os(host: Option<&OsHost<'_>>, request: &IoRequest) -> IoAnswer {
-    let IoRequest::Os {
-        op,
-        args,
-        key,
-        site,
-        principal,
-        ..
-    } = request
-    else {
-        return IoAnswer::Service(Err("not an os request".to_string()));
+/// An `os/` ask's host and its arguments with paths anchored and credential segments filled, or the answer that
+/// refuses it.
+fn resolve_ask<'h, 'a>(host: Option<&'h OsHost<'a>>, request: &IoRequest) -> Result<(&'h OsHost<'a>, Vec<Value>), IoAnswer> {
+    let IoRequest::Os { op, args, principal, .. } = request else {
+        return Err(IoAnswer::Service(Err("not an os request".to_string())));
     };
     let Some(host) = host else {
-        return IoAnswer::Os(Err(OsError::no_os_host(*op)));
+        return Err(IoAnswer::Os(Err(OsError::no_os_host(*op))));
     };
-    let _span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_OS, "os ask", op = ?op, keyed = key.is_some()).entered();
     let resolved = match resolve_anchored_args(*op, args, &host.handles.anchors) {
         Ok(resolved) => resolved,
-        Err(error) => return IoAnswer::Os(Err(error)),
+        Err(error) => return Err(IoAnswer::Os(Err(error))),
     };
     let held = |name: &str, owner: Option<&str>| host.secrets.ok_or_else(|| "no credential source is configured".to_string())?.secret_of(name, owner);
     let source: Option<&dyn Fn(&str, Option<&str>) -> Result<Option<String>, String>> =
         host.secrets.map(|_| &held as &dyn Fn(&str, Option<&str>) -> Result<Option<String>, String>);
-    let resolved = match orbital_core_base::os::resolve_credential_segments(*op, &resolved, principal.as_deref(), source) {
+    match orbital_core_base::os::resolve_credential_segments(*op, &resolved, principal.as_deref(), source) {
+        Ok(resolved) => Ok((host, resolved)),
+        Err(error) => Err(IoAnswer::Os(Err(error))),
+    }
+}
+
+/// Answer an [`IoRequest::Os`]. With no host every op is `denied`: the `os/` family is closed by default.
+pub fn answer_os(host: Option<&OsHost<'_>>, request: &IoRequest) -> IoAnswer {
+    let (host, args) = match resolve_ask(host, request) {
         Ok(resolved) => resolved,
-        Err(error) => return IoAnswer::Os(Err(error)),
+        Err(answer) => return answer,
     };
-    let args = &resolved;
+    let IoRequest::Os { op, key, site, .. } = request else {
+        return IoAnswer::Service(Err("not an os request".to_string()));
+    };
+    let _span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_OS, "os ask", op = ?op, keyed = key.is_some()).entered();
+    let args = &args;
     if let Some(started) = defer(*op, args, key.as_deref(), site.as_ref(), host) {
         return match started {
             Ok(()) => IoAnswer::ServiceDeferred,
@@ -268,6 +396,27 @@ pub fn answer_os(host: Option<&OsHost<'_>>, request: &IoRequest) -> IoAnswer {
         };
     }
     IoAnswer::Os(dispatch(*op, args, key.as_deref(), site.as_ref(), host).map(Secret::new))
+}
+
+/// [`answer_os`] for a call that is later work: it returns at once and `done` takes the answer when the call ends.
+pub(crate) fn answer_os_later(host: Option<&OsHost<'_>>, request: &IoRequest, done: LaterDone) {
+    let (host, args) = match resolve_ask(host, request) {
+        Ok(resolved) => resolved,
+        Err(answer) => return done(answer),
+    };
+    let IoRequest::Os { op, .. } = request else {
+        return done(IoAnswer::Service(Err("not an os request".to_string())));
+    };
+    let target: OsDone = Box::new(move |outcome| done(IoAnswer::Os(outcome.map(Secret::new))));
+    match *op {
+        OsOp::Read => fs::read_to(&args, target, host),
+        OsOp::Recv => net::recv_to(&args, target, host),
+        OsOp::Recvfrom => net::recvfrom_to(&args, target, host),
+        OsOp::StdinRead => process::stdin_to(&args, target, host),
+        OsOp::Send => net::send_to(&args, target, host),
+        OsOp::Wait => process::wait_to(&args, target, host),
+        other => target.refused(OsError::new(OsErrorKind::Invalid, format!("{}: not an op that is later work", other.name()))),
+    }
 }
 
 #[cfg(test)]
@@ -304,6 +453,117 @@ mod tests {
             IoAnswer::Os(answer) => answer.map(Secret::into_inner),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_read_that_cannot_be_scheduled_answers_its_real_error() {
+        let completions = Arc::new(completion::Completions::default());
+        let asked = |refuse: bool| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done: OsDone = Box::new(move |outcome| {
+                let _ = tx.send(outcome);
+            });
+            done.run(
+                OsOp::Recv,
+                &completions,
+                move |job| {
+                    if refuse {
+                        drop(job);
+                        return Err(std::io::Error::other("no worker to start"));
+                    }
+                    job(None);
+                    Ok(())
+                },
+                || (Ok(Value::Bool(true)), ()),
+                |()| {},
+            );
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("answered")
+        };
+        let error = asked(true).expect_err("refused");
+        assert_eq!(error.kind, OsErrorKind::Io, "{}", error.message);
+        assert!(error.message.contains("no worker to start"), "{}", error.message);
+        assert!(matches!(asked(false), Ok(Value::Bool(true))), "control: a scheduled read answers its work");
+    }
+
+    #[test]
+    fn a_read_refused_after_its_job_was_accepted_answers_the_real_error() {
+        let completions = Arc::new(completion::Completions::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done: OsDone = Box::new(move |outcome| {
+            let _ = tx.send(outcome);
+        });
+        let accepted = Arc::new(Mutex::new(None));
+        let held = Arc::clone(&accepted);
+        done.run(
+            OsOp::Recv,
+            &completions,
+            move |job| {
+                *held.lock() = Some(job);
+                Ok(())
+            },
+            || (Ok(Value::Bool(true)), ()),
+            |()| {},
+        );
+        assert!(rx.try_recv().is_err(), "control: an accepted read is not answered yet");
+        let job: workers::Job = accepted.lock().take().expect("accepted");
+        job(Some(std::io::Error::other("no worker to start")));
+        let error = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("answered").expect_err("refused");
+        assert_eq!(error.kind, OsErrorKind::Io, "{}", error.message);
+        assert!(error.message.contains("no worker to start"), "{}", error.message);
+    }
+
+    fn later(grants: &Arc<OsGrants>, handles: &Arc<OsHandles>, op: OsOp, args: Vec<Value>) -> std::sync::mpsc::Receiver<Result<Value, OsError>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (returned_tx, returned) = std::sync::mpsc::channel();
+        let (grants, handles) = (Arc::clone(grants), Arc::clone(handles));
+        std::thread::spawn(move || {
+            let request = IoRequest::Os { op, args, key: None, site: None, principal: None, orbital: None };
+            answer_os_later(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), &request, Box::new(move |answer| {
+                let IoAnswer::Os(outcome) = answer else { return };
+                let _ = tx.send(outcome.map(Secret::into_inner));
+            }));
+            let _ = returned_tx.send(());
+        });
+        returned.recv_timeout(std::time::Duration::from_secs(5)).expect("the ask held its caller");
+        rx
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unkeyed_wait_returns_at_once_and_answers_when_the_child_ends() {
+        let grants = Arc::new(OsGrants { exec: vec!["/bin/sh".to_string()], ..OsGrants::default() });
+        let handles = Arc::new(OsHandles::default());
+        let options = from_json_value(&serde_json::json!({ "stdin": "pipe" })).expect("value");
+        let args = vec![Value::string("/bin/sh"), Value::Array(vec![Value::string("-c"), Value::string("read x; exit 3")].into_iter().collect()), options];
+        let spawned = os_answer(OsOp::Spawn, args, &grants, &handles).expect("spawned");
+        let field = |name: &str| spawned.as_object().and_then(|m| m.get(name)).cloned().expect("field");
+        let answered = later(&grants, &handles, OsOp::Wait, vec![field("pid")]);
+        assert!(answered.try_recv().is_err(), "the child still reads its stdin");
+        os_answer(OsOp::Close, vec![field("stdin")], &grants, &handles).expect("closed");
+        let status = answered.recv_timeout(std::time::Duration::from_secs(5)).expect("answered").expect("waited");
+        assert_eq!(status.as_object().and_then(|m| m.get("code")), Some(&Value::Number(3.0)));
+        let unknown = later(&grants, &handles, OsOp::Wait, vec![field("pid")]);
+        let error = unknown.recv_timeout(std::time::Duration::from_secs(5)).expect("answered").expect_err("reaped");
+        assert_eq!(error.kind, OsErrorKind::Closed, "control: a reaped child is refused through done");
+    }
+
+    #[test]
+    fn an_unkeyed_send_to_a_peer_that_never_reads_does_not_hold_its_caller() {
+        use orbital_core_base::os_grants::{NetGrant, NetKind};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let grants = Arc::new(OsGrants { net: vec![NetGrant { target: format!("127.0.0.1:{port}"), kinds: vec![NetKind::Tcp] }], ..OsGrants::default() });
+        let handles = Arc::new(OsHandles::default());
+        let connected = os_answer(OsOp::TcpConnect, vec![Value::string("127.0.0.1"), Value::Number(f64::from(port))], &grants, &handles).expect("connected");
+        let sock = connected.as_object().and_then(|m| m.get("sock")).cloned().expect("sock");
+        let (peer, _) = listener.accept().expect("accept");
+        let stuck = later(&grants, &handles, OsOp::Send, vec![sock.clone(), Value::bytes(vec![b'a'; 32 * 1024 * 1024])]);
+        drop(peer);
+        drop(listener);
+        let outcome = stuck.recv_timeout(std::time::Duration::from_secs(30)).expect("answered through done");
+        assert!(outcome.is_err(), "the peer took none of it: {outcome:?}");
+        let closed = later(&grants, &handles, OsOp::Send, vec![Value::Number(9999.0), Value::bytes(b"x".to_vec())]);
+        assert!(closed.recv_timeout(std::time::Duration::from_secs(5)).expect("answered").is_err(), "control: a refused send answers through done");
     }
 
     #[test]
@@ -992,6 +1252,36 @@ mod tests {
         assert!(handles.net.socks.contains(b) && !handles.net.socks.contains(a));
         handles.close_all();
         assert!(!handles.fs.fds.contains(a) && !handles.net.socks.contains(b));
+    }
+
+    /// Installs another answerer on its own handles while being closed.
+    struct ReinstallsOnClose(std::sync::Weak<OsHandles>);
+
+    impl orbital_core_base::gpu::GpuAnswerer for ReinstallsOnClose {
+        fn answer(&self, _: OsOp, _: &[Value]) -> Result<Value, orbital_core_base::os::OsError> {
+            Ok(Value::Null)
+        }
+
+        fn close_all(&self) {
+            if let Some(handles) = self.0.upgrade() {
+                handles.install_gpu(Arc::new(ReinstallsOnClose(std::sync::Weak::new())));
+            }
+        }
+    }
+
+    #[test]
+    fn closing_all_calls_the_gpu_answerer_outside_the_lock() {
+        let handles = Arc::new(OsHandles::default());
+        handles.install_gpu(Arc::new(ReinstallsOnClose(Arc::downgrade(&handles))));
+        let first = handles.gpu_answerer().expect("installed");
+        let (done, closed) = std::sync::mpsc::channel();
+        let closing = Arc::clone(&handles);
+        std::thread::spawn(move || {
+            closing.close_all();
+            let _ = done.send(());
+        });
+        closed.recv_timeout(std::time::Duration::from_secs(5)).expect("the answerer was closed under the slot's lock");
+        assert!(handles.gpu_answerer().is_some_and(|next| !Arc::ptr_eq(&next, &first)));
     }
 
     #[test]

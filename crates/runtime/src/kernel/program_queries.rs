@@ -156,7 +156,7 @@ impl crate::kernel::Turn<'_> {
         keep: impl Fn(&orbital_core_base::schema::types::PageDefinition) -> bool,
     ) -> Vec<crate::effects::response::MountSeed> {
         let mut out: Vec<crate::effects::response::MountSeed> = Vec::new();
-        self.each_inline_page(|page| {
+        self.kernel().each_inline_page(|page| {
             if !keep(page) {
                 return;
             }
@@ -167,7 +167,7 @@ impl crate::kernel::Turn<'_> {
                 .filter_map(|t| t.trait_name())
                 .map(str::to_string)
                 .collect();
-            let embedded = self.trait_refs_from(&listed);
+            let embedded = self.kernel().trait_refs_from(&listed);
             for trait_name in listed.iter().chain(&embedded).map(String::as_str) {
                 if out.iter().any(|seed| seed.r#trait == trait_name) {
                     continue;
@@ -189,7 +189,7 @@ impl crate::kernel::Turn<'_> {
     fn mount_state_of(&self, trait_name: &str) -> Option<String> {
         self.get_state(trait_name, None)
             .map(|s| s.current_state)
-            .or_else(|| self.get_initial_state(trait_name))
+            .or_else(|| self.kernel().get_initial_state(trait_name))
     }
 
     /// Whether `trait_name` is an embedded child that reads its composer's `@callsitePayload` and only repaints on
@@ -200,7 +200,7 @@ impl crate::kernel::Turn<'_> {
             config_references_callsite_payload, references_callsite_payload,
             repaint_lifecycle_event,
         };
-        if !self
+        if !self.kernel()
             .program()
             .capture_children
             .values()
@@ -211,7 +211,7 @@ impl crate::kernel::Turn<'_> {
         if self.has_composed(trait_name) {
             return false;
         }
-        let Some(def) = self
+        let Some(def) = self.kernel()
             .program()
             .trait_definitions
             .get(trait_name)
@@ -220,7 +220,7 @@ impl crate::kernel::Turn<'_> {
             return false;
         };
         let reads_payload = references_callsite_payload(&def)
-            || config_references_callsite_payload(&self.trait_config_defaults(&def));
+            || config_references_callsite_payload(&self.kernel().trait_config_defaults(&def));
         reads_payload
             && self
                 .mount_state_of(trait_name)
@@ -234,7 +234,7 @@ impl crate::kernel::Turn<'_> {
         trait_name: &str,
     ) -> Option<crate::effects::response::LifecycleEvent> {
         use crate::effects::response::LifecycleEvent;
-        let def = self
+        let def = self.kernel()
             .program()
             .trait_definitions
             .get(trait_name)
@@ -353,7 +353,7 @@ impl crate::kernel::Turn<'_> {
     /// What mounts when a client opens `route_path`: the traits of the route pages its most specific
     /// matching pattern names (EXEC-ENDPOINT-3), and nothing from protocol endpoints.
     pub fn route_mounts(&self, route_path: &str) -> Vec<crate::effects::response::MountSeed> {
-        self.resolved_route_pattern(route_path).map_or_else(Vec::new, |best| self.mounts_of_pattern(&best))
+        self.kernel().resolved_route_pattern(route_path).map_or_else(Vec::new, |best| self.mounts_of_pattern(&best))
     }
 
     /// What mounts for the route pages declared at exactly `pattern`.
@@ -365,7 +365,7 @@ impl crate::kernel::Turn<'_> {
     /// forwards bound to the session's identity); `None` when no such trait is registered.
     pub fn trait_config(&self, trait_name: &str) -> Result<Option<Value>, KernelError> {
         let user = self.session_viewer()?;
-        let def = self.program().trait_definitions.get(trait_name).cloned();
+        let def = self.kernel().program().trait_definitions.get(trait_name).cloned();
         let Some(def) = def else {
             return Ok(None);
         };

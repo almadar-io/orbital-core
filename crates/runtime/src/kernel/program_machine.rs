@@ -364,6 +364,31 @@ fn empty_payload() -> Value {
     Value::Object(Default::default())
 }
 
+/// What a step plays.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Play {
+    Event { event: String },
+    Tick { tick: String },
+}
+
+// A derived untagged `Deserialize` under `flatten` would take one key and ignore the other.
+impl<'de> Deserialize<'de> for Play {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            event: Option<String>,
+            tick: Option<String>,
+        }
+        match Wire::deserialize(d)? {
+            Wire { event: Some(event), tick: None } => Ok(Play::Event { event }),
+            Wire { event: None, tick: Some(tick) } => Ok(Play::Tick { tick }),
+            _ => Err(serde::de::Error::custom("a request names an `event` or a `tick`, exactly one")),
+        }
+    }
+}
+
 /// A request `program/step` plays: the event, or the named tick, for `trait_name` in `orbital`, from the state `from`.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,12 +397,9 @@ pub struct PlayRequest {
     #[serde(rename = "trait")]
     pub trait_name: String,
     pub from: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
-    pub event: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
-    pub tick: Option<String>,
+    #[serde(flatten)]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(flatten))]
+    pub play: Play,
     #[serde(default = "empty_payload")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
     pub payload: Value,
@@ -675,5 +697,41 @@ mod tests {
             "viewer": { "subject": "u1", "claims": {} }
         })).unwrap();
         assert!(serde_json::to_value(&stale).unwrap().get("viewer").is_none());
+    }
+
+    fn play_refusal(wire: &str) -> String {
+        orbital_core_base::json_value::from_json_str::<PlayRequest>(wire)
+            .expect_err("refused")
+            .to_string()
+    }
+
+    #[test]
+    fn a_play_request_with_both_event_and_tick_is_refused() {
+        let refusal = play_refusal(r#"{"orbital":"O","trait":"T","from":"a","event":"E","tick":"t"}"#);
+        assert!(refusal.contains("exactly one"), "{refusal}");
+    }
+
+    #[test]
+    fn a_play_request_with_neither_is_refused() {
+        let refusal = play_refusal(r#"{"orbital":"O","trait":"T","from":"a"}"#);
+        assert!(refusal.contains("exactly one"), "{refusal}");
+    }
+
+    #[test]
+    fn control_an_event_play_and_a_tick_play_round_trip_byte_identically() {
+        for (wire, play) in [
+            (
+                r#"{"orbital":"Counting","trait":"Count","from":"ready","event":"INC","payload":{}}"#,
+                Play::Event { event: "INC".into() },
+            ),
+            (
+                r#"{"orbital":"O","trait":"T","from":"a","tick":"bump","payload":{"key":"i"},"now":5.0,"identity":{"id":"u1"}}"#,
+                Play::Tick { tick: "bump".into() },
+            ),
+        ] {
+            let request: PlayRequest = orbital_core_base::json_value::from_json_str(wire).expect("one of the two");
+            assert_eq!(request.play, play);
+            assert_eq!(serde_json::to_string(&request).expect("serializes"), wire);
+        }
     }
 }

@@ -189,37 +189,57 @@ pub fn drive_asked(
 }
 
 #[cfg(feature = "std")]
-/// Answer one step's pending requests: each keyed `call-service` on its own scoped thread, the rest in
-/// order on the calling thread. The replies keep the order of `requests`; the kernel matches them by id.
+/// One run of one kind in a batch of pending asks.
+pub(crate) enum AskRun {
+    /// Answered by the driver's answerer.
+    Answered(Vec<PendingRequest>),
+    /// Started by the driver as later work, not waited for before the next run is handed out.
+    Later(Vec<PendingRequest>),
+}
+
+/// The one order a batch's asks are started in: ask index ascending (the spec names no other), cut into runs of one kind.
+pub(crate) fn ask_runs(requests: Vec<PendingRequest>, os: crate::kernel::process_drive::OsReads) -> Vec<AskRun> {
+    let mut runs = Vec::new();
+    for pending in requests {
+        let later = pending.request.is_started_as_later(os);
+        match runs.last_mut() {
+            Some(AskRun::Later(run)) if later => run.push(pending),
+            Some(AskRun::Answered(run)) if !later => run.push(pending),
+            _ if later => runs.push(AskRun::Later(vec![pending])),
+            _ => runs.push(AskRun::Answered(vec![pending])),
+        }
+    }
+    runs
+}
+
+/// Answer one step's pending requests in ask order: each keyed `call-service` started on its own scoped thread, the rest
+/// answered on the calling thread. The replies keep the order of `requests`; the kernel matches them by id.
 pub fn answer_batch(
     requests: &[PendingRequest],
     answer: &(dyn Fn(&IoRequest) -> IoAnswer + Sync),
 ) -> Vec<IoReply> {
     #[allow(clippy::disallowed_methods)] // host answers to keyed call-service asks overlap (EXEC-QUEUE-8); no kernel step runs here
     std::thread::scope(|scope| {
-        let overlapped: Vec<_> = requests
+        let handed: Vec<_> = requests
             .iter()
             .map(|p| {
-                matches!(p.request, IoRequest::CallService { key: Some(_), .. })
-                    .then(|| scope.spawn(move || answer(&p.request)))
+                if matches!(p.request, IoRequest::CallService { key: Some(_), .. }) {
+                    return Err(scope.spawn(move || answer(&p.request)));
+                }
+                let started = orbital_core_base::time_util::instant_now();
+                let answered = answer(&p.request);
+                tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, request = ?std::mem::discriminant(&p.request), ms = started.elapsed().as_millis() as u64, deferred = matches!(answered, IoAnswer::ServiceDeferred), "host ask answered");
+                Ok(answered)
             })
             .collect();
         requests
             .iter()
-            .zip(overlapped)
-            .map(|(p, handle)| IoReply {
+            .zip(handed)
+            .map(|(p, handed)| IoReply {
                 id: p.id,
-                answer: match handle {
-                    Some(handle) => {
-                        handle.join().unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string())))
-                    }
-                    None => {
-                        let started = orbital_core_base::time_util::instant_now();
-                        let answered = answer(&p.request);
-                        tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, request = ?std::mem::discriminant(&p.request), ms = started.elapsed().as_millis() as u64, deferred = matches!(answered, IoAnswer::ServiceDeferred), "host ask answered");
-                        answered
-                    }
-                },
+                answer: handed.unwrap_or_else(|handle| {
+                    handle.join().unwrap_or_else(|_| IoAnswer::Service(Err("the call-service answerer panicked".to_string())))
+                }),
             })
             .collect()
     })
@@ -235,8 +255,19 @@ pub(super) fn drive_with(
         match progress {
             Progress::Done(outcomes) => return Ok(outcomes),
             Progress::Await { continuation, requests } => {
+                // Resuming a run still parked on kernel work would only spin, and a turn may not wait for it.
+                if requests.is_empty() && crate::kernel::scheduler::here::in_turn() && !crate::kernel::RuntimeKernel::parked_reply_ready(&continuation) {
+                    return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn and parked on a reply")));
+                }
                 let by = spare.take().unwrap_or_else(|| kernel.turn(Arc::clone(&kernel.answer_context)));
-                let replies = served(&by, &continuation, &requests, &mut serve);
+                let os = crate::kernel::process_drive::OsReads::AnswererReads;
+                let (answering, registered) = asking(&by, &continuation);
+                let replies = if requests.iter().any(|p| p.request.is_started_as_later(os)) {
+                    served_and_started(kernel, &by, &continuation, &answering, ask_runs(requests, os), &mut serve)
+                } else {
+                    served(&by, &continuation, &answering, &requests, &mut serve)
+                };
+                drop(registered);
                 match continuation.host_hold.as_ref().and_then(|hold| hold.answering_of(continuation.dispatch_id())) {
                     Some(held) => {
                         let by = by.answering(&held);
@@ -252,23 +283,67 @@ pub(super) fn drive_with(
     }
 }
 
+/// The replies to `runs`, started in order: an answered run through `serve`, each later ask started and waited for only
+/// once every run has been handed out.
+fn served_and_started(
+    kernel: &crate::kernel::RuntimeKernel,
+    by: &crate::kernel::Turn<'_>,
+    continuation: &DispatchContinuation,
+    answering: &crate::kernel::Answering,
+    runs: Vec<AskRun>,
+    serve: &mut impl FnMut(&crate::kernel::Answering, &[PendingRequest]) -> Vec<IoReply>,
+) -> Vec<IoReply> {
+    let steps: Vec<(bool, &[PendingRequest])> = runs
+        .iter()
+        .flat_map(|run| match run {
+            AskRun::Answered(run) => vec![(false, run.as_slice())],
+            AskRun::Later(run) => run.chunks(1).map(|one| (true, one)).collect(),
+        })
+        .collect();
+    let serve = std::cell::RefCell::new(serve);
+    let landed = super::GuestWorkOnce::start_and_serve(
+        kernel,
+        &steps,
+        |&(later, asks), done: Box<dyn FnOnce(Result<Vec<IoReply>, IoAnswer>) + Send>| match asks {
+            [pending] if later => {
+                let id = pending.id;
+                pending.request.start_guest_work(answering, Box::new(move |answer| done(Ok(vec![IoReply { id, answer }]))));
+            }
+            _ => done(Ok(served(by, continuation, answering, asks, &mut **serve.borrow_mut()))),
+        },
+        |diverged| {
+            Err(IoAnswer::Substrate(Err(diverged.map_or_else(super::GuestWorkOnce::unanswered, |e| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, e.to_string())))))
+        },
+    );
+    steps
+        .iter()
+        .zip(landed)
+        .flat_map(|(&(_, asks), answered)| answered.unwrap_or_else(|failed| asks.iter().map(|p| IoReply { id: p.id, answer: failed.clone() }).collect()))
+        .collect()
+}
+
+/// The answer one parked step's asks are made under, registered with the asking process while the guard lives.
+fn asking(by: &crate::kernel::Turn<'_>, continuation: &DispatchContinuation) -> (crate::kernel::Answering, Option<crate::kernel::owners::HostAnswering>) {
+    let held = continuation.host_hold.as_ref().and_then(|hold| hold.ask());
+    let ask = held.unwrap_or_else(crate::kernel::AskId::mint);
+    let registered = if held.is_some() { None } else { by.answering_host(ask) };
+    (crate::kernel::Answering::of(ask, continuation.dispatch_id(), by.own_mailbox().map(|mailbox| mailbox.pool), false), registered)
+}
+
 /// The host's replies to one parked step's `requests`, answered with no turn budget armed: what a host's answer runs
 /// is not the yielded cascade's work.
 fn served(
     by: &crate::kernel::Turn<'_>,
     continuation: &DispatchContinuation,
+    answering: &crate::kernel::Answering,
     requests: &[PendingRequest],
     serve: &mut impl FnMut(&crate::kernel::Answering, &[PendingRequest]) -> Vec<IoReply>,
 ) -> Vec<IoReply> {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     by.schedule_point("asks-out");
-    let held = continuation.host_hold.as_ref().and_then(|hold| hold.ask());
-    let ask = held.unwrap_or_else(crate::kernel::AskId::mint);
-    let _answering = if held.is_some() { None } else { by.answering_host(ask) };
     let _off = crate::kernel::scheduler::host_answer_scope();
     let _unwound = by.answer_unwound(continuation.dispatch_id());
-    let answering = crate::kernel::Answering::of(ask, continuation.dispatch_id(), by.own_mailbox().map(|mailbox| mailbox.pool), false);
-    serve(&answering, requests)
+    serve(answering, requests)
 }
 
 /// What one scheduler turn of a cascade came to (P5-1b).
@@ -326,7 +401,7 @@ fn turn_loop(
                 if requests.is_empty() && crate::kernel::scheduler::turn_yielded() {
                     return Asking::Turn(Turn::Yielded(continuation));
                 }
-                let later = cfg!(all(feature = "std", not(target_arch = "wasm32"))) && requests.iter().any(|p| p.request.later_guest_work().is_some());
+                let later = requests.iter().any(|p| p.request.is_started_as_later(crate::kernel::process_drive::OsReads::ScopeStarts));
                 let replies = match answer {
                     Some(_) if later => return Asking::Asked(continuation, requests),
                     Some(answer) => {
@@ -334,7 +409,8 @@ fn turn_loop(
                         let mut serve = |ask: &crate::kernel::Answering, requests: &[PendingRequest]| answer_batch(requests, &|request: &IoRequest| answer(ask, request));
                         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
                         let mut serve = |ask: &crate::kernel::Answering, requests: &[PendingRequest]| -> Vec<IoReply> { requests.iter().map(|p| IoReply { id: p.id, answer: answer(ask, &p.request) }).collect() };
-                        served(message, &continuation, &requests, &mut serve)
+                        let (answering, _registered) = asking(message, &continuation);
+                        served(message, &continuation, &answering, &requests, &mut serve)
                     }
                     None if requests.is_empty() => Vec::new(),
                     None => return Asking::Asked(continuation, requests),
@@ -715,6 +791,27 @@ mod answer_now_tests {
             other => panic!("a misfit row was not refused: {other:?}"),
         };
         assert_eq!(found_through_answer_now(&kernel, misfit), Err(resumed));
+    }
+
+    fn folded(replies: Vec<IoReply>) -> String {
+        let pending: Vec<PendingRequest> = ["a", "b", "c"].iter().zip(1..).map(|(id, n)| PendingRequest { id: RequestId::from_raw(n), request: read(id) }).collect();
+        format!("{:?}", accept_replies(&pending, replies, &|_, answer| answer).unwrap())
+    }
+
+    fn replies_in(order: [(u64, &str); 3]) -> Vec<IoReply> {
+        order.into_iter().map(|(n, id)| IoReply { id: RequestId::from_raw(n), answer: IoAnswer::Row(Ok(row(id))) }).collect()
+    }
+
+    #[test]
+    fn answers_fold_in_ask_order_whatever_order_they_land() {
+        let in_order = folded(replies_in([(1, "a"), (2, "b"), (3, "c")]));
+        assert_eq!(folded(replies_in([(3, "c"), (1, "a"), (2, "b")])), in_order);
+    }
+
+    #[test]
+    fn control_an_answer_folds_under_the_ask_it_names() {
+        let in_order = folded(replies_in([(1, "a"), (2, "b"), (3, "c")]));
+        assert_ne!(folded(replies_in([(1, "b"), (2, "a"), (3, "c")])), in_order);
     }
 
     #[test]

@@ -1,13 +1,13 @@
 //! EXEC-CONC-9a, EXEC-CONC-7, EXEC-STORE-4: the one reply slot of every "ask and wait for one answer" inside the kernel.
 //! It ends exactly once, with the answer or with the named reason there is none ([`Down`]); the first fill stands. The
-//! callee holds a [`Callee`], whose drop without an answer fills the reason; the callers read the slot, wait on it in
-//! place, or register a wake and park.
+//! callee holds a [`Callee`], whose drop without an answer fills the reason; the callers read the slot or register a wake
+//! and park. The waits are the scheduler's (`scheduler/host_wait.rs`).
 
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::RuntimeKernel;
-use orbital_core_base::sync::{Condvar, Mutex};
+use super::scheduler::host_wait::Bell;
+use orbital_core_base::sync::Mutex;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -15,7 +15,6 @@ use std::sync::Arc;
 pub(crate) type Wake = Box<dyn FnOnce() + Send>;
 
 /// Why a call has no answer.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Down {
     /// The callee's step panicked or its work failed.
@@ -146,22 +145,21 @@ impl<T> OpenCalls<T> {
     }
 }
 
-struct State<T> {
+pub(crate) struct State<T> {
     reply: Option<Result<T, Down>>,
     /// The reply has landed; it stays set after a caller has taken it.
     filled: bool,
-    /// A watcher asked the waiter to look again ([`CallSlot::poke`]); cleared when a wait returns for it.
-    poked: bool,
     wakes: Vec<Wake>,
 }
 
-/// What ended one [`CallSlot::wait_landed_or_poked_before`].
-#[cfg(feature = "std")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Woke {
-    Landed,
-    Poked,
-    TimedOut,
+impl<T> State<T> {
+    pub(crate) fn landed(&self) -> bool {
+        self.filled
+    }
+
+    pub(crate) fn take_reply(&mut self) -> Option<Result<T, Down>> {
+        self.reply.take()
+    }
 }
 
 /// A thing the host's bell tells to look again when it rings.
@@ -170,18 +168,11 @@ pub(crate) trait Poke {
     fn poke(&self);
 }
 
-#[cfg(feature = "std")]
-impl<T> Poke for CallSlot<T> {
-    fn poke(&self) {
-        CallSlot::poke(self);
-    }
-}
-
 /// Where one call's answer lands, whatever the call is: a unit another owner steps, a store driver's work, a guest's
 /// emit. A caller parked on it is woken by its wake (P5-4); more than one caller may wait on one slot.
 pub(crate) struct CallSlot<T> {
     state: Mutex<State<T>>,
-    ready: Condvar,
+    ready: Bell,
     /// What the call is, for the tables that list parked calls.
     what: String,
     landing: Option<Landing>,
@@ -197,7 +188,7 @@ impl<T> Default for CallSlot<T> {
 
 impl<T> CallSlot<T> {
     pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
-        CallSlot { state: Mutex::new(State { reply: None, filled: false, poked: false, wakes: Vec::new() }), ready: Condvar::new(), what, landing, token: None }
+        CallSlot { state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None }
     }
 
     /// This slot as the call a host answers the callee's asks of under `token`.
@@ -235,6 +226,11 @@ impl<T> CallSlot<T> {
         }
     }
 
+    /// The lock and the bell a fill rings: only the scheduler can sleep on the bell (EXEC-CONC-9a).
+    pub(crate) fn watched(&self) -> (&Mutex<State<T>>, &Bell) {
+        (&self.state, &self.ready)
+    }
+
     /// Whether the reply has landed.
     pub(crate) fn ready(&self) -> bool {
         self.state.lock().filled
@@ -256,86 +252,9 @@ impl<T> CallSlot<T> {
         }
     }
 
-    /// Wait in place until the reply has landed, leaving it in the slot: for callers that read it with [`Self::reply`].
-    pub(crate) fn wait_landed(&self) {
-        let mut state = self.state.lock();
-        while !state.filled {
-            self.ready.wait(&mut state);
-        }
-    }
-
-    /// Ask the thread waiting in [`Self::wait_landed_or_poked_before`] to look again, without filling the slot.
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    pub(crate) fn poke(&self) {
-        let mut state = self.state.lock();
-        state.poked = true;
-        self.ready.notify_all();
-    }
-
-    /// Wait for the reply until `deadline` (then end the call with [`Down::Timeout`]), returning [`Woke::Poked`] (the poke cleared) when [`Self::poke`] came first.
-    #[cfg(feature = "std")]
-    pub(crate) fn wait_landed_or_poked_before(&self, deadline: Option<orbital_core_base::time_util::Instant>) -> Woke {
-        {
-            let mut state = self.state.lock();
-            while !state.filled && !state.poked {
-                match deadline {
-                    None => self.ready.wait(&mut state),
-                    Some(deadline) => {
-                        let now = orbital_core_base::time_util::instant_now();
-                        if now >= deadline {
-                            break;
-                        }
-                        self.ready.wait_for(&mut state, deadline - now);
-                    }
-                }
-            }
-            if state.filled {
-                return Woke::Landed;
-            }
-            if state.poked {
-                state.poked = false;
-                return Woke::Poked;
-            }
-        }
-        self.fill(Err(Down::Timeout));
-        Woke::TimedOut
-    }
-
     /// Take the reply once it has landed, never waiting: for a caller woken by [`Self::when_ready`].
     pub(crate) fn take(&self) -> Option<Result<T, Down>> {
         self.state.lock().reply.take()
-    }
-
-    /// Wait in place for the reply and take it: for the one caller that owns the answer.
-    pub(crate) fn wait(&self) -> Result<T, Down> {
-        let mut state = self.state.lock();
-        loop {
-            if let Some(reply) = state.reply.take() {
-                return reply;
-            }
-            self.ready.wait(&mut state);
-        }
-    }
-
-    /// As [`Self::wait`], ending the call with [`Down::Timeout`] once `timeout` has passed with no reply.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn wait_for(&self, timeout: std::time::Duration) -> Result<T, Down> {
-        let deadline = orbital_core_base::time_util::instant_now() + timeout;
-        {
-            let mut state = self.state.lock();
-                loop {
-                if let Some(reply) = state.reply.take() {
-                    return reply;
-                }
-                let now = orbital_core_base::time_util::instant_now();
-                if now >= deadline {
-                    break;
-                }
-                    self.ready.wait_for(&mut state, deadline - now);
-            }
-        }
-        self.fill(Err(Down::Timeout));
-        self.state.lock().reply.take().unwrap_or(Err(Down::Timeout))
     }
 }
 
@@ -425,41 +344,5 @@ mod tests {
         calls.end_all(&Down::ReRegistered("again".to_string()));
         assert_eq!(open.reply(), Some(Err(Down::ReRegistered("again".to_string()))));
         assert_eq!(answered.reply(), Some(Ok(3)));
-    }
-
-    #[test]
-    fn a_poke_wakes_a_waiter_without_filling_and_a_fill_still_lands() {
-        let slot: Arc<CallSlot<u32>> = Arc::default();
-        let waiter = {
-            let slot = Arc::clone(&slot);
-            std::thread::spawn(move || {
-                let first = slot.wait_landed_or_poked_before(None);
-                let second = slot.wait_landed_or_poked_before(None);
-                (first, second)
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        slot.poke();
-        while slot.state.lock().poked {
-            std::thread::yield_now();
-        }
-        assert!(!slot.ready());
-        slot.fill(Ok(4));
-        assert_eq!(waiter.join().unwrap(), (Woke::Poked, Woke::Landed));
-        assert_eq!(slot.reply(), Some(Ok(4)));
-
-        let idle: CallSlot<u32> = CallSlot::default();
-        let deadline = orbital_core_base::time_util::instant_now() + std::time::Duration::from_millis(5);
-        assert_eq!(idle.wait_landed_or_poked_before(Some(deadline)), Woke::TimedOut);
-        assert_eq!(idle.reply(), Some(Err(Down::Timeout)));
-    }
-
-    #[test]
-    fn a_wait_that_runs_out_ends_the_call_with_the_timeout() {
-        let slot: CallSlot<u32> = CallSlot::default();
-        assert_eq!(slot.wait_for(std::time::Duration::from_millis(5)), Err(Down::Timeout));
-        slot.fill(Ok(1));
-        assert!(slot.ready());
-        assert_eq!(slot.reply(), None, "a taken reply stays taken, and a late fill does not replace the timeout");
     }
 }

@@ -144,7 +144,7 @@ fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, 
     let told = std::sync::Mutex::new(told);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &crate::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(move |_: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
             let _ = told.lock().unwrap().send(result.map(|_| ()).map_err(|e| e.to_string()));
         }),
@@ -309,7 +309,7 @@ fn run_deadline(in_completion: bool, ask_key: &str) -> Fired {
     let told = std::sync::Mutex::new(told);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &crate::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(move |_: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
             let _ = told.lock().unwrap().send(result.map(|_| ()).map_err(|e| e.to_string()));
         }),
@@ -417,7 +417,7 @@ fn run_reply(held: bool, viewer: &str) -> String {
     let told = std::sync::Mutex::new(told);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &crate::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(move |_: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
             let _ = told.lock().unwrap().send(result.map(|_| ()).map_err(|e| e.to_string()));
         }),
@@ -498,7 +498,7 @@ fn run_busy(first: &str, second: &str) -> String {
     );
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &crate::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
     ));
     handles.completions.set_sink(sink.clone());
@@ -597,7 +597,7 @@ fn run_chained(away: Away, viewer: &str) -> Chained {
     let checking = kernel.clone();
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &crate::resumable::IoRequest| {
+        crate::os_host::completion::answers(move |ask: &_, request: &crate::resumable::IoRequest| {
             if matches!(request, crate::resumable::IoRequest::Substrate { .. })
                 && asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
                 && away == Away::StreamDropsMidway

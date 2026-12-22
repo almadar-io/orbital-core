@@ -1,6 +1,7 @@
 //! One step's exchanges: the asks it made, the answers it got, and its ledger.
 
 use super::*;
+use crate::kernel::frame_table::SlotKey;
 
 /// One request the in-flight step made and the answer it got.
 #[derive(Debug, Clone)]
@@ -36,7 +37,7 @@ pub(crate) struct Reads(Option<Arc<ReadCache>>);
 impl Reads {
     pub(super) fn lookup(&self, entity_type: &str, id: &str) -> Option<Option<Arc<Value>>> {
         let cache = self.0.as_ref().filter(|cache| !cache.is_empty())?;
-        cache.get(&(entity_type.to_string(), id.to_string())).cloned()
+        cache.get(&(entity_type, id) as &dyn SlotKey).cloned()
     }
 
     pub(super) fn remember(&mut self, entity_type: &str, id: &str, row: Option<Arc<Value>>) {

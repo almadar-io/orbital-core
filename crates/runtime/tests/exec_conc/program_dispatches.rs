@@ -8,6 +8,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
@@ -51,7 +52,7 @@ fn served() -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
+    let answer: Arc<dyn CompletionAnswerer> = native;
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         answer,
@@ -103,9 +104,16 @@ fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
 fn a_host_threads_program_dispatch_reaching_a_keyed_row_is_a_program_message_whose_crossing_is_a_call() {
     let (kernel, _sink, _handles) = served();
     let _ = kernel.start_owners();
+    let schedule = Schedule::new();
+    schedule.run_free();
+    kernel.follow_schedule(schedule.clone(), "program");
     let (sent_first, first) = touch_from_a_host(&kernel, "h1");
     let (sent_second, second) = touch_from_a_host(&kernel, "h1");
     assert!(sent_first && sent_second, "a host's thread's program dispatch was answered back to run in place");
+    let passed = schedule.passed();
+    assert_eq!(passed.iter().filter(|point| *point == "program:message:dispatch").count(), 2, "each host dispatch is one program message: {passed:?}");
+    assert!(passed.iter().filter(|point| point.ends_with(":message:call:Line:TOUCH")).count() >= 2, "the crossing into the row was not a call: {passed:?}");
+    assert!(!passed.iter().any(|point| point.contains(":message:deliver:Line:")), "the crossing was sent, not called: {passed:?}");
     assert_eq!(line_state(&kernel, "h1"), "again");
     assert_eq!(vec![steps(&first), steps(&second)], unserved(&["h1", "h1"]), "the program's messages differ from the same dispatches in place");
 }

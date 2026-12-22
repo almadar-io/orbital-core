@@ -3,7 +3,7 @@
 //! mailbox and the opener's turn waits on the reply, compensated; a guest that calls back into its opener runs where it
 //! is, counted, since the opener's turn would wait holding what the call back needs.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use orbital_core_runtime::kernel::{GuestTicks, TurnSteps};
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -11,10 +11,14 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::guest_hosting::{GuestHost, GuestHosting, GuestIntegrations, IsolatedFrame};
 use orbital_core_runtime::kernel::schedule::Schedule;
-use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch};
+use orbital_core_runtime::client::bridge::HostTopology;
+use orbital_core_runtime::embed::EmbeddedKernel;
+use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::effects::response::EventRequest;
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
-use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoRequest, Progress};
+use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, CallSite, DispatchError, DispatchOutcomes, IoRequest, Progress};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -54,7 +58,7 @@ fn served(program: OrbitalSchema) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSi
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
+    let answer: Arc<dyn CompletionAnswerer> = native;
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         answer,
@@ -82,9 +86,9 @@ fn touch_from_an_openers_turn(opener: &Arc<RuntimeKernel>, guest: &Arc<RuntimeKe
         Ok(Progress::Done(Vec::new()))
     });
     let reply = opener.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, start)).unwrap_or_else(|_| panic!("the opener's dispatch was not sent to its mailbox"));
-    reply.wait().expect("the opener's turn ended");
+    bounded("the opener's turn", move || reply.wait().map(|_| ()).map_err(|e| e.to_string())).expect("the opener's turn ended");
     match rx.recv_timeout(BOUND).expect("the opener's turn handed the guest its dispatch") {
-        Some(reply) => FromOpener::Sent(reply.wait().map_err(|e| e.to_string())),
+        Some(reply) => FromOpener::Sent(bounded("the guest's reply", move || reply.wait().map_err(|e| e.to_string()))),
         None => FromOpener::RunHere,
     }
 }
@@ -106,6 +110,9 @@ fn unserved(keys: &[&str]) -> Vec<Vec<(String, String, String)>> {
 fn a_guest_dispatch_from_its_openers_owner_turn_is_a_message_to_the_guests_mailbox() {
     let (opener, _opener_sink, _opener_handles) = served(guest_program());
     let (guest, _sink, _handles) = served(guest_program());
+    let schedule = Schedule::new();
+    schedule.run_free();
+    guest.follow_schedule(schedule.clone(), "guest");
     let ran: Vec<Vec<(String, String, String)>> = ["o1", "o1"]
         .iter()
         .map(|key| match touch_from_an_openers_turn(&opener, &guest, key, false) {
@@ -113,6 +120,8 @@ fn a_guest_dispatch_from_its_openers_owner_turn_is_a_message_to_the_guests_mailb
             FromOpener::RunHere => panic!("a guest's dispatch from its opener's turn was answered back to run in place"),
         })
         .collect();
+    let messages = schedule.passed().iter().filter(|point| *point == "guest:message:dispatch").count();
+    assert_eq!(messages, 2, "each dispatch ran as a message of the guest's mailbox: {:?}", schedule.passed());
     assert_eq!(guest.program_turn().get_state("Line", Some("o1")).map(|s| s.current_state).unwrap_or_default(), "again");
     assert_eq!(ran, unserved(&["o1", "o1"]), "the guest's messages differ from the same dispatches in place");
 }
@@ -155,7 +164,8 @@ fn stepping_opener_of(program: OrbitalSchema, hosting: Option<Arc<dyn GuestHosti
                     { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] },
                     { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["kernel/submit", "@entity.guest", [{ "commit": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": {} } }], { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.got", "@payload.value"]] },
-                    { "from": "idle", "to": "idle", "event": "TELL", "effects": [["set", "@entity.told", ["program/dispatch", "Sender.SEND_TOUCH", { "key": "k" }, { "guest": "@entity.guest" }]]] }] } }] }]
+                    { "from": "idle", "to": "idle", "event": "TELL", "effects": [["program/dispatch", "Sender.SEND_TOUCH", { "key": "k" }, { "guest": "@entity.guest" }, { "emit": { "success": "TOLD", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "TOLD", "effects": [["set", "@entity.told", "@payload.value"]] }] } }] }]
     }))
     .unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
@@ -199,7 +209,9 @@ fn an_isolated_step_waits_behind_a_message_of_the_stepped_process_that_is_queued
         let next = parked[0].clone();
         let before = schedule.passed().iter().filter(|p| **p == next).count();
         schedule.allow(&next);
+        let stuck = std::time::Instant::now() + BOUND;
         while schedule.passed().iter().filter(|p| **p == next).count() <= before {
+            assert!(std::time::Instant::now() < stuck, "the allowed point never passed: {next}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -215,8 +227,8 @@ fn an_isolated_step_waits_behind_a_message_of_the_stepped_process_that_is_queued
     }
     let waited = !stepped.is_finished();
     schedule.run_free();
-    held.join().unwrap().expect("the message in hand ended");
-    stepped.join().unwrap().expect("the step ended");
+    bounded("the message in hand", move || held.join()).unwrap().expect("the message in hand ended");
+    bounded("the step", move || stepped.join()).unwrap().expect("the step ended");
     assert!(waited, "the isolated step ran while an earlier message of its process was held");
     assert_eq!(fired(&opener), json!(true));
 }
@@ -261,7 +273,9 @@ fn two_isolated_steps_on_one_kernel_never_overlap() {
         let next = parked[0].clone();
         let before = schedule.passed().iter().filter(|p| **p == next).count();
         schedule.allow(&next);
+        let stuck = std::time::Instant::now() + BOUND;
         while schedule.passed().iter().filter(|p| **p == next).count() <= before {
+            assert!(std::time::Instant::now() < stuck, "the allowed point never passed: {next}");
             std::thread::yield_now();
         }
     }
@@ -279,9 +293,9 @@ fn two_isolated_steps_on_one_kernel_never_overlap() {
     }
     let overlapped = steps.iter().any(std::thread::JoinHandle::is_finished);
     schedule.run_free();
-    held.join().unwrap().expect("the message in hand ended");
+    bounded("the message in hand", move || held.join()).unwrap().expect("the message in hand ended");
     for step in steps {
-        step.join().unwrap().expect("the step ended");
+        bounded("the step", move || step.join()).unwrap().expect("the step ended");
     }
     assert!(!overlapped, "an isolated step ran while an earlier message of its process was held");
     assert_eq!(fired(&opener), json!(true));
@@ -307,6 +321,10 @@ fn walking_program() -> OrbitalSchema {
 
 /// A guest host on an owner-served kernel whose isolated steps are messages of the guest's mailbox, as the shell's are; it
 /// records the states each step went between.
+fn no_leg() -> orbital_core_runtime::effects::executor::SubstrateFailure {
+    orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")
+}
+
 struct SteppingHost {
     kernel: Arc<RuntimeKernel>,
     ran: Arc<std::sync::Mutex<Vec<(String, String)>>>,
@@ -321,8 +339,8 @@ impl GuestHost for SteppingHost {
     fn environment_of(&self, _: &str) -> Option<String> {
         None
     }
-    fn credential_of(&self, _: &str) -> Option<String> {
-        None
+    fn credential_of(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     fn deferred_denials(&self) -> Vec<(String, u64)> {
         Vec::new()
@@ -330,19 +348,29 @@ impl GuestHost for SteppingHost {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
         self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
-    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
-        Ok(Default::default())
+    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        done(Ok(Default::default()))
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
-        Ok(Default::default())
+    fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
+        (ask.done)(Ok(Default::default()))
     }
-    fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
-        Ok(Value::Null)
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Ok(Value::Null))
+    }
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
+        done(Err("this guest's host opens no .lolo leg".to_string()))
     }
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
     }
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, _leg: Option<&str>, _held: Option<&str>, frame: Option<IsolatedFrame>) -> Result<DispatchOutcomes, String> {
+    fn step(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStep<'_>) -> Result<DispatchOutcomes, String> {
+        let orbital_core_runtime::kernel::guest_hosting::GuestStep { trait_name, row, event, payload, tick, frame, .. } = ask;
         let (trait_name, row, event, tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: DispatchStart = Box::new(move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame));
         self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -351,7 +379,8 @@ impl GuestHost for SteppingHost {
         self.ran.lock().unwrap().extend(outcomes.iter().map(|(_, r)| (r.previous_state.to_string(), r.new_state.to_string())));
         Ok(outcomes)
     }
-    fn step_later(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, frame: Option<IsolatedFrame>, done: orbital_core_runtime::kernel::guest_hosting::StepDone) {
+    fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
+        let orbital_core_runtime::kernel::guest_hosting::GuestStepLater { trait_name, row, event, payload, tick, frame, done } = ask;
         let (trait_name, row, event, tick) = (trait_name.to_string(), row.map(str::to_string), event.to_string(), tick.map(str::to_string));
         let start: DispatchStart = Box::new(move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame));
         let ran = Arc::clone(&self.ran);
@@ -399,7 +428,9 @@ fn a_hosted_guests_dry_steps_frame_and_restore_inside_their_own_messages() {
         let next = parked[0].clone();
         let passed = schedule.passed().iter().filter(|p| **p == next).count();
         schedule.allow(&next);
+        let stuck = std::time::Instant::now() + BOUND;
         while schedule.passed().iter().filter(|p| **p == next).count() <= passed {
+            assert!(std::time::Instant::now() < stuck, "the allowed point never passed: {next}");
             std::thread::yield_now();
         }
     }
@@ -418,9 +449,9 @@ fn a_hosted_guests_dry_steps_frame_and_restore_inside_their_own_messages() {
     let second = step_from("idle");
     let framed_early = held_state(&guest);
     schedule.run_free();
-    held.join().unwrap().expect("the message in hand ended");
-    first.join().unwrap().expect("the first step ended");
-    second.join().unwrap().expect("the second step ended");
+    bounded("the message in hand", move || held.join()).unwrap().expect("the message in hand ended");
+    bounded("the first step", move || first.join()).unwrap().expect("the first step ended");
+    bounded("the second step", move || second.join()).unwrap().expect("the second step ended");
     assert_eq!(framed_early, before, "the asking thread set the step up in the guest before the step's message ran");
     let mut ran = host.ran.lock().unwrap().clone();
     ran.sort();
@@ -443,7 +474,10 @@ fn an_unkeyed_hosted_guest_dispatch_from_a_parking_turn_blocks_no_scheduler_thre
     let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(host))));
     let _ = opener.start_owners();
     let before = blocked_in_place(&opener);
-    opener.program_turn().dispatch("Opener", None, "TELL", Value::Null).expect("the opener's dispatch into its guest ended");
+    let parked = parks_on_host_asks(&opener);
+    let asking = Arc::clone(&opener);
+    bounded("TELL", move || asking.program_turn().dispatch("Opener", None, "TELL", Value::Null).map(|_| ()).map_err(|e| e.to_string())).expect("the opener's dispatch into its guest ended");
+    assert!(parks_on_host_asks(&opener) > parked, "the opener's turn did not park on the guest dispatch");
     let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
     assert!(!entity["told"].is_null(), "the guest's answer never reached the opener: {entity}");
     assert_eq!(blocked_in_place(&opener), before, "a scheduler thread waited in place on the guest's reply");
@@ -458,17 +492,21 @@ fn g_orbital_core_366_a_hosted_guests_step_from_a_parking_turn_answers_later_and
     let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
     let _ = opener.start_owners();
     let request = from_json_value(&json!({ "request": { "trait": "Walker", "from": "idle", "event": "WALK", "entity": {} } })).unwrap();
-    opener.program_turn().dispatch("Opener", None, "STEP", request).expect("the opener's step of its guest ended");
+    let parked = parks_on_host_asks(&opener);
+    let asking = Arc::clone(&opener);
+    bounded("STEP", move || asking.program_turn().dispatch("Opener", None, "STEP", request).map(|_| ()).map_err(|e| e.to_string())).expect("the opener's step of its guest ended");
+    assert!(parks_on_host_asks(&opener) > parked, "the opener's turn did not park on the step");
     assert_eq!(fired(&opener), serde_json::json!(true), "the step answered");
     assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread ran the guest's step with the blocking form");
 }
 
-/// A split guest's host whose events requests answer only when the test lets them; `request`, the blocking form, records
-/// that it ran.
+/// A split guest's host whose events requests and dispatches answer only when the test lets them.
 struct LaterHost {
     kernel: Arc<RuntimeKernel>,
     held: std::sync::Mutex<Option<orbital_core_runtime::kernel::guest_hosting::GuestLegDone>>,
-    blocked: std::sync::atomic::AtomicBool,
+    dispatched: std::sync::Mutex<Option<orbital_core_runtime::kernel::guest_hosting::DispatchDone>>,
+    passes: std::sync::atomic::AtomicUsize,
+    items: std::sync::Mutex<Vec<Value>>,
 }
 
 impl GuestHost for LaterHost {
@@ -478,8 +516,8 @@ impl GuestHost for LaterHost {
     fn environment_of(&self, _: &str) -> Option<String> {
         None
     }
-    fn credential_of(&self, _: &str) -> Option<String> {
-        None
+    fn credential_of(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     fn deferred_denials(&self) -> Vec<(String, u64)> {
         Vec::new()
@@ -487,21 +525,33 @@ impl GuestHost for LaterHost {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
         self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
-    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
-        Ok(Default::default())
+    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        done(Ok(Default::default()))
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
-        Ok(Default::default())
-    }
-    fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
-        self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(Value::Null)
+    fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
+        *self.dispatched.lock().unwrap() = Some(ask.done);
     }
     fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         *self.held.lock().unwrap() = Some(done);
     }
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
+        done(Err("this guest's host opens no .lolo leg".to_string()))
+    }
+    fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
+        (ask.done)(Err("this guest's host runs no single step".to_string()))
+    }
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
+        self.passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Default::default())
+    }
+    fn take_host_dispatches(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.items.lock().unwrap())
     }
 }
 
@@ -524,7 +574,7 @@ fn parks_on_host_asks(kernel: &RuntimeKernel) -> u64 {
 #[test]
 fn g_orbital_core_366_a_parked_turns_guest_leg_answers_later_and_no_thread_waits_on_it() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(LaterHost { kernel, held: Default::default(), blocked: Default::default() });
+    let host = Arc::new(LaterHost { kernel, held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
     let opener: OrbitalSchema = from_json_value(&json!({
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
@@ -566,17 +616,42 @@ fn g_orbital_core_366_a_parked_turns_guest_leg_answers_later_and_no_thread_waits
     };
     assert!(!asking.is_finished(), "the opener's dispatch ended before the guest answered");
     done(Ok(from_json_value(&json!({ "answered": "later" })).unwrap()));
-    asking.join().unwrap().expect("the opener's dispatch ended");
+    bounded("the answered leg", move || asking.join()).unwrap().expect("the opener's dispatch ended");
     assert_eq!(entity(&opener_kernel)["leg"]["answered"], "later", "the turn resumed with the guest's answer: {}", entity(&opener_kernel));
     assert!(parks_on_host_asks(&opener_kernel) > parked, "the opener's turn parked on the leg as a host ask");
-    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread waited on the guest's dispatch with the blocking form");
 }
 
-/// A guest host whose mount lands only when the test lets it; `mount`, the blocking form, records that it ran.
+// P-097 (EXEC-CONC-9a): an opener's dispatch into its hosted guest ends when the host's later dispatch answers, not before.
+#[test]
+fn a_hosted_guests_dispatch_answers_when_its_host_lands_it() {
+    let (kernel, _sink, _handles) = served(walking_program());
+    let host = Arc::new(LaterHost { kernel, held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
+    let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(LaterHosting(Arc::clone(&host)))));
+    let _ = opener.start_owners();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let asking = Arc::clone(&opener);
+    std::thread::spawn(move || {
+        let _ = tx.send(asking.program_turn().dispatch("Opener", None, "TELL", Value::Null).map(|_| ()).map_err(|e| e.to_string()));
+    });
+    let deadline = std::time::Instant::now() + BOUND;
+    let done = loop {
+        if let Some(done) = host.dispatched.lock().unwrap().take() {
+            break done;
+        }
+        assert!(std::time::Instant::now() < deadline, "the dispatch never reached the guest's host");
+        std::thread::yield_now();
+    };
+    assert!(rx.try_recv().is_err(), "the opener's dispatch ended before the guest answered");
+    done(Ok(Default::default()));
+    rx.recv_timeout(BOUND).expect("the parked turn resumed").expect("the opener's dispatch ended");
+    let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
+    assert!(!entity["told"].is_null(), "the guest's answer never reached the opener: {entity}");
+}
+
+/// A guest host whose mount lands only when the test lets it.
 struct MountLaterHost {
     kernel: Arc<RuntimeKernel>,
     held: std::sync::Mutex<Option<orbital_core_runtime::kernel::guest_hosting::MountDone>>,
-    blocked: std::sync::atomic::AtomicBool,
 }
 
 impl GuestHost for MountLaterHost {
@@ -586,8 +661,8 @@ impl GuestHost for MountLaterHost {
     fn environment_of(&self, _: &str) -> Option<String> {
         None
     }
-    fn credential_of(&self, _: &str) -> Option<String> {
-        None
+    fn credential_of(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     fn deferred_denials(&self) -> Vec<(String, u64)> {
         Vec::new()
@@ -595,18 +670,26 @@ impl GuestHost for MountLaterHost {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
         self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
-    fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
-        self.blocked.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(Default::default())
-    }
     fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
         *self.held.lock().unwrap() = Some(done);
     }
-    fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
-        Ok(Default::default())
+    fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
+        (ask.done)(Ok(Default::default()))
     }
-    fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
-        Ok(Value::Null)
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Ok(Value::Null))
+    }
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
+        done(Err("this guest's host opens no .lolo leg".to_string()))
+    }
+    fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
+        (ask.done)(Err("this guest's host runs no single step".to_string()))
     }
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
@@ -626,7 +709,7 @@ impl GuestHosting for MountLaterHosting {
 #[test]
 fn g_orbital_core_366_a_hosted_guests_open_answers_when_its_mount_lands_and_no_thread_waits_on_it() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(MountLaterHost { kernel, held: Default::default(), blocked: Default::default() });
+    let host = Arc::new(MountLaterHost { kernel, held: Default::default() });
     let opener: OrbitalSchema = from_json_value(&json!({
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
@@ -664,9 +747,8 @@ fn g_orbital_core_366_a_hosted_guests_open_answers_when_its_mount_lands_and_no_t
     };
     assert!(!asking.is_finished(), "the open answered before its mount landed");
     done(Ok(Default::default()));
-    asking.join().unwrap().expect("the opener's dispatch ended");
+    bounded("the mounted open", move || asking.join()).unwrap().expect("the opener's dispatch ended");
     assert!(entity(&opener_kernel)["guest"].is_string(), "the open answered once its mount landed: {}", entity(&opener_kernel));
-    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "a thread mounted the guest with the blocking form");
 }
 
 // G-ORBITAL-CORE-371 (owner 2026-12-15, P-084): an unkeyed `program/dispatch` into a guest without a host of its own, made
@@ -692,6 +774,7 @@ fn g_orbital_core_371_an_unkeyed_guest_dispatch_from_an_openers_turn_is_a_messag
     opener.program_turn().dispatch("Opener", None, "OPEN", from_json_value(&json!({ "program": guest })).unwrap()).unwrap();
     let entity = |kernel: &RuntimeKernel| serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap();
     let handle = entity(&opener)["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {}", entity(&opener))).to_string();
+    let parked = parks_on_host_asks(&opener);
     let told = {
         let opener = Arc::clone(&opener);
         std::thread::spawn(move || {
@@ -705,6 +788,7 @@ fn g_orbital_core_371_an_unkeyed_guest_dispatch_from_an_openers_turn_is_a_messag
         std::thread::sleep(Duration::from_millis(2));
     }
     told.join().unwrap().expect("the opener's dispatch ended");
+    assert!(parks_on_host_asks(&opener) > parked, "the opener's turn did not park on a message to the guest");
     assert_eq!(entity(&opener)["told"], true, "the dispatch into the guest answered its success route: {}", entity(&opener));
     let guest = opener.guest_kernel(&handle).expect("the guest is open");
     assert_eq!(guest.program_turn().snapshot_trait("Walker", None).state.to_string(), "touched", "the guest's process ran the dispatch");
@@ -716,7 +800,7 @@ fn g_orbital_core_371_an_unkeyed_guest_dispatch_from_an_openers_turn_is_a_messag
 #[test]
 fn a_calling_thread_turn_parks_on_later_guest_work() {
     let (kernel, _sink, _handles) = served(walking_program());
-    let host = Arc::new(MountLaterHost { kernel, held: Default::default(), blocked: Default::default() });
+    let host = Arc::new(MountLaterHost { kernel, held: Default::default() });
     let opener: OrbitalSchema = from_json_value(&json!({
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
@@ -758,16 +842,538 @@ fn a_calling_thread_turn_parks_on_later_guest_work() {
     assert!(entity(&opener_kernel)["guest"].is_string(), "the turn resumed with the guest work's answer: {}", entity(&opener_kernel));
 }
 
-// Control: guest work that answers now (a commit into a hosted guest) is answered inside the calling-thread turn.
+// Control: a commit into a hosted guest is the guest's message, so the opener's turn parks on it (EXEC-CONC-9a) and the
+// host's blocking `step` is never used; the dispatch that asked still answers with the step's outcome.
 #[test]
 fn control_a_now_form_guest_work_is_answered_in_the_turn() {
     let (kernel, _sink, _handles) = served(walking_program());
     let host = Arc::new(SteppingHost { kernel, ran: Default::default(), blocked: Default::default() });
     let (opener, _guest) = stepping_opener_of(walking_program(), Some(Arc::new(SteppingHosting(Arc::clone(&host)))));
     let parked = parks_on_host_asks(&opener);
-    opener.program_turn().dispatch("Opener", None, "SUBMIT", Value::Null).expect("the opener's submit ended");
+    let asking = Arc::clone(&opener);
+    bounded("SUBMIT", move || asking.program_turn().dispatch("Opener", None, "SUBMIT", Value::Null).map(|_| ()).map_err(|e| e.to_string())).expect("the opener's submit ended");
     let entity = serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap();
     assert!(entity["got"]["failed"].is_null() && entity["got"]["answers"][0]["step"].is_object(), "the commit answered: {entity}");
     assert_eq!(*host.ran.lock().unwrap(), vec![("idle".to_string(), "touched".to_string())]);
-    assert_eq!(parks_on_host_asks(&opener), parked, "a now-form ask parked the turn");
+    assert!(parks_on_host_asks(&opener) > parked, "the commit waited on the guest in place");
+    assert!(!host.blocked.load(std::sync::atomic::Ordering::SeqCst), "the commit used the host's blocking step");
+}
+
+// P-097 B-iii/B-iv (EXEC-CONC-7, -9a): a guest with no host of its own is served by its opener's scheduler. Its work is
+// an ask the opener's turn parks on; nothing waits in place and it has no queue of its own.
+
+/// `result` of `run`, made on a thread of its own: a deadlock fails the test instead of hanging it.
+fn bounded<T: Send + 'static>(what: &str, run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run());
+    });
+    rx.recv_timeout(BOUND).unwrap_or_else(|why| panic!("{what} did not end: {why}"))
+}
+
+/// [`walking_program`] with a routed page `/home` and a frame-ticked `Ticker` on the boot page.
+fn acting_program() -> serde_json::Value {
+    let mut program = serde_json::to_value(walking_program()).unwrap();
+    let orbital = &mut program["orbitals"][0];
+    orbital["entity"]["fields"].as_array_mut().unwrap().push(json!({ "name": "n", "type": "number", "default": 0 }));
+    let traits = orbital["traits"].as_array_mut().unwrap();
+    traits.push(json!({ "name": "Ticker", "linkedEntity": "Job",
+        "ticks": [{ "name": "bump", "interval": "frame", "background": true, "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }));
+    traits.push(json!({ "name": "Shown", "linkedEntity": "Job",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }));
+    let pages = orbital["pages"].as_array_mut().unwrap();
+    pages[0]["traits"].as_array_mut().unwrap().push(json!({ "ref": "Ticker" }));
+    pages.push(json!({ "name": "Home", "path": "/home", "traits": [{ "ref": "Shown" }] }));
+    program
+}
+
+/// An opener that opens, tells, ticks, steps, ends a session of and reads the queues of the guest it keeps.
+fn acting_opener() -> OrbitalSchema {
+    let routes = |success: &str| json!({ "emit": { "success": success, "failure": "REFUSED" } });
+    let on = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }], "sched": [{ "target": "introspect", "kinds": ["read"] }] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    on("OPEN", json!([["program/open", "@payload.program", {}, routes("OPENED")]])),
+                    on("OPENED", json!([["set", "@entity.guest", "@payload.value.guest"]])),
+                    on("REFUSED", json!([["set", "@entity.refused", "@payload"]])),
+                    on("TELL", json!([["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest" }, routes("TOLD")]])),
+                    on("TOLD", json!([["set", "@entity.told", true]])),
+                    on("TICK", json!([["program/tick", { "guest": "@entity.guest", "emit": { "success": "TICKED", "failure": "REFUSED" } }]])),
+                    on("TICKED", json!([["set", "@entity.ran", "@payload.value.ran"]])),
+                    on("STEP", json!([["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]])),
+                    on("MOUNT", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "request": true, "mount": [], "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
+                    on("END", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "end": true, "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
+                    on("DONE", json!([["set", "@entity.done", true]])),
+                    on("QUEUES", json!([["set", "@entity.own", ["sched/queues"]], ["set", "@entity.theirs", ["sched/queues", { "guest": "@entity.guest" }]]])),
+                    on("OPEN_CLIENT", json!([["program/open", "@payload.program", { "role": "client", "mount": false }, routes("OPENED")]])),
+                    on("TELL_CLIENT", json!([["program/dispatch", "Walker.WALK", {}, { "guest": "@entity.guest", "emit": { "success": "CLIENT_TOLD", "failure": "REFUSED" } }]])),
+                    on("CLIENT_TOLD", json!([["set", "@entity.answer", "@payload.value"]])),
+                    on("NOOP", json!([]))
+                ] } }] }]
+    }))
+    .unwrap()
+}
+
+/// [`acting_opener`] on a kernel with no scheduler thread.
+fn calling_opener() -> Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(acting_opener()).unwrap();
+    kernel
+}
+
+fn opener_entity(opener: &RuntimeKernel) -> serde_json::Value {
+    serde_json::to_value(&opener.program_turn().snapshot_trait("Opener", None).entity).unwrap()
+}
+
+fn open_payload() -> Value {
+    from_json_value(&json!({ "program": acting_program() })).unwrap()
+}
+
+fn walker_request() -> Value {
+    from_json_value(&json!({ "request": { "trait": "Walker", "from": "idle", "event": "WALK", "entity": {} } })).unwrap()
+}
+
+/// `opener`'s `event`, dispatched on a thread of its own.
+fn act(opener: &Arc<RuntimeKernel>, event: &'static str, payload: Value) {
+    let kernel = Arc::clone(opener);
+    bounded(event, move || kernel.program_turn().dispatch("Opener", None, event, payload).map(|_| ()).map_err(|e| e.to_string()))
+        .unwrap_or_else(|why| panic!("{event}: {why}"));
+    let entity = opener_entity(opener);
+    assert!(entity["refused"].is_null(), "{event}: {entity}");
+}
+
+fn opened_guest(opener: &Arc<RuntimeKernel>) -> Arc<RuntimeKernel> {
+    act(opener, "OPEN", open_payload());
+    let entity = opener_entity(opener);
+    let handle = entity["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {entity}")).to_string();
+    opener.guest_kernel(&handle).expect("the guest is open")
+}
+
+fn walker_state(guest: &RuntimeKernel) -> String {
+    guest.program_turn().snapshot_trait("Walker", None).state.to_string()
+}
+
+#[test]
+fn a_host_less_guest_open_parks_its_openers_turn() {
+    let opener = calling_opener();
+    let parked = parks_on_host_asks(&opener);
+    act(&opener, "OPEN", open_payload());
+    let entity = opener_entity(&opener);
+    assert!(entity["guest"].is_string(), "the guest opened: {entity}");
+    assert_eq!(parks_on_host_asks(&opener), parked + 1, "the open did not park its opener's turn");
+}
+
+#[test]
+fn a_host_less_guest_dispatch_parks_its_openers_turn() {
+    let opener = calling_opener();
+    let guest = opened_guest(&opener);
+    let parked = parks_on_host_asks(&opener);
+    act(&opener, "TELL", Value::Null);
+    assert_eq!(opener_entity(&opener)["told"], true, "{}", opener_entity(&opener));
+    assert_eq!(walker_state(&guest), "touched");
+    assert_eq!(parks_on_host_asks(&opener), parked + 1, "the dispatch did not park its opener's turn");
+}
+
+#[test]
+fn a_host_less_guest_tick_parks_its_openers_turn() {
+    let opener = calling_opener();
+    let _guest = opened_guest(&opener);
+    let mut ran = Vec::new();
+    for _ in 0..2 {
+        let parked = parks_on_host_asks(&opener);
+        act(&opener, "TICK", Value::Null);
+        assert_eq!(parks_on_host_asks(&opener), parked + 1, "the tick did not park its opener's turn");
+        ran.push(opener_entity(&opener)["ran"].clone());
+    }
+    assert!(ran.iter().any(|ran| ran == &json!([{ "trait": "Ticker", "tick": "bump", "rows": [""] }])), "no pass ran the due tick: {ran:?}");
+}
+
+#[test]
+fn no_in_kernel_wait_blocks_a_scheduler_thread_for_a_host_less_guest() {
+    let (opener, _sink, _handles) = served(acting_opener());
+    let before = blocked_in_place(&opener);
+    let parked = parks_on_host_asks(&opener);
+    for (event, payload) in [("OPEN", open_payload()), ("TELL", Value::Null), ("TICK", Value::Null), ("STEP", walker_request())] {
+        let kernel = Arc::clone(&opener);
+        bounded(event, move || {
+            let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Opener", None, event, payload, None, None));
+            kernel.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program).wait().map(|_| ()).map_err(|e| e.to_string())
+        })
+        .unwrap_or_else(|why| panic!("{event}: {why}"));
+        let entity = opener_entity(&opener);
+        assert!(entity["refused"].is_null(), "{event}: {entity}");
+    }
+    let entity = opener_entity(&opener);
+    assert!(entity["told"] == true && entity["ran"].is_array() && entity["got"]["fired"] == true, "an ask went unanswered: {entity}");
+    assert_eq!(blocked_in_place(&opener), before, "a scheduler thread waited in place on the guest");
+    assert!(parks_on_host_asks(&opener) >= parked + 4, "a turn asking guest work did not park");
+}
+
+#[test]
+fn a_zero_thread_opener_serves_its_guest_on_the_one_queue() {
+    let opener = calling_opener();
+    let asking = Arc::clone(&opener);
+    bounded("OPEN, TELL, TICK, STEP from one thread", move || {
+        for (event, payload) in [("OPEN", open_payload()), ("TELL", Value::Null), ("TICK", Value::Null), ("STEP", walker_request())] {
+            asking.program_turn().dispatch("Opener", None, event, payload).unwrap_or_else(|why| panic!("{event}: {why}"));
+        }
+    });
+    let entity = opener_entity(&opener);
+    assert!(entity["refused"].is_null(), "{entity}");
+    assert!(entity["told"] == true && entity["ran"].is_array() && entity["got"]["fired"] == true, "an ask went unanswered: {entity}");
+}
+
+// The guest's message is only sent, and only the opener is drained: it runs because both are on the one queue.
+#[test]
+fn a_guests_turns_run_on_its_openers_queue() {
+    let opener = calling_opener();
+    let guest = opened_guest(&opener);
+    let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Walker", None, "WALK", Value::Null, None, None));
+    let flag = Arc::clone(&landed);
+    guest
+        .host_turn(None)
+        .post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program)
+        .when_ready(move |_| flag.store(true, std::sync::atomic::Ordering::SeqCst));
+    assert!(!landed.load(std::sync::atomic::Ordering::SeqCst), "control: a send only enqueues");
+    act(&opener, "NOOP", Value::Null);
+    assert!(landed.load(std::sync::atomic::Ordering::SeqCst), "the opener's drain did not run the guest's message");
+}
+
+/// The processes `rows` (a `sched/queues` answer) lists on the calling-thread queue.
+fn here_processes(rows: &serde_json::Value) -> Vec<String> {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|queue| queue["queue"] == "here")
+        .flat_map(|queue| queue["entries"].as_array().cloned().unwrap_or_default())
+        .map(|entry| entry["process"].as_str().unwrap_or_else(|| panic!("an entry names its process: {entry}")).to_string())
+        .collect()
+}
+
+// The queues are read while a message of a guest session and one of an opener session are both waiting.
+#[test]
+fn a_guests_sched_queues_never_lists_its_openers_processes() {
+    let opener = calling_opener();
+    let guest = opened_guest(&opener);
+    let (asking, asked) = (Arc::clone(&opener), Arc::clone(&guest));
+    bounded("QUEUES", move || {
+        let read: DispatchStart = Box::new(|turn| turn.start_dispatch("Opener", None, "QUEUES", Value::Null, None, None));
+        let reading = asking.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, read), PostTo::Program);
+        let walk: DispatchStart = Box::new(|turn| turn.start_dispatch("Walker", None, "WALK", Value::Null, None, None));
+        let _guests = asked.host_turn(Some("guest-viewer")).post_dispatch(ViewerDispatch::new(Some("guest-viewer".to_string()), None, walk), PostTo::Viewer);
+        let noop: DispatchStart = Box::new(|turn| turn.start_dispatch("Opener", None, "NOOP", Value::Null, None, None));
+        let _openers = asking.host_turn(Some("opener-viewer")).post_dispatch(ViewerDispatch::new(Some("opener-viewer".to_string()), None, noop), PostTo::Viewer);
+        reading.wait().map(|_| ()).map_err(|e| e.to_string())
+    })
+    .expect("the queues were read");
+    let entity = opener_entity(&opener);
+    let (own, theirs) = (here_processes(&entity["own"]), here_processes(&entity["theirs"]));
+    assert!(theirs.iter().any(|p| p.contains("guest-viewer")), "the guest's waiting message is not listed: {entity}");
+    assert!(!theirs.iter().any(|p| p.contains("opener-viewer")), "the guest's queues list its opener's process: {theirs:?}");
+    assert!(own.iter().any(|p| p.contains("opener-viewer")), "control: the opener's waiting message is listed: {entity}");
+    assert!(!own.iter().any(|p| p.contains("guest-viewer")), "control: the opener's queues list its guest's process: {own:?}");
+}
+
+#[test]
+fn a_guest_session_end_from_a_dispatch_parks_and_answers() {
+    let opener = calling_opener();
+    let _guest = opened_guest(&opener);
+    act(&opener, "MOUNT", Value::Null);
+    let parked = parks_on_host_asks(&opener);
+    act(&opener, "END", Value::Null);
+    assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
+    assert!(parks_on_host_asks(&opener) > parked, "the session's end did not park its opener's turn");
+}
+
+#[test]
+fn a_later_guest_work_met_by_a_blocking_driver_is_answered_without_a_channel() {
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let opener = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    opener.register_schema(acting_opener()).unwrap();
+    let guest = opened_guest(&opener);
+    let kernel = Arc::clone(&opener);
+    bounded("TELL under drive_blocking", move || {
+        let answer = |request: &IoRequest| BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request);
+        let started = kernel.program_turn().start_dispatch("Opener", None, "TELL", Value::Null, None, None).map_err(|e| e.to_string())?;
+        drive_blocking(&kernel, started, &answer).map(|_| ()).map_err(|e| e.to_string())
+    })
+    .expect("the dispatch ended");
+    assert_eq!(opener_entity(&opener)["told"], true, "{}", opener_entity(&opener));
+    assert_eq!(walker_state(&guest), "touched");
+}
+
+#[test]
+fn a_flight_host_is_never_handed_later_guest_work() {
+    let entity = bounded("OPEN and TELL on an embedded server", move || {
+        // The kernel answers the opener's own rows, so every ask the host is handed is a failure.
+        let rows = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let server = EmbeddedServer::with_source(acting_opener(), rows).unwrap();
+        for (event, payload) in [("OPEN", open_payload()), ("TELL", Value::Null)] {
+            let request = EventRequest { event: event.to_string(), target_trait: Some("Opener".to_string()), payload: Some(payload), ..Default::default() };
+            match server.start("Main", request).unwrap_or_else(|why| panic!("{event}: {why:?}")) {
+                ServerProgress::Done(_) => {}
+                ServerProgress::Await { requests, .. } => panic!("{event} handed its host asks: {requests:?}"),
+                ServerProgress::Queued { ticket } => panic!("{event} queued behind nothing (ticket {ticket})"),
+            }
+        }
+        opener_entity(server.kernel())
+    });
+    assert!(entity["guest"].is_string() && entity["told"] == true, "{entity}");
+}
+
+fn client_open_payload() -> Value {
+    from_json_value(&json!({ "program": walking_program() })).unwrap()
+}
+
+#[test]
+fn a_client_role_guest_open_parks_its_openers_turn() {
+    let opener = calling_opener();
+    let parked = parks_on_host_asks(&opener);
+    act(&opener, "OPEN_CLIENT", client_open_payload());
+    let entity = opener_entity(&opener);
+    assert!(entity["guest"].is_string(), "the guest opened: {entity}");
+    assert_eq!(parks_on_host_asks(&opener), parked + 1, "the open did not park its opener's turn");
+}
+
+#[test]
+fn a_client_role_guest_dispatch_parks_its_openers_turn() {
+    let opener = calling_opener();
+    act(&opener, "OPEN_CLIENT", client_open_payload());
+    let parked = parks_on_host_asks(&opener);
+    act(&opener, "TELL_CLIENT", Value::Null);
+    let entity = opener_entity(&opener);
+    assert!(entity["answer"]["states"]["Walker"].is_string(), "{entity}");
+    assert_eq!(parks_on_host_asks(&opener), parked + 1, "the dispatch did not park its opener's turn");
+}
+
+#[test]
+fn control_a_client_role_guest_dispatch_answers_as_the_in_place_form_does() {
+    let opener = calling_opener();
+    act(&opener, "OPEN_CLIENT", client_open_payload());
+    act(&opener, "TELL_CLIENT", Value::Null);
+    let answer = opener_entity(&opener)["answer"].clone();
+    let (legs, walker) = bounded("the in-place dispatch", || {
+        let embedded = EmbeddedKernel::new(walking_program(), "client").unwrap();
+        let wire = embedded.dispatch("Walker", None, "WALK", Value::Null).unwrap();
+        let legs = HostTopology::CarriesCircuitState.dispatch_legs(&wire).legs.len();
+        (legs, embedded.get_state("Walker", None))
+    });
+    assert_eq!(answer["states"]["Walker"], walker.as_str(), "{answer}");
+    assert_eq!(answer["legs"].as_array().map(Vec::len), Some(legs), "{answer}");
+}
+
+/// The mailbox of `session` (the program when none) of `guest`, held by a message that ends once the sender is used.
+fn hold_mailbox(guest: &RuntimeKernel, session: Option<&str>) -> std::sync::mpsc::Sender<()> {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    guest.post_host_run(session, false, Box::new(move |_| {
+        let _ = entered_tx.send(());
+        let _ = released.recv_timeout(BOUND);
+    }));
+    entered.recv_timeout(Duration::from_secs(5)).expect("the holding message never ran");
+    release
+}
+
+/// `opener`'s `event`, sent from a thread of its own; the receiver hears how it ended.
+fn sent(opener: &Arc<RuntimeKernel>, event: &'static str) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opener = Arc::clone(opener);
+    std::thread::spawn(move || {
+        let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Opener", None, event, Value::Null, None, None));
+        let _ = tx.send(opener.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program).wait().map(|_| ()).map_err(|e| e.to_string()));
+    });
+    rx
+}
+
+/// How long a step that must be waiting is given to end anyway.
+const STILL: Duration = Duration::from_millis(500);
+
+// P-097 (EXEC-CONC-0, -9a): a guest dispatch's admission is a message of the viewer session's own process.
+#[test]
+fn a_guest_dispatch_admits_its_viewers_session_in_that_sessions_turn() {
+    for (held, waits) in [("s1", true), ("s2", false)] {
+        let (opener, _sink, _handles) = served(acting_opener());
+        let guest = opened_guest(&opener);
+        let release = hold_mailbox(&guest, Some(held));
+        let mounted = sent(&opener, "MOUNT");
+        let early = mounted.recv_timeout(if waits { STILL } else { Duration::from_secs(5) });
+        assert_eq!(early.is_err(), waits, "holding {held}: {early:?}");
+        let _ = release.send(());
+        if waits {
+            mounted.recv_timeout(Duration::from_secs(5)).expect("the mount ended").expect("the mount succeeded");
+        }
+        assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
+    }
+}
+
+/// An opener of a hosted guest that opens, navigates and tells it a bare event.
+fn hosted_opener(hosting: Arc<dyn GuestHosting>) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
+    let routes = |success: &str| json!({ "emit": { "success": success, "failure": "REFUSED" } });
+    let on = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    let program: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    on("OPEN", json!([["program/open", "@payload.program", {}, routes("OPENED")]])),
+                    on("OPENED", json!([["set", "@entity.guest", "@payload.value.guest"]])),
+                    on("REFUSED", json!([["set", "@entity.refused", "@payload"]])),
+                    on("NAVIGATE", json!([["program/navigate", { "guest": "@entity.guest", "route": "/home", "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
+                    on("TELL_ALL", json!([["program/dispatch", "WALK", {}, { "guest": "@entity.guest" }, routes("DONE")]])),
+                    on("DONE", json!([["set", "@entity.done", true]])),
+                    on("TREE", json!([["program/self", { "mounted": true, "guest": "@entity.guest", "emit": { "success": "DONE", "failure": "REFUSED" } }]]))
+                ] } }] }]
+    }))
+    .unwrap();
+    let (opener, sink, handles) = served(program);
+    opener.set_guest_hosting(hosting);
+    (opener, sink, handles)
+}
+
+/// A guest asked of `taken` within 5 s.
+fn taken_within<T>(held: &std::sync::Mutex<Option<T>>, wait: Duration) -> Option<T> {
+    let until = std::time::Instant::now() + wait;
+    loop {
+        if let Some(done) = held.lock().unwrap().take() {
+            return Some(done);
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn mount_later_host() -> (Arc<MountLaterHost>, Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
+    let (kernel, sink, handles) = served(walking_program());
+    (Arc::new(MountLaterHost { kernel: Arc::clone(&kernel), held: Default::default() }), kernel, sink, handles)
+}
+
+fn acting_payload_dispatch(opener: &Arc<RuntimeKernel>) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opener = Arc::clone(opener);
+    let payload = open_payload();
+    std::thread::spawn(move || {
+        let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Opener", None, "OPEN", payload, None, None));
+        let _ = tx.send(opener.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program).wait().map(|_| ()).map_err(|e| e.to_string()));
+    });
+    rx
+}
+
+// P-097: a hosted guest whose kernel is live mounts its open in a turn of its own process.
+#[test]
+fn a_hosted_guests_open_reads_and_mounts_it_in_the_guests_turn() {
+    for held in [true, false] {
+        let (host, kernel, _guest_sink, _guest_handles) = mount_later_host();
+        let (opener, _sink, _handles) = hosted_opener(Arc::new(MountLaterHosting(Arc::clone(&host))));
+        let release = held.then(|| hold_mailbox(&kernel, None));
+        let opened = acting_payload_dispatch(&opener);
+        let early = taken_within(&host.held, if held { STILL } else { Duration::from_secs(5) });
+        assert_eq!(early.is_none(), held, "the mount reached the host while the guest was held: {held}");
+        drop(release);
+        let done = early.or_else(|| taken_within(&host.held, Duration::from_secs(5))).expect("the mount reached the host");
+        done(Ok(Default::default()));
+        opened.recv_timeout(Duration::from_secs(5)).expect("the open ended").expect("the open succeeded");
+    }
+}
+
+// P-097 (EXEC-CONC-0): a hosted guest's navigation restores and mounts it in a turn of its own process.
+#[test]
+fn a_hosted_guests_navigation_restores_its_state_in_the_guests_turn() {
+    for held in [true, false] {
+        let (host, kernel, _guest_sink, _guest_handles) = mount_later_host();
+        let (opener, _sink, _handles) = hosted_opener(Arc::new(MountLaterHosting(Arc::clone(&host))));
+        let opened = acting_payload_dispatch(&opener);
+        taken_within(&host.held, Duration::from_secs(5)).expect("the open's mount")(Ok(Default::default()));
+        opened.recv_timeout(Duration::from_secs(5)).expect("the open ended").expect("the open succeeded");
+        let release = held.then(|| hold_mailbox(&kernel, None));
+        let navigated = sent(&opener, "NAVIGATE");
+        let early = taken_within(&host.held, if held { STILL } else { Duration::from_secs(5) });
+        assert_eq!(early.is_none(), held, "the navigation reached the host while the guest was held: {held}");
+        drop(release);
+        let done = early.or_else(|| taken_within(&host.held, Duration::from_secs(5))).expect("the navigation mounted");
+        done(Ok(Default::default()));
+        navigated.recv_timeout(Duration::from_secs(5)).expect("the navigation ended").expect("the navigation succeeded");
+        assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
+    }
+}
+
+// P-097: a bare event's targets are the traits the guest's own turn finds handling it.
+#[test]
+fn dispatch_targets_of_a_guest_are_resolved_in_the_guests_turn() {
+    for held in [true, false] {
+        let (kernel, _guest_sink, _guest_handles) = served(walking_program());
+        let host = Arc::new(LaterHost { kernel: Arc::clone(&kernel), held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
+        let (opener, _sink, _handles) = hosted_opener(Arc::new(LaterHosting(Arc::clone(&host))));
+        acting_payload_dispatch(&opener).recv_timeout(Duration::from_secs(5)).expect("the open ended").expect("the open succeeded");
+        let release = held.then(|| hold_mailbox(&kernel, None));
+        let told = sent(&opener, "TELL_ALL");
+        let early = taken_within(&host.dispatched, if held { STILL } else { Duration::from_secs(5) });
+        assert_eq!(early.is_none(), held, "the dispatch reached the host while the guest was held: {held}");
+        drop(release);
+        let done = early.or_else(|| taken_within(&host.dispatched, Duration::from_secs(5))).expect("the dispatch reached the host");
+        done(Ok(Default::default()));
+        told.recv_timeout(Duration::from_secs(5)).expect("the dispatch ended").expect("the dispatch succeeded");
+        assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
+    }
+}
+
+// P-097: `program/self { mounted: true, guest }` reads the guest's page in the guest's own turn.
+#[test]
+fn a_guests_mounted_tree_is_read_in_the_guests_turn() {
+    for held in [true, false] {
+        let (kernel, _guest_sink, _guest_handles) = served(walking_program());
+        let host = Arc::new(LaterHost { kernel: Arc::clone(&kernel), held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
+        let (opener, _sink, _handles) = hosted_opener(Arc::new(LaterHosting(host)));
+        acting_payload_dispatch(&opener).recv_timeout(Duration::from_secs(5)).expect("the open ended").expect("the open succeeded");
+        let release = held.then(|| hold_mailbox(&kernel, None));
+        let read = sent(&opener, "TREE");
+        let early = read.recv_timeout(if held { STILL } else { Duration::from_secs(5) });
+        assert_eq!(early.is_err(), held, "the read ended while the guest was held: {early:?}");
+        drop(release);
+        early.or_else(|_| read.recv_timeout(Duration::from_secs(5))).expect("the read ended").expect("the read's dispatch succeeded");
+    }
+}
+
+// P-097 (EXEC-CONC-0): a hosted guest's tick pass runs and paints in the guest's own turn; the poll that sent it answers
+// idle and a later one takes what it painted.
+#[test]
+fn a_guests_tick_pass_paints_in_the_guests_turn() {
+    for held in [true, false] {
+        let (kernel, _guest_sink, _guest_handles) = served(walking_program());
+        let host = Arc::new(LaterHost { kernel: Arc::clone(&kernel), held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
+        let (opener, _sink, _handles) = hosted_opener(Arc::new(LaterHosting(Arc::clone(&host))));
+        acting_payload_dispatch(&opener).recv_timeout(Duration::from_secs(5)).expect("the open ended").expect("the open succeeded");
+        let handle = opener_entity(&opener)["guest"].as_str().expect("the guest opened").to_string();
+        let release = held.then(|| hold_mailbox(&kernel, None));
+        host.items.lock().unwrap().push(Value::string("item".to_string()));
+        let poll = || opener.program_turn().guest_tick_pass(&handle).expect("the poll was answered");
+        assert!(matches!(poll(), GuestTicks::Idle), "the poll that sends a pass painted the guest itself");
+        if held {
+            let until = std::time::Instant::now() + STILL;
+            while std::time::Instant::now() < until {
+                assert_eq!(host.passes.load(std::sync::atomic::Ordering::SeqCst), 0, "the pass ran while the guest was held");
+                std::thread::yield_now();
+            }
+        }
+        drop(release);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let painted = loop {
+            if let GuestTicks::Painted(answer) = poll() {
+                break orbital_core_base::json_value::value_to_json(&answer);
+            }
+            assert!(std::time::Instant::now() < until, "no poll took what the pass painted");
+            std::thread::yield_now();
+        };
+        assert_eq!(painted["dispatches"], json!(["item"]), "{painted}");
+    }
 }

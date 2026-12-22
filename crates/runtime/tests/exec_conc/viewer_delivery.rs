@@ -45,9 +45,9 @@ fn serve(program: OrbitalSchema) -> Served {
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred

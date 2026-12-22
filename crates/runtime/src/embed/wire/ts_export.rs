@@ -676,6 +676,15 @@ struct Strict<'a> {
     fallbacks: std::cell::RefCell<BTreeMap<String, String>>,
 }
 
+/// The union `shape` (of `items`) being decoded from `v` at path `p`.
+struct UnionAt<'a> {
+    shape: &'a Shape,
+    items: &'a [Shape],
+    v: &'a str,
+    p: &'a str,
+    depth: usize,
+}
+
 impl Strict<'_> {
     fn fall_back(&self, name: &str, why: &str) {
         self.fallbacks.borrow_mut().insert(name.to_string(), why.to_string());
@@ -875,7 +884,7 @@ impl Strict<'_> {
                 };
                 format!("obj({v}, {p}, {known}, ({r}) => ({{ {} }}))", parts.join(", "))
             }
-            Shape::Union(items) => self.build_union(shape, items, v, p, depth, used, check_used),
+            Shape::Union(items) => self.build_union(UnionAt { shape, items, v, p, depth }, used, check_used),
             Shape::Both(items) => {
                 let parts: Vec<String> =
                     items.iter().map(|i| format!("...{}", self.build(i, v, p, depth, used, check_used))).collect();
@@ -896,8 +905,8 @@ impl Strict<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn build_union(&self, shape: &Shape, items: &[Shape], v: &str, p: &str, depth: usize, used: &mut Vec<String>, check_used: &mut Vec<String>) -> String {
+    fn build_union(&self, union: UnionAt<'_>, used: &mut Vec<String>, check_used: &mut Vec<String>) -> String {
+        let UnionAt { shape, items, v, p, depth } = union;
         if items.iter().all(|i| matches!(i, Shape::Literal(_))) {
             let lits: Vec<&str> = items.iter().map(|i| if let Shape::Literal(t) = i { t.as_str() } else { "" }).collect();
             return format!("oneOf({v}, {p}, [{}])", lits.join(", "));

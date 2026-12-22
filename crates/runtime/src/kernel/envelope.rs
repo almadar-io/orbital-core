@@ -210,7 +210,7 @@ impl crate::kernel::Turn<'_> {
     /// it was going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
     pub(super) fn take_key_refusal(&self) -> Option<Value> {
         let session = self.session_key()?;
-        let refused = self.records.take_key_refused(super::process::KeyRef::of(&session))?;
+        let refused = self.kernel().records.take_key_refused(super::process::KeyRef::of(&session))?;
         let mut issue = ValueMap::default();
         issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
         issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));
@@ -241,14 +241,14 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn key_refusal(&self, trait_name: &str, event: &str) -> DeliveryRefused {
         let refused = self.refusal_of(trait_name, event, DeliverRefusalKind::KeyInvalid);
         if let Some(session) = self.session_key() {
-            self.records.set_key_refused(&session, refused.clone());
+            self.kernel().records.set_key_refused(&session, refused.clone());
         }
         refused
     }
 
     /// The refusal of a delivery of `event` to `trait_name` for `reason`, numbered in the dispatch whose unit is running.
     pub(super) fn refusal_of(&self, trait_name: &str, event: &str, reason: DeliverRefusalKind) -> DeliveryRefused {
-        let instance = self.config.unit.clone().unwrap_or_default();
+        let instance = self.kernel().config.unit.clone().unwrap_or_default();
         let (seq, ordinal) = {
             match self.scratch().held_origin.write().as_mut() {
                 Some(held) => {
@@ -264,7 +264,7 @@ impl crate::kernel::Turn<'_> {
             id: envelope_id(&instance, &causal_id, seq, ordinal),
             to: InstanceRef {
                 instance,
-                orbital: self.orbital_of_trait(trait_name).unwrap_or_default(),
+                orbital: self.kernel().orbital_of_trait(trait_name).unwrap_or_default(),
                 trait_name: Some(trait_name.to_string()),
             },
             event: event.to_string(),
@@ -292,7 +292,7 @@ impl crate::kernel::Turn<'_> {
     /// A step that runs outside a dispatch unit has no origin to number an envelope with, so an emit whose declared
     /// listener is placed in another unit cannot be delivered: the step fails naming it, never dropping it silently (G-ORB-326).
     fn refuse_unoriginated_remote_emits(&self, trait_name: &str, results: &[EffectResult]) -> Option<String> {
-        let source = self.emit_source(trait_name);
+        let source = self.kernel().emit_source(trait_name);
         let undelivered: Vec<&str> = results
             .iter()
             .filter_map(|result| match &result.effect {
@@ -300,7 +300,7 @@ impl crate::kernel::Turn<'_> {
                 _ => None,
             })
             .filter(|event| {
-                self.program().listeners.matching(event, &source).iter().any(|listener| self.is_remote(&listener.orbital))
+                self.kernel().program().listeners.matching(event, &source).iter().any(|listener| self.kernel().is_remote(&listener.orbital))
             })
             .collect();
         (!undelivered.is_empty()).then(|| {
@@ -317,8 +317,8 @@ impl crate::kernel::Turn<'_> {
         follow_on: bool,
         results: &mut [EffectResult],
     ) -> Option<String> {
-        let unit = self.config.unit.as_deref()?;
-        if self.program().placement.is_empty() {
+        let unit = self.kernel().config.unit.as_deref()?;
+        if self.kernel().program().placement.is_empty() {
             return None;
         }
         let origin = {
@@ -329,7 +329,7 @@ impl crate::kernel::Turn<'_> {
         let Some((seq, base, inbound)) = origin else {
             return self.refuse_unoriginated_remote_emits(trait_name, results);
         };
-        let source = self.emit_source(trait_name);
+        let source = self.kernel().emit_source(trait_name);
         let from_orbital = source.orbital.clone()?;
         let hop = inbound.as_ref().map_or(0, |inbound| inbound.hop) + 1;
         let mut causal_id = inbound.map(|inbound| inbound.causal_id);
@@ -340,11 +340,11 @@ impl crate::kernel::Turn<'_> {
                 continue;
             };
             let remote: Vec<ListenerInfo> = self
-                .program()
+                .kernel().program()
                 .listeners
                 .matching(event, &source)
                 .into_iter()
-                .filter(|listener| self.is_remote(&listener.orbital))
+                .filter(|listener| self.kernel().is_remote(&listener.orbital))
                 .collect();
             if remote.is_empty() {
                 continue;
@@ -355,7 +355,7 @@ impl crate::kernel::Turn<'_> {
                 .build();
             self.meter(&mut ctx);
             for listener in remote {
-                let Some(to_unit) = self.program().placement.get(&listener.orbital).cloned()
+                let Some(to_unit) = self.kernel().program().placement.get(&listener.orbital).cloned()
                 else {
                     continue;
                 };
@@ -427,7 +427,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let heard = !self
-            .local_only(self.program().listeners.matching(DELIVERY_REJECTED, &source))
+            .kernel().local_only(self.kernel().program().listeners.matching(DELIVERY_REJECTED, &source))
             .is_empty();
         let failure = (!heard).then(|| {
             refusals
@@ -480,12 +480,12 @@ impl crate::kernel::Turn<'_> {
             return Err(refuse(DeliverRefusalKind::HopCap));
         }
         let here = self
-            .config
+            .kernel().config
             .unit
             .as_deref()
             .is_none_or(|unit| unit == envelope.to.instance)
-            && !self.is_remote(&envelope.to.orbital);
-        let Some(traits) = self.orbital_traits(&envelope.to.orbital).filter(|_| here) else {
+            && !self.kernel().is_remote(&envelope.to.orbital);
+        let Some(traits) = self.kernel().orbital_traits(&envelope.to.orbital).filter(|_| here) else {
             return Err(refuse(DeliverRefusalKind::UnknownInstance));
         };
         let targets = match &envelope.to.trait_name {
@@ -493,15 +493,20 @@ impl crate::kernel::Turn<'_> {
             Some(_) => return Err(refuse(DeliverRefusalKind::UnknownInstance)),
             None => self.discover_handlers(&traits, None, &envelope.event),
         };
+        if let Some(refusal) = super::awaiting_sidecar_refusal(&envelope.payload) {
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, id = %envelope.id, refusal, "envelope:payload-invalid");
+            self.kernel().refusals.note(super::refusals::RefusalKind::EntryPayload);
+            return Err(refuse(DeliverRefusalKind::PayloadInvalid));
+        }
         if let Some(refusal) =
-            self.payload_rejection(targets.iter().map(|t| (t.as_str(), envelope.event.as_str())), &envelope.payload)
+            self.kernel().payload_rejection(targets.iter().map(|t| (t.as_str(), envelope.event.as_str())), &envelope.payload)
         {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, id = %envelope.id, %refusal, "envelope:payload-invalid");
-            self.refusals.note(super::refusals::RefusalKind::EntryPayload);
+            self.kernel().refusals.note(super::refusals::RefusalKind::EntryPayload);
             return Err(refuse(DeliverRefusalKind::PayloadInvalid));
         }
         let first = self
-            .deliveries
+            .kernel().deliveries
             .write()
             .seen
             .entry(envelope.from.instance.clone())
@@ -545,5 +550,57 @@ mod window_tests {
         AdmittedId::new(Arc::clone(&deliveries), "a", 1, "e1").release();
         assert!(admit("e1"), "the released id is new again");
         assert!(!admit("e2"), "control: an id never released stays a duplicate");
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::config::KernelConfig;
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Receiver", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "RECEIVE" }]
+                } }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn envelope(sidecar: serde_json::Value) -> Envelope {
+        Envelope {
+            id: "e1".into(),
+            from: InstanceRef { instance: "api".into(), orbital: "Remote".into(), trait_name: None },
+            to: InstanceRef { instance: "web".into(), orbital: "Main".into(), trait_name: Some("Receiver".into()) },
+            event: "RECEIVE".into(),
+            payload: orbital_core_base::json_value::from_json_value(&serde_json::json!({ "_awaitingInit": sidecar })).unwrap(),
+            causal_id: "c".into(),
+            hop: 1,
+            seq: 0,
+            listen: None,
+        }
+    }
+
+    #[test]
+    fn an_envelope_whose_awaiting_sidecar_is_malformed_is_rejected() {
+        let kernel = kernel();
+        let judged = kernel.program_turn().admit_envelope(&envelope(serde_json::json!("Receiver")));
+        assert!(matches!(judged, Err(EnvelopeVerdict::Rejected(DeliverRefusal { kind: DeliverRefusalKind::PayloadInvalid, .. }))));
+    }
+
+    #[test]
+    fn control_an_envelope_whose_awaiting_sidecar_lists_trait_names_is_admitted() {
+        let kernel = kernel();
+        assert!(kernel.program_turn().admit_envelope(&envelope(serde_json::json!(["Receiver"]))).is_ok());
     }
 }

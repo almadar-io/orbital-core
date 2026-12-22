@@ -12,7 +12,6 @@ use crate::resumable::{CallSite, IoReply, PendingRequest};
 use orbital_core_base::os::OsError;
 use orbital_core_base::protocols::ProtocolSide;
 use orbital_core_base::value::Value;
-use orbital_core_base::sync::Mutex;
 use std::collections::{HashMap, VecDeque};
 
 /// A message a host posts to the kernel.
@@ -68,12 +67,12 @@ impl Tickets {
 
 pub struct HostPort {
     server: EmbeddedServer,
-    tickets: Mutex<Tickets>,
+    tickets: Tickets,
 }
 
 impl HostPort {
     pub fn new(server: EmbeddedServer) -> Self {
-        Self { server, tickets: Mutex::new(Tickets::default()) }
+        Self { server, tickets: Tickets::default() }
     }
 
     pub fn server(&self) -> &EmbeddedServer {
@@ -82,18 +81,19 @@ impl HostPort {
 
     /// Post `input` at monotonic `now_ms`. Answers the ticket the input is known by: a request's own (an answer carries
     /// on its request's), a wake's pass, a stream's id.
-    pub fn post(&self, input: PortIn, now_ms: u64) -> u64 {
+    // `&mut`: a second poster could drain a queued answer before its ticket is recorded.
+    pub fn post(&mut self, input: PortIn, now_ms: u64) -> u64 {
         let ticket = match input {
             PortIn::Request { orbital, request, caller } => {
-                let ticket = self.tickets.lock().mint();
+                let ticket = self.tickets.mint();
                 let progress = self.server.start_as(&orbital, *request, caller);
                 self.settle(ticket, Origin::Request, progress);
                 ticket
             }
             PortIn::Boot { side, entity_id } => {
-                let boot = self.tickets.lock().mint();
+                let boot = self.tickets.mint();
                 for (orbital, request) in self.server.boot_requests(side, entity_id.as_deref()) {
-                    let ticket = self.tickets.lock().mint();
+                    let ticket = self.tickets.mint();
                     let progress = self.server.start(&orbital, request);
                     self.settle(ticket, Origin::Boot { orbital }, progress);
                 }
@@ -102,7 +102,7 @@ impl HostPort {
                 boot
             }
             PortIn::Completion { site, key, outcome } => {
-                let ticket = self.tickets.lock().mint();
+                let ticket = self.tickets.mint();
                 match self.server.completion_request(super::server::CompletionWire::Os { site: (&site).into(), key: key.clone(), outcome: outcome.into() }) {
                     Ok(Some((orbital, request))) => {
                         let progress = self.server.start(&orbital, request);
@@ -114,17 +114,17 @@ impl HostPort {
                 ticket
             }
             PortIn::Answer { flight, replies } => {
-                let owner = self.tickets.lock().by_flight.remove(&flight);
-                let (ticket, origin) = owner.unwrap_or_else(|| (self.tickets.lock().mint(), Origin::Request));
+                let owner = self.tickets.by_flight.remove(&flight);
+                let (ticket, origin) = owner.unwrap_or_else(|| (self.tickets.mint(), Origin::Request));
                 let progress = self.server.resume(flight, replies);
                 self.settle(ticket, origin, progress);
                 ticket
             }
             PortIn::Wake => {
-                let pass = self.tickets.lock().mint();
+                let pass = self.tickets.mint();
                 self.tick_pass(now_ms);
                 for (key, orbital, request) in self.server.released_completions() {
-                    let ticket = self.tickets.lock().mint();
+                    let ticket = self.tickets.mint();
                     let progress = self.server.start(&orbital, request);
                     self.settle(ticket, Origin::Completion { key }, progress);
                 }
@@ -137,22 +137,22 @@ impl HostPort {
             }
         };
         while let Some((queued, progress)) = self.server.next() {
-            let owner = self.tickets.lock().by_queued.remove(&queued);
+            let owner = self.tickets.by_queued.remove(&queued);
             match owner {
                 Some((ticket, origin)) => self.settle(ticket, origin, progress),
                 None => tracing::error!(queued, "the kernel started queued work no port ticket holds"),
             }
         }
         let in_ms = self.server.next_wake_in_ms(now_ms);
-        self.tickets.lock().out.push_back(PortOut::NextWake { in_ms });
+        self.tickets.out.push_back(PortOut::NextWake { in_ms });
         ticket
     }
 
     /// One pass of the program's ticks at `now_ms`: each tick due starts under a ticket of its own.
-    fn tick_pass(&self, now_ms: u64) {
+    fn tick_pass(&mut self, now_ms: u64) {
         for (orbital, fired) in self.server.tick_pass(now_ms) {
             for fired in fired {
-                let ticket = self.tickets.lock().mint();
+                let ticket = self.tickets.mint();
                 let request = super::server::tick_request(&fired);
                 let progress = self.server.start(&orbital, request);
                 let origin = Origin::Tick { orbital: orbital.clone(), trait_name: fired.trait_name, tick: fired.tick };
@@ -162,12 +162,12 @@ impl HostPort {
     }
 
     /// The oldest output not yet taken.
-    pub fn take(&self) -> Option<PortOut> {
-        self.tickets.lock().out.pop_front()
+    pub fn take(&mut self) -> Option<PortOut> {
+        self.tickets.out.pop_front()
     }
 
-    fn settle(&self, ticket: u64, origin: Origin, progress: Result<ServerProgress, ServerRefusal>) {
-        let mut tickets = self.tickets.lock();
+    fn settle(&mut self, ticket: u64, origin: Origin, progress: Result<ServerProgress, ServerRefusal>) {
+        let tickets = &mut self.tickets;
         match progress {
             Ok(ServerProgress::Done(response)) => tickets.out.push_back(PortOut::Reply { ticket, origin, result: Ok(response) }),
             Ok(ServerProgress::Await { flight, requests }) => {
@@ -179,5 +179,44 @@ impl HostPort {
             }
             Err(refusal) => tickets.out.push_back(PortOut::Reply { ticket, origin, result: Err(refusal) }),
         }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    fn port() -> HostPort {
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "device", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Main", "entity": { "name": "Line", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Waiter", "linkedEntity": "Line",
+                    "stateMachine": { "states": [{ "name": "off", "isInitial": true }, { "name": "on" }],
+                        "events": [{ "key": "INIT", "name": "INIT" }],
+                        "transitions": [{ "from": "off", "to": "on", "event": "INIT" }] } }],
+                "pages": [{ "name": "Device", "path": "", "protocol": "boot", "traits": [{ "ref": "Waiter" }] }] }]
+        }))
+        .unwrap();
+        HostPort::new(EmbeddedServer::new(schema).unwrap())
+    }
+
+    // G-ORBITAL-CORE-485: posting and taking are exclusive, so no second poster can drain ahead of a ticket's record.
+    const _: fn(&mut HostPort, PortIn, u64) -> u64 = HostPort::post;
+    const _: fn(&mut HostPort) -> Option<PortOut> = HostPort::take;
+
+    #[test]
+    fn an_answer_for_a_ticket_the_port_never_issued_is_reported() {
+        let mut port = port();
+        let ticket = port.post(PortIn::Answer { flight: 41, replies: Vec::new() }, 0);
+        let out = port.take();
+        assert!(matches!(&out, Some(PortOut::Reply { ticket: told, result: Err(_), .. }) if *told == ticket), "{out:?}");
+    }
+
+    #[test]
+    fn control_a_boot_the_port_posted_is_replied_without_a_refusal() {
+        let mut port = port();
+        port.post(PortIn::Boot { side: ProtocolSide::Start, entity_id: None }, 0);
+        let out = port.take();
+        assert!(matches!(&out, Some(PortOut::Reply { origin: Origin::Boot { orbital }, result: Ok(_), .. }) if orbital == "Main"), "{out:?}");
     }
 }

@@ -39,6 +39,51 @@ impl ServiceHandler for RecordingService {
     }
 }
 
+#[derive(Debug)]
+struct NoLedger;
+
+impl StepLedgerRef for NoLedger {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct SteppedService(Arc<dyn ServiceHandler>);
+
+impl ServiceHandler for SteppedService {
+    fn call(
+        &self,
+        _service: &str,
+        _method: &str,
+        _args: &Value,
+        _key: Option<&str>,
+        _caller: Option<&ServiceCaller>,
+    ) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    fn cancel(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn ServiceHandler>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+#[test]
+fn in_step_takes_each_handlers_step_view_and_keeps_one_that_has_none() {
+    let plain: Arc<dyn ServiceHandler> = Arc::new(RecordingService::default());
+    let view: Arc<dyn ServiceHandler> = Arc::new(RecordingService::default());
+    let stepped = EffectExecutor::server()
+        .with_service_handler(Arc::new(SteppedService(Arc::clone(&view))))
+        .with_call_canceller(Arc::clone(&plain))
+        .in_step(&NoLedger);
+    assert!(stepped.service_handler.is_some_and(|handler| Arc::ptr_eq(&handler, &view)));
+    assert!(stepped.call_canceller.is_some_and(|handler| Arc::ptr_eq(&handler, &plain)));
+    assert!(stepped.persistence.is_none());
+}
+
 #[test]
 fn keyed_call_service_hands_its_key_to_the_service_handler() {
     let svc = Arc::new(RecordingService::default());
@@ -744,16 +789,8 @@ fn test_fetch_effect_client_noop() {
 fn test_fetch_filter_resolves_frame_ref_against_issuing_context() {
     struct RowScopedFetchHandler;
     impl FetchHandler for RowScopedFetchHandler {
-        fn fetch(
-            &self,
-            entity_type: &str,
-            _id: Option<&str>,
-            filter: Option<&Value>,
-            _limit: Option<usize>,
-            _offset: Option<usize>,
-            _include: Option<&Vec<String>>,
-            ctx: &BindingContext,
-        ) -> Result<FetchPage, FetchError> {
+        fn fetch(&self, entity_type: &str, query: FetchQuery<'_>, ctx: &BindingContext) -> Result<FetchPage, FetchError> {
+            let filter = query.filter;
             let mut rows = vec![
                 Value::Object({
                     let mut m = ValueMap::default();
@@ -844,16 +881,8 @@ fn test_fetch_policy_predicate_stays_row_scoped() {
     // FetchHandler applies internally.
     struct PolicyScopedFetchHandler;
     impl FetchHandler for PolicyScopedFetchHandler {
-        fn fetch(
-            &self,
-            entity_type: &str,
-            _id: Option<&str>,
-            filter: Option<&Value>,
-            _limit: Option<usize>,
-            _offset: Option<usize>,
-            _include: Option<&Vec<String>>,
-            ctx: &BindingContext,
-        ) -> Result<FetchPage, FetchError> {
+        fn fetch(&self, entity_type: &str, query: FetchQuery<'_>, ctx: &BindingContext) -> Result<FetchPage, FetchError> {
+            let filter = query.filter;
             let mut rows = vec![
                 Value::Object({
                     let mut m = ValueMap::default();
@@ -1148,6 +1177,95 @@ mod derived_fields {
         let a = stored(&persistence, "a");
         assert_eq!((a["name"].clone(), a["note"].clone()), (json!("old"), json!("x")));
         assert!(persistence.find("Person", "b").unwrap().is_none(), "the created row is removed");
+    }
+
+    #[test]
+    fn an_undone_update_leaves_no_field_the_plan_added() {
+        let (executor, persistence) = executor(vec![("emailKey", lower_email())], None, &[]);
+        held_person_a(&persistence);
+        let batch = Effect::PersistBatch {
+            ops: v(json!([["update", "Person", "a", { "email": "A@B.C" }], ["update", "Person", "missing", { "email": "c@d.e" }]])),
+            emit: None,
+            targets: None,
+        };
+        let result = executor.execute(&batch, &BindingContext::new());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(stored(&persistence, "a"), json!({ "id": "a", "name": "old", "note": "x" }));
+    }
+
+    #[test]
+    fn control_an_update_that_is_not_undone_keeps_the_field_the_plan_added() {
+        let (executor, persistence) = executor(vec![("emailKey", lower_email())], None, &[]);
+        held_person_a(&persistence);
+        let batch = Effect::PersistBatch { ops: v(json!([["update", "Person", "a", { "email": "A@B.C" }]])), emit: None, targets: None };
+        assert!(executor.execute(&batch, &BindingContext::new()).is_executed());
+        assert_eq!(stored(&persistence, "a")["emailKey"], json!("a@b.c"));
+    }
+
+    /// A batch store that stops at the first failure and refuses an update to the email `bad@x.y`.
+    struct Stopping(Arc<InMemoryPersistence>);
+
+    impl PersistenceHandler for Stopping {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.0.create(entity_type, data)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.0.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.0.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.0.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.0.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.0.list(entity_type)
+        }
+        fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
+            let mut outcomes = Vec::new();
+            for op in &batch.ops {
+                let RowWriteOp::Update { entity_type, id, data, .. } = op else {
+                    return Some(Err("unsupported by this test store".to_string()));
+                };
+                if data.as_object().and_then(|o| o.get("email")).and_then(Value::as_str) == Some("bad@x.y") {
+                    outcomes.push(RowWriteOutcome::Failed { message: "refused".to_string() });
+                    break;
+                }
+                match self.0.update(entity_type, id, data) {
+                    Ok(row) => outcomes.push(RowWriteOutcome::Updated { row, before: None }),
+                    Err(message) => return Some(Err(message)),
+                }
+            }
+            Some(Ok(outcomes))
+        }
+    }
+
+    fn two_updates_of_one_row(first_email: &str) -> (Vec<EffectResult>, serde_json::Value) {
+        let store = Arc::new(InMemoryPersistence::new());
+        store.create("Person", &v(json!({ "id": "r1", "email": "one@x.y", "emailKey": "one@x.y" }))).unwrap();
+        let effects = vec![
+            persist(PersistOperation::Update, "Person", Some("r1"), json!({ "email": first_email })),
+            persist(PersistOperation::Update, "Person", Some("r1"), json!({ "nick": "m" })),
+        ];
+        let results = over(Arc::new(Stopping(store.clone()))).execute_persist_run(&effects, &BindingContext::new());
+        (results, stored(&store, "r1"))
+    }
+
+    #[test]
+    fn a_later_write_is_not_planned_over_a_failed_one() {
+        let (results, row) = two_updates_of_one_row("bad@x.y");
+        assert!(results[0].is_failed() && !results[1].is_failed(), "{results:?}");
+        assert_eq!((row["emailKey"].clone(), row["nick"].clone()), (json!("one@x.y"), json!("m")));
+    }
+
+    #[test]
+    fn control_a_later_write_is_planned_over_a_successful_one() {
+        let (results, row) = two_updates_of_one_row("two@x.y");
+        assert!(results.iter().all(|r| !r.is_failed()), "{results:?}");
+        assert_eq!((row["emailKey"].clone(), row["nick"].clone()), (json!("two@x.y"), json!("m")));
     }
 
     #[test]
@@ -2454,5 +2572,534 @@ mod undeclared_entity {
         let result = executor.execute(&create("Note"), &BindingContext::new());
         assert!(result.is_executed(), "{result:?}");
         assert_eq!(persistence.list("Note").unwrap().len(), 1);
+    }
+}
+
+mod unreadable_pre_image {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const STORE_ERROR: &str = "the store is unreachable";
+
+    /// A store whose first read of the row `key` fails; every later read answers.
+    struct FailsOneRead {
+        rows: InMemoryPersistence,
+        key: &'static str,
+        failed: AtomicBool,
+    }
+
+    impl FailsOneRead {
+        fn gate(&self, id: &str) -> Result<(), String> {
+            if id == self.key && !self.failed.swap(true, Ordering::SeqCst) {
+                return Err(STORE_ERROR.to_string());
+            }
+            Ok(())
+        }
+    }
+
+    impl PersistenceHandler for FailsOneRead {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            self.rows.create(entity_type, data)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.gate(id)?;
+            self.rows.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.gate(id)?;
+            self.rows.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.rows.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.rows.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.rows.list(entity_type)
+        }
+    }
+
+    fn value(json: serde_json::Value) -> Value {
+        from_json_value(&json).unwrap()
+    }
+
+    /// Rows `a` and `taken` stored; the first read of `unreadable` fails.
+    fn store(unreadable: &'static str) -> Arc<FailsOneRead> {
+        let rows = InMemoryPersistence::new();
+        rows.create("Note", &value(serde_json::json!({ "id": "a", "title": "old" }))).unwrap();
+        rows.create("Note", &value(serde_json::json!({ "id": "taken" }))).unwrap();
+        Arc::new(FailsOneRead { rows, key: unreadable, failed: AtomicBool::new(false) })
+    }
+
+    fn run(store: &Arc<FailsOneRead>, effect: Effect) -> EffectResult {
+        EffectExecutor::server().with_persistence(store.clone()).execute(&effect, &BindingContext::new())
+    }
+
+    fn batch(ops: serde_json::Value) -> Effect {
+        Effect::PersistBatch { ops: value(ops), emit: None, targets: None }
+    }
+
+    fn title(store: &FailsOneRead, id: &str) -> Option<String> {
+        let row = store.rows.find("Note", id).unwrap()?;
+        row.as_object().and_then(|o| o.get("title")).and_then(Value::as_str).map(str::to_string)
+    }
+
+    fn held(store: &FailsOneRead, id: &str) -> bool {
+        store.rows.find("Note", id).unwrap().is_some()
+    }
+
+    #[test]
+    fn a_failed_pre_image_read_fails_the_batch_and_writes_nothing() {
+        let store = store("a");
+        let result = run(&store, batch(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["upsert", "Note", { "id": "a", "title": "new" }]
+        ])));
+        assert!(result.is_failed(), "{result:?}");
+        assert!(result.error.clone().unwrap().contains(STORE_ERROR), "{result:?}");
+        assert_eq!(title(&store, "a").as_deref(), Some("old"));
+        assert!(!held(&store, "n"), "the op applied before the failed read is undone");
+    }
+
+    #[test]
+    fn a_failed_pre_image_read_never_deletes_an_existing_row_on_compensation() {
+        let store = store("a");
+        let result = run(&store, batch(serde_json::json!([
+            ["upsert", "Note", { "id": "a", "title": "new" }],
+            ["create", "Note", { "id": "taken" }]
+        ])));
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(title(&store, "a").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn an_upsert_of_a_row_that_did_not_exist_is_removed_on_compensation() {
+        let store = store("none");
+        let result = run(&store, batch(serde_json::json!([
+            ["upsert", "Note", { "id": "fresh", "title": "new" }],
+            ["create", "Note", { "id": "taken" }]
+        ])));
+        assert!(result.is_failed(), "{result:?}");
+        assert!(!held(&store, "fresh"));
+    }
+
+    #[test]
+    fn an_update_keyed_by_its_data_is_restored_on_compensation() {
+        let store = store("none");
+        let result = run(&store, batch(serde_json::json!([
+            ["update", "Note", null, { "id": "a", "title": "new" }],
+            ["create", "Note", { "id": "taken" }]
+        ])));
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(title(&store, "a").as_deref(), Some("old"));
+    }
+
+    fn upsert_before(id: &str) -> Effect {
+        Effect::Persist {
+            operation: PersistOperation::Upsert,
+            entity_type: "Note".to_string(),
+            data: value(serde_json::json!({ "id": id, "title": "new" })),
+            id: None,
+            emit: None,
+            guard: None,
+            before: true,
+        }
+    }
+
+    #[test]
+    fn a_before_persist_whose_row_cannot_be_read_fails_and_writes_nothing() {
+        let store = store("a");
+        let result = run(&store, upsert_before("a"));
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.error.as_deref(), Some(STORE_ERROR));
+        assert_eq!(title(&store, "a").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn control_a_before_persist_of_an_absent_row_succeeds_with_no_before() {
+        let store = store("none");
+        let result = run(&store, upsert_before("fresh"));
+        assert!(result.is_executed(), "{result:?}");
+        let value = result.return_value.clone().unwrap();
+        assert!(value.as_object().is_some_and(|o| !o.contains_key("before")), "{value:?}");
+    }
+
+    use super::derived_fields::Pushing;
+
+    fn run_one(executor: &EffectExecutor, effect: Effect) -> EffectResult {
+        executor.execute_persist_run(&[effect], &BindingContext::new()).remove(0)
+    }
+
+    fn update_a(before: bool) -> Effect {
+        Effect::Persist {
+            operation: PersistOperation::Update,
+            entity_type: "Note".to_string(),
+            data: value(serde_json::json!({ "id": "a", "title": "new" })),
+            id: None,
+            emit: None,
+            guard: None,
+            before,
+        }
+    }
+
+    fn pushing_with_a() -> EffectExecutor {
+        let rows = Arc::new(InMemoryPersistence::new());
+        rows.create("Note", &value(serde_json::json!({ "id": "a", "title": "old" }))).unwrap();
+        EffectExecutor::server().with_persistence(Arc::new(Pushing(rows)))
+    }
+
+    #[test]
+    fn a_before_persist_on_a_batch_capable_store_answers_data_and_before() {
+        let result = run_one(&pushing_with_a(), update_a(true));
+        assert!(result.is_executed(), "{result:?}");
+        let out = result.return_value.clone().unwrap();
+        let title = |key: &str| {
+            let row = out.as_object().and_then(|o| o.get(key))?.as_object()?;
+            row.get("title").and_then(Value::as_str).map(str::to_string)
+        };
+        assert_eq!(title("data").as_deref(), Some("new"), "{out:?}");
+        assert_eq!(title("before").as_deref(), Some("old"), "{out:?}");
+    }
+
+    #[test]
+    fn control_a_persist_without_before_on_a_batch_capable_store_answers_the_row() {
+        let result = run_one(&pushing_with_a(), update_a(false));
+        assert!(result.is_executed(), "{result:?}");
+        let out = result.return_value.clone().unwrap();
+        assert_eq!(out.as_object().and_then(|o| o.get("title")).and_then(Value::as_str), Some("new"), "{out:?}");
+    }
+
+    #[test]
+    fn a_numeric_batch_id_addresses_the_row_as_a_single_persist_does() {
+        let store = store("none");
+        store.rows.create("Note", &value(serde_json::json!({ "id": "5" }))).unwrap();
+        let result = run(&store, batch(serde_json::json!([["delete", "Note", 5]])));
+        assert!(result.is_executed(), "{result:?}");
+        assert!(!held(&store, "5"));
+    }
+
+    #[test]
+    fn a_batch_id_that_is_no_id_fails_the_op_and_writes_nothing() {
+        let store = store("none");
+        let result = run(&store, batch(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["update", "Note", true, { "id": "a", "title": "new" }]
+        ])));
+        assert!(result.is_failed(), "{result:?}");
+        assert!(result.error.clone().unwrap().contains("invalid id"), "{result:?}");
+        assert_eq!(result.code, Some(ServerEffectCode::NoRowKey));
+        assert_eq!(title(&store, "a").as_deref(), Some("old"));
+        assert!(!held(&store, "n"));
+    }
+
+    /// A store that cannot delete, and that answers a create of a row titled `anon` without its id.
+    struct Faulty(InMemoryPersistence);
+
+    impl PersistenceHandler for Faulty {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            let mut row = self.0.create(entity_type, data)?;
+            if data.as_object().and_then(|o| o.get("title")).and_then(Value::as_str) == Some("anon") {
+                row = value(serde_json::json!({ "title": "anon" }));
+            }
+            Ok(row)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.0.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.0.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.0.update(entity_type, id, data)
+        }
+        fn delete(&self, _entity_type: &str, _id: &str) -> Result<(), String> {
+            Err("the store refuses deletes".to_string())
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.0.list(entity_type)
+        }
+    }
+
+    fn run_faulty(ops: serde_json::Value) -> EffectResult {
+        let store = Arc::new(Faulty(InMemoryPersistence::new()));
+        store.0.create("Note", &value(serde_json::json!({ "id": "taken" }))).unwrap();
+        EffectExecutor::server().with_persistence(store).execute(&batch(ops), &BindingContext::new())
+    }
+
+    #[test]
+    fn a_failed_restore_is_carried_by_the_batch_failure() {
+        let result = run_faulty(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["create", "Note", { "id": "taken" }]
+        ]));
+        let error = result.error.clone().unwrap();
+        assert!(error.contains("already exists"), "{error}");
+        assert!(error.contains("not restored: Note n (the store refuses deletes)"), "{error}");
+    }
+
+    /// A store whose create of a row titled `new` fails.
+    struct FailsNewTitle(InMemoryPersistence);
+
+    impl PersistenceHandler for FailsNewTitle {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            if data.as_object().and_then(|o| o.get("title")).and_then(Value::as_str) == Some("new") {
+                return Err("disk full".to_string());
+            }
+            self.0.create(entity_type, data)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.0.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.0.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.0.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.0.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.0.list(entity_type)
+        }
+    }
+
+    fn over_failing_create(effect: Effect) -> (EffectResult, Arc<FailsNewTitle>) {
+        let store = Arc::new(FailsNewTitle(InMemoryPersistence::new()));
+        store.0.create("Note", &value(serde_json::json!({ "id": "a", "title": "old" }))).unwrap();
+        let result = EffectExecutor::server().with_persistence(store.clone()).execute(&effect, &BindingContext::new());
+        (result, store)
+    }
+
+    fn title_of(store: &InMemoryPersistence, id: &str) -> Option<String> {
+        let row = store.find("Note", id).unwrap()?;
+        row.as_object().and_then(|o| o.get("title")).and_then(Value::as_str).map(str::to_string)
+    }
+
+    fn upsert(title: &str) -> Effect {
+        Effect::Persist {
+            operation: PersistOperation::Upsert,
+            entity_type: "Note".to_string(),
+            data: value(serde_json::json!({ "id": "a", "title": title })),
+            id: None,
+            emit: None,
+            guard: None,
+            before: false,
+        }
+    }
+
+    #[test]
+    fn a_failed_create_after_the_fallback_delete_restores_the_row() {
+        let (result, store) = over_failing_create(upsert("new"));
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(result.error.as_deref(), Some("disk full"));
+        assert_eq!(title_of(&store.0, "a").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_failed_create_after_the_fallback_delete_in_a_batch_restores_the_row_and_undoes_earlier_ops() {
+        let (result, store) = over_failing_create(batch(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["upsert", "Note", { "id": "a", "title": "new" }]
+        ])));
+        assert!(result.is_failed(), "{result:?}");
+        assert!(!result.error.clone().unwrap().contains("not restored"), "{result:?}");
+        assert_eq!(title_of(&store.0, "a").as_deref(), Some("old"));
+        assert!(store.0.find("Note", "n").unwrap().is_none());
+    }
+
+    #[test]
+    fn control_a_fallback_upsert_whose_create_succeeds_replaces_the_row() {
+        let (result, store) = over_failing_create(upsert("fine"));
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(title_of(&store.0, "a").as_deref(), Some("fine"));
+    }
+
+    #[test]
+    fn a_numeric_data_id_addresses_the_same_row_as_a_numeric_tuple_id() {
+        let store = store("none");
+        store.rows.create("Note", &value(serde_json::json!({ "id": "5", "title": "old" }))).unwrap();
+        let update = Effect::Persist {
+            operation: PersistOperation::Update,
+            entity_type: "Note".to_string(),
+            data: value(serde_json::json!({ "id": 5, "title": "new" })),
+            id: None,
+            emit: None,
+            guard: None,
+            before: false,
+        };
+        let result = run(&store, update);
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(title(&store, "5").as_deref(), Some("new"));
+        let result = run(&store, batch(serde_json::json!([["upsert", "Note", { "id": 5, "title": "again" }]])));
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(title(&store, "5").as_deref(), Some("again"));
+        assert_eq!(store.rows.list("Note").unwrap().len(), 3, "no second row under another key");
+    }
+
+    #[test]
+    fn a_write_answered_without_an_id_is_named_as_not_undoable() {
+        let batched = run_faulty(serde_json::json!([["create", "Note", { "title": "anon" }]]));
+        let error = batched.error.clone().unwrap();
+        assert!(error.contains("not restored: written, not undoable: Note"), "{error}");
+        let single = Effect::Persist {
+            operation: PersistOperation::Create,
+            entity_type: "Note".to_string(),
+            data: value(serde_json::json!({ "title": "anon" })),
+            id: None,
+            emit: None,
+            guard: None,
+            before: false,
+        };
+        let store = Arc::new(Faulty(InMemoryPersistence::new()));
+        let result = EffectExecutor::server().with_persistence(store).execute(&single, &BindingContext::new());
+        let error = result.error.clone().unwrap();
+        assert!(error.contains("written, not undoable: Note"), "{error}");
+    }
+
+    #[test]
+    fn control_a_refused_write_is_not_named_as_written() {
+        let result = run_faulty(serde_json::json!([["create", "Note", { "id": "taken" }]]));
+        let error = result.error.clone().unwrap();
+        assert!(!error.contains("not undoable"), "{error}");
+    }
+
+    /// A store that applies a write of a row titled `lost` and then answers an error, refuses one titled `refused`
+    /// before writing, answers a create titled `raced` with an error while another writer's row takes its key, and
+    /// counts its reads.
+    #[derive(Default)]
+    struct WritesThenErrors {
+        rows: InMemoryPersistence,
+        finds: std::sync::atomic::AtomicUsize,
+    }
+
+    fn titled(data: &Value, title: &str) -> bool {
+        data.as_object().and_then(|o| o.get("title")).and_then(Value::as_str) == Some(title)
+    }
+
+    impl PersistenceHandler for WritesThenErrors {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            if titled(data, "refused") {
+                return Err("disk full".to_string());
+            }
+            if titled(data, "raced") {
+                let mut theirs = data.clone();
+                if let Some(row) = theirs.as_object_mut() {
+                    row.insert("title".into(), Value::string("theirs"));
+                }
+                self.rows.create(entity_type, &theirs)?;
+                return Err("already exists".to_string());
+            }
+            let row = self.rows.create(entity_type, data)?;
+            if titled(data, "lost") {
+                return Err("connection reset".to_string());
+            }
+            Ok(row)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.rows.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.finds.fetch_add(1, Ordering::SeqCst);
+            self.rows.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.rows.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.rows.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.rows.list(entity_type)
+        }
+        fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
+            match op {
+                RowWriteOp::Upsert { entity_type, data } if titled(data, "lost") => {
+                    Some(self.rows.create(entity_type, data).and_then(|_| Err("connection reset".to_string())))
+                }
+                RowWriteOp::Create { data, .. } if titled(data, "typed") => Some(Err("connection reset".to_string())),
+                _ => None,
+            }
+        }
+    }
+
+    fn run_lossy(ops: serde_json::Value) -> (EffectResult, Arc<WritesThenErrors>) {
+        let store = Arc::new(WritesThenErrors::default());
+        store.rows.create("Note", &value(serde_json::json!({ "id": "a", "title": "old" }))).unwrap();
+        let result = EffectExecutor::server().with_persistence(store.clone()).execute(&batch(ops), &BindingContext::new());
+        (result, store)
+    }
+
+    fn assert_undone(result: &EffectResult, store: &WritesThenErrors) {
+        assert!(result.is_failed(), "{result:?}");
+        let error = result.error.clone().unwrap();
+        assert!(error.contains("connection reset") && !error.contains("not restored"), "{error}");
+        assert!(store.rows.find("Note", "x").unwrap().is_none(), "the written row is undone");
+        assert!(store.rows.find("Note", "n").unwrap().is_none(), "the earlier op is undone");
+        assert_eq!(title_of(&store.rows, "a").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn an_upsert_the_store_wrote_then_reported_as_an_error_is_undone_with_the_batch() {
+        let (result, store) = run_lossy(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["upsert", "Note", { "id": "x", "title": "lost" }]
+        ]));
+        assert_undone(&result, &store);
+    }
+
+    #[test]
+    fn a_create_the_store_wrote_then_reported_as_an_error_is_undone_with_the_batch() {
+        let (result, store) = run_lossy(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["create", "Note", { "id": "x", "title": "lost" }]
+        ]));
+        assert_undone(&result, &store);
+    }
+
+    #[test]
+    fn control_a_create_the_store_refused_before_writing_reads_nothing_extra_on_success_paths() {
+        let (result, store) = run_lossy(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["create", "Note", { "id": "x" }]
+        ]));
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(store.finds.load(Ordering::SeqCst), 2, "one duplicate check per create");
+
+        let (result, store) = run_lossy(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["create", "Note", { "id": "x", "title": "refused" }]
+        ]));
+        let error = result.error.clone().unwrap();
+        assert!(error.contains("disk full") && !error.contains("not restored"), "{error}");
+        assert_eq!(store.finds.load(Ordering::SeqCst), 3, "the failure reads the refused row once");
+        assert!(store.rows.find("Note", "n").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unconfirmed_row_another_writer_created_is_not_deleted_by_the_undo() {
+        let (result, store) = run_lossy(serde_json::json!([
+            ["create", "Note", { "id": "n" }],
+            ["create", "Note", { "id": "x", "title": "raced" }]
+        ]));
+        let error = result.error.clone().unwrap();
+        assert!(error.contains("not restored: present, not written by this batch: Note x"), "{error}");
+        assert_eq!(title_of(&store.rows, "x").as_deref(), Some("theirs"));
+        assert!(store.rows.find("Note", "n").unwrap().is_none(), "the earlier op is undone");
+    }
+
+    #[test]
+    fn control_a_conditional_create_that_errors_never_deletes_the_row_already_there() {
+        let (result, store) = run_lossy(serde_json::json!([["create", "Note", { "id": "a", "title": "typed" }]]));
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(title_of(&store.rows, "a").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn a_created_row_without_an_id_fails_its_op() {
+        let result = run_faulty(serde_json::json!([["create", "Note", { "title": "anon" }]]));
+        assert!(result.is_failed(), "{result:?}");
+        assert!(result.error.clone().unwrap().contains("without a string id"), "{result:?}");
     }
 }

@@ -147,12 +147,15 @@ fn desktop_label(kind: DesktopKind) -> &'static str {
 }
 
 /// Parsers of the Linux kernel's text interfaces; pure, so they are checked against fixtures on any host.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod procfs {
-    use super::{round1, text, Value, ValueMap};
+    #[cfg(any(not(target_os = "macos"), test))]
+    use super::round1;
+    use super::{text, Value, ValueMap};
     use std::net::Ipv4Addr;
+    #[cfg(any(not(target_os = "macos"), test))]
     use std::path::Path;
 
+    #[cfg(any(not(target_os = "macos"), test))]
     pub(super) fn cpu_percent(stat: &str) -> Option<f64> {
         let line = stat.lines().next()?;
         let mut fields = line.split_whitespace();
@@ -173,6 +176,7 @@ mod procfs {
         Some(round1(100.0 * (1.0 - idle as f64 / total as f64)))
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     /// `(total, available)` in bytes; a kernel without `MemAvailable` gets the free + buffers + cached estimate.
     pub(super) fn memory(meminfo: &str) -> Option<(f64, f64)> {
         let (mut total, mut available, mut free, mut buffers, mut cached) = (None, None, 0, 0, 0);
@@ -198,6 +202,7 @@ mod procfs {
         Some((total as f64 * 1024.0, available as f64 * 1024.0))
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     /// The fields `os/process-list` reads from `/proc/<pid>/stat`.
     #[derive(Debug, PartialEq)]
     pub(super) struct ProcessStat {
@@ -209,6 +214,7 @@ mod procfs {
         pub(super) rss_pages: u64,
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     /// The name is everything between the first `(` and the last `)`: it may itself hold spaces and parentheses.
     pub(super) fn process_stat(stat: &str) -> Option<ProcessStat> {
         let open = stat.find('(')?;
@@ -229,6 +235,7 @@ mod procfs {
         })
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     /// `/proc/<pid>/cmdline`: the arguments, each ended by a NUL.
     pub(super) fn cmdline(raw: &[u8]) -> Vec<String> {
         let body = raw.strip_suffix(&[0]).unwrap_or(raw);
@@ -238,19 +245,23 @@ mod procfs {
         body.split(|b| *b == 0).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect()
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     /// The boot time in seconds since the epoch (`btime` of `/proc/stat`).
     pub(super) fn boot_time(stat: &str) -> Option<f64> {
         stat.lines().find_map(|line| line.strip_prefix("btime ")?.trim().parse::<f64>().ok())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn uptime(raw: &str) -> Option<f64> {
         raw.split_whitespace().next()?.parse().ok()
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     fn unescape(field: &str) -> String {
         field.replace("\\040", " ")
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     fn is_virtual(fs_type: &str) -> bool {
         matches!(
             fs_type,
@@ -276,6 +287,7 @@ mod procfs {
         )
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     pub(super) fn mounts(raw: &str) -> Vec<Value> {
         let mut out = Vec::new();
         for line in raw.lines() {
@@ -296,6 +308,7 @@ mod procfs {
         out
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     /// The type of the mount whose point is the longest prefix of `path`.
     pub(super) fn fs_type_for(path: &Path, raw_mounts: &str) -> Option<String> {
         let mut best: Option<(usize, &str)> = None;
@@ -416,13 +429,13 @@ pub(super) fn terminate(op: OsOp, pid: u32) -> Result<(), OsError> {
 }
 
 /// A Windows file time (100 ns ticks since 1601) as seconds since 1970.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn filetime_unix_seconds(ticks: u64) -> f64 {
     ticks as f64 / 1e7 - 11_644_473_600.0
 }
 
 /// A span of Windows file-time ticks (100 ns each) as seconds.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn filetime_seconds(ticks: u64) -> f64 {
     ticks as f64 / 1e7
 }
@@ -431,7 +444,7 @@ fn filetime_seconds(ticks: u64) -> f64 {
 mod windows;
 
 /// `KERN_PROCARGS2` of one process: the argument count, the executable path, NUL padding, then the arguments.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn procargs2(raw: &[u8]) -> Vec<String> {
     let Some((count, rest)) = raw.split_first_chunk::<4>() else {
         return Vec::new();

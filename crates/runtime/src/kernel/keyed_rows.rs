@@ -176,10 +176,10 @@ impl crate::kernel::Turn<'_> {
         source_payload: &Value,
         user: Value,
     ) -> Result<String, String> {
-        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
+        let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
             return Err(format!("the `per` key's listener `{trait_name}` is not registered"));
         };
-        let initial = self.get_initial_state(trait_name).unwrap_or_default();
+        let initial = self.kernel().get_initial_state(trait_name).unwrap_or_default();
         let ctx = self.step_context(self.step_facts(&trait_def, &initial, source_payload.clone(), &user, self.stamp_now()));
         match Evaluator::new().evaluate(&key.expr, &ctx) {
             Ok(value) => match value.as_str() {
@@ -196,7 +196,7 @@ impl crate::kernel::Turn<'_> {
     /// over the request's payload, as that listen's delivery would step it. `None` with no such listen, with several that
     /// differ, or with a key that is not a non-empty string.
     pub(super) fn listen_row_of_request(&self, trait_name: &str, event: &str, payload: &Value) -> Option<String> {
-        let keys = self.program().listeners.row_keys_for(trait_name, event);
+        let keys = self.kernel().program().listeners.row_keys_for(trait_name, event);
         let [expr] = keys.as_slice() else { return None };
         let reads_user = expr.any_string(|s| s == "@user" || s.starts_with("@user."));
         let user = if reads_user { self.session_user().ok()? } else { Value::Null };
@@ -207,15 +207,15 @@ impl crate::kernel::Turn<'_> {
     /// A viewer's request to a program-wide trait's input that one `per` listen keys, as that listen's delivery (EXEC-STEP-1a,
     /// EXEC-DIST-9): it steps the row the listen names on the program-wide instance, working for the viewer.
     pub(super) fn program_request_delivery(&self, trait_name: &str, event: &str, payload: &Value) -> Option<CascadeItem> {
-        let keys = self.program().listeners.row_keys_for(trait_name, event);
+        let keys = self.kernel().program().listeners.row_keys_for(trait_name, event);
         tracing::debug!(
             target: "almadar:runtime:request-row",
-            trait_name, event, session = ?self.thread_session(), program_wide = self.program_wide(trait_name), per_keys = keys.len(),
+            trait_name, event, session = ?self.thread_session(), program_wide = self.kernel().program_wide(trait_name), per_keys = keys.len(),
             "request:program-delivery?"
         );
         let asker = self.thread_session()?;
-        if self.effect_executor.environment().is_client()
-            || !self.program_wide(trait_name)
+        if self.kernel().effect_executor.environment().is_client()
+            || !self.kernel().program_wide(trait_name)
             || orbital_core_base::events::is_bus_excluded_event(event)
         {
             return None;
@@ -227,7 +227,7 @@ impl crate::kernel::Turn<'_> {
             event: event.to_string(),
             payload: Arc::clone(&shared),
             payload_digest: None,
-            delivery: Arc::new(crate::effects::response::delivery_record_value(event, payload, &self.emit_source(trait_name))),
+            delivery: Arc::new(crate::effects::response::delivery_record_value(event, payload, &self.kernel().emit_source(trait_name))),
             source_payload: shared,
             listen_guard: None,
             fans_out: false,
@@ -251,7 +251,7 @@ impl crate::kernel::Turn<'_> {
     /// Whether `trait_name`'s entity holds no row `row` yet: a seed naming it makes it and runs `INIT` once.
     pub(super) fn keyed_row_absent(&self, trait_name: &str, row: &str) -> Result<bool, Fault> {
         let io = self.step_io();
-        let found = io.find(&self.entity_type_of(trait_name), row);
+        let found = io.find(&self.kernel().entity_type_of(trait_name), row);
         if io.suspended() {
             return Err(Fault::Suspended);
         }
@@ -266,7 +266,7 @@ impl crate::kernel::Turn<'_> {
     /// Create the row of `trait_name`'s entity named `row` (its `id` is the key, every other field a declared
     /// default) unless the entity already holds it.
     pub(super) fn create_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
-        let entity_type = self.entity_type_of(trait_name);
+        let entity_type = self.kernel().entity_type_of(trait_name);
         let io = self.step_io();
         let found = io.find(&entity_type, row);
         if io.suspended() {
@@ -276,7 +276,7 @@ impl crate::kernel::Turn<'_> {
             return Ok(());
         }
         let id: ValueMap = ValueMap::from_iter([("id".into(), Value::string(row.to_string()))]);
-        let made = self.new_rows(&entity_type, &[Value::object(id)]).remove(0);
+        let made = self.kernel().new_rows(&entity_type, &[Value::object(id)]).remove(0);
         let created = io.create(&entity_type, &made);
         if io.suspended() {
             return Err(Fault::Suspended);
@@ -308,7 +308,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Value, KernelError> {
         let refused = self.key_refusal(trait_name, event);
         let before = out.len();
-        let source = self.emit_source(emitter);
+        let source = self.kernel().emit_source(emitter);
         let payload = refused.payload();
         self.collect_listener_targets(&source, emitter, DELIVERY_REJECTED, &payload, &[], out);
         if out.len() == before {
@@ -328,14 +328,14 @@ impl crate::kernel::Turn<'_> {
     /// (EXEC-TICK-5), so dropping the row ends its ticks.
     pub(super) fn keyed_row_is_quiet(&self, trait_name: &str, row: &str) -> bool {
         let Some(def) = self
-            .program()
+            .kernel().program()
             .trait_definitions
             .get(trait_name)
             .cloned()
         else {
             return false;
         };
-        let entity_type = self.entity_type_of(trait_name);
+        let entity_type = self.kernel().entity_type_of(trait_name);
         let entity = self.read_trait_entity(trait_name, &entity_type, row);
         self.row_quiet(&def, &entity_type, row, &self.current_state_name(trait_name, Some(row)), &entity)
     }
@@ -353,7 +353,7 @@ impl crate::kernel::Turn<'_> {
         if self.has_deferred_asks(&def.name, row) {
             return false;
         }
-        let defaults = self.program().entity_defaults.get(entity_type).cloned().unwrap_or_default();
+        let defaults = self.kernel().program().entity_defaults.get(entity_type).cloned().unwrap_or_default();
         RuntimeKernel::non_default_fields(entity) == RuntimeKernel::non_default_fields(&defaults)
     }
 
@@ -389,18 +389,18 @@ impl crate::kernel::Turn<'_> {
     /// instance its record holds goes now, with no search of the instance table and no change of the thread's session;
     /// one still waiting on deferred I/O goes when that settles, and the record with the last of them.
     pub(super) fn exit_store_call(&self, key: &str) {
-        for trait_name in self.records.close_frame(key) {
-            if self.records.has_deferred(KeyRef::Frame(key), &trait_name, key) {
+        for trait_name in self.kernel().records.close_frame(key) {
+            if self.kernel().records.has_deferred(KeyRef::Frame(key), &trait_name, key) {
                 continue;
             }
             self.drop_held_frame_instance(key, &trait_name);
         }
-        self.records.settle_frame(key);
+        self.kernel().records.settle_frame(key);
     }
 
     fn drop_held_frame_instance(&self, key: &str, trait_name: &str) {
         match self.drop_frame_instance(key, trait_name) {
-            Ok(()) => self.records.release_from_frame(key, trait_name),
+            Ok(()) => self.kernel().records.release_from_frame(key, trait_name),
             Err(fault) => {
                 let error = match fault {
                     Fault::Kernel(error) => error.to_string(),
@@ -421,19 +421,19 @@ impl crate::kernel::Turn<'_> {
 
     /// [`Self::row_process`], read by a borrowed key: a lookup that finds nothing to do allocates no key.
     pub(super) fn with_row_process<R>(&self, trait_name: &str, row: &str, read: impl FnOnce(KeyRef<'_>) -> R) -> Option<R> {
-        if self.records.holds(KeyRef::Frame(row)) {
+        if self.kernel().records.holds(KeyRef::Frame(row)) {
             return Some(read(KeyRef::Frame(row)));
         }
         let session = self.thread_session();
-        if session.is_none() && self.is_keyed_row(trait_name, row) {
-            return Some(read(KeyRef::Row(&self.row_owner(trait_name), row)));
+        if session.is_none() && self.kernel().is_keyed_row(trait_name, row) {
+            return Some(read(KeyRef::Row(&self.kernel().row_owner(trait_name), row)));
         }
         let key = table_key(session.as_deref())?;
         Some(read(KeyRef::of(&key)))
     }
 
     fn has_deferred_asks(&self, trait_name: &str, row: &str) -> bool {
-        self.with_row_process(trait_name, row, |process| self.records.has_deferred(process, trait_name, row)).unwrap_or(false)
+        self.with_row_process(trait_name, row, |process| self.kernel().records.has_deferred(process, trait_name, row)).unwrap_or(false)
     }
 
     /// A trait of an answered store ask whose deferred I/O settled: it goes, and the frame's record with the last one.
@@ -441,27 +441,27 @@ impl crate::kernel::Turn<'_> {
         if self.has_deferred_asks(trait_name, row) {
             return Ok(());
         }
-        if self.records.frame_holds(row, trait_name) {
+        if self.kernel().records.frame_holds(row, trait_name) {
             self.drop_frame_instance(row, trait_name)?;
-            self.records.release_from_frame(row, trait_name);
+            self.kernel().records.release_from_frame(row, trait_name);
         }
-        self.records.settle_frame(row);
+        self.kernel().records.settle_frame(row);
         Ok(())
     }
 
     /// Drop the instance of `trait_name` a store call holds under `key`: its state, its frames and its entity row, all
     /// in the program session the driver ran in.
     fn drop_frame_instance(&self, key: &str, trait_name: &str) -> Result<(), Fault> {
-        let entity_type = self.entity_type_of(trait_name);
+        let entity_type = self.kernel().entity_type_of(trait_name);
         let io = self.step_io();
         let deleted = io.delete(&entity_type, key);
         if io.suspended() {
             return Err(Fault::Suspended);
         }
-        self.records.remove_state(KeyRef::Frame(key), trait_name, key);
-        self.forget_row_frames(&SessionKey::Program, trait_name, &entity_type, key);
+        self.kernel().records.remove_state(KeyRef::Frame(key), trait_name, key);
+        self.kernel().forget_row_frames(&SessionKey::Program, trait_name, &entity_type, key);
         #[cfg(feature = "wire-drivers")]
-        self.tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
+        self.kernel().tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }
@@ -471,21 +471,21 @@ impl crate::kernel::Turn<'_> {
     fn forget_row_deadlines(&self, trait_name: &str, row: &str) {
         let session = self.thread_session();
         if let Some(here) = table_key(session.as_deref()) {
-            self.records.forget_row_deadlines(KeyRef::of(&here), trait_name, row);
+            self.kernel().records.forget_row_deadlines(KeyRef::of(&here), trait_name, row);
         }
         if session.is_some() {
-            self.records.forget_row_deadlines(KeyRef::Program, trait_name, row);
+            self.kernel().records.forget_row_deadlines(KeyRef::Program, trait_name, row);
         }
-        self.records.forget_row_deadlines(KeyRef::Row(&self.row_owner(trait_name), row), trait_name, row);
+        self.kernel().records.forget_row_deadlines(KeyRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
     }
 
     /// Drop the row of `trait_name` named `row`: its state, frame and entity row. The entity row stays while another
     /// session still holds an instance of it.
     pub(super) fn drop_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
-        self.forget_postponed(self.thread_session().as_deref(), trait_name, row);
-        let entity_type = self.entity_type_of(trait_name);
+        self.kernel().forget_postponed(self.thread_session().as_deref(), trait_name, row);
+        let entity_type = self.kernel().entity_type_of(trait_name);
         let here = self.row_process(trait_name, row);
-        let held_elsewhere = self.records.row_held_by_another_record(trait_name, row, here.as_ref().map(|process| process.key_ref()));
+        let held_elsewhere = self.kernel().records.row_held_by_another_record(trait_name, row, here.as_ref().map(|process| process.key_ref()));
         // The host ask comes before any change to the kernel's own state: a drop that parks on it replays from the
         // state it started in and asks what it asked (EXEC-STEP-7).
         let io = self.step_io();
@@ -497,34 +497,34 @@ impl crate::kernel::Turn<'_> {
         if io.suspended() {
             return Err(Fault::Suspended);
         }
-        let frame = self.row_frame_key(trait_name, row);
+        let frame = self.kernel().row_frame_key(trait_name, row);
         if let Some(session) = self.session_key() {
-            self.records.push_removed_row(&session, frame);
+            self.kernel().records.push_removed_row(&session, frame);
         }
         if let Some(session) = self.session_key() {
-            self.forget_row_frames(&session, trait_name, &entity_type, row);
+            self.kernel().forget_row_frames(&session, trait_name, &entity_type, row);
         }
         if let Some(process @ ProcessKey::Row(..)) = &here {
-            self.session_lives.close_guests_of(process.key_ref());
+            self.kernel().session_lives.close_guests_of(process.key_ref());
         }
         if let Some(process) = &here {
-            self.records.remove_state(process.key_ref(), trait_name, row);
-            self.records.exit_row(process.key_ref(), trait_name, row);
+            self.kernel().records.remove_state(process.key_ref(), trait_name, row);
+            self.kernel().records.exit_row(process.key_ref(), trait_name, row);
         }
         self.forget_row_deadlines(trait_name, row);
         #[cfg(feature = "wire-drivers")]
         self.end_socket_holder_row(trait_name, row);
         if self.thread_session().is_none() {
-            self.forget_row_asker(trait_name, row);
+            self.kernel().forget_row_asker(trait_name, row);
         }
-        self.notify_proc_down(&super::process::ProcessId::Row(self.row_owner(trait_name), row.to_string()), "ended", None);
+        self.kernel().notify_proc_down(&super::process::ProcessId::Row(self.kernel().row_owner(trait_name), row.to_string()), "ended", None);
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }
 
     /// The keyed rows the current session dropped since its client was last told, as frames to remove (EXEC-DIST-7).
     pub(super) fn take_removed_rows(&self) -> Vec<String> {
-        self.session_key().map(|session| self.records.take_removed_rows(&session)).unwrap_or_default()
+        self.session_key().map(|session| self.kernel().records.take_removed_rows(&session)).unwrap_or_default()
     }
 
     /// Record a keyed ask the step in flight deferred, to be ended by an event of `routes` carrying its `key`.
@@ -546,7 +546,7 @@ impl crate::kernel::Turn<'_> {
         };
         let Some(process) = self.row_process(&trait_name, &row) else { return };
         let held = routes.clone();
-        self.records.note_deferred(
+        self.kernel().records.note_deferred(
             &process,
             trait_name,
             row,
@@ -554,7 +554,7 @@ impl crate::kernel::Turn<'_> {
                 key: key.to_string(),
                 routes,
                 call,
-                seq: self.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                seq: self.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             },
             key,
             &held,
@@ -564,13 +564,13 @@ impl crate::kernel::Turn<'_> {
     /// The deferred asks named by `keys` end, as `cancel-call` of those keys ends them on the host: a row left with
     /// none is checked for quiet when the step that cancelled them is over.
     pub(super) fn end_asks_of_keys(&self, keys: &[&str]) {
-        self.queue_quiet_checks(self.records.end_deferred_of_keys(keys));
+        self.queue_quiet_checks(self.kernel().records.end_deferred_of_keys(keys));
     }
 
     /// A keyed ask of `row` ended outside any dispatch, as a stream does when its source ends and the host closes the
     /// key: its record goes, and the row is dropped if that leaves it quiet (EXEC-STEP-1b).
     pub fn end_keyed_ask(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {
-        if self.refuses_closed_ask(key, true) {
+        if self.kernel().refuses_closed_ask(key, true) {
             return Ok(());
         }
         self.admit_entry()?;
@@ -588,7 +588,7 @@ impl crate::kernel::Turn<'_> {
     /// The row of `trait_name` named `row` lost its last deferred ask outside a step of its own.
     pub(super) fn end_asks_of_row_key(&self, trait_name: &str, row: &str, key: &str) {
         let Some(process) = self.row_process(trait_name, row) else { return };
-        if self.records.end_deferred_ask(process.key_ref(), trait_name, row, key).is_some_and(|(_, emptied)| emptied) {
+        if self.kernel().records.end_deferred_ask(process.key_ref(), trait_name, row, key).is_some_and(|(_, emptied)| emptied) {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
         }
     }
@@ -643,10 +643,10 @@ impl crate::kernel::Turn<'_> {
         queue: &VecDeque<CascadeItem>,
         drop: &RowDrop,
     ) -> Result<(), Fault> {
-        if self.records.frame_retired(&drop.row) {
+        if self.kernel().records.frame_retired(&drop.row) {
             return self.drop_retired_ask_row(&drop.trait_name, &drop.row);
         }
-        if drop.settled && (!self.is_keyed_row(&drop.trait_name, &drop.row) || self.keyed_instance_missing(&drop.trait_name, &drop.row)) {
+        if drop.settled && (!self.kernel().is_keyed_row(&drop.trait_name, &drop.row) || self.keyed_instance_missing(&drop.trait_name, &drop.row)) {
             return Ok(());
         }
         self.drop_quiet_row(queued_in, queue, &drop.default_row, &drop.trait_name, &drop.row)
@@ -662,8 +662,8 @@ impl crate::kernel::Turn<'_> {
     ) {
         let key = payload.get_path("key");
         let key = key.as_deref().and_then(|k| k.as_str());
-        let settled = self.with_row_process(trait_name, row, |process| (self.records.settle_deferred(process, trait_name, row, event, key) == Some(true)).then(|| process.owned()).flatten());
-        if let Some(Some(process)) = settled.filter(|_| self.records.frame_retired(row)) {
+        let settled = self.with_row_process(trait_name, row, |process| (self.kernel().records.settle_deferred(process, trait_name, row, event, key) == Some(true)).then(|| process.owned()).flatten());
+        if let Some(Some(process)) = settled.filter(|_| self.kernel().records.frame_retired(row)) {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
         }
     }
@@ -685,10 +685,10 @@ mod session_end_tests {
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
-            seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            seq: kernel.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let session = kernel.session_key().expect("a session is entered");
-        kernel.records.push_deferred_ask(&session, ("Fetch".to_string(), "row-1".to_string()), ask);
+        kernel.kernel().records.push_deferred_ask(&session, ("Fetch".to_string(), "row-1".to_string()), ask);
     }
 
     fn defer_in(kernel: &RuntimeKernel, session: &str, key: &str) {

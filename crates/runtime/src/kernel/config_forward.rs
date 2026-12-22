@@ -46,7 +46,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     fn composed_config(&self, trait_def: &TraitDefinition, user: &Value, depth: usize) -> Value {
-        let defaults = self.trait_config_defaults(trait_def);
+        let defaults = self.kernel().trait_config_defaults(trait_def);
         let wired: Vec<(&String, &SExpression)> = trait_def
             .config
             .iter()
@@ -93,7 +93,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The trait that composes `child`: its direct embedding host ([`EmbedIndex::ancestors`]).
     fn composer_of(&self, child: &str) -> Option<Arc<TraitDefinition>> {
-        let program = self.program();
+        let program = self.kernel().program();
         let host = program.embed_index.ancestors(child).first().cloned()?;
         program.trait_definitions.get(&host).cloned()
     }

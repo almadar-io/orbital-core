@@ -1,11 +1,12 @@
 //! The kernel drives every message's cascade to its next wait and sends its end where its reply goes (P-058 step 11,
 //! W3): a runner only gives the scope a dispatch's asks are answered in, and hears what a cascade nobody waits on did.
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::completion_route::{RouteEnd, RouteRun};
-use super::owners::{AnswerOn, CalledAnswer, HostHandle, OwnerRunner, YieldedTurn};
+use super::owners::{AnswerOn, CalledAnswer, ChildWait, HostHandle, OwnerRunner, YieldedTurn};
 use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
 use super::RuntimeKernel;
-use crate::resumable::{Asking, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, PendingRequest, Progress, Turn};
+use crate::resumable::{Asking, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, LaterDone, PendingRequest, Progress, Turn};
 use orbital_core_base::value::Value;
 use std::sync::{Arc, Weak};
 
@@ -29,16 +30,27 @@ pub struct Answering {
     dispatch: Option<u64>,
     pool: Option<u64>,
     parked: bool,
+    host: Option<u64>,
 }
 
 impl Answering {
     /// An answer no cascade waits on.
     pub fn outside() -> Self {
-        Answering { ask: AskId::mint(), dispatch: None, pool: None, parked: false }
+        Answering { ask: AskId::mint(), dispatch: None, pool: None, parked: false, host: None }
     }
 
     pub(crate) fn of(ask: AskId, dispatch: u64, pool: Option<u64>, parked: bool) -> Self {
-        Answering { ask, dispatch: Some(dispatch), pool, parked }
+        Answering { ask, dispatch: Some(dispatch), pool, parked, host: None }
+    }
+
+    /// This answer for a turn whose asks the host answers under `token`.
+    pub(crate) fn for_host(self, token: Option<u64>) -> Self {
+        Answering { host: token, ..self }
+    }
+
+    /// The host flight of the turn that waits on this answer: work posted for it parks its host asks there too.
+    pub(crate) fn host(&self) -> Option<u64> {
+        self.host
     }
 
     pub fn ask(&self) -> AskId {
@@ -59,9 +71,20 @@ impl Answering {
     }
 }
 
+/// Who performs an unkeyed `os/` read that is later work: the one fact by which drivers partition a batch differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OsReads {
+    /// The driver has an asking scope, which starts the read.
+    ScopeStarts,
+    /// The driver has no asking scope: the read goes to its answerer with the other asks.
+    AnswererReads,
+}
+
 /// How a host answers the asks of one dispatch it was handed, for as long as that dispatch lives.
 pub trait AskScope: Send + Sync {
     fn answer(&self, kernel: &RuntimeKernel, ask: &Answering, request: &IoRequest) -> IoAnswer;
+    /// Start an ask that is later work ([`IoRequest::is_later_work`]) without waiting on its I/O; `done` takes its answer.
+    fn start_later(&self, kernel: &RuntimeKernel, ask: &Answering, request: &IoRequest, done: LaterDone);
     /// What a run the scope's dispatch starts carries, so a unit it calls another owner for is answered in this scope.
     fn handle(&self) -> Option<HostHandle> {
         None
@@ -80,6 +103,7 @@ pub enum AskScopeOf<'a> {
 
 /// A host's answer's route run as its owner's message (P-058 L3): its site and key, the route, who asked, and what is
 /// held until it has run (the asking lineage's ticket, a store call's booked work).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct RouteReply {
     pub(crate) site: CallSite,
     pub(crate) key: String,
@@ -109,6 +133,7 @@ pub(crate) enum ReplyTo {
     /// A unit another owner called this kernel for (P-058 L2): its caller waits on the answer.
     Called(CalledAnswer),
     /// A host's answer's route (P-058 L3).
+    #[cfg(not(target_arch = "wasm32"))]
     Completion(Box<RouteReply>),
 }
 
@@ -119,6 +144,7 @@ impl ReplyTo {
             ReplyTo::StorePass(call) => format!("store-pass:{}", call.key()),
             ReplyTo::Viewer { thread, .. } => format!("viewer:{}", thread.context.session().or(thread.context.asker().map(|asker| &**asker)).unwrap_or("program")),
             ReplyTo::Called(called) => format!("called:{}", called.what()),
+            #[cfg(not(target_arch = "wasm32"))]
             ReplyTo::Completion(end) => format!("completion:{}:{}", end.site.trait_name, end.route.event),
         }
     }
@@ -129,11 +155,24 @@ impl ReplyTo {
 /// tells its reply that the cascade ended unrun.
 pub(crate) struct Held {
     reply: Option<ReplyTo>,
-    scope: Box<dyn AskScope>,
+    scope: Arc<dyn AskScope>,
     runner: Weak<dyn OwnerRunner>,
     program: Weak<RuntimeKernel>,
     pub(crate) token: Option<u64>,
     locale: Option<String>,
+}
+
+impl YieldedTurn {
+    /// The rest of the cascade `held` drives, stopped at `continuation`: not yet parked, resumed or answered.
+    fn of(continuation: DispatchContinuation, held: Held) -> Self {
+        let what = held.what();
+        let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
+        #[cfg(not(target_arch = "wasm32"))]
+        let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
+        #[cfg(target_arch = "wasm32")]
+        let completion = false;
+        YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None }
+    }
 }
 
 impl Held {
@@ -154,6 +193,7 @@ impl Held {
         match &self.reply {
             Some(ReplyTo::StorePass(call)) => Some(call.key().to_string()),
             // A store driver's answer runs as its frame's message: its rest goes back to that frame (P-058 L5).
+            #[cfg(not(target_arch = "wasm32"))]
             Some(ReplyTo::Completion(end)) => end.frame.clone(),
             _ => None,
         }
@@ -164,36 +204,33 @@ impl Held {
         let program = self.program.upgrade();
         let on = program.as_deref().unwrap_or(kernel);
         let _viewer = self.viewer_thread().map(|thread| on.viewer_turn(&thread));
+        #[cfg(not(target_arch = "wasm32"))]
         let _requester = match &self.reply {
             Some(ReplyTo::Completion(end)) => Some(kernel.turn(Arc::clone(&end.context))),
             _ => None,
         };
-        let replies = {
-            let scope = &self.scope;
-            let _off = super::scheduler::host_answer_scope();
-            let answering = Answering::of(ask, continuation.dispatch_id(), Some(pool), true);
-            let answer = |request: &IoRequest| scope.answer(kernel, &answering, request);
-            #[cfg(feature = "std")]
-            let replies = crate::resumable::answer_batch(requests, &answer);
-            #[cfg(not(feature = "std"))]
-            let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
-            replies
-        };
+        let scope = &self.scope;
+        let _off = super::scheduler::host_answer_scope();
+        let answering = Answering::of(ask, continuation.dispatch_id(), Some(pool), true);
+        let answer = |request: &IoRequest| scope.answer(kernel, &answering, request);
+        #[cfg(feature = "std")]
+        let replies = crate::resumable::answer_batch(requests, &answer);
+        #[cfg(not(feature = "std"))]
+        let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
         replies
     }
 
-    /// Start the guest work of `later`, asks the cascade parked on that answer through a callback, in its own scope as
+    /// Start `later`, the asks of the parked cascade that [`crate::resumable::ask_runs`] gave its driver to start, in its own scope as
     /// [`Self::answer_asks`] answers the rest: each lands through `landed`, and no thread waits on it (G-ORBITAL-CORE-366).
-    pub(crate) fn start_later(&self, kernel: &RuntimeKernel, later: &[PendingRequest], landed: &Arc<dyn Fn(IoReply) + Send + Sync>) {
+    pub(crate) fn start_later(&self, kernel: &RuntimeKernel, later: &[PendingRequest], asked: &Answering, landed: &Arc<dyn Fn(IoReply) + Send + Sync>) {
         let program = self.program.upgrade();
         let on = program.as_deref().unwrap_or(kernel);
         let _viewer = self.viewer_thread().map(|thread| on.viewer_turn(&thread));
         let _off = super::scheduler::start_later_scope();
         for pending in later {
-            let Some(work) = pending.request.later_guest_work() else { continue };
             let id = pending.id;
             let landed = Arc::clone(landed);
-            work.start(Box::new(move |answered| landed(IoReply { id, answer: crate::resumable::IoAnswer::Substrate(answered) })));
+            self.scope.start_later(kernel, asked, &pending.request, Box::new(move |answer| landed(IoReply { id, answer })));
         }
     }
 
@@ -204,23 +241,50 @@ impl Held {
         }
     }
 
+    /// What a message nobody waits on did, told to whoever hears the program's own work.
+    fn report_owned(&self, kernel: Option<&RuntimeKernel>, site: &CallSite, event: &str, due_tick: bool, result: Result<DispatchOutcomes, DispatchError>) {
+        let program = self.program.upgrade();
+        if let (Err(error), false, Some(on)) = (&result, due_tick || site.entity_id == crate::process_result::RUNTIME_SINGLETON, program.as_deref().or(kernel)) {
+            on.notify_proc_down(&super::process::ProcessId::Row(on.row_owner(&site.trait_name), site.entity_id.clone()), "crashed", Some(&error.to_string()));
+        }
+        // A guest's due tick's cascade goes to its outbox, the one path its viewer's pass reads.
+        if let (true, Some(sink), Ok(outcomes)) = (due_tick, program.as_deref().or(kernel).and_then(RuntimeKernel::due_sink), &result) {
+            sink(outcomes);
+            return;
+        }
+        if let Some(runner) = self.runner.upgrade() {
+            runner.report(site, event, &Value::Null, None, result);
+        }
+    }
+
     fn report(&self, kernel: Option<&RuntimeKernel>, reply: ReplyTo, result: Result<DispatchOutcomes, DispatchError>) {
         match reply {
-            ReplyTo::Owned { waiter: Some(waiter), .. } => waiter.reply.send(result),
-            ReplyTo::Owned { site, event, waiter: None, due_tick, .. } => {
-                let program = self.program.upgrade();
-                if let (Err(error), false, Some(on)) = (&result, due_tick || site.entity_id == crate::process_result::RUNTIME_SINGLETON, program.as_deref().or(kernel)) {
-                    on.notify_proc_down(&super::process::ProcessId::Row(on.row_owner(&site.trait_name), site.entity_id.clone()), "crashed", Some(&error.to_string()));
+            ReplyTo::Owned { site, event, waiter, due_tick, .. } => match waiter {
+                None => self.report_owned(kernel, &site, &event, due_tick, result),
+                Some(waiter) if !waiter.report => waiter.reply.send(result),
+                Some(waiter) => {
+                    // A kernel error is not `Clone`: the waiter is the asker and keeps it, the runner hears a report of it.
+                    let (answer, heard) = match result {
+                        Ok(outcomes) => (Ok(outcomes.clone()), Ok(outcomes)),
+                        Err(error) => {
+                            let heard = match &error {
+                                DispatchError::Down(down) => DispatchError::Down(down.clone()),
+                                DispatchError::Resume(resume) => DispatchError::Resume(resume.clone()),
+                                DispatchError::Kernel(kernel) => DispatchError::Kernel(super::KernelError::Internal(kernel.to_string())),
+                            };
+                            (Err(error), Err(heard))
+                        }
+                    };
+                    // Only a tick a program asked for has a reporting waiter; a guest's goes to its outbox instead.
+                    if let (Ok(outcomes), Some(on)) = (&heard, self.program.upgrade().as_deref().or(kernel)) {
+                        if on.due_sink().is_none() {
+                            on.publish_asked_tick(&site, &event, outcomes);
+                        }
+                    }
+                    self.report_owned(kernel, &site, &event, due_tick, heard);
+                    waiter.reply.send(answer);
                 }
-                // A guest's due tick's cascade goes to its outbox, the one path its viewer's pass reads.
-                if let (true, Some(sink), Ok(outcomes)) = (due_tick, program.as_deref().or(kernel).and_then(RuntimeKernel::due_sink), &result) {
-                    sink(outcomes);
-                    return;
-                }
-                if let Some(runner) = self.runner.upgrade() {
-                    runner.report(&site, &event, &Value::Null, None, result);
-                }
-            }
+            },
             ReplyTo::StorePass(call) => match (kernel, self.program.upgrade()) {
                 (Some(kernel), _) => kernel.program_turn().finish_driver_pass(&call, result),
                 (None, Some(program)) => program.program_turn().finish_driver_pass(&call, result),
@@ -232,6 +296,7 @@ impl Held {
             },
             ReplyTo::Viewer { reply, .. } => reply.send(result),
             ReplyTo::Called(called) => called.finish(result),
+            #[cfg(not(target_arch = "wasm32"))]
             ReplyTo::Completion(end) => {
                 if let Some(runner) = self.runner.upgrade() {
                     runner.report(&end.site, &end.route.event, &end.route.payload, end.client_id.as_deref(), result);
@@ -256,7 +321,7 @@ impl Drop for Held {
 }
 
 impl RuntimeKernel {
-    fn held(&self, runner: &Arc<dyn OwnerRunner>, reply: ReplyTo, scope: Box<dyn AskScope>, token: Option<u64>) -> Held {
+    fn held(&self, runner: &Arc<dyn OwnerRunner>, reply: ReplyTo, scope: Arc<dyn AskScope>, token: Option<u64>) -> Held {
         let program = self.owners.program();
         Held { reply: Some(reply), scope, runner: Arc::downgrade(runner), program, token, locale: None }
     }
@@ -285,13 +350,13 @@ impl RuntimeKernel {
             entity_id: if row.is_empty() { crate::process_result::RUNTIME_SINGLETON.to_string() } else { row.to_string() },
             emit: crate::resumable::CallRoutes::default(),
         };
-        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick, _ticket: chain }, runner.scope(AskScopeOf::Program), asked_by_host);
+        let held = self.held(runner, ReplyTo::Owned { site, event: event.to_string(), waiter, due_tick, _ticket: chain }, Arc::from(runner.scope(AskScopeOf::Program)), asked_by_host);
         self.drive_held(message, runner, progress, held);
     }
 
     /// A store driver's pass driven on its frame's turns; it ends there, or goes on as the frame's next turn.
     pub(crate) fn drive_store_pass(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, progress: Progress<DispatchOutcomes>, call: super::store_park::StoreCall) {
-        let held = self.held(runner, ReplyTo::StorePass(call), runner.scope(AskScopeOf::Program), None);
+        let held = self.held(runner, ReplyTo::StorePass(call), Arc::from(runner.scope(AskScopeOf::Program)), None);
         self.drive_held(message, runner, progress, held);
     }
 
@@ -299,14 +364,15 @@ impl RuntimeKernel {
     /// `called` is answered when its run ends (P-058 L2). `token` names the call when the host answers its asks through
     /// its caller's flight.
     pub(crate) fn drive_called(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, progress: Progress<DispatchOutcomes>, caller: Option<&HostHandle>, called: CalledAnswer, token: Option<u64>) {
-        let held = self.held(runner, ReplyTo::Called(called), runner.scope(AskScopeOf::Caller(caller)), token);
+        let held = self.held(runner, ReplyTo::Called(called), Arc::from(runner.scope(AskScopeOf::Caller(caller))), token);
         self.drive_held(message, runner, progress, held);
     }
 
     /// A host's answer's route run as its owner's message (P-058 L3), its asks answered in `scope`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drive_route(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, scope: Box<dyn AskScope>, end: RouteReply) {
         let started = message.carrying(self.turn(Arc::clone(&end.context))).start_route(&end.site, &end.route);
-        let held = self.held(runner, ReplyTo::Completion(Box::new(end)), scope, None);
+        let held = self.held(runner, ReplyTo::Completion(Box::new(end)), Arc::from(scope), None);
         match started {
             Err(error) => self.end_held(message, runner, held, Err(error)),
             Ok(progress) => self.drive_held(message, runner, progress, held),
@@ -320,9 +386,9 @@ impl RuntimeKernel {
         let program = self.owners.program().upgrade();
         let on = program.as_deref().unwrap_or(self);
         let entered = message.carrying(on.viewer_turn(&thread));
-        let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, locale, .. } = dispatch;
+        let ViewerDispatch { client_id, lineage, start, _ticket, asked_by_host, locale, scope, .. } = dispatch;
         let _chain = entered.in_lineage(lineage.clone());
-        let scope = runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() });
+        let scope = scope.unwrap_or_else(|| Arc::from(runner.scope(AskScopeOf::Viewer { client_id: client_id.as_deref(), lineage, session: thread.context.session_held().cloned() })));
         let _serving = entered.serving(scope.handle());
         let mut held = self.held(runner, ReplyTo::Viewer { reply, thread, _ticket }, scope, asked_by_host);
         let locale = locale.or_else(|| entered.thread_context().locale().cloned());
@@ -344,7 +410,7 @@ impl RuntimeKernel {
     /// The next turn of a cascade a turn yielded or parked: resumed where it stopped, in its own scope and thread state.
     pub(crate) fn continue_held(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, turn: YieldedTurn) {
         let YieldedTurn { continuation, held, asked, .. } = turn;
-        let Some(mut held) = held else {
+        let Some(held) = held else {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a yielded cascade that held nothing was dropped");
             return;
         };
@@ -355,12 +421,18 @@ impl RuntimeKernel {
             Ok(guard) => guard,
             Err(error) => return self.end_held(message, runner, held, Err(DispatchError::Kernel(error))),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut held = held;
+        #[cfg(not(target_arch = "wasm32"))]
         let requester = match &held.reply {
             Some(ReplyTo::Completion(end)) => Some(message.carrying(self.turn(Arc::clone(&end.context)))),
             _ => None,
         };
-        if let (Some(ReplyTo::Completion(end)), Some(requester)) = (held.reply.as_mut(), requester.as_ref()) {
-            requester.route_resumed(&end.site, &mut end.route);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let (Some(ReplyTo::Completion(end)), Some(requester)) = (held.reply.as_mut(), requester.as_ref()) {
+                requester.route_resumed(&end.site, &mut end.route);
+            }
         }
         let _now = self.io.kernel_answers().then(|| self.answer_kernel_now_in(Arc::clone(continuation.run.run_scratch())));
         let replies = match asked.map(|asked| asked.replies) {
@@ -398,12 +470,12 @@ impl RuntimeKernel {
                 let on = if pooled { AnswerOn::IoPool } else { AnswerOn::ThisThread };
                 return self.park_held_on_host_asks(message, runner, held, continuation, requests, on);
             }
+            // A callee's asks are its own flight: the caller parks on the call and the host answers the callee.
+            Asking::Asked(continuation, _) if continuation.parked_on_owner_call().is_some() => (continuation, true),
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
-                let (holds, what, frame) = (held.holds_its_process() && continuation.holds_process(), held.what(), held.frame());
-                let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
-                let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
-                return here.park_asked(self, message, token, turn, frame, holds, requests);
+                let (holds, frame) = (held.holds_its_process() && continuation.holds_process(), held.frame());
+                return here.park_asked(self, message, token, YieldedTurn::of(continuation, held), frame, holds, requests);
             }
         };
         self.yield_held(message, held, continuation, parked);
@@ -413,27 +485,29 @@ impl RuntimeKernel {
     /// clock) are answered here and the turn goes on; any other parks the turn while the I/O pool answers them (S9, one way
     /// to wait). A scheduler thread never answers an I/O ask itself (EXEC-CONC-3). A calling-thread turn parks here when it
     /// asks guest work that answers later, its other asks answered `on` its own thread.
-    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, mut held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>, on: AnswerOn) {
+    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>, on: AnswerOn) {
         if requests.iter().all(|pending| pending.request.answers_without_io()) {
             return self.answer_without_io(message, runner, held, continuation, &requests);
         }
-        if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
-            message.carrying(self.turn(Arc::clone(&end.context))).route_parked(&end.site, &mut end.route);
-        }
-        let (what, frame) = (held.what(), held.frame());
-        let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
-        let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
-        let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
-        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        self.park_on_host_asks(message, turn, frame, requests, on);
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut held = held;
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            let (mut turn, _) = (turn, (frame, requests, on));
+            if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
+                message.carrying(self.turn(Arc::clone(&end.context))).route_parked(&end.site, &mut end.route);
+            }
+        }
+        let frame = held.frame();
+        let turn = YieldedTurn::of(continuation, held);
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        if let AnswerOn::IoPool = on {
+            let mut turn = turn;
             let Some(held) = turn.held.take() else { return };
             let why = format!("{} stopped on an I/O ask on a kernel with no I/O pool to park on", turn.what);
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner:host-ask-without-io-pool");
-            self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal(why))));
+            return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal(why))));
         }
+        self.park_on_host_asks(message, turn, frame, requests, on);
     }
 
     /// Answer `requests`, none of which waits on I/O, on this thread and drive the cascade on.
@@ -451,14 +525,41 @@ impl RuntimeKernel {
         }
     }
 
-    fn yield_held(&self, message: &crate::kernel::Turn<'_>, mut held: Held, continuation: DispatchContinuation, parked: bool) {
-        if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
-            message.carrying(self.turn(Arc::clone(&end.context))).route_parked(&end.site, &mut end.route);
+    /// The parks of the units `continuation` waits on are told to the token `held`'s own asks are posted under.
+    fn link_callees(held: &Held, continuation: &DispatchContinuation) {
+        let Some(caller) = held.token else { return };
+        let Some(here) = held.program.upgrade().and_then(|program| program.host_runner()) else { return };
+        let children = RuntimeKernel::child_waits(continuation);
+        let of_children = children.iter().filter_map(|wait| match wait {
+            ChildWait::Owner(slot) => Some(slot),
+            ChildWait::Store(_) => None,
+        });
+        for slot in continuation.parked_on_owner_call().into_iter().chain(of_children) {
+            let Some(callee) = slot.token() else { continue };
+            here.link(callee, caller);
+            let runner = Arc::downgrade(&here);
+            slot.when_ready(Box::new(move || {
+                if let Some(runner) = runner.upgrade() {
+                    runner.unlink(callee);
+                }
+            }));
         }
-        let (what, frame) = (held.what(), held.frame());
-        let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
-        let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
-        let turn = YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+    }
+
+    fn yield_held(&self, message: &crate::kernel::Turn<'_>, held: Held, continuation: DispatchContinuation, parked: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut held = held;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(ReplyTo::Completion(end)) = held.reply.as_mut() {
+                message.carrying(self.turn(Arc::clone(&end.context))).route_parked(&end.site, &mut end.route);
+            }
+        }
+        let frame = held.frame();
+        if parked {
+            Self::link_callees(&held, &continuation);
+        }
+        let turn = YieldedTurn::of(continuation, held);
         match (parked, frame) {
             (true, Some(frame)) => self.park_store_call_turn(message, &frame, turn),
             (true, None) => self.park_turn(message, turn),
@@ -471,6 +572,7 @@ impl RuntimeKernel {
     /// route starts and is driven on, or the route has ended and is reported; any other cascade's reply hears now.
     pub(crate) fn end_held(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, mut held: Held, result: Result<DispatchOutcomes, DispatchError>) {
         match held.reply.take() {
+            #[cfg(not(target_arch = "wasm32"))]
             Some(ReplyTo::Completion(mut end)) => match message.carrying(self.turn(Arc::clone(&end.context))).finish_route(&end.site, &end.key, &mut end.route, result) {
                 RouteEnd::Done(result) => {
                     runner.report(&end.site, &end.route.event, &end.route.payload, end.client_id.as_deref(), result);
@@ -495,5 +597,66 @@ impl RuntimeKernel {
             Some(reply) => held.report(Some(self), reply, result),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use crate::kernel::owners::{DueWaiter, OwnerCompletion};
+    use crate::kernel::KernelError;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::sync::Mutex;
+
+    #[derive(Default)]
+    struct Hears {
+        reported: Mutex<Vec<String>>,
+    }
+
+    struct NoAsks;
+
+    impl AskScope for NoAsks {
+        fn answer(&self, _: &RuntimeKernel, _: &Answering, request: &IoRequest) -> IoAnswer {
+            panic!("no ask is made: {request:?}")
+        }
+        fn start_later(&self, _: &RuntimeKernel, _: &Answering, request: &IoRequest, _: LaterDone) {
+            panic!("no ask is made: {request:?}")
+        }
+    }
+
+    impl OwnerRunner for Hears {
+        fn scope(&self, _: AskScopeOf<'_>) -> Box<dyn AskScope> {
+            Box::new(NoAsks)
+        }
+        fn report(&self, _: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>) {
+            if let Err(error) = result {
+                self.reported.lock().push(error.to_string());
+            }
+        }
+        fn run_completion(&self, _: &RuntimeKernel, _: &crate::kernel::Turn<'_>, completion: OwnerCompletion, _: bool) {
+            panic!("no completion was asked for, got one for {}", completion.key)
+        }
+        fn completion_waits(&self, _: &str, _: &dyn Fn(&str) -> bool) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_failed_asked_tick_gives_its_asker_the_original_error_kind() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let hears = Arc::new(Hears::default());
+        let runner: Arc<dyn OwnerRunner> = Arc::clone(&hears) as Arc<dyn OwnerRunner>;
+        let (reply, waiting) = kernel.owner_pool().viewer_dispatches_reply_to();
+        let site = CallSite { orbital: None, trait_name: "Clock".to_string(), follow_on: true, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
+        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: true });
+        let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "tick".to_string(), waiter: Some(waiter), due_tick: true, _ticket: None }, Arc::new(NoAsks), None);
+        let failed = DispatchError::Kernel(KernelError::ProcessBusy { process: "Clock".to_string() });
+        let text = failed.to_string();
+        let reply = held.reply.take().expect("the held reply");
+        held.report(Some(&*kernel), reply, Err(failed));
+        let answer = waiting.wait();
+        assert!(matches!(answer, Err(DispatchError::Kernel(KernelError::ProcessBusy { .. }))), "the asker lost the error's kind: {answer:?}");
+        assert_eq!(*hears.reported.lock(), vec![format!("Internal error: {text}")], "control: the runner still hears the failure");
     }
 }

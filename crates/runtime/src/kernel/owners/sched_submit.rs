@@ -129,7 +129,7 @@ impl RuntimeKernel {
                 Ok(answer)
             }
             SchedCommand::Run { process } => {
-                let end = self.owners.with_here_queue(|here| here.run_taken(process)).ok_or_else(no_here_queue)?;
+                let end = self.owners.with_here_queue(|here| here.run_taken(self.owners.id(), process)).ok_or_else(no_here_queue)?;
                 let end = end.ok_or_else(|| ProcFailure::new("not-found", format!("run: no runnable of {process} was taken")))?;
                 Ok(record([("process", Value::string(process.as_str())), ("more", Value::Bool(end == TurnEnd::More))]))
             }
@@ -163,7 +163,7 @@ impl RuntimeKernel {
         let missing = |name: String| ProcFailure::new("not-found", format!("no queue {name}"));
         match queue {
             None | Some(QueueRef::Here) => self.owners.with_here_queue(|_| ()).ok_or_else(no_here_queue),
-            Some(QueueRef::Slot(at)) if at < scheduler::slot_rows().len() => Ok(()),
+            Some(QueueRef::Slot(at)) if at < scheduler::slot_rows(self.owners.id()).len() => Ok(()),
             Some(slot) => Err(missing(slot.name())),
         }
     }
@@ -171,8 +171,8 @@ impl RuntimeKernel {
     /// The runnable of `process` the pick rule takes first from `queue`, removed without running it.
     fn sched_remove(&self, queue: QueueRef, process: &str) -> Result<Queued<Ready>, ProcFailure> {
         let found = match queue {
-            QueueRef::Here => self.owners.with_here_queue(|here| here.remove_process(process)).flatten(),
-            QueueRef::Slot(at) => scheduler::remove_from_slot(at, process),
+            QueueRef::Here => self.owners.with_here_queue(|here| here.remove_process(self.owners.id(), process)).flatten(),
+            QueueRef::Slot(at) => scheduler::remove_from_slot(at, self.owners.id(), process),
         };
         found.ok_or_else(|| ProcFailure::new("not-found", format!("no runnable of {process} on queue {}", queue.name())))
     }
@@ -181,10 +181,10 @@ impl RuntimeKernel {
     /// scheduler slot of the process.
     pub(crate) fn sched_queue_rows(&self) -> Value {
         let mut queues = Vec::new();
-        if let Some(rows) = self.owners.with_here_queue(|queue| queue.rows()) {
+        if let Some(rows) = self.owners.with_here_queue(|queue| queue.rows(self.owners.id())) {
             queues.push(record([("queue", Value::string("here")), ("entries", rows_value(rows))]));
         }
-        for slot in super::super::scheduler::slot_rows() {
+        for slot in super::super::scheduler::slot_rows(self.owners.id()) {
             queues.push(record([("queue", Value::string(format!("slot:{}", slot.slot))), ("entries", rows_value(slot.entries))]));
         }
         Value::array(queues)

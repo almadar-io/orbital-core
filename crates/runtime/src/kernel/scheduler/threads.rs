@@ -73,17 +73,17 @@ impl Slot {
         self.queue.lock().best()
     }
 
-    /// The runnable of `process` taken out of this queue by the pick rule among its own.
-    fn remove_process(&self, process: &str) -> Option<Queued> {
+    /// The runnable of `pool`'s `process` taken out of this queue by the pick rule among its own.
+    fn remove_process(&self, pool: u64, process: &str) -> Option<Queued> {
         let mut queue = self.queue.lock();
-        let entry = queue.take_where(|run| run.process() == process);
+        let entry = queue.take_where(|run| run.pool() == pool && run.process() == process);
         self.len.store(queue.len(), Ordering::Release);
         entry
     }
 
-    fn rows(&self) -> super::SlotRow {
-        let queue = self.queue.lock();
-        super::SlotRow { slot: 0, queued: queue.len(), sleeping: self.sleeping.load(Ordering::SeqCst), entries: queue.rows(|run| run.process()) }
+    fn rows(&self, pool: u64) -> super::SlotRow {
+        let entries = self.queue.lock().rows(|run| (run.pool() == pool).then(|| run.process()));
+        super::SlotRow { slot: 0, queued: entries.len(), sleeping: self.sleeping.load(Ordering::SeqCst), entries }
     }
 
     fn signal(&self) {
@@ -294,6 +294,7 @@ impl Schedulers {
     fn run(self: &Arc<Self>, id: u64, slot: usize) -> Exit {
         ON.with(|on| *on.borrow_mut() = Some((Arc::clone(self), id, slot)));
         self.recover(id, slot);
+        let _turns = super::here::TurnMark::enter();
         while let Some(ready) = self.next(id, slot) {
             let end = ready.turn();
             self.after(id, ready, slot, end);
@@ -606,10 +607,10 @@ impl Schedulers {
 }
 
 
-/// The runnable of `process` taken out of slot `at`'s queue; `None` when no such slot or runnable exists.
-pub(crate) fn remove_from_slot(at: usize, process: &str) -> Option<super::pick::Queued<Ready>> {
+/// The runnable of `pool`'s `process` taken out of slot `at`'s queue; `None` when no such slot or runnable exists.
+pub(crate) fn remove_from_slot(at: usize, pool: u64, process: &str) -> Option<super::pick::Queued<Ready>> {
     let schedulers = SHARED.get()?;
-    let entry = schedulers.table.get(at)?.remove_process(process)?;
+    let entry = schedulers.table.get(at)?.remove_process(pool, process)?;
     schedulers.queued.fetch_sub(1, Ordering::AcqRel);
     Some(entry)
 }
@@ -625,9 +626,9 @@ pub(crate) fn place_on_slot(at: usize, entry: super::pick::Queued<Ready>) -> Res
     }
 }
 
-/// The process's scheduler slots, none before a mailbox first had mail.
-pub(crate) fn slot_rows() -> Vec<super::SlotRow> {
-    SHARED.get().map_or_else(Vec::new, |schedulers| schedulers.table.iter().enumerate().map(|(at, slot)| super::SlotRow { slot: at, ..slot.rows() }).collect())
+/// The process's scheduler slots with `pool`'s runnables on each, none before a mailbox first had mail.
+pub(crate) fn slot_rows(pool: u64) -> Vec<super::SlotRow> {
+    SHARED.get().map_or_else(Vec::new, |schedulers| schedulers.table.iter().enumerate().map(|(at, slot)| super::SlotRow { slot: at, ..slot.rows(pool) }).collect())
 }
 
 /// The scheduler's rows of the kernel's table report: the process's scheduler threads (all zero before a mailbox
@@ -1173,13 +1174,51 @@ mod tests {
         let (from, to) = (Slot::new(), Slot::new());
         from.push(Queued::new(Arc::new(Named("a")) as Ready, 1));
         from.push(Queued::new(Arc::new(Named("b")) as Ready, 1));
-        let taken = from.remove_process("b").expect("b is queued");
+        let taken = from.remove_process(0, "b").expect("b is queued");
         assert_eq!((from.len.load(Ordering::Acquire), taken.rank), (1, 1));
         let arrival = taken.arrival;
         to.push(taken);
         assert_eq!(to.best(), Some((1, arrival)), "the entry kept its arrival");
-        assert!(from.remove_process("b").is_none(), "control: b is no longer on the first queue");
-        assert!(from.remove_process("zzz").is_none(), "control: an unnamed process takes nothing");
+        assert!(from.remove_process(0, "b").is_none(), "control: b is no longer on the first queue");
+        assert!(from.remove_process(0, "zzz").is_none(), "control: an unnamed process takes nothing");
         assert_eq!(from.len.load(Ordering::Acquire), 1);
+    }
+
+    struct Pooled(&'static str, u64);
+
+    impl Runnable for Pooled {
+        fn turn(&self) -> TurnEnd {
+            TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            self.0.to_string()
+        }
+        fn abandoned(&self) {}
+        fn process(&self) -> String {
+            self.0.to_string()
+        }
+        fn pool(&self) -> u64 {
+            self.1
+        }
+    }
+
+    #[test]
+    fn slot_rows_and_takes_are_scoped_to_the_asking_pool() {
+        let slot = Slot::new();
+        slot.push(Queued::new(Arc::new(Pooled("program", 1)) as Ready, 1));
+        slot.push(Queued::new(Arc::new(Pooled("program", 2)) as Ready, 0));
+        let rows = slot.rows(1);
+        assert_eq!((rows.queued, rows.entries.len(), rows.entries[0].1), (1, 1, 1), "another pool's runnable was listed");
+        assert_eq!(slot.remove_process(1, "program").expect("pool 1's is queued").rank, 1, "another pool's runnable was taken");
+        assert!(slot.remove_process(1, "program").is_none());
+        assert_eq!(slot.len.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn control_a_pool_lists_and_takes_its_own_runnables() {
+        let slot = Slot::new();
+        slot.push(Queued::new(Arc::new(Pooled("program", 2)) as Ready, 1));
+        assert_eq!(slot.rows(2).queued, 1);
+        assert!(slot.remove_process(2, "program").is_some());
     }
 }

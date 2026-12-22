@@ -31,6 +31,7 @@ fn fetch_errors(store: Option<&str>) -> Vec<String> {
         "name": "Desk", "typeContractVersion": 1, "orbitals": orbitals
     }));
     let outcomes = kernel.program_turn().dispatch("Desk", None, "LOOK", Value::Null).unwrap();
+    assert!(outcomes.iter().any(|(t, r)| t == "Desk" && r.executed), "the step that fetches ran");
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -306,7 +307,7 @@ mod host_port {
         PortIn::Request { orbital: "Main".to_string(), request: Box::new(targeted(event, target)), caller: RequestCaller::default() }
     }
 
-    fn drain(port: &HostPort) -> Vec<PortOut> {
+    fn drain(port: &mut HostPort) -> Vec<PortOut> {
         std::iter::from_fn(|| port.take()).collect()
     }
 
@@ -314,10 +315,10 @@ mod host_port {
     // parked dispatch comes out replied after the answer, with no host call to start it.
     #[test]
     fn a_host_on_the_port_answers_asks_and_takes_queued_replies_without_sequencing_anything() {
-        let port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
         let asker = port.post(request("ASK", "Asker"), 0);
         let touch = port.post(request("TOUCH", "Counter"), 0);
-        let out = drain(&port);
+        let out = drain(&mut port);
         let [PortOut::Asks { ticket, flight, .. }, PortOut::NextWake { .. }, PortOut::NextWake { .. }] = out.as_slice() else {
             panic!("the ask comes out, the queued request does not: {out:?}");
         };
@@ -325,7 +326,7 @@ mod host_port {
         let flight = *flight;
         let Some(PortOut::Asks { requests, .. }) = out.into_iter().next() else { unreachable!() };
         assert_eq!(port.post(PortIn::Answer { flight, replies: answered(requests) }, 0), asker);
-        let replies: Vec<(u64, bool)> = drain(&port)
+        let replies: Vec<(u64, bool)> = drain(&mut port)
             .into_iter()
             .filter_map(|out| match out {
                 PortOut::Reply { ticket, origin: Origin::Request, result } => Some((ticket, result.is_ok())),
@@ -339,9 +340,9 @@ mod host_port {
     // Control: with nothing parked, a request is replied at once and nothing else comes out but the wake.
     #[test]
     fn control_a_request_with_its_process_free_is_replied_at_once() {
-        let port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
         let touch = port.post(request("TOUCH", "Counter"), 0);
-        let out = drain(&port);
+        let out = drain(&mut port);
         assert!(matches!(out.as_slice(), [PortOut::Reply { ticket, result: Ok(_), .. }, PortOut::NextWake { in_ms: None }] if *ticket == touch), "{out:?}");
     }
 
@@ -369,9 +370,9 @@ mod host_port {
     // the host groups nothing.
     #[test]
     fn a_boot_posted_on_the_port_mounts_every_boot_trait_one_batch_per_orbital() {
-        let port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
         port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
-        let booted: Vec<String> = drain(&port)
+        let booted: Vec<String> = drain(&mut port)
             .into_iter()
             .filter_map(|out| match out {
                 PortOut::Reply { origin: Origin::Boot { orbital }, result: Ok(_), .. } => Some(orbital),
@@ -386,9 +387,9 @@ mod host_port {
     #[test]
     fn a_completion_posted_on_the_port_starts_the_event_its_call_site_routes() {
         use orbital_core_runtime::resumable::{CallRoutes, CallSite};
-        let port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
         port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
-        drain(&port);
+        drain(&mut port);
         let site = CallSite {
             orbital: None,
             trait_name: "Waiter".to_string(),
@@ -397,7 +398,7 @@ mod host_port {
             emit: CallRoutes { success: Some("FIRED".to_string()), ..CallRoutes::default() },
         };
         port.post(PortIn::Completion { site, key: "irq".to_string(), outcome: Ok(orbital_core_base::value::Value::Null) }, 0);
-        let out = drain(&port);
+        let out = drain(&mut port);
         assert!(out.iter().any(|out| matches!(out, PortOut::Reply { origin: Origin::Completion { key }, result: Ok(_), .. } if key == "irq")), "{out:?}");
         assert_eq!(port.server().get_state("Waiter", None), "fired");
     }
@@ -406,12 +407,12 @@ mod host_port {
     #[test]
     fn control_a_completion_whose_site_routes_no_event_for_its_outcome_starts_nothing() {
         use orbital_core_runtime::resumable::{CallRoutes, CallSite};
-        let port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
+        let mut port = HostPort::new(EmbeddedServer::new(booted_schema()).unwrap());
         port.post(PortIn::Boot { side: orbital_core_base::protocols::ProtocolSide::Start, entity_id: None }, 0);
-        drain(&port);
+        drain(&mut port);
         let site = CallSite { orbital: None, trait_name: "Waiter".to_string(), follow_on: false, entity_id: orbital_core_runtime::process_result::RUNTIME_SINGLETON.to_string(), emit: CallRoutes::default() };
         port.post(PortIn::Completion { site, key: "irq".to_string(), outcome: Ok(orbital_core_base::value::Value::Null) }, 0);
-        assert!(matches!(drain(&port).as_slice(), [PortOut::NextWake { .. }]));
+        assert!(matches!(drain(&mut port).as_slice(), [PortOut::NextWake { .. }]));
         assert_eq!(port.server().get_state("Waiter", None), "on");
     }
 }

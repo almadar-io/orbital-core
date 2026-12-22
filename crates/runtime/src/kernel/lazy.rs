@@ -90,8 +90,8 @@ pub type LazyObserver = dyn Fn(&RuntimeKernel, &OrbitalSchema) + Send + Sync;
 /// The source that loads the lazy orbitals the registered program holds stubs of, and who hears of each load.
 #[derive(Default)]
 pub(super) struct LazyOrbitals {
-    source: RwLock<Option<Arc<dyn LazySource>>>,
-    observer: RwLock<Option<Arc<LazyObserver>>>,
+    source: super::handle_slot::HandleSlot<dyn LazySource>,
+    observer: super::handle_slot::HandleSlot<LazyObserver>,
 }
 
 fn joined(importer_file: &str, orb_ref: &str) -> String {
@@ -151,12 +151,12 @@ impl RuntimeKernel {
     /// Declare that this kernel loads its program's lazy orbitals from `source` (EXEC-LOAD-2). Install it before the program is
     /// registered: only a registration made after it records stubs.
     pub fn set_lazy_source(&self, source: Arc<dyn LazySource>) {
-        *self.lazy.source.write() = Some(source);
+        self.lazy.source.set(Some(source));
     }
 
     /// Run `observer` on each lazy program this kernel registers after the booted one.
     pub fn on_lazy_loaded(&self, observer: Arc<LazyObserver>) {
-        *self.lazy.observer.write() = Some(observer);
+        self.lazy.observer.set(Some(observer));
     }
 
     /// The lazy orbitals not loaded yet, in declaration order.
@@ -172,7 +172,7 @@ impl RuntimeKernel {
         schema: &OrbitalSchema,
         importer_file: &str,
     ) -> Result<Vec<String>, KernelError> {
-        if self.lazy.source.read().is_none() {
+        if self.lazy.source.get().is_none() {
             hear_lazy_server_listens(next, schema);
             return Ok(Vec::new());
         }
@@ -205,12 +205,9 @@ impl RuntimeKernel {
         {
             return Ok(());
         }
-        let serves_endpoint = page.protocol.as_deref().is_some_and(|protocol| {
-            orbital_core_base::protocols::protocol_after_preflight(protocol)
-                .is_some_and(|spec| spec.side != orbital_core_base::protocols::ProtocolSide::Client)
-        });
+        let serves_endpoint = page.protocol.as_deref().is_some_and(super::program_snapshot::protocol_serves_on_server);
         // A host that reads each lazy file when its page opens (a client port) has none to boot: the server runs it.
-        let host_reads = self.lazy.source.read().as_ref().is_some_and(|source| !source.reads_in_place());
+        let host_reads = self.lazy.source.get().is_some_and(|source| !source.reads_in_place());
         if !host_reads && (serves_endpoint || page.traits.iter().any(|t| t.background_ticks)) {
             boot.push(page.orbital.to_string());
         }
@@ -266,8 +263,8 @@ impl RuntimeKernel {
 
     /// The lazy source and observer of `parent` (a fork's); the stubs come with its program.
     pub(super) fn inherit_lazy_source(&self, parent: &RuntimeKernel) {
-        *self.lazy.source.write() = parent.lazy.source.read().clone();
-        *self.lazy.observer.write() = parent.lazy.observer.read().clone();
+        self.lazy.source.set(parent.lazy.source.get());
+        self.lazy.observer.set(parent.lazy.observer.get());
     }
 
     /// Load the lazy orbital `orbital` if it is still pending: read its file and register it as any program. A
@@ -292,7 +289,7 @@ impl RuntimeKernel {
 
     /// Read lazy `file` through the installed source, where it stands ([`Self::reads_lazy_files`]).
     pub fn read_lazy_in_place(&self, file: &str) -> Result<LazyProgram, String> {
-        match self.lazy.source.read().as_ref() {
+        match self.lazy.source.get() {
             Some(source) => source.read(file),
             None => Err(format!("no lazy source reads {file}")),
         }
@@ -300,12 +297,12 @@ impl RuntimeKernel {
 
     /// Whether a host installed a [`LazySource`], so the kernel reads lazy files itself.
     pub fn reads_lazy_files(&self) -> bool {
-        self.lazy.source.read().as_ref().is_some_and(|source| source.reads_in_place())
+        self.lazy.source.get().is_some_and(|source| source.reads_in_place())
     }
 
     /// A lazy source is installed and its host reads a page's file only when that page opens (the browser).
     pub fn host_reads_lazy_files(&self) -> bool {
-        self.lazy.source.read().as_ref().is_some_and(|source| !source.reads_in_place())
+        self.lazy.source.get().is_some_and(|source| !source.reads_in_place())
     }
 
     /// Read the still pending lazy orbital `orbital`'s file and register its program into `next`; `false` when it is
@@ -329,8 +326,7 @@ impl RuntimeKernel {
                 let source = self
                     .lazy
                     .source
-                    .read()
-                    .clone()
+                    .get()
                     .ok_or_else(|| failed("the kernel has no lazy source".into()))?;
                 source.read(&stub.file).map_err(&failed)?
             }
@@ -390,7 +386,7 @@ impl RuntimeKernel {
     /// The lazy programs a published registration loaded: a store driver among them answers none of its earlier
     /// definition's open calls (EXEC-STORE-4), and the host hears of each.
     pub(super) fn lazy_landed(&self, loaded: Vec<LazyLoaded>) {
-        let observer = self.lazy.observer.read().clone();
+        let observer = self.lazy.observer.get();
         for lazy in loaded {
             self.refuse_held_frames_that_misfit(&lazy.traits);
             self.store_calls.end_driven_by(&lazy.orbitals);
@@ -1149,6 +1145,60 @@ mod tests {
         let again = kernel.register_schema(program(vec![main(), listener_orbital("Extra", "Pre")], serde_json::json!([]))).unwrap_err();
         assert!(matches!(&again, KernelError::DuplicateProgram { program } if program == "App"), "{again}");
         assert_eq!(kernel.registered_schema("App").unwrap().orbitals.len(), 1, "the first program stays");
+    }
+
+    /// A source or observer whose destructor records whether its slot could be read while it ran.
+    struct DropProbe {
+        kernel: Arc<RuntimeKernel>,
+        free: Arc<std::sync::OnceLock<bool>>,
+        slot: fn(&LazyOrbitals),
+    }
+
+    impl LazySource for DropProbe {
+        fn read(&self, file: &str) -> Result<LazyProgram, String> {
+            Err(format!("{file}: the probe reads nothing"))
+        }
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let (kernel, slot) = (Arc::clone(&self.kernel), self.slot);
+            let (read, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                slot(&kernel.lazy);
+                let _ = read.send(());
+            });
+            let _ = self.free.set(done.recv_timeout(std::time::Duration::from_secs(1)).is_ok());
+        }
+    }
+
+    #[test]
+    fn set_lazy_source_drops_the_replaced_source_outside_the_lock() {
+        let kernel = bare_kernel();
+        let free = Arc::new(std::sync::OnceLock::new());
+        kernel.set_lazy_source(Arc::new(DropProbe {
+            kernel: Arc::clone(&kernel),
+            free: Arc::clone(&free),
+            slot: |lazy| drop(lazy.source.get()),
+        }));
+        kernel.set_lazy_source(Arc::new(HostReadLazy));
+        assert_eq!(free.get(), Some(&true));
+    }
+
+    #[test]
+    fn on_lazy_loaded_drops_the_replaced_observer_outside_the_lock() {
+        let kernel = bare_kernel();
+        let free = Arc::new(std::sync::OnceLock::new());
+        let probe = DropProbe {
+            kernel: Arc::clone(&kernel),
+            free: Arc::clone(&free),
+            slot: |lazy| drop(lazy.observer.get()),
+        };
+        kernel.on_lazy_loaded(Arc::new(move |_: &RuntimeKernel, _: &OrbitalSchema| {
+            let _ = &probe;
+        }));
+        kernel.on_lazy_loaded(Arc::new(|_: &RuntimeKernel, _: &OrbitalSchema| {}));
+        assert_eq!(free.get(), Some(&true));
     }
 
     #[test]

@@ -191,7 +191,7 @@ fn store_run_program(program: OrbitalSchema, bound: bool, event: &str, id: &str)
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = crate::support::hosted(&kernel, {
         let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
-        Arc::new(move |_: &_, request: &IoRequest| {
+        crate::support::answers(move |_: &_, request: &IoRequest| {
             let ticket = matches!(request, IoRequest::ReadRow { entity_type, .. } | IoRequest::DeleteRow { entity_type, .. } if entity_type == "Ticket");
             assert!(!(bound && ticket), "a store-bound row ask reached the host: {request:?}");
             asked.lock().unwrap().push(request.clone());
@@ -287,7 +287,7 @@ fn resolve_t1_in(program: OrbitalSchema, bound: bool) -> Result<orbital_core_run
     let host_rows = Arc::new(InMemoryEntityCache::new());
     let _sink = crate::support::hosted(&kernel, {
         let host_rows = Arc::clone(&host_rows);
-        Arc::new(move |_: &_, request: &IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
+        crate::support::answers(move |_: &_, request: &IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
     });
     let mut progress = kernel.program_turn().start_resolve_rows(&reference, None).map_err(|e| e.to_string())?;
     loop {
@@ -490,7 +490,7 @@ fn instances_after_looks(program: OrbitalSchema, looks: usize) -> (Vec<usize>, V
     let host_rows = Arc::new(InMemoryEntityCache::new());
     let sink = crate::support::hosted(&kernel, {
         let host_rows = Arc::clone(&host_rows);
-        Arc::new(move |_: &_, request: &IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
+        crate::support::answers(move |_: &_, request: &IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
     });
     let mut counts = Vec::new();
     let mut seen = Vec::new();
@@ -539,7 +539,7 @@ fn an_answered_store_asks_helper_still_closing_is_dropped_once_its_close_lands()
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = crate::support::hosted(&kernel, {
         let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
-        Arc::new(move |_: &_, request: &IoRequest| {
+        crate::support::answers(move |_: &_, request: &IoRequest| {
             asked.lock().unwrap().push(format!("{request:?}"));
             match request {
                 IoRequest::CallService { .. } => orbital_core_runtime::resumable::IoAnswer::ServiceDeferred,
@@ -662,7 +662,7 @@ fn run_events(program: OrbitalSchema, events: &[&str]) -> (Vec<Vec<serde_json::V
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = crate::support::hosted(&kernel, {
         let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
-        Arc::new(move |_: &_, request: &IoRequest| {
+        crate::support::answers(move |_: &_, request: &IoRequest| {
             asked.lock().unwrap().push(request.clone());
             BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
         })
@@ -884,7 +884,7 @@ fn a_store_calls_host_asks_are_answered_on_the_io_pool_never_on_its_scheduler_th
     let answered_on = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = crate::support::hosted(&kernel, {
         let (host_rows, answered_on) = (Arc::clone(&host_rows), Arc::clone(&answered_on));
-        Arc::new(move |_: &_, request: &IoRequest| {
+        crate::support::answers(move |_: &_, request: &IoRequest| {
             let file = matches!(request, IoRequest::Os { op: orbital_core_base::os::OsOp::ReadFile, .. });
             answered_on.lock().unwrap().push((file, std::thread::current().name().unwrap_or_default().to_string()));
             BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
@@ -960,7 +960,7 @@ fn a_resolve_whose_host_source_read_panics_leaves_the_kernel_serving_the_next_re
     kernel.register_schema(store_program(true)).unwrap();
     let _sink = crate::support::hosted(&kernel, {
         let source = Arc::clone(&source);
-        Arc::new(move |_: &_, request: &IoRequest| BlockingHost { source: source.as_ref(), service: None, substrate: None }.answer(request))
+        crate::support::answers(move |_: &_, request: &IoRequest| BlockingHost { source: source.as_ref(), service: None, substrate: None }.answer(request))
     });
     let reference: orbital_core_base::row_set::RowSetRef = from_json_value(&(serde_json::json!({ "entityType": "Ticket", "ids": ["t1"], "total": 1, "query": {} }))).unwrap();
     let host = |request: &IoRequest| BlockingHost { source: source.as_ref(), service: None, substrate: None }.answer(request);
@@ -1114,7 +1114,7 @@ fn ensured_after_a_later_program(indexed: bool) -> Vec<serde_json::Value> {
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = crate::support::hosted(&kernel, {
         let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
-        Arc::new(move |_: &_, request: &IoRequest| {
+        crate::support::answers(move |_: &_, request: &IoRequest| {
             asked.lock().unwrap().push(request.clone());
             BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
         })

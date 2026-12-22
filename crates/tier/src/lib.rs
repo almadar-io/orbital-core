@@ -162,7 +162,7 @@ impl WasmtimeRunner {
 
     fn linker(&self, calls: Vec<IslandCall>) -> Result<Linker<Host>, wasmtime::Error> {
         let mut linker = Linker::<Host>::new(&self.compiled.engine);
-        linker.func_wrap("kernel", "pow", |a: f64, b: f64| -> f64 { pow(a, b) })?;
+        linker.func_wrap("kernel", "pow", pow)?;
         linker.func_wrap(
             "kernel",
             "call",

@@ -8,7 +8,7 @@ use serde_json::{json, Value as Json};
 
 fn kernel(applies_to: Json) -> std::sync::Arc<RuntimeKernel> {
     let mut tick =
-        json!({ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["set", "@entity.beats", 1]] });
+        json!({ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["set", "@entity.beats", 1], ["emit", "BEAT", {}]] });
     if !applies_to.is_null() {
         tick["appliesTo"] = applies_to;
     }
@@ -112,10 +112,13 @@ fn an_entity_id_in_the_list_no_longer_admits_the_tick() {
 fn a_skipped_tick_dispatches_no_emits() {
     let kernel = kernel(json!(["running"]));
     let dispatched = kernel.program_turn()
-        .dispatch_tick("App", "Clock", None, "beat", None)
+        .dispatch_tick("Main", "Clock", None, "beat", None)
         .unwrap();
     assert!(!dispatched.outcome.executed);
     assert!(dispatched.emits.is_empty());
+    start(&kernel);
+    let admitted = kernel.program_turn().dispatch_tick("Main", "Clock", None, "beat", None).unwrap();
+    assert_eq!(admitted.emits.len(), 1, "control: the admitted tick dispatches its emit");
 }
 
 // EXEC-INBOUND awaited answer: a `[background]` tick waiting in a state it names is a pending timer (G-STD-249).
@@ -138,28 +141,36 @@ fn g_std_249_a_tick_naming_no_state_is_never_pending() {
 // (`pending_background_ticks`), which took the trait table and the state table in opposite orders.
 #[test]
 fn g_orbital_core_173_registering_while_a_dispatch_and_the_idle_check_run_never_deadlocks() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
     let kernel = Arc::new(kernel(json!(["running"])));
     let stop = Arc::new(AtomicBool::new(false));
+    let (checks, dispatches) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let idle = {
-        let (kernel, stop) = (kernel.clone(), stop.clone());
+        let (kernel, stop, checks) = (kernel.clone(), stop.clone(), checks.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 kernel.program_turn().pending_background_ticks();
+                checks.fetch_add(1, Ordering::Relaxed);
             }
         })
     };
     let dispatching = {
-        let (kernel, stop) = (kernel.clone(), stop.clone());
+        let (kernel, stop, dispatches) = (kernel.clone(), stop.clone(), dispatches.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let _ = kernel.program_turn().process_event("Clock", Some("singleton"), "START", Value::Null);
+                dispatches.fetch_add(1, Ordering::Relaxed);
             }
         })
     };
+    let started = std::time::Instant::now();
+    while checks.load(Ordering::Relaxed) == 0 || dispatches.load(Ordering::Relaxed) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(5), "control: the dispatch and the idle check run");
+        std::thread::yield_now();
+    }
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let registering = {
         let kernel = kernel.clone();
@@ -185,6 +196,11 @@ fn g_orbital_core_173_registering_while_a_dispatch_and_the_idle_check_run_never_
     let finished = done_rx.recv_timeout(Duration::from_secs(30)).is_ok();
     stop.store(true, Ordering::Relaxed);
     assert!(finished, "registering schemas deadlocked against a dispatch and the idle check");
+    let stopped = std::time::Instant::now();
+    while !(registering.is_finished() && idle.is_finished() && dispatching.is_finished()) {
+        assert!(stopped.elapsed() < Duration::from_secs(5), "the dispatch or the idle check never returned");
+        std::thread::yield_now();
+    }
     registering.join().unwrap();
     idle.join().unwrap();
     dispatching.join().unwrap();

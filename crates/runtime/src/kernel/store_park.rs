@@ -59,7 +59,7 @@ pub(crate) fn driver_failure(reply: &CallReply) -> Option<DispatchError> {
     }
 }
 
-type StoreSlot = CallSlot<DispatchOutcomes>;
+type StoreSlot = CallSlot<Arc<DispatchOutcomes>>;
 
 /// One asker's call: the key the driver's reply carries (for a follower, the read it shares) and its reply slot.
 #[derive(Clone)]
@@ -103,12 +103,7 @@ impl StoreCall {
     }
 
     pub(crate) fn reply(&self) -> Option<CallReply> {
-        self.slot.reply()
-    }
-
-    /// Wait in place for the reply: for a caller that holds nothing the reply's producer needs.
-    pub(crate) fn wait(&self) {
-        self.slot.wait_landed();
+        self.slot.reply().map(|reply| reply.map(Arc::unwrap_or_clone))
     }
 
     /// Run `wake` once the reply has landed, at once when it already has; every wake registered runs.
@@ -118,11 +113,10 @@ impl StoreCall {
 
     /// A caller that cannot wait in place ends its own call with no reply; a reply that came first stands.
     pub(crate) fn give_up(&self) {
-        self.slot.fill(Ok(DispatchOutcomes::default()));
+        self.slot.fill(Ok(Arc::default()));
     }
 
     /// End this asker's call, and no other, for `down`; a reply that came first stands.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn end(&self, down: Down) {
         self.slot.fill(Err(down));
     }
@@ -175,7 +169,7 @@ struct Kept {
     driver: String,
     request: IoRequest,
     key: String,
-    reply: DispatchOutcomes,
+    reply: Arc<DispatchOutcomes>,
     until_ms: f64,
 }
 
@@ -211,10 +205,10 @@ fn entity_of(request: &IoRequest) -> Option<&str> {
     }
 }
 
-fn deliver(mut call: OpenCall, outcomes: &DispatchOutcomes) {
+fn deliver(mut call: OpenCall, outcomes: &Arc<DispatchOutcomes>) {
     tracing::debug!(key = %call.key, callers = call.callers.len(), replied = carries_reply(&call.key, outcomes), "store-call: landed");
     for slot in std::mem::take(&mut call.callers) {
-        slot.fill(Ok(outcomes.clone()));
+        slot.fill(Ok(Arc::clone(outcomes)));
     }
 }
 
@@ -230,7 +224,6 @@ impl StoreCalls {
     }
 
     /// Record every call's landing on the schedule `tap` follows, as `call-landed:<ask key>`; `None` stops.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn follow(&self, tap: Option<Tap>) {
         *self.tap.lock() = tap;
     }
@@ -341,13 +334,13 @@ impl StoreCalls {
         kept.retain(|read| read.until_ms > now);
         let read = kept.iter().find(|read| read.driver == ask.driver && read.request == ask.request)?;
         let slot = Arc::new(StoreSlot::new(String::new(), self.landing_of(&ask.key)));
-        slot.fill(Ok(read.reply.clone()));
+        slot.fill(Ok(Arc::clone(&read.reply)));
         tracing::debug!(key = %ask.key, kept = %read.key, "store-call: answered by a kept read");
         Some(StoreCall { key: read.key.clone(), slot, follows: true })
     }
 
     /// Keep `call`'s landed read for the `maxAgeMs` its reply carries, when it may be kept (EXEC-STORE-8).
-    fn keep(&self, call: &OpenCall, outcomes: &DispatchOutcomes) {
+    fn keep(&self, call: &OpenCall, outcomes: &Arc<DispatchOutcomes>) {
         if !call.keeps {
             return;
         }
@@ -363,7 +356,7 @@ impl StoreCalls {
             driver: call.driver.clone(),
             request: call.request.clone(),
             key: call.key.clone(),
-            reply: outcomes.clone(),
+            reply: Arc::clone(outcomes),
             until_ms: self.now() + ms,
         });
     }
@@ -400,8 +393,9 @@ impl StoreCalls {
             open.iter().position(|call| call.key == key).map(|at| open.remove(at))
         };
         if let Some(call) = landed {
-            self.keep(&call, outcomes);
-            deliver(call, outcomes);
+            let outcomes = Arc::new(outcomes.clone());
+            self.keep(&call, &outcomes);
+            deliver(call, &outcomes);
         }
     }
 
@@ -427,7 +421,7 @@ impl StoreCalls {
             done.then(|| open.remove(at))
         };
         if let Some(settled) = settled {
-            deliver(settled, &DispatchOutcomes::default());
+            deliver(settled, &Arc::default());
         }
     }
 
@@ -444,14 +438,18 @@ impl StoreCalls {
             *open = kept;
             landed
         };
+        if landed.is_empty() {
+            return;
+        }
+        let outcomes = Arc::new(outcomes.clone());
         for call in landed {
-            self.keep(&call, outcomes);
-            deliver(call, outcomes);
+            self.keep(&call, &outcomes);
+            deliver(call, &outcomes);
         }
     }
 
     /// The driver's work for call `key` deferred the host ask `work`: the call waits for it too.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn book(&self, key: &str, work: &str) {
         if let Some(call) = self.open.lock().iter_mut().find(|call| call.key == key) {
             call.work.push(work.to_string());
@@ -459,12 +457,12 @@ impl StoreCalls {
     }
 
     /// The booking of `work` for call `key`, answered when the guard drops (its completion has run, whatever it did).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn booked(&self, key: &str, work: &str) -> BookedWork {
         BookedWork { calls: self.clone(), key: key.to_string(), work: work.to_string() }
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn answered(&self, key: &str, work: &str) {
         let settled = {
             let mut open = self.open.lock();
@@ -477,20 +475,21 @@ impl StoreCalls {
             done.then(|| open.remove(at))
         };
         if let Some(settled) = settled {
-            deliver(settled, &DispatchOutcomes::default());
+            deliver(settled, &Arc::default());
         }
     }
 }
 
 /// One booked ask of a store call's work: dropped once its completion has run (or the host ended it), it is answered,
 /// and the last one of a parked call ends that call with no reply.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct BookedWork {
     calls: StoreCalls,
     key: String,
     work: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for BookedWork {
     fn drop(&mut self) {
         self.calls.answered(&self.key, &self.work);

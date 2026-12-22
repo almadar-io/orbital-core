@@ -914,7 +914,7 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     fn gpu_granted(&self, orbital: Option<&str>, kind: GpuKind) -> Result<(), OsError> {
         if self
-            .program()
+            .kernel().program()
             .os_grants
             .allows(orbital, &OsRequirement::Gpu { kind })
         {
@@ -928,7 +928,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The `maxBytes` of the first granted device that lists `open`.
     fn gpu_max_bytes(&self, orbital: Option<&str>) -> Result<u64, OsError> {
-        let grants = Arc::clone(&self.program().os_grants);
+        let grants = Arc::clone(&self.kernel().program().os_grants);
         grants
             .for_orbital(orbital)
             .gpu
@@ -949,7 +949,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Value, OsError> {
         if deferred {
             if let Some(key) = host_key {
-                self.gpu.defer(key, op, after);
+                self.kernel().gpu.defer(key, op, after);
             }
             return Ok(answer);
         }
@@ -957,15 +957,15 @@ impl crate::kernel::Turn<'_> {
             After::Nothing => Ok(answer),
             After::Open { max_bytes, session } => {
                 let (id, minted) = mint_device(&answer, max_bytes)?;
-                self.gpu.staged(self.stage_key(), |table| table.add_device(id, max_bytes, session))?;
+                self.kernel().gpu.staged(self.stage_key(), |table| table.add_device(id, max_bytes, session))?;
                 Ok(minted)
             }
             After::Close { device } => {
-                self.gpu.staged(self.stage_key(), |table| table.close_device(device));
+                self.kernel().gpu.staged(self.stage_key(), |table| table.close_device(device));
                 Ok(answer)
             }
             After::Release { id } => {
-                self.gpu.staged(self.stage_key(), |table| table.release(id));
+                self.kernel().gpu.staged(self.stage_key(), |table| table.release(id));
                 Ok(answer)
             }
             After::Mint {
@@ -975,7 +975,7 @@ impl crate::kernel::Turn<'_> {
                 minted,
             } => {
                 let id = answered_id(&answer, field)?;
-                self.gpu
+                self.kernel().gpu
                     .staged(self.stage_key(), |table| table.add_handle(id, minted.kind(), device, bytes))?;
                 with_field(&answer, field, minted.value(id, device))
             }
@@ -988,7 +988,7 @@ impl crate::kernel::Turn<'_> {
 
     /// End the step: its gpu table changes take hold when `committed`, and are dropped otherwise.
     pub(super) fn settle_gpu(&self, committed: bool) {
-        self.gpu.settle(self.stage_key(), committed);
+        self.kernel().gpu.settle(self.stage_key(), committed);
     }
 
     fn gpu_plan(
@@ -1302,7 +1302,7 @@ impl crate::kernel::Turn<'_> {
         }
         let run = || -> Result<Value, OsError> {
             let plan = self
-                .gpu
+                .kernel().gpu
                 .seen(self.stage_key(), |table| self.gpu_plan(table, op, args, orbital))?;
             let io = self.step_io();
             let answer = io.os(op, &plan.ask, host_key, principal, orbital)?;

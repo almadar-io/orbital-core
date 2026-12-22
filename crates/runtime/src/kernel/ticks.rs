@@ -1,6 +1,7 @@
 //! Ticks: finding a trait's tick and running it in a turn or a dispatch.
 
 use super::*;
+use orbital_core_base::agent_ports::AgentPortFailure;
 
 /// One row a firing of a tick covers: the row it frames (none for a `[runtime]` entity with no rows) and the entity id
 /// its trait's state is held under.
@@ -114,7 +115,7 @@ impl crate::kernel::Turn<'_> {
     /// trait's singleton instance is in one of them, so the tick will fire. A tick naming no state runs in every
     /// state and is never pending (EXEC-INBOUND awaited answer).
     pub fn pending_background_ticks(&self) -> Vec<(String, String)> {
-        let defs: Vec<Arc<TraitDefinition>> = self.program().trait_definitions.values().cloned().collect();
+        let defs: Vec<Arc<TraitDefinition>> = self.kernel().program().trait_definitions.values().cloned().collect();
         let mut pending = Vec::new();
         for def in &defs {
             let Some(state) = self.get_state(&def.name, None) else {
@@ -128,6 +129,34 @@ impl crate::kernel::Turn<'_> {
             }
         }
         pending
+    }
+
+    /// `program/tick`: one pass of the program's clock now. Each due tick is its own due-tick message, sent once the one
+    /// before it has ended (EXEC-TICK-9), and the asking turn parks until the last has; answered `{ ran: [{ trait, tick }] }`.
+    pub(super) fn tick_own(&self, args: &[Value]) -> Result<Value, AgentPortFailure> {
+        if !args.is_empty() {
+            return Err(AgentPortFailure::plain("program/tick: takes no arguments, only its { emit } options".to_string()));
+        }
+        let kernel = self.kernel()
+            .self_ref
+            .read()
+            .clone()
+            .and_then(|own| own.upgrade())
+            .ok_or_else(|| AgentPortFailure::plain("program/tick: this kernel is not shared, so it can send no due tick".to_string()))?;
+        let lineage = self.thread_lineage();
+        // The pass moves the clock, and the asking step runs again once answered: it is made in the work, which runs once.
+        let work = crate::resumable::GuestWorkOnce::asked(Box::new(move |asked, done| {
+            let done = super::guests::owed(done);
+            let calendar = crate::tick_clock::Calendar::at(kernel.clock_now() as i64);
+            let mut due = kernel.due_ticks_at(kernel.clock_monotonic_ms(), || calendar);
+            due.retain(|(trait_name, tick)| !kernel.hold_due_tick_for_driver(trait_name, tick));
+            let due = due.into_iter().map(|(trait_name, tick)| (trait_name.to_string(), tick.to_string())).collect();
+            run_in_due_order(kernel, *asked, lineage, due, Vec::new(), done);
+        }));
+        self.step_io()
+            .guest_work_at("program/tick", work, Vec::new(), None, None)
+            .map(|answer| answer.unwrap_or(Value::Null))
+            .map_err(|refused| AgentPortFailure { error: refused.message, errors: refused.errors })
     }
 
     /// Run one scheduled tick of `trait_name` against `entity_id` through the **same**
@@ -222,8 +251,8 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ProcessEventResult, Fault> {
         let stamp = self.begin_dispatch();
 
-        self.ensure_trait_loaded(trait_name)?;
-        let trait_def = self
+        self.kernel().ensure_trait_loaded(trait_name)?;
+        let trait_def = self.kernel()
             .program()
             .trait_definitions
             .get(trait_name)
@@ -289,10 +318,10 @@ impl crate::kernel::Turn<'_> {
         if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
-        let not_due = tick.at.as_ref().is_some_and(|at| !self.instant_reached(trait_name, tick_name, at, &ctx, stamp.now));
+        let not_due = tick.at.as_ref().is_some_and(|at| !self.kernel().instant_reached(trait_name, tick_name, at, &ctx, stamp.now));
 
         let unit_steps = self.enter_unit_steps(trait_name, tick_name, entity_id);
-        self.trait_first_step(trait_name);
+        self.kernel().trait_first_step(trait_name);
         // Guard gates the tick exactly like the JS runtime — evaluated through the one
         // canonical evaluator, never a re-implemented predicate.
         let guard_fails = |guard: &SExpression| !matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true));
@@ -366,7 +395,7 @@ impl crate::kernel::Turn<'_> {
 
         // Only an emit's envelope reads the source, so a tick that emits nothing builds none.
         let emit_source = if effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
-            let mut source = self.emit_source(trait_name);
+            let mut source = self.kernel().emit_source(trait_name);
             source.tick = Some(tick_name.to_string());
             source
         } else {
@@ -493,8 +522,8 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let _restore = self.restore_on_crash();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
-        self.ensure_trait_loaded(trait_name)?;
-        if !self.program().trait_definitions.contains_key(trait_name) {
+        self.kernel().ensure_trait_loaded(trait_name)?;
+        if !self.kernel().program().trait_definitions.contains_key(trait_name) {
             return Err(KernelError::TraitNotFound(trait_name.to_string()));
         }
         // The leg replays the tick from the pre-tick row, so the store applies its writes once.
@@ -502,7 +531,7 @@ impl crate::kernel::Turn<'_> {
         let pre_tick_row = self.held_frame_entity(trait_name, eid);
 
         let outcome = self.process_tick_admitted(trait_name, Some(eid), tick_name)?;
-        let (tick_own, _) = self.drain_server_leg_collector();
+        let (tick_own, _) = self.kernel().drain_server_leg_collector();
         // The tick's own delegated effects, by where their data lives: browser-stored data
         // leaves as one `runTick` leg; server-owned work in a browser-run tick is an
         // `orb validate` error (ORB_X_CLIENT_TICK_SERVER_EFFECT), so reaching here is a bug.
@@ -510,9 +539,9 @@ impl crate::kernel::Turn<'_> {
             (Vec::new(), Vec::new())
         } else {
             let residence = orbital_core_base::runs_on::Residence::of_entities(
-                self.program().entity_definitions.values(),
+                self.kernel().program().entity_definitions.values(),
             )
-            .with_operator_sites(Arc::clone(&self.program().operator_sites));
+            .with_operator_sites(Arc::clone(&self.kernel().program().operator_sites));
             tick_own
                 .into_iter()
                 .partition(|effect| browser_data_effect(effect, &residence))
@@ -661,21 +690,21 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let _restore = self.restore_on_crash();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
-        let trait_def = self
+        let trait_def = self.kernel()
             .program()
             .trait_definitions
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
-        let mut source = self.emit_source(trait_name);
+        let mut source = self.kernel().emit_source(trait_name);
         source.tick = Some(tick_name.to_string());
-        let mode = self.dispatch_mode_of(&trait_def);
+        let mode = self.kernel().dispatch_mode_of(&trait_def);
         let seed_row = self.snapshot_trait(trait_name, Some(eid)).entity;
         let _stamp = self.begin_dispatch();
         let mut own = Vec::new();
         let mut fanned = Vec::new();
-        let handled = self.trait_handles(trait_name, new_state, emitted);
-        self.emit_followup(trait_name, &source, handled, false, emitted, payload, &mut own, &mut fanned);
+        let handled = self.kernel().trait_handles(trait_name, new_state, emitted);
+        self.emit_followup(super::cascade::Emitted { trait_name, source: &source, event: emitted, payload, facts: None }, handled, false, &mut own, &mut fanned);
         Ok(TickEmitBegun { queue: own.into_iter().chain(fanned).collect(), mode, seed_row })
     }
 }
@@ -694,4 +723,305 @@ struct TickEmitBegun {
     queue: VecDeque<CascadeItem>,
     mode: DispatchMode,
     seed_row: Value,
+}
+
+/// Send the next due tick from the reply of the one before it, so a parked tick's rest runs before the next tick
+/// starts, then answer those that ran.
+fn run_in_due_order(
+    kernel: Arc<RuntimeKernel>,
+    asked: super::process_drive::Answering,
+    lineage: Option<Arc<super::mount_barrier::MountLineage>>,
+    mut due: VecDeque<(String, String)>,
+    mut ran: Vec<(String, String)>,
+    done: super::guest_hosting::GuestLegDone,
+) {
+    while let Some((trait_name, tick)) = due.pop_front() {
+        let posted = kernel.program_turn().answering(&asked).post_asked_tick(&trait_name, &tick, lineage.clone());
+        let Some(reply) = posted else {
+            continue;
+        };
+        return reply.when_ready(move |result| {
+            match result {
+                Ok(_) => ran.push((trait_name, tick)),
+                Err(error) => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %trait_name, tick = %tick, %error, "tick failed"),
+            }
+            run_in_due_order(kernel, asked, lineage, due, ran, done);
+        });
+    }
+    done(Ok(ran_answer(ran)))
+}
+
+fn ran_answer(ran: Vec<(String, String)>) -> Value {
+    let row = |(trait_name, tick): (String, String)| Value::object(ValueMap::from_iter([("trait".into(), Value::from(trait_name)), ("tick".into(), Value::from(tick))]));
+    Value::object(ValueMap::from_iter([("ran".into(), Value::array(ran.into_iter().map(row).collect::<Vec<_>>()))]))
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod tests {
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
+    use crate::kernel::RuntimeKernel;
+    use crate::os_host::completion::{answers, KernelCompletionSink};
+    use crate::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::{from_json_value, value_to_json};
+    use orbital_core_base::sync::Mutex;
+    use orbital_core_base::value::Value;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct Served {
+        kernel: Arc<RuntimeKernel>,
+        sink: Arc<KernelCompletionSink>,
+        schedule: Arc<Schedule>,
+        heard: Arc<Mutex<Vec<String>>>,
+        substrate: Arc<Mutex<Vec<String>>>,
+        _handles: Arc<crate::os_host::OsHandles>,
+    }
+
+    /// `Asker` asks `program/tick` on the program's process; `Pulse` has two background ticks every `interval` ms, whose
+    /// clock is already captured and past due when this returns.
+    fn served(interval: u64) -> Served {
+        served_as(interval, false, json!(["log", "beat"]))
+    }
+
+    /// [`served`] with `beat` running `effect`, the kernel's mailboxes on the scheduler threads or, `calling_thread`, on
+    /// the calling thread. `Line` is a keyed row of another owner that hears `Pulse`'s `WORK`.
+    fn served_as(interval: u64, calling_thread: bool, effect: serde_json::Value) -> Served {
+        let program = json!({ "name": "ticked", "typeContractVersion": 1, "orbitals": [{
+            "name": "Clock",
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "object", "properties": { "ran": { "type": "array", "items": { "type": "object", "properties": { "trait": { "type": "string" }, "tick": { "type": "string" } } } } } }] },
+            "traits": [
+                { "name": "Asker", "linkedEntity": "Beat", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/tick", { "emit": { "success": "TICKED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "TICKED", "effects": [["set", "@entity.got", "@payload.value"]] }] } },
+                { "name": "Pulse", "linkedEntity": "Beat",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                  "ticks": [
+                      { "name": "beat", "interval": interval, "runsInBackground": true, "effects": [effect] },
+                      { "name": "bell", "interval": interval, "runsInBackground": true, "effects": [["log", "bell"]] }] },
+                { "name": "Line", "linkedEntity": "Beat",
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Pulse" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Pulse" }, { "ref": "Line" }] }] }] });
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
+        let substrate = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::clone(&substrate);
+        let answerer = answers(move |_, request| {
+            if let IoRequest::Substrate { op, .. } = request {
+                asked.lock().push(op.to_string());
+            }
+            IoAnswer::Substrate(Err(crate::resumable::GuestWorkOnce::unanswered()))
+        });
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let reported = Arc::clone(&heard);
+        let done = move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| reported.lock().push(event.to_string());
+        let sink = KernelCompletionSink::new(Arc::clone(&kernel), answerer, Arc::new(done));
+        let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        handles.completions.set_sink(sink.clone());
+        let schedule = Schedule::new();
+        schedule.run_free();
+        kernel.follow_schedule(Arc::clone(&schedule), "program");
+        let noon = || crate::tick_clock::Calendar::at(43_200_000);
+        assert!(kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
+        while kernel.monotonic_ms() < 2 {
+            std::thread::yield_now();
+        }
+        Served { kernel, sink, schedule, heard, substrate, _handles: handles }
+    }
+
+    /// Dispatch `GO` and answer what `TICKED` stored, within 5 s.
+    fn go(served: &Served) -> serde_json::Value {
+        let kernel = Arc::clone(&served.kernel);
+        let (done, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcomes = kernel.program_turn().dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
+            let got = outcomes.iter().rev().find(|(_, outcome)| outcome.event.as_deref() == Some("TICKED")).map(|(_, outcome)| value_to_json(&outcome.entity_data.to_value())["got"].clone());
+            done.send(got).expect("the test listens");
+        });
+        answered.recv_timeout(std::time::Duration::from_secs(5)).expect("the asker is resumed").expect("TICKED ran")
+    }
+
+    /// The tick and resume messages, once at least `expected` have ended: a message is recorded after its turn, which
+    /// may be after the reply it sent.
+    fn ticks_and_resumes(served: &Served, expected: usize) -> Vec<RecordedEntry> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ran: Vec<_> = served.schedule.recorded().into_iter().filter(|entry| matches!(entry.message, RecordedMessage::DueTick | RecordedMessage::Continue)).collect();
+            if ran.len() >= expected {
+                return ran;
+            }
+            assert!(std::time::Instant::now() < deadline, "{expected} messages end: {ran:?}");
+            std::thread::yield_now();
+        }
+    }
+
+    fn both() -> serde_json::Value {
+        json!({ "ran": [{ "trait": "Pulse", "tick": "beat" }, { "trait": "Pulse", "tick": "bell" }] })
+    }
+
+    #[test]
+    fn a_programs_own_tick_pass_parks_its_asker_and_answers_ran_in_due_order() {
+        let served = served(1);
+        assert_eq!(go(&served), both());
+        let ran = ticks_and_resumes(&served, 3);
+        let shape: Vec<_> = ran.iter().map(|entry| (entry.message, entry.tick.as_deref())).collect();
+        assert_eq!(shape, [(RecordedMessage::DueTick, Some("beat")), (RecordedMessage::DueTick, Some("bell")), (RecordedMessage::Continue, None)], "{ran:?}");
+        assert!(ran.iter().all(|entry| entry.process == ran[0].process), "the asker is on the ticks' own process: {ran:?}");
+    }
+
+    #[test]
+    fn a_programs_own_tick_pass_on_the_calling_thread_scheduler_resumes_its_asker() {
+        let served = served_as(1, true, json!(["emit", "WORK", { "key": "k1" }]));
+        assert_eq!(go(&served), both());
+        assert!(served.kernel.recent_parks().iter().any(|(_, what)| what == "Line:WORK"), "beat parked on its owner call: {:?}", served.kernel.recent_parks());
+        let ran = ticks_and_resumes(&served, 4);
+        let shape: Vec<_> = ran.iter().map(|entry| (entry.message, entry.tick.as_deref())).collect();
+        let expected = [(RecordedMessage::DueTick, Some("beat")), (RecordedMessage::Continue, None), (RecordedMessage::DueTick, Some("bell")), (RecordedMessage::Continue, None)];
+        assert_eq!(shape, expected, "{ran:?}");
+    }
+
+    #[test]
+    fn a_programs_own_tick_pass_never_reaches_the_host_as_a_substrate_ask() {
+        let served = served(1);
+        go(&served);
+        assert_eq!(*served.substrate.lock(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_tick_held_for_the_lolo_driver_is_left_out_of_ran() {
+        let served = served(1);
+        served.sink.park_completions();
+        assert_eq!(go(&served), json!({ "ran": [] }));
+        assert_eq!(served.sink.offered_runs().len(), 2, "both ticks are the driver's to run");
+        let ran: Vec<_> = ticks_and_resumes(&served, 1).iter().map(|entry| entry.message).collect();
+        assert_eq!(ran, [RecordedMessage::Continue]);
+    }
+
+    #[test]
+    fn a_viewer_hears_each_tick_of_an_asked_pass_once() {
+        let served = served(1);
+        go(&served);
+        let mut heard = served.heard.lock().clone();
+        heard.sort();
+        let mut expected = vec![orbital_core_base::bus_event::tick_event_key("beat"), orbital_core_base::bus_event::tick_event_key("bell")];
+        expected.sort();
+        assert_eq!(heard, expected);
+    }
+
+    #[test]
+    fn control_a_pass_with_nothing_due_sends_no_tick_and_answers_an_empty_ran() {
+        let served = served(3_600_000);
+        assert_eq!(go(&served), json!({ "ran": [] }));
+        let ran: Vec<_> = ticks_and_resumes(&served, 1).iter().map(|entry| entry.message).collect();
+        assert_eq!(ran, [RecordedMessage::Continue]);
+    }
+
+    #[derive(Default)]
+    struct CountedService(std::sync::atomic::AtomicUsize);
+
+    impl crate::effects::executor::ServiceHandler for CountedService {
+        fn call(&self, _: &str, _: &str, _: &Value, _: Option<&str>, _: Option<&crate::effects::executor::ServiceCaller>) -> Result<Value, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Value::Null)
+        }
+        fn cancel(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// `Asker`'s `GO` asks a tick pass and `Pulse`'s due `beat` calls a service, on a calling-thread kernel no sink drives.
+    fn calling_tick(service: Arc<dyn crate::effects::executor::ServiceHandler>) -> Arc<RuntimeKernel> {
+        let program = json!({ "name": "ticked", "typeContractVersion": 1, "orbitals": [{
+            "name": "Clock",
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "object", "properties": { "ran": { "type": "array", "items": { "type": "object", "properties": { "trait": { "type": "string" }, "tick": { "type": "string" } } } } } }] },
+            "traits": [
+                { "name": "Asker", "linkedEntity": "Beat", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/tick", { "emit": { "success": "TICKED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "TICKED" }] } },
+                { "name": "Pulse", "linkedEntity": "Beat", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                  "ticks": [{ "name": "beat", "interval": 1, "runsInBackground": true, "effects": [["call-service", "svc", "work", {}]] }] }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Pulse" }] }] }] });
+        let config = crate::config::KernelConfig { service_handler: Some(service), ..Default::default() };
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
+        kernel.serve_here();
+        kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
+        let noon = || crate::tick_clock::Calendar::at(43_200_000);
+        assert!(kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
+        while kernel.monotonic_ms() < 2 {
+            std::thread::yield_now();
+        }
+        kernel
+    }
+
+    fn bounded<R: Send + 'static>(run: impl FnOnce() -> R + Send + 'static) -> R {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(run()));
+        result.recv_timeout(std::time::Duration::from_secs(5)).expect("the run did not end")
+    }
+
+    #[test]
+    fn a_tick_of_an_asked_pass_on_a_host_answered_kernel_has_its_service_call_answered_by_the_host() {
+        use crate::kernel::viewer_dispatch::{DispatchStart, Notice, PostTo, ViewerDispatch};
+        let (asked_services, ticked) = bounded(|| {
+            let kernel = calling_tick(Arc::new(crate::resumable::HostAnswered));
+            kernel.answer_calls_by_host();
+            let token = kernel.host_token().expect("a host-answered kernel has a runner");
+            let start: DispatchStart = Box::new(|turn| turn.start_dispatch("Asker", None, "GO", Value::Null, None, None));
+            let reply = kernel.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start).asked_by_host(token), PostTo::Viewer);
+            let (told, heard) = std::sync::mpsc::channel();
+            let mut services = 0;
+            for _ in 0..8 {
+                let told = told.clone();
+                kernel.notify_posted(token, reply.landing(), Box::new(move |notice| {
+                    let _ = told.send(notice);
+                }))
+                .expect("a host-answered kernel is watched");
+                kernel.settle_host_work();
+                let notice = heard.recv_timeout(std::time::Duration::from_secs(5)).expect("the dispatch parks or replies");
+                let Notice::Asking(asked) = notice else {
+                    let (done, outcomes) = std::sync::mpsc::channel();
+                    reply.when_ready(move |result| {
+                        let _ = done.send(result.map(|outcomes| outcomes.iter().any(|(_, outcome)| outcome.event.as_deref() == Some("TICKED"))));
+                    });
+                    return (services, outcomes.recv_timeout(std::time::Duration::from_secs(5)).expect("landed").expect("GO ran"));
+                };
+                let replies = kernel
+                    .posted_requests(asked)
+                    .iter()
+                    .map(|pending| crate::resumable::IoReply {
+                        id: pending.id,
+                        answer: match &pending.request {
+                            IoRequest::CallService { .. } => {
+                                services += 1;
+                                IoAnswer::Service(Ok(Value::Null))
+                            }
+                            other => crate::resumable::BlockingHost { source: &InMemoryEntityCache::new(), service: None, substrate: None }.answer(other),
+                        },
+                    })
+                    .collect();
+                assert!(kernel.answer_posted(asked, replies), "a turn is parked under {asked}");
+            }
+            panic!("the dispatch did not end")
+        });
+        assert_eq!(asked_services, 1, "the tick's call reached the host");
+        assert!(ticked, "the asker was answered");
+    }
+
+    #[test]
+    fn control_a_tick_of_an_asked_pass_on_a_kernel_answered_kernel_uses_the_kernels_port() {
+        let service = Arc::new(CountedService::default());
+        let handler = Arc::clone(&service) as Arc<dyn crate::effects::executor::ServiceHandler>;
+        let ticked = bounded(move || {
+            let kernel = calling_tick(handler);
+            let outcomes = kernel.program_turn().dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
+            outcomes.iter().any(|(_, outcome)| outcome.event.as_deref() == Some("TICKED"))
+        });
+        assert!(ticked, "the asker was answered");
+        assert_eq!(service.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

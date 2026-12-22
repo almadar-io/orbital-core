@@ -5,16 +5,8 @@ use super::*;
 impl EffectExecutor {
     /// Decide how one evaluated persist is sent to the store: as a conditional write (`Push`), refused here
     /// before any I/O (`Refused`, the failed result), or through the read-then-write path (`Legacy`).
-    pub(super) fn prepare_push(
-        &self,
-        operation: PersistOperation,
-        entity_type: &str,
-        resolved_data: &Value,
-        id: Option<&str>,
-        ctx: &BindingContext,
-        effect: Effect,
-        view: &mut RunRows,
-    ) -> PersistPrep {
+    pub(super) fn prepare_push(&self, push: PushArgs<'_>, ctx: &BindingContext, view: &mut RunRows) -> PersistPrep {
+        let PushArgs { operation, entity_type, resolved_data, id, effect } = push;
         let legacy = |reason: &str| {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %entity_type, operation = ?operation, reason, "kernel.write.per-op");
             PersistPrep::Legacy
@@ -37,19 +29,25 @@ impl EffectExecutor {
         if operation == PersistOperation::Read {
             return legacy("read");
         }
-        let data = match self.plan_run_write(persistence.as_ref(), policies, operation, entity_type, resolved_data, id, ctx, view) {
+        let plan = PlanArgs { persistence: persistence.as_ref(), policies, operation, entity_type, data: resolved_data, id };
+        let data = match self.plan_run_write(plan, ctx, view) {
             Ok(planned) => planned.data,
             Err((message, code)) => return refuse(effect, message, code),
         };
+        // Only the per-op path answers `{ data, before }`. Planned first, so the run's later writes see this one.
+        if matches!(effect, Effect::Persist { before: true, .. }) {
+            return legacy("before");
+        }
         let declared_required: &[String] = match policies {
             Some(policies) => &policies.required_fields,
             None => &[],
         };
         let guard_policy = Self::guard_directive(policies, operation);
+        let data = Self::with_text_row_id(&data);
         let (op, row_id, guard) = match operation {
             PersistOperation::Read => return legacy("read"),
             PersistOperation::Create | PersistOperation::Upsert => {
-                let Some(row_id) = Self::row_id_of(&data).map(str::to_string) else {
+                let Some(row_id) = Self::row_key(operation, None, &data) else {
                     return legacy("create-without-id");
                 };
                 if operation == PersistOperation::Upsert
@@ -124,6 +122,7 @@ impl EffectExecutor {
     /// The persist result of the outcome the store answered for a prepared write.
     pub(super) fn finish_push(prepared: &PreparedWrite, outcome: RowWriteOutcome) -> EffectResult {
         let mut code: Option<ServerEffectCode> = None;
+        let applied = Self::applied(&outcome);
         match Self::outcome_value(
             outcome,
             prepared.operation,
@@ -137,6 +136,9 @@ impl EffectExecutor {
                 EffectResult::executed_with_value(prepared.effect.clone(), value)
             }
             Err(e) => {
+                let written = if applied { Written::Row(prepared.row_id.clone()) } else { Written::Nothing };
+                let entry = Self::unrestored_entry(&prepared.entity_type, written);
+                let e = Self::with_unrestored(e, entry.into_iter().collect());
                 error!(entity_type = %prepared.entity_type, error = %e, "Persist effect failed");
                 let failed = EffectResult::failed(prepared.effect.clone(), &e);
                 match code {
@@ -179,7 +181,7 @@ impl EffectExecutor {
                 ..
             } = effect
             else {
-                self.flush_writes(&mut pending, &mut out, ctx);
+                self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
                 out[k] = Some(self.run_effect(effect, ctx));
                 continue;
             };
@@ -195,31 +197,42 @@ impl EffectExecutor {
                     continue;
                 }
             };
-            match self.prepare_push(
-                *operation,
+            let row = Self::row_key(*operation, self.resolve_id(id.as_deref(), ctx).ok().as_deref(), &resolved)
+                .map(|key| (entity_type.to_string(), key));
+            // A plan over a row with a write still pending waits for that write's outcome.
+            if let Some(row) = &row {
+                if run_rows.contains_key(row) && pending.iter().any(|(_, p)| p.entity_type == row.0 && p.row_id == row.1) {
+                    self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
+                }
+            }
+            let push = PushArgs {
+                operation: *operation,
                 entity_type,
-                &resolved,
-                id.as_deref(),
-                ctx,
-                result_effect.clone(),
-                &mut run_rows,
-            ) {
+                resolved_data: &resolved,
+                id: id.as_deref(),
+                effect: result_effect.clone(),
+            };
+            match self.prepare_push(push, ctx, &mut run_rows) {
                 PersistPrep::Push(prepared) => pending.push((k, *prepared)),
                 PersistPrep::Refused(result) => out[k] = Some(*result),
                 PersistPrep::Legacy => {
-                    self.flush_writes(&mut pending, &mut out, ctx);
-                    out[k] = Some(self.persist_resolved(
+                    self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
+                    let result = self.persist_resolved(
                         *operation,
                         entity_type,
                         &resolved,
                         id.as_deref(),
                         ctx,
                         result_effect,
-                    ));
+                    );
+                    if let (true, Some(row)) = (result.is_failed(), &row) {
+                        run_rows.remove(row);
+                    }
+                    out[k] = Some(result);
                 }
             }
         }
-        self.flush_writes(&mut pending, &mut out, ctx);
+        self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
         out.into_iter()
             .zip(effects)
             .map(|(result, effect)| {
@@ -236,10 +249,13 @@ impl EffectExecutor {
         pending: &mut Vec<(usize, PreparedWrite)>,
         out: &mut [Option<EffectResult>],
         ctx: &BindingContext,
+        view: &mut RunRows,
     ) {
         let Some(persistence) = &self.persistence else {
             return;
         };
+        let sent: Vec<(usize, (String, String))> =
+            pending.iter().map(|(k, p)| (*k, (p.entity_type.clone(), p.row_id.clone()))).collect();
         while !pending.is_empty() {
             let batch = RowWriteBatch {
                 ops: pending.iter().map(|(_, p)| p.op.clone()).collect(),
@@ -276,6 +292,12 @@ impl EffectExecutor {
                         out[k] = Some(Self::finish_push(&p, outcome));
                     }
                 }
+            }
+        }
+        // A failed write left no row for a later plan of this run to read.
+        for (k, row) in sent {
+            if out[k].as_ref().is_some_and(EffectResult::is_failed) {
+                view.remove(&row);
             }
         }
     }
@@ -355,20 +377,28 @@ impl EffectExecutor {
                     &format!("persist batch writes {entity}, which its targets do not list: {}", targets.join(", ")),
                 );
             }
-            let (operation, row_id, data): (PersistOperation, Option<String>, Value) = match action
-            {
-                "create" => (PersistOperation::Create, None, tuple[2].clone()),
-                "upsert" => (PersistOperation::Upsert, None, tuple[2].clone()),
-                "update" => (
-                    PersistOperation::Update,
-                    tuple[2].as_str().map(str::to_string),
-                    tuple[3].clone(),
-                ),
-                _ => (
-                    PersistOperation::Delete,
-                    tuple[2].as_str().map(str::to_string),
-                    Value::Null,
-                ),
+            let (operation, data) = match action {
+                "create" => (PersistOperation::Create, tuple[2].clone()),
+                "upsert" => (PersistOperation::Upsert, tuple[2].clone()),
+                "update" => (PersistOperation::Update, tuple[3].clone()),
+                _ => (PersistOperation::Delete, Value::Null),
+            };
+            let row_id = match operation {
+                PersistOperation::Update | PersistOperation::Delete if !tuple[2].is_null() => {
+                    let Some(id) = Self::id_text(&tuple[2]) else {
+                        return EffectResult::failed(
+                            effect,
+                            &format!(
+                                "Batch operation [{action}, {entity}] failed: invalid id {:?}, which is not a string or number",
+                                tuple[2]
+                            ),
+                        )
+                        .with_batch_failure(parsed.len(), 0)
+                        .with_code(ServerEffectCode::NoRowKey);
+                    };
+                    Some(id)
+                }
+                _ => None,
             };
             parsed.push(BatchOp {
                 action: action.to_string(),
@@ -410,15 +440,14 @@ impl EffectExecutor {
         let mut pushable = true;
         let mut batch_rows = RunRows::new();
         for (k, b) in parsed.iter().enumerate().filter(|_| pushable) {
-            match self.prepare_push(
-                b.operation,
-                &b.entity,
-                &b.data,
-                b.row_id.as_deref(),
-                ctx,
-                op_effect(b),
-                &mut batch_rows,
-            ) {
+            let push = PushArgs {
+                operation: b.operation,
+                entity_type: &b.entity,
+                resolved_data: &b.data,
+                id: b.row_id.as_deref(),
+                effect: op_effect(b),
+            };
+            match self.prepare_push(push, ctx, &mut batch_rows) {
                 PersistPrep::Push(p) => prepared.push(*p),
                 PersistPrep::Refused(refused) => {
                     let detail = refused.error.clone().unwrap_or_else(|| "not executed".to_string());
@@ -443,6 +472,7 @@ impl EffectExecutor {
                 }
                 Some(Ok(outcomes)) => {
                     let mut seen = 0;
+                    let applied: Vec<bool> = outcomes.iter().map(Self::applied).collect();
                     for (k, ((b, p), outcome)) in parsed.iter().zip(&prepared).zip(outcomes).enumerate() {
                         seen += 1;
                         if outcome == RowWriteOutcome::RolledBack {
@@ -450,7 +480,16 @@ impl EffectExecutor {
                         }
                         let result = Self::finish_push(p, outcome);
                         if !result.is_executed() {
-                            let detail = result.error.clone().unwrap_or_else(|| "not executed".to_string());
+                            let mut detail = result.error.clone().unwrap_or_else(|| "not executed".to_string());
+                            // A store that applied the failing op committed the batch: name its other rows too.
+                            if applied.get(k) == Some(&true) {
+                                for (_, p) in prepared.iter().enumerate().filter(|(i, _)| *i != k && applied.get(*i) == Some(&true)) {
+                                    let written = Written::Row(p.row_id.clone());
+                                    if let Some(entry) = Self::unrestored_entry(&p.entity_type, written) {
+                                        detail = format!("{detail}, {entry}");
+                                    }
+                                }
+                            }
                             return batch_failure(k, b, &detail, result.code);
                         }
                         completed.push(batch_entry(b, &result));
@@ -469,93 +508,133 @@ impl EffectExecutor {
 
         // The store cannot run the batch atomically: each applied op keeps its pre-image so a later failure can
         // compensate. Not isolation: a concurrent reader may see the intermediate rows (D-A22).
-        let mut applied: Vec<(usize, Option<Value>, Option<String>)> = Vec::new();
+        let mut applied: Vec<AppliedOp> = Vec::new();
         for (k, b) in parsed.iter().enumerate() {
-            let pre = match (b.operation, b.row_id.as_deref()) {
-                (PersistOperation::Update | PersistOperation::Delete, Some(id)) => {
-                    persistence.find(&b.entity, id).ok().flatten()
+            let key = self.addressed_key(b.operation, &b.data, b.row_id.as_deref(), ctx);
+            // Read here, not up front: an earlier op of this batch may have written the row.
+            let pre = key
+                .as_deref()
+                .and_then(|key| persistence.find(&b.entity, key).transpose())
+                .transpose()
+                .and_then(|row| {
+                    row.map(|row| {
+                        row.as_object()
+                            .cloned()
+                            .ok_or_else(|| "the store answered a row that is not an object".to_string())
+                    })
+                    .transpose()
+                });
+            let pre = match pre {
+                Ok(pre) => pre,
+                Err(detail) => {
+                    let detail = Self::with_unrestored(detail, Self::compensate(persistence.as_ref(), &parsed, &applied));
+                    return batch_failure(k, b, &detail, None);
                 }
-                (PersistOperation::Upsert, _) => Self::row_id_of(&b.data)
-                    .and_then(|id| persistence.find(&b.entity, id).ok().flatten()),
-                _ => None,
             };
-            let result = self.persist_resolved(
-                b.operation,
-                &b.entity,
-                &b.data,
-                b.row_id.as_deref(),
-                ctx,
-                op_effect(b),
-            );
+            let mut written = Written::Nothing;
+            let write = PushArgs {
+                operation: b.operation,
+                entity_type: &b.entity,
+                resolved_data: &b.data,
+                id: b.row_id.as_deref(),
+                effect: op_effect(b),
+            };
+            let result = self.persist_written(write, ctx, &mut written);
+            // What this op wrote joins the undo set before its result is judged.
+            let mut unrestored = Vec::new();
+            match written {
+                Written::Row(key) => applied.push(AppliedOp { index: k, key, pre, unconfirmed: None }),
+                // Absent only if this key is the one read above; a create's was read by `create_row` itself.
+                Written::Unknown { key: row, sent } if pre.is_none() && (b.operation == PersistOperation::Create || key.as_ref() == Some(&row)) => {
+                    applied.push(AppliedOp { index: k, key: row, pre, unconfirmed: Some(sent) })
+                }
+                other => unrestored.extend(Self::unrestored_entry(&b.entity, other)),
+            }
             if !result.is_executed() {
                 let detail = result.error.clone().unwrap_or_else(|| "not executed".to_string());
-                if !applied.is_empty() && !persistence.suspended() {
-                    warn!(
-                        applied = applied.len(),
-                        "kernel.write.batch-compensated: restoring the pre-images of the ops applied before the failure"
-                    );
-                    for (done, pre, created) in applied.iter().rev() {
-                        let op = &parsed[*done];
-                        let restored = match (op.operation, pre, created) {
-                            (PersistOperation::Create, _, Some(id)) => {
-                                persistence.delete(&op.entity, id)
-                            }
-                            (PersistOperation::Update, Some(row), _) => {
-                                let mut restore = row.as_object().cloned().unwrap_or_default();
-                                if let Some(data) = op.data.as_object() {
-                                    for key in data.keys() {
-                                        restore.entry(key.clone()).or_insert(Value::Null);
-                                    }
-                                }
-                                persistence
-                                    .update(
-                                        &op.entity,
-                                        op.row_id.as_deref().unwrap_or(""),
-                                        &Value::object(restore),
-                                    )
-                                    .map(|_| ())
-                            }
-                            (PersistOperation::Upsert, Some(row), _) => {
-                                let mut restore = row.as_object().cloned().unwrap_or_default();
-                                if let Some(data) = op.data.as_object() {
-                                    for key in data.keys() {
-                                        restore.entry(key.clone()).or_insert(Value::Null);
-                                    }
-                                }
-                                persistence
-                                    .update(
-                                        &op.entity,
-                                        Self::row_id_of(&op.data).unwrap_or(""),
-                                        &Value::object(restore),
-                                    )
-                                    .map(|_| ())
-                            }
-                            (PersistOperation::Upsert, None, _) => match Self::row_id_of(&op.data) {
-                                Some(id) => persistence.delete(&op.entity, id),
-                                None => Ok(()),
-                            },
-                            (PersistOperation::Delete, Some(row), _) => {
-                                persistence.create(&op.entity, row).map(|_| ())
-                            }
-                            _ => Ok(()),
-                        };
-                        if let Err(e) = restored {
-                            error!(entity_type = %op.entity, error = %e, "persist batch compensation failed");
-                        }
-                    }
-                }
+                unrestored.extend(Self::compensate(persistence.as_ref(), &parsed, &applied));
+                let detail = Self::with_unrestored(detail, unrestored);
                 return batch_failure(k, b, &detail, result.code);
             }
-            let created = match (&result.return_value, b.operation) {
-                (Some(Value::Object(row)), PersistOperation::Create) => {
-                    row.get("id").and_then(Value::as_str).map(str::to_string)
-                }
-                _ => None,
-            };
-            applied.push((k, pre, created));
             completed.push(batch_entry(b, &result));
         }
         batch_summary(effect, completed, total)
+    }
+
+    /// A failed op's error, followed by the rows compensation left changed.
+    pub(super) fn with_unrestored(detail: String, unrestored: Vec<String>) -> String {
+        if unrestored.is_empty() {
+            return detail;
+        }
+        format!("{detail}; not restored: {}", unrestored.join(", "))
+    }
+
+    /// Undo the applied ops of a batch, last first, answering the rows it could not restore. A suspended step undoes
+    /// nothing: it is replayed.
+    fn compensate(persistence: &dyn PersistenceHandler, parsed: &[BatchOp], applied: &[AppliedOp]) -> Vec<String> {
+        let mut unrestored = Vec::new();
+        if applied.is_empty() || persistence.suspended() {
+            return unrestored;
+        }
+        warn!(
+            applied = applied.len(),
+            "kernel.write.batch-compensated: restoring the pre-images of the ops applied before the failure"
+        );
+        for AppliedOp { index, key, pre, unconfirmed } in applied.iter().rev() {
+            let op = &parsed[*index];
+            if let Some(sent) = unconfirmed {
+                let held = persistence.find(&op.entity, key);
+                if persistence.suspended() {
+                    break;
+                }
+                match held {
+                    Ok(None) => continue,
+                    Ok(Some(row)) if holds_written(&row, sent) => {}
+                    // Another writer's row: the store's error did not mean our write landed.
+                    Ok(Some(_)) => {
+                        unrestored.push(format!("present, not written by this batch: {} {key}", op.entity));
+                        continue;
+                    }
+                    Err(e) => {
+                        error!(entity_type = %op.entity, error = %e, "persist batch compensation failed");
+                        unrestored.push(format!("{} {key} ({e})", op.entity));
+                        continue;
+                    }
+                }
+            }
+            let restored = match (op.operation, pre) {
+                (PersistOperation::Create, _) | (PersistOperation::Upsert, None) => persistence.delete(&op.entity, key),
+                (PersistOperation::Update | PersistOperation::Upsert, Some(row)) => {
+                    Self::restore_row(persistence, &op.entity, key, &Value::object(row.clone()))
+                }
+                (PersistOperation::Delete, Some(row)) => {
+                    persistence.create(&op.entity, &Value::object(row.clone())).map(|_| ())
+                }
+                _ => Err("the store held no row to restore".to_string()),
+            };
+            if let Err(e) = restored {
+                error!(entity_type = %op.entity, error = %e, "persist batch compensation failed");
+                unrestored.push(format!("{} {key} ({e})", op.entity));
+            }
+        }
+        unrestored
+    }
+}
+
+/// An op a per-op batch has applied: the row it wrote and that row as it was, `None` when the store held none.
+/// `unconfirmed`: the write errored over an absent row and this is what it sent; it is undone only if the row holds that.
+struct AppliedOp {
+    index: usize,
+    key: String,
+    pre: Option<ValueMap>,
+    unconfirmed: Option<Value>,
+}
+
+/// Whether `stored` holds every field of `sent` with an equal value; fields the store added are not compared.
+fn holds_written(stored: &Value, sent: &Value) -> bool {
+    match (stored.as_object(), sent.as_object()) {
+        (Some(stored), Some(sent)) => sent.iter().all(|(field, value)| stored.get(field) == Some(value)),
+        _ => false,
     }
 }
 

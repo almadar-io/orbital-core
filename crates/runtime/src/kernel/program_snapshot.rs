@@ -3,7 +3,8 @@
 //! current snapshot and reads every table of it from the same registration.
 
 use super::*;
-use orbital_core_base::schema::types::ServerListen;
+use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
+use orbital_core_base::schema::types::{PageDefinition, ServerListen};
 use orbital_core_base::ir::types::DeclaredShape;
 
 /// The slot holding the program's current snapshot, shared by design with every kernel of the program.
@@ -57,6 +58,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) os_grants: Arc<OsGrantTable>,
     /// Some registered program declares a `kernel` grant: each step records the position its reads answer from.
     pub(crate) kernel_grants: bool,
+    /// Some registered program declares an `[identity]` entity (the `@user.roster` fact), set at publish.
+    pub(crate) keeps_roster: bool,
     /// The declared locales, the first registered the default.
     pub(crate) locales: Arc<Vec<String>>,
     /// The merged message catalogs by locale.
@@ -112,6 +115,16 @@ impl Default for NavPages {
     }
 }
 
+/// Whether a page of `protocol` runs on the server: a known endpoint protocol that is not client-sided.
+pub(super) fn protocol_serves_on_server(protocol: &str) -> bool {
+    protocol_after_preflight(protocol).is_some_and(|spec| spec.side != ProtocolSide::Client)
+}
+
+/// The traits `page` lists by name, in its order.
+pub(super) fn listed_traits(page: &PageDefinition) -> Vec<String> {
+    page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect()
+}
+
 impl ProgramSnapshot {
     /// The draft a registration builds on: every table of this snapshot, no cache.
     pub(crate) fn next(&self) -> Self {
@@ -138,6 +151,7 @@ impl ProgramSnapshot {
             egress: Arc::clone(&self.egress),
             os_grants: Arc::clone(&self.os_grants),
             kernel_grants: self.kernel_grants,
+            keeps_roster: self.keeps_roster,
             locales: Arc::clone(&self.locales),
             catalogs: Arc::clone(&self.catalogs),
             theme_presets: Arc::clone(&self.theme_presets),
@@ -145,17 +159,27 @@ impl ProgramSnapshot {
             capture_children: Arc::clone(&self.capture_children),
             placement: Arc::clone(&self.placement),
             dispatch_kernel: self.dispatch_kernel.clone(),
-            ..Self::default()
+            program_values: Default::default(),
+            row_shapes: Default::default(),
+            payload_shapes: Default::default(),
+            whole_rows: Default::default(),
+            field_stamps: Default::default(),
+            browser_reads: Default::default(),
+            config_defaults: Default::default(),
+            inputs_reflection: Default::default(),
+            page_placement: Default::default(),
+            server_listen_index: Default::default(),
+            emit_sources: Default::default(),
         }
     }
 
     /// Every inline page of every registered schema, in schema-name order.
-    pub(super) fn each_inline_page(&self, mut visit: impl FnMut(&orbital_core_base::schema::types::PageDefinition)) {
+    pub(super) fn each_inline_page(&self, mut visit: impl FnMut(&PageDefinition)) {
         self.each_inline_page_of(|_, page| visit(page));
     }
 
     /// Every inline page with the name of the orbital that declares it.
-    pub(super) fn each_inline_page_of(&self, mut visit: impl FnMut(&str, &orbital_core_base::schema::types::PageDefinition)) {
+    pub(super) fn each_inline_page_of(&self, mut visit: impl FnMut(&str, &PageDefinition)) {
         let mut names: Vec<&String> = self.schemas.keys().collect();
         names.sort();
         for name in names {
@@ -228,7 +252,7 @@ impl ProgramSnapshot {
         let mut traits: HashSet<String> = HashSet::new();
         self.each_inline_page(|page| {
             if page.is_route() {
-                traits.extend(page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string));
+                traits.extend(listed_traits(page));
             }
         });
         traits.extend(lazy_routed);
@@ -238,11 +262,11 @@ impl ProgramSnapshot {
     }
 
     /// The traits listed on, or embedded by a trait listed on, a page `on_side` picks and on no other page.
-    fn traits_only_on(&self, on_side: impl Fn(&orbital_core_base::schema::types::PageDefinition) -> bool) -> HashSet<String> {
+    fn traits_only_on(&self, on_side: impl Fn(&PageDefinition) -> bool) -> HashSet<String> {
         let mut side = HashSet::new();
         let mut other = HashSet::new();
         self.each_inline_page(|page| {
-            let listed: Vec<String> = page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect();
+            let listed = listed_traits(page);
             let embedded = self.trait_refs_from(&listed);
             let into = if on_side(page) { &mut side } else { &mut other };
             into.extend(listed.into_iter().chain(embedded));
@@ -277,11 +301,10 @@ impl ProgramSnapshot {
 
     /// The traits listed on, or embedded by a trait listed on, a server endpoint page and on no client page.
     pub(super) fn endpoint_mounted_set(&self) -> HashSet<String> {
-        use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
         let mut mounted = HashSet::new();
         self.each_inline_page(|page| {
-            if protocol_after_preflight(page.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client) {
-                let listed: Vec<String> = page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect();
+            if protocol_serves_on_server(page.protocol_name()) {
+                let listed = listed_traits(page);
                 mounted.extend(self.trait_refs_from(&listed));
                 mounted.extend(listed);
             }
@@ -290,8 +313,7 @@ impl ProgramSnapshot {
     }
 
     pub(super) fn server_endpoint_only_traits(&self) -> HashSet<String> {
-        use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
-        self.traits_only_on(|page| protocol_after_preflight(page.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client))
+        self.traits_only_on(|page| protocol_serves_on_server(page.protocol_name()))
     }
 }
 
@@ -351,6 +373,7 @@ impl RuntimeKernel {
                 next.entity_defaults.iter().map(|(name, entity)| (name.clone(), SharedEntity::from_value(entity.to_value().frozen()))).collect(),
             );
         }
+        next.keeps_roster = next.schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some());
         *self.registry.program.write() = Arc::new(next);
         self.program_memo.forget_plans();
     }

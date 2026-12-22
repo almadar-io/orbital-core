@@ -48,7 +48,7 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     /// The theme key this thread's session is bound to; `None` when none is bound and the declared themes apply.
     pub fn session_theme(&self) -> Option<Arc<str>> {
-        self.records.theme(&self.session_key()?)
+        self.kernel().records.theme(&self.session_key()?)
     }
 
     /// The theme key the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when
@@ -56,12 +56,12 @@ impl crate::kernel::Turn<'_> {
     fn run_theme(&self) -> Option<Arc<str>> {
         let Some(run) = self.run_identity() else { return self.session_theme() };
         let session = self.thread_session();
-        run.fixed_view(super::identity_session::ViewField::Theme, session.as_ref(), || self.live_theme(session.as_ref()))
+        run.fixed_view(super::identity_session::ViewField::Theme, session.as_ref(), || self.kernel().live_theme(session.as_ref()))
     }
 
     /// The theme a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
     pub(super) fn mirrored_theme(&self) -> Option<FrameTheme> {
-        if self.effect_executor.environment().is_client() {
+        if self.kernel().effect_executor.environment().is_client() {
             return None;
         }
         Some(FrameTheme { key: self.session_theme().map(|key| key.to_string()) })
@@ -75,21 +75,21 @@ impl crate::kernel::Turn<'_> {
         if let Some(run) = self.run_identity() {
             run.commit_view(super::identity_session::ViewField::Theme, &session, theme.key.as_deref().map(Arc::from));
         }
-        self.records.set_theme(&session, theme.key.as_deref().map(Arc::from));
+        self.kernel().records.set_theme(&session, theme.key.as_deref().map(Arc::from));
     }
 
     /// The key of [`Self::session_resolved_theme`], without building the theme.
     pub(super) fn session_theme_key(&self) -> Option<String> {
         let key = self.run_theme()?;
-        let schemas = self.program().schemas.clone();
-        Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.program().theme_presets, &key))
+        let schemas = self.kernel().program().schemas.clone();
+        Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.kernel().program().theme_presets, &key))
     }
 
     /// `@currentTheme` from the session's bound key, when one is bound: it overrides every declared theme.
     pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
         let key = self.run_theme()?;
-        let schemas = self.program().schemas.clone();
-        Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.program().theme_presets, &key))
+        let schemas = self.kernel().program().schemas.clone();
+        Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.kernel().program().theme_presets, &key))
     }
 
     /// `theme/set` and `theme/clear` (`runsOn: any`): the kernel the step runs on binds the key for its session, so a
@@ -133,7 +133,7 @@ impl crate::kernel::Turn<'_> {
             if let Some(run) = self.run_identity() {
                 run.commit_view(super::identity_session::ViewField::Theme, &session, key.clone());
             }
-            self.records.set_theme(&session, key);
+            self.kernel().records.set_theme(&session, key);
         }
     }
 
@@ -148,7 +148,7 @@ impl crate::kernel::Turn<'_> {
             [Value::String(key)] => key.to_string(),
             _ => return Err(refused("invalid", "theme/set takes one theme key string")),
         };
-        if key.is_empty() || !self.declared_theme_keys().contains(&key) {
+        if key.is_empty() || !self.kernel().declared_theme_keys().contains(&key) {
             return Err(refused(
                 "undeclared-theme",
                 format!("theme/set: `{key}` is not the app's `theme`, an orbital's `theme` or in the app's `themes`"),
@@ -163,7 +163,7 @@ impl crate::kernel::Turn<'_> {
             return Err(refused("invalid", "theme/clear takes no argument"));
         }
         self.stage_theme(None)?;
-        Ok(self.declared_app_theme())
+        Ok(self.kernel().declared_app_theme())
     }
 }
 

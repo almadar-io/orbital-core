@@ -45,7 +45,7 @@ fn served() -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
+    let answer: Arc<dyn CompletionAnswerer> = native;
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         answer,

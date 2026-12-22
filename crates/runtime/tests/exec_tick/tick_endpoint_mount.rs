@@ -96,7 +96,7 @@ fn the_server_names_the_instant_its_next_tick_pass_fires() {
 #[test]
 fn a_wake_on_the_port_fires_the_due_tick_and_names_the_next_instant() {
     use orbital_core_runtime::embed::host_port::{HostPort, Origin, PortIn, PortOut};
-    let port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
+    let mut port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
     port.post(PortIn::Wake, 0);
     std::iter::from_fn(|| port.take()).for_each(drop);
     port.post(PortIn::Wake, 10);
@@ -112,7 +112,7 @@ fn a_wake_on_the_port_fires_the_due_tick_and_names_the_next_instant() {
 #[test]
 fn control_a_wake_before_the_named_instant_fires_nothing() {
     use orbital_core_runtime::embed::host_port::{HostPort, PortIn, PortOut};
-    let port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
+    let mut port = HostPort::new(EmbeddedServer::new(schema()).unwrap());
     port.post(PortIn::Wake, 0);
     std::iter::from_fn(|| port.take()).for_each(drop);
     port.post(PortIn::Wake, 4);

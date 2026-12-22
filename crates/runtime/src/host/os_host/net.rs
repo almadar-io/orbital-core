@@ -22,8 +22,8 @@ use std::prelude::v1::*;
 
 use super::completion::{Completions, RunLaterError};
 use super::args::{arg_bytes, arg_i64, arg_opt, arg_str, bytes_value, denied};
-use super::read_gate::{KeptBytes, ReadTicket};
-use super::{HandleSlab, IdCounter, OsHost};
+use super::read_gate::KeptBytes;
+use super::{workers, AnswerTarget, HandleSlab, IdCounter, Keyed, OsHost};
 use crate::resumable::CallSite;
 use orbital_core_base::http_wire::is_public_address;
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
@@ -61,7 +61,7 @@ pub struct NetTable {
     /// Bytes a cancelled keyed read had already consumed, in stream order, handed to the socket's next read.
     kept: KeptBytes,
     /// Datagrams a cancelled keyed `os/recvfrom` had already consumed, each with its sender, handed to the socket's next read.
-    kept_datagrams: Arc<Mutex<HashMap<i64, std::collections::VecDeque<(Vec<u8>, String)>>>>,
+    kept_datagrams: Arc<Mutex<HashMap<i64, std::collections::VecDeque<Datagram>>>>,
     /// Each socket's reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
     reads: super::read_gate::ReadGate,
     /// Each listener's watch on the socket poller, waiting for its next connection: closing the listener forgets it.
@@ -113,7 +113,8 @@ impl NetTable {
 
     pub(super) fn clear(&self) {
         self.socks.clear();
-        self.writes.lock().clear();
+        let queues = std::mem::take(&mut *self.writes.lock());
+        drop(queues);
         self.kept.clear();
         self.kept_datagrams.lock().clear();
         #[cfg(unix)]
@@ -130,7 +131,7 @@ impl NetTable {
         };
         if let Some(poll) = super::net_poll::NetPoll::shared() {
             for job in forgotten.into_iter().filter_map(|token| poll.forget(token)) {
-                job();
+                job(None);
             }
         }
     }
@@ -144,11 +145,20 @@ type WriteJob = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Default)]
 struct WriteState {
-    jobs: std::collections::VecDeque<WriteJob>,
+    jobs: std::collections::VecDeque<(u64, WriteJob)>,
+    /// The number the next queued job takes, naming it for a withdrawal.
+    next: u64,
     /// A thread is running the queue's jobs now.
     running: bool,
-    /// A pool job that will run the queue is submitted and has not started.
-    scheduled: bool,
+}
+
+impl WriteState {
+    fn push(&mut self, job: WriteJob) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.jobs.push_back((id, job));
+        id
+    }
 }
 
 /// One socket's writes, run one at a time in the order they were queued, each with its completion's delivery, by
@@ -167,7 +177,7 @@ impl WriteQueue {
             let job = {
                 let mut state = self.state.lock();
                 match state.jobs.pop_front() {
-                    Some(job) => job,
+                    Some((_, job)) => job,
                     None => {
                         state.running = false;
                         self.drained.notify_all();
@@ -180,26 +190,39 @@ impl WriteQueue {
         }
     }
 
-    /// Queue `job` and see that the queue runs: a pool job is submitted unless a thread already runs it or one is due.
-    fn queue_later(self: &Arc<Self>, owner: usize, job: WriteJob) -> io::Result<()> {
+    /// Queue `job` and see that the queue runs: unless a thread runs it now, `submit` takes a runner of this job's own, so
+    /// no write rests on another's scheduling. A job `submit` refused leaves the queue, never to run.
+    fn queue_later(self: &Arc<Self>, submit: impl FnOnce(WriteJob) -> io::Result<()>, job: WriteJob) -> io::Result<()> {
         let mut state = self.state.lock();
-        state.jobs.push_back(job);
-        if state.running || state.scheduled {
+        let id = state.push(job);
+        if state.running {
             return Ok(());
         }
-        state.scheduled = true;
         drop(state);
         let queue = Arc::clone(self);
-        super::workers::Workers::shared().submit_for(owner, move || {
+        let Err(error) = submit(Box::new(move || {
             let mut state = queue.state.lock();
-            state.scheduled = false;
             if state.running {
                 return;
             }
             state.running = true;
             drop(state);
             queue.drain();
-        })
+        })) else {
+            return Ok(());
+        };
+        let withdrawn = {
+            let mut state = self.state.lock();
+            state.jobs.iter().position(|(queued, _)| *queued == id).and_then(|at| state.jobs.remove(at))
+        };
+        // Gone already: a thread running the queue took it, and it is being written.
+        match withdrawn {
+            Some(unwritten) => {
+                drop(unwritten);
+                Err(error)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Queue `job` and wait until it has run: this thread runs the queue itself unless another thread is running it now.
@@ -207,7 +230,7 @@ impl WriteQueue {
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mark = Arc::clone(&done);
         let mut state = self.state.lock();
-        state.jobs.push_back(Box::new(move || {
+        state.push(Box::new(move || {
             job();
             mark.store(true, std::sync::atomic::Ordering::SeqCst);
         }));
@@ -414,21 +437,29 @@ fn send(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
 /// thread, with its completion delivered before the next write runs, so completions follow the write order; the call
 /// returns at once, so a peer that stops reading holds the write, not the dispatch.
 pub(super) fn send_later(args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
+    send_to(args, Keyed { key, site }, host)
+}
+
+pub(super) fn send_to<R: AnswerTarget>(args: &[Value], target: R, host: &OsHost<'_>) -> R::Started {
     let op = OsOp::Send;
-    let id = arg_i64(args, 0, op)?;
-    let data = arg_bytes(args, 1, op)?;
-    let stream = stream_of(&host.handles.net.socks, id, op)?;
+    let asked = || -> Result<_, OsError> {
+        let id = arg_i64(args, 0, op)?;
+        let data = arg_bytes(args, 1, op)?;
+        Ok((id, data, stream_of(&host.handles.net.socks, id, op)?))
+    };
+    let (id, data, stream) = match asked() {
+        Ok(asked) => asked,
+        Err(error) => return target.refused(error),
+    };
     let queue = host.handles.net.queue(id);
     let owner = Arc::as_ptr(&host.handles.completions) as usize;
-    Completions::spawn_later_on(
+    target.run(
+        op,
         &host.handles.completions,
-        key,
-        site,
-        |job| queue.queue_later(owner, job),
-        move |_| write_all(stream, &data),
-        |completions, key, site, outcome| completions.deliver(key, site, outcome),
+        move |job| queue.queue_later(|runner| workers::Workers::shared().submit_for(owner, runner), Box::new(move || job(None))),
+        move || (write_all(stream, &data), ()),
+        |()| {},
     )
-    .map_err(|e| later_error(op, e, key))
 }
 
 fn recv_on(mut stream: TcpStream, want: usize) -> (Result<Value, OsError>, Vec<u8>) {
@@ -476,51 +507,53 @@ pub(super) fn later_error(op: OsOp, error: RunLaterError, key: &str) -> OsError 
 /// `os/recv` under a completion route: the call returns at once, and the read waits on the host's socket poller (unix)
 /// until the socket is readable, then runs on a worker.
 pub(super) fn recv_later(args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
+    recv_to(args, Keyed { key, site }, host)
+}
+
+pub(super) fn recv_to<R: AnswerTarget>(args: &[Value], target: R, host: &OsHost<'_>) -> R::Started {
     let op = OsOp::Recv;
-    let id = arg_i64(args, 0, op)?;
-    let want = count_arg(args, 1, op)?.min(MAX_RECV);
-    let stream = stream_of(&host.handles.net.socks, id, op)?;
+    let asked = || -> Result<_, OsError> {
+        let id = arg_i64(args, 0, op)?;
+        let want = count_arg(args, 1, op)?.min(MAX_RECV);
+        Ok((id, want, stream_of(&host.handles.net.socks, id, op)?))
+    };
+    let (id, want, stream) = match asked() {
+        Ok(asked) => asked,
+        Err(error) => return target.refused(error),
+    };
     let (net, kept_net) = (host.handles.net.clone(), host.handles.net.clone());
     #[cfg(unix)]
-    let behind_a_read = net.reads.busy(id);
+    let (turn, behind_a_read) = net.reads.ticket_behind(id);
+    #[cfg(not(unix))]
     let turn = net.reads.ticket(id);
+    #[cfg(unix)]
     let owner = Arc::as_ptr(&host.handles.completions) as usize;
-    let deliver = |completions: &Completions, key: &str, site: &CallSite, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, ReadTicket)| {
-        completions.deliver(key, site, outcome)
-    };
     #[cfg(unix)]
     if !behind_a_read && !net.kept.holds(id) {
         if let (Some(poll), Ok(watched)) = (super::net_poll::NetPoll::shared(), stream.try_clone()) {
-            return Completions::spawn_later_keeping(
+            return target.run(
+                op,
                 &host.handles.completions,
-                key,
-                site,
                 |job| poll.when_readable_for(owner, watched, job).map(|_| ()),
-                move |_| {
-                    turn.wait();
+                move || {
                     let (outcome, bytes) = recv_from(&net, id, stream, want);
-                    (outcome, bytes, turn)
+                    (outcome, (bytes, turn))
                 },
-                deliver,
-                move |(_, bytes, _turn)| kept_net.keep(id, bytes),
-            )
-            .map_err(|e| later_error(op, e, key));
+                move |(bytes, _turn)| kept_net.keep(id, bytes),
+            );
         }
     }
     let start = turn.start_for(Arc::as_ptr(&host.handles.completions) as usize);
-    Completions::spawn_later_keeping(
+    target.run(
+        op,
         &host.handles.completions,
-        key,
-        site,
         move |job| start.submit(job),
-        move |_| {
+        move || {
             let (outcome, bytes) = recv_from(&net, id, stream, want);
-            (outcome, bytes, turn)
+            (outcome, (bytes, turn))
         },
-        deliver,
-        move |(_, bytes, _turn)| kept_net.keep(id, bytes),
+        move |(bytes, _turn)| kept_net.keep(id, bytes),
     )
-    .map_err(|e| later_error(op, e, key))
 }
 
 fn udp_bind(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
@@ -600,30 +633,37 @@ fn recvfrom(args: &[Value], host: &OsHost<'_>) -> Result<Value, OsError> {
 
 /// `os/recvfrom` under a completion route, as [`recv_later`].
 pub(super) fn recvfrom_later(args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
+    recvfrom_to(args, Keyed { key, site }, host)
+}
+
+pub(super) fn recvfrom_to<R: AnswerTarget>(args: &[Value], target: R, host: &OsHost<'_>) -> R::Started {
     let op = OsOp::Recvfrom;
-    let id = arg_i64(args, 0, op)?;
-    let want = count_arg(args, 1, op)?.min(MAX_RECV).min(MAX_DATAGRAM);
-    let socket = datagram_of(&host.handles.net.socks, id, op)?;
+    let asked = || -> Result<_, OsError> {
+        let id = arg_i64(args, 0, op)?;
+        let want = count_arg(args, 1, op)?.min(MAX_RECV).min(MAX_DATAGRAM);
+        Ok((id, want, datagram_of(&host.handles.net.socks, id, op)?))
+    };
+    let (id, want, socket) = match asked() {
+        Ok(asked) => asked,
+        Err(error) => return target.refused(error),
+    };
     let (net, kept_net) = (host.handles.net.clone(), host.handles.net.clone());
     let turn = net.reads.ticket(id);
     let start = turn.start_for(Arc::as_ptr(&host.handles.completions) as usize);
-    Completions::spawn_later_keeping(
+    target.run(
+        op,
         &host.handles.completions,
-        key,
-        site,
         move |job| start.submit(job),
-        move |_| {
+        move || {
             let (outcome, datagram) = recvfrom_from(&net, id, socket, want);
-            (outcome, datagram, turn)
+            (outcome, (datagram, turn))
         },
-        |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Option<Datagram>, ReadTicket)| completions.deliver(key, site, outcome),
-        move |(_, datagram, _turn)| {
+        move |(datagram, _turn)| {
             if let Some(datagram) = datagram {
                 kept_net.keep_datagram(id, datagram);
             }
         },
     )
-    .map_err(|e| later_error(op, e, key))
 }
 
 /// What an accept loop does with each ready connection; `false` ends the stream.
@@ -721,7 +761,7 @@ pub(super) fn listen(
     #[allow(clippy::disallowed_methods)] // a listener's accept loop: host I/O, never a kernel step
     let started = super::supervise::spawn(thread_name, {
         let (completions, socks) = (completions.clone(), socks.clone());
-        move || accept_loop(op, id, &socks, &completions, &owned_key, &owned_site, on_accept, lease)
+        move || accept_loop(op, id, &socks, &completions, ListenStream { key: &owned_key, site: &owned_site, lease }, on_accept)
     }, gave_up);
     if let Err(e) = started {
         completions.cancel_current(key, lease);
@@ -759,7 +799,7 @@ impl Listening {
             let SockEntry::Listener(listener) = entry else { return Ok(()) };
             let watched = listener.try_clone()?;
             let next = Arc::clone(self);
-            let token = self.poll.when_readable_for(Arc::as_ptr(&self.completions) as usize, watched, Box::new(move || next.accept_ready()))?;
+            let token = self.poll.when_readable_for(Arc::as_ptr(&self.completions) as usize, watched, workers::job(move || next.accept_ready()))?;
             self.net.watches.lock().insert(self.id, token);
             Ok(())
         });
@@ -823,6 +863,14 @@ impl Listening {
     }
 }
 
+/// The keyed stream a listener delivers on.
+#[derive(Clone, Copy)]
+struct ListenStream<'a> {
+    key: &'a str,
+    site: &'a CallSite,
+    lease: u64,
+}
+
 /// Accepts on the listener the table holds, so closing the handle stops listening at once (a host with no socket
 /// poller). It runs supervised: a panic in `on_accept` restarts the loop on the same listener and lease.
 fn accept_loop(
@@ -830,11 +878,10 @@ fn accept_loop(
     id: i64,
     socks: &Arc<HandleSlab<SockEntry>>,
     completions: &Arc<Completions>,
-    key: &str,
-    site: &CallSite,
+    stream: ListenStream<'_>,
     on_accept: OnAccept,
-    lease: u64,
 ) -> super::supervise::Exit {
+    let ListenStream { key, site, lease } = stream;
     loop {
         if !completions.is_current(key, lease) {
             return super::supervise::Exit::Done;
@@ -935,7 +982,8 @@ pub(super) fn close(args: &[Value], table: &NetTable) -> Option<Result<Value, Os
         Ok(id) => id,
         Err(e) => return Some(Err(e)),
     };
-    table.writes.lock().remove(&id);
+    let queue = table.writes.lock().remove(&id);
+    drop(queue);
     table.kept.remove(id);
     table.kept_datagrams.lock().remove(&id);
     let removed = table.socks.remove(id);

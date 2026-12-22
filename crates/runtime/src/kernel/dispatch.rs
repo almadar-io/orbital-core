@@ -15,7 +15,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::create_instance`] with `f` applied to the instance under the same hold of its record.
     pub(super) fn create_instance_then<R>(&self, trait_name: &str, row: &str, now_ms: i64, f: impl FnOnce(&mut TraitState) -> R) -> Result<R, OrbitalError> {
         let trait_def = self
-            .program()
+            .kernel().program()
             .trait_definitions
             .get(trait_name)
             .cloned()
@@ -31,10 +31,22 @@ impl crate::kernel::Turn<'_> {
             })
             .ok_or_else(|| OrbitalError::StateMachine(format!("No process holds {trait_name} at {row}")))??;
         if created {
-            self.records.hold_in_frame(row, trait_name);
+            self.kernel().records.hold_in_frame(row, trait_name);
         }
         Ok(applied)
     }
+}
+
+/// One trait's event as [`RuntimeKernel::process_event_composed`] steps it.
+pub(super) struct ComposedStep<'a> {
+    pub(super) trait_name: &'a str,
+    pub(super) entity_id: Option<&'a str>,
+    pub(super) event_name: &'a str,
+    pub(super) payload: Arc<Value>,
+    pub(super) view: Option<&'a DispatchView>,
+    pub(super) follow_on: bool,
+    /// An explicit `@callsitePayload`; `None` reads the one the trait was last composed with.
+    pub(super) callsite: Option<&'a Value>,
 }
 
 impl RuntimeKernel {
@@ -296,7 +308,7 @@ impl crate::kernel::Turn<'_> {
         before: &SharedEntity,
         written: SharedEntity,
     ) -> (SharedEntity, SharedEntity) {
-        let now = self.with_store_ask_id(self.read_trait_entity(trait_name, entity_type, entity_id), entity_id);
+        let now = self.kernel().with_store_ask_id(self.read_trait_entity(trait_name, entity_type, entity_id), entity_id);
         let Some(fields) = written.fields() else {
             return (written, now);
         };
@@ -312,7 +324,7 @@ impl crate::kernel::Turn<'_> {
     /// `f` over the states of the record that owns `trait_name`'s instance `row`, made when it has none.
     pub(super) fn write_states<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> Option<R> {
         let process = self.row_process(trait_name, row)?;
-        Some(self.records.write_states_with(&process, f))
+        Some(self.kernel().records.write_states_with(&process, f))
     }
 
     /// The one context every step reads (EXEC-STEP-1a): the dispatch stamp, the viewer, locale, theme, pages and the
@@ -324,7 +336,7 @@ impl crate::kernel::Turn<'_> {
         ctx.set_sealed_outputs(self.sealed_outputs());
         ctx.set_kernel_mem(self.kernel_mem());
         ctx.set_kernel_introspect(self.kernel_introspect());
-        ctx.set_program_memo(Arc::clone(&self.program_memo));
+        ctx.set_program_memo(Arc::clone(&self.kernel().program_memo));
         ctx.set_step_meter(self.steps());
         self.hold_islands(&mut ctx);
         ctx
@@ -361,7 +373,7 @@ impl crate::kernel::Turn<'_> {
             state: Value::string(state.to_string()),
             user: user.clone(),
             current_theme: Value::String(self.current_theme_key_for_trait(&trait_def.name).into()),
-            pages: self.program().nav_pages.0.clone(),
+            pages: self.kernel().program().nav_pages.0.clone(),
             config: self.step_config(trait_def, user),
         }
     }
@@ -417,36 +429,25 @@ impl crate::kernel::Turn<'_> {
         view: Option<&DispatchView>,
         follow_on: bool,
     ) -> Result<ProcessEventResult, Fault> {
-        self.process_event_composed(
-            trait_name, entity_id, event_name, payload, view, follow_on, None,
-        )
+        self.process_event_composed(ComposedStep { trait_name, entity_id, event_name, payload, view, follow_on, callsite: None })
     }
 
     /// [`Self::process_event_in_dispatch`] with an explicit `@callsitePayload` (a repaint of an embedded
     /// child under its composer's payload); `None` reads the payload the trait was last composed with.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn process_event_composed(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Arc<Value>,
-        view: Option<&DispatchView>,
-        follow_on: bool,
-        callsite: Option<&Value>,
-    ) -> Result<ProcessEventResult, Fault> {
+    pub(super) fn process_event_composed(&self, step: ComposedStep<'_>) -> Result<ProcessEventResult, Fault> {
+        let ComposedStep { trait_name, event_name, .. } = step;
         let started = self.cost_begin();
         let notice_mark = self.cost_notice_mark(&started);
         let began = super::scheduler::clock_ns();
-        let weight = self.payload_weight(&payload);
-        let stepped = self.process_event_unmetered(trait_name, entity_id, event_name, payload, view, follow_on, callsite);
-        let weight = weight + self.results_weight(stepped.as_ref().ok());
-        self.settle_after_heavy_step(weight);
+        let weight = self.kernel().payload_weight(&step.payload);
+        let stepped = self.process_event_unmetered(step);
+        let weight = weight + self.kernel().results_weight(stepped.as_ref().ok());
+        self.kernel().settle_after_heavy_step(weight);
         let spent = super::scheduler::clock_ns().saturating_sub(began);
         {
             let place = self.owner_index();
             let shard = place.map_or(0, |p| p % 63 + 1);
-            let mut costs = self.step_costs[shard].lock();
+            let mut costs = self.kernel().step_costs[shard].lock();
             let by_trait = match costs.get_mut(&place) {
                 Some(found) => found,
                 None => costs.entry(place).or_default(),
@@ -470,17 +471,8 @@ impl crate::kernel::Turn<'_> {
         Ok(result)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn process_event_unmetered(
-        &self,
-        trait_name: &str,
-        entity_id: Option<&str>,
-        event_name: &str,
-        payload: Arc<Value>,
-        view: Option<&DispatchView>,
-        follow_on: bool,
-        callsite: Option<&Value>,
-    ) -> Result<ProcessEventResult, Fault> {
+    fn process_event_unmetered(&self, step: ComposedStep<'_>) -> Result<ProcessEventResult, Fault> {
+        let ComposedStep { trait_name, entity_id, event_name, payload, view, follow_on, callsite } = step;
         // An id-less event (`entity_id: None`) still needs somewhere to keep
         // `@entity` writes across transitions, so the kernel keys a per-trait
         // frame under the literal id "singleton" — one frame per (trait,
@@ -492,7 +484,7 @@ impl crate::kernel::Turn<'_> {
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let stamp = self.begin_dispatch();
         let _transition = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, "transition", trait_name = %trait_name, event = %event_name).entered();
-        let _log_tags = self.settings.log_tags.read().clone().map(orbital_core_base::logging::log_tags);
+        let _log_tags = self.kernel().settings.log_tags.read().clone().map(orbital_core_base::logging::log_tags);
 
         debug!(
             trait_name = %trait_name,
@@ -502,10 +494,10 @@ impl crate::kernel::Turn<'_> {
         );
         tracing::trace!(trait_name = %trait_name, event = %event_name, payload = ?payload, "event payload");
 
-        self.ensure_trait_loaded(trait_name)?;
+        self.kernel().ensure_trait_loaded(trait_name)?;
         self.settle_deferred_asks(trait_name, entity_id, event_name, &payload);
         let trait_def = self
-            .program().trait_definitions
+            .kernel().program().trait_definitions
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
@@ -567,7 +559,7 @@ impl crate::kernel::Turn<'_> {
         }
         let entity_data = pinned.clone().unwrap_or(entity_data);
         let entity_before = entity_data.clone();
-        let entity_data = self.with_store_ask_id(entity_data, entity_id);
+        let entity_data = self.kernel().with_store_ask_id(entity_data, entity_id);
         if !entity_data.is_null() {
             ctx.set_entity_shared(entity_data.clone());
         }
@@ -597,10 +589,10 @@ impl crate::kernel::Turn<'_> {
         // turn keeps every other step off this instance meanwhile (EXEC-CONC-13), and its effects run with no state
         // lock, so one that reads states or dispatches in place never waits on its own dispatch (EXEC-QUEUE-11).
         let unit_steps = self.enter_unit_steps(trait_name, event_name, entity_id);
-        self.trait_first_step(trait_name);
+        self.kernel().trait_first_step(trait_name);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("guard-begin");
-        let (machine, definition) = self.evaluator_for(trait_name).map_err(|e| KernelError::Internal(e.to_string()))?;
+        let (machine, definition) = self.kernel().evaluator_for(trait_name).map_err(|e| KernelError::Internal(e.to_string()))?;
         let result = machine
             .process_event_shared(&definition, &current_state.current_state, &event_payload, &ctx.child())
             .map_err(|e| KernelError::Internal(e.to_string()))?;
@@ -630,7 +622,7 @@ impl crate::kernel::Turn<'_> {
                 cascade_dropped: Vec::new(),
                 cascade_cut: None,
                 consumed_emits: Vec::new(),
-                emit_source: self.emit_source_on(trait_name, entity_id),
+                emit_source: self.kernel().emit_source_on(trait_name, entity_id),
                 failure: None,
                 written: SharedEntity::null(),
                 callsite_payload: None,
@@ -638,8 +630,8 @@ impl crate::kernel::Turn<'_> {
         }
         if result.executed {
             match (replay.as_mut().and_then(|r| r.commit.take()), &result.new_state) {
-                (Some(commit), Some(new_state)) => self.commit_replayed(commit, new_state, ctx.now_millis() as i64),
-                (Some(commit), None) => self.return_unmoved(&commit),
+                (Some(commit), Some(new_state)) => self.kernel().commit_replayed(commit, new_state, ctx.now_millis() as i64),
+                (Some(commit), None) => self.kernel().return_unmoved(&commit),
                 (None, Some(new_state)) => {
                     self.write_states(trait_name, entity_id, |states| states.commit_transition(&definition, Some(entity_id), new_state, ctx.now_millis() as i64))
                         .ok_or_else(|| KernelError::ProcessNotFound { trait_name: trait_name.to_string(), entity_id: entity_id.to_string() })?
@@ -717,7 +709,7 @@ impl crate::kernel::Turn<'_> {
             // Read before the frame write below and before the suspension check, so a read that suspends replays the
             // step like any other answer it waits for.
             let entity_after = self
-                .settings.record_entity_after
+                .kernel().settings.record_entity_after
                 .load(std::sync::atomic::Ordering::Relaxed)
                 .then(|| {
                     self.read_trait_entity(trait_name, entity_type, entity_id)
@@ -778,7 +770,7 @@ impl crate::kernel::Turn<'_> {
                 cascade_dropped: Vec::new(),
                 cascade_cut: None,
                 consumed_emits: Vec::new(),
-                emit_source: self.emit_source_on(trait_name, entity_id),
+                emit_source: self.kernel().emit_source_on(trait_name, entity_id),
                 failure,
                 written,
                 callsite_payload: capture,
@@ -801,13 +793,13 @@ impl crate::kernel::Turn<'_> {
             // holds now (EXEC-RENDER-4), and a trait that has painted nothing shows the entering transition's render.
             // What a slot holds is the kernel's own render or, on a client, what the host painted there since.
             drop(unit_steps);
-            let held = self.renders.shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id));
+            let held = self.kernel().renders.shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id));
             let sources = state_render_sources(&trait_def, &current_state.current_state)?
                 .into_iter()
                 .map(|(slot, content)| (slot, content, None))
                 .collect();
             let render_steps = self.enter_unit_steps(trait_name, event_name, entity_id);
-            let mut state_effects = self.get_state_render_effects(
+            let mut state_effects = self.kernel().get_state_render_effects(
                 &trait_def,
                 &current_state.current_state,
                 &ctx,
@@ -866,7 +858,7 @@ impl crate::kernel::Turn<'_> {
                 cascade_dropped: Vec::new(),
                 cascade_cut: None,
                 consumed_emits: Vec::new(),
-                emit_source: self.emit_source_on(trait_name, entity_id),
+                emit_source: self.kernel().emit_source_on(trait_name, entity_id),
                 failure: None,
                 written: SharedEntity::null(),
                 callsite_payload: None,
@@ -890,7 +882,7 @@ impl Drop for Replay<'_, '_> {
         if self.turn.step_io().suspended() {
             *self.turn.scratch().suspended_commit.write() = Some(commit);
         } else {
-            self.turn.return_unmoved(&commit);
+            self.turn.kernel().return_unmoved(&commit);
         }
     }
 }
@@ -963,18 +955,18 @@ mod step_site_tests {
         .unwrap();
         kernel.register_schema(schema).unwrap();
         let turn = kernel.program_turn();
-        let program = turn.program();
+        let program = turn.kernel().program();
         let copied = program.trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0].clone();
         drop(program);
         let payload = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "x": 1, "label": "a" })).unwrap();
-        assert_eq!(turn.payload_rejection([("Board", "MOVE")], &payload), None);
-        let first = turn.payload_shape("Board", &turn.program().trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0]).unwrap();
-        assert_eq!(turn.payload_rejection([("Board", "MOVE")], &payload), None);
-        let again = turn.payload_shape("Board", &turn.program().trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0]).unwrap();
+        assert_eq!(turn.kernel().payload_rejection([("Board", "MOVE")], &payload), None);
+        let first = turn.kernel().payload_shape("Board", &turn.kernel().program().trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0]).unwrap();
+        assert_eq!(turn.kernel().payload_rejection([("Board", "MOVE")], &payload), None);
+        let again = turn.kernel().payload_shape("Board", &turn.kernel().program().trait_definitions["Board"].state_machine.events.as_ref().unwrap()[0].payload_schema.as_ref().unwrap()[0]).unwrap();
         assert!(Arc::ptr_eq(&first, &again), "the field's shape was built again");
         let wrong = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "x": "one" })).unwrap();
-        assert!(turn.payload_rejection([("Board", "MOVE")], &wrong).is_some(), "control: a cached shape still refuses a wrong payload");
-        let copy = turn.payload_shape("Board", &copied).unwrap();
+        assert!(turn.kernel().payload_rejection([("Board", "MOVE")], &wrong).is_some(), "control: a cached shape still refuses a wrong payload");
+        let copy = turn.kernel().payload_shape("Board", &copied).unwrap();
         assert!(!Arc::ptr_eq(&first, &copy), "control: a field held elsewhere is shaped for itself");
         assert_eq!(copy.ty, first.ty);
     }

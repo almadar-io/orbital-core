@@ -54,7 +54,7 @@ fn served() -> Served {
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
+    let answer: Arc<dyn CompletionAnswerer> = native;
     let failures: Arc<Mutex<Vec<String>>> = Arc::default();
     let done: Arc<CompletionDone> = {
         let failures = Arc::clone(&failures);

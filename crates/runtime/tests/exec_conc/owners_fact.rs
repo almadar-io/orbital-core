@@ -163,7 +163,7 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
         "deadlinesFired", "deadlineInstantsFailed", "keyedParks", "sharedReads", "deliveriesSeen", "storeAskFrames", "retiredStoreAsks", "storeSeeds",
         "carriedRows", "composedCallsite", "composedCallsiteBytes", "repaintSeen", "removedRows", "captureChildren", "guests",
         "replyWaiters", "renderSlots", "renderHostPaints", "renderRowsWritten", "memEntries", "gpuEntries", "lazyPending",
-        "rows", "mountHeld", "mountAwaiting", "programInbox", "askerInbox", "settledRows", "renderScopes", "clientRun",
+        "rows", "mountHeld", "mountAwaiting", "programInbox", "askerInbox", "settledRows", "renderScopes",
         "stepCosts", "dispatchPeaks", "storeCallsOldestMs",
     ] {
         table_entries(&tables, table);
@@ -180,7 +180,8 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
 #[test]
 fn a_dispatch_on_a_thread_that_never_entered_a_session_leaves_no_thread_table() {
     let kernel = crate::support::TestKernel::server().register(painting_program());
-    kernel.program_turn().dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(outcomes.iter().any(|(t, r)| t == "Page" && r.executed), "control: the dispatch ran its step");
     let tables = value_to_json(&kernel.tables_fact());
     for gone in ["sessionThreads", "askerThreads", "seamThreads", "runIdentities"] {
         assert!(tables.as_array().unwrap().iter().all(|t| t["table"] != gone), "{gone} is still a table: {tables}");

@@ -29,11 +29,32 @@ fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
 }
 
+/// Whether anything but the submit holds keeps `proc` (the turn in hand is the caller's to judge).
+fn has_work(proc: &Proc) -> bool {
+    !proc.queue.is_empty() || proc.asking > 0 || proc.starting > 0 || !proc.instances.is_empty() || proc.held > proc.holds_made
+}
+
+fn in_flight(id: &ProcessId) -> ProcFailure {
+    ProcFailure::new("invalid", format!("process {} has work in flight: its queue, a parked turn or an ask", id.spelled()))
+}
+
+/// Give back `proc`'s submit holds and unmake it; answers who monitored it.
+fn release_for_drop(id: &ProcessId, proc: &mut Proc) -> Result<Vec<ProcessId>, ProcFailure> {
+    if has_work(proc) {
+        return Err(in_flight(id));
+    }
+    while proc.holds_made > 0 {
+        proc.hold_down();
+        proc.holds_made -= 1;
+    }
+    proc.created = false;
+    Ok(std::mem::take(&mut proc.monitors))
+}
+
 /// One command of a `proc/submit` list, read and checked.
 #[derive(Debug, Clone)]
 pub(crate) enum ProcCommand {
     Create { kind: String, key: String },
-    Drop { id: ProcessId },
     Post { id: ProcessId, trait_name: Option<String>, event: String, payload: Value },
     Take { id: ProcessId, kind: Option<String>, except: Vec<String> },
     Hold { id: ProcessId },
@@ -50,13 +71,22 @@ impl ProcCommand {
     pub(crate) fn kind(&self) -> ProcKind {
         match self {
             ProcCommand::Create { .. } => ProcKind::Create,
-            ProcCommand::Drop { .. } => ProcKind::Drop,
             ProcCommand::Post { .. } => ProcKind::Post,
             ProcCommand::Take { .. } => ProcKind::Take,
             ProcCommand::Hold { .. } => ProcKind::Hold,
             ProcCommand::Release { .. } => ProcKind::Release,
             ProcCommand::Monitor { .. } => ProcKind::Monitor,
         }
+    }
+
+    /// The process a `drop` entry names, and the guest it names; `None` for any other entry. A drop is not a command run
+    /// here: it is queued as its target's own last message ([`RuntimeKernel::begin_drop`]).
+    pub(crate) fn read_drop(command: &Value) -> Option<Result<(ProcessId, Option<String>), String>> {
+        let (name, body) = command.as_object().filter(|object| object.len() == 1).and_then(|object| object.get_index(0))?;
+        (name.as_str() == "drop").then(|| {
+            let read = ProcSubmitDrop::read(Some(body)).map_err(|error| error.to_string())?;
+            Ok((process(&read.id)?, read.guest))
+        })
     }
 
     /// The command a list entry names, and the guest it names (`None`: the asking kernel).
@@ -72,10 +102,6 @@ impl ProcCommand {
             "create" => {
                 let read = ProcSubmitCreate::read(body).map_err(refused)?;
                 (ProcCommand::Create { kind: read.kind, key: read.key }, read.guest)
-            }
-            "drop" => {
-                let read = ProcSubmitDrop::read(body).map_err(refused)?;
-                (ProcCommand::Drop { id: process(&read.id)? }, read.guest)
             }
             "post" => {
                 let read = ProcSubmitPost::read(body).map_err(refused)?;
@@ -115,6 +141,7 @@ impl RuntimeKernel {
     /// mailbox a post uses, through the listens that name it, their `when` and `with` evaluated as for any listened event. A process nobody monitors tells no one.
     pub(crate) fn notify_proc_down(&self, id: &ProcessId, reason: &str, error: Option<&str>) {
         let monitors = self.owners.procs.with(id, |proc| std::mem::take(&mut proc.monitors)).unwrap_or_default();
+        self.owners.procs.retire(id);
         self.deliver_proc_down(id, monitors, reason, error);
     }
 
@@ -196,6 +223,68 @@ impl RuntimeKernel {
         }
     }
 
+    fn may_drop(&self, id: &ProcessId) -> Result<(), ProcFailure> {
+        if matches!(id, ProcessId::Program) {
+            return Err(ProcFailure::new("invalid", "the program's process lives as long as the program"));
+        }
+        self.proc_missing(id)
+    }
+
+    /// Refuses at once what a drop refuses; else queues it as the process's last message. `done` hears either, once.
+    pub(crate) fn begin_drop(&self, id: &ProcessId, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
+        if let Err(refused) = self.may_drop(id) {
+            return done(Err(refused));
+        }
+        let pool = self.owner_pool();
+        let queued = pool.procs.with_or_new(id, |proc| {
+            if proc.queued || has_work(proc) {
+                return Err(done);
+            }
+            Ok(pool.put_in(proc, OwnerMessage::Drop { id: id.clone(), done }, Deposit::PastBound))
+        });
+        match queued {
+            Err(done) => done(Err(in_flight(id))),
+            Ok(start) => {
+                if start {
+                    pool.start(id.clone());
+                }
+                self.settle_host_work();
+            }
+        }
+    }
+
+    /// The drop, run as `id`'s own message: refused when mail or work reached the process behind it. `done` hears either,
+    /// once: a session's only after its end has finished.
+    pub(super) fn drop_now(self: &Arc<Self>, id: &ProcessId, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
+        match self.owners.procs.with(id, |proc| release_for_drop(id, proc)).unwrap_or_else(|| Ok(Vec::new())) {
+            Ok(monitors) => self.dropped(id, monitors, done),
+            Err(refused) => done(Err(refused)),
+        }
+    }
+
+    /// A session is ended as any session's end ends it (EXEC-METAL-8); another process loses its guests and its record.
+    fn dropped(self: &Arc<Self>, id: &ProcessId, monitors: Vec<ProcessId>, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
+        match id {
+            ProcessId::Session(session) => {
+                self.bind_session_ends();
+                let (kernel, ended) = (Arc::clone(self), id.clone());
+                self.session_lives.end_here(
+                    session,
+                    Some(Box::new(move || {
+                        kernel.deliver_proc_down(&ended, monitors, "ended", None);
+                        done(Ok(()));
+                    })),
+                );
+            }
+            _ => {
+                self.session_lives.close_guests_of(id.key_ref());
+                self.records.drop_process(id.key_ref());
+                self.deliver_proc_down(id, monitors, "ended", None);
+                done(Ok(()));
+            }
+        }
+    }
+
     /// Run one `proc/submit` command on this kernel's processes for `asker`. Grants are the caller's to check.
     pub(crate) fn proc_command(&self, command: &ProcCommand, asker: &ProcessId) -> Result<Value, ProcFailure> {
         let pool = &self.owners;
@@ -218,30 +307,6 @@ impl RuntimeKernel {
                 }
                 pool.procs.with_or_new(&id, |proc| proc.created = true);
                 Ok(record([("id", Value::string(id.spelled().as_str()))]))
-            }
-            ProcCommand::Drop { id } => {
-                if matches!(id, ProcessId::Program) {
-                    return Err(ProcFailure::new("invalid", "the program's process lives as long as the program"));
-                }
-                self.proc_missing(id)?;
-                let mut monitors = Vec::new();
-                let ended = pool.procs.with(id, |proc| {
-                    if !proc.queue.is_empty() || proc.queued || proc.asking > 0 || proc.starting > 0 || !proc.instances.is_empty() || proc.held > proc.holds_made {
-                        return Err(ProcFailure::new("invalid", format!("process {} has work in flight: its queue, a parked turn or an ask", id.spelled())));
-                    }
-                    while proc.holds_made > 0 {
-                        proc.hold_down();
-                        proc.holds_made -= 1;
-                    }
-                    proc.created = false;
-                    monitors = std::mem::take(&mut proc.monitors);
-                    Ok(())
-                });
-                ended.unwrap_or(Ok(()))?;
-                pool.procs.retire(id);
-                self.records.drop_process(id.key_ref());
-                self.deliver_proc_down(id, monitors, "ended", None);
-                Ok(Value::object(ValueMap::default()))
             }
             ProcCommand::Post { id, trait_name, event, payload } => {
                 self.proc_missing(id)?;
@@ -324,5 +389,251 @@ impl RuntimeKernel {
                 Ok(Value::object(ValueMap::default()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::process::ProcessKey;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A served kernel holding the created process of row `Line#r9`, with a record.
+    fn with_row() -> (Arc<RuntimeKernel>, ProcessId) {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.serve_here();
+        kernel.proc_command(&ProcCommand::Create { kind: "row".into(), key: "Line#r9".into() }, &ProcessId::Program).expect("the row is made");
+        kernel.records.write_states_with(&ProcessKey::row("Line", "r9"), |_| {});
+        (kernel, ProcessId::Row("Line".into(), "r9".into()))
+    }
+
+    /// Sessions `ana` and `bob`, each made as a process and holding the lifetime its mount gave it.
+    fn with_sessions() -> Arc<RuntimeKernel> {
+        let (kernel, _) = with_row();
+        for name in ["ana", "bob"] {
+            kernel.proc_command(&ProcCommand::Create { kind: "session".into(), key: name.into() }, &ProcessId::Program).expect("made");
+            drop(kernel.program_turn().admit_request(Some(name), true, true).expect("mounted"));
+        }
+        assert_eq!(kernel.session_lives.life_count(), 2);
+        kernel
+    }
+
+    fn drop_and_settle(kernel: &Arc<RuntimeKernel>, id: ProcessId) {
+        let (done, answered) = mpsc::channel();
+        kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
+        kernel.settle_host_work();
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+    }
+
+    #[test]
+    fn a_dropped_sessions_lifetime_entry_is_gone_without_a_quiet_pass() {
+        let kernel = with_sessions();
+        drop_and_settle(&kernel, ProcessId::Session("ana".into()));
+        assert_eq!(kernel.session_lives.life_count(), 1, "the dropped session's lifetime stayed");
+        assert!(!kernel.session_lives.end_asked("ana"), "the end stayed asked for");
+    }
+
+    #[test]
+    fn control_a_dropped_row_leaves_every_session_lifetime() {
+        let kernel = with_sessions();
+        drop_and_settle(&kernel, ProcessId::Row("Line".into(), "r9".into()));
+        assert_eq!(kernel.session_lives.life_count(), 2);
+    }
+
+    /// A host whose end callback holds a session's end open until the test releases it.
+    struct HoldsTheEnd {
+        began: mpsc::Sender<()>,
+        release: orbital_core_base::sync::Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl crate::kernel::session_life::SessionPending for HoldsTheEnd {
+        fn pending(&self, _: &str) -> bool {
+            false
+        }
+
+        fn session_freed(&self, _: &str) {
+            let _ = self.began.send(());
+            let _ = self.release.lock().recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    /// Session `ana`, mounted, and the held row `Watch#w1` whose trait listens for `$PROC_DOWN`.
+    fn with_watched_session() -> Arc<RuntimeKernel> {
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "name": "watch", "typeContractVersion": 1, "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Watch", "linkedEntity": "Cart",
+                "listens": [{ "event": "$PROC_DOWN", "triggers": "DOWN", "key": "@payload.id" }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "DOWN" }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Watch" }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.register_schema(schema).expect("the program registers");
+        for (kind, key) in [("session", "ana"), ("row", "Watch#w1")] {
+            kernel.proc_command(&ProcCommand::Create { kind: kind.into(), key: key.into() }, &ProcessId::Program).expect("made");
+        }
+        kernel.proc_command(&ProcCommand::Hold { id: ProcessId::Row("Watch".into(), "w1".into()) }, &ProcessId::Program).expect("held");
+        drop(kernel.program_turn().admit_request(Some("ana"), true, true).expect("mounted"));
+        kernel
+    }
+
+    #[test]
+    fn a_dropped_session_is_answered_only_after_its_end_has_run() {
+        let kernel = with_watched_session();
+        let (began, ending) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        kernel.set_session_pending(Arc::new(HoldsTheEnd { began, release: orbital_core_base::sync::Mutex::new(released) }));
+        let running = Arc::clone(&kernel);
+        std::thread::spawn(move || running.session_lives.end_here("ana", None));
+        ending.recv_timeout(Duration::from_secs(5)).expect("the end never ran");
+        let (ana, watch) = (ProcessId::Session("ana".into()), ProcessId::Row("Watch".into(), "w1".into()));
+        kernel.proc_command(&ProcCommand::Monitor { id: ana.clone() }, &watch).expect("monitored");
+        let (done, answered) = mpsc::channel();
+        kernel.begin_drop(&ana, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
+        kernel.settle_host_work();
+        assert_eq!(answered.try_recv(), Err(mpsc::TryRecvError::Empty), "the drop was answered while the session's end still ran");
+        assert!(kernel.owners.take_event(&watch, &[]).is_none(), "$PROC_DOWN was sent while the session's end still ran");
+        release.send(()).expect("the end waits");
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+        assert_eq!(kernel.owners.take_event(&watch, &[]).map(|(event, _)| event), Some("DOWN".to_string()));
+    }
+
+    #[test]
+    fn control_a_dropped_row_is_answered_at_once() {
+        let (kernel, id) = with_row();
+        let (done, answered) = mpsc::channel();
+        kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
+        kernel.settle_host_work();
+        assert_eq!(answered.try_recv(), Ok(Ok(())));
+    }
+
+    #[test]
+    fn a_dropped_processs_record_is_removed_in_its_own_last_message() {
+        let (kernel, id) = with_row();
+        kernel.proc_command(&ProcCommand::Hold { id: id.clone() }, &ProcessId::Program).expect("held");
+        let (done, answered) = mpsc::channel();
+        let (seen, before) = mpsc::channel();
+        let (asking, dropped) = (Arc::clone(&kernel), id.clone());
+        kernel.post_host_run(None, false, Box::new(move |_| {
+            asking.begin_drop(&dropped, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
+            seen.send(asking.records.holds(dropped.key_ref())).expect("the test listens");
+        }));
+        kernel.settle_host_work();
+        assert_eq!(before.recv_timeout(Duration::from_secs(5)), Ok(true), "the asking turn removed another process's record");
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+        assert!(!kernel.proc_exists(&id), "the dropped process is still there");
+    }
+
+    /// What `session` still holds: a record, a view, mounted traits, and whether it is ended.
+    fn held_after_drop(dropped: &str, session: &str) -> (bool, usize, usize, bool) {
+        let (kernel, _) = with_row();
+        for name in ["ana", "bo"] {
+            kernel.proc_command(&ProcCommand::Create { kind: "session".into(), key: name.into() }, &ProcessId::Program).expect("made");
+            kernel.records.write_states_with(&ProcessId::Session(name.into()).key_ref().owned().expect("a session's key"), |_| {});
+            kernel.view_records.mark_scratch(name);
+            kernel.mount_client(name, "Orbital", ["Trait"]);
+        }
+        let (done, answered) = mpsc::channel();
+        let (asking, id) = (Arc::clone(&kernel), ProcessId::Session(dropped.into()));
+        kernel.post_host_run(None, false, Box::new(move |_| {
+            asking.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
+        }));
+        kernel.settle_host_work();
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
+        let key = orbital_core_base::session_key::SessionKey::viewer(session).expect("a viewer id");
+        let held = kernel.records.holds(ProcessId::Session(session.into()).key_ref());
+        let mounted = kernel.mount_ledger.read().held_for(&key);
+        (held, kernel.view_records.held_for(&key), mounted, kernel.session_ended(session))
+    }
+
+    #[test]
+    fn a_dropped_process_leaves_no_view_mount_or_render() {
+        assert_eq!(held_after_drop("ana", "ana"), (false, 0, 0, true));
+    }
+
+    #[test]
+    fn control_a_drop_leaves_another_sessions_view_and_mounts() {
+        assert_eq!(held_after_drop("ana", "bo"), (true, 1, 1, false));
+    }
+
+    /// An idle row with a record and no created mailbox, retired as the drain of its next message retires it; answers how
+    /// many monitors its mailbox still holds.
+    fn monitors_after_retire(monitored: bool) -> Option<usize> {
+        let (kernel, _) = with_row();
+        kernel.records.write_states_with(&ProcessKey::row("Line", "r8"), |_| {});
+        let id = ProcessId::Row("Line".into(), "r8".into());
+        if monitored {
+            kernel.proc_command(&ProcCommand::Monitor { id: id.clone() }, &ProcessId::Program).expect("monitored");
+        } else {
+            kernel.owners.procs.with_or_new(&id, |_| ());
+        }
+        kernel.owners.procs.retire(&id);
+        kernel.owners.procs.with(&id, |proc| proc.monitors.len())
+    }
+
+    #[test]
+    fn a_monitor_of_an_idle_row_outlives_the_rows_next_message() {
+        assert_eq!(monitors_after_retire(true), Some(1));
+    }
+
+    #[test]
+    fn control_an_idle_row_nobody_monitors_leaves_the_mailbox_table() {
+        assert_eq!(monitors_after_retire(false), None);
+    }
+
+    #[test]
+    fn a_drop_of_a_process_with_mail_queued_is_refused_at_once() {
+        let (kernel, id) = with_row();
+        kernel.proc_command(&ProcCommand::Hold { id: id.clone() }, &ProcessId::Program).expect("held");
+        let post = ProcCommand::Post { id: id.clone(), trait_name: None, event: "PING".into(), payload: Value::Null };
+        kernel.proc_command(&post, &ProcessId::Program).expect("posted");
+        let (done, answered) = mpsc::channel();
+        kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
+        assert_eq!(answered.try_recv(), Ok(Err("invalid")));
+        assert!(kernel.records.holds(id.key_ref()), "a refused drop removed the record");
+    }
+
+    fn drop_then_maybe_post(mail: bool) -> (Result<(), &'static str>, bool) {
+        let (kernel, id) = with_row();
+        kernel.proc_command(&ProcCommand::Hold { id: id.clone() }, &ProcessId::Program).expect("held");
+        let (done, answered) = mpsc::channel();
+        let (asking, dropped) = (Arc::clone(&kernel), id.clone());
+        kernel.post_host_run(None, false, Box::new(move |_| {
+            asking.begin_drop(&dropped, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
+            if mail {
+                let post = ProcCommand::Post { id: dropped, trait_name: None, event: "PING".into(), payload: Value::Null };
+                asking.proc_command(&post, &ProcessId::Program).expect("posted behind the drop");
+            }
+        }));
+        kernel.settle_host_work();
+        let answer = answered.recv_timeout(Duration::from_secs(5)).expect("the drop answers");
+        (answer, kernel.records.holds(id.key_ref()))
+    }
+
+    #[test]
+    fn mail_arriving_before_the_drop_turn_answers_work_in_flight() {
+        assert_eq!(drop_then_maybe_post(true), (Err("invalid"), true));
+    }
+
+    #[test]
+    fn control_a_drop_with_no_mail_behind_it_removes_the_record() {
+        assert_eq!(drop_then_maybe_post(false), (Ok(()), false));
+    }
+
+    #[test]
+    fn control_a_process_dropping_itself_is_refused_at_once() {
+        let (kernel, _) = with_row();
+        let (done, answered) = mpsc::channel();
+        let asking = Arc::clone(&kernel);
+        kernel.post_host_run(Some("ana"), false, Box::new(move |_| {
+            asking.begin_drop(&ProcessId::Session("ana".into()), Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
+        }));
+        kernel.settle_host_work();
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Err("invalid")));
     }
 }

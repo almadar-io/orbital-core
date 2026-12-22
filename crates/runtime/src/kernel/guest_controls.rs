@@ -46,11 +46,11 @@ impl crate::kernel::Turn<'_> {
         payload: &Value,
     ) -> Option<(String, Value)> {
         let (painter, control) = event.split_once('.')?;
-        if !self.renders.shows_guest_view(self.thread_session().as_deref(), trait_name) {
+        if !self.kernel().renders.shows_guest_view(self.thread_session().as_deref(), trait_name) {
             return None;
         }
         let held = self
-            .renders
+            .kernel().renders
             .shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON)));
         let (guest, deliver) = held
             .iter()

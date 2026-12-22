@@ -1051,10 +1051,9 @@ fn a_write_waited_on_while_its_sockets_pool_job_has_not_started_runs_the_queue_i
     let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
     {
         let mut state = queue.state.lock();
-        state.scheduled = true;
         for n in 0..2 {
             let ran = Arc::clone(&ran);
-            state.jobs.push_back(Box::new(move || ran.lock().unwrap().push(n)));
+            state.push(Box::new(move || ran.lock().unwrap().push(n)));
         }
     }
     let mine = Arc::clone(&ran);
@@ -1089,6 +1088,33 @@ fn control_a_write_waited_on_while_another_thread_runs_the_queue_runs_after_its_
     runner.join().unwrap();
     waiter.join().unwrap();
     assert_eq!(*ran.lock().unwrap(), vec!["first", "second"]);
+}
+
+#[test]
+fn a_write_whose_scheduling_failed_is_never_written_later() {
+    let queue = Arc::new(super::WriteQueue::default());
+    let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writes = |n: u8| -> Box<dyn FnOnce() + Send> {
+        let ran = Arc::clone(&ran);
+        Box::new(move || ran.lock().unwrap().push(n))
+    };
+    let refused = queue.queue_later(|_| Err(std::io::Error::other("no worker to start")), writes(1));
+    assert!(refused.is_err(), "the caller hears the failure");
+    queue.queue_now(writes(2));
+    assert_eq!(*ran.lock().unwrap(), vec![2], "the refused write is not written by a later send");
+    queue.queue_later(|runner| {
+        runner();
+        Ok(())
+    }, writes(3))
+    .expect("control: an accepted write runs");
+    assert_eq!(*ran.lock().unwrap(), vec![2, 3]);
+    let other = Arc::clone(&queue);
+    let taken = queue.queue_later(move |_| {
+        other.queue_now(Box::new(|| {}));
+        Err(std::io::Error::other("no worker to start"))
+    }, writes(4));
+    assert!(taken.is_ok(), "a write another thread already ran was written, so it did not fail");
+    assert_eq!(*ran.lock().unwrap(), vec![2, 3, 4]);
 }
 
 fn udp_pair() -> (UdpSocket, u16, OsGrants) {
@@ -1191,4 +1217,29 @@ fn a_read_started_after_a_cancelled_recvfrom_sees_the_datagram() {
         let (_, _, outcome) = rx.recv_timeout(Duration::from_secs(5)).expect("the new read delivers");
         assert_eq!(field(&outcome.expect("datagram"), "data"), bytes_value(b"abc"));
     });
+}
+
+#[test]
+fn an_unkeyed_recv_answers_through_its_done() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let (go, gate) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        gate.recv_timeout(Duration::from_secs(5)).expect("go");
+        stream.write_all(b"hi").expect("write");
+        stream
+    });
+    with_host(tcp_grant(port), |host| {
+        let sock = field(&ask(host, OsOp::TcpConnect, &[Value::string("127.0.0.1"), n(i64::from(port))]).expect("connect"), "sock");
+        let request = IoRequest::Os { op: OsOp::Recv, args: vec![sock, n(16)], key: None, site: None, principal: None, orbital: None };
+        let (tx, rx) = mpsc::channel();
+        crate::os_host::answer_os_later(Some(host), &request, Box::new(move |answer| {
+            let _ = tx.send(answer);
+        }));
+        go.send(()).expect("server waits");
+        let IoAnswer::Os(Ok(reply)) = rx.recv_timeout(Duration::from_secs(5)).expect("done is called") else { panic!("recv failed") };
+        assert_eq!(field(&reply.into_inner(), "data"), bytes_value(b"hi"));
+    });
+    drop(server.join().expect("server"));
 }

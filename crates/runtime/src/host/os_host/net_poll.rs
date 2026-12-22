@@ -3,15 +3,13 @@
 //! so an idle connection or listener costs no thread.
 
 use super::supervise::{self, Exit};
-use super::workers::Workers;
+use super::workers::{Job, Workers};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct Waiter {
     socket: Box<dyn AsRawFd + Send>,
@@ -66,7 +64,7 @@ impl NetPoll {
         for Waiter { socket, owner, job } in held {
             let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
             drop(socket);
-            if let Err(error) = Workers::shared().submit_for(owner, job) {
+            if let Err(error) = Workers::shared().submit_job(owner, job) {
                 tracing::error!(%error, "a read the given-up socket poller held could not start");
             }
         }
@@ -88,7 +86,9 @@ impl NetPoll {
         }
         waiting.insert(token, Waiter { socket: Box::new(socket), owner, job });
         if let Err(error) = self.registry.register(&mut SourceFd(&fd), token, Interest::READABLE) {
-            waiting.remove(&token);
+            let refused = waiting.remove(&token);
+            drop(waiting);
+            drop(refused);
             return Err(error);
         }
         Ok(token)
@@ -126,7 +126,7 @@ impl NetPoll {
                 let Some(Waiter { socket, owner, job }) = waiter else { continue };
                 let _ = self.registry.deregister(&mut SourceFd(&socket.as_raw_fd()));
                 drop(socket);
-                if let Err(error) = Workers::shared().submit_for(owner, job) {
+                if let Err(error) = Workers::shared().submit_job(owner, job) {
                     tracing::error!(%error, "a readable socket's read could not start");
                 }
             }
@@ -136,6 +136,7 @@ impl NetPoll {
 
 #[cfg(test)]
 mod tests {
+    use super::super::workers::job;
     use super::*;
     use std::io::Write;
     use std::net::TcpStream;
@@ -149,12 +150,51 @@ mod tests {
         (client, server)
     }
 
+    struct ReentersOnDrop(Arc<NetPoll>, mpsc::Sender<()>);
+
+    impl Drop for ReentersOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.forget(Token(0));
+            let _ = self.1.send(());
+        }
+    }
+
+    struct NoSocket;
+
+    impl AsRawFd for NoSocket {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            -1
+        }
+    }
+
+    #[test]
+    fn a_job_removed_on_a_failed_register_is_dropped_outside_the_lock() {
+        let poll = NetPoll::start("net-poll-test-refused".to_string()).expect("a poller");
+        let (dropped_tx, dropped) = mpsc::channel();
+        let (answered_tx, answered) = mpsc::channel();
+        let held = ReentersOnDrop(Arc::clone(&poll), dropped_tx.clone());
+        let asking = Arc::clone(&poll);
+        std::thread::spawn(move || {
+            let refused = asking.when_readable(NoSocket, job(move || drop(held))).is_err();
+            let _ = answered_tx.send(refused);
+        });
+        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(true), "the register is refused and returns");
+        assert_eq!(dropped.try_recv(), Ok(()), "the unrun job was dropped, re-entering the poller");
+
+        let (_client, server) = pair();
+        let held = ReentersOnDrop(Arc::clone(&poll), dropped_tx);
+        let token = poll.when_readable(server, job(move || drop(held))).expect("control: a socket registers");
+        assert!(dropped.try_recv().is_err(), "control: an accepted job is held");
+        drop(poll.forget(token));
+        assert_eq!(dropped.try_recv(), Ok(()));
+    }
+
     #[test]
     fn a_read_waits_for_data_and_then_runs() {
         let poll = NetPoll::shared().expect("a poller");
         let (mut client, server) = pair();
         let (tx, rx) = mpsc::channel();
-        poll.when_readable(server.try_clone().unwrap(), Box::new(move || tx.send(()).unwrap())).unwrap();
+        poll.when_readable(server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "nothing was sent: the read waits");
         client.write_all(b"x").unwrap();
         rx.recv_timeout(Duration::from_secs(5)).expect("readable: the read runs");
@@ -167,7 +207,7 @@ mod tests {
         client.write_all(b"x").unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let (tx, rx) = mpsc::channel();
-        poll.when_readable(server.try_clone().unwrap(), Box::new(move || tx.send(()).unwrap())).unwrap();
+        poll.when_readable(server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).expect("the waiting byte makes it readable");
     }
 
@@ -176,7 +216,7 @@ mod tests {
         let poll = NetPoll::shared().expect("a poller");
         let (client, server) = pair();
         let (tx, rx) = mpsc::channel();
-        poll.when_readable(server.try_clone().unwrap(), Box::new(move || tx.send(()).unwrap())).unwrap();
+        poll.when_readable(server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
         drop(client);
         rx.recv_timeout(Duration::from_secs(5)).expect("end of stream is readable");
     }
@@ -188,7 +228,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (mut before_client, before_server) = pair();
         let before = tx.clone();
-        poll.when_readable(before_server, Box::new(move || before.send("before").unwrap())).unwrap();
+        poll.when_readable(before_server, job(move || before.send("before").unwrap())).unwrap();
         before_client.write_all(b"x").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("before"));
         assert_eq!(supervise::thread_named(name).map(|t| t.restarts), Some(0), "control: a poll that succeeds is no crash");
@@ -196,7 +236,7 @@ mod tests {
         poll.fail_polls.store(1, Ordering::SeqCst);
         let (mut lost_client, lost_server) = pair();
         let lost = tx.clone();
-        poll.when_readable(lost_server, Box::new(move || lost.send("lost").unwrap())).unwrap();
+        poll.when_readable(lost_server, job(move || lost.send("lost").unwrap())).unwrap();
         lost_client.write_all(b"x").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while supervise::thread_named(name).map(|t| t.restarts) != Some(1) {
@@ -205,7 +245,7 @@ mod tests {
         }
 
         let (mut after_client, after_server) = pair();
-        poll.when_readable(after_server, Box::new(move || tx.send("after").unwrap())).unwrap();
+        poll.when_readable(after_server, job(move || tx.send("after").unwrap())).unwrap();
         after_client.write_all(b"x").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("after"), "the restarted poller still serves new sockets");
         let row = supervise::thread_named(name).expect("still running");
@@ -222,7 +262,7 @@ mod tests {
         for n in 0..=supervise::MAX_RESTARTS {
             let (mut client, server) = pair();
             let held = tx.clone();
-            poll.when_readable(server, Box::new(move || held.send(n).unwrap())).unwrap();
+            poll.when_readable(server, job(move || held.send(n).unwrap())).unwrap();
             client.write_all(b"x").unwrap();
             clients.push(client);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -235,6 +275,6 @@ mod tests {
         ran.sort_unstable();
         assert_eq!(ran, (0..=supervise::MAX_RESTARTS).collect::<Vec<_>>());
         let (_client, server) = pair();
-        assert!(poll.when_readable(server, Box::new(|| {})).is_err(), "a read was accepted by a given-up poller");
+        assert!(poll.when_readable(server, job(|| {})).is_err(), "a read was accepted by a given-up poller");
     }
 }

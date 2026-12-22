@@ -8,25 +8,42 @@ use super::call::{CallSlot, Wake};
 use orbital_core_base::sync::Mutex;
 use std::sync::Arc;
 
-type Done = Arc<dyn Fn(usize) -> bool + Send + Sync>;
+/// What a lineage waiter waits for, evaluated by the lineage from its own counts.
+#[derive(Debug, Clone, Copy)]
+pub enum Until {
+    /// No ticket is open.
+    Settled,
+    /// Every open ticket is a completion held for a `.lolo` kernel to run ([`MountLineage::hold_completion`]).
+    OpenAtMostHeld,
+    /// The next ticket close or [`MountLineage::notify`].
+    Changed,
+}
 
 struct Waiter {
-    done: Done,
-    slot: Arc<CallSlot<()>>,
+    until: Until,
+    reply: Arc<CallSlot<()>>,
 }
 
 #[derive(Default)]
 struct Lineage {
     open: usize,
+    held: usize,
     waiters: Vec<Waiter>,
 }
 
 impl Lineage {
+    fn holds(&self, until: Until, changed: bool) -> bool {
+        match until {
+            Until::Settled => self.open == 0,
+            Until::OpenAtMostHeld => self.open <= self.held,
+            Until::Changed => changed,
+        }
+    }
+
     fn take_met(&mut self) -> Vec<Arc<CallSlot<()>>> {
-        let open = self.open;
-        let (met, waiting): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut self.waiters).into_iter().partition(|waiter| (waiter.done)(open));
+        let (met, waiting): (Vec<Waiter>, Vec<Waiter>) = std::mem::take(&mut self.waiters).into_iter().partition(|waiter| self.holds(waiter.until, true));
         self.waiters = waiting;
-        met.into_iter().map(|waiter| waiter.slot).collect()
+        met.into_iter().map(|waiter| waiter.reply).collect()
     }
 }
 
@@ -52,9 +69,10 @@ impl std::fmt::Debug for MountLineage {
     }
 }
 
-fn fill_all(slots: Vec<Arc<CallSlot<()>>>) {
-    for slot in slots {
-        slot.fill(Ok(()));
+/// Never under the lineage lock: a reply's wake may re-enter the lineage (EXEC-CONC-15).
+fn fill_all(replies: Vec<Arc<CallSlot<()>>>) {
+    for reply in replies {
+        reply.fill(Ok(()));
     }
 }
 
@@ -91,28 +109,35 @@ impl MountLineage {
         self.state.lock().waiters.len()
     }
 
-    /// A slot filled once `done` holds for the open ticket count: at once when `now` and it already does, else on the
-    /// first ticket closed or notify after which it does. The waiter is dropped when it fills.
-    fn waiter(&self, done: Done, now: bool) -> Arc<CallSlot<()>> {
-        let slot = Arc::new(CallSlot::<()>::new("a mount lineage settling".to_string(), None));
-        let mut state = self.state.lock();
-        if now && done(state.open) {
-            drop(state);
-            slot.fill(Ok(()));
-        } else {
-            state.waiters.push(Waiter { done, slot: Arc::clone(&slot) });
-        }
-        slot
+    /// One completion of the lineage held for a `.lolo` kernel to run, counted until the mark drops. It wakes
+    /// nothing: whoever holds the completion calls [`Self::notify`] once its own lock is released.
+    pub fn hold_completion(self: &Arc<Self>) -> HeldCompletion {
+        self.state.lock().held += 1;
+        HeldCompletion(Arc::clone(self))
     }
 
     /// Run `wake` once, the next time a ticket closes or work of the lineage changed without one closing ([`Self::notify`]).
     pub(super) fn when_changed(&self, wake: Wake) {
-        self.waiter(Arc::new(|_| true), false).when_ready(wake);
+        self.when(Until::Changed, wake);
+    }
+
+    /// Run `wake` once `until` holds, at once when it already does. It runs on the thread that made `until` hold, so it
+    /// only fills a reply or posts to a process.
+    pub fn when(&self, until: Until, wake: Wake) {
+        let reply = Arc::new(CallSlot::<()>::new("a mount lineage waiter".to_string(), None));
+        reply.when_ready(wake);
+        let mut state = self.state.lock();
+        if state.holds(until, false) {
+            drop(state);
+            reply.fill(Ok(()));
+        } else {
+            state.waiters.push(Waiter { until, reply });
+        }
     }
 
     /// Run `wake` once no ticket of the lineage is open, at once when none is.
-    pub fn when_settled(self: &Arc<Self>, wake: Wake) {
-        self.waiter(Arc::new(|open| open == 0), true).when_ready(wake);
+    pub fn when_settled(&self, wake: Wake) {
+        self.when(Until::Settled, wake);
     }
 
     /// Look at every waiter again: work of the lineage changed without a ticket closing (a completion was held).
@@ -122,14 +147,20 @@ impl MountLineage {
     }
 }
 
+/// The host's bell tells a lineage to look at its waiters again.
+#[cfg(feature = "std")]
+impl super::call::Poke for MountLineage {
+    fn poke(&self) {
+        self.notify();
+    }
+}
+
 #[cfg(feature = "std")]
 impl super::RuntimeKernel {
-    /// Wait until `done` holds for `lineage`'s open ticket count: the one call-slot wait (EXEC-CONC-2). The
-    /// calling-thread scheduler runs what is runnable first; a host's thread blocks for the completions its own threads
-    /// still land.
-    pub fn await_lineage(&self, lineage: &Arc<MountLineage>, done: impl Fn(usize) -> bool + Send + Sync + 'static) {
-        let slot = lineage.waiter(Arc::new(done), true);
-        super::scheduler::host_wait::wait_on_host(Some(&*self.owners), || slot.ready(), || slot.wait_landed());
+    /// A host thread outside any turn waits until `until` holds for `lineage`, by the scheduler's
+    /// host wait (EXEC-CONC-9a); a turn parks with [`MountLineage::when`].
+    pub fn await_lineage(&self, lineage: &Arc<MountLineage>, until: Until) -> Result<(), super::KernelError> {
+        super::scheduler::host_wait::wait_for_lineage(&self.owners, lineage, until)
     }
 }
 
@@ -146,6 +177,16 @@ impl Drop for LineageTicket {
         fill_all(met);
     }
 }
+
+#[derive(Debug)]
+pub struct HeldCompletion(Arc<MountLineage>);
+
+impl Drop for HeldCompletion {
+    fn drop(&mut self) {
+        self.0.state.lock().held -= 1;
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -190,8 +231,13 @@ mod tests {
         let lineage = Arc::new(MountLineage::default());
         let fired = Arc::new(AtomicUsize::new(0));
         let ticket = lineage.ticket();
-        let slot = lineage.waiter(Arc::new(|open| open <= 1), false);
-        slot.when_ready(counting(&fired));
+        let other = lineage.ticket();
+        let _held = lineage.hold_completion();
+        lineage.when(Until::OpenAtMostHeld, counting(&fired));
+        drop(other);
+        assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (1, 0));
+        let fired = Arc::new(AtomicUsize::new(0));
+        lineage.when(Until::Changed, counting(&fired));
         assert_eq!(lineage.watching(), 1);
         lineage.notify();
         lineage.notify();
@@ -246,12 +292,55 @@ mod tests {
         let lineage = Arc::new(MountLineage::default());
         let ticket = lineage.ticket();
         let waiting = Arc::clone(&lineage);
-        let waiter = std::thread::spawn(move || super::super::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default()).await_lineage(&waiting, |open| open == 0));
+        let waiter = std::thread::spawn(move || super::super::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default()).await_lineage(&waiting, Until::Settled).expect("no recording is followed"));
         while lineage.watching() == 0 {
             std::thread::yield_now();
         }
         drop(ticket);
         waiter.join().unwrap();
         assert_eq!(lineage.watching(), 0);
+    }
+
+    #[test]
+    fn a_met_waiter_is_answered_after_the_lineage_lock_is_released() {
+        let lineage = Arc::new(MountLineage::default());
+        let ticket = lineage.ticket();
+        let (heard, answered) = std::sync::mpsc::channel();
+        let again = Arc::clone(&lineage);
+        lineage.when_settled(Box::new(move || {
+            let _nested = again.ticket();
+            let _ = heard.send(again.open_tickets());
+        }));
+        std::thread::spawn(move || drop(ticket));
+        assert_eq!(answered.recv_timeout(std::time::Duration::from_secs(5)), Ok(1));
+    }
+
+    // The slot's owner posts its follow-up, so closing the last ticket runs none of it.
+    #[test]
+    fn the_last_ticket_dropping_thread_runs_no_follow_up_work() {
+        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let lineage = Arc::new(MountLineage::default());
+        let ticket = lineage.ticket();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (on, follow_up) = (Arc::clone(&kernel), counting(&ran));
+        lineage.when_settled(Box::new(move || on.post_host_run(None, false, Box::new(move |_| follow_up()))));
+        drop(ticket);
+        assert_eq!((ran.load(Ordering::SeqCst), lineage.watching()), (0, 0));
+        kernel.settle_host_work();
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    // Control: open tickets beyond the held completions keep the waiter through every notify.
+    #[test]
+    fn an_unmet_waiter_stays() {
+        let lineage = Arc::new(MountLineage::default());
+        let fired = Arc::new(AtomicUsize::new(0));
+        let (_first, _second) = (lineage.ticket(), lineage.ticket());
+        let held = lineage.hold_completion();
+        lineage.when(Until::OpenAtMostHeld, counting(&fired));
+        lineage.notify();
+        drop(held);
+        lineage.notify();
+        assert_eq!((fired.load(Ordering::SeqCst), lineage.watching()), (0, 1));
     }
 }

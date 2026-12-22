@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// What a descriptor id names: a file, or the end of a pipe to a spawned child (registered by `process`).
-#[allow(dead_code)]
 pub(super) enum FdEntry {
     File(std::fs::File),
     ChildStdin(Arc<Mutex<std::process::ChildStdin>>),
@@ -82,9 +81,7 @@ enum PipeEnd {
 /// so an id names one handle.
 #[derive(Clone)]
 pub struct FsTable {
-    #[allow(dead_code)]
     pub(super) fds: Arc<HandleSlab<FdEntry>>,
-    #[allow(dead_code)]
     cwd: Arc<Mutex<Option<PathBuf>>>,
     /// Bytes a cancelled keyed pipe read had already consumed, in stream order, handed to the descriptor's next read.
     pub(super) kept: super::read_gate::KeptBytes,
@@ -160,6 +157,22 @@ pub(super) fn later(op: OsOp, args: &[Value], key: &str, site: &CallSite, host: 
             };
             super::finish_answer(op, answered)
         }).map_err(|error| super::net::later_error(op, error, key))
+    }
+}
+
+/// [`read_later`] for any target of the read's outcome.
+pub(super) fn read_to<R: super::AnswerTarget>(args: &[Value], target: R, host: &OsHost<'_>) -> R::Started {
+    #[cfg(any(unix, windows))]
+    {
+        ops::read_to(args, target, host)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (args, host);
+        target.refused(OsError::new(
+            orbital_core_base::os::OsErrorKind::Unsupported,
+            "os/read: files are not supported on this platform",
+        ))
     }
 }
 

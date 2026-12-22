@@ -296,7 +296,7 @@ impl LiveBroadcastItem {
                         _ => {}
                     }
                 }
-                fields.sort_by(|a, b| b.0.cmp(&a.0));
+                fields.sort_by_key(|field| std::cmp::Reverse(field.0));
                 let largest: Vec<String> = fields.iter().take(4).map(|(bytes, name)| format!("{name}={bytes}")).collect();
                 let session = r.frames.as_ref().is_some_and(|delta| delta.session.is_some());
                 let (request, frames, data, effects) = (written_bytes(&d.request)?, written_bytes(&r.frames)?, written_bytes(&r.data)?, written_bytes(&r.client_effects_by_trait)?);

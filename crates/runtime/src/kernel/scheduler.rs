@@ -9,9 +9,12 @@
 //! [`here`] runs the mailboxes of a pool no scheduler thread serves on the calling thread, [`threads`] on the scheduler
 //! threads, and both choose among ready mailboxes by [`pick::pick`], the one pick rule.
 
+use crate::kernel::schedule::{PassedPoint, PointStep, RecordedEntry};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) mod here;
+mod host_drive;
+pub(crate) use host_drive::{drive, refuse_in_turn, Driven, OnAsk};
 pub(crate) mod host_wait;
 pub(crate) mod pick;
 pub(crate) mod serve;
@@ -93,11 +96,6 @@ pub(crate) fn atomic_unit_scope() -> TurnBudget {
     TurnBudget::off()
 }
 
-/// Scopes a kernel's step of itself inside its own turn, which never parks or yields that turn (EXEC-METAL-7).
-pub(crate) fn own_run_scope() -> TurnBudget {
-    TurnBudget::off()
-}
-
 /// Scopes starting later work, which only posts and is not charged to any turn.
 pub(crate) fn start_later_scope() -> TurnBudget {
     TurnBudget::off()
@@ -130,7 +128,6 @@ pub(crate) fn spend_unit() -> bool {
 }
 
 /// Whether this thread's turn yielded a cascade.
-#[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 pub(crate) fn turn_yielded() -> bool {
     BUDGET.with(|budget| matches!(budget.get(), Some((_, true))))
 }
@@ -145,7 +142,6 @@ pub(crate) enum TurnEnd {
 }
 
 /// A mailbox a scheduler thread gives turns to.
-#[cfg_attr(not(all(feature = "std", not(target_arch = "wasm32"))), allow(dead_code))]
 pub(crate) trait Runnable: Send + Sync {
     /// Run at most [`MESSAGES_PER_TURN`] messages.
     fn turn(&self) -> TurnEnd;
@@ -162,10 +158,44 @@ pub(crate) trait Runnable: Send + Sync {
     fn process(&self) -> String {
         String::new()
     }
+    /// The pool whose process this runs: a queue two pools share answers each pool only its own.
+    fn pool(&self) -> u64 {
+        0
+    }
+    /// The name a followed recording picks it by.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn scheduled_name(&self) -> String {
+        self.process()
+    }
 }
 
-/// One scheduler slot as `sched/slots` and `sched/queues` read it: its index, its run queue's length, whether its thread
-/// sleeps, and its queued runnables as `(process, rank, arrival)` in pick order.
+/// The messages the scheduler ran for one pool, in start order, kept once the pool's record is turned on.
+#[derive(Default)]
+pub(crate) struct PoolRecord(std::sync::OnceLock<std::sync::Mutex<Vec<PassedPoint>>>);
+
+impl PoolRecord {
+    pub(crate) fn turn_on(&self) {
+        self.0.get_or_init(Default::default);
+    }
+
+    /// The message `entry` starts at the place `place`; dropped while the record is off.
+    pub(crate) fn note(&self, place: Option<usize>, entry: &RecordedEntry) {
+        let Some(ran) = self.0.get() else { return };
+        let step = entry.step();
+        if matches!(step, PointStep::Message { .. }) {
+            let mailbox = place.map_or_else(|| "program".to_string(), |index| format!("scheduler-{index}"));
+            ran.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(PassedPoint { mailbox, step });
+        }
+    }
+
+    /// What was recorded; `None` while the record is off.
+    pub(crate) fn passed(&self) -> Option<Vec<PassedPoint>> {
+        self.0.get().map(|ran| ran.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
+    }
+}
+
+/// One scheduler slot as `sched/slots` and `sched/queues` read it for one pool: its index, how many of the pool's
+/// runnables its run queue holds, whether its thread sleeps, and those runnables as `(process, rank, arrival)` in pick order.
 pub(crate) struct SlotRow {
     pub(crate) slot: usize,
     pub(crate) queued: usize,
@@ -216,7 +246,7 @@ pub(crate) use threads::{place_on_slot, remove_from_slot, slot_rows};
 
 /// No scheduler thread runs here: no slot holds a runnable.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-pub(crate) fn remove_from_slot(_at: usize, _process: &str) -> Option<pick::Queued<Ready>> {
+pub(crate) fn remove_from_slot(_at: usize, _pool: u64, _process: &str) -> Option<pick::Queued<Ready>> {
     None
 }
 
@@ -227,7 +257,7 @@ pub(crate) fn place_on_slot(_at: usize, entry: pick::Queued<Ready>) -> Result<()
 
 /// The process's scheduler slots; none where no scheduler thread runs.
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-pub(crate) fn slot_rows() -> Vec<SlotRow> {
+pub(crate) fn slot_rows(_pool: u64) -> Vec<SlotRow> {
     Vec::new()
 }
 

@@ -1629,15 +1629,14 @@ fn a_batch_on_a_store_without_atomic_writes_restores_what_it_applied() {
         .map(|r| norm(&serde_json::to_value(&**r).unwrap()))
         .collect();
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0]["score"], json!(3.0));
+    // A store with no replacing write restores by delete and create, so its listing order is not the undo's.
+    let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap_or_else(|| panic!("no row {id}: {rows:?}"));
+    assert_eq!(row("t1")["score"], json!(3.0), "the update was undone: {rows:?}");
     assert!(
-        rows[0]["extra"].is_null(),
+        row("t1")["extra"].is_null(),
         "the field the update added is gone: {rows:?}"
     );
-    assert!(
-        rows.iter().any(|r| r["id"] == "t2"),
-        "the delete was undone: {rows:?}"
-    );
+    assert_eq!(row("t2")["score"], json!(4.0), "the delete was undone: {rows:?}");
     assert!(
         !rows.iter().any(|r| r["id"] == "t9"),
         "the create was undone: {rows:?}"

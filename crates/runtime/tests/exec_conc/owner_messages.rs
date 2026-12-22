@@ -209,7 +209,7 @@ fn control_reversing_the_send_order_reverses_the_stepped_order() {
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     ran: Arc<Mutex<Vec<(String, Vec<String>)>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
@@ -235,9 +235,9 @@ fn served_deferring_with(schema: OrbitalSchema, config: KernelConfig, also: impl
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -453,7 +453,7 @@ fn row_asked_held_open(served: &Served) -> ((String, CallSite), DispatchScope) {
     let scope = served.sink.begin_dispatch();
     {
         let inner = Arc::clone(&served.answer);
-        let answer = |request: &IoRequest| scope.answer(&|r| inner(&orbital_core_runtime::kernel::Answering::outside(), r), request);
+        let answer = |request: &IoRequest| scope.answer(&|r| inner.answer(&orbital_core_runtime::kernel::Answering::outside(), r), request);
         let started = scope.turn(&served.kernel, None).start_dispatch("Desk", None, "SEND_ASK", payload(json!({ "key": "y" })), None, None).expect("SEND_ASK started");
         drive_blocking(&served.kernel, started, &answer).expect("SEND_ASK ran to its end");
     }
@@ -540,7 +540,7 @@ fn a_postponed_completion_for_a_session_freed_meanwhile_creates_nothing() {
         let scope = served.sink.begin_dispatch_for(Some("s1"));
         {
             let inner = Arc::clone(&served.answer);
-            let answer = |request: &IoRequest| scope.answer(&|r| inner(&orbital_core_runtime::kernel::Answering::outside(), r), request);
+            let answer = |request: &IoRequest| scope.answer(&|r| inner.answer(&orbital_core_runtime::kernel::Answering::outside(), r), request);
             let started = turn.start_dispatch("View", None, "ASK", payload(json!({})), None, None).expect("ASK started");
             drive_blocking(&served.kernel, started, &answer).expect("ASK ran to its end");
         }

@@ -3,13 +3,16 @@
 //! counted in the bytes the guest holds (EXEC-COST-2).
 use super::dispatch_scope::ProcessKey;
 use super::frame_table::FrameSlot;
+use super::guests::in_owner;
+use super::process::{AsKey, ProcessId};
 use super::RuntimeKernel;
 use crate::entity_source::RowsCopy;
 use crate::shared_entity::SharedEntity;
 use orbital_core_base::session_key::SessionKey;
 use orbital_core_base::sync::Mutex;
 use orbital_core_eval::state_machine::types::TraitState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// What one process's record held: its trait instances and, for the program and a viewer, its frames.
@@ -78,40 +81,121 @@ fn session_of(key: &ProcessKey) -> Option<SessionKey> {
 }
 
 impl RuntimeKernel {
-    pub(crate) fn seal(&self, rows: RowsCopy) -> Sealed {
-        let mut records = Vec::new();
-        self.records.each(|key, record| {
-            let frames = session_of(key).map(|_| record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect());
-            records.push(RecordCopy { key: key.clone(), states: record.states.instances().cloned().collect(), frames });
+    /// Copy every record, each in a turn of its owner (EXEC-CONC-7); called in the program's turn, `done` runs in one.
+    pub(crate) fn seal(self: &Arc<Self>, rows: RowsCopy, done: Box<dyn FnOnce(Sealed) + Send>) {
+        let mut keys = Vec::new();
+        self.records.each(|key, _| keys.push(key.clone()));
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let copied = Arc::clone(&records);
+        let copy = move |kernel: &RuntimeKernel, key: &ProcessKey| {
+            let held = kernel.records.read_at(key.key_ref(), |record| RecordCopy {
+                key: key.clone(),
+                states: record.states.instances().cloned().collect(),
+                frames: session_of(key).map(|_| record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect()),
+            });
+            if let Some(held) = held {
+                copied.lock().push(held);
+            }
+        };
+        self.across_owners(keys, copy, move || {
+            let records = std::mem::take(&mut *records.lock());
+            done(Sealed { rows, records });
         });
-        Sealed { rows, records }
     }
 
-    /// Put every record's trait instances and frames back as `sealed` holds them; a record it never held ends empty.
-    pub(crate) fn unseal(&self, sealed: &Sealed) {
-        let mut present = Vec::new();
-        self.records.each(|key, _| present.push(key.clone()));
-        for key in present.iter().filter(|key| !sealed.records.iter().any(|copy| &copy.key == *key)) {
-            self.records.write_states_with(key, |states| states.clear_instances());
-            if let Some(session) = session_of(key) {
-                self.records.write_frames_with(&session, |frames| frames.retain(|_, _| false));
+    /// Put every record's trait instances and frames back as `sealed` holds them, each in a turn of its owner as
+    /// [`Self::seal`] copies it; a record it never held ends empty. A process that ended is not made again
+    /// (EXEC-CONC-11).
+    pub(crate) fn unseal(self: &Arc<Self>, sealed: Arc<Sealed>, done: Box<dyn FnOnce() + Send>) {
+        let held: HashMap<ProcessKey, usize> = sealed.records.iter().enumerate().map(|(at, copy)| (copy.key.clone(), at)).collect();
+        let mut keys: Vec<ProcessKey> = held.keys().cloned().collect();
+        let mut live = HashSet::new();
+        self.records.each(|key, _| {
+            live.insert(key.clone());
+            if !held.contains_key(key) {
+                keys.push(key.clone());
             }
+        });
+        let restore = move |kernel: &RuntimeKernel, key: &ProcessKey| {
+            if !kernel.ended_before_restore(key, live.contains(key)) {
+                kernel.restore_record(key, held.get(key).map(|at| &sealed.records[*at]));
+            }
+        };
+        self.across_owners(keys, restore, done);
+    }
+
+    /// Whether `key`'s process ended before its restore turn; `was_live`: it had a record when the restore was asked.
+    /// A row removed before that is not counted: the restore puts its stored row back.
+    fn ended_before_restore(&self, key: &ProcessKey, was_live: bool) -> bool {
+        match key {
+            ProcessKey::Program => false,
+            ProcessKey::Session(id) => self.session_ended(id.as_str()) || !self.records.holds(key.key_ref()),
+            ProcessKey::Frame(..) => !self.records.holds(key.key_ref()),
+            ProcessKey::Row(..) => was_live && !self.records.holds(key.key_ref()),
         }
-        for copy in &sealed.records {
-            self.records.write_states_with(&copy.key, |states| {
-                states.clear_instances();
-                for state in &copy.states {
-                    states.insert_state(state.clone());
-                }
-            });
-            if let (Some(session), Some(held)) = (session_of(&copy.key), &copy.frames) {
-                self.records.write_frames_with(&session, |frames| {
-                    frames.retain(|_, _| false);
-                    for (slot, frame) in held {
-                        frames.insert(slot.clone(), frame.clone());
-                    }
-                });
+    }
+
+    fn restore_record(&self, key: &ProcessKey, copy: Option<&RecordCopy>) {
+        self.records.write_states_with(key, |states| {
+            states.clear_instances();
+            for state in copy.iter().flat_map(|copy| &copy.states) {
+                states.insert_state(state.clone());
             }
+        });
+        let Some(session) = session_of(key) else {
+            return;
+        };
+        let frames_held = match copy {
+            Some(copy) => match &copy.frames {
+                Some(held) => Some(held.as_slice()),
+                None => return,
+            },
+            None => None,
+        };
+        self.records.write_frames_with(&session, |frames| {
+            frames.retain(|_, _| false);
+            for (slot, frame) in frames_held.into_iter().flatten() {
+                frames.insert(slot.clone(), frame.clone());
+            }
+        });
+    }
+
+    /// `visit` for each key in a message of that key's process (the program's here, whose turn this is); `done` once all
+    /// have run, in the program's process. A message dropped unrun drops `done`.
+    fn across_owners(self: &Arc<Self>, keys: Vec<ProcessKey>, visit: impl Fn(&RuntimeKernel, &ProcessKey) + Send + Sync + 'static, done: impl FnOnce() + Send + 'static) {
+        let (own, others): (Vec<_>, Vec<_>) = keys.into_iter().partition(|key| matches!(key, ProcessKey::Program));
+        for key in &own {
+            visit(self, key);
+        }
+        if others.is_empty() {
+            return done();
+        }
+        let visit = Arc::new(visit);
+        let left = Arc::new(AtomicUsize::new(others.len()));
+        let done = Arc::new(Mutex::new(Some(done)));
+        for key in others {
+            let (kernel, visit, left, done) = (Arc::clone(self), Arc::clone(&visit), Arc::clone(&left), Arc::clone(&done));
+            self.post_process_run(ProcessId::from(&key), Box::new(move |_| {
+                visit(&kernel, &key);
+                if left.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    let last = done.lock().take();
+                    if let Some(done) = last {
+                        in_owner(&kernel, None, move |_| done());
+                    }
+                }
+            }));
+        }
+        self.settle_host_work();
+    }
+}
+
+impl From<&ProcessKey> for ProcessId {
+    fn from(key: &ProcessKey) -> Self {
+        match key {
+            ProcessKey::Program => ProcessId::Program,
+            ProcessKey::Session(id) => ProcessId::Session(id.as_str().to_string()),
+            ProcessKey::Row(owner, row) => ProcessId::Row(owner.to_string(), row.to_string()),
+            ProcessKey::Frame(key) => ProcessId::StoreCall(key.to_string()),
         }
     }
 }
@@ -119,10 +203,119 @@ impl RuntimeKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity_source::InMemoryEntityCache;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::owners::ProcCommand;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     fn sealed() -> Sealed {
         Sealed { rows: InMemoryEntityCache::new().copy_rows(), records: Vec::new() }
+    }
+
+    /// A served kernel whose process `key` has a record and is held.
+    fn held_process(key: &ProcessKey) -> Arc<RuntimeKernel> {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel.serve_here();
+        kernel.records.write_states_with(key, |_| {});
+        kernel.proc_command(&ProcCommand::Hold { id: ProcessId::from(key) }, &ProcessId::Program).expect("held");
+        kernel
+    }
+
+    fn release(kernel: &RuntimeKernel, key: &ProcessKey) {
+        kernel.proc_command(&ProcCommand::Release { id: ProcessId::from(key) }, &ProcessId::Program).expect("released");
+        kernel.settle_host_work();
+    }
+
+    fn sealing(kernel: &Arc<RuntimeKernel>) -> mpsc::Receiver<Vec<ProcessKey>> {
+        let (tx, rx) = mpsc::channel();
+        kernel.seal(InMemoryEntityCache::new().copy_rows(), Box::new(move |sealed| tx.send(sealed.records.into_iter().map(|copy| copy.key).filter(|key| !matches!(key, ProcessKey::Program)).collect()).expect("the test listens")));
+        rx
+    }
+
+    fn sealed_in_its_own_turn(key: ProcessKey) {
+        let kernel = held_process(&key);
+        let copied = sealing(&kernel);
+        assert!(copied.try_recv().is_err(), "a held process's record was copied outside its turn");
+        release(&kernel, &key);
+        assert_eq!(copied.recv_timeout(Duration::from_secs(5)), Ok(vec![key]));
+    }
+
+    #[test]
+    fn a_rows_record_is_sealed_in_the_rows_own_turn() {
+        sealed_in_its_own_turn(ProcessKey::row("T", "r"));
+    }
+
+    #[test]
+    fn a_store_calls_record_is_sealed_in_its_own_turn() {
+        sealed_in_its_own_turn(ProcessKey::frame("k"));
+    }
+
+    #[test]
+    fn a_rows_record_is_restored_in_the_rows_own_turn() {
+        let key = ProcessKey::row("T", "r");
+        let kernel = held_process(&key);
+        let (tx, restored) = mpsc::channel();
+        kernel.unseal(Arc::new(sealed()), Box::new(move || tx.send(()).expect("the test listens")));
+        assert!(restored.try_recv().is_err(), "a held row's record was restored outside its turn");
+        release(&kernel, &key);
+        assert_eq!(restored.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
+    fn control_an_unheld_rows_record_is_sealed_at_once() {
+        let key = ProcessKey::row("T", "r");
+        let kernel = held_process(&key);
+        release(&kernel, &key);
+        assert_eq!(sealing(&kernel).recv_timeout(Duration::from_secs(5)), Ok(vec![key]));
+    }
+
+    fn state_of_ana() -> TraitState {
+        TraitState {
+            trait_name: "T".to_string(),
+            current_state: "open".to_string(),
+            entity_id: None,
+            entity_data: None,
+            data: Default::default(),
+            entered_at: 0,
+        }
+    }
+
+    /// A served kernel whose session "ana" is in `state_of_ana`, and a snapshot taken of it.
+    fn sealed_ana() -> (Arc<RuntimeKernel>, ProcessKey, Arc<Sealed>) {
+        let key = ProcessKey::from(&SessionKey::viewer("ana").expect("a viewer"));
+        let kernel = held_process(&key);
+        release(&kernel, &key);
+        kernel.records.write_states_with(&key, |states| states.insert_state(state_of_ana()));
+        let (tx, rx) = mpsc::channel();
+        kernel.seal(InMemoryEntityCache::new().copy_rows(), Box::new(move |sealed| tx.send(sealed).expect("the test listens")));
+        let sealed = rx.recv_timeout(Duration::from_secs(5)).expect("sealed");
+        (kernel, key, Arc::new(sealed))
+    }
+
+    fn restored(kernel: &Arc<RuntimeKernel>, sealed: Arc<Sealed>) {
+        let (tx, rx) = mpsc::channel();
+        kernel.unseal(sealed, Box::new(move || tx.send(()).expect("the test listens")));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
+    fn a_restore_never_recreates_a_session_that_ended() {
+        let (kernel, key, sealed) = sealed_ana();
+        assert!(kernel.request_session_end("ana"));
+        let _ = kernel.program_turn().await_session_end("ana");
+        assert!(kernel.session_ended("ana"));
+        restored(&kernel, sealed);
+        assert!(!kernel.records.holds(key.key_ref()), "the restore made the ended session's record again");
+    }
+
+    #[test]
+    fn control_a_restore_puts_a_live_sessions_states_back() {
+        let (kernel, key, sealed) = sealed_ana();
+        kernel.records.write_states_with(&key, |states| states.clear_instances());
+        restored(&kernel, sealed);
+        assert_eq!(kernel.records.read_at(key.key_ref(), |record| record.states.instances().count()), Some(1));
     }
 
     #[test]

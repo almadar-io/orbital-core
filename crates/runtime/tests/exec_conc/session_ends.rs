@@ -35,6 +35,11 @@ fn until(what: &str, ready: impl Fn() -> bool) {
     assert!(within_bound(ready), "never reached: {what}");
 }
 
+fn joined<T>(what: &str, handle: std::thread::JoinHandle<T>) -> T {
+    until(what, || handle.is_finished());
+    handle.join().unwrap()
+}
+
 fn within_bound(ready: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + BOUND;
     while !ready() {
@@ -118,8 +123,8 @@ fn ending_a_session_whose_scheduler_another_sessions_dispatch_is_inside_returns_
     assert!(returned, "free_session({neighbour}) waited {BOUND:?} on tab-a's unit on their shared scheduler");
     assert!(ended_beside, "{neighbour}'s end waited for tab-a's unit on their shared scheduler");
     assert!(refused, "a request to {neighbour} was admitted after its end was asked for");
-    freeing.join().unwrap();
-    assert_eq!(holder.join().unwrap().as_deref(), Some("touched"), "tab-a's dispatch did not end whole");
+    joined("freeing ended", freeing);
+    assert_eq!(joined("holder ended", holder).as_deref(), Some("touched"), "tab-a's dispatch did not end whole");
     ended_whole(&kernel, &neighbour);
     assert!(table(&kernel, "endedSessions") >= 1);
     assert!(!kernel.session_ended("tab-a"), "the other session ended too");
@@ -167,11 +172,13 @@ fn a_session_ended_while_its_own_dispatch_is_held_ends_after_that_dispatch_whose
     let freeing = free_on_a_thread(&kernel, "tab-a");
     let returned = within_bound(|| freeing.is_finished());
     let still_running = !holder.is_finished();
+    let queued = kernel.queued_session_ends("tab-a");
     schedule.run_free();
     assert!(returned, "free_session(tab-a) waited {BOUND:?} on its own held dispatch");
+    assert_eq!(queued, vec![false], "the end does not wait in the session's mailbox behind its held dispatch");
     assert!(still_running, "the session's held dispatch ended before its unit was let go");
-    freeing.join().unwrap();
-    assert_eq!(holder.join().unwrap().as_deref(), Some("touched"), "the session's dispatch in hand did not end as it would have");
+    joined("freeing ended", freeing);
+    assert_eq!(joined("holder ended", holder).as_deref(), Some("touched"), "the session's dispatch in hand did not end as it would have");
     ended_whole(&kernel, "tab-a");
 }
 
@@ -202,9 +209,9 @@ fn a_mount_arriving_while_the_sessions_end_waits_runs_after_the_end_and_revives_
     assert!(returned, "free_session({neighbour}) waited {BOUND:?} on its own held dispatch");
     assert!(!overtook, "the mount was admitted into {neighbour} before its end had run");
     assert_eq!(queued, vec![false, true], "the session's mailbox does not hold its end with the mount's wait behind it");
-    freeing.join().unwrap();
-    assert_eq!(holder.join().unwrap().as_deref(), Some("touched"), "the session's own held dispatch did not end whole");
-    assert_eq!(mount.join().unwrap(), Ok(vec!["View".to_string()]), "the mount did not revive the ended session with the traits it held");
+    joined("freeing ended", freeing);
+    assert_eq!(joined("holder ended", holder).as_deref(), Some("touched"), "the session's own held dispatch did not end whole");
+    assert_eq!(joined("mount ended", mount), Ok(vec!["View".to_string()]), "the mount did not revive the ended session with the traits it held");
     until("every message ran", || !kernel.owner_work_in_flight());
     assert!(!kernel.session_ended(&neighbour), "the end ran after the mount and ended the revived session");
     assert!(kernel.queued_session_ends(&neighbour).is_empty(), "an end outlived its run");
@@ -269,10 +276,10 @@ fn an_end_asked_while_another_sessions_chain_is_between_yielded_turns_never_bloc
     until("tab-a's chain is running", || chain_state(&kernel, "tab-a").as_deref() == Some("running"));
     let freeing = free_on_a_thread(&kernel, &neighbour);
     assert!(within_bound(|| freeing.is_finished()), "free_session({neighbour}) waited {BOUND:?} on tab-a's chain");
-    freeing.join().unwrap();
+    joined("freeing ended", freeing);
     let chained = within_bound(|| chain.is_finished());
     assert!(chained, "tab-a's chain never finished after {neighbour}'s end was asked for: the end blocked the worker its rest needs");
-    assert_eq!(chain.join().unwrap(), Ok(()), "tab-a's chain did not end whole");
+    assert_eq!(joined("chain ended", chain), Ok(()), "tab-a's chain did not end whole");
     assert_eq!(chain_state(&kernel, "tab-a").as_deref(), Some("finished"));
     until(&format!("{neighbour}'s end ran"), || !kernel.owner_work_in_flight() && chain_state(&kernel, &neighbour).is_none());
     assert!(kernel.session_ended(&neighbour));
@@ -302,13 +309,13 @@ fn refused_on_a_thread(kernel: &Arc<RuntimeKernel>, session: &str) -> std::threa
 fn reconnect_beside_a_held_unit(ending: bool) -> (bool, Result<Vec<String>, String>) {
     let kernel = served_with(viewers());
     let neighbour = neighbour_of(&kernel, "tab-a");
-    assert_eq!(mount_on_a_thread(&kernel, &neighbour).join().unwrap(), Ok(Vec::new()), "{neighbour}'s first mount restored something");
+    assert_eq!(joined("mount_on_a_thread ended", mount_on_a_thread(&kernel, &neighbour)), Ok(Vec::new()), "{neighbour}'s first mount restored something");
     assert_eq!(touch(&kernel, &neighbour).as_deref(), Some("touched"));
     let (schedule, holder) = held_in_its_unit(&kernel, &neighbour);
     if ending {
         let freeing = free_on_a_thread(&kernel, &neighbour);
         assert!(within_bound(|| freeing.is_finished()), "free_session({neighbour}) waited on its own held dispatch");
-        freeing.join().unwrap();
+        joined("freeing ended", freeing);
     }
     let refused = refused_on_a_thread(&kernel, &neighbour);
     let answered_at_once = within_bound(|| refused.is_finished());
@@ -317,16 +324,16 @@ fn reconnect_beside_a_held_unit(ending: bool) -> (bool, Result<Vec<String>, Stri
     schedule.run_free();
     assert!(answered_at_once, "a request of {neighbour} was left hanging while its own dispatch was held in its unit");
     assert!(waits_or_ran, "the mount of {neighbour} was neither admitted nor queued behind its end");
-    let refused = refused.join().unwrap();
-    assert_eq!(holder.join().unwrap().as_deref(), Some("touched"), "{neighbour}'s held dispatch did not end whole");
-    let restored = mount.join().unwrap();
+    let refused = joined("refused ended", refused);
+    assert_eq!(joined("holder ended", holder).as_deref(), Some("touched"), "{neighbour}'s held dispatch did not end whole");
+    let restored = joined("mount ended", mount);
     until("every message ran", || !kernel.owner_work_in_flight());
     assert!(!kernel.session_ended(&neighbour), "{neighbour} is still ended after its mount");
     assert!(kernel.queued_session_ends(&neighbour).is_empty(), "an end outlived its run");
     assert_eq!(touch(&kernel, &neighbour).as_deref(), Some("touched"), "{neighbour} was not served after its mount");
     assert_eq!(touch(&kernel, "tab-a").as_deref(), Some("touched"), "tab-a was not served after it");
     let later = "tab-later";
-    assert_eq!(mount_on_a_thread(&kernel, later).join().unwrap(), Ok(Vec::new()), "a fresh session's mount restored something");
+    assert_eq!(joined("mount_on_a_thread ended", mount_on_a_thread(&kernel, later)), Ok(Vec::new()), "a fresh session's mount restored something");
     assert_eq!(touch(&kernel, later).as_deref(), Some("touched"), "a session mounted after all of it was not served");
     (refused, restored)
 }

@@ -16,10 +16,10 @@ pub trait DirectOs: Send + Sync {
     fn ask(&self, request: IoRequest, site: Option<CallSite>) -> Option<IoAnswer>;
 }
 
-/// The one door the kernel's I/O goes through.
 /// The sealed operators a `drawSeed` reaches: the draws a program makes for its own values, never a cryptographic one.
 const SEEDED_DRAWS: [&str; 4] = ["math/random", "math/randomInt", "array/shuffle", "random-bytes"];
 
+/// The one door the kernel's I/O goes through.
 pub(crate) struct IoPort {
     shared: Arc<PortShared>,
     /// The step this view of the port asks for; `None` is a view outside any step.
@@ -79,7 +79,7 @@ pub(crate) struct PortShared {
     /// kernel hands the host the program's key as it stands.
     pub(super) scoped_keys: bool,
     /// Answers the `os/` asks made with no journal in flight ([`DirectOs`]).
-    pub(super) direct_os: Arc<RwLock<Option<Arc<dyn DirectOs>>>>,
+    pub(super) direct_os: Arc<crate::kernel::handle_slot::HandleSlot<dyn DirectOs>>,
     /// The answerer the driving host installed for its drive ([`Self::answer_now`]).
     pub(super) now: Mutex<Option<NowCall>>,
 }
@@ -213,12 +213,13 @@ impl IoPort {
     }
 
     /// The run a step's asks belong to: the run its asker names.
-    #[cfg_attr(not(feature = "std"), allow(unused_variables))]
+    #[cfg(feature = "std")]
     fn run_of(step: &StepHandle) -> Option<Arc<crate::kernel::run_scratch::RunScratch>> {
-        #[cfg(feature = "std")]
-        if let Some(context) = step.asker().context() {
-            return Some(Arc::clone(context.run_scratch()));
-        }
+        step.asker().context().map(|context| Arc::clone(context.run_scratch()))
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn run_of(_: &StepHandle) -> Option<Arc<crate::kernel::run_scratch::RunScratch>> {
         None
     }
 
@@ -253,7 +254,7 @@ impl IoPort {
 
     /// Answer the `os/` asks made with no journal in flight through `direct`; `None` leaves them unanswered.
     pub(crate) fn set_direct_os(&self, direct: Option<Arc<dyn DirectOs>>) {
-        *self.direct_os.write() = direct;
+        self.direct_os.set(direct);
     }
 
     /// Keyed asks name the kernel's step in flight to the host.
@@ -509,12 +510,12 @@ impl IoPort {
         format!("entity {entity_type} is bound to store driver {driver}: its rows are answered only on the resumable path (EXEC-STORE-4)")
     }
 
-    /// The collection `entity_type` declares, when it declares one.
     /// The `@index` paths `entity_type` declares, empty when none.
     pub(crate) fn index_paths_of(&self, entity_type: &str) -> Vec<orbital_core_base::schema::types::EntityIndex> {
         self.index_paths.read().get(entity_type).cloned().unwrap_or_default()
     }
 
+    /// The collection `entity_type` declares, when it declares one.
     pub(crate) fn collection_of(&self, entity_type: &str) -> Option<String> {
         self.collections.read().get(entity_type).cloned()
     }
@@ -807,7 +808,7 @@ impl IoPort {
             NowCall::Kernel(_) if matches!(request, IoRequest::CallService { .. }) && self.service.as_ref().is_some_and(|service| service.answered_by_host()) => None,
             NowCall::Kernel(_) if super::hosts::is_port_ask(request) => match request {
                 IoRequest::Os { .. } => {
-                    let direct = self.direct_os.read().clone();
+                    let direct = self.direct_os.get();
                     direct.and_then(|direct| direct.ask(request.clone(), self.scratch().site.lock().clone()))
                 }
                 _ => None,
@@ -1174,7 +1175,7 @@ impl IoPort {
                 None => own(self.source.as_ref()),
             },
             IoRequest::Os { .. } => {
-                let direct = self.direct_os.read().clone();
+                let direct = self.direct_os.get();
                 direct
                     .and_then(|direct| direct.ask(request.clone(), self.scratch().site.lock().clone()))
                     .unwrap_or_else(|| IoAnswer::Os(Err(OsError::new(OsErrorKind::Unsupported, super::hosts::unprovided(request).message))))

@@ -9,8 +9,11 @@ use crate::effects::executor::{ServiceHandler, SubstrateFailure, SubstrateHandle
 use crate::entity_source::EntitySource;
 use crate::secret_source::SecretSource;
 use crate::os_host::{OsGrantTable, OsHandles, OsHost};
-use crate::resumable::{BlockingHost, PortHost, IoAnswer, IoRequest};
+use crate::resumable::{BlockingHost, PortHost, IoAnswer, IoRequest, LaterDone};
 use crate::agent_ports::guest_failure;
+use crate::kernel::owners::{CallerScope, HostHandle};
+use crate::kernel::process_drive::AskScope;
+use crate::kernel::{Answering, RuntimeKernel};
 use orbital_core_base::os::OsErrorKind;
 use orbital_core_base::value::Value;
 use std::sync::Arc;
@@ -38,28 +41,73 @@ impl SecretSource for NoSecrets {
     }
 }
 
+/// The asks of a guest dispatch, answered by a host holding what the guest was passed.
+#[derive(Clone)]
+struct GrantedAsks(NativeHost);
+
+impl AskScope for GrantedAsks {
+    fn answer(&self, _: &RuntimeKernel, ask: &Answering, request: &IoRequest) -> IoAnswer {
+        self.0.answer(ask, request)
+    }
+
+    fn start_later(&self, kernel: &RuntimeKernel, ask: &Answering, request: &IoRequest, done: LaterDone) {
+        crate::os_host::completion::CompletionAnswerer::start_later(&self.0, kernel, ask, request, done);
+    }
+
+    fn handle(&self) -> Option<HostHandle> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl CallerScope for GrantedAsks {
+    fn ask_scope(&self) -> Option<Box<dyn AskScope>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+#[derive(Clone)]
+struct HostedAsks;
+
+impl AskScope for HostedAsks {
+    fn answer(&self, _: &RuntimeKernel, _: &Answering, _: &IoRequest) -> IoAnswer {
+        IoAnswer::Service(Err("a hosted guest's asks are answered by its own host".to_string()))
+    }
+
+    fn start_later(&self, kernel: &RuntimeKernel, ask: &Answering, request: &IoRequest, done: LaterDone) {
+        request.start_later_work(ask, done, |request, done| done(self.answer(kernel, ask, request)));
+    }
+
+    fn handle(&self) -> Option<HostHandle> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+impl CallerScope for HostedAsks {
+    fn ask_scope(&self) -> Option<Box<dyn AskScope>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
 /// One guest session dispatch on this host (EXEC-CONC-7): `event` with `payload` to each of `targets` in the session's
 /// kernel, its asks answered by a host over the session's own rows holding exactly `grants`, no credentials and no
-/// substrate host, or by the guest's own host when it is hosted. A wire-detached session (no live kernel) is refused.
-fn run_guest(ask: &crate::kernel::Answering, request: &IoRequest) -> Result<Value, SubstrateFailure> {
+/// substrate host, or by the guest's own host when it is hosted. `done` is answered once it lands. A wire-detached
+/// session (no live kernel) is refused.
+pub(crate) fn run_guest_later(ask: &Answering, request: &IoRequest, done: crate::kernel::guest_hosting::GuestLegDone) {
     let IoRequest::Guest { kernel, targets, event, payload, row, grants, leg, reply, .. } = request else {
-        return Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: not a guest dispatch"));
+        return done(Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: not a guest dispatch")));
     };
     let (row, leg, reply) = (row.as_deref(), leg.as_ref(), reply.as_ref());
     let Some(session) = kernel.0.as_ref() else {
-        return Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: the guest session is not live on this host"));
+        return done(Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: the guest session is not live on this host")));
     };
-    match &session.source {
+    let scope: Arc<dyn AskScope> = match &session.source {
         Some(source) => {
             let handles = Arc::new(OsHandles::default());
-            session.kernel.set_os_anchors(handles.anchors.clone());
-            let host = NativeHost::new(source.clone(), Arc::new(NoSecrets), (**grants).clone(), handles);
-            crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, ask, &|request: &IoRequest| host.answer(&crate::kernel::Answering::outside(), request))
+            Arc::new(GrantedAsks(NativeHost::new(source.clone(), Arc::new(NoSecrets), (**grants).clone(), handles)))
         }
-        None => crate::kernel::run_guest_session(session, targets, event, payload, row, leg, reply, ask, &|_: &IoRequest| {
-            IoAnswer::Service(Err("a hosted guest's asks are answered by its own host".to_string()))
-        }),
-    }
+        None => Arc::new(HostedAsks),
+    };
+    crate::kernel::run_guest_session_later(session, targets, event, payload, row, leg, reply, ask, scope, done);
 }
 
 /// A keyed guest events request: its dispatch posted, `done` answered once it lands (G-ORBITAL-CORE-366).
@@ -70,9 +118,6 @@ fn serve_guest_leg_later(request: &IoRequest, done: crate::kernel::guest_hosting
     let Some(session) = kernel.0.as_ref() else {
         return done(Err(guest_failure(OsErrorKind::Unsupported, "program/dispatch: the guest session is not live on this host")));
     };
-    if session.source.is_some() {
-        session.kernel.set_os_anchors(OsHandles::default().anchors.clone());
-    }
     crate::kernel::serve_guest_leg_later(session, payload, leg, done);
 }
 
@@ -178,9 +223,9 @@ impl NativeHost {
         }))
     }
 
-    /// A guest session dispatch. Keyed, when a completion sink is installed, it runs on a thread of its own and its outcome
-    /// settles through the sink; without a sink there is nothing to answer later, and the blocking answer refuses it.
-    /// Unkeyed, it runs here and answers in place.
+    /// Keyed guest work or a keyed guest dispatch, when a completion sink is installed, runs off the asking thread and its
+    /// outcome settles through the sink. An unkeyed guest dispatch is later work a parked turn starts
+    /// ([`IoRequest::is_later_work`]), never answered here.
     fn answer_guest(&self, ask: &crate::kernel::Answering, request: &IoRequest) -> Option<IoAnswer> {
         if let IoRequest::GuestWork { work, key, site, .. } = request {
             let (Some(key), Some(site)) = (key, site) else {
@@ -193,11 +238,8 @@ impl NativeHost {
             }
             return Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || work.run()));
         }
-        let IoRequest::Guest { key, site, .. } = request else {
+        let IoRequest::Guest { key: Some(key), site: Some(site), .. } = request else {
             return None;
-        };
-        let (Some(key), Some(site)) = (key, site) else {
-            return Some(IoAnswer::Substrate(run_guest(ask, request)));
         };
         self.handles.completions.sink()?;
         let request = request.clone();
@@ -205,7 +247,26 @@ impl NativeHost {
             return Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| serve_guest_leg_later(&request, done)));
         }
         let ask = *ask;
-        Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || run_guest(&ask, &request)))
+        Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| run_guest_later(&ask, &request, done)))
+    }
+
+    /// What `os/` asks of `orbital` are answered with: its grants, this program's handles and credentials.
+    fn os_host(&self, orbital: Option<&str>) -> OsHost<'_> {
+        OsHost {
+            grants: self.grants.for_orbital(orbital),
+            handles: &self.handles,
+            secrets: Some(self.secrets.as_ref()),
+        }
+    }
+
+    /// Start an unkeyed `os/` read that is later work: the same grants and resolution as [`Self::answer`], the read
+    /// itself off the calling thread.
+    pub(crate) fn start_os_later(&self, request: &IoRequest, done: LaterDone) {
+        let orbital = match request {
+            IoRequest::Os { orbital, .. } => orbital.as_deref(),
+            _ => None,
+        };
+        crate::os_host::answer_os_later(Some(&self.os_host(orbital)), request, done);
     }
 
     pub fn answer(&self, ask: &crate::kernel::Answering, request: &IoRequest) -> IoAnswer {
@@ -221,11 +282,7 @@ impl NativeHost {
             IoRequest::Os { orbital, .. } => orbital.as_deref(),
             _ => None,
         };
-        let os = OsHost {
-            grants: self.grants.for_orbital(asking),
-            handles: &self.handles,
-            secrets: Some(self.secrets.as_ref()),
-        };
+        let os = self.os_host(asking);
         let ports = PortHost {
             secrets: self.secrets.as_ref(),
             os: Some(&os),
@@ -242,6 +299,16 @@ impl NativeHost {
             }
             _ => host.answer_with_ports(&ports, request),
         }
+    }
+}
+
+impl crate::os_host::completion::CompletionAnswerer for NativeHost {
+    fn answer(&self, ask: &Answering, request: &IoRequest) -> IoAnswer {
+        NativeHost::answer(self, ask, request)
+    }
+
+    fn start_later(&self, _: &RuntimeKernel, ask: &Answering, request: &IoRequest, done: LaterDone) {
+        request.start_later_work(ask, done, |request, done| self.start_os_later(request, done));
     }
 }
 
@@ -316,7 +383,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn sinking_host(sink: bool) -> (NativeHost, std::sync::mpsc::Receiver<(String, Result<Value, Value>)>) {
+    type Settlements = std::sync::mpsc::Receiver<(String, Result<Value, Value>)>;
+
+    fn sinking_host(sink: bool) -> (NativeHost, Settlements) {
         let handles = Arc::new(OsHandles::default());
         let (tx, rx) = std::sync::mpsc::channel();
         if sink {
@@ -383,7 +452,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn gated_host() -> (NativeHost, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<(String, Result<Value, Value>)>) {
+    fn gated_host() -> (NativeHost, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>, Settlements) {
         let (entered, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release) = std::sync::mpsc::channel();
         let (host, settled) = sinking_host(true);
@@ -607,26 +676,57 @@ pub(crate) mod tests {
         assert_eq!(live.kernel.program_turn().get_state("Work", None).map(|state| state.current_state), Some("done".to_string()), "the session kept the move");
     }
 
+    /// The unkeyed guest ask answered as a parked turn's later work, the guest's calling-thread mailbox served here.
+    fn answered_later(request: IoRequest) -> Result<Value, SubstrateFailure> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let guest = match &request {
+                IoRequest::Guest { kernel, .. } => kernel.0.as_ref().map(|session| session.kernel.clone()),
+                _ => None,
+            };
+            run_guest_later(&crate::kernel::Answering::outside(), &request, Box::new(move |answered| {
+                let _ = tx.send(answered);
+            }));
+            if let Some(guest) = guest {
+                guest.settle_host_work();
+            }
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the guest ask is answered through its done")
+    }
+
     #[test]
-    fn an_unkeyed_guest_dispatch_answers_in_place() {
-        let (host, _settled) = sinking_host(true);
-        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(guest_session(guest_program()), "Work", None)) {
-            IoAnswer::Substrate(Ok(answer)) => assert_eq!(moved_to(&answer), Some(Value::string("done"))),
-            other => panic!("expected the answer in place, got {other:?}"),
+    fn an_unkeyed_guest_dispatch_is_answered_through_its_done() {
+        match answered_later(guest_ask(guest_session(guest_program()), "Work", None)) {
+            Ok(answer) => assert_eq!(moved_to(&answer), Some(Value::string("done"))),
+            other => panic!("expected the answer, got {other:?}"),
         }
     }
 
     #[test]
-    fn a_detached_session_is_refused_and_a_trait_the_guest_lacks_moves_nothing() {
+    fn host_answer_refuses_an_unkeyed_guest_ask_as_unprovided() {
         let (host, _settled) = sinking_host(true);
-        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(GuestKernel(None), "Work", None)) {
+        let session = guest_session(guest_program());
+        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(session.clone(), "Work", None)) {
             IoAnswer::Substrate(Err(failure)) => {
                 assert_eq!(crate::agent_ports::guest_failure_kind(&failure.errors), Some(Value::string("unsupported")), "{failure:?}");
             }
             other => panic!("expected the refusal, got {other:?}"),
         }
-        match host.answer(&crate::kernel::Answering::outside(), &guest_ask(guest_session(guest_program()), "Missing", None)) {
-            IoAnswer::Substrate(Ok(answer)) => assert_eq!(moved_to(&answer), None, "as an in-kernel guest dispatch answers it"),
+        let Some(live) = session.0.as_ref() else { unreachable!() };
+        live.kernel.settle_host_work();
+        assert_ne!(live.kernel.program_turn().get_state("Work", None).map(|state| state.current_state), Some("done".to_string()), "a refused ask moves nothing");
+    }
+
+    #[test]
+    fn a_detached_session_is_refused_and_a_trait_the_guest_lacks_moves_nothing() {
+        match answered_later(guest_ask(GuestKernel(None), "Work", None)) {
+            Err(failure) => {
+                assert_eq!(crate::agent_ports::guest_failure_kind(&failure.errors), Some(Value::string("unsupported")), "{failure:?}");
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        match answered_later(guest_ask(guest_session(guest_program()), "Missing", None)) {
+            Ok(answer) => assert_eq!(moved_to(&answer), None, "as an in-kernel guest dispatch answers it"),
             other => panic!("expected an empty answer, got {other:?}"),
         }
     }
@@ -635,14 +735,17 @@ pub(crate) mod tests {
     struct EndedSessionHost(Arc<RuntimeKernel>);
 
     impl crate::kernel::guest_hosting::GuestHost for EndedSessionHost {
+        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+            done(Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")))
+        }
         fn kernel(&self) -> Arc<RuntimeKernel> {
             self.0.clone()
         }
         fn environment_of(&self, _name: &str) -> Option<String> {
             None
         }
-        fn credential_of(&self, _name: &str) -> Option<String> {
-            None
+        fn credential_of(&self, _name: &str) -> Result<Option<String>, String> {
+            Ok(None)
         }
         fn deferred_denials(&self) -> Vec<(String, u64)> {
             Vec::new()
@@ -650,17 +753,26 @@ pub(crate) mod tests {
         fn register(&self, _schema: OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount(&self, _route: Option<&str>, _crumb: Option<&str>, _seeds: &[crate::effects::response::MountSeed], _payload: Value) -> Result<crate::resumable::DispatchOutcomes, String> {
-            Ok(Vec::new())
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, done: crate::kernel::guest_hosting::MountDone) {
+            done(Ok(Vec::new()))
         }
-        fn dispatch(&self, _trait_name: &str, _row: Option<&str>, _event: &str, _payload: Value, _viewer: Option<&crate::kernel::HostViewer>, _cost: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
-            Ok(Vec::new())
+        fn dispatch_later(&self, ask: crate::kernel::guest_hosting::GuestDispatch<'_>) {
+            (ask.done)(Ok(Vec::new()))
         }
-        fn request(&self, _payload: &Value, _options: &orbital_core_base::value::ValueMap) -> Result<Value, SubstrateFailure> {
-            Err(SubstrateFailure {
+        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+            done(Err(SubstrateFailure {
                 message: "session tab-a ended: mount again with the frames the client holds".to_string(),
                 errors: vec![object(&[("code", Value::string("SESSION_ENDED")), ("status", Value::Int(409))])],
-            })
+            }))
+        }
+        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+            done(Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
+        }
+        fn settle_leg_later(&self, _: &str, done: crate::kernel::guest_hosting::SettleDone) {
+            done(Err("this guest's host opens no .lolo leg".to_string()))
+        }
+        fn step_later(&self, ask: crate::kernel::guest_hosting::GuestStepLater<'_>) {
+            (ask.done)(Err("this guest's host runs no single step".to_string()))
         }
         fn tick_pass(&self) -> Result<crate::resumable::DispatchOutcomes, String> {
             Ok(Vec::new())
@@ -699,9 +811,8 @@ pub(crate) mod tests {
 
     #[test]
     fn control_an_unkeyed_leg_to_an_ended_session_keeps_its_code_too() {
-        let (host, _settled) = sinking_host(true);
-        match host.answer(&crate::kernel::Answering::outside(), &leg_ask(ended_split_guest(), None)) {
-            IoAnswer::Substrate(Err(failure)) => assert_eq!(first_code(&failure.errors), Some(Value::string("SESSION_ENDED")), "{failure:?}"),
+        match answered_later(leg_ask(ended_split_guest(), None)) {
+            Err(failure) => assert_eq!(first_code(&failure.errors), Some(Value::string("SESSION_ENDED")), "{failure:?}"),
             other => panic!("expected the refusal, got {other:?}"),
         }
     }

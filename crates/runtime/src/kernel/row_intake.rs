@@ -381,10 +381,7 @@ fn canonical_instants_at(value: &Value, ty: &OirType, named: &BTreeMap<String, O
     let mut ty = ty;
     for _ in 0..=named.len() {
         match ty {
-            OirType::TypeRef { name } | OirType::Reference { entity: name } => match named.get(name) {
-                Some(next) => ty = next,
-                None => return None,
-            },
+            OirType::TypeRef { name } | OirType::Reference { entity: name } => ty = named.get(name)?,
             _ => break,
         }
     }

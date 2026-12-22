@@ -5,7 +5,7 @@
 //! wait is a self-wait and is refused.
 //!
 //! There is one [`HereQueue`] and one run queue per program kernel (owner 2026-12-02): the program's here-runner owns it
-//! and the program's owner kernels share it, so a caller never runs another program's work. A send only enqueues; a
+//! and the program's owner kernels share it, as does a guest it opens (EXEC-CONC-7), whose processes are told apart by pool. A send only enqueues; a
 //! thread that waits on a reply runs runnable turns until it lands. A process is the token (owner 2026-12-05): its
 //! runnable leaves the queue while its turn runs, so no process runs on two threads at once, and two threads waiting on
 //! two processes run them side by side.
@@ -14,6 +14,37 @@ use super::pick::{Queued, RunQueue};
 use super::{Ready, TurnEnd};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
+
+std::thread_local! {
+    /// How many turns this thread is inside: the scheduler's bookkeeping about the thread, no state of any process.
+    static IN_TURN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the calling thread as running a turn, of whatever queue or scheduler thread, until dropped.
+#[must_use = "the thread is in a turn only while the mark is held"]
+pub(crate) struct TurnMark(());
+
+impl TurnMark {
+    pub(crate) fn enter() -> Self {
+        IN_TURN.with(|turns| turns.set(turns.get() + 1));
+        TurnMark(())
+    }
+}
+
+impl Drop for TurnMark {
+    fn drop(&mut self) {
+        IN_TURN.with(|turns| turns.set(turns.get() - 1));
+    }
+}
+
+/// Whether the calling thread is running a turn.
+pub(crate) fn in_turn() -> bool {
+    IN_TURN.with(|turns| turns.get() > 0)
+}
+
+/// How long a followed recording waits for the process it names next while other runnables of its pool are queued.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+const FOLLOW_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Default)]
 struct Queue {
@@ -26,9 +57,21 @@ struct Queue {
     landing: usize,
     /// Runnables a program took off a queue (`sched/submit` `take`): on no queue until `run` runs them.
     taken: Vec<Queued<Ready>>,
-    /// The schedule this queue's kernel follows: while its recording has processes left, only the next one's runnable is taken.
+    /// The pool that follows a schedule, and the schedule: while its recording has processes left, that pool's runnables
+    /// other than the next one's are held back from the pick.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    following: Option<std::sync::Arc<crate::kernel::schedule::Schedule>>,
+    following: Option<Following>,
+    /// The deadline armed while only held-back runnables are left: set once it passes, dropped when a turn runs.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    stalled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+struct Following {
+    pool: u64,
+    schedule: std::sync::Arc<crate::kernel::schedule::Schedule>,
+    queue: std::sync::Weak<HereQueue>,
 }
 
 /// One program's run queue and wake.
@@ -71,12 +114,15 @@ impl Drop for Landing {
 }
 
 /// What [`HereQueue::drain_until`] ended on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Drained {
     /// The caller's reply landed.
     Ready,
     /// Nothing is runnable and no other thread is running a turn: the reply can never land.
     Idle,
+    /// The followed recording names `expected` next, which never became runnable while `queued` waited behind it.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    Diverged { expected: String, queued: Vec<String> },
 }
 
 impl HereQueue {
@@ -91,21 +137,27 @@ impl HereQueue {
         self.turn_ended.notify_all();
     }
 
-    /// The runnables waiting here as `(process, rank, arrival)`, in the order the pick rule takes them.
-    pub(crate) fn rows(&self) -> Vec<(String, u8, u64)> {
-        self.lock().ready.rows(|run| run.process())
+    /// The runnables of `pool` waiting here as `(process, rank, arrival)`, in the order the pick rule takes them.
+    pub(crate) fn rows(&self, pool: u64) -> Vec<(String, u8, u64)> {
+        self.lock().ready.rows(|run| (run.pool() == pool).then(|| run.process()))
     }
 
-    /// Take runnables in the order `schedule`'s followed recording names their processes.
+    /// Take `pool`'s runnables in the order `schedule`'s followed recording names their processes.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub(crate) fn follow(&self, schedule: std::sync::Arc<crate::kernel::schedule::Schedule>) {
-        self.lock().following = Some(schedule);
+    pub(crate) fn follow(self: &std::sync::Arc<Self>, pool: u64, schedule: std::sync::Arc<crate::kernel::schedule::Schedule>) {
+        self.lock().following = Some(Following { pool, schedule, queue: std::sync::Arc::downgrade(self) });
         self.turn_ended.notify_all();
     }
 
-    /// The runnable of `process` removed from the ready queue, handed back.
-    pub(crate) fn remove_process(&self, process: &str) -> Option<Queued<Ready>> {
-        self.lock().ready.take_where(|run| run.process() == process)
+    /// Wake every drain to look again; taken under the queue's lock, so a drain about to sleep cannot miss it.
+    pub(crate) fn wake(&self) {
+        let _state = self.lock();
+        self.turn_ended.notify_all();
+    }
+
+    /// The runnable of `pool`'s `process` removed from the ready queue, handed back.
+    pub(crate) fn remove_process(&self, pool: u64, process: &str) -> Option<Queued<Ready>> {
+        self.lock().ready.take_where(|run| run.pool() == pool && run.process() == process)
     }
 
     /// Keep a taken runnable aside until [`Self::run_taken`] runs it.
@@ -119,11 +171,11 @@ impl HereQueue {
         self.turn_ended.notify_all();
     }
 
-    /// The runnable of `process` that was taken out: its mailbox runs one turn on this thread, and goes back on the queue
+    /// The runnable of `pool`'s `process` that was taken out: its mailbox runs one turn on this thread, and goes back on the queue
     /// when it still holds mail. `None` when no such runnable is kept aside.
-    pub(crate) fn run_taken(&self, process: &str) -> Option<TurnEnd> {
+    pub(crate) fn run_taken(&self, pool: u64, process: &str) -> Option<TurnEnd> {
         let mut state = self.lock();
-        let at = state.taken.iter().position(|entry| entry.item.process() == process)?;
+        let at = state.taken.iter().position(|entry| entry.item.pool() == pool && entry.item.process() == process)?;
         let Queued { item: run, .. } = state.taken.remove(at);
         let (state, end) = self.run_locked(state, run);
         drop(state);
@@ -134,8 +186,15 @@ impl HereQueue {
     fn run_locked<'a>(&'a self, mut state: MutexGuard<'a, Queue>, run: Ready) -> (MutexGuard<'a, Queue>, TurnEnd) {
         let me = std::thread::current().id();
         state.running.push(me);
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        {
+            state.stalled = None;
+        }
         drop(state);
-        let end = run.turn();
+        let end = {
+            let _turn = TurnMark::enter();
+            run.turn()
+        };
         let mut state = self.lock();
         if let Some(at) = state.running.iter().position(|thread| *thread == me) {
             state.running.swap_remove(at);
@@ -148,14 +207,13 @@ impl HereQueue {
         (state, end)
     }
 
-    /// A host thread that mailed work and waits on no reply runs what is runnable until nothing is; a thread inside a
-    /// turn leaves it to the drain it runs in.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// A thread that mailed work and waits on no reply runs what is runnable until nothing is, awaiting no landing; a
+    /// thread inside a turn leaves it to the drain it runs in.
     pub(crate) fn settle(&self) {
-        if self.lock().running.contains(&std::thread::current().id()) {
+        if in_turn() {
             return;
         }
-        let _ = self.drain_until(|| false);
+        let _ = self.drain(|| false, false, false);
     }
 
     /// A raw run of a process starts on this thread and holds it until [`Self::released`]: a caller on another thread waits
@@ -179,28 +237,50 @@ impl HereQueue {
     /// Run turns until `ready` holds, or nothing is runnable, no landing is awaited and no other thread runs a turn or holds
     /// a raw run that could make it so.
     pub(crate) fn drain_until(&self, ready: impl Fn() -> bool) -> Drained {
+        self.drain(ready, true, false)
+    }
+
+    /// A host thread's wait: run turns until `ready` holds, sleeping while nothing is runnable until an offer or
+    /// [`Self::wake`]; it never ends [`Drained::Idle`]. Whoever makes `ready` hold off a turn calls [`Self::wake`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn serve_host_until(&self, ready: impl Fn() -> bool) -> Drained {
+        self.drain(ready, true, true)
+    }
+
+    fn drain(&self, ready: impl Fn() -> bool, awaits_landings: bool, serves: bool) -> Drained {
         let me = std::thread::current().id();
+        let others = |state: &Queue| state.running.iter().chain(&state.holding).any(|thread| *thread != me);
         let mut state = self.lock();
         loop {
             if ready() {
                 return Drained::Ready;
             }
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-            if let Some(schedule) = state.following.clone() {
+            if let Some(Following { pool, schedule, queue }) = state.following.clone() {
                 if let Some(next) = schedule.expected_front() {
-                    let others = |state: &Queue| state.running.iter().chain(&state.holding).any(|thread| *thread != me);
                     if !others(&state) {
-                        if let Some(Queued { item: run, .. }) = state.ready.take_where(|run| run.process() == next) {
-                            schedule.expected_pop();
+                        if let Some(Queued { item: run, .. }) = state.ready.take_where(|run| run.pool() != pool || run.scheduled_name() == next) {
+                            if run.pool() == pool {
+                                schedule.expected_pop();
+                            }
                             state = self.run_locked(state, run).0;
                             continue;
                         }
+                        let held = state.ready.rows(|run| (run.pool() == pool).then(|| run.scheduled_name()));
+                        if !held.is_empty() && awaits_landings && state.landing == 0 {
+                            match state.stalled.as_ref().map(|expired| expired.load(std::sync::atomic::Ordering::Acquire)) {
+                                Some(true) => {
+                                    state.stalled = None;
+                                    return Drained::Diverged { expected: next, queued: held.into_iter().map(|(name, _, _)| name).collect() };
+                                }
+                                Some(false) => {}
+                                None => state.stalled = Some(Self::arm_stall(queue)),
+                            }
+                        } else if !serves && !(awaits_landings && state.landing > 0) {
+                            return Drained::Idle;
+                        }
                     }
-                    let (next_state, waited) = self.turn_ended.wait_timeout(state, std::time::Duration::from_secs(30)).unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state = next_state;
-                    if waited.timed_out() && state.landing == 0 && !others(&state) {
-                        return Drained::Idle;
-                    }
+                    state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
                     continue;
                 }
             }
@@ -208,11 +288,25 @@ impl HereQueue {
                 state = self.run_locked(state, run).0;
                 continue;
             }
-            if state.landing == 0 && state.running.iter().chain(&state.holding).all(|thread| *thread == me) {
+            if !serves && !(awaits_landings && state.landing > 0) && !others(&state) {
                 return Drained::Idle;
             }
             state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    /// An entry of the scheduler's deadline table that marks a follow's wait expired and wakes its drains.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn arm_stall(queue: std::sync::Weak<HereQueue>) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let passed = std::sync::Arc::clone(&expired);
+        super::clock::Clock::shared().after(FOLLOW_BOUND, move || {
+            passed.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(queue) = queue.upgrade() {
+                queue.wake();
+            }
+        });
+        expired
     }
 }
 
@@ -359,6 +453,160 @@ mod tests {
         assert_eq!(queue.drain_until(|| replied.load(Ordering::SeqCst)), Drained::Ready);
         lands.join().unwrap();
         assert_eq!(queue.drain_until(|| false), Drained::Idle);
+    }
+
+    /// A process of `pool` that notes its turn and may offer `enables` from inside it.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    struct Pooled {
+        name: &'static str,
+        pool: u64,
+        ran: Arc<Mutex<Vec<&'static str>>>,
+        enables: Option<(Arc<HereQueue>, Ready)>,
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    impl Runnable for Pooled {
+        fn turn(&self) -> TurnEnd {
+            self.ran.lock().unwrap().push(self.name);
+            if let Some((queue, run)) = &self.enables {
+                queue.offer(run.clone());
+            }
+            TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            self.name.to_string()
+        }
+        fn abandoned(&self) {}
+        fn process(&self) -> String {
+            self.name.to_string()
+        }
+        fn pool(&self) -> u64 {
+            self.pool
+        }
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn following(names: [&str; 2]) -> Arc<HereQueue> {
+        use crate::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
+        let schedule = Schedule::new();
+        schedule.allow_recorded("program", &names.map(|name| RecordedEntry::of(name.to_string(), RecordedMessage::Dispatch)));
+        let queue = Arc::new(HereQueue::default());
+        queue.follow(1, schedule);
+        queue
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn following_a_record_keeps_the_pick_rule_for_other_pools() {
+        let queue = following(["a", "b"]);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        for (name, pool) in [("a", 1), ("guest", 2), ("b", 1)] {
+            queue.offer(Arc::new(Pooled { name, pool, ran: ran.clone(), enables: None }));
+        }
+        assert_eq!(queue.drain_until(|| ran.lock().unwrap().len() == 3), Drained::Ready);
+        assert_eq!(*ran.lock().unwrap(), ["a", "guest", "b"]);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_followed_recording_holds_back_only_its_own_pool() {
+        let queue = following(["a", "b"]);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let guest: Ready = Arc::new(Pooled { name: "guest", pool: 2, ran: ran.clone(), enables: None });
+        queue.offer(Arc::new(Pooled { name: "b", pool: 1, ran: ran.clone(), enables: None }));
+        queue.offer(Arc::new(Pooled { name: "a", pool: 1, ran: ran.clone(), enables: Some((queue.clone(), guest)) }));
+        assert_eq!(queue.drain_until(|| ran.lock().unwrap().len() == 3), Drained::Ready);
+        assert_eq!(*ran.lock().unwrap(), ["a", "b", "guest"]);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_diverged_record_is_a_named_error() {
+        let queue = following(["a", "b"]);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        queue.offer(Arc::new(Pooled { name: "b", pool: 1, ran: ran.clone(), enables: None }));
+        let (told, heard) = std::sync::mpsc::channel();
+        let drain = queue.clone();
+        std::thread::spawn(move || told.send(drain.drain_until(|| false)));
+        let armed = std::time::Instant::now();
+        let expired = loop {
+            if let Some(expired) = queue.lock().stalled.clone() {
+                break expired;
+            }
+            assert!(armed.elapsed() < Duration::from_secs(5), "no deadline was armed");
+            std::thread::yield_now();
+        };
+        // What the deadline's job does once FOLLOW_BOUND has passed.
+        expired.store(true, Ordering::Release);
+        queue.wake();
+        let ended = heard.recv_timeout(Duration::from_secs(5)).expect("the drain did not end");
+        assert_eq!(ended, Drained::Diverged { expected: "a".to_string(), queued: vec!["b".to_string()] });
+        assert!(ran.lock().unwrap().is_empty());
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn control_a_same_pool_runnable_not_next_in_the_recording_waits() {
+        let queue = following(["a", "b"]);
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        queue.offer(Arc::new(Pooled { name: "b", pool: 1, ran: ran.clone(), enables: None }));
+        let drain = {
+            let (queue, ran) = (queue.clone(), ran.clone());
+            std::thread::spawn(move || queue.drain_until(|| ran.lock().unwrap().len() == 2))
+        };
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(ran.lock().unwrap().is_empty(), "b ran before a");
+        queue.offer(Arc::new(Pooled { name: "a", pool: 1, ran: ran.clone(), enables: None }));
+        assert_eq!(drain.join().unwrap(), Drained::Ready);
+        assert_eq!(*ran.lock().unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn settle_returns_while_a_landing_is_outstanding() {
+        let queue = Arc::new(HereQueue::default());
+        let landing = Landing::on(queue.clone(), |queue| Some(&**queue)).unwrap();
+        let turns = Arc::new(AtomicUsize::new(0));
+        queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: turns.clone() }));
+        let (told, heard) = std::sync::mpsc::channel();
+        let settling = queue.clone();
+        std::thread::spawn(move || {
+            settling.settle();
+            told.send(())
+        });
+        heard.recv_timeout(Duration::from_secs(5)).expect("settle waited for the landing");
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        drop(landing);
+    }
+
+    /// A turn of one queue that settles another and notes how many turns that ran.
+    struct Settles {
+        other: Arc<HereQueue>,
+        turns: Arc<AtomicUsize>,
+        saw: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl Runnable for Settles {
+        fn turn(&self) -> TurnEnd {
+            self.other.settle();
+            *self.saw.lock().unwrap() = Some(self.turns.load(Ordering::SeqCst));
+            TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            "settles".to_string()
+        }
+        fn abandoned(&self) {}
+    }
+
+    #[test]
+    fn a_settle_from_a_turn_of_another_queue_runs_nothing() {
+        let (a, b) = (HereQueue::default(), Arc::new(HereQueue::default()));
+        let (turns, saw) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
+        b.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: turns.clone() }));
+        a.offer(Arc::new(Settles { other: b.clone(), turns: turns.clone(), saw: saw.clone() }));
+        assert_eq!(a.drain_until(|| saw.lock().unwrap().is_some()), Drained::Ready);
+        assert_eq!(*saw.lock().unwrap(), Some(0), "the other queue's work ran inside this turn");
+        b.settle();
+        assert_eq!(turns.load(Ordering::SeqCst), 1, "control: outside a turn it runs");
     }
 
     // Control: with no landing awaited, an empty queue is idle at once.

@@ -7,10 +7,10 @@
 //! - `program/dispatch { inbound, body, headers }` asks the host to deliver to an inbound handler (EXEC-INBOUND-1).
 //! - `persist/read-named` reads a persisted entity of the program by a name chosen at run time, through the
 //!   ordinary `fetch` (read policy for the dispatch's viewer, default row order).
-//! - `program/dispatch` asks the host, once and journaled, to dispatch a declared input AS THE DISPATCH'S
-//!   VIEWER through its ordinary input channel (guards, grants and entity policies apply, never a bypass). The
-//!   kernel sends the qualified address and the checked payload only, never a principal: the host runs the
-//!   dispatch as the viewer it started this dispatch for, and answers the outcome the model is told.
+//! - `program/dispatch` dispatches a declared input AS THE DISPATCH'S VIEWER through its ordinary input channel
+//!   (guards, grants and entity policies apply, never a bypass). Unkeyed, the kernel posts it itself
+//!   (`dispatch_own`); keyed, it asks the host, once and journaled, with the qualified address and the checked
+//!   payload only, never a principal.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -287,14 +287,14 @@ impl crate::kernel::Turn<'_> {
                 Ok(session) => session.kernel.sample_cells(effect, args, None),
                 Err(failure) => failure_result(effect, failure),
             },
-            None => self.sample_cells(effect, args, Some(ctx)),
+            None => self.kernel().sample_cells(effect, args, Some(ctx)),
         }
     }
 
     /// The orbital and trait whose step is running: the position a relative address resolves from.
     pub(super) fn caller_position(&self) -> (Option<String>, String) {
         let (caller_trait, _) = self.scratch().step_site.read().clone().unwrap_or_default();
-        let caller_orbital = self.emit_source(&caller_trait).orbital;
+        let caller_orbital = self.kernel().emit_source(&caller_trait).orbital;
         (caller_orbital, caller_trait)
     }
 
@@ -371,8 +371,8 @@ impl crate::kernel::Turn<'_> {
                 let _viewer = viewer.as_deref().map(|name| self.enter_session(name));
                 match plan_inputs(
                     &resolved,
-                    &self.external_inputs(),
-                    &self.readable_entities(),
+                    &self.kernel().external_inputs(),
+                    &self.kernel().readable_entities(),
                     caller_orbital.as_deref(),
                     &caller_trait,
                 ) {
@@ -390,9 +390,13 @@ impl crate::kernel::Turn<'_> {
                     Err(failure) => failure_result(effect, failure),
                 }
             }
+            "program/tick" => match self.tick_own(&resolved) {
+                Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
+                Err(failure) => failure_result(effect, failure),
+            },
             "persist/read-named" => match super::guests::guest_option(name.as_str(), &resolved) {
                 Some(handle) => self.read_named_of_guest(effect, &resolved, handle, ctx),
-                None => self.run_read_named(effect, &resolved, ctx),
+                None => self.kernel().run_read_named(effect, &resolved, ctx),
             },
             "store/sample" => self.run_store_sample(effect, &resolved, ctx),
             "program/self"
@@ -445,14 +449,14 @@ impl crate::kernel::Turn<'_> {
         if let Some(orbital) = reads
             .state
             .as_deref()
-            .filter(|o| self.get_orbital(o).is_none())
+            .filter(|o| self.kernel().get_orbital(o).is_none())
         {
             return Err(AgentPortFailure::plain(format!(
                 "program/inputs: '{orbital}' is not a registered orbital"
             )));
         }
         if let Some(orbital) = &reads.state {
-            let detail = self.get_orbital(orbital).ok_or_else(|| {
+            let detail = self.kernel().get_orbital(orbital).ok_or_else(|| {
                 AgentPortFailure::plain(format!(
                     "program/inputs: '{orbital}' is not a registered orbital"
                 ))
@@ -460,7 +464,7 @@ impl crate::kernel::Turn<'_> {
             let mut traits = Vec::new();
             for trait_name in &detail.traits {
                 // The instance table is a hash map: a trait's rows are answered in the order of their ids, never in table order.
-                let mut instances: Vec<(String, String)> = self.session_key().map(|session| self.records.instances_of(&session, trait_name)).unwrap_or_default();
+                let mut instances: Vec<(String, String)> = self.session_key().map(|session| self.kernel().records.instances_of(&session, trait_name)).unwrap_or_default();
                 instances.sort();
                 for (entity_id, state) in instances {
                     let snapshot = self.snapshot_trait(trait_name, Some(entity_id.as_str()));
@@ -479,14 +483,14 @@ impl crate::kernel::Turn<'_> {
             answer.insert("state".into(), Value::object(state));
         }
         if reads.owners {
-            answer.insert("owners".into(), self.owners_fact());
+            answer.insert("owners".into(), self.kernel().owners_fact());
         }
         if let Some(sessions) = &reads.ended {
-            let ended: Vec<Value> = sessions.iter().filter(|session| self.session_ended(session)).map(|session| Value::string(session.clone())).collect();
+            let ended: Vec<Value> = sessions.iter().filter(|session| self.kernel().session_ended(session)).map(|session| Value::string(session.clone())).collect();
             answer.insert("ended".into(), Value::array(ended));
         }
         if reads.turns {
-            let turns = self.turn_stats().into_iter().map(|(owner, t)| {
+            let turns = self.kernel().turn_stats().into_iter().map(|(owner, t)| {
                 let mut row = ValueMap::default();
                 row.insert("owner".into(), Value::string(owner));
                 row.insert("entries".into(), Value::Number(t.entries as f64));
@@ -494,7 +498,7 @@ impl crate::kernel::Turn<'_> {
                 Value::object(row)
             });
             answer.insert("turns".into(), Value::array(turns.collect::<Vec<_>>()));
-            let steps = self.step_costs().into_iter().map(|(owner, trait_name, event, count, ns)| {
+            let steps = self.kernel().step_costs().into_iter().map(|(owner, trait_name, event, count, ns)| {
                 let mut row = ValueMap::default();
                 row.insert("owner".into(), Value::string(owner));
                 row.insert("trait".into(), Value::string(trait_name));
@@ -504,10 +508,10 @@ impl crate::kernel::Turn<'_> {
                 Value::object(row)
             });
             answer.insert("steps".into(), Value::array(steps.collect::<Vec<_>>()));
-            answer.insert("tables".into(), self.tables_fact());
+            answer.insert("tables".into(), self.kernel().tables_fact());
         }
         if reads.stats {
-            let stats = self.stats();
+            let stats = self.kernel().stats();
             let mut counters = ValueMap::default();
             for (name, count) in [
                 ("registeredSchemas", stats.registered_schemas),
@@ -520,13 +524,13 @@ impl crate::kernel::Turn<'_> {
                 Ok(count) => counters.insert("cachedEntities".to_string().into(), Value::Number(*count as f64)),
                 Err(error) => counters.insert("cachedEntitiesError".to_string().into(), Value::String(error.as_str().into())),
             };
-            let held = self.held_bytes();
+            let held = self.kernel().held_bytes();
             let mut tables = ValueMap::default();
             for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("program", held.program), ("guests", held.guests), ("arenas", held.arenas), ("resolvedCacheBytes", held.host)] {
                 tables.insert(name.to_string().into(), Value::Number(bytes as f64));
             }
             counters.insert("heldBytes".to_string().into(), Value::object(tables));
-            counters.insert("traits".to_string().into(), Value::array(self.instances_by_trait()));
+            counters.insert("traits".to_string().into(), Value::array(self.kernel().instances_by_trait()));
             answer.insert("stats".into(), Value::object(counters));
         }
         if let Some(steps) = reads.trace {
@@ -548,7 +552,7 @@ impl crate::kernel::Turn<'_> {
     fn running_program(&self) -> Result<Value, String> {
         let (caller_orbital, _) = self.caller_position();
         let orbital = caller_orbital.ok_or("program/self: no orbital is running")?;
-        let program = self.program();
+        let program = self.kernel().program();
         let (key, schema) = {
             program
                 .schemas
@@ -572,7 +576,7 @@ impl crate::kernel::Turn<'_> {
         let (caller_orbital, caller_trait) = self.caller_position();
         let plan = plan_dispatch(
             args,
-            &self.external_inputs(),
+            &self.kernel().external_inputs(),
             caller_orbital.as_deref(),
             &caller_trait,
         );
@@ -580,6 +584,13 @@ impl crate::kernel::Turn<'_> {
             DispatchPlan::Failed(failure) => return failure_result(effect, failure),
             DispatchPlan::Refused(answer) => {
                 return EffectResult::executed_with_value(effect.clone(), answer)
+            }
+            // A keyed call's completion is still the host's to run; an unkeyed one is the kernel's own message.
+            DispatchPlan::Dispatch { input, payload, reply: None } if !self.step_io().keyed_call() => {
+                return match self.dispatch_own(input, payload) {
+                    Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
+                    Err(failure) => failure_result(effect, failure),
+                }
             }
             DispatchPlan::Dispatch { input, payload, reply: None } => vec![
                 Value::string(format!(

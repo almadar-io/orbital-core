@@ -10,6 +10,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::effects::{SubstrateFailure, SubstrateHandler};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use parking_lot::Mutex;
 use serde_json::{json, Value as Json};
@@ -264,6 +265,19 @@ fn proc_submit_drop_removes_the_process() {
     let got = submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
     assert_eq!(got["value"]["failed"], Json::Null, "{got}");
     assert!(entry(&table(&kernel), "Line#r9").is_none(), "the dropped process is gone");
+}
+
+#[test]
+fn a_drop_runs_as_the_targets_own_last_message() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    let got = submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
+    assert_eq!(got["value"]["failed"], Json::Null, "{got}");
+    let recorded = kernel.recorded_schedule();
+    assert!(recorded.iter().any(|entry| entry.message == RecordedMessage::Drop && entry.process == "Line#r9"), "{recorded:?}");
 }
 
 #[test]

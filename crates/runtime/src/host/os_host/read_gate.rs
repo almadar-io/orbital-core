@@ -1,11 +1,10 @@
 //! One reader per handle (EXEC-QUEUE-10): a read waits its turn behind every earlier read of the same handle, so a
 //! cancelled read still blocked in its syscall finishes and keeps its bytes before the next read looks at the stream.
 
+use super::workers::{Job, Workers};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-
-type Job = Box<dyn FnOnce() + Send + 'static>;
 
 #[derive(Default)]
 struct Line {
@@ -66,16 +65,17 @@ pub(super) struct ReadGate(Arc<Gate>);
 impl ReadGate {
     /// Takes the next place in `handle`'s line; the place is given up when the ticket drops.
     pub(super) fn ticket(&self, handle: i64) -> ReadTicket {
+        self.ticket_behind(handle).0
+    }
+
+    /// [`Self::ticket`], and whether an earlier read of `handle` had not yet finished when the place was taken.
+    pub(super) fn ticket_behind(&self, handle: i64) -> (ReadTicket, bool) {
         let mut lines = self.0.lines.lock();
+        let behind = lines.contains_key(&handle);
         let line = lines.entry(handle).or_default();
         let place = line.next;
         line.next += 1;
-        ReadTicket { gate: self.0.clone(), handle, place }
-    }
-
-    /// Whether an earlier read of `handle` has not yet finished.
-    pub(super) fn busy(&self, handle: i64) -> bool {
-        self.0.lines.lock().contains_key(&handle)
+        (ReadTicket { gate: self.0.clone(), handle, place }, behind)
     }
 }
 
@@ -96,16 +96,16 @@ pub(super) struct TurnStart {
 impl TurnStart {
     /// Submit `job` to the host's workers now if every earlier read of the handle has finished, else when the last of
     /// them finishes.
-    pub(super) fn submit(self, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    pub(super) fn submit(self, job: Job) -> std::io::Result<()> {
         let mut lines = self.gate.lines.lock();
         match lines.get_mut(&self.handle) {
             Some(line) if line.serving != self.place => {
-                line.parked.insert(self.place, (self.owner, Box::new(job)));
+                line.parked.insert(self.place, (self.owner, job));
                 Ok(())
             }
             _ => {
                 drop(lines);
-                super::workers::Workers::shared().submit_for(self.owner, job)
+                Workers::shared().submit_job(self.owner, job)
             }
         }
     }
@@ -148,7 +148,7 @@ impl Drop for ReadTicket {
         self.gate.turn.notify_all();
         drop(lines);
         if let Some((owner, job)) = due {
-            if let Err(error) = super::workers::Workers::shared().submit_for(owner, job) {
+            if let Err(error) = Workers::shared().submit_job(owner, job) {
                 tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, handle = self.handle, %error, "read-gate:submit-failed");
             }
         }
@@ -157,6 +157,7 @@ impl Drop for ReadTicket {
 
 #[cfg(test)]
 mod tests {
+    use super::super::workers::job;
     use super::{KeptBytes, ReadGate};
     use std::time::Duration;
 
@@ -175,25 +176,49 @@ mod tests {
     }
 
     #[test]
+    fn the_first_ticket_of_a_line_is_not_behind_and_the_second_is() {
+        let gate = ReadGate::default();
+        let (first, first_behind) = gate.ticket_behind(7);
+        let (second, second_behind) = gate.ticket_behind(7);
+        assert!(!first_behind);
+        assert!(second_behind);
+        drop((first, second));
+        assert!(!gate.ticket_behind(7).1, "control: a finished line leaves nothing to be behind");
+
+        let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let askers: Vec<_> = (0..2)
+            .map(|_| {
+                let (gate, start) = (gate.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    gate.ticket_behind(8)
+                })
+            })
+            .collect();
+        let taken: Vec<_> = askers.into_iter().map(|asker| asker.join().expect("asker")).collect();
+        assert_eq!(taken.iter().filter(|(_, behind)| !behind).count(), 1, "two tickets on one handle: exactly one is first");
+    }
+
+    #[test]
     fn a_read_behind_another_holds_no_worker_until_the_earlier_read_ends() {
         let gate = ReadGate::default();
         let (first, second) = (gate.ticket(7), gate.ticket(7));
         let (tx, rx) = std::sync::mpsc::channel();
         let held = second.start();
-        held.submit(move || {
+        held.submit(job(move || {
             drop(second);
             let _ = tx.send("second");
-        })
+        }))
         .expect("parked");
         assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "the later read waits in the gate, not on a worker");
         drop(first);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("second"), "the earlier read's end submits the later one");
         let (tx, rx) = std::sync::mpsc::channel();
         let only = gate.ticket(8);
-        only.start().submit(move || {
+        only.start().submit(job(move || {
             drop(only);
             let _ = tx.send("first");
-        })
+        }))
         .expect("submitted");
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("first"), "control: a read at its turn runs at once");
     }

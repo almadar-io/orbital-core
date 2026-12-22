@@ -2621,9 +2621,9 @@ fn a_program_session_step_keeps_its_asker_and_its_standing_across_a_host_answere
     kernel.register_schema(checking_schema()).unwrap();
     let host_rows = Arc::new(InMemoryEntityCache::new());
     host_rows.write("teams", "t-own", &from_json_value(&(serde_json::json!({ "id": "t-own", "ownerId": "u1" }))).unwrap()).unwrap();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let host_rows = Arc::clone(&host_rows);
-        Arc::new(move |_: &_, request: &crate::resumable::IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
+        crate::os_host::completion::answers(move |_: &_, request: &crate::resumable::IoRequest| BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request))
     };
     let sink = Arc::new(KernelCompletionSink::new(Arc::clone(&kernel), answer, Arc::new(|_: &_, _: &str, _: &_, _: Option<&str>, _| {})));
     Arc::clone(&sink).attached();
@@ -3246,4 +3246,74 @@ fn server_legs_after_pick(emit_name: &str) -> Vec<(Option<String>, String)> {
 fn a_config_named_emit_posts_a_leg_to_a_server_listener() {
     assert_eq!(server_legs_after_pick("@config.onPick"), server_legs_after_pick("OPEN_ROW"));
     assert!(!server_legs_after_pick("OPEN_ROW").is_empty());
+}
+
+/// Ui and Other each bump on BUMP; K, the program's dispatch kernel, hands each event to a `kernel/submit "self"` commit.
+fn self_stepping_schema() -> OrbitalSchema {
+    let bumper = |name: &str| {
+        serde_json::json!({ "name": name, "linkedEntity": "Cell", "dispatch": "client", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }, { "name": "bumped" }],
+            "events": [{ "key": "BUMP", "name": "Bump" }],
+            "transitions": [{ "from": "idle", "to": "bumped", "event": "BUMP" }] } })
+    };
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "dispatchKernel": { "trait": "K", "mount": ["K"] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "last", "type": "string" }] },
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
+            "traits": [bumper("Ui"), bumper("Other"),
+                { "name": "K", "linkedEntity": "Cell", "dispatch": "client", "stateMachine": {
+                    "states": [{ "name": "ready", "isInitial": true }],
+                    "events": [{ "key": "INIT", "name": "Init" }, { "key": "KERNEL_DISPATCH", "name": "Kernel dispatch", "payloadSchema": [{ "name": "trait", "type": "string", "required": true }, { "name": "event", "type": "string", "required": true }, { "name": "payload", "type": "object" }] }, { "key": "KEPT", "name": "Kept" }],
+                    "transitions": [
+                        { "from": "ready", "to": "ready", "event": "INIT" },
+                        { "from": "ready", "to": "ready", "event": "KERNEL_DISPATCH", "effects": [
+                            ["kernel/submit", "self", [{ "commit": { "trait": "@payload.trait", "event": "@payload.event", "payload": {} } }], { "emit": { "success": "KEPT" } }]] },
+                        { "from": "ready", "to": "ready", "event": "KEPT", "effects": [["set", "@entity.last", ["json/stringify", "@payload.value.answers.0"]]] }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Ui" }, { "ref": "Other" }] }] }]
+    }))
+    .unwrap()
+}
+
+fn stepped_traits(outcomes: &[(String, ProcessEventResult)]) -> Vec<&str> {
+    outcomes.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+#[test]
+fn a_client_dispatchs_self_steps_are_collected_on_its_own_run() {
+    let (kernel, _collector) = client_kernel_with(self_stepping_schema());
+    let dispatch = kernel.program_turn().dispatch_with_server_leg("Main", "Ui", None, "BUMP", Value::Null, None).unwrap();
+    assert_eq!(stepped_traits(&dispatch.outcomes), vec!["Ui"]);
+}
+
+#[test]
+fn two_client_dispatches_never_read_each_others_outcomes() {
+    let (kernel, _collector) = client_kernel_with(self_stepping_schema());
+    let answered: Vec<_> = ["Ui", "Other"]
+        .into_iter()
+        .map(|name| {
+            let (sent, answer) = std::sync::mpsc::channel();
+            kernel.dispatch_with_server_leg_later("Main", name, None, "BUMP", Value::Null, None, Box::new(move |ran| {
+                let _ = sent.send(ran);
+            }));
+            (name, answer)
+        })
+        .collect();
+    // Both are posted before either runs; a send only enqueues on the calling-thread scheduler (EXEC-CONC-2).
+    kernel.settle_host_work();
+    for (name, answer) in answered {
+        let dispatch = answer.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(stepped_traits(&dispatch.outcomes), vec![name]);
+    }
+}
+
+#[test]
+fn control_a_self_step_outside_a_client_dispatch_is_refused() {
+    let (kernel, _collector) = client_kernel_with(self_stepping_schema());
+    let request = from_json_value::<Value>(&serde_json::json!({ "trait": "Ui", "event": "BUMP" })).unwrap();
+    kernel.program_turn().dispatch("K", None, "KERNEL_DISPATCH", request).unwrap();
+    let kept = format!("{:?}", kernel.program_turn().snapshot_trait("K", None).entity);
+    assert!(kept.contains("runs only inside a client dispatch"), "{kept}");
+    // A refused step steps nothing, so Ui's row is never created: it holds no state at all.
+    assert_eq!(kernel.program_turn().get_state("Ui", None).map(|state| state.current_state), None);
 }

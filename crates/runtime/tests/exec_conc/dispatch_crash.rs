@@ -136,9 +136,9 @@ fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
 }
 
 /// The tables a dispatch holds entries in only while it runs or parks: back where they were once it crashed.
-const HELD: [&str; 16] = [
+const HELD: [&str; 15] = [
     "askIdentities", "deferredAsks", "mailboxes",
-    "programInbox", "askerInbox", "renderScopes", "clientRun", "keyedParks", "mountHeld", "mountAwaiting",
+    "programInbox", "askerInbox", "renderScopes", "keyedParks", "mountHeld", "mountAwaiting",
     "ownerCallsOpen", "ownerCallersWaiting", "parkedCalls", "memEntries", "dispatchPeaks", "yieldedTurns",
 ];
 
@@ -229,7 +229,8 @@ fn a_panic_inside_an_effect_answers_crashed_and_the_steps_writes_stay_unwritten(
 fn a_dispatch_a_service_posts_into_the_program_its_step_holds_is_refused_and_never_runs_in_place() {
     let bare = bare();
     let before = held(&bare.kernel);
-    bare.kernel.program_turn().dispatch("Nest", None, "GO", Value::Null).expect("Nest's dispatch ends");
+    let outcomes = bare.kernel.program_turn().dispatch("Nest", None, "GO", Value::Null).expect("Nest's dispatch ends");
+    assert!(outcomes.iter().any(|(t, r)| t == "Nest" && r.effect_results.iter().any(|e| e.is_failed())), "the service's dispatch was not refused");
     assert!(field(&bare.kernel, "Boom", "boom").is_null(), "the refused dispatch ran Boom in place");
     assert_eq!(table(&bare.kernel, "dispatchesCrashed"), 0);
     assert_eq!(held(&bare.kernel), before);
@@ -456,7 +457,9 @@ fn a_late_answer_to_an_ask_of_a_dropped_parked_dispatch_is_refused_and_steps_not
 fn control_a_parked_dispatch_that_resumes_keeps_its_transition() {
     let bare = bare();
     let ask = answer(&bare);
-    bare.kernel.program_turn().start_dispatch("First", None, "GO", Value::Null, None, None).and_then(|progress| drive_blocking(&bare.kernel, progress, &ask)).unwrap();
+    let progress = bare.kernel.program_turn().start_dispatch("First", None, "GO", Value::Null, None, None).unwrap();
+    assert!(matches!(progress, orbital_core_runtime::resumable::Progress::Await { .. }), "the dispatch parked");
+    drive_blocking(&bare.kernel, progress, &ask).unwrap();
     assert_eq!(state(&bare.kernel, "First"), "done");
 }
 

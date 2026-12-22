@@ -17,6 +17,28 @@ pub fn schema(value: Json) -> OrbitalSchema {
     from_json_value(&value).expect("test schema parses")
 }
 
+pub struct Answers<F>(pub F);
+
+impl<F> orbital_core_runtime::os_host::completion::CompletionAnswerer for Answers<F>
+where
+    F: Fn(&orbital_core_runtime::kernel::Answering, &orbital_core_runtime::resumable::IoRequest) -> orbital_core_runtime::resumable::IoAnswer + Send + Sync,
+{
+    fn answer(&self, ask: &orbital_core_runtime::kernel::Answering, request: &orbital_core_runtime::resumable::IoRequest) -> orbital_core_runtime::resumable::IoAnswer {
+        (self.0)(ask, request)
+    }
+
+    fn start_later(&self, _: &RuntimeKernel, ask: &orbital_core_runtime::kernel::Answering, request: &orbital_core_runtime::resumable::IoRequest, done: orbital_core_runtime::resumable::LaterDone) {
+        request.start_later_work(ask, done, |request, done| done((self.0)(ask, request)));
+    }
+}
+
+pub fn answers<F>(answer: F) -> Arc<dyn orbital_core_runtime::os_host::completion::CompletionAnswerer>
+where
+    F: Fn(&orbital_core_runtime::kernel::Answering, &orbital_core_runtime::resumable::IoRequest) -> orbital_core_runtime::resumable::IoAnswer + Send + Sync + 'static,
+{
+    Arc::new(Answers(answer))
+}
+
 pub struct TestKernel {
     environment: RuntimeEnvironment,
     source: Arc<dyn EntitySource>,
@@ -208,7 +230,7 @@ pub mod identity {
 /// served host's is (P-058 W19b, P4). Hold the sink for as long as the kernel is driven.
 pub fn hosted(
     kernel: &Arc<RuntimeKernel>,
-    answer: Arc<orbital_core_runtime::os_host::completion::CompletionAnswerer>,
+    answer: Arc<dyn orbital_core_runtime::os_host::completion::CompletionAnswerer>,
 ) -> Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink> {
     use orbital_core_runtime::os_host::completion::{KernelCompletionSink, OsCompletionSink};
     let done = Arc::new(|_: &orbital_core_runtime::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {});

@@ -6,14 +6,30 @@ use super::owner_kernels::{served_here_with, served_with};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::kernel::owners::UNITS_PER_TURN;
-use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn program() -> OrbitalSchema {
-    from_json_value(&json!({ "name": "crossings", "typeContractVersion": 1, "orbitals": [{
+    from_json_value(&program_json()).unwrap()
+}
+
+/// [`program`] whose row asks the host `os/getenv PROBE` in its `WORK` step.
+fn probing_program() -> OrbitalSchema {
+    let mut program = program_json();
+    let transitions = &mut program["orbitals"][0]["traits"][1]["stateMachine"]["transitions"];
+    transitions[0]["effects"] = json!([["os/getenv", "PROBE", { "emit": { "success": "ENV_OK", "failure": "ENV_BAD" } }]]);
+    let transitions = transitions.as_array_mut().expect("the row's transitions");
+    for event in ["ENV_OK", "ENV_BAD"] {
+        transitions.push(json!({ "from": "done", "to": "done", "event": event }));
+    }
+    from_json_value(&program).unwrap()
+}
+
+fn program_json() -> serde_json::Value {
+    json!({ "name": "crossings", "typeContractVersion": 1, "orbitals": [{
         "name": "Work",
         "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
         "traits": [
@@ -23,10 +39,15 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "sent", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
             { "name": "Line", "linkedEntity": "Job",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
-              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }], "transitions": [
-                  { "from": "idle", "to": "done", "event": "WORK" }] } }],
-        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
-    .unwrap()
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "twice" }], "transitions": [
+                  { "from": "idle", "to": "done", "event": "WORK" },
+                  { "from": "done", "to": "twice", "event": "WORK" }] } }],
+        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] })
+}
+
+fn joined<T>(what: &str, handle: std::thread::JoinHandle<T>) -> T {
+    until(what, || handle.is_finished());
+    handle.join().unwrap()
 }
 
 fn until(what: &str, ready: impl Fn() -> bool) {
@@ -43,14 +64,15 @@ fn state(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, row: O
 
 /// A viewer's dispatch whose unit reaches a keyed row: a message to the row's process, then the dispatch ends. The
 /// viewer's own `Desk` is its session process's state, read in that session.
-fn viewer_reaches_a_row(kernel: &Arc<RuntimeKernel>) -> (String, String) {
-    {
+fn viewer_reaches_a_row(kernel: &Arc<RuntimeKernel>) -> (String, String, Vec<(String, String)>) {
+    let steps = {
         let turn = kernel.host_turn(Some("viewer"));
-        turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
-    }
+        let outcomes = turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
+        outcomes.iter().filter(|(_, r)| r.executed).map(|(name, r)| (name.clone(), r.new_state.clone())).collect()
+    };
     until("the row stepped", || state(kernel, None, "Line", Some("k1")) == "done" && !kernel.owner_work_in_flight());
     let desk = state(kernel, Some("viewer"), "Desk", None);
-    (desk, state(kernel, None, "Line", Some("k1")))
+    (desk, state(kernel, None, "Line", Some("k1")), steps)
 }
 
 // A served kernel and one that runs its mailboxes on the calling thread give the same outcomes for the same dispatch.
@@ -59,7 +81,46 @@ fn a_calling_thread_kernel_and_a_served_one_give_the_same_outcomes() {
     let served = viewer_reaches_a_row(&served_with(program()));
     let here = viewer_reaches_a_row(&served_here_with(program()));
     assert_eq!(here, served);
-    assert_eq!(here, ("sent".to_string(), "done".to_string()));
+    assert_eq!((here.0.as_str(), here.1.as_str()), ("sent", "done"));
+}
+
+/// The threads the host was asked `os/getenv PROBE` on.
+type ProbedOn = Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>;
+
+fn probing_kernel(calling_thread: bool) -> (Arc<RuntimeKernel>, ProbedOn) {
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::os::{OsError, OsErrorKind};
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_runtime::os_host::completion::KernelCompletionSink;
+    use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    kernel.register_schema(probing_program()).unwrap();
+    let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+    let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+        store,
+        Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+        orbital_core_runtime::os_host::OsGrants::default(),
+        handles.clone(),
+    ));
+    let probed: ProbedOn = Arc::default();
+    let answer = {
+        let probed = Arc::clone(&probed);
+        crate::support::answers(move |ask: &_, request: &IoRequest| {
+            if !format!("{request:?}").contains("PROBE") {
+                return native.answer(ask, request);
+            }
+            probed.lock().unwrap().push(std::thread::current().id());
+            IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "probed")))
+        })
+    };
+    let done = Arc::new(|_: &CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+    let sink = KernelCompletionSink::new(kernel.clone(), answer, done);
+    let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
+    handles.completions.set_sink(sink.clone());
+    std::mem::forget(sink);
+    std::mem::forget(handles);
+    (kernel, probed)
 }
 
 // On the calling thread no scheduler thread runs kernel code: the row's process ran inside the sender's call.
@@ -70,6 +131,17 @@ fn the_calling_thread_kernel_runs_its_row_processes_on_the_calling_thread() {
     let _ = viewer_reaches_a_row(&kernel);
     assert_eq!(kernel.parked_call_count(), 0, "a call on the calling thread left a parked dispatch");
     assert!(kernel.recent_parks().len() >= before);
+
+    let caller = std::thread::current().id();
+    let (here, probed) = probing_kernel(true);
+    let _ = viewer_reaches_a_row(&here);
+    let probed = probed.lock().unwrap().clone();
+    assert!(!probed.is_empty() && probed.iter().all(|thread| *thread == caller), "the row's process ran off the calling thread: {probed:?}, caller {caller:?}");
+
+    let (served, probed) = probing_kernel(false);
+    let _ = viewer_reaches_a_row(&served);
+    let probed = probed.lock().unwrap().clone();
+    assert!(!probed.is_empty() && probed.iter().all(|thread| *thread != caller), "control: a served kernel's row ran on the caller: {probed:?}");
 }
 
 /// A thread that waits on a reply of its own drains what is runnable on a kernel no scheduler thread serves, so the
@@ -83,12 +155,17 @@ fn settle(kernel: &RuntimeKernel) {
 #[test]
 fn a_detached_delivery_is_a_message_on_both() {
     for kernel in [served_with(program()), served_here_with(program())] {
+        let schedule = Schedule::new();
+        schedule.run_free();
+        kernel.follow_schedule(schedule.clone(), "program");
         {
             kernel.detached_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k2" })).unwrap()).unwrap();
         }
         settle(&kernel);
         until("the row stepped", || state(&kernel, None, "Line", Some("k2")) == "done" && !kernel.owner_work_in_flight());
         assert_eq!(state(&kernel, None, "Desk", None), "sent");
+        let passed = schedule.passed();
+        assert_eq!(passed.iter().filter(|point| point.ends_with(":message:deliver:Line:WORK")).count(), 1, "the delivery was not one message: {passed:?}");
     }
 }
 
@@ -109,7 +186,7 @@ fn two_host_threads_on_a_calling_thread_kernel_run_every_row_once() {
         })
         .collect();
     for thread in threads {
-        thread.join().unwrap();
+        joined("thread ended", thread);
     }
     until("every row stepped", || !kernel.owner_work_in_flight());
     for thread in 0..2 {
@@ -119,11 +196,14 @@ fn two_host_threads_on_a_calling_thread_kernel_run_every_row_once() {
     }
 }
 
-// Control: one thread alone reaches its rows in the order it sent them: a send only enqueues, and the wait for the next
-// send's reply runs the earlier ones first.
+// Control: one thread alone reaches its rows in the order it dispatched: a viewer's delivery to a row is a call it waits
+// on (EXEC-CONC-11), so each row has run when its dispatch is answered.
 #[test]
 fn one_host_thread_on_a_calling_thread_kernel_reaches_its_rows_in_order() {
     let kernel = served_here_with(program());
+    let schedule = Schedule::new();
+    schedule.run_free();
+    kernel.follow_schedule(schedule.clone(), "program");
     for at in 0..6 {
         {
             let turn = kernel.host_turn(Some(&format!("viewer-{at}")));
@@ -131,8 +211,14 @@ fn one_host_thread_on_a_calling_thread_kernel_reaches_its_rows_in_order() {
         }
         // The row is the program's: read outside the viewer's session, as the viewer's own reads would not find it.
         if at > 0 {
-            assert_eq!(state(&kernel, None, "Line", Some(&format!("k{}", at - 1))), "done", "row {} was not reached by the time the next send was answered", at - 1);
+            assert_eq!(state(&kernel, None, "Line", Some(&format!("k{}", at - 1))), "done", "row {} was not reached by the time the next dispatch was answered", at - 1);
         }
+    }
+    until("every row stepped", || !kernel.owner_work_in_flight());
+    let delivered: Vec<String> = schedule.recorded().into_iter().filter(|entry| entry.message == RecordedMessage::Call).map(|entry| entry.process).collect();
+    assert_eq!(delivered.len(), 6, "{delivered:?}");
+    for (at, process) in delivered.iter().enumerate() {
+        assert!(process.ends_with(&format!("#k{at}")), "the rows were reached out of order: {delivered:?}");
     }
 }
 
@@ -174,7 +260,12 @@ fn apart_from(kernel: &RuntimeKernel, of: &str) -> String {
         .expect("a session on another session kernel")
 }
 
-type Entry = fn(&RuntimeKernel, &str) -> Result<(), String>;
+/// A host entry that pokes a session, and the point it is held at inside its step: a dispatch at its unit, a
+/// `process_event` (one trait's step, no worklist unit) at its guard.
+type Entry = (fn(&RuntimeKernel, &str) -> Result<(), String>, &'static str);
+
+const BY_DISPATCH: Entry = (poke_by_dispatch, ":unit-begin");
+const BY_PROCESS_EVENT: Entry = (poke_by_process_event, ":guard-begin");
 
 fn go(n: usize, session: &'static str) -> impl FnOnce(&RuntimeKernel) -> Result<(), String> + Send + 'static {
     move |kernel| kernel.host_turn(Some(session)).dispatch("Chain", None, "GO", from_json_value(&json!({ "n": n })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
@@ -193,10 +284,10 @@ fn poke_by_process_event(kernel: &RuntimeKernel, session: &str) -> Result<(), St
 }
 
 /// The state of tab-a's chain when `other`'s `poke`, sent while tab-a's chain `start` is held inside its first unit, has
-/// been answered. Only the poke's arrival waits on a short sleep; no outcome depends on a duration.
+/// been answered. The poke stands inside its own step beside the held chain before either is let go.
 /// The turns the chain `start` begins yielded at the budget (`turn-yield`), run while another session's `poke` runs on a
 /// thread of its own; both end whole.
-fn chain_yields_beside_a_poke(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&RuntimeKernel) -> Result<(), String> + Send + 'static, poke: Entry) -> usize {
+fn chain_yields_beside_a_poke(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&RuntimeKernel) -> Result<(), String> + Send + 'static, (poke, stands_at): Entry) -> usize {
     let other = apart_from(kernel, "tab-a");
     let schedule = Schedule::new();
     kernel.follow_schedule(schedule.clone(), "program");
@@ -209,19 +300,15 @@ fn chain_yields_beside_a_poke(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&R
     };
     let held = schedule.await_parked(1);
     assert!(held[0].ends_with(":unit-begin"), "the chain is held inside its first unit: {held:?}");
-    let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let poke = {
-        let (kernel, sent) = (Arc::clone(kernel), Arc::clone(&sent));
-        std::thread::spawn(move || {
-            sent.store(true, std::sync::atomic::Ordering::SeqCst);
-            poke(&kernel, &other)
-        })
+        let kernel = Arc::clone(kernel);
+        std::thread::spawn(move || poke(&kernel, &other))
     };
-    until("the poke is sent", || sent.load(std::sync::atomic::Ordering::SeqCst));
-    std::thread::sleep(Duration::from_millis(100));
+    let beside = schedule.await_parked(2);
+    assert!(beside[1].ends_with(stands_at), "the poke is not inside its step beside the held chain: {beside:?}");
     schedule.run_free();
-    assert_eq!(poke.join().unwrap(), Ok(()));
-    assert_eq!(chain.join().unwrap(), Ok(()));
+    assert_eq!(joined("poke ended", poke), Ok(()));
+    assert_eq!(joined("chain ended", chain), Ok(()));
     assert_eq!(chain_state(kernel, "tab-a").as_deref(), Some("finished"), "the chain did not end whole");
     schedule.passed().iter().filter(|point| point.ends_with(":turn-yield")).count()
 }
@@ -232,14 +319,16 @@ fn chain_yields_beside_a_poke(kernel: &Arc<RuntimeKernel>, start: impl FnOnce(&R
 #[test]
 fn a_200_unit_cascade_on_a_no_pool_kernel_yields_at_the_turn_budget() {
     let kernel = crate::support::TestKernel::server().register(chains());
-    assert!(chain_yields_beside_a_poke(&kernel, go(200, "tab-a"), poke_by_dispatch) >= 1, "the cascade ran unbounded");
+    let yields = chain_yields_beside_a_poke(&kernel, go(200, "tab-a"), BY_DISPATCH);
+    assert!(yields >= 1, "the cascade ran unbounded");
+    assert!(yields <= 200 / UNITS_PER_TURN + 1, "the cascade yielded under the budget: {yields} times");
 }
 
 // Control: a cascade inside one turn's budget ends in one turn.
 #[test]
 fn control_a_cascade_within_the_turn_budget_ends_in_one_turn_on_a_no_pool_kernel() {
     let kernel = crate::support::TestKernel::server().register(chains());
-    assert_eq!(chain_yields_beside_a_poke(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), poke_by_dispatch), 0, "a short cascade yielded");
+    assert_eq!(chain_yields_beside_a_poke(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), BY_DISPATCH), 0, "a short cascade yielded");
 }
 
 // Every host entry is one path: a tick's cascade is bounded like a dispatch's. Red while a tick runs its cascade in
@@ -247,28 +336,32 @@ fn control_a_cascade_within_the_turn_budget_ends_in_one_turn_on_a_no_pool_kernel
 #[test]
 fn a_tick_with_a_200_unit_cascade_on_a_no_pool_kernel_yields_at_the_turn_budget() {
     let kernel = crate::support::TestKernel::server().register(chains());
-    assert!(chain_yields_beside_a_poke(&kernel, tick("long", "tab-a"), poke_by_dispatch) >= 1, "the tick cascade ran unbounded");
+    let yields = chain_yields_beside_a_poke(&kernel, tick("long", "tab-a"), BY_DISPATCH);
+    assert!(yields >= 1, "the tick cascade ran unbounded");
+    assert!(yields <= 200 / UNITS_PER_TURN + 1, "the cascade yielded under the budget: {yields} times");
 }
 
 // Control: a tick whose cascade is inside one turn's budget ends in one turn.
 #[test]
 fn control_a_tick_within_the_turn_budget_ends_in_one_turn_on_a_no_pool_kernel() {
     let kernel = crate::support::TestKernel::server().register(chains());
-    assert_eq!(chain_yields_beside_a_poke(&kernel, tick("short", "tab-a"), poke_by_dispatch), 0, "a short tick cascade yielded");
+    assert_eq!(chain_yields_beside_a_poke(&kernel, tick("short", "tab-a"), BY_DISPATCH), 0, "a short tick cascade yielded");
 }
 
 // A `process_event` is a message too: a long cascade beside it yields at the budget all the same.
 #[test]
 fn a_process_event_on_a_no_pool_kernel_runs_between_the_turns_of_a_200_unit_cascade() {
     let kernel = crate::support::TestKernel::server().register(chains());
-    assert!(chain_yields_beside_a_poke(&kernel, go(200, "tab-a"), poke_by_process_event) >= 1, "the cascade ran unbounded");
+    let yields = chain_yields_beside_a_poke(&kernel, go(200, "tab-a"), BY_PROCESS_EVENT);
+    assert!(yields >= 1, "the cascade ran unbounded");
+    assert!(yields <= 200 / UNITS_PER_TURN + 1, "the cascade yielded under the budget: {yields} times");
 }
 
 // Control: a short cascade beside a process event ends in one turn.
 #[test]
 fn control_a_process_event_after_a_short_cascade_runs_after_its_turn() {
     let kernel = crate::support::TestKernel::server().register(chains());
-    assert_eq!(chain_yields_beside_a_poke(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), poke_by_process_event), 0, "a short cascade yielded");
+    assert_eq!(chain_yields_beside_a_poke(&kernel, go(UNITS_PER_TURN / 4, "tab-a"), BY_PROCESS_EVENT), 0, "a short cascade yielded");
 }
 
 fn dispatches_under_a_schedule(kernel: &Arc<RuntimeKernel>) -> Vec<String> {
@@ -316,7 +409,7 @@ fn a_caller_of_one_program_never_waits_on_or_runs_another_programs_work() {
     until("program A's own dispatch is answered while program B is held", || answered.load(std::sync::atomic::Ordering::SeqCst));
     assert!(!held.is_finished(), "program B's chain ended: program A's caller ran it");
     schedule.run_free();
-    assert_eq!(caller.join().unwrap(), Ok(()));
-    assert_eq!(held.join().unwrap(), Ok(()));
+    assert_eq!(joined("caller ended", caller), Ok(()));
+    assert_eq!(joined("held ended", held), Ok(()));
     assert_eq!(chain_state(&b, "tab-b").as_deref(), Some("finished"));
 }

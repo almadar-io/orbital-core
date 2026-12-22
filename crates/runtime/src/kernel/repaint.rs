@@ -44,11 +44,11 @@ impl crate::kernel::Turn<'_> {
                 let mut kept = ctx.clone();
                 {
                     let held_under = self.session_eid(entity_id);
-                    *content = self.renders.share_source_with_previous(trait_name, &held_under, &slot, std::mem::take(content));
+                    *content = self.kernel().renders.share_source_with_previous(trait_name, &held_under, &slot, std::mem::take(content));
                     if let Some(source) = sources.next() {
                         source.1 = content.clone();
                     }
-                    kept.set_map_memo(self.renders.map_memo(trait_name, &held_under, &slot));
+                    kept.set_map_memo(self.kernel().renders.map_memo(trait_name, &held_under, &slot));
                 }
                 return Self::named_render_failure(trait_name, event_name, entity_id, ctx, resolve_effect_result(result, &kept));
             }
@@ -80,13 +80,13 @@ impl crate::kernel::Turn<'_> {
         if sources.is_empty() {
             return;
         }
-        self.flush_row_writes();
+        self.kernel().flush_row_writes();
         // A session's renders are its own (state and frames are held under the same session-folded id).
         let entity_id = &self.session_eid(entity_id);
         {
             for er in resolved.iter_mut() {
                 if let Effect::RenderUi { slot, content } = &mut er.effect {
-                    *content = self.renders.share_with_previous(trait_name, entity_id, slot, std::mem::take(content));
+                    *content = self.kernel().renders.share_with_previous(trait_name, entity_id, slot, std::mem::take(content));
                 }
             }
         }
@@ -99,7 +99,7 @@ impl crate::kernel::Turn<'_> {
             .zip(resolved)
             .map(|((_, source, scope), (slot, content))| (slot, source, content, scope))
             .collect();
-        self.with_render_viewer(|viewer| self.renders.record(viewer, trait_name, entity_id, renders, ctx));
+        self.with_render_viewer(|viewer| self.kernel().renders.record(viewer, trait_name, entity_id, renders, ctx));
     }
 
     /// Repaint every mounted trait whose last `render-ui` reads an entity that has changed since
@@ -112,24 +112,24 @@ impl crate::kernel::Turn<'_> {
     /// A trait changed by several writes appears once; a second call with nothing new is empty.
     pub fn rerender_stale(&self) -> Vec<Rerender> {
         // A kernel that runs client traits for a browser (a hosted guest, EXEC-ENDPOINT-3a) repaints as the client would.
-        if !self.effect_executor.environment().is_client() && !self.runs_client_traits() {
+        if !self.kernel().effect_executor.environment().is_client() && !self.kernel().runs_client_traits() {
             return Vec::new();
         }
-        self.flush_row_writes();
+        self.kernel().flush_row_writes();
         let _steps = self.enter_unit_steps("repaint", "rerender_stale", "");
         let mine = |held_under: &str| self.session_instance_id(Some(held_under)).flatten();
         let Some(session_key) = self.session_key() else { return Vec::new() };
-        let rows_written = self.renders.take_rows_written(&session_key, mine);
+        let rows_written = self.kernel().renders.take_rows_written(&session_key, mine);
         let user = self.session_user().ok();
         // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
         let locale = self.session_locale().map(|code| Value::string(&*code));
-        let registered = self.program();
+        let registered = self.kernel().program();
         let steps = self.steps();
         let islands = self.islands();
         let entity_type_of = |trait_name: &str| {
-            registered.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.clone()).unwrap_or_else(|| trait_name.to_string())
+            self.kernel().linked_entity_of(trait_name).unwrap_or_else(|| trait_name.to_string())
         };
-        let stale = self.renders.stale(
+        let stale = self.kernel().renders.stale(
             Some(&steps),
             islands.as_ref(),
             &session_key,
@@ -142,8 +142,8 @@ impl crate::kernel::Turn<'_> {
             },
             |trait_name, entity_id| {
                 let entity_type = entity_type_of(trait_name);
-                let slot = self.frame_slot(trait_name, &entity_type, entity_id);
-                let own = self.shared_intrinsic_fields(&entity_type).map(|_| self.own_frame_slot(trait_name, entity_id));
+                let slot = self.kernel().frame_slot(trait_name, &entity_type, entity_id);
+                let own = self.kernel().shared_intrinsic_fields(&entity_type).map(|_| self.kernel().own_frame_slot(trait_name, entity_id));
                 let now = {
                     let (frame, own) = self.with_frames(|frames| {
                         (frames.version_at(&slot.0, &slot.1), own.as_ref().and_then(|own| frames.version_at(&own.0, &own.1)))
@@ -151,11 +151,11 @@ impl crate::kernel::Turn<'_> {
                     Seen {
                         frame,
                         own,
-                        epoch: self.records.frame_epoch(),
+                        epoch: self.kernel().records.frame_epoch(),
                         row: self.instance_row_at(&slot, &entity_type, entity_id),
                     }
                 };
-                let moved = self.records.note_repaint_seen(&session_key, trait_name, entity_id, now);
+                let moved = self.kernel().records.note_repaint_seen(&session_key, trait_name, entity_id, now);
                 (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
                     .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
             },

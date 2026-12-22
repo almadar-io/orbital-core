@@ -10,7 +10,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::Schedule;
-use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
+use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch, ViewerReply};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -32,6 +32,18 @@ fn until(what: &str, ready: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "never reached: {what}");
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn joined<T>(what: &str, handle: std::thread::JoinHandle<T>) -> T {
+    until(what, || handle.is_finished());
+    handle.join().unwrap()
+}
+
+/// A posted dispatch's reply, waited for on a thread of its own so a reply that never lands fails the test.
+fn replied(reply: ViewerReply) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(reply.wait().map(|_| ()).map_err(|error| error.to_string())));
+    rx.recv_timeout(Duration::from_secs(30)).expect("the posted dispatch was never answered")
 }
 
 /// A viewer's `View` waits on a keyed `os/wait`; its answer `WAITED` sends `WORK` to the keyed row `Line` and `BUMP` to the
@@ -108,7 +120,7 @@ fn program() -> OrbitalSchema {
 struct Host {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     ran: Arc<Mutex<Vec<(String, Result<Vec<Step>, String>)>>>,
     routed: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
@@ -129,9 +141,9 @@ fn host(serves: bool) -> Host {
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
     let boomed = Arc::new(AtomicBool::new(false));
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let (asked, boomed) = (Arc::clone(&asked), Arc::clone(&boomed));
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -171,11 +183,12 @@ fn ask(host: &Host, session: Option<&str>, trait_name: &str, event: &str, body: 
         if session.is_some() {
             let (trait_name, event) = (trait_name.to_string(), event.to_string());
             let start: DispatchStart = Box::new(move |t| t.start_dispatch(&trait_name, None, &event, payload(body), None, None));
-            turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
+            let reply = turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, start), PostTo::Viewer);
+            replied(reply).expect("the asking dispatch ran to its end");
         } else {
             let scope = host.sink.begin_dispatch();
             let inner = Arc::clone(&host.answer);
-            let answer = |request: &IoRequest| scope.answer(&|r| inner(&orbital_core_runtime::kernel::Answering::outside(), r), request);
+            let answer = |request: &IoRequest| scope.answer(&|r| inner.answer(&orbital_core_runtime::kernel::Answering::outside(), r), request);
             let started = turn.start_dispatch(trait_name, None, event, payload(body), None, None).expect("the asking dispatch started");
             drive_blocking(&host.kernel, started, &answer).expect("the asking dispatch ran to its end");
         }
@@ -188,7 +201,7 @@ fn ask(host: &Host, session: Option<&str>, trait_name: &str, event: &str, body: 
 fn answer_and_wait(host: &Host, (key, site): (String, CallSite)) -> (String, Result<Vec<Step>, String>) {
     let before = host.ran.lock().unwrap().len();
     let sink = Arc::clone(&host.sink);
-    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+    joined("the completion call returned", std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))));
     until("the answer ran and every owner is idle", || host.ran.lock().unwrap().len() > before && !host.kernel.owner_work_in_flight());
     host.ran.lock().unwrap()[before].clone()
 }
@@ -333,6 +346,8 @@ fn control_a_success_route_that_runs_leaves_the_askers_failure_route_unheard() {
     assert_eq!(event, "WAITD");
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(state_of(&served.kernel, "s1", "View"), "idle");
+    let routed: Vec<String> = served.routed.lock().unwrap().iter().map(|(event, _)| event.clone()).collect();
+    assert_eq!(routed, vec!["WAITD".to_string()], "a route beside the success route was run");
 }
 
 // The viewer's session is ended while its answer waits on a call: the end waits for the answer, which runs whole, then
@@ -367,25 +382,27 @@ fn a_session_ended_while_its_answer_waits_on_a_call_ends_after_the_answer() {
         std::thread::spawn(move || {
             let turn = kernel.host_turn(Some(&neighbour));
             let start: DispatchStart = Box::new(|t| t.start_dispatch("View", None, "READ", Value::Null, None, None));
-            turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().map(|_| ()).map_err(|error| error.to_string())
+            replied(turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer))
         })
     };
     until("a host thread's step on the session kernel ran while the answer waits", || entered.is_finished());
-    entered.join().unwrap().expect("the neighbour's step ran");
+    joined("entered ended", entered).expect("the neighbour's step ran");
     let freeing = {
         let kernel = Arc::clone(&served.kernel);
         std::thread::spawn(move || kernel.free_session("s1"))
     };
     until("ending the session returned at once", || freeing.is_finished());
     assert!(served.ran.lock().unwrap().is_empty(), "the answer ended before its call was answered");
+    assert_eq!(table(&served.kernel, "sessionsWaitingOnCalls"), 1, "the session's end took the turn of the answer still waiting");
     schedule.run_free();
-    answering.join().unwrap();
-    freeing.join().unwrap();
+    joined("answering ended", answering);
+    joined("freeing ended", freeing);
     until("the answer ran and the session's end ran after it", || !served.ran.lock().unwrap().is_empty() && !served.kernel.owner_work_in_flight());
     let ran = served.ran.lock().unwrap()[0].clone();
     assert_eq!(ran.0, "WAITED");
     assert!(ran.1.is_ok(), "the answer did not run whole: {ran:?}");
     assert!(served.kernel.session_ended("s1"));
+    assert_eq!(field(&served.kernel, None, "Line", Some("k1"), "sum"), json!(6), "the answer's call to the row did not run");
     assert_eq!(field(&served.kernel, None, "Counter", None, "count"), json!(1), "the call reached the singleton once");
     until("nothing is kept", || at_baseline(&served.kernel));
 }

@@ -84,7 +84,7 @@ impl crate::kernel::Turn<'_> {
                 };
                 if run.len() >= 2 {
                     let mirrored = entity_data.apply(ctx);
-                    let results = self.effect_executor.execute_persist_run(&run, &mirrored);
+                    let results = self.kernel().effect_executor.execute_persist_run(&run, &mirrored);
                     run_results
                         .extend(results.into_iter().enumerate().map(|(k, r)| (index + k, r)));
                 }
@@ -115,18 +115,16 @@ impl crate::kernel::Turn<'_> {
                 };
                 effect_results.push(result);
                 effect_results.extend(completion.map(EffectResult::as_completion));
-            } else {
-                if let Err(fault) = self.exec_effect_expr(
-                    effect_expr,
-                    ctx,
-                    &evaluator,
-                    &mut effect_results,
-                    &mut entity_data,
-                    keep_runs.then_some(&mut nested),
-                ) {
-                    *self.scratch().render_scopes.write() = outer_scopes;
-                    return Err(fault.into());
-                }
+            } else if let Err(fault) = self.exec_effect_expr(
+                effect_expr,
+                ctx,
+                &evaluator,
+                &mut effect_results,
+                &mut entity_data,
+                keep_runs.then_some(&mut nested),
+            ) {
+                *self.scratch().render_scopes.write() = outer_scopes;
+                return Err(fault.into());
             }
             let ran = &effect_results[before..];
             if keep_runs {
@@ -142,7 +140,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
 
-        if let (Some(trait_name), Some(collector)) = (trait_name, self.server_leg_collector()) {
+        if let (Some(trait_name), Some(collector)) = (trait_name, self.kernel().server_leg_collector()) {
             if effect_results.iter().any(EffectResult::is_delegated) {
                 collector.attribute(trait_name);
             }
@@ -328,7 +326,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The credential operands every call form in `list` and its nested lists names, walked once per call list the program holds.
     fn credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
-        self.program_memo.credential_operands_of(list, || self.walk_credential_operands(list))
+        self.kernel().program_memo.credential_operands_of(list, || self.walk_credential_operands(list))
     }
 
     fn walk_credential_operands(&self, list: &orbital_core_base::value::Shared<Vec<SExpression>>) -> Vec<SExpression> {
@@ -357,7 +355,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     fn step_is_seed_writer(&self) -> bool {
-        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.is_seed_writer(trait_name))
+        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.kernel().is_seed_writer(trait_name))
     }
 
     /// The owner the running step's trait states by its `stepOwner` knob (EXEC-OWNER-1); a tick's step states none.
@@ -365,12 +363,12 @@ impl crate::kernel::Turn<'_> {
         if self.step_is_tick() {
             return None;
         }
-        let program = self.program();
+        let program = self.kernel().program();
         self.scratch().step_site.read().as_ref().and_then(|(trait_name, _)| program.trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner()))
     }
 
     fn step_is_endpoint(&self) -> bool {
-        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.endpoint_step(trait_name))
+        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.kernel().endpoint_step(trait_name))
     }
 
     /// Whether the running step's trait runs in the client (`[client]`): the step the read gate refuses an `@read server` entity (`entity_access::read_gate`).
@@ -380,7 +378,7 @@ impl crate::kernel::Turn<'_> {
         let Some((trait_name, _)) = &*site else {
             return false;
         };
-        self.trait_dispatch_mode(trait_name) == Some(DispatchMode::HybridClientOnly)
+        self.kernel().trait_dispatch_mode(trait_name) == Some(DispatchMode::HybridClientOnly)
     }
 
     /// A fetch that carries `entityName:` becomes a fetch of the entity the expression names at this step; the name must
@@ -401,7 +399,7 @@ impl crate::kernel::Turn<'_> {
                 return Err((effect, message));
             }
         };
-        if !self.program().entity_definitions.contains_key(&resolved) {
+        if !self.kernel().program().entity_definitions.contains_key(&resolved) {
             let message = format!("fetch `entityName` names `{resolved}`, which is not a declared entity");
             return Err((effect, message));
         }
@@ -418,7 +416,7 @@ impl crate::kernel::Turn<'_> {
         let SExpression::Array(list) = expr else {
             return Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new));
         };
-        self.program_memo.try_effect_of(list, || Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new)))
+        self.kernel().program_memo.try_effect_of(list, || Ok(orbital_core_base::effect_types::parse_effect(expr)?.map(Arc::new)))
     }
 
     /// Execute a single leaf effect (`set`/`render-ui`/`emit`/`fetch`/…) via the
@@ -459,10 +457,17 @@ impl crate::kernel::Turn<'_> {
                 let failed = EffectResult::failed(effect.clone(), &message);
                 match effect {
                     Effect::Fetch { emit: Some(routes), key, .. } if !routes.is_empty() => {
-                        let key = key.as_ref().and_then(|k| resolve_call_key(k, ctx).ok());
-                        let failed = failed.with_declared_routes(routes);
-                        let completion = fetch_completion_emit(routes, &failed, key.as_ref().and_then(Value::as_str));
-                        push_with_completion(effect_results, failed, completion);
+                        match key.as_ref().map(|k| resolve_call_key(k, ctx)).transpose() {
+                            Ok(key) => {
+                                let failed = failed.with_declared_routes(routes);
+                                let completion = fetch_completion_emit(routes, &failed, key.as_ref().and_then(Value::as_str));
+                                push_with_completion(effect_results, failed, completion);
+                            }
+                            Err(fault) => {
+                                tracing::error!(site = %self.effect_site(), effect = "fetch", error = %fault, "kernel: effect arguments failed to evaluate");
+                                push_eval_failure(effect, fault, ctx, effect_results);
+                            }
+                        }
                     }
                     _ => effect_results.push(failed),
                 }
@@ -474,7 +479,7 @@ impl crate::kernel::Turn<'_> {
             Effect::Set { path, value } => {
                 let source = effect_expr.arguments().and_then(|args| args.get(1));
                 let Some(evaluated_value) =
-                    set_value(&effect, path, value, source, ctx, evaluator, effect_results, || self.effect_site())
+                    set_value(SetValue { effect, path, value, source, ctx, evaluator }, effect_results, || self.effect_site())
                 else {
                     return Ok(());
                 };
@@ -497,7 +502,7 @@ impl crate::kernel::Turn<'_> {
                 if evaluated_value.is_null() {
                     if let Some(refusal) = self.null_refused_by(field_name) {
                         tracing::error!(site = %self.effect_site(), path = %path, error = %refusal, "kernel: set refused");
-                        self.refusals.note(crate::kernel::refusals::RefusalKind::NullField);
+                        self.kernel().refusals.note(crate::kernel::refusals::RefusalKind::NullField);
                         effect_results.push(EffectResult::failed(effect.clone(), &refusal));
                         return Ok(());
                     }
@@ -517,12 +522,12 @@ impl crate::kernel::Turn<'_> {
                     Ok(key) => key,
                     Err(fault) => {
                         tracing::error!(site = %self.effect_site(), effect = "fetch", error = %fault, "kernel: effect arguments failed to evaluate");
-                        effect_results.push(EffectResult::failed(effect.clone(), &OrbitalError::Eval(fault).to_string()));
+                        push_eval_failure(effect, fault, ctx, effect_results);
                         return Ok(());
                     }
                 };
                 let result = self
-                    .effect_executor
+                    .kernel().effect_executor
                     .execute(&effect, ctx)
                     .with_declared_routes(routes);
                 let completion = fetch_completion_emit(routes, &result, key.as_ref().and_then(Value::as_str));
@@ -535,7 +540,7 @@ impl crate::kernel::Turn<'_> {
                 emit: Some(routes), ..
             } if !routes.is_empty() => {
                 let result = self
-                    .effect_executor
+                    .kernel().effect_executor
                     .execute(&effect, ctx)
                     .with_declared_routes(routes);
                 let completion = persist_completion_emit(routes, &effect, &result, ctx);
@@ -547,7 +552,7 @@ impl crate::kernel::Turn<'_> {
             // A browser kernel's `kv/` store is its host's (IndexedDB), asked as a host-ask once the asking orbital's
             // grant covers it; a server kernel's is the native kv answerer, which checks the same grant.
             Effect::Os { op: kv_op @ (orbital_core_base::os::OsOp::KvGet | orbital_core_base::os::OsOp::KvPut | orbital_core_base::os::OsOp::KvDelete | orbital_core_base::os::OsOp::KvScan | orbital_core_base::os::OsOp::KvBatch), emit, .. }
-                if self.effect_executor.environment().is_client() =>
+                if self.kernel().effect_executor.environment().is_client() =>
             {
                 use orbital_core_base::os_grants::{KvMode, OsRequirement};
                 if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
@@ -557,7 +562,7 @@ impl crate::kernel::Turn<'_> {
                         _ => String::new(),
                     };
                     let mode = if matches!(kv_op, orbital_core_base::os::OsOp::KvGet | orbital_core_base::os::OsOp::KvScan) { KvMode::Read } else { KvMode::Write };
-                    if self.os_grants_of(orbital.as_deref()).allows(&OsRequirement::Kv { store: store.clone(), mode }) {
+                    if self.kernel().os_grants_of(orbital.as_deref()).allows(&OsRequirement::Kv { store: store.clone(), mode }) {
                         effect_results.push(EffectResult::host_asked(resolved));
                     } else {
                         let denied = format!("no kv grant covers {} on store {store:?}", mode.name());
@@ -567,7 +572,7 @@ impl crate::kernel::Turn<'_> {
             }
             // A browser kernel's fetch is its host's, asked as a host-ask as `kv/` is, once the kernel's own egress policy
             // admits the url. The host answers a host ask once, so a streamed fetch (read with `os/recv`) is refused here.
-            Effect::Os { op: orbital_core_base::os::OsOp::Fetch, emit, .. } if self.effect_executor.environment().is_client() => {
+            Effect::Os { op: orbital_core_base::os::OsOp::Fetch, emit, .. } if self.kernel().effect_executor.environment().is_client() => {
                 if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
                     let (orbital, _) = self.caller_position();
                     let args = match &resolved {
@@ -578,7 +583,7 @@ impl crate::kernel::Turn<'_> {
                     let refusal = if streamed {
                         Some("os/fetch: a browser kernel's host answers a fetch once, so a streamed fetch read with os/recv is not available here".to_string())
                     } else {
-                        self.fetch_refusal(orbital_core_base::os::OsOp::Fetch, &args, orbital.as_deref())
+                        self.kernel().fetch_refusal(orbital_core_base::os::OsOp::Fetch, &args, orbital.as_deref())
                             .map(|error| error.message)
                     };
                     match refusal {
@@ -618,10 +623,10 @@ impl crate::kernel::Turn<'_> {
                 ctx,
                 effect_results,
                 CallShape::HOST,
-                |e, _| self.run_access_check(e, ctx),
+                |e, _| self.kernel().run_access_check(e, ctx),
             ),
             // A browser kernel's page is its host's: the facts are asked as a host-ask once the kernel has checked their names.
-            Effect::BrowserPageFacts { emit, .. } if self.effect_executor.environment().is_client() => {
+            Effect::BrowserPageFacts { emit, .. } if self.kernel().effect_executor.environment().is_client() => {
                 if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
                     let checked = match &resolved {
                         Effect::BrowserPageFacts { fields, .. } => super::effect_bindings::page_fact_fields(fields).map(|_| ()),
@@ -655,9 +660,7 @@ impl crate::kernel::Turn<'_> {
             {
                 self.exec_agent_port(&effect, emit, ctx, effect_results)
             }
-            Effect::Custom { name, args, emit, .. }
-                if name == "program/tick" && super::guests::guest_option(name, args).is_some() =>
-            {
+            Effect::Custom { name, emit, .. } if name == "program/tick" => {
                 self.exec_agent_port(&effect, emit, ctx, effect_results)
             }
             Effect::Custom {
@@ -687,7 +690,7 @@ impl crate::kernel::Turn<'_> {
             // An emit resolves now, against this leaf's scope (`let` locals, earlier sets), as JS does at emit time.
             Effect::CancelCall { .. } | Effect::Emit { .. } | Effect::Log { .. } => {
                 if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
-                    let result = self.effect_executor.execute(&resolved, ctx);
+                    let result = self.kernel().effect_executor.execute(&resolved, ctx);
                     if let (Effect::CancelCall { key }, EffectOutcome::Executed) = (&resolved, &result.outcome) {
                         let keys: Vec<&str> = match key {
                             Value::Array(named) => named.as_boxed().unwrap_or(&[]).iter().filter_map(|k| k.as_str()).collect(),
@@ -704,14 +707,14 @@ impl crate::kernel::Turn<'_> {
                 if let Some(scope) = ctx.local_scope() {
                     self.scratch().render_scopes.write().push((effect_results.len(), scope));
                 }
-                effect_results.push(self.effect_executor.execute(&effect, ctx));
+                effect_results.push(self.kernel().effect_executor.execute(&effect, ctx));
             }
             Effect::Navigate { .. } | Effect::Despawn { .. } => {
                 if let Some(resolved) = resolved_or_failed(&effect, ctx, effect_results, || self.effect_site()) {
-                    effect_results.push(self.effect_executor.execute(&resolved, ctx));
+                    effect_results.push(self.kernel().effect_executor.execute(&resolved, ctx));
                 }
             }
-            _ => effect_results.push(self.effect_executor.execute(&effect, ctx)),
+            _ => effect_results.push(self.kernel().effect_executor.execute(&effect, ctx)),
         }
         Ok(())
     }
@@ -732,11 +735,11 @@ impl crate::kernel::Turn<'_> {
         };
         let key = resolved.call_key().map(str::to_string);
         let delegated = shape.client_executes
-            && self.effect_executor.environment().is_client()
-            && !(shape.runs_any_host_op_here && orbital_core_base::runs_on::runs_on_known(resolved.operator(), &self.program().operator_sites).unwrap_or(orbital_core_base::runs_on::RunsOn::Any) == orbital_core_base::runs_on::RunsOn::Any);
+            && self.kernel().effect_executor.environment().is_client()
+            && !(shape.runs_any_host_op_here && orbital_core_base::runs_on::runs_on_known(resolved.operator(), &self.kernel().program().operator_sites).unwrap_or(orbital_core_base::runs_on::RunsOn::Any) == orbital_core_base::runs_on::RunsOn::Any);
         let (mut result, verdict) =
             if delegated {
-                (self.effect_executor.execute(&resolved, ctx), None)
+                (self.kernel().effect_executor.execute(&resolved, ctx), None)
             } else {
                 let io = self.step_io();
                 if shape.at_call_site {
@@ -790,7 +793,7 @@ impl crate::kernel::Turn<'_> {
         } else {
             let io = self.step_io();
             io.set_call_site(self.call_site_of(emit.as_ref()));
-            let result = self.effect_executor.execute(&resolved, ctx);
+            let result = self.kernel().effect_executor.execute(&resolved, ctx);
             let verdict = io.take_call_verdict();
             io.set_call_site(None);
             (result, verdict)
@@ -822,10 +825,14 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         let key = match effect {
-            Effect::Custom { key: Some(key), .. } => ctx
-                .resolve_data_checked(key)
-                .ok()
-                .and_then(|k| k.as_str().map(str::to_string)),
+            Effect::Custom { key: Some(key), .. } => match resolve_call_key(key, ctx) {
+                Ok(key) => key.as_str().map(str::to_string),
+                Err(fault) => {
+                    tracing::error!(site = %self.effect_site(), effect = %effect.operator(), error = %fault, "kernel: effect arguments failed to evaluate");
+                    push_eval_failure(effect, fault, ctx, effect_results);
+                    return;
+                }
+            },
             _ => None,
         };
         let io = self.step_io();
@@ -835,8 +842,8 @@ impl crate::kernel::Turn<'_> {
                 || orbital_core_base::runs_on::is_loaded_reflection(name, args)
                 || orbital_core_base::runs_on::is_owners_reflection(name, args)
                 || orbital_core_base::runs_on::is_local_guest(name, args));
-        let mut result = if self.effect_executor.environment().is_client() && !kernel_answers {
-            self.effect_executor.execute(effect, ctx)
+        let mut result = if self.kernel().effect_executor.environment().is_client() && !kernel_answers {
+            self.kernel().effect_executor.execute(effect, ctx)
         } else {
             self.run_agent_port(effect, ctx)
         };
@@ -859,7 +866,7 @@ impl crate::kernel::Turn<'_> {
     fn execute_gated(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
         match self.leaving_url_refusal(effect) {
             Some(refused) => refused,
-            None => self.effect_executor.execute(effect, ctx),
+            None => self.kernel().effect_executor.execute(effect, ctx),
         }
     }
 
@@ -870,7 +877,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let (orbital, _) = self.caller_position();
-        let refusal = self.egress_refusal(name, args.first(), orbital.as_deref())?;
+        let refusal = self.kernel().egress_refusal(name, args.first(), orbital.as_deref())?;
         let failure = crate::agent_ports::guest_failure(refusal.kind, refusal.message);
         let mut refused = EffectResult::failed(effect.clone(), &failure.message);
         refused.return_value = Some(Value::array(failure.errors));
@@ -915,18 +922,18 @@ impl crate::kernel::Turn<'_> {
     /// (EXEC-DIST-14), judged as the browser judges them, so the host leaves both to it.
     fn browser_answered(&self, effect: &Effect) -> Option<EffectResult> {
         let Effect::Custom { name, args, .. } = effect else { return None };
-        if self.effect_executor.environment().is_client() {
+        if self.kernel().effect_executor.environment().is_client() {
             return None;
         }
         let reflection = orbital_core_base::runs_on::is_local_mounted_reflection(name, args)
             || orbital_core_base::runs_on::is_loaded_reflection(name, args);
         let browser_trace = orbital_core_base::runs_on::is_trace_subscription(name, args)
-            && matches!(self.effect_executor.trace_site(args), Ok(orbital_core_base::runs_on::RunsOn::Client));
+            && matches!(self.kernel().effect_executor.trace_site(args), Ok(orbital_core_base::runs_on::RunsOn::Client));
         if !reflection && !browser_trace {
             return None;
         }
         let (stepping, _) = self.scratch().step_site.read().clone()?;
-        if !self.browser_run_traits().contains(&stepping) {
+        if !self.kernel().browser_run_traits().contains(&stepping) {
             return None;
         }
         Some(EffectResult::noop(
@@ -937,7 +944,7 @@ impl crate::kernel::Turn<'_> {
 
     /// Stamp each field-bearing node of a `render-ui` with its entity's field meta.
     pub(super) fn stamp_render_fields(&self, trait_name: &str, results: &mut [EffectResult]) {
-        let registered = self.program();
+        let registered = self.kernel().program();
         let linked = registered
             .trait_definitions
             .get(trait_name)
@@ -946,24 +953,34 @@ impl crate::kernel::Turn<'_> {
         let defs = &registered.entity_definitions;
         // A form whose fields a knob names reaches here as bare names the compiler's resolve-time stamp never saw.
         // Built on the first render of the step: a step that renders nothing reads no field meta.
-        let mut stamps: Option<Option<Arc<orbital_core_base::language::field_stamp::EntityFieldStamps>>> = None;
+        let mut stamps = None;
         for result in results {
             if let Effect::RenderUi { content, .. } = &mut result.effect {
                 let stamps = stamps.get_or_insert_with(|| {
                     if let Some(kept) = registered.field_stamps.read().get(&linked) {
-                        return kept.clone();
+                        return Ok(kept.clone());
                     }
                     let built = defs
                         .get(&linked)
-                        .and_then(|entity| orbital_core_base::language::field_stamp::EntityFieldStamps::of(entity).ok())
+                        .map(|entity| orbital_core_base::language::field_stamp::EntityFieldStamps::of(entity))
+                        .transpose()?
                         .map(Arc::new);
                     registered.field_stamps.write().insert(linked.clone(), built.clone());
-                    built
+                    Ok::<_, orbital_core_base::language::field_stamp::FieldStampError>(built)
                 });
-                if let Some(stamps) = stamps {
-                    stamps.stamp_tree(content);
+                match stamps {
+                    Ok(stamps) => {
+                        if let Some(stamps) = stamps {
+                            stamps.stamp_tree(content);
+                        }
+                        orbital_core_base::language::pattern_props::strip_null_optional_props(content);
+                    }
+                    Err(error) => {
+                        tracing::error!(site = %self.effect_site(), effect = "render-ui", error = %error, "kernel: field meta could not be read");
+                        let message = error.to_string();
+                        *result = EffectResult::failed(result.effect.clone(), &message);
+                    }
                 }
-                orbital_core_base::language::pattern_props::strip_null_optional_props(content);
             }
         }
     }
@@ -977,7 +994,7 @@ impl crate::kernel::Turn<'_> {
             .read()
             .clone()
             .unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
-        let orbital = self.emit_source(&trait_name).orbital;
+        let orbital = self.kernel().emit_source(&trait_name).orbital;
         let routes = emit.map_or_else(CallRoutes::default, |e| CallRoutes {
             success: e.success.clone(),
             failure: e.failure.clone(),
@@ -1124,8 +1141,8 @@ impl crate::kernel::Turn<'_> {
     /// EXEC-STEP-3: validate refuses every unguarded write that can carry one, so a validated program never reaches it.
     fn null_refused_by(&self, field: &str) -> Option<String> {
         let (trait_name, _) = self.scratch().step_site.read().clone()?;
-        let entity = self.linked_entity_of(&trait_name).unwrap_or(trait_name);
-        let definitions = self.program().entity_definitions.clone();
+        let entity = self.kernel().linked_entity_of(&trait_name).unwrap_or(trait_name);
+        let definitions = self.kernel().program().entity_definitions.clone();
         let declared = definitions
             .get(&entity)?
             .fields
@@ -1136,7 +1153,7 @@ impl crate::kernel::Turn<'_> {
 
     pub(super) fn effect_site(&self) -> EffectSite {
         let trait_name = self.scratch().step_site.read().clone().map(|(t, _)| t);
-        let orbital = trait_name.as_deref().and_then(|t| self.emit_source(t).orbital);
+        let orbital = trait_name.as_deref().and_then(|t| self.kernel().emit_source(t).orbital);
         EffectSite { trait_name, orbital }
     }
 }
@@ -1162,19 +1179,20 @@ fn condition_holds(
     }
 }
 
+/// The `set` effect being stored and what evaluates it.
+struct SetValue<'a> {
+    effect: &'a Effect,
+    path: &'a str,
+    value: &'a Value,
+    source: Option<&'a SExpression>,
+    ctx: &'a BindingContext,
+    evaluator: &'a Evaluator,
+}
+
 /// The value a `set` stores: a list or map literal is evaluated, a whole binding resolves (to null when it resolves to
 /// nothing; its text is never stored), and a value that fails to evaluate fails the effect.
-#[allow(clippy::too_many_arguments)]
-fn set_value(
-    effect: &Effect,
-    path: &str,
-    value: &Value,
-    source: Option<&SExpression>,
-    ctx: &BindingContext,
-    evaluator: &Evaluator,
-    effect_results: &mut Vec<EffectResult>,
-    site: impl FnOnce() -> EffectSite,
-) -> Option<Value> {
+fn set_value(set: SetValue<'_>, effect_results: &mut Vec<EffectResult>, site: impl FnOnce() -> EffectSite) -> Option<Value> {
+    let SetValue { effect, path, value, source, ctx, evaluator } = set;
     if value.as_list().is_some() || value.as_object().is_some() {
         // The effect's own expression when the caller has it: turning the parsed value back into an expression cost
         // a layout event more than evaluating it.
@@ -1201,6 +1219,37 @@ fn set_value(
     } else {
         Some(value.clone())
     }
+}
+
+/// An effect whose own operands do not evaluate fails as any failed effect does: its declared failure route fires.
+pub(super) fn push_eval_failure(effect: &Effect, fault: EvalError, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
+    let failed = EffectResult::failed(effect.clone(), &OrbitalError::Eval(fault).to_string());
+    let completion = effect.emit_routes().and_then(|routes| {
+        let declared = match effect {
+            Effect::Fetch { key, .. }
+            | Effect::CallService { key, .. }
+            | Effect::RandomBytes { key, .. }
+            | Effect::Os { key, .. }
+            | Effect::BrowserPageFacts { key, .. }
+            | Effect::BrowserPrompt { key, .. }
+            | Effect::BrowserEmbed { key, .. }
+            | Effect::BrowserTab { key, .. }
+            | Effect::Custom { key, .. } => key.as_ref(),
+            _ => None,
+        };
+        // A key that does not resolve to text has nothing to echo; the failure above still reaches the route.
+        let key = declared.and_then(|key| match resolve_call_key(key, ctx) {
+            Ok(text) => text.as_str().map(str::to_string),
+            Err(_) => None,
+        });
+        match effect {
+            Effect::Fetch { .. } => fetch_completion_emit(routes, &failed, key.as_deref()),
+            Effect::Persist { .. } | Effect::PersistBatch { .. } => persist_completion_emit(routes, effect, &failed, ctx),
+            Effect::Custom { .. } => substrate_completion_emit(routes, &failed, key.as_deref()),
+            _ => keyed_call_completion_emit(routes, &failed, None, key.as_deref()),
+        }
+    });
+    push_with_completion(effect_results, failed, completion);
 }
 
 pub(super) fn push_with_completion(
@@ -1365,4 +1414,137 @@ fn write_nested(parent: Value, path: &str, value: Value) -> Result<Value, String
     };
     fields.insert(orbital_core_base::value::Shared::new(head.to_string()), next);
     Ok(Value::object(fields))
+}
+
+#[cfg(test)]
+mod call_key_fault_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn run(effect: serde_json::Value) -> Vec<EffectResult> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let turn = kernel.program_turn();
+        let effects: [SExpression; 1] = [orbital_core_base::json_value::from_json_value(&effect).expect("an effect")];
+        let (results, _, _, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, false).expect("runs");
+        results
+    }
+
+    fn names_the_key(results: &[EffectResult]) -> bool {
+        results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("call key must evaluate to a non-empty string")))
+    }
+
+    fn emits(results: &[EffectResult], name: &str) -> bool {
+        results.iter().any(|r| matches!(&r.effect, Effect::Emit { event, .. } if event.as_str() == name))
+    }
+
+    #[test]
+    fn a_fetch_refused_for_its_key_fires_its_declared_failure_route() {
+        let results = run(serde_json::json!(["fetch", "Task", { "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(names_the_key(&results) && results.len() == 2 && emits(&results, "BAD"), "{results:?}");
+    }
+
+    #[test]
+    fn control_a_fetch_with_a_text_key_is_not_refused_for_it() {
+        let results = run(serde_json::json!(["fetch", "Task", { "key": "k", "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(!names_the_key(&results) && results.len() == 2, "{results:?}");
+    }
+
+    #[test]
+    fn a_substrate_call_whose_key_is_not_text_fails_and_is_not_run_unkeyed() {
+        let results = run(serde_json::json!(["program/inputs", {}, { "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(names_the_key(&results) && emits(&results, "BAD") && !emits(&results, "OK"), "{results:?}");
+    }
+
+    #[test]
+    fn control_a_substrate_call_with_a_text_key_is_run() {
+        let results = run(serde_json::json!(["program/inputs", {}, { "key": "inputs", "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(results.len() == 2 && results[0].is_executed() && emits(&results, "OK"), "{results:?}");
+        assert!(results[0].return_value.as_ref().is_some_and(|answer| answer.get_path("inputs").is_some()), "{results:?}");
+    }
+
+    #[test]
+    fn a_custom_call_whose_key_is_not_text_fails_and_is_not_run_unkeyed() {
+        let results = run(serde_json::json!(["audio/schedule", [], { "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(names_the_key(&results) && emits(&results, "BAD") && !emits(&results, "OK"), "{results:?}");
+    }
+
+    #[test]
+    fn control_a_custom_call_with_a_text_key_is_run() {
+        let results = run(serde_json::json!(["audio/schedule", [], { "key": "k", "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(results.len() == 2 && results[0].is_failed() && emits(&results, "BAD"), "{results:?}");
+        assert!(results[0].error.as_deref().is_some_and(|e| e.contains("audio/schedule")), "the operator never ran: {results:?}");
+    }
+
+    fn failure_error<'a>(results: &'a [EffectResult], name: &str) -> Option<&'a Value> {
+        results.iter().find_map(|r| match &r.effect {
+            Effect::Emit { event, payload } if event.as_str() == name => Some(payload),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn an_argument_fault_fires_the_effects_declared_failure_route() {
+        for effect in [
+            serde_json::json!(["random-bytes", ["+", "a", 1], { "emit": { "success": "OK", "failure": "BAD" } }]),
+            serde_json::json!(["audio/schedule", [["+", "a", 1]], { "emit": { "success": "OK", "failure": "BAD" } }]),
+        ] {
+            let results = run(effect);
+            assert!(results.len() == 2 && results[0].is_failed() && !emits(&results, "OK"), "{results:?}");
+            let error = failure_error(&results, "BAD").and_then(|payload| payload.get_path("error"));
+            assert_eq!(error.map(|e| e.to_string_value()), results[0].error, "{results:?}");
+        }
+    }
+
+    #[test]
+    fn control_the_same_effect_with_a_good_argument_fires_no_failure_route() {
+        let results = run(serde_json::json!(["random-bytes", 8, { "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(results.len() == 2 && results[0].is_executed() && emits(&results, "OK") && !emits(&results, "BAD"), "{results:?}");
+    }
+
+    fn reported(effect: &Effect, ctx: &BindingContext) -> (serde_json::Value, bool) {
+        let result = resolve_effect_result(EffectResult::executed(effect.clone()), ctx);
+        (serde_json::to_value(&result.effect).expect("serializes"), result.is_failed())
+    }
+
+    fn data(value: serde_json::Value) -> Value {
+        orbital_core_base::json_value::from_json_value(&value).expect("a value")
+    }
+
+    #[test]
+    fn a_credential_connect_requests_data_is_not_evaluated_a_second_time() {
+        let effect = Effect::CredentialConnect {
+            request: data(serde_json::json!({ "scopes": ["+", 1, 2], "code": "@entity.x" })),
+            emit: None,
+        };
+        let sent = serde_json::to_value(&effect).expect("serializes");
+        assert_eq!(reported(&effect, &BindingContext::new()), (sent, false));
+    }
+
+    #[test]
+    fn browser_embed_texts_are_not_evaluated_a_second_time() {
+        let effect = Effect::BrowserEmbed { texts: data(serde_json::json!(["concat", "a", "@entity.x"])), key: None, emit: None };
+        let sent = serde_json::to_value(&effect).expect("serializes");
+        assert_eq!(reported(&effect, &BindingContext::new()), (sent, false));
+    }
+
+    #[test]
+    fn control_a_render_uis_bindings_are_resolved_exactly_once() {
+        let ctx = BindingContextBuilder::new().payload(data(serde_json::json!({ "t": "@entity.x" }))).build();
+        let effect = Effect::RenderUi { slot: "main".to_string(), content: data(serde_json::json!({ "content": "@payload.t" })) };
+        let once = Effect::RenderUi { slot: "main".to_string(), content: data(serde_json::json!({ "content": "@entity.x" })) };
+        assert_eq!(reported(&effect, &ctx), (serde_json::to_value(&once).expect("serializes"), false));
+    }
+
+    #[test]
+    fn a_refused_fetch_reports_a_key_that_is_not_text() {
+        let results = run(serde_json::json!(["fetch", "Task", { "entityName": "Nope", "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(names_the_key(&results) && results.len() == 2 && emits(&results, "BAD"), "{results:?}");
+    }
+
+    #[test]
+    fn control_a_refused_fetch_with_a_text_key_reaches_its_failure_route() {
+        let results = run(serde_json::json!(["fetch", "Task", { "entityName": "Nope", "key": "k", "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(!names_the_key(&results) && results.len() == 2, "{results:?}");
+    }
 }

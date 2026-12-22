@@ -46,7 +46,7 @@ pub(crate) struct TlsSockets {
     /// The host keys of the listening streams the program opened, with the listener socket each holds: a connection such
     /// a stream delivers is a socket the program owns.
     listeners: Mutex<HashMap<String, i64>>,
-    host: RwLock<Option<Arc<dyn SessionPending>>>,
+    host: crate::kernel::handle_slot::HandleSlot<dyn SessionPending>,
 }
 
 /// Tombstoned socket ids: `open` ones the host has not confirmed closed are kept until the program closes the id;
@@ -154,9 +154,7 @@ impl TlsSockets {
 
     /// The host the kernel asks to close a raw socket when no step carries the ask.
     pub(crate) fn set_host(&self, host: Arc<dyn SessionPending>) {
-        // The replaced host's destructor runs after the guard is released.
-        let replaced = self.host.write().replace(host);
-        drop(replaced);
+        self.host.set(Some(host));
     }
 
     fn conn(&self, sock: i64) -> Option<Arc<Conn>> {
@@ -217,7 +215,7 @@ impl TlsSockets {
 
     /// Ask the host to close `sock`'s raw socket outside any step: `true` once it confirms the socket closed.
     fn close_raw(&self, sock: i64) -> bool {
-        let host = self.host.read().clone();
+        let host = self.host.get();
         match host.and_then(|host| host.close_socket(sock)) {
             Some(Ok(())) => true,
             Some(Err(error)) if error.kind == OsErrorKind::Closed => true,
@@ -296,17 +294,7 @@ impl TlsSockets {
     /// TLS or plain, is closed through `host`, the kernel that ran the close asking its host.
     pub(crate) fn end_program(&self, host: Option<Arc<dyn SessionPending>>) {
         // A hosted guest's ids are its own host's: the opener's host only stands in for a table that has none.
-        // An unused `host` may be its last reference: its destructor runs after the guard is released.
-        let unused = {
-            let mut held = self.host.write();
-            if held.is_none() {
-                *held = host;
-                None
-            } else {
-                host
-            }
-        };
-        drop(unused);
+        self.host.set_if_empty(host);
         self.end_holders(&HolderEnd::All, true);
         // An idle TLS session has no holder to end: it ends with the program too, raw socket and all.
         let idle: Vec<Arc<Conn>> = self.conns.lock().values().cloned().collect();
@@ -324,7 +312,7 @@ impl TlsSockets {
 
     /// The host this kernel closes raw sockets through.
     pub(crate) fn host_handle(&self) -> Option<Arc<dyn SessionPending>> {
-        self.host.read().clone()
+        self.host.get()
     }
 
     /// A client session ended: the host drops its keyed asks, so the parks of its ended operations go too.
@@ -1078,7 +1066,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn cancel_socket_ops(&self, keys: &[&str]) {
         let (session, scratch) = (self.naming_session(), self.scratch());
         for key in keys {
-            self.tls.cancelled(&self.io.host_key_in(session.as_deref(), &scratch, key));
+            self.kernel().tls.cancelled(&self.kernel().io.host_key_in(session.as_deref(), &scratch, key));
         }
     }
 
@@ -1092,15 +1080,15 @@ impl crate::kernel::Turn<'_> {
         orbital: Option<&str>,
     ) -> Option<Result<Value, OsError>> {
         match op {
-            OsOp::Fetch => self.fetch_refusal(op, args, orbital).map(Err),
+            OsOp::Fetch => self.kernel().fetch_refusal(op, args, orbital).map(Err),
             OsOp::TlsUpgrade => Some(self.tls_handshake(op, args, key, principal, orbital)),
             OsOp::TcpConnect if args.len() > 2 => Some(self.tls_handshake(op, args, key, principal, orbital)),
             OsOp::Send | OsOp::Recv | OsOp::Close => {
                 let sock = sock_id(args.first())?;
-                if self.step_io().in_step() || self.tls.contains(sock) {
+                if self.step_io().in_step() || self.kernel().tls.contains(sock) {
                     return Some(self.socket_call(op, args, key, principal, orbital));
                 }
-                if self.tls.tombstoned(sock, op) {
+                if self.kernel().tls.tombstoned(sock, op) {
                     return Some(Err(fail(op, OsErrorKind::Closed, "not an open socket")));
                 }
                 None
@@ -1118,7 +1106,7 @@ impl crate::kernel::Turn<'_> {
         principal: Option<&str>,
         orbital: Option<&str>,
     ) -> Result<Value, OsError> {
-        self.handshake_of(op, args, orbital)?;
+        self.kernel().handshake_of(op, args, orbital)?;
         self.socket_call(op, args, key, principal, orbital)
     }
 
@@ -1146,20 +1134,20 @@ impl crate::kernel::Turn<'_> {
             OsOp::TcpListen => {
                 if let (Ok(Value::Object(fields)), Some(key)) = (outcome, key) {
                     if let Some(sock) = sock_id(fields.get("sock")) {
-                        self.tls.note_listener(key, sock);
+                        self.kernel().tls.note_listener(key, sock);
                     }
                 }
             }
             OsOp::TcpConnect => {
                 if let Ok(Value::Object(fields)) = outcome {
                     if let Some(sock) = sock_id(fields.get("sock")) {
-                        self.tls.note_opened(sock);
+                        self.kernel().tls.note_opened(sock);
                     }
                 }
             }
             OsOp::Close => {
                 if let Some(sock) = sock_id(args.first()) {
-                    self.tls.note_closed(sock);
+                    self.kernel().tls.note_closed(sock);
                 }
             }
             _ => {}
@@ -1169,7 +1157,7 @@ impl crate::kernel::Turn<'_> {
     /// A keyed row dropped (EXEC-HTTP-7): an operation in flight its row holds on a socket closes that socket.
     pub(super) fn end_socket_holder_row(&self, trait_name: &str, row: &str) {
         let session = self.thread_session();
-        self.tls.end_holders(&HolderEnd::Row { session: session.as_deref(), trait_name, row }, false);
+        self.kernel().tls.end_holders(&HolderEnd::Row { session: session.as_deref(), trait_name, row }, false);
     }
 }
 
@@ -2514,7 +2502,7 @@ mod tests {
         }
     }
 
-    /// A host whose destructor records whether the table's host lock was free.
+    /// A host whose destructor records whether the table's host could be read while it ran.
     struct DropProbe {
         sockets: Arc<TlsSockets>,
         free: Arc<Mutex<Option<bool>>>,
@@ -2528,7 +2516,13 @@ mod tests {
 
     impl Drop for DropProbe {
         fn drop(&mut self) {
-            *self.free.lock() = Some(self.sockets.host.try_write().is_some());
+            let sockets = Arc::clone(&self.sockets);
+            let (read, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sockets.host.get();
+                let _ = read.send(());
+            });
+            *self.free.lock() = Some(done.recv_timeout(std::time::Duration::from_secs(1)).is_ok());
         }
     }
 

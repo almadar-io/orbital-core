@@ -62,9 +62,9 @@ impl<T> RunQueue<T> {
         pick(self.entries.iter().map(Queued::key)).map(|at| self.entries[at].key())
     }
 
-    /// Every entry's `(name, rank, arrival)` in the order [`pick`] takes them, none taken out.
-    pub(crate) fn rows(&self, name: impl Fn(&T) -> String) -> Vec<(String, u8, u64)> {
-        let mut rows: Vec<(String, u8, u64)> = self.entries.iter().map(|entry| (name(&entry.item), entry.rank, entry.arrival)).collect();
+    /// `(name, rank, arrival)` of every entry `name` names, in the order [`pick`] takes them, none taken out.
+    pub(crate) fn rows(&self, name: impl Fn(&T) -> Option<String>) -> Vec<(String, u8, u64)> {
+        let mut rows: Vec<(String, u8, u64)> = self.entries.iter().filter_map(|entry| Some((name(&entry.item)?, entry.rank, entry.arrival))).collect();
         rows.sort_by_key(|(_, rank, arrival)| (*rank, *arrival));
         rows
     }

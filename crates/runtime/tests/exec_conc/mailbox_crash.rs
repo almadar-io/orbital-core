@@ -41,7 +41,7 @@ fn program() -> OrbitalSchema {
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     boomed: Arc<AtomicBool>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
@@ -62,9 +62,9 @@ fn served() -> Served {
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
     let boomed = Arc::new(AtomicBool::new(false));
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let (asked, boomed) = (Arc::clone(&asked), Arc::clone(&boomed));
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -96,7 +96,7 @@ fn wait(served: &Served, trait_name: &str) -> (String, CallSite) {
     {
         let scope = served.sink.begin_dispatch();
         let answer = Arc::clone(&served.answer);
-        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         served
             .kernel
             .program_turn().start_dispatch(trait_name, None, "WAIT", Value::Null, None, None)

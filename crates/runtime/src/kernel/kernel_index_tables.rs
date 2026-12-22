@@ -173,7 +173,7 @@ impl RuntimeKernel {
                     continue;
                 }
                 for page in orbital.pages.iter().flatten().filter_map(|page| page.as_inline()) {
-                    let listed: Vec<String> = page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect();
+                    let listed = super::program_snapshot::listed_traits(page);
                     let embedded: Vec<String> = program
                         .trait_refs_from(&listed)
                         .into_iter()

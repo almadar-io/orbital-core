@@ -276,9 +276,13 @@ mod agent_ports {
     }
 
     fn play(fixture: &Json, case: &Json, host: Option<Arc<Dispatching>>) -> (String, Json) {
+        play_with(fixture, case, host, options())
+    }
+
+    fn play_with(fixture: &Json, case: &Json, host: Option<Arc<Dispatching>>, call: Json) -> (String, Json) {
         let mut effect = vec![json!(case["op"])];
         effect.extend(case["args"].as_array().unwrap().iter().cloned());
-        effect.push(options());
+        effect.push(call);
         let cache = Arc::new(InMemoryEntityCache::new());
         for row in fixture["rows"]["Note"].as_array().unwrap() {
             cache.create("Note", &as_value(row)).unwrap();
@@ -317,7 +321,14 @@ mod agent_ports {
                 asked: Mutex::new(Vec::new()),
                 scripted: fixture["scripted"].clone(),
             });
-            let (state, got) = play(&fixture, case, Some(host.clone()));
+            // A dispatch is keyed here: the call whose dispatch the host still runs. The unkeyed one is the kernel's (below).
+            let keyed_dispatch = case["op"] == "program/dispatch";
+            let call = if keyed_dispatch { keyed(json!("v1")) } else { options() };
+            let (state, mut got) = play_with(&fixture, case, Some(host.clone()), call);
+            if keyed_dispatch {
+                let echoed = got.as_object_mut().and_then(|fields| fields.remove("key"));
+                assert_eq!(echoed, Some(json!("v1")), "{name}: a keyed completion echoes its key");
+            }
             let expect = &case["expect"];
             if expect["ok"] == true {
                 assert_eq!(state, "done", "{name}");
@@ -345,16 +356,26 @@ mod agent_ports {
     }
 
     #[test]
-    fn edge_a_dispatch_with_no_host_fails_loudly_and_asks_nothing() {
+    fn every_dispatched_vector_is_run_by_the_kernel_when_unkeyed() {
+        let fixture: Json = from_json_str(VECTORS).unwrap();
+        for case in fixture["cases"].as_array().unwrap().iter().filter(|case| !case["dispatched"].is_null()) {
+            let name = case["name"].as_str().unwrap_or_default();
+            let host = Arc::new(Dispatching { asked: Mutex::new(Vec::new()), scripted: fixture["scripted"].clone() });
+            let (state, got) = play(&fixture, case, Some(host.clone()));
+            assert_eq!(state, "done", "{name}: {got}");
+            assert_eq!(got["value"], json!({ "ok": true, "emitted": [] }), "{name}: the fixture's own input ran");
+            assert!(host.asked.lock().is_empty(), "{name}: the host is never asked");
+        }
+    }
+
+    #[test]
+    fn edge_a_programs_own_dispatch_needs_no_host() {
         let fixture: Json = from_json_str(VECTORS).unwrap();
         let case =
             json!({ "op": "program/dispatch", "args": ["Desk.Chat.ADD_NOTE", { "title": "x" }] });
         let (state, got) = play(&fixture, &case, None);
-        assert_eq!(state, "failed");
-        assert_eq!(
-            got,
-            json!({ "error": "no substrate host configured for program/dispatch", "errors": [{ "kind": "unavailable", "message": "no substrate host configured for program/dispatch" }], "kind": "unavailable" })
-        );
+        assert_eq!(state, "done", "{got}");
+        assert_eq!(got["value"], json!({ "ok": true, "emitted": [] }));
     }
 
     #[test]
@@ -391,7 +412,7 @@ mod agent_ports {
     }
 
     #[test]
-    fn control_a_server_dispatch_to_an_input_of_a_server_trait_still_reaches_the_host() {
+    fn control_a_server_dispatch_to_an_input_of_a_server_trait_is_run() {
         let fixture: Json = from_json_str(VECTORS).unwrap();
         let case = json!({ "op": "program/dispatch", "args": ["Desk.Chat.ADD_NOTE", { "title": "x" }] });
         let mut served = placed_as_client(&fixture);
@@ -399,7 +420,8 @@ mod agent_ports {
         let host = Arc::new(Dispatching { asked: Mutex::new(Vec::new()), scripted: fixture["scripted"].clone() });
         let (state, got) = play(&served, &case, Some(host.clone()));
         assert_eq!(state, "done", "{got}");
-        assert_eq!(host.asked.lock().len(), 1);
+        assert_eq!(got["value"]["ok"], json!(true), "{got}");
+        assert!(host.asked.lock().is_empty(), "the kernel runs it itself");
     }
 
     fn run_effect(fixture: &Json, effect: Json, payload: Json) -> (String, Json) {
@@ -1296,9 +1318,9 @@ mod inbound_wait_over_a_keyed_dispatch {
         let (gate, opened) = mpsc::channel::<()>();
         let opened = std::sync::Mutex::new(Some(opened));
         let sink_cell: Arc<OnceLock<Arc<KernelCompletionSink>>> = Arc::default();
-        let answer: Arc<CompletionAnswerer> = {
+        let answer: Arc<dyn CompletionAnswerer> = {
             let (kernel, sink_cell, store) = (kernel.clone(), sink_cell.clone(), store.clone());
-            Arc::new(move |_: &_, request: &IoRequest| match request {
+            crate::support::answers(move |_: &_, request: &IoRequest| match request {
                 IoRequest::Substrate { key: Some(key), site: Some(site), asker, .. } => {
                     let (kernel, sink_cell, key, site, lineage) = (kernel.clone(), sink_cell.clone(), key.clone(), site.clone(), asker.lineage().cloned());
                     let opened = opened.lock().unwrap().take().expect("one ask");
@@ -1328,7 +1350,7 @@ mod inbound_wait_over_a_keyed_dispatch {
         let wait = kernel.await_inbound(&route);
         let outcomes = {
             let scope = sink.begin_dispatch_in(None, Some(wait.lineage()));
-            let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+            let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let started = kernel.program_turn().start_inbound(&route, [], "", None).expect("delivered");
             orbital_core_runtime::resumable::drive_blocking(&kernel, started, &ask).expect("the delivering dispatch ran")
         };

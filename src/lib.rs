@@ -312,7 +312,7 @@ pub use orbital_core_runtime::desktop_protocol;
 pub use orbital_core_runtime::effects::executor::EffectDelegate;
 pub use orbital_core_runtime::effects::executor::EffectExecutor;
 pub use orbital_core_runtime::effects::executor::FetchError;
-pub use orbital_core_runtime::effects::executor::FetchHandler;
+pub use orbital_core_runtime::effects::executor::{FetchHandler, FetchQuery, OrderedFetchQuery, RowSetQuery};
 pub use orbital_core_runtime::effects::executor::FetchPage;
 pub use orbital_core_runtime::effects::executor::InMemoryPersistence;
 pub use orbital_core_runtime::effects::executor::PersistenceHandler;

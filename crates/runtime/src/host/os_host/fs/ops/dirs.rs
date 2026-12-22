@@ -215,7 +215,7 @@ impl<'a> Cx<'a> {
         let mut children: Vec<(PathBuf, bool)> = entries
             .flatten()
             .map(|e| {
-                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
                 (e.path(), is_dir)
             })
             .collect();

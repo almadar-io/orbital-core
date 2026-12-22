@@ -173,7 +173,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK2.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-432** [mechanical] — Closed sets and tags are spelled as strings or option bags instead of sum types (Rust Guidelines 2): `ConfigEnvFinding.code`, hop owners, clock kinds and the `$armed:` deadline-key prefix, `RecordedEntry`, `Play`, table-entry errors smuggled through a serde message with a `\u{1f}` delimiter (`lang/language/registry.rs`), codegen locals via `unreachable!`, and three process-id types (`ProcessId`, `ProcessKey`, `KeyRef`). Fix: one enum per set (`ConfigEnvCode`, `HopOwner`, `ClockKind` and a typed deadline key, one variant per recorded message, `Play { Event, Tick }`), and one process id with a borrowed form. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R010, R014, R030, R083, R106, R107, R147, R148, R149): crates/base/src/host/os_grants/config_env.rs:27, crates/base/src/lang/language/registry.rs:669, crates/codegen/src/lib.rs:1624, crates/runtime/src/effects/response.rs:663, crates/runtime/src/kernel/deadlines.rs:12, crates/runtime/src/kernel/deadlines.rs:26, crates/runtime/src/kernel/process.rs:74, crates/runtime/src/kernel/process.rs:158, crates/runtime/src/kernel/program_machine.rs:377. Prevention rung: (1) type system: the enums make the bad states unrepresentable.
+- **G-ORBITAL-CORE-432** [mechanical] — Closed sets and tags are spelled as strings or option bags instead of sum types (Rust Guidelines 2): `ConfigEnvFinding.code`, hop owners, clock kinds and the `$armed:` deadline-key prefix, `RecordedEntry`, `Play`, table-entry errors smuggled through a serde message with a `\u{1f}` delimiter (`lang/language/registry.rs`), codegen locals via `unreachable!`, and three process-id types (`ProcessId`, `ProcessKey`, `KeyRef`). Fix: one enum per set (`ConfigEnvCode`, `HopOwner`, `ClockKind` and a typed deadline key, one variant per recorded message, `Play { Event, Tick }`), and one process id with a borrowed form. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R010, R014, R030, R106, R147, R148, R149): crates/base/src/host/os_grants/config_env.rs:27, crates/base/src/lang/language/registry.rs:669, crates/codegen/src/lib.rs:1624, crates/runtime/src/kernel/deadlines.rs:12 (types done; a tick name beginning with `$` is still accepted from .orb: the fix is the tick name's type in base), crates/runtime/src/kernel/process.rs:74, crates/runtime/src/kernel/process.rs:158, crates/runtime/src/kernel/program_machine.rs:377. Prevention rung: (1) type system: the enums make the bad states unrepresentable.
   Severity: medium.
   Root cause: one-off.
   Evidence: finding.
@@ -183,7 +183,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK3.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-434** [mechanical] — Dispatch, intake, render and store hot paths allocate per event and deep-clone immutable data (Rust Guidelines 18): held rows, outcomes, the GpuTable base, identity tables and legs are cloned instead of shared; lookups build a key `String` per call (`client_origin.rs:83`); step_io Arcs are built eagerly; instant canonicalization walks twice; `quiet_now` is computed per session pass; `pattern_props` re-walks subtrees per level. Fix: `Arc` sharing, borrowed or nested-map keys, lazy step_io, one-pass canonicalization from the declared shape, one mutating strip pass; measured on `p_086_*`. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R004, R013, R032, R063, R066, R116, R128, R159, R162, R163, R166, R170, R174, R175, R178): crates/base/src/contract/client_origin.rs:83, crates/base/src/lang/language/pattern_props.rs:342, crates/eval/src/evaluator/context.rs:794, crates/runtime/src/client/client_core.rs:1167, crates/runtime/src/client/client_kernel.rs:985, crates/runtime/src/kernel/gpu_call.rs:287, crates/runtime/src/kernel/identity_session.rs:465, crates/runtime/src/kernel/resumable/hosts.rs:187, crates/runtime/src/kernel/resumable/ledger.rs:37, crates/runtime/src/kernel/row_intake.rs:66, crates/runtime/src/kernel/session_life.rs:334, crates/runtime/src/kernel/step_effects.rs:1003, crates/runtime/src/kernel/store_park.rs:342, crates/runtime/src/kernel/store_park.rs:214, crates/runtime/src/kernel/ticks.rs:605. Prevention rung: none (cost; held by the P-086 meter and bench gate).
+- **G-ORBITAL-CORE-434** [mechanical] — Dispatch, intake, render and store hot paths allocate per event and deep-clone immutable data (Rust Guidelines 18): held rows, outcomes, the GpuTable base, identity tables and legs are cloned instead of shared; lookups build a key `String` per call (`client_origin.rs:83`); step_io Arcs are built eagerly; instant canonicalization walks twice; `quiet_now` is computed per session pass; `pattern_props` re-walks subtrees per level. Fix: `Arc` sharing, borrowed or nested-map keys, lazy step_io, one-pass canonicalization from the declared shape, one mutating strip pass; measured on `p_086_*`. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R004, R013, R032, R063, R066, R128, R159, R162, R163, R174, R175): crates/base/src/contract/client_origin.rs:83, crates/base/src/lang/language/pattern_props.rs:342, crates/eval/src/evaluator/context.rs:794, crates/runtime/src/client/client_core.rs:1167, crates/runtime/src/client/client_kernel.rs:985, crates/runtime/src/kernel/identity_session.rs:465 (left: `keeps_roster` scans every schema per read; needs a flag on ProgramSnapshot), crates/runtime/src/kernel/resumable/hosts.rs:187 (left: `in_store` clones then overwrites `entity_type` in stored_batch), crates/runtime/src/kernel/resumable/ledger.rs:37, crates/runtime/src/kernel/row_intake.rs:66 (left: skip the walk for entities with no datetime field), crates/runtime/src/kernel/store_park.rs:342, crates/runtime/src/kernel/store_park.rs:214. Also (2026-12-22, review R174): `kept_answer`/`keep` in crates/runtime/src/kernel/store_park.rs scan up to 1024 kept reads comparing the whole request, because a store ask (`IoRequest`) has no identity other than its deep value; not fixed because a keyed lookup needs a declared identity for a store read. Prevention rung: none (cost; held by the P-086 meter and bench gate).
   Severity: medium.
   Root cause: OK8.
   Evidence: finding.
@@ -238,7 +238,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK3.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-453** [mechanical] — Errors and failed serializations are read as empty, default or Null across the runtime (EXEC-BOUND-2 "never reads broken state as empty"): `unwrap_or_default`, `unwrap_or(Null)` and `.ok()?` on broken state, `row/fits` comparing text after a failed field serialization, `link.rs` `differs` treating two failures as equal, and invented defaults (relation cardinality and display, first state as initial when none is, table 0, a close op). Fix: typed errors (`BridgeError`, `AgentPortFailure`) or a warn carrying the key; drop the invented defaults. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R037, R064, R067, R072, R036, R048, R187): crates/eval/src/evaluator/operators/row.rs:103, crates/runtime/src/client/client_core.rs:395, crates/runtime/src/client/client_kernel/legs.rs:59, crates/runtime/src/client/client_kernel/port.rs:1099, crates/eval/src/evaluator/operators/entity.rs:29, crates/eval/src/slots.rs:187, crates/runtime/src/kernel/viewer_dispatch.rs:304 (`then_off_turn` runs the work in place when the I/O pool refuses the submit; the fix answers an error for a dispatch that already ran, a consequence the owner rules on). Prevention rung: (3) verifiers: a grepwall ban on unwrap_or_default/.ok()? over broken state in kernel crates.
+- **G-ORBITAL-CORE-453** [mechanical] — Errors and failed serializations are read as empty, default or Null across the runtime (EXEC-BOUND-2 "never reads broken state as empty"): `unwrap_or_default`, `unwrap_or(Null)` and `.ok()?` on broken state, `row/fits` comparing text after a failed field serialization, `link.rs` `differs` treating two failures as equal, and invented defaults (relation cardinality and display, first state as initial when none is, table 0, a close op). Fix: typed errors (`BridgeError`, `AgentPortFailure`) or a warn carrying the key; drop the invented defaults. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R037, R064, R067, R072, R036, R048, R187): crates/eval/src/evaluator/operators/row.rs:103, crates/runtime/src/client/client_core.rs:395, crates/runtime/src/client/client_kernel/legs.rs:59, crates/runtime/src/client/client_kernel/port.rs:1099, crates/eval/src/evaluator/operators/entity.rs:29, crates/eval/src/slots.rs:187, crates/runtime/src/kernel/viewer_dispatch.rs:304 (`then_off_turn` runs the work in place when the I/O pool refuses the submit; the fix answers an error for a dispatch that already ran, a consequence the owner rules on). Also (2026-12-22): `row_set_marker` (crates/base/src/wire/row_set.rs) writes `ref: null` when serializing fails, and a failed read of a persistent identity's row (crates/runtime/src/kernel/identity_session.rs, about line 347) is not logged, so the store error is invisible (the next delta carries the row). Also (2026-12-22): `unwrap_or_default()` over a contained panic in the "instances" and "arenas and gpu devices" end steps (crates/runtime/src/kernel/session_life.rs, about lines 276 and 290), so a panicking step reads as "no rows / no devices", nothing is closed and nothing is reported; a missing locale catalog reads as empty messages (crates/runtime/src/kernel/viewer_scope.rs, about lines 791 and 807); `find_inbound(..).ok()` skips a schema that returned an error (crates/runtime/src/kernel/inbound.rs, about line 21). Prevention rung: (3) verifiers: a grepwall ban on unwrap_or_default/.ok()? over broken state in kernel crates.
   Severity: medium.
   Root cause: OK2.
   Evidence: finding.
@@ -248,22 +248,22 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK22.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-455** [mechanical] — Functions of 300-600 lines do several jobs (`client_origin`, `type_infer.rs` `call_signed`, `link/overrides.rs` `apply_overrides_to_trait`, the codegen island emitter, `lower/pairs.rs` `effect_pairs`, `owners.rs`). Fix: split by job into phase helpers; derive codegen's two operator walks from one per-operator description. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R005, R029, R043, R045, R051, R054, R073, R123, R131, R139): crates/base/src/contract/client_origin.rs:319, crates/codegen/src/lib.rs:1794, crates/eval/src/link/overrides.rs:131, crates/eval/src/lower/pairs.rs:151, crates/eval/src/type_infer.rs:1755, crates/eval/src/type_scope/binding_ctx.rs:55, crates/runtime/src/client/client_kernel/port.rs:1116, crates/runtime/src/kernel/guests.rs:2224, crates/runtime/src/kernel/kernel_index_tables.rs:26, crates/runtime/src/kernel/owners.rs:5. Prevention rung: none.
+- **G-ORBITAL-CORE-455** [mechanical] — Functions of 300-600 lines do several jobs (`client_origin`, `type_infer.rs` `call_signed`, `link/overrides.rs` `apply_overrides_to_trait`, the codegen island emitter, `lower/pairs.rs` `effect_pairs`, `owners.rs`). Fix: split by job into phase helpers; derive codegen's two operator walks from one per-operator description. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R005, R029, R043, R045, R051, R054, R073, R123, R139): crates/base/src/contract/client_origin.rs:319, crates/codegen/src/lib.rs:1794, crates/eval/src/link/overrides.rs:131, crates/eval/src/lower/pairs.rs:151, crates/eval/src/type_infer.rs:1755, crates/eval/src/type_scope/binding_ctx.rs:55, crates/runtime/src/client/client_kernel/port.rs:1116, crates/runtime/src/kernel/guests.rs:2224, crates/runtime/src/kernel/owners.rs:5. Prevention rung: none.
   Severity: low.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-456** [mechanical] — Functions take many positional parameters or bare bool flags, with `#[allow(clippy::too_many_arguments)]` hiding it. Fix: parameter structs and enums (`StepSeed`, `RunSink`, `StatesMode`, `RunMode`, an enum for the `Some("")` sentinel) and drop the allows. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R076, R078, R084, R113, R145, R172, R160, R158): crates/runtime/src/client/render_probe.rs:442, crates/runtime/src/client/render_store.rs:610, crates/runtime/src/effects/response.rs:993, crates/runtime/src/kernel/dispatch_run/units.rs:817, crates/runtime/src/kernel/process_drive.rs:327, crates/runtime/src/kernel/step_effects.rs:41, crates/runtime/src/kernel/resumable/io_port_rows.rs:253, crates/runtime/src/kernel/resumable/continuation.rs:276. Prevention rung: (3) clippy too_many_arguments denied, no allow.
+- **G-ORBITAL-CORE-456** [mechanical] — Functions take many positional parameters or bare bool flags, with `#[allow(clippy::too_many_arguments)]` hiding it. Fix: parameter structs and enums (`StepSeed`, `RunSink`, `StatesMode`, `RunMode`, an enum for the `Some("")` sentinel) and drop the allows. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R076, R078, R160): crates/runtime/src/client/render_probe.rs:442, crates/runtime/src/client/render_store.rs:610, crates/runtime/src/kernel/resumable/io_port_rows.rs:253 (left: some row asks branch on `!in_step()` and others on `at_hand()`; unifying changes behaviour). Prevention rung: (3) clippy too_many_arguments denied, no allow.
   Severity: low.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-457** [mechanical] — Orphaned, stacked or stale doc comments, history-laden comments, empty `impl RuntimeKernel` blocks, stale `allow(dead_code)` and unformatted code. Fix: move or delete each; import repeated paths once; rustfmt the file. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R052, R049, R079, R100, R117, R118, R138, R155, R156, R164, R169, R197, R153, R099, R135): crates/eval/src/type_infer.rs:128, crates/eval/src/slots.rs:25, crates/runtime/src/effects/executor.rs:346, crates/runtime/src/kernel/client_leg.rs:112, crates/runtime/src/kernel/guest_controls.rs:40, crates/runtime/src/kernel/guest_hosting.rs:66, crates/runtime/src/kernel/owners.rs:3563, crates/runtime/src/kernel/request.rs:115, crates/runtime/src/kernel/resumable/asks.rs:380, crates/runtime/src/kernel/row_intake.rs:283, crates/runtime/src/kernel/session_life.rs:592, crates/runtime/src/stores/entity_source/mod.rs:390, crates/runtime/src/kernel/registration.rs:22, crates/runtime/src/kernel/call.rs:18, crates/runtime/src/kernel/mounted_tree.rs:88. Prevention rung: none.
+- **G-ORBITAL-CORE-457** [mechanical] — Orphaned, stacked or stale doc comments, history-laden comments, empty `impl RuntimeKernel` blocks, stale `allow(dead_code)` and unformatted code. Fix: move or delete each; import repeated paths once; rustfmt the file. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R052, R049, R079, R100, R117, R118, R138, R155, R156, R153, R099, R135): crates/eval/src/type_infer.rs:128, crates/eval/src/slots.rs:25, crates/runtime/src/effects/executor.rs:346, crates/runtime/src/kernel/client_leg.rs:112, crates/runtime/src/kernel/guest_controls.rs:40, crates/runtime/src/kernel/guest_hosting.rs:66, crates/runtime/src/kernel/owners.rs:3563, crates/runtime/src/kernel/request.rs:115, crates/runtime/src/kernel/resumable/asks.rs:380, crates/runtime/src/kernel/registration.rs:22, crates/runtime/src/kernel/call.rs:18, crates/runtime/src/kernel/mounted_tree.rs:88. Prevention rung: none.
   Severity: low.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-458** [mechanical] — Field lists are repeated by hand and tuple structs carry unnamed fields, so a new field resets to empty silently instead of failing to compile. Fix: `..self.copied()` or derived `Clone`, shared statics hoisted, named fields for `StoreCalls`, one of each wrapper pair. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R033, R080, R150, R190, R176, R093): crates/eval/src/evaluator/context.rs:335, crates/runtime/src/effects/executor/builder.rs:27, crates/runtime/src/kernel/program_snapshot.rs:114, crates/runtime/src/kernel/viewer_scope.rs:301, crates/runtime/src/kernel/store_park.rs:163, crates/runtime/src/host/os_host/fs.rs:110. Prevention rung: (1) type system: struct update syntax and named fields.
+- **G-ORBITAL-CORE-458** [mechanical] — Field lists are repeated by hand and tuple structs carry unnamed fields, so a new field resets to empty silently instead of failing to compile. Fix: `..self.copied()` or derived `Clone`, shared statics hoisted, named fields for `StoreCalls`, one of each wrapper pair. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R033, R080, R150, R190, R093): crates/eval/src/evaluator/context.rs:335, crates/runtime/src/effects/executor/builder.rs:27, crates/runtime/src/kernel/program_snapshot.rs:114, crates/runtime/src/kernel/viewer_scope.rs:301, crates/runtime/src/host/os_host/fs.rs:110. Prevention rung: (1) type system: struct update syntax and named fields.
   Severity: low.
   Root cause: one-off.
   Evidence: finding.
@@ -331,7 +331,182 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-473`
+- **G-ORBITAL-CORE-473** [architectural] — A `[visible]` deadline (`at`) tick is never skipped: the parser accepts the tag on any tick, but a deadline tick bypasses `TickClock`, so neither an off-screen presence group nor an away client (EXEC-TICK-4) skips it. Dropping a due deadline means taking its row off the table, undecided. Owner: orbital-core runtime (`kernel/deadlines.rs`, `kernel/tick_clock.rs`). Reproduce: declare `[visible]` on an `at` tick, report the client away, and let the instant pass. Prevention rung: (2) an `orb validate` rule refusing `[visible]` on an `at` tick; the rule request belongs in the validate rule queue (`docs/Almadar_Plans.md`, A3), not in this entry.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: yes (orb validate rule).
+  2026-12-22 (owner decision): the parser accepts `NAME at <expr> [visible]`, neither away nor off-screen filters it, and EXEC-TICK-4 and EXEC-TICK-9 do not say whether its instant is consumed unrun, held, or the tag refused. The rule above applies if the ruling is to refuse.
+
+- **G-ORBITAL-CORE-474** [mechanical] — The completion sink hands offered held runs to the shell (`take_parked()`), which keeps its own `parked_runs` map and prunes ended sessions itself (orbital-shell-rust `runtime/src/runtime.rs`, `take_parked_runs`). The kernel must own offered runs (`held_runs()` / `take_held(run)`). Owner: orbital-core runtime (`host/os_host/completion.rs`, `kernel/guest_hosting.rs`) with orbital-shell-rust. Reproduce: read `take_parked_runs` in the Rust shell. Prevention rung: none.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-475** [architectural] — Hosted and `"self"` steps still run `step(&kernel.program_turn(), ...)` on the opener's thread (`kernel/kernel_introspect.rs` `prepared_as`), and `unseal`/`seal`/`mount` with a session touch session records from the guest's Program turn, not each session's own turn (pillar 1). Owner: orbital-core runtime. Reproduce: read `prepared_as` and the session arms of those commands. Prevention rung: none.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: latent.
+  Validate-preventable: no.
+  2026-12-22 (independent review): `sched/submit` and `proc/submit` naming a guest call `sched_command` / `proc_command` on the guest kernel in the asking step (`kernel/kernel_introspect.rs` `submit_sched`, `submit_proc`), writing the guest's process table from the opener's turn.
+  2026-12-22 (independent review): in a `kernel/submit` list a `"self"` commit placed after a guest command runs `prepared.now()` inside the guest's turn (`SubmitChain::advance`) and writes the asker's trait state there; once a list is posted, own commands before the first guest one also run off the asker's turn (`GuestWorkOnce::later`).
+
+- **G-ORBITAL-CORE-476** [mechanical] — `FetchHandler::fetch`, `fetch_ordered`, `fetch_row_set` (`effects/executor.rs`) and `plan_write` (`stores/entity_access.rs`) keep `#[allow(clippy::too_many_arguments)]`. Fix: one `FetchQuery<'a>` and one `WritePlan<'a>` parameter struct, rewriting their callers (among them `kernel/source_handler.rs`, `kernel/host_effects.rs`, `embed/eval_wire.rs`). Owner: orbital-core runtime. Reproduce: search those two files for `too_many_arguments`. Prevention rung: none.
+  Severity: low.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-477** [architectural] — A `GuestHost` can hang its opener for ever and the kernel cannot tell: the later forms (`mount_later`, `dispatch_later`, `request_later`, `step_later`) say only that `done` is answered "once it lands" (`kernel/guest_hosting.rs`), so a host that keeps `done` in a callback and never runs its calling-thread kernel satisfies the trait, and the opener waits with no error, refusal or bound. Owner: orbital-core runtime (`kernel/guest_hosting.rs`, `kernel/guests.rs`). Reproduce: a `GuestHost` over a calling-thread kernel whose `mount_later` stores `done` and returns, then `program/open` it. Prevention rung: (1) types: the scheduler, not the host, serves a guest kernel's queue, so a later answer cannot be left undriven (see G-CROSS-1270).
+  Severity: medium.
+  Root cause: K3.
+  Evidence: latent.
+  Validate-preventable: no.
+  2026-12-22: a hosted guest whose own runner is a calling-thread sink still sits on a queue nobody serves (no production host does this).
+
+- **G-ORBITAL-CORE-478** [architectural] — The Rust shell's synchronous substrate path answers an events request in place: `SelfSubstrate::run_for` calls `request_answer_for`, which opens through `open_request` (not `open_request_later`) and waits on its posted dispatch with `reply.wait()` in `run_leg_for`. From a worker thread it blocks that worker, and a request that mounts into a session with an end pending is refused `SESSION_ENDED` inside a turn instead of parking until the end has run (EXEC-CONC-9a). Owner: orbital-shell-rust `runtime/src/runtime.rs`. Reproduce: `program/dispatch` with request options through `SelfSubstrate` while the named session's end is pending. Prevention rung: (3) verifiers: the `WAITS_IN_PLACE` grepwall covering the shell.
+  Severity: medium.
+  Root cause: K3.
+  Evidence: latent.
+  Validate-preventable: no.
+  Also (2026-12-22): `program/tick` in the shell (runtime.rs ~1797-1815) filters due ticks, posts them and waits in place; the `dispatch*` and `finish_sent` `.wait()` paths (~1992) are reachable from `run_for` through the `program/dispatch` address and inbound forms.
+  2026-12-22: the unguarded `program/tick` path is written kernel-side on p097-review-fixes (`tick_own`), unbuilt; the `dispatch*` / `finish_sent` shell waits remain.
+
+- **G-ORBITAL-CORE-479** [owner-decision] — `clock/submit` `cancel` and `take` write deadline entries inside other processes' records (`kernel/deadlines.rs` `cancel_event`, `kernel/dispatch_scope.rs` `take_due_deadlines`), while EXEC-CONC-15 lists armed deadlines as part of a process's record. Owner call: either the spec says the deadline entries are the scheduler's table indexed by holder, or those writes become messages to each holder (which changes when the command is answered). Owner: orbital-core runtime. Reproduce: arm a key in one session and `cancel` it from another process. Prevention rung: none.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-480** [mechanical] — Following a recording reports a divergence as `KernelError::Internal(text)`, not a named variant (`kernel/scheduler/serve.rs` `settle`), so a caller can only match text, and `kernel/scheduler/host_wait.rs` `wait_on_host` drops the drain's `Result`, so a wait for a lineage or an inbound answer returns as if it had landed. Fix: a `KernelError` variant for the divergence, and `wait_on_host` returns it to its callers. Owner: orbital-core runtime (`kernel/scheduler`). Reproduce: follow a recording that names a turn which never becomes runnable, across an inbound delivery. Prevention rung: (1) types: the `Result` is not discardable once `wait_on_host` returns it.
+  Severity: medium.
+  Root cause: OK2.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-481** [architectural] — `HereQueue::drain_until` (`kernel/scheduler/here.rs`) does not refuse when entered from inside a turn, unlike the host drive (`refuse_in_turn`), so a turn can still run other turns under itself. It cannot refuse until the in-turn call waits of G-CROSS-1270 are converted. Owner: orbital-core runtime (`kernel/scheduler`). Reproduce: read `drain_until` against `refuse_in_turn` in `scheduler/host_drive.rs`. Prevention rung: (1) types: `drain_until` private to the scheduler.
+  Severity: medium.
+  Root cause: K3.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-482** [mechanical] — Tests that pin a behavior but cannot go red for the defect they name: (1) `tests/exec_agent/guest_sessions.rs` `control_a_self_queue_command_in_a_host_less_guest_still_runs` asserts only that `Src` reaches `busy`, never that the queue was reordered; (2) `kernel/here_runner.rs` `an_unkeyed_guest_ask_is_later_work_never_handed_to_the_host` asserts no guest ask is in the handed list and never that the list holds the `Clock` ask, so an empty list passes; (3) `host/os_host/workers.rs` `a_job_unpushed_on_a_failed_spawn_is_dropped_outside_the_lock` calls `unpush` itself, so `submit_for` dropping the job under its lock would still pass; (4) `kernel/here_runner.rs` `a_posted_dispatch_is_told_once_when_it_parks`, where the "once" cannot fail (`then` is `FnOnce` and `fire` removes the watch list), and the self step's park-and-resume has no test that observes the park. Fix: each asserts the observable outcome through the path it names. Owner: orbital-core runtime tests. Reproduce: read the three tests. Prevention rung: (3) verifiers: a new test is seen red without its fix.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-483** [architectural] — The Rust shell still holds open-leg state and the kernel has no leg record (pillars 3 and 1): `OpenLeg` keeps `begun`, `outcomes`, `lineage`, `adopted` and `owner`, the shell mints leg handles and waits on a kernel-named lineage condition (`settle_leg_later`), and an ended session's legs are released only on the guest's next pass. Moving it is blocked because `LegOf::Request(Box<LegBegun>)` holds shell types (`RequestRun`, `LegFlags`). Owner: orbital-shell-rust `runtime/src/runtime.rs` with orbital-core runtime. Reproduce: read `OpenLeg` and `settle_leg_later`. Prevention rung: (1) types: the leg record and its handle live in the kernel, and `LegOf` names only kernel types.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-484** [owner-decision] — The shell makes two refusals that no kernel rule states: "a .lolo leg names its client" (the kernel only rejects a `session` option, and nothing rejects a missing client) and "does not run on the .lolo kernel yet". Owner call: each becomes a kernel rule or is removed. Owner: orbital-shell-rust `runtime/src/runtime.rs` with orbital-core runtime. Reproduce: search the Rust shell for the two messages. Prevention rung: none.
+  Severity: medium.
+  Root cause: periphery.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-485** [architectural] — `HostPort::post` (`embed/host_port.rs`) takes `&self`, so two threads posting at once can each take the other's queued answer from `next()` before `settle` has recorded it, and drop it. The port also installs no `on_ready`, so an answer that becomes ready between posts waits for the next post. Owner: orbital-core runtime. Reproduce: post from two threads at once; or let an answer become ready and post nothing more. Prevention rung: (1) types: `post` takes `&mut self`, or one owner drains the answers.
+  Severity: high.
+  Root cause: K3.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-486** [mechanical] — Row id text has two rules: `id_text` (`effects/executor/persist.rs`) takes a string or a number only (a fetch id also refuses a fraction while a write accepts `1.5`), and `row_id` (`base/src/wire/row_set.rs`) takes any non-null value through `to_string`, including booleans, arrays and objects. Fix: one rule in base that both call. Owner: orbital-core base. Reproduce: write and fetch a row whose id is `1.5`, then build a row set over a row whose id is a boolean. Prevention rung: (1) types: a row id type with one constructor.
+  Severity: medium.
+  Root cause: OK3.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-487** [architectural] — When the store answers a create without a string id, the op now fails but the row the store already wrote stays, since there is no id to delete it by. In an atomic pushed batch the other ops are already committed when the outcome is read. Owner: orbital-core runtime (`effects/executor`, store seam). Reproduce: a store driver that answers a create with no string id, alone and inside an atomic batch. Prevention rung: (1) types: the store's create answer carries a required string id, checked before the commit.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+  2026-12-22: the failure text now names the row left behind (p097-review-fixes, unbuilt); still open, `[owner-decision]`: the kernel mints the row id before asking the store, so every created row can be addressed and undone (changes the answer contract).
+
+- **G-ORBITAL-CORE-488** [mechanical] — A trait entry shared by several holders keeps only the first holder's schema, weakly (`kernel/registration.rs`, about line 211). When that schema is dropped the shared trait silently loses its typing. Only the speed tier changes; results are the same. Owner: orbital-core runtime. Reproduce: register one trait under two schemas and drop the first. Prevention rung: none.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-489** [mechanical] — The client `clock/table` rows (`TickClock::rows`) list a hidden `[visible]` tick with an `in_ms` although no wake is named for it. Owner: orbital-core runtime (`kernel/tick_clock.rs`). Reproduce: hide the presence group of a `[visible]` tick and read `clock/table`. Prevention rung: none.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-490** [mechanical] — Guest option parsing rules differ by operation (`kernel/guests.rs`): `program/navigate` `remount` reads any non-`true` value as false instead of refusing a non-boolean, so a typo is silently read as false; `program/open` `declared` refuses an explicit null where the other flags accept it; `guest_ask` and the client-role path parse `mount` seed lists with two parsers and two messages; `dispatch_guest` `options.cost` has its own text. Fix: one options reader per operation family. Owner: orbital-core runtime. Reproduce: `program/navigate` with `remount: "yes"`. Prevention rung: (1) types: an options record type per operation.
+  Severity: medium.
+  Root cause: OK3.
+  Evidence: finding.
+  Validate-preventable: yes (type system).
+
+- **G-ORBITAL-CORE-491** [mechanical] — `fixtures/host-twins/twin.schema.json` (in orbital-integration-tests) lists a recorded message kind `guest-tick-pass` that the kernel's reader (`RecordedMessage`, `kernel/process.rs`) does not know and refuses. Either the schema entry is stale or the reader misses a kind. Owner: orbital-core runtime with orbital-integration-tests. Reproduce: follow a recording that carries a `guest-tick-pass` message. Prevention rung: (3) verifiers: a test that the schema's kinds and the reader's kinds are the same set.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-492** [mechanical] — Five effect kinds (`browser/embed`, `random-bytes`, `credential-status`, `credential-forget`, `credential-connect`) are resolved a second time after they ran (`resolve_render_result`, `kernel/dispatch.rs` and `kernel/ticks.rs`), so user data bound into their operands is evaluated as operators and `@`-bindings against the post-step context, and a succeeded call can become a failed step. A fix (`resolved_when_run`, an exhaustive match where only `RenderUi` is resolved) is written on branch `p097-review-fixes`, unbuilt, with tests `a_credential_connect_requests_data_is_not_evaluated_a_second_time` and `browser_embed_texts_are_not_evaluated_a_second_time`; delete this entry only in the fixing commit. Likely on main too (not checked). Owner: orbital-core runtime (`kernel/step_effects.rs`). Reproduce: `(browser/embed @payload.texts …)` with a text that spells an operator or an `@`-binding. Prevention rung: (1) types: exhaustive match on the effect result kind.
+  Severity: high.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: yes (type system).
+
+- **G-ORBITAL-CORE-493** [architectural] — Three drivers order one batch's asks differently: `park_asked` (`kernel/here_runner.rs`) starts later work first and hands the rest to the host after, `drive_with` (`kernel/resumable/answer.rs`) starts the later work and waits for it before serving the others, `park_on_host_asks` (`kernel/owners.rs`) answers the others first and then starts the later ones. A batch of a write and an unkeyed guest dispatch performs the write after the guest ran under one driver and before it under another. Owed: one split-and-serve function for all three (it changes the observed effect order of a multi-ask batch). Open, nothing written. Owner: orbital-core runtime. Reproduce: run such a batch under each driver. Prevention rung: (3) verifiers: a twin test of one multi-ask batch across the drivers.
+  Severity: medium.
+  Root cause: K3.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-494** [mechanical] — An upsert of a new row that the store wrote and then reported as a plain error is not undone: a store error is read as nothing written, so the row stays after the op or batch is reported failed. Open, nothing written. Owner: orbital-core runtime (`effects/executor/persist.rs`, `persist_batch.rs`, store seam). Reproduce: a store driver whose upsert writes a new row and then answers an error. Prevention rung: (1) types: the store's error answer states whether the write applied.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-495** [mechanical] — `kernel/step` does not check a given row against its declaration: `step_isolated` (`kernel/kernel_introspect.rs`) drops the `canonical_row` shape error. Refusing such a row is a behaviour change. Open, nothing written. Owner: orbital-core runtime. Reproduce: `kernel/step` with a given row that does not match the entity's declaration. Prevention rung: (3) verifiers: a test that a misshapen row is refused.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-496** [architectural] — An "instances" end step can panic, and a contained panic leaves no held states for a revive. Answering the end as crashed changes `kernel/owners.rs` and needs a design. Open, nothing written. Owner: orbital-core runtime. Reproduce: not reproduced; read the "instances" end step. Prevention rung: (1) types: the end step returns a typed failure that the end must handle.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-497** [mechanical] — Lenient `_awaitingInit` reads remain for program-made payloads (guest `program/dispatch`, `client_leg`, `completion_route`, cascade seed plans) and for the embed mount APIs, so a malformed request there is not answered as an error. Open for those paths, nothing written for them. Owner: orbital-core runtime. Reproduce: send a malformed `_awaitingInit` through a guest `program/dispatch`. Prevention rung: (1) types: `_awaitingInit` parsed once into a typed request at every entry.
+  Severity: medium.
+  Root cause: OK2.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-498** [architectural] — "Inside a turn never waits" is enforced by an `in_turn()` check before the wait in `kernel/dispatch_run/entry.rs` and `resolve_run.rs`, not by type, and no test pins the in-turn path (the frame could not be built from the public API). Owner: orbital-core runtime. Reproduce: read the checks. Prevention rung: (1) types: the waiting function takes a host-thread token a turn cannot hold; until then a test of the in-turn path.
+  Severity: medium.
+  Root cause: K3.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-499** [owner-decision] — A `Call` into a process that is asking is refused: EXEC-CONC-1 says calls run while a process is parked, EXEC-CONC-13 says an asking process admits only its rest. Spec ruling owed; nothing written. Owner: orbital-core runtime (`kernel/owners.rs`) with `docs/Almadar_Execution_Semantics.md`. Reproduce: call into a process whose turn is parked on an ask. Prevention rung: none.
+  Severity: medium.
+  Root cause: K3.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-500** [owner-decision] — A guest restore revives a row that a ply deleted before the restore was asked (std-kernel-lookahead promises "back as it was"), and it answers `{}` without naming the records it skipped. Owner calls: keep reviving such rows or leave them ended; answer `{ skipped: [...] }` (an answer-contract change). Nothing written for either. Owner: orbital-core runtime (`kernel/guest_snapshots.rs`). Reproduce: snapshot a guest, delete a row by a ply, restore. Prevention rung: none.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-501`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

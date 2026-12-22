@@ -39,7 +39,7 @@ use orbital_core_base::events::bus::{shared_bus, SharedEventBus};
 use orbital_core_base::os::{OsError, OsErrorKind};
 use orbital_core_base::os_grants::{OsGrantTable, OsGrants};
 use orbital_core_base::row_set::{
-    nearest_rows, RowNearest, RowOrder, RowPredicate, RowQuery, RowSetRef, RowTotalMode,
+    nearest_rows, RowOrder, RowPredicate, RowQuery, RowSetRef, RowTotalMode,
 };
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::schema::types::{
@@ -226,13 +226,14 @@ pub use guests::{GuestSession, GuestTicks};
 mod turn_steps;
 #[cfg(feature = "test-support")]
 pub use turn_steps::TurnSteps;
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use guests::run_session as run_guest_session;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use guests::run_session_later as run_guest_session_later;
 pub(crate) use guests::serve_leg_later as serve_guest_leg_later;
 mod guest_controls;
 mod guest_snapshots;
 pub mod dispatch_run;
 pub(crate) mod envelope;
+pub(crate) mod handle_slot;
 pub mod inbound;
 pub(crate) mod run_scratch;
 pub(crate) mod keyed_parks;
@@ -400,6 +401,14 @@ pub(crate) fn take_awaiting_sidecar(payload: Value) -> (Value, Option<HashSet<St
     (payload, awaiting)
 }
 
+/// Why a payload's `_awaitingInit` is not a client's mount; [`take_awaiting_sidecar`] is only given one that is.
+pub(crate) fn awaiting_sidecar_refusal(payload: &Value) -> Option<&'static str> {
+    let Value::Object(map) = payload else { return None };
+    let sidecar = map.get("_awaitingInit")?;
+    let names = sidecar.as_list().is_some_and(|list| list.iter().all(|name| name.as_str().is_some()));
+    (!names).then_some("`_awaitingInit` is a list of trait names")
+}
+
 /// Put a client's mount back on a payload (the inverse of [`take_awaiting_sidecar`]).
 fn with_awaiting_sidecar(payload: Value, awaiting: &HashSet<String>) -> Value {
     let mut map = match payload {
@@ -415,33 +424,32 @@ fn with_awaiting_sidecar(payload: Value, awaiting: &HashSet<String>) -> Value {
     Value::Object(map)
 }
 
-impl RuntimeKernel {
+/// What one listener's `when` guard is judged on.
+struct ListenGuard<'a> {
+    guard: &'a SExpression,
+    trait_name: &'a str,
+    row: &'a str,
+    source_payload: &'a Value,
+    from: &'a str,
+    now: f64,
+    user: &'a Value,
+    view: &'a DispatchView,
 }
 
 impl crate::kernel::Turn<'_> {
     /// Whether a listener's `when` guard passes: it reads the context every guard reads (EXEC-STEP-1a), with `source_payload`
     /// as `@payload`, `from` as `@state`, the dispatch stamp `now`, the viewer `user` and the listener's own frame of `row` as
     /// `@entity` (EXEC-STEP-1). A trait the program does not register has no guard to pass.
-    #[allow(clippy::too_many_arguments)]
-    fn listen_guard_passes(
-        &self,
-        guard: &SExpression,
-        trait_name: &str,
-        row: &str,
-        source_payload: &Value,
-        from: &str,
-        now: f64,
-        user: &Value,
-        view: &DispatchView,
-    ) -> bool {
-        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
+    fn listen_guard_passes(&self, at: ListenGuard<'_>) -> bool {
+        let ListenGuard { guard, trait_name, row, source_payload, from, now, user, view } = at;
+        let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
             return false;
         };
         let mut ctx = self.step_context(self.step_facts(&trait_def, from, source_payload.clone(), user, now));
         ctx.from_state = Some(std::sync::Arc::from(from));
         view.apply(&mut ctx);
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
-        let entity = self.with_store_ask_id(self.read_trait_entity(trait_name, entity_type, row), row);
+        let entity = self.kernel().with_store_ask_id(self.read_trait_entity(trait_name, entity_type, row), row);
         if !entity.is_null() {
             ctx.set_entity_shared(entity);
         }
@@ -646,11 +654,9 @@ pub struct RuntimeKernel {
     refusals: Arc<refusals::Refusals>,
     /// The trait and event of the unit that took `unit_steps_peak` steps, with that count.
     heaviest_unit: Arc<orbital_core_base::sync::Mutex<(u64, String, String)>>,
-    /// This kernel among the kernels of the process: what an owner's per-step staging is held under.
-    id: u64,
     /// Runs the schedulers' dispatches with the host's answers, once a host offers to ([`Self::serve_owners`]).
     owner_runner: Arc<RwLock<Option<std::sync::Weak<dyn owners::OwnerRunner>>>>,
-    here_runner: Arc<RwLock<Option<Arc<here_runner::HereRunner>>>>,
+    here_runner: Arc<handle_slot::HandleSlot<here_runner::HereRunner>>,
     /// The host scopes open on each thread, innermost last ([`Self::open_host_scope`]); shared by every kernel of a program.
     /// This kernel as its schedulers' program, set when a host offers to run them.
     self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
@@ -834,7 +840,6 @@ impl RuntimeKernel {
     ) -> Self {
         let event_bus = shared_bus();
         let program: program_snapshot::ProgramSlot = Arc::default();
-        let id = NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let io = Arc::new(
             IoPort::new(entity_source, config.service_handler.clone(), config.substrate_handler.clone())
                 .with_clock(config.clock.clone())
@@ -922,7 +927,7 @@ impl RuntimeKernel {
             Arc::clone(&self_ref),
         ));
         let store_calls = crate::kernel::store_park::StoreCalls::clocked(config.clock.clone());
-        let kernel = Self {
+        Self {
             config,
             machine: StateMachineCore::new(),
             effect_executor,
@@ -967,7 +972,6 @@ impl RuntimeKernel {
             first_runs_left: std::sync::atomic::AtomicUsize::new(0),
             refusals: Arc::default(),
             heaviest_unit: Arc::default(),
-            id,
             owner_runner: Arc::default(),
             here_runner: Arc::default(),
             self_ref,
@@ -997,8 +1001,6 @@ impl RuntimeKernel {
             guest_seq: Arc::default(),
             renders,
         }
-        ;
-        kernel
     }
 
     /// Tell the render store which entity types the kernel has written since it last heard, so the slots
@@ -1018,11 +1020,16 @@ impl RuntimeKernel {
         self.settings.host_credential.write().replace(credential) != Some(credential)
     }
 
+    /// What [`Self::set_host_credential`] last said; `None` until the host says.
+    pub fn host_credential(&self) -> Option<page_circuit::HostCredential> {
+        *self.settings.host_credential.read()
+    }
+
     pub fn set_dispatch_observer(
         &self,
         observer: Option<Arc<crate::dispatch_trace::DispatchObserver>>,
     ) {
-        *self.settings.dispatch_observer.write() = observer;
+        self.settings.dispatch_observer.set(observer);
     }
 
     /// Record every step's `@entity` after its effects next to the one it read at its start (propositions are judged
@@ -1049,7 +1056,7 @@ impl RuntimeKernel {
 
     /// The host's cost meter (EXEC-COST-1); without one, a cost scope measures nothing.
     pub fn set_cost_meter(&self, meter: Option<Arc<dyn orbital_core_base::cost::CostMeter>>) {
-        *self.settings.cost_meter.write() = meter;
+        self.settings.cost_meter.set(meter);
     }
 
     /// Tag the JSON log lines this kernel's event steps write, on whatever thread runs them.
@@ -1064,7 +1071,7 @@ impl RuntimeKernel {
     }
 
     pub fn cost_meter(&self) -> Option<Arc<dyn orbital_core_base::cost::CostMeter>> {
-        self.settings.cost_meter.read().clone()
+        self.settings.cost_meter.get()
     }
 
     /// The bytes each of this kernel's tables holds (EXEC-COST-2).
@@ -1121,14 +1128,13 @@ impl RuntimeKernel {
         &self.event_bus
     }
 
-    /// Answer the `os/` asks this kernel makes with no journal in flight (a client role's) through `direct`
-    /// ([`super::resumable::DirectOs`]); `None` leaves them unanswered.
-
     /// The traits a client kernel mounts when it loads its program (`dispatchKernel.mount`).
     pub fn dispatch_kernel_mounts(&self) -> Vec<String> {
         self.program().dispatch_kernel.as_ref().map(|kernel| kernel.mount.clone()).unwrap_or_default()
     }
 
+    /// Answer the `os/` asks this kernel makes with no journal in flight (a client role's) through `direct`
+    /// ([`super::resumable::DirectOs`]); `None` leaves them unanswered.
     pub fn set_direct_os(&self, direct: Option<Arc<dyn super::resumable::DirectOs>>) {
         self.io.set_direct_os(direct);
     }
@@ -1184,7 +1190,7 @@ impl crate::kernel::Turn<'_> {
         let mut ctx = BindingContext::new();
         self.meter(&mut ctx);
         ctx.set_user(viewer);
-        self.rows.resolve_rows(reference, &ctx)
+        self.kernel().rows.resolve_rows(reference, &ctx)
     }
 }
 
@@ -1426,6 +1432,7 @@ pub mod lazy;
 pub mod mount_barrier;
 mod dispatch;
 mod ticks;
+mod dispatch_own;
 pub use ticks::TickRow;
 mod client_leg;
 pub mod request;
@@ -1600,7 +1607,7 @@ impl RuntimeKernel {
     }
 
     /// The steps, trait and event of the heaviest unit the program ran.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn heaviest_unit(&self) -> (u64, String, String) {
         self.heaviest_unit.lock().clone()
     }
@@ -1697,7 +1704,7 @@ impl crate::kernel::Turn<'_> {
         if !self.scratch().cost.is_open() {
             return None;
         }
-        self.settings.cost_meter.read().clone().map(orbital_core_base::cost::CostStart::begin)
+        self.kernel().settings.cost_meter.get().map(orbital_core_base::cost::CostStart::begin)
     }
 
     /// Where the notice list of this turn's run stands as a measured step starts.
@@ -1740,8 +1747,28 @@ mod endpoint_mount_tests;
 
 #[cfg(test)]
 mod failure_names_tests {
-    use super::KernelError;
+    use super::page_circuit::HostCredential;
+    use super::{KernelConfig, KernelError, RuntimeKernel};
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::failure::FailureKind;
+    use std::sync::Arc;
+
+    fn client() -> Arc<RuntimeKernel> {
+        RuntimeKernel::new(RuntimeEnvironment::Client, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
+    }
+
+    #[test]
+    fn a_set_host_credential_is_read_back() {
+        let kernel = client();
+        kernel.set_host_credential(HostCredential::Held);
+        assert_eq!(kernel.host_credential(), Some(HostCredential::Held));
+    }
+
+    #[test]
+    fn control_no_credential_reads_none() {
+        assert_eq!(client().host_credential(), None);
+    }
 
     #[test]
     fn failures_once_named_by_text_map_through_the_one_table() {

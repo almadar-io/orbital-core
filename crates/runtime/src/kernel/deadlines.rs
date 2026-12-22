@@ -290,7 +290,7 @@ impl RuntimeKernel {
     /// can answer anything, the declared ticks, the armed deadlines and a quiet session's expiry alike; `None` while nothing is ever due (no tick
     /// declared, or the clock paused with no deadline armed). A host sleeps until then.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        let clock = self.deadlines.clock.lock();
+        let mut clock = self.deadlines.clock.lock();
         let ticks = clock.next_due_in_ms(now_ms);
         let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
         ticks.into_iter().chain(deadline).chain(self.session_lives.next_expiry_in_ms()).min()
@@ -390,7 +390,7 @@ impl RuntimeKernel {
     }
 
     /// The monotonic `now` the clock's interval phases are read at: this host's own, where the kernel keeps one.
-    fn clock_monotonic_ms(&self) -> u64 {
+    pub(super) fn clock_monotonic_ms(&self) -> u64 {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         return self.monotonic_ms();
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -543,7 +543,7 @@ impl crate::kernel::Turn<'_> {
     /// Read again the deadlines of every row `outcomes` stepped, for each deadline tick of its trait, each in the session
     /// that owns the row: the session this dispatch stepped in, or the program session for a program-wide trait.
     pub(super) fn rearm_deadlines(&self, outcomes: &DispatchOutcomes) {
-        let defs = self.program().trait_definitions.clone();
+        let defs = self.kernel().program().trait_definitions.clone();
         let mut touched: Vec<(Arc<TraitDefinition>, String, String)> = Vec::new();
         for (trait_name, result) in outcomes {
             let Some(def) = defs.get(trait_name) else { continue };
@@ -563,9 +563,9 @@ impl crate::kernel::Turn<'_> {
         let stepped_for = stepped_in.clone().or_else(|| self.thread_asker());
         let now = self.stamp_now();
         for (def, state_entity, entity_id) in touched {
-            let session = match self.owner_class(&def.name) {
+            let session = match self.kernel().owner_class(&def.name) {
                 super::owners::OwnerClass::Shared => None,
-                _ if self.program_wide(&def.name) => None,
+                _ if self.kernel().program_wide(&def.name) => None,
                 _ => stepped_in.clone(),
             };
             let _owner = match &session {
@@ -575,14 +575,14 @@ impl crate::kernel::Turn<'_> {
             let Some(key) = table_key(session.as_deref()) else { continue };
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
                 let due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
-                self.records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
+                self.kernel().records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
             }
             // A program-session row armed by a step that worked for a viewer fires working for that viewer (EXEC-FIELD-3).
             if session.is_none() {
-                self.records.deadline_armed_for(&key, &def.name, (state_entity, entity_id), stepped_for.clone());
+                self.kernel().records.deadline_armed_for(&key, &def.name, (state_entity, entity_id), stepped_for.clone());
             }
         }
-        self.wake_moved();
+        self.kernel().wake_moved();
     }
 
     /// The instant `tick` is due on a row, or `None` when the row is not armed: its trait is outside the tick's states,
@@ -605,7 +605,7 @@ impl crate::kernel::Turn<'_> {
                 let ctx = match self.tick_context(def, &current_state, entity_id, now) {
                     Ok((ctx, _)) => ctx,
                     Err(fault) => {
-                        self.deadlines.note_instant_failed();
+                        self.kernel().deadlines.note_instant_failed();
                         tracing::error!(
                             target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
                             trait_name = %def.name, tick = %tick.name, error = %fault.into_kernel(),
@@ -614,7 +614,7 @@ impl crate::kernel::Turn<'_> {
                         return None;
                     }
                 };
-                Some(self.instant_of(&def.name, &tick.name, at, &ctx)?)
+                Some(self.kernel().instant_of(&def.name, &tick.name, at, &ctx)?)
             }
             None => None,
         };

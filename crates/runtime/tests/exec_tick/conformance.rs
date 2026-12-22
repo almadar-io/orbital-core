@@ -56,11 +56,13 @@ fn client_tick(effects: Json) -> TickDispatch {
             ],
             "traits": [{
                 "name": "Editor", "linkedEntity": "Draft", "dispatch": "client",
-                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [] },
+                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [
+                    { "from": "editing", "to": "editing", "event": "INIT", "effects": [["set", "@entity.saved", 0]] }] },
                 "ticks": [{ "name": "autosave", "interval": 1000, "effects": effects }]
             }]
         }]
     }));
+    kernel.program_turn().dispatch_with_server_leg("Main", "Editor", None, "INIT", Value::Null, None).unwrap();
     kernel.program_turn().dispatch_tick("Main", "Editor", None, "autosave", Some("tab-1")).unwrap()
 }
 
@@ -74,7 +76,8 @@ fn exec_tick_3_a_browser_stored_write_leaves_as_one_tick_leg_with_the_pre_tick_s
     let from = leg.traits.as_ref().and_then(|t| t.first()).map(|t| t.from.as_str());
     assert_eq!(from, Some("editing"), "the leg carries the trait's pre-tick state");
     let row = serde_json::to_value(leg.entity_by_trait.as_ref().and_then(|rows| rows.get("Editor"))).expect("row serializes");
-    assert_ne!(row.get("saved"), Some(&json!(1.0)), "the leg carries the pre-tick row, not the tick's own write: {row}");
+    assert!(row.is_object(), "control: the leg carries a row: {row}");
+    assert_eq!(row.get("saved").and_then(|v| v.as_f64()), Some(0.0), "the leg carries the pre-tick row, not the tick's own write: {row}");
 }
 
 #[test]

@@ -98,9 +98,9 @@ fn served_program(program: OrbitalSchema) -> Served {
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -247,7 +247,12 @@ fn a_completion_for_a_key_the_yielded_cascade_asked_waits_for_the_whole_cascade(
     assert_eq!(line_state(&served.kernel, "a"), "running", "the chain ended in its first turn");
     let (key, site) = served.asked.lock().unwrap().first().cloned().expect("the chain asked its keyed ask");
     let sink = Arc::clone(&served.sink);
-    std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+    let (completed_tx, completed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))));
+        let _ = completed_tx.send(());
+    });
+    completed.recv_timeout(Duration::from_secs(5)).expect("the completion was handed to the kernel");
     schedule.run_free();
     until("the chain and its completion ran", || matches!(line_state(&served.kernel, "a").as_str(), "answered" | "early") && !served.kernel.owner_work_in_flight());
     assert_eq!(line_state(&served.kernel, "a"), "answered", "the completion stepped the row inside the yielded chain");
@@ -284,6 +289,20 @@ fn cell_state(kernel: &RuntimeKernel, row: &str) -> String {
     kernel.program_turn().get_state("Cell", Some(row)).map(|s| s.current_state).unwrap_or_default()
 }
 
+/// The schedule `kernel` follows from here, running free.
+fn recorded(kernel: &RuntimeKernel) -> Arc<Schedule> {
+    let schedule = Schedule::new();
+    schedule.run_free();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule
+}
+
+/// How many deliveries of `event` to `Cell` ran: a row reads as freed too when its send never ran.
+fn delivered(schedule: &Schedule, event: &str) -> usize {
+    let what = format!("deliver:Cell:{event}");
+    messages(schedule).iter().filter(|(_, ran)| *ran == what).count()
+}
+
 fn send_key(kernel: &RuntimeKernel, event: &str, key: &str) {
     kernel.detached_turn().dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
 }
@@ -294,11 +313,12 @@ fn send_key(kernel: &RuntimeKernel, event: &str, key: &str) {
 fn a_keyed_instance_back_in_its_initial_state_is_freed_and_one_left_elsewhere_stays() {
     let served = served_program(resting_program());
     let kernel = &served.kernel;
+    let schedule = recorded(kernel);
     send_key(kernel, "SEND_PING", "a");
-    until("the pinged row was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
+    until("the pinged row was freed", || delivered(&schedule, "PING") == 1 && !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
     let base = table(kernel, "states");
     send_key(kernel, "SEND_PING", "c");
-    until("the second pinged row was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "c").is_empty());
+    until("the second pinged row was freed", || delivered(&schedule, "PING") == 2 && !kernel.owner_work_in_flight() && cell_state(kernel, "c").is_empty());
     assert_eq!(table(kernel, "states"), base, "the freed instance is still counted");
     send_key(kernel, "SEND_HOP", "b");
     until("the hopped row was stepped", || cell_state(kernel, "b") == "hopped");
@@ -317,16 +337,18 @@ fn a_keyed_instance_whose_record_field_holds_its_default_bytes_again_is_freed() 
         json!([["set", "@entity.seen", { "pos": 0, "tail": ["bytes/from-string", ""] }]]);
     let served = served_program(from_json_value(&program).unwrap());
     let kernel = &served.kernel;
+    let schedule = recorded(kernel);
     send_key(kernel, "SEND_PING", "a");
-    until("the row back at its default bytes was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
+    until("the row back at its default bytes was freed", || delivered(&schedule, "PING") == 1 && !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
 }
 
 #[test]
 fn control_a_freed_key_used_again_is_built_afresh_in_its_initial_state() {
     let served = served_program(resting_program());
     let kernel = &served.kernel;
+    let schedule = recorded(kernel);
     send_key(kernel, "SEND_PING", "a");
-    until("the pinged row was freed", || !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
+    until("the pinged row was freed", || delivered(&schedule, "PING") == 1 && !kernel.owner_work_in_flight() && cell_state(kernel, "a").is_empty());
     send_key(kernel, "SEND_HOP", "a");
     until("the freed key stepped from its initial state again", || cell_state(kernel, "a") == "hopped");
 }

@@ -73,7 +73,7 @@ fn program() -> OrbitalSchema {
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     ran: Arc<Mutex<Vec<String>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
@@ -104,9 +104,9 @@ fn serving(config: orbital_core_runtime::config::KernelConfig) -> Served {
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -214,7 +214,7 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
             turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait()
         } else {
             let scope = sink.begin_dispatch();
-            let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+            let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             turn.start_dispatch("Desk", None, "LOOK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask))
         };
         let _ = tx.send(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
@@ -226,7 +226,7 @@ fn look_on_a_thread(served: &Served, session: Option<&'static str>) -> Receiver<
 /// the process whose parked dispatch it is answering. `held` records whether the session's own next message, sent by the
 /// answering thread as the nesting began, was refused with a named end (the thread's wait on it would be its own answer's
 /// wait) rather than queued.
-fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, session: Option<&str>, ask: &orbital_core_runtime::kernel::Answering, request: &IoRequest) -> IoAnswer {
+fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &dyn CompletionAnswerer, nested: &RefCell<Option<Looked>>, held: &std::cell::Cell<Option<bool>>, session: Option<&str>, ask: &orbital_core_runtime::kernel::Answering, request: &IoRequest) -> IoAnswer {
     match request {
         IoRequest::CallService { key: None, .. } => {
             let own_next = match (held.get().is_none(), session) {
@@ -247,7 +247,7 @@ fn serve_nesting(kernel: &Arc<RuntimeKernel>, scope: &DispatchScope, answer: &Co
             *nested.borrow_mut() = Some(result.map(|outcomes| looked(&outcomes)).map_err(|e| e.to_string()));
             IoAnswer::Service(Ok(Value::Null))
         }
-        other => scope.answer(&|inner| answer(ask, inner), other),
+        other => scope.answer(&|inner| answer.answer(ask, inner), other),
     }
 }
 

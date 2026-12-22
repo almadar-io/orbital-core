@@ -616,7 +616,6 @@ pub fn apply_read_access(
 
 /// The one fetch-scoping owner every `FetchHandler` calls: `@read` ∧ `filter:`, then offset, then limit.
 /// Returns the row count before offset/limit (the fetch payload's `totalCount`).
-#[allow(clippy::too_many_arguments)]
 pub fn scope_fetched_rows(
     rows: &mut Vec<Value>,
     policy: Option<&Policy>,
@@ -877,12 +876,7 @@ pub fn missing_required_fields(required: &[String], data: &Value) -> Vec<String>
         .iter()
         .filter(|name| {
             let value = obj.and_then(|o| o.get(name.as_str()));
-            match value {
-                None => true,
-                Some(Value::Null) => true,
-                Some(Value::String(s)) if s.is_empty() => true,
-                _ => false,
-            }
+            matches!(value, None | Some(Value::Null)) || matches!(value, Some(Value::String(s)) if s.is_empty())
         })
         .cloned()
         .collect()
@@ -1092,21 +1086,23 @@ fn with_program_fact(ctx: &BindingContext) -> BindingContext {
     stamped
 }
 
+/// The write [`plan_write`] plans.
+pub struct WritePlan<'a> {
+    pub policies: Option<&'a EntityAccessPolicies>,
+    pub entity: &'a str,
+    pub op: PersistOperation,
+    pub data: &'a Value,
+    pub existing: Existing<'a>,
+    pub actor: WriteActor,
+    pub mode: WriteMode,
+}
+
 /// The one plan of a write: the anonymous check, the row made ([`prepare_new_row`]), the `@derived` fields, then the
 /// rules that read the data (required columns, `@create server`, `@create`) or the row (`@update`, the field rules,
 /// `@delete`). A persist, a batch op, `access-check` and a host's check all plan here. An entity the kernel does not
 /// know (`policies` none) has no rules: its data is the plan.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_write(
-    policies: Option<&EntityAccessPolicies>,
-    entity: &str,
-    op: PersistOperation,
-    data: &Value,
-    existing: Existing<'_>,
-    actor: WriteActor,
-    mode: WriteMode,
-    ctx: &BindingContext,
-) -> Result<Planned, Denied> {
+pub fn plan_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Planned, Denied> {
+    let WritePlan { policies, entity, op, data, existing, actor, mode } = write;
     let Some(policies) = policies else {
         return Ok(Planned { data: data.clone(), derived_row: None });
     };
@@ -1449,6 +1445,15 @@ pub fn bind_held<'a>(
     }
     let named = Value::array(directives.iter().map(|directive| (*directive).clone()).collect::<Vec<Value>>());
     std::borrow::Cow::Owned(resolve_held(&named, identity_fields, source, ctx))
+}
+
+pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identity_field, user_field_of};
+
+/// Whether `def` is a `[runtime]` entity with [`now_defaults`]: an instance that never writes a row holds them in its
+/// frame, resolved when the frame first exists (owner ruling 2026-12-01). Allocates nothing.
+pub fn has_runtime_now_defaults(def: &EntityDefinition) -> bool {
+    def.persistence == Some(orbital_core_base::schema::Persistence::Runtime)
+        && def.fields.iter().any(|f| stamps_at_birth(f, false))
 }
 
 #[cfg(test)]
@@ -1830,7 +1835,8 @@ mod tests {
     fn plan(policies: &EntityAccessPolicies, op: PersistOperation, existing: Existing<'_>, program_step: bool) -> Result<Planned, Denied> {
         let ctx = BindingContextBuilder::new().build();
         let actor = WriteActor { program_step, ..WriteActor::default() };
-        plan_write(Some(policies), "Note", op, &row("n1", "member-1"), existing, actor, WriteMode::Apply, &ctx)
+        let data = row("n1", "member-1");
+        plan_write(WritePlan { policies: Some(policies), entity: "Note", op, data: &data, existing, actor, mode: WriteMode::Apply }, &ctx)
     }
 
     #[test]
@@ -1937,9 +1943,11 @@ mod tests {
         };
         let actor = |program_step: bool| WriteActor { program_step, ..WriteActor::default() };
         for (op, row_at) in [(PersistOperation::Create, Existing::Absent), (PersistOperation::Delete, Existing::Check(&existing))] {
-            let step = plan_write(Some(&policies), "Note", op, &row("n1", "member-2"), row_at, actor(true), WriteMode::Apply, &at(true));
+            let data = row("n1", "member-2");
+            let write = |program_step: bool| WritePlan { policies: Some(&policies), entity: "Note", op, data: &data, existing: row_at, actor: actor(program_step), mode: WriteMode::Apply };
+            let step = plan_write(write(true), &at(true));
             assert!(step.is_ok(), "{op:?}: an anonymous requester's program step is admitted by the program arm: {step:?}");
-            let refused = plan_write(Some(&policies), "Note", op, &row("n1", "member-2"), row_at, actor(false), WriteMode::Apply, &at(false));
+            let refused = plan_write(write(false), &at(false));
             assert!(refused.is_err(), "{op:?}: control: an anonymous viewer's own step carries no program fact");
         }
     }
@@ -1948,7 +1956,9 @@ mod tests {
     fn edge_the_seed_writer_creates_where_the_entity_states_nothing() {
         let ctx = BindingContextBuilder::new().build();
         let actor = WriteActor { seed_writer: true, ..WriteActor::default() };
-        assert!(plan_write(Some(&undeclared()), "Note", PersistOperation::Create, &row("n1", "m"), Existing::Absent, actor, WriteMode::Apply, &ctx).is_ok());
+        let (policies, data) = (undeclared(), row("n1", "m"));
+        let write = WritePlan { policies: Some(&policies), entity: "Note", op: PersistOperation::Create, data: &data, existing: Existing::Absent, actor, mode: WriteMode::Apply };
+        assert!(plan_write(write, &ctx).is_ok());
     }
 }
 
@@ -2061,16 +2071,4 @@ mod role_satisfying_policy_tests {
             Some(("role".to_string(), "owner".to_string()))
         );
     }
-}
-
-#[allow(unused_imports)]
-use orbital_core_base::entity_vocabulary::{USER_SIGIL};
-#[allow(unused_imports)]
-pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identity_field, user_field_of};
-
-/// Whether `def` is a `[runtime]` entity with [`now_defaults`]: an instance that never writes a row holds them in its
-/// frame, resolved when the frame first exists (owner ruling 2026-12-01). Allocates nothing.
-pub fn has_runtime_now_defaults(def: &EntityDefinition) -> bool {
-    def.persistence == Some(orbital_core_base::schema::Persistence::Runtime)
-        && def.fields.iter().any(|f| stamps_at_birth(f, false))
 }

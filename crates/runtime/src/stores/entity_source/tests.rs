@@ -410,7 +410,7 @@ fn control_an_entity_without_a_declared_collection_is_named_by_the_entity() {
 fn an_op_for_an_unknown_entity_key_is_refused_not_written_to_table_zero() {
     let cache = InMemoryEntityCache::new();
     let (mut note, mut task) = (RowTable::default(), RowTable::default());
-    let keys = vec!["Note".to_string(), "Task".to_string()];
+    let keys = ["Note".to_string(), "Task".to_string()];
     let batch: RowWriteBatch = from_json_value(&serde_json::json!({
         "ops": [
             {"kind": "upsert", "entityType": "Task", "data": {"id": "t1"}},
@@ -419,7 +419,7 @@ fn an_op_for_an_unknown_entity_key_is_refused_not_written_to_table_zero() {
         "onFailure": "atomic"
     }))
     .unwrap();
-    let op_keys = vec!["Task".to_string(), "Ghost".to_string()];
+    let op_keys = ["Task".to_string(), "Ghost".to_string()];
     let (outcomes, _) = cache.apply_batch_locked(&mut [&mut note, &mut task], &keys, &op_keys, &[], &batch);
     assert!(
         matches!(outcomes.as_slice(), [RowWriteOutcome::RolledBack, RowWriteOutcome::Failed { .. }]),
@@ -433,15 +433,35 @@ fn an_op_for_an_unknown_entity_key_is_refused_not_written_to_table_zero() {
 fn control_an_op_for_a_known_entity_key_is_written_to_its_table() {
     let cache = InMemoryEntityCache::new();
     let (mut note, mut task) = (RowTable::default(), RowTable::default());
-    let keys = vec!["Note".to_string(), "Task".to_string()];
+    let keys = ["Note".to_string(), "Task".to_string()];
     let batch: RowWriteBatch = from_json_value(&serde_json::json!({
         "ops": [{"kind": "upsert", "entityType": "Task", "data": {"id": "t1"}}],
         "onFailure": "atomic"
     }))
     .unwrap();
-    let op_keys = vec!["Task".to_string()];
+    let op_keys = ["Task".to_string()];
     let (outcomes, _) = cache.apply_batch_locked(&mut [&mut note, &mut task], &keys, &op_keys, &[], &batch);
     assert!(matches!(outcomes.as_slice(), [RowWriteOutcome::Created { .. }]), "{outcomes:?}");
     assert!(task.contains_key("t1"));
     assert!(note.is_empty());
+}
+
+fn two_notes() -> InMemoryEntityCache {
+    let cache = InMemoryEntityCache::new();
+    for id in ["n1", "n2"] {
+        cache
+            .create("Note", &obj(&[("id", Value::string(id))]))
+            .expect("create");
+    }
+    cache
+}
+
+#[test]
+fn a_list_limited_to_zero_reads_no_row() {
+    assert!(two_notes().list_limited("Note", 0).expect("list").is_empty());
+}
+
+#[test]
+fn a_list_limited_to_one_reads_one() {
+    assert_eq!(two_notes().list_limited("Note", 1).expect("list").len(), 1);
 }

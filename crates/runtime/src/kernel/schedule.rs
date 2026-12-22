@@ -41,7 +41,7 @@ struct Points {
     here_picks: bool,
 }
 
-pub use super::process::RecordedEntry;
+pub use super::process::{RecordedEntry, RecordedMessage};
 
 /// One point a kernel passed: the mailbox it was passed on (`pick` for a pick point) and what was passed there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,16 +86,16 @@ impl RecordedEntry {
         let text = |field: &Option<String>| field.clone().unwrap_or_default();
         let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
         let frame = self.process.strip_prefix("store-call:");
-        let message = |what: Option<String>| PointStep::Message { kind: self.message, what };
+        let message = |what: Option<String>| PointStep::Message { kind: self.message.as_str(), what };
         match (self.message, frame) {
-            ("completion", Some(frame)) => PointStep::Named(format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default())),
-            ("completion", None) => message(Some(format!("{}:{key}", self.completion.unwrap_or_default()))),
-            ("continue", Some(frame)) => PointStep::Named(format!("store-call:{frame}:continue:{key}")),
-            ("pass", _) => PointStep::Named(format!("store-call:{key}:pass")),
-            ("dispatch", _) => message(None),
-            ("tick" | "due-tick", _) => message(Some(format!("{trait_name}:{tick}"))),
-            ("deliver" | "call", _) => message(Some(format!("{trait_name}:{event}"))),
-            _ => message(Some(key)),
+            (RecordedMessage::Completion, Some(frame)) => PointStep::Named(format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default())),
+            (RecordedMessage::Completion, None) => message(Some(format!("{}:{key}", self.completion.unwrap_or_default()))),
+            (RecordedMessage::Continue, Some(frame)) => PointStep::Named(format!("store-call:{frame}:continue:{key}")),
+            (RecordedMessage::Pass, _) => PointStep::Named(format!("store-call:{key}:pass")),
+            (RecordedMessage::Dispatch, _) => message(None),
+            (RecordedMessage::Tick | RecordedMessage::DueTick, _) => message(Some(format!("{trait_name}:{tick}"))),
+            (RecordedMessage::Deliver | RecordedMessage::Call, _) => message(Some(format!("{trait_name}:{event}"))),
+            (RecordedMessage::Continue, None) | (RecordedMessage::EndSession | RecordedMessage::HostRun | RecordedMessage::Drop, _) => message(Some(key)),
         }
     }
 }
@@ -142,6 +142,14 @@ impl Runnable for Picked {
 
     fn process(&self) -> String {
         self.ready.process()
+    }
+
+    fn pool(&self) -> u64 {
+        self.ready.pool()
+    }
+
+    fn scheduled_name(&self) -> String {
+        self.ready.scheduled_name()
     }
 }
 
@@ -402,9 +410,13 @@ impl RuntimeKernel {
     /// program runs its owners on follow it too, as `scheduler-<n>`.
     pub fn follow_schedule(&self, schedule: Arc<Schedule>, label: &str) {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        if let Some(runner) = self.here_runner.read().as_ref() {
-            schedule.points.lock().unwrap_or_else(PoisonError::into_inner).here_picks = true;
-            runner.queue().follow(schedule.clone());
+        {
+            // A guest's queue is its opener's: following it would drive the opener's processes.
+            let own = self.here_runner.get().and_then(|runner| runner.shared_queue()).filter(|_| self.owners.guest_name.read().is_none());
+            if let Some(queue) = own {
+                schedule.points.lock().unwrap_or_else(PoisonError::into_inner).here_picks = true;
+                queue.follow(self.owners.id(), schedule.clone());
+            }
         }
         *self.schedule.write() = Some((schedule, label.to_string()));
         self.store_calls.follow(self.schedule_tap_at(None));
@@ -459,7 +471,7 @@ impl RuntimeKernel {
 
 impl crate::kernel::Turn<'_> {
     pub(crate) fn schedule_point(&self, point: &str) {
-        self.schedule_point_at(self.owner_index(), point);
+        self.kernel().schedule_point_at(self.owner_index(), point);
     }
 
     /// Record `<label>:<point>` in the schedule this kernel follows, without stopping there.
@@ -470,7 +482,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     pub(crate) fn schedule_tap(&self) -> Option<ScheduleTap> {
-        self.schedule_tap_at(self.owner_index())
+        self.kernel().schedule_tap_at(self.owner_index())
     }
 }
 
@@ -607,14 +619,14 @@ mod tests {
 
     #[test]
     fn a_completions_key_stays_whole_in_what_the_message_names() {
-        let entry = RecordedEntry { completion: Some("complete"), key: Some("a:b".to_string()), ..RecordedEntry::of("program".to_string(), "completion") };
+        let entry = RecordedEntry { completion: Some("complete"), key: Some("a:b".to_string()), ..RecordedEntry::of("program".to_string(), RecordedMessage::Completion) };
         assert_eq!(entry.step(), PointStep::Message { kind: "completion", what: Some("complete:a:b".to_string()) });
         assert_eq!(PassedPoint { mailbox: "program".to_string(), step: entry.step() }.to_string(), "program:message:completion:complete:a:b");
     }
 
     #[test]
     fn control_a_frames_completion_is_a_named_point_not_a_message() {
-        let entry = RecordedEntry { completion: Some("complete"), key: Some("k".to_string()), ..RecordedEntry::of("store-call:f".to_string(), "completion") };
+        let entry = RecordedEntry { completion: Some("complete"), key: Some("k".to_string()), ..RecordedEntry::of("store-call:f".to_string(), RecordedMessage::Completion) };
         assert_eq!(entry.step(), PointStep::Named("store-call:f:completion:complete:k".to_string()));
     }
 

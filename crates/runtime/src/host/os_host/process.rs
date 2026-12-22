@@ -6,7 +6,7 @@ use super::args::{arg_bytes, arg_i64, arg_opt, arg_str, bytes_value, denied};
 use super::fs::FdEntry;
 use super::read_gate::KeptBytes;
 use super::supervise::Exit;
-use super::OsHost;
+use super::{workers, AnswerTarget, Keyed, OsDone, OsHost};
 use crate::resumable::CallSite;
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
 use orbital_core_base::os_grants::{FsMode, OsGrants, StdioKind};
@@ -473,9 +473,8 @@ pub(super) fn wait_later(
     };
     let watcher = {
         let (completions, key) = (completions.clone(), key.clone());
-        #[allow(clippy::disallowed_methods)] // a child process's waiter: host I/O, never a kernel step
-        super::supervise::spawn(
-            format!("os-wait-{pid}"),
+        watch_exit(
+            pid,
             move || {
                 let awaited = await_exit(pid).map_err(|e| io_error(op, &e));
                 if completions.claim_current(&key, lease) {
@@ -486,10 +485,49 @@ pub(super) fn wait_later(
             gave_up,
         )
     };
-    watcher.map(drop).map_err(|e| {
+    watcher.map_err(|e| {
         completions.cancel_current(&key, lease);
         io_error(op, &e)
     })
+}
+
+/// A child's waiter holds a thread of its own for as long as the child lives.
+#[allow(clippy::disallowed_methods)] // a child process's waiter: host I/O, never a kernel step
+fn watch_exit(pid: i64, body: impl FnMut() -> Exit + Send + 'static, gave_up: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    super::supervise::spawn(format!("os-wait-{pid}"), body, gave_up).map(drop)
+}
+
+/// An unkeyed `os/wait` that is later work.
+pub(super) fn wait_to(args: &[Value], done: OsDone, host: &OsHost<'_>) {
+    let op = OsOp::Wait;
+    let table = host.handles.process.children.clone();
+    let asked = || -> Result<i64, OsError> {
+        let pid = arg_i64(args, 0, op)?;
+        if !table.lock().contains_key(&pid) {
+            return Err(err(OsErrorKind::Closed, op, format!("pid {pid} is not a spawned process")));
+        }
+        Ok(pid)
+    };
+    let pid = match asked() {
+        Ok(pid) => pid,
+        Err(error) => return done.refused(error),
+    };
+    done.run(
+        op,
+        &host.handles.completions,
+        move |job: workers::Job| {
+            let mut job = Some(job);
+            let body = move || {
+                if let Some(job) = job.take() {
+                    job(None);
+                }
+                Exit::Done
+            };
+            watch_exit(pid, body, super::supervise::host_unhealthy)
+        },
+        move || (await_exit(pid).map_err(|e| io_error(op, &e)).and_then(|()| reap(pid, &table)), ()),
+        |()| {},
+    )
 }
 
 /// The signal names the operator table's `os/kill` declares for its `signal` parameter.
@@ -833,8 +871,39 @@ pub(super) fn stdin_later(
     route_stdin(std::io::stdin(), count, key, site, &host.handles.completions, &host.handles.process)
 }
 
-fn route_stdin<R: Read + Send + 'static>(
+/// An unkeyed `os/stdin-read`, which never streams.
+pub(super) fn stdin_to<D: AnswerTarget>(args: &[Value], target: D, host: &OsHost<'_>) -> D::Started {
+    match stdin_count(args, host) {
+        Ok(count) => stdin_once(std::io::stdin(), count, target, &host.handles.completions, &host.handles.process),
+        Err(error) => target.refused(error),
+    }
+}
+
+/// One read of stdin, after every earlier one.
+fn stdin_once<R: Read + Send + 'static, D: AnswerTarget>(
     mut reader: R,
+    count: usize,
+    target: D,
+    completions: &Arc<super::completion::Completions>,
+    process: &ProcTable,
+) -> D::Started {
+    let (held, keep) = (process.stdin_kept.clone(), process.stdin_kept.clone());
+    let turn = process.stdin_reads.ticket(STDIN_LINE);
+    let start = turn.start();
+    target.run(
+        OsOp::StdinRead,
+        completions,
+        move |job| start.submit(job),
+        move || {
+            let (outcome, bytes) = read_kept_or(&held, count, &mut reader);
+            (outcome, (bytes, turn))
+        },
+        move |(bytes, _turn)| keep.keep(STDIN_LINE, bytes),
+    )
+}
+
+fn route_stdin<R: Read + Send + 'static>(
+    reader: R,
     count: usize,
     key: &str,
     site: &CallSite,
@@ -842,22 +911,7 @@ fn route_stdin<R: Read + Send + 'static>(
     process: &ProcTable,
 ) -> Result<(), OsError> {
     if site.emit.on_message.is_none() {
-        let (held, keep) = (process.stdin_kept.clone(), process.stdin_kept.clone());
-        let turn = process.stdin_reads.ticket(STDIN_LINE);
-        let start = turn.start();
-        return super::completion::Completions::spawn_later_keeping(
-            completions,
-            key,
-            site,
-            move |job| start.submit(job),
-            move |_| {
-                let (outcome, bytes) = read_kept_or(&held, count, &mut reader);
-                (outcome, bytes, turn)
-            },
-            |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, super::read_gate::ReadTicket)| completions.deliver(key, site, outcome),
-            move |(_, bytes, _turn)| keep.keep(STDIN_LINE, bytes),
-        )
-        .map_err(|error| super::net::later_error(OsOp::StdinRead, error, key));
+        return stdin_once(reader, count, Keyed { key, site }, completions, process);
     }
     stream_stdin(reader, count, key, site, completions)
 }

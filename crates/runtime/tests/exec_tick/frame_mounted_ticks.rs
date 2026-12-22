@@ -2,6 +2,7 @@
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::EmbeddedKernel;
+use orbital_core_runtime::{Calendar, TickClock};
 use orbital_core_base::schema::types::OrbitalSchema;
 use serde_json::json;
 
@@ -200,6 +201,7 @@ fn a_page_with_no_route_enters_its_traits_and_seeds_none() {
     let entered = k.enter(None, "page", vec!["A".into()]).unwrap();
     assert!(entered.seeds.is_empty());
     assert!(k.enter(None, "page", vec!["A".into()]).unwrap().left.is_empty());
+    assert_eq!(released(&k.leave()), ["A"], "the trait entered, so it leaves");
 }
 
 #[test]
@@ -479,7 +481,9 @@ fn bound_twin() -> EmbeddedKernel {
 
 #[test]
 fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
-    assert_eq!(fired(&bound_twin(), 0), fired(&kernel(), 0));
+    let flat = fired(&kernel(), 0);
+    assert_eq!(flat, ["A", "B"], "control: the flat twin ticks");
+    assert_eq!(fired(&bound_twin(), 0), flat);
 }
 
 #[test]
@@ -487,4 +491,125 @@ fn a_shared_trait_use_mounts_under_its_bound_name() {
     let k = bound_twin();
     k.remount(vec!["B".to_string()]);
     assert_eq!(fired(&k, 0), ["B"]);
+}
+
+fn away_clock() -> TickClock {
+    let tick = |name: &str, visible: bool| json!({ "name": name, "interval": 100, "whileVisible": visible, "effects": [["set", "@entity.n", 1]] });
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [{
+                "name": "A", "linkedEntity": "E", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+                "ticks": [tick("seen", true), tick("beat", false)]
+            }]
+        }]
+    }))
+    .unwrap();
+    TickClock::browser_from_schema(&schema)
+}
+
+fn due_at(clock: &mut TickClock, now_ms: u64) -> Vec<String> {
+    clock.due(now_ms, || Calendar::at(0)).into_iter().map(|(_, tick)| tick.to_string()).collect()
+}
+
+#[test]
+fn an_away_client_skips_only_its_visible_ticks() {
+    let mut clock = away_clock();
+    due_at(&mut clock, 0);
+    clock.set_away(true);
+    assert!(clock.away());
+    assert_eq!(due_at(&mut clock, 100), ["beat"]);
+}
+
+#[test]
+fn control_a_present_client_fires_visible_ticks() {
+    let mut clock = away_clock();
+    due_at(&mut clock, 0);
+    assert_eq!(due_at(&mut clock, 100), ["seen", "beat"]);
+}
+
+#[test]
+fn returning_from_away_fires_no_backlog() {
+    let mut clock = away_clock();
+    due_at(&mut clock, 0);
+    clock.set_away(true);
+    clock.set_away(false);
+    assert_eq!(due_at(&mut clock, 10_000), ["beat"], "the beats of the away span are dropped");
+    assert!(!due_at(&mut clock, 10_099).contains(&"seen".to_string()));
+    assert!(due_at(&mut clock, 10_100).contains(&"seen".to_string()));
+}
+
+fn waking_clock(plain: bool) -> TickClock {
+    let tick = |name: &str, visible: bool| json!({ "name": name, "interval": 100, "whileVisible": visible, "effects": [["set", "@entity.n", 1]] });
+    let ticks = if plain { vec![tick("seen", true), tick("beat", false)] } else { vec![tick("seen", true)] };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [{
+                "name": "A", "linkedEntity": "E", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+                "ticks": ticks
+            }]
+        }]
+    }))
+    .unwrap();
+    TickClock::browser_from_schema(&schema)
+}
+
+#[test]
+fn no_wake_is_named_for_a_visible_tick_while_away() {
+    let mut clock = waking_clock(false);
+    due_at(&mut clock, 0);
+    clock.set_away(true);
+    assert_eq!(clock.next_due_in_ms(50), None);
+    clock.set_away(false);
+    clock.set_on_screen("A", false);
+    assert_eq!(clock.next_due_in_ms(50), None, "off screen is skipped as away is");
+}
+
+#[test]
+fn control_a_wake_is_named_for_a_present_visible_tick_and_for_a_plain_tick_while_away() {
+    let mut present = waking_clock(false);
+    due_at(&mut present, 0);
+    assert_eq!(present.next_due_in_ms(50), Some(50));
+    let mut away = waking_clock(true);
+    due_at(&mut away, 0);
+    away.set_away(true);
+    assert_eq!(away.next_due_in_ms(50), Some(50));
+}
+
+#[test]
+fn coming_back_names_the_next_visible_tick_without_a_burst() {
+    let mut clock = waking_clock(false);
+    due_at(&mut clock, 0);
+    due_at(&mut clock, 60);
+    clock.set_away(true);
+    clock.set_away(false);
+    assert_eq!(clock.next_due_in_ms(10_030), Some(70), "the next instant of the grid it left");
+    assert!(due_at(&mut clock, 10_099).is_empty());
+    assert_eq!(due_at(&mut clock, 10_100), ["seen"]);
+}
+
+#[test]
+fn an_off_screen_span_with_no_pass_fires_nothing_on_return() {
+    let mut clock = waking_clock(false);
+    due_at(&mut clock, 0);
+    clock.set_on_screen("A", false);
+    clock.set_on_screen("A", true);
+    assert!(due_at(&mut clock, 10_000).is_empty());
+    assert_eq!(due_at(&mut clock, 10_100), ["seen"]);
+}
+
+#[test]
+fn an_armed_event_is_not_a_visible_tick_and_fires_while_the_viewer_is_away() {
+    let k = clock_armed();
+    k.set_away(true);
+    arm_work(&k, epoch_ms() - 1000.0);
+    assert!(k.next_wake_in_ms(16).is_some());
+    assert_eq!(fired(&k, 16), ["W"]);
 }

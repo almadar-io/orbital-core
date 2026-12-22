@@ -81,7 +81,7 @@ fn program() -> OrbitalSchema {
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     ran: Arc<Mutex<Vec<(String, Option<String>)>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
@@ -101,9 +101,9 @@ fn served() -> Served {
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -312,7 +312,7 @@ fn a_keyed_ask_a_called_step_makes_is_booked_as_the_callers() {
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
         let turn = scope.turn(&served.kernel, Some("s1"));
         let inner = Arc::clone(&served.answer);
-        let answer = |request: &IoRequest| scope.answer(&|r| inner(&orbital_core_runtime::kernel::Answering::outside(), r), request);
+        let answer = |request: &IoRequest| scope.answer(&|r| inner.answer(&orbital_core_runtime::kernel::Answering::outside(), r), request);
         let started = turn.start_dispatch("View", None, "ASKROW", payload(json!({ "key": "k3" })), None, None).expect("ASKROW started");
         drive_blocking(&served.kernel, started, &answer).expect("ASKROW ran to its end");
         scope

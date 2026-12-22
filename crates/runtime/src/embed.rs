@@ -43,6 +43,119 @@ use orbital_core_base::sync::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+/// What a mount batch made later answers.
+pub(crate) type MountWireDone = Box<dyn FnOnce(Result<MountWire, String>) + Send + 'static>;
+
+/// What a mount batch was entered with.
+struct MountEntry<'a> {
+    payload: &'a Value,
+    route: Option<&'a str>,
+    crumb: Option<&'a str>,
+    entity_id: Option<&'a str>,
+}
+
+/// One mount batch run seed by seed on the kernel's mailbox: each posts one dispatch and goes on when it lands.
+struct MountRun {
+    embedded: Arc<EmbeddedKernel>,
+    pending: std::collections::VecDeque<MountSeed>,
+    route: Option<String>,
+    crumb: Option<String>,
+    entity_id: Option<String>,
+    payload: Value,
+    seed_payload: Value,
+    announced: Option<DispatchWire>,
+    dispatched: Vec<(MountSeed, DispatchWire)>,
+    done: MountWireDone,
+}
+
+impl MountRun {
+    fn announce(self, route: &str) {
+        let embedded = Arc::clone(&self.embedded);
+        let crumb = self.crumb.clone();
+        embedded.kernel.announce_with_server_leg_later(
+            route,
+            crumb.as_deref(),
+            Some(&embedded.client_id),
+            Box::new(move |announced| {
+                let mut run = self;
+                let wire = announced.map_err(|e| e.to_string()).and_then(|dispatch| {
+                    dispatch
+                        .map(|dispatch| {
+                            let orbital = run.embedded.owning_orbital(&dispatch.seed.0)?;
+                            run.embedded.dispatch_wire(&orbital, dispatch)
+                        })
+                        .transpose()
+                });
+                match wire {
+                    Ok(wire) => {
+                        run.announced = wire;
+                        run.next();
+                    }
+                    Err(error) => run.in_turn(move |run| (run.done)(Err(error))),
+                }
+            }),
+        );
+    }
+
+    fn next(mut self) {
+        let Some(seed) = self.pending.pop_front() else {
+            return self.finish(None);
+        };
+        let orbital = match self.embedded.owning_orbital(&seed.r#trait) {
+            Ok(orbital) => orbital,
+            Err(message) => return self.fail(seed, message),
+        };
+        let embedded = Arc::clone(&self.embedded);
+        let (entity_id, payload) = (self.entity_id.clone(), self.seed_payload.clone());
+        let (trait_name, event) = (seed.r#trait.clone(), seed.event.as_str().to_string());
+        embedded.kernel.dispatch_with_server_leg_later(
+            &orbital.clone(),
+            &trait_name,
+            entity_id.as_deref(),
+            &event,
+            payload,
+            Some(&embedded.client_id),
+            Box::new(move |dispatch| {
+                let mut run = self;
+                let wire = dispatch.map_err(|e| e.to_string()).and_then(|dispatch| run.embedded.dispatch_wire(&orbital, dispatch));
+                match wire {
+                    Ok(wire) => {
+                        run.dispatched.push((seed, wire));
+                        run.next();
+                    }
+                    Err(message) => run.fail(seed, message),
+                }
+            }),
+        );
+    }
+
+    fn fail(self, seed: MountSeed, message: String) {
+        let failed = MountFailure { trait_name: seed.r#trait, event: seed.event.as_str().to_string(), message };
+        self.in_turn(move |run| run.finish(Some(failed)));
+    }
+
+    /// A failure is heard where the reply landed, off any turn: what ends the batch runs as a message, as success does.
+    fn in_turn(self, end: impl FnOnce(Self) + Send + 'static) {
+        let kernel = Arc::clone(&self.embedded.kernel);
+        kernel.post_host_run(None, false, Box::new(move |_| end(self)));
+    }
+
+    fn finish(self, failed: Option<MountFailure>) {
+        let dispatched = self.dispatched.iter().map(|(seed, wire)| (seed, wire.clone())).collect();
+        (self.done)(self.embedded.finish_mount(
+            self.announced,
+            dispatched,
+            failed,
+            MountEntry {
+                payload: &self.payload,
+                route: self.route.as_deref(),
+                crumb: self.crumb.as_deref(),
+                entity_id: self.entity_id.as_deref(),
+            },
+        ))
+    }
+}
+
 /// Joins a page's mount key and the locale it was entered under (EXEC-SEED-9).
 const LOCALE_MOUNT_MARK: char = '\u{1}';
 
@@ -69,17 +182,23 @@ pub struct FrameParts<D> {
 
 /// What every leg carries as it leaves the kernel: the frame protocol it folds (EXEC-DIST-7) and, for a leg that
 /// carries the client's mount, that mount as the payload's `_awaitingInit`.
-fn seal_leg(leg: &mut EventRequest, awaiting: Option<Value>) {
+fn seal_leg(leg: &mut EventRequest) {
     leg.frames_protocol = crate::kernel::FRAMES_PROTOCOL_LOG;
-    let Some(awaiting) = awaiting else { return };
-    leg.payload = Some(match leg.payload.take().unwrap_or(Value::Null) {
-        Value::Object(mut map) => {
+}
+
+/// [`seal_leg`] for a leg that carries the client's mount. A payload that is not a record has no place for one.
+fn seal_mount_leg(leg: &mut EventRequest, awaiting: Value) -> Result<(), String> {
+    seal_leg(leg);
+    leg.payload = match leg.payload.take() {
+        Some(Value::Object(mut map)) => {
             map.insert("_awaitingInit".into(), awaiting);
-            Value::Object(map)
+            Some(Value::Object(map))
         }
-        Value::Null => Value::object(ValueMap::from_iter([("_awaitingInit".into(), awaiting)])),
-        other => other,
-    });
+        None | Some(Value::Null) => Some(Value::object(ValueMap::from_iter([("_awaitingInit".into(), awaiting)]))),
+        Some(other) if awaiting.as_list().is_some_and(|names| names.iter().next().is_none()) => Some(other),
+        Some(_) => return Err(format!("leg {}: a payload that is not a record cannot carry the traits still awaiting INIT", leg.event)),
+    };
+    Ok(())
 }
 
 /// The steps a dispatch ran, in order: each executed outcome, the trait whose emit delivered it, and whether it delegated.
@@ -163,7 +282,7 @@ pub fn mount_leg_request(
         entity_by_trait: (!entity_by_trait.is_empty()).then_some(entity_by_trait),
         ..Default::default()
     };
-    seal_leg(&mut leg, None);
+    seal_leg(&mut leg);
     leg
 }
 
@@ -323,6 +442,11 @@ impl EmbeddedKernel {
         self.trait_owners.lock().owning_orbital(trait_name).map(str::to_string)
     }
 
+    fn leg_orbital(&self, leg: &EventRequest) -> Result<String, String> {
+        let target = leg.target_trait.as_deref().ok_or_else(|| format!("leg {} names no target_trait", leg.event))?;
+        self.owning_orbital(target)
+    }
+
     /// Load a lazy page's program into this kernel (EXEC-LOAD-2: the viewer's kernel loads a lazy page when its route
     /// first needs it), so the frames its session sends for that page's traits are this kernel's own. A program whose
     /// orbitals are all registered already is loaded.
@@ -368,9 +492,8 @@ impl EmbeddedKernel {
     ) -> Result<crate::client::bridge::DispatchLegs, String> {
         let stateful_leg = stateful_leg
             .map(|mut stateful| {
-                seal_leg(&mut stateful.leg, None);
-                let target = stateful.leg.target_trait.as_deref().unwrap_or_default();
-                self.owning_orbital(target)
+                seal_leg(&mut stateful.leg);
+                self.leg_orbital(&stateful.leg)
                     .map(|orbital| StatefulLegWire {
                         orbital,
                         leg: stateful.leg,
@@ -381,9 +504,8 @@ impl EmbeddedKernel {
         let server_legs = server_legs
             .into_iter()
             .map(|mut leg| {
-                seal_leg(&mut leg, None);
-                let target = leg.target_trait.as_deref().unwrap_or_default();
-                self.owning_orbital(target).map(|orbital| RoutedLeg { orbital, leg })
+                seal_leg(&mut leg);
+                self.leg_orbital(&leg).map(|orbital| RoutedLeg { orbital, leg })
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(crate::client::bridge::DispatchLegs { server_legs, mode, already_delivered, awaiting, flight: None, stateful_leg })
@@ -547,6 +669,9 @@ impl EmbeddedKernel {
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<MountWire, String> {
+        if let Some(refusal) = crate::kernel::awaiting_sidecar_refusal(&payload) {
+            return Err(refusal.to_string());
+        }
         let turn = self.kernel.program_turn();
         let seed_payload = turn.mount_payload(route, seeds, payload.clone());
         let announced = match route {
@@ -576,11 +701,23 @@ impl EmbeddedKernel {
                 }
             }
         }
+        self.finish_mount(announced, dispatched, failed, MountEntry { payload: &payload, route, crumb, entity_id })
+    }
+
+    /// A mount batch's answer from what its seeds dispatched.
+    fn finish_mount(
+        &self,
+        announced: Option<DispatchWire>,
+        mut dispatched: Vec<(&MountSeed, DispatchWire)>,
+        failed: Option<MountFailure>,
+        entry: MountEntry<'_>,
+    ) -> Result<MountWire, String> {
+        let MountEntry { payload, route, crumb, entity_id } = entry;
         let MountPlan { legs, stateful_legs, hops } = if failed.is_some() {
             MountPlan { legs: Vec::new(), stateful_legs: Vec::new(), hops: Vec::new() }
         } else {
             let ran: Vec<MountSeed> = dispatched.iter().map(|(seed, _)| (*seed).clone()).collect();
-            self.record_mounted(&ran, &payload, route, crumb)?;
+            self.record_mounted(&ran, payload, route, crumb)?;
             self.plan_mount(&dispatched, route, crumb, entity_id)?
         };
         // A seed in no group posted only hops, which fold as follow-ons: no group answer ends its flight (EXEC-CONC-8).
@@ -602,6 +739,55 @@ impl EmbeddedKernel {
         })
     }
 
+    /// [`Self::dispatch_route_mount_crumbed`] as messages of the kernel's mailbox, answered through `done`: for a poster
+    /// inside a turn, which nothing may wait in.
+    pub(crate) fn dispatch_route_mount_later(
+        self: &Arc<Self>,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[MountSeed],
+        entity_id: Option<&str>,
+        payload: Value,
+        done: MountWireDone,
+    ) {
+        let embedded = Arc::clone(self);
+        let route = route.map(str::to_string);
+        let crumb = crumb.map(str::to_string);
+        let entity_id = entity_id.map(str::to_string);
+        let seeds = seeds.to_vec();
+        self.kernel.post_host_run(
+            None,
+            false,
+            Box::new(move |turn| {
+                if let Some(refusal) = crate::kernel::awaiting_sidecar_refusal(&payload) {
+                    return done(Err(refusal.to_string()));
+                }
+                let seed_payload = turn.mount_payload(route.as_deref(), &seeds, payload.clone());
+                if let Some(route) = route.as_deref() {
+                    if let Err(error) = turn.record_route_page(route) {
+                        return done(Err(error));
+                    }
+                }
+                let run = MountRun {
+                    embedded,
+                    pending: seeds.into_iter().collect(),
+                    route,
+                    crumb,
+                    entity_id,
+                    payload,
+                    seed_payload,
+                    announced: None,
+                    dispatched: Vec::new(),
+                    done,
+                };
+                match run.route.clone() {
+                    Some(route) => run.announce(&route),
+                    None => run.next(),
+                }
+            }),
+        );
+    }
+
     /// The legs and hops a mount batch's dispatched seeds owe the host, for every host (EXEC-SEED-2, EXEC-SEED-7, EXEC-DIST-10).
     fn plan_mount(
         &self,
@@ -610,14 +796,14 @@ impl EmbeddedKernel {
         crumb: Option<&str>,
         entity_id: Option<&str>,
     ) -> Result<MountPlan, String> {
-        let mut legs = self.mount_legs(dispatched, entity_id, false);
-        let mut stateful_legs = self.mount_legs(dispatched, entity_id, true);
+        let mut legs = self.mount_legs(dispatched, entity_id, false)?;
+        let mut stateful_legs = self.mount_legs(dispatched, entity_id, true)?;
         // A hop needs the client's session on the host (G-CROSS-706): an orbital the mount seeds no server trait of is
         // mounted with no seeds, so the session opens before the hop arrives.
         for hop in self.mount_hops(dispatched.iter().map(|(_, wire)| wire)) {
             for posted in [&mut legs, &mut stateful_legs] {
                 if !posted.iter().any(|group| group.orbital == hop.orbital) {
-                    posted.push(self.session_leg(&hop.orbital, entity_id));
+                    posted.push(self.session_leg(&hop.orbital, entity_id)?);
                 }
             }
         }
@@ -628,8 +814,8 @@ impl EmbeddedKernel {
         if let Some(route) = route {
             if legs.is_empty() || stateful_legs.is_empty() {
                 if let Some(listener) = self.kernel.route_server_mount_listener(route).map_err(|e| e.to_string())? {
-                    let orbital = self.owning_orbital(&listener)?.to_string();
-                    for posted in [(&mut legs), (&mut stateful_legs)] {
+                    let orbital = self.owning_orbital(&listener)?;
+                    for posted in [&mut legs, &mut stateful_legs] {
                         if posted.is_empty() {
                             posted.push(self.route_only_leg(&orbital, route, crumb, entity_id));
                         }
@@ -647,11 +833,8 @@ impl EmbeddedKernel {
             .mount_hops(dispatched.iter().map(|(_, wire)| wire))
             .into_iter()
             .cloned()
-            .map(|mut hop| {
-                seal_leg(&mut hop.leg, Some(awaiting.clone()));
-                hop
-            })
-            .collect();
+            .map(|mut hop| seal_mount_leg(&mut hop.leg, awaiting.clone()).map(|()| hop))
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(MountPlan { legs, stateful_legs, hops })
     }
 
@@ -665,7 +848,7 @@ impl EmbeddedKernel {
         let wires = seeds
             .iter()
             .map(|(seed, dispatch)| {
-                let orbital = self.owning_orbital(&seed.r#trait)?.to_string();
+                let orbital = self.owning_orbital(&seed.r#trait)?;
                 self.unflown_wire(&orbital, dispatch.clone()).map(|wire| (seed, wire))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -698,10 +881,10 @@ impl EmbeddedKernel {
     }
 
     /// A mount of no seeds into `orbital`: it opens the client's session there and runs nothing.
-    fn session_leg(&self, orbital: &str, entity_id: Option<&str>) -> MountLegWire {
+    fn session_leg(&self, orbital: &str, entity_id: Option<&str>) -> Result<MountLegWire, String> {
         let mut leg = mount_leg_request(Vec::new(), &[], None, entity_id.map(str::to_string), &self.client_id);
-        seal_leg(&mut leg, Some(self.kernel.program_turn().awaiting_init_value()));
-        MountLegWire { orbital: orbital.to_string(), seeds: Vec::new(), leg, already_delivered: Vec::new(), awaiting: Vec::new() }
+        seal_mount_leg(&mut leg, self.kernel.program_turn().awaiting_init_value())?;
+        Ok(MountLegWire { orbital: orbital.to_string(), seeds: Vec::new(), leg, already_delivered: Vec::new(), awaiting: Vec::new() })
     }
 
     /// The leg a route posts when its page mounts no trait the server runs but a server trait listens for its `$MOUNT`
@@ -724,7 +907,7 @@ impl EmbeddedKernel {
         dispatched: &[(&MountSeed, DispatchWire)],
         entity_id: Option<&str>,
         stateful: bool,
-    ) -> Vec<MountLegWire> {
+    ) -> Result<Vec<MountLegWire>, String> {
         fn seed_leg(wire: &DispatchWire) -> Option<&EventRequest> {
             wire.server_legs.iter().find(|routed| is_seed_leg(wire, &routed.leg)).map(|routed| &routed.leg)
         }
@@ -741,7 +924,7 @@ impl EmbeddedKernel {
         }
         groups
             .into_iter()
-            .map(|(orbital, group)| {
+            .map(|(orbital, group)| -> Result<MountLegWire, String> {
                 let carried: Vec<&EventRequest> = group.iter().filter_map(|(_, wire)| seed_leg(wire)).collect();
                 let payload_from = carried
                     .first()
@@ -766,11 +949,11 @@ impl EmbeddedKernel {
                     &self.client_id,
                 );
                 // Every seed has run by now: what the host must still hold is what is left.
-                seal_leg(&mut leg, Some(self.kernel.program_turn().awaiting_init_value()));
+                seal_mount_leg(&mut leg, self.kernel.program_turn().awaiting_init_value())?;
                 if stateful {
                     leg = self.narrow_leg(leg);
                 }
-                MountLegWire {
+                Ok(MountLegWire {
                     orbital: orbital.to_string(),
                     seeds: group
                         .iter()
@@ -779,7 +962,7 @@ impl EmbeddedKernel {
                     leg,
                     already_delivered,
                     awaiting,
-                }
+                })
             })
             .collect()
     }
@@ -820,7 +1003,7 @@ impl EmbeddedKernel {
             frames_since: Some(since),
             ..Default::default()
         };
-        seal_leg(&mut leg, None);
+        seal_leg(&mut leg);
         leg
     }
 
@@ -880,7 +1063,7 @@ impl EmbeddedKernel {
         if stateful {
             leg = self.narrow_leg(leg);
         }
-        seal_leg(&mut leg, None);
+        seal_leg(&mut leg);
         leg
     }
 
@@ -970,7 +1153,7 @@ impl EmbeddedKernel {
         }
         // A gap is asked for only while no other flight's answer could still close it (EXEC-DIST-7).
         let resync = (self.fold_order.open_count() <= 1)
-            .then(|| frames.resync.clone().and_then(|resync| self.kernel.claim_resync(resync)).or_else(|| self.kernel.frames_gap()))
+            .then(|| frames.resync.and_then(|resync| self.kernel.claim_resync(resync)).or_else(|| self.kernel.frames_gap()))
             .flatten();
         self.applied_wire(outcomes, merged, host_paints, resync, false, &frames.host_left)
     }
@@ -994,9 +1177,8 @@ impl EmbeddedKernel {
             .map_err(|e| e.to_string())?
             .into_iter()
             .map(|mut leg| {
-                seal_leg(&mut leg, None);
-                let target = leg.target_trait.as_deref().unwrap_or_default();
-                self.owning_orbital(target).map(|orbital| RoutedLeg { orbital, leg })
+                seal_leg(&mut leg);
+                self.leg_orbital(&leg).map(|orbital| RoutedLeg { orbital, leg })
             })
             .collect::<Result<Vec<_>, String>>()?;
         let applied = outcomes
@@ -1084,7 +1266,7 @@ impl EmbeddedKernel {
     /// (no tick declared, or the clock paused).
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
         let mounted = self.mounted.lock();
-        let clock = self.ticks.lock();
+        let mut clock = self.ticks.lock();
         let deadlines = if clock.is_paused() { None } else { self.kernel.next_deadline_in_ms() };
         clock.next_due_among(now_ms, mounted.as_ref()).into_iter().chain(deadlines).min()
     }
@@ -1420,7 +1602,7 @@ impl EmbeddedKernel {
         let mount_key = keyed.as_str();
         let mut owned = Vec::with_capacity(traits.len());
         for name in &traits {
-            owned.push((name.clone(), self.owning_orbital(name)?.to_string()));
+            owned.push((name.clone(), self.owning_orbital(name)?));
         }
         let resumed = match self.departed.lock().take() {
             Some((key, held)) if key == mount_key => held,
@@ -1563,5 +1745,150 @@ impl EmbeddedKernel {
     /// The host's report of whether `trait_name`'s rendered output is on screen (its `[visible]` ticks).
     pub fn set_trait_on_screen(&self, trait_name: &str, on_screen: bool) {
         self.ticks.lock().set_on_screen(trait_name, on_screen);
+    }
+
+    /// The host's report that its viewer is away (the page is hidden) or back (EXEC-TICK-4, [`TickClock::set_away`]).
+    pub fn set_away(&self, away: bool) {
+        self.ticks.lock().set_away(away);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbital_core_base::json_value::from_json_value;
+
+    fn ticking() -> EmbeddedKernel {
+        let tick = |name: &str, visible: bool| serde_json::json!({ "name": name, "interval": 100, "whileVisible": visible, "effects": [["set", "@entity.n", 1]] });
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "traits": [{
+                    "name": "A", "linkedEntity": "E", "dispatch": "client",
+                    "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+                    "ticks": [tick("seen", true), tick("beat", false)]
+                }]
+            }]
+        }))
+        .unwrap();
+        EmbeddedKernel::new(schema, "c1").unwrap()
+    }
+
+    fn fired_at(embedded: &EmbeddedKernel, now_ms: u64) -> Vec<String> {
+        embedded.frame(now_ms).unwrap().map_or_else(Vec::new, |frame| frame.fired.into_values().flatten().map(|fired| fired.tick).collect())
+    }
+
+    #[test]
+    fn away_skips_a_visible_interval_tick_and_back_resumes_without_a_burst() {
+        let embedded = ticking();
+        fired_at(&embedded, 0);
+        embedded.set_away(true);
+        assert_eq!(fired_at(&embedded, 100), ["beat"]);
+        embedded.set_away(false);
+        assert_eq!(fired_at(&embedded, 10_000), ["beat"], "the beats of the away span are dropped");
+        assert_eq!(fired_at(&embedded, 10_100), ["seen", "beat"]);
+    }
+
+    #[test]
+    fn control_a_present_viewer_fires_both_ticks() {
+        let embedded = ticking();
+        fired_at(&embedded, 0);
+        assert_eq!(fired_at(&embedded, 100), ["seen", "beat"]);
+    }
+
+    fn routed(embedded: &EmbeddedKernel, target: Option<&str>) -> Result<Vec<String>, String> {
+        let leg = EventRequest { event: "GO".to_string(), target_trait: target.map(str::to_string), ..Default::default() };
+        let stateful = crate::kernel::StatefulLeg { leg: leg.clone(), awaiting: Vec::new() };
+        let hop = embedded.routed_legs(vec![leg], None, Vec::new(), DispatchMode::HybridClientOnly, Vec::new());
+        let carried = embedded.routed_legs(Vec::new(), Some(stateful), Vec::new(), DispatchMode::HybridClientOnly, Vec::new());
+        match (hop, carried) {
+            (Ok(hop), Ok(carried)) => Ok(hop.server_legs.into_iter().map(|l| l.orbital).chain(carried.stateful_leg.map(|l| l.orbital)).collect()),
+            (Err(hop), Err(carried)) => {
+                assert_eq!(hop, carried);
+                Err(hop)
+            }
+            (hop, carried) => panic!("the two leg kinds disagree: {:?} / {:?}", hop.err(), carried.err()),
+        }
+    }
+
+    #[test]
+    fn a_leg_with_no_target_trait_is_refused_naming_the_field() {
+        assert_eq!(routed(&ticking(), None), Err("leg GO names no target_trait".to_string()));
+    }
+
+    #[test]
+    fn control_a_leg_with_a_target_trait_is_routed_to_its_orbital() {
+        assert_eq!(routed(&ticking(), Some("A")), Ok(vec!["Main".to_string(), "Main".to_string()]));
+    }
+
+    fn awaiting(sidecar: serde_json::Value) -> Value {
+        from_json_value(&serde_json::json!({ "_awaitingInit": sidecar })).unwrap()
+    }
+
+    #[test]
+    fn a_client_mount_whose_awaiting_sidecar_is_malformed_is_refused() {
+        let embedded = Arc::new(ticking());
+        let refusal = "`_awaitingInit` is a list of trait names";
+        for sidecar in [serde_json::json!("A"), serde_json::json!(["A", 1])] {
+            assert_eq!(embedded.dispatch_mount(&[], None, awaiting(sidecar.clone())).err().as_deref(), Some(refusal));
+            let (heard, hearing) = std::sync::mpsc::channel();
+            embedded.dispatch_route_mount_later(None, None, &[], None, awaiting(sidecar), Box::new(move |wire| {
+                let _ = heard.send(wire.err());
+            }));
+            embedded.kernel.settle_host_work();
+            assert_eq!(hearing.recv_timeout(std::time::Duration::from_secs(5)).unwrap().as_deref(), Some(refusal));
+        }
+    }
+
+    #[test]
+    fn control_a_client_mount_with_a_list_of_trait_names_runs() {
+        assert!(ticking().dispatch_mount(&[], None, awaiting(serde_json::json!(["A"]))).is_ok());
+    }
+
+    #[test]
+    fn a_mount_leg_whose_payload_is_not_a_record_refuses_to_drop_the_awaiting_traits() {
+        let mut leg = EventRequest { event: "GO".to_string(), payload: Some(Value::string("raw".to_string())), ..Default::default() };
+        let names = Value::Array(vec![Value::string("A".to_string())].into());
+        assert!(seal_mount_leg(&mut leg, names).is_err());
+    }
+
+    #[test]
+    fn control_a_mount_leg_with_no_payload_carries_the_awaiting_traits() {
+        let mut leg = EventRequest { event: "GO".to_string(), ..Default::default() };
+        seal_mount_leg(&mut leg, Value::Array(vec![Value::string("A".to_string())].into())).unwrap();
+        assert!(leg.payload.unwrap().get_path("_awaitingInit").is_some());
+    }
+
+    #[test]
+    fn a_failed_guest_route_mount_finishes_in_a_guest_message() {
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "guest",
+            "typeContractVersion": 1,
+            "orbitals": [{ "name": "Guest", "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] }]
+        }))
+        .unwrap();
+        let embedded = Arc::new(EmbeddedKernel::new(schema, "c1").unwrap());
+        let (heard, hearing) = std::sync::mpsc::channel();
+        let run = MountRun {
+            embedded: Arc::clone(&embedded),
+            pending: Default::default(),
+            route: None,
+            crumb: None,
+            entity_id: None,
+            payload: Value::Null,
+            seed_payload: Value::Null,
+            announced: None,
+            dispatched: Vec::new(),
+            done: Box::new(move |wire| {
+                let _ = heard.send(wire.map(|wire| wire.failed.map(|failed| failed.message)));
+            }),
+        };
+        run.fail(MountSeed { r#trait: "Lister".to_string(), event: crate::effects::response::LifecycleEvent::Init }, "boom".to_string());
+        assert!(hearing.try_recv().is_err(), "the failure finished on the thread that heard it");
+        embedded.kernel.settle_host_work();
+        assert_eq!(hearing.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(Some("boom".to_string())));
     }
 }

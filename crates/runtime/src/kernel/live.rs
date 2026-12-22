@@ -228,11 +228,11 @@ impl RuntimeKernel {
     /// Open a live stream of `client`, resumed after the frame `since` names (the last the client applied). The client's
     /// window is made by its first stream or by the first frame addressed to it, and kept with its session record, so frames published while it has no stream
     /// open are sent on the next one; the session's end drops it, and a stream does not overtake an end already asked
-    /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id.
+    /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id, or when an asked end could not run.
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
         let key = dispatch_scope::table_key(Some(client))?;
-        if self.session_lives.end_asked(client) {
-            self.program_turn().end_session_by_message(client);
+        if self.session_lives.end_asked(client) && !self.program_turn().await_session_end(client) {
+            return None;
         }
         let session = self.open_session_stream(client);
         let (now, window) = self.live_window_now();

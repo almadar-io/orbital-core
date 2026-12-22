@@ -118,3 +118,24 @@ fn a_wire_request_that_states_client_false_is_the_programs() {
     let opened = kernel.program_turn().open_request("Desk", &add("tab-1"), RequestCaller { wire: true, client: Some(false), ..caller() });
     assert!(matches!(opened, Ok(Opened::Run(_))), "control: the program's own door runs its step");
 }
+
+fn mount_awaiting(sidecar: serde_json::Value) -> EventRequest {
+    EventRequest { payload: Some(from_json_value(&serde_json::json!({ "_awaitingInit": sidecar })).unwrap()), ..mount("tab-1", 0) }
+}
+
+#[test]
+fn a_request_whose_awaiting_sidecar_is_not_a_list_of_strings_is_refused_and_opens_nothing() {
+    for sidecar in [serde_json::json!("Notes"), serde_json::json!(["Notes", 7])] {
+        let kernel = desk();
+        let Ok(Opened::Answered(answer)) = kernel.program_turn().open_request("Desk", &mount_awaiting(sidecar), caller()) else { panic!("a malformed sidecar is answered before any dispatch") };
+        assert!(!answer.success && answer.error.as_deref().is_some_and(|e| e.contains("_awaitingInit")), "{answer:?}");
+        assert!(!kernel.trait_mounted("Notes"), "the refused request recorded a mount");
+    }
+}
+
+#[test]
+fn control_a_request_whose_awaiting_sidecar_lists_trait_names_opens() {
+    let kernel = desk();
+    assert!(matches!(kernel.program_turn().open_request("Desk", &mount_awaiting(serde_json::json!(["Notes"])), caller()), Ok(Opened::Run(_))));
+    assert!(kernel.trait_mounted("Notes"));
+}

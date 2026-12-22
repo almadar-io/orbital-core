@@ -6,7 +6,7 @@
 
 use super::completion::{Completions, StreamPoll, Taken};
 use super::supervise;
-use super::workers::Workers;
+use super::workers::{Job, Workers};
 use crate::resumable::CallSite;
 use orbital_core_base::os::{OsError, OsErrorKind};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -123,7 +123,15 @@ impl StreamPump {
             }
             let now = orbital_core_base::time_util::instant_now();
             let epoch = pump.epoch;
-            pump.streams.retain(|stream| !stream.done);
+            if pump.streams.iter().any(|stream| stream.done) {
+                let (done, live): (Vec<_>, Vec<_>) = std::mem::take(&mut pump.streams).into_iter().partition(|stream| stream.done);
+                pump.streams = live;
+                drop(pump);
+                drop(done);
+                pump = self.lock();
+                continue;
+            }
+            let mut jobs = Vec::new();
             let mut next = now + WAIT_AT_MOST;
             for stream in pump.streams.iter_mut() {
                 if stream.busy || stream.awaiting {
@@ -140,12 +148,22 @@ impl StreamPump {
                         site: stream.site.clone(),
                         source: Arc::clone(&stream.source),
                     };
-                    stream.busy = Workers::shared().submit_for(Arc::as_ptr(&stream.completions) as usize, move || job.run()).is_ok();
+                    stream.busy = true;
+                    jobs.push((Arc::as_ptr(&stream.completions) as usize, job));
                 } else {
                     next = next.min(stream.due);
                 }
             }
             pump.signalled = false;
+            if !jobs.is_empty() {
+                drop(pump);
+                for (owner, job) in jobs {
+                    if let Err(error) = Workers::shared().submit_job(owner, job.into_job()) {
+                        tracing::warn!(%error, "a stream's poll could not start");
+                    }
+                }
+                pump = self.lock();
+            }
             let wait = next.saturating_duration_since(orbital_core_base::time_util::instant_now());
             let (woken, _) = self.signal.wait_timeout_while(pump, wait, |p| !p.signalled).unwrap_or_else(std::sync::PoisonError::into_inner);
             pump = woken;
@@ -195,6 +213,14 @@ struct PollJob {
 }
 
 impl PollJob {
+    /// A poll no thread can run leaves its stream to be asked again.
+    fn into_job(self) -> Job {
+        Box::new(move |refused| match refused {
+            None => self.run(),
+            Some(_) => self.pump.finish(self.id, Some(WAIT_AT_MOST)),
+        })
+    }
+
     /// Poll the source once, handing on at most one item; then tell the pump when to ask again (`None`: the stream is
     /// over). After an item the stream waits for its credit, whatever the answer says.
     fn run(self) {
@@ -208,7 +234,9 @@ impl PollJob {
                 None
             }
         };
-        self.pump.finish(self.id, again);
+        let PollJob { pump, id, source, .. } = self;
+        drop(source);
+        pump.finish(id, again);
     }
 
     fn poll(&self) -> Option<Duration> {
@@ -383,6 +411,30 @@ mod tests {
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    struct ReentersOnDrop(Arc<StreamPump>, mpsc::Sender<()>);
+
+    impl Drop for ReentersOnDrop {
+        fn drop(&mut self) {
+            self.0.wake_all();
+            let _ = self.1.send(());
+        }
+    }
+
+    #[test]
+    fn a_finished_streams_source_is_dropped_outside_the_pump_lock() {
+        let pump = StreamPump::start("stream-pump-test-drop".to_string());
+        let (completions, rx) = collecting();
+        let (dropped_tx, dropped) = mpsc::channel();
+        let held = ReentersOnDrop(Arc::clone(&pump), dropped_tx);
+        stream(&pump, &completions, "ending", Box::new(move || {
+            let _ = &held;
+            StreamPoll::Ended
+        }));
+        assert_eq!(dropped.recv_timeout(Duration::from_secs(5)), Ok(()), "the source's drop re-entered the pump");
+        stream(&pump, &completions, "next", one_item(4.0));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(("next".to_string(), Value::Number(4.0))), "control: the pump still pumps");
+    }
+
     #[test]
     fn a_crash_in_the_pump_restarts_it_and_the_streams_it_held_still_pump() {
         let name = "stream-pump-test-restart";
@@ -419,7 +471,9 @@ mod tests {
         }
     }
 
-    fn completing() -> (Arc<Completions>, mpsc::Receiver<(String, Result<Value, OsError>)>) {
+    type Outcome = (String, Result<Value, OsError>);
+
+    fn completing() -> (Arc<Completions>, mpsc::Receiver<Outcome>) {
         let completions = Arc::new(Completions::default());
         let (tx, rx) = mpsc::channel();
         completions.set_sink(Arc::new(Completes(Mutex::new(tx))));

@@ -1,6 +1,7 @@
 //! The client role: server legs and their residence, seeds, awaiting traits, and folding the server's response.
 
 use super::*;
+use super::viewer_scope::SelfSteps;
 
 /// What a mount runs ([`RuntimeKernel::prepare_mount`]): the seeds whose lifecycle event runs here, and the carried rows
 /// of the restored traits, which the mount's frames carry back as they were.
@@ -55,7 +56,6 @@ impl RuntimeKernel {
             })
     }
 
-    /// Whether every effect is a data effect on a browser-stored entity (the host's store holds the data).
     /// Where a leg whose own work is the delegated `effects` runs, and whether they mix browser-stored rows with server
     /// work (refused): in the browser only when they reach browser-stored rows alone; a leg with none is posted because
     /// the host decides, and runs where that state is (EXEC-DIST-6, -17).
@@ -110,11 +110,6 @@ impl RuntimeKernel {
         out
     }
 
-    /// Downcast the configured [`EffectDelegate`] to the concrete
-    /// [`ServerLegCollector`] every client-role kernel is configured with
-    /// (`KernelConfig.delegate`) and take everything it collected since the
-    /// last drain. Empty when no delegate is configured (e.g. a Server-env
-    /// kernel, or a Client-env kernel under test with no delegate wired).
     /// Whether an arm of `trait_name` for `event` guards on the viewer (`@user`).
     pub(super) fn guards_read_viewer(&self, trait_name: &str, event: &str) -> bool {
         self.program()
@@ -130,6 +125,11 @@ impl RuntimeKernel {
             })
     }
 
+    /// Downcast the configured [`EffectDelegate`] to the concrete
+    /// [`ServerLegCollector`] every client-role kernel is configured with
+    /// (`KernelConfig.delegate`) and take everything it collected since the
+    /// last drain. Empty when no delegate is configured (e.g. a Server-env
+    /// kernel, or a Client-env kernel under test with no delegate wired).
     pub(super) fn drain_server_leg_collector(&self) -> (Vec<Effect>, BTreeSet<String>) {
         self.server_leg_collector()
             .map(ServerLegCollector::drain_attributed)
@@ -456,18 +456,150 @@ impl RuntimeKernel {
     }
 }
 
+/// What a client dispatch made later answers.
+pub(crate) type ClientDispatchDone = Box<dyn FnOnce(Result<ClientDispatch, KernelError>) + Send + 'static>;
+
+/// What a browser kernel's own `$MOUNT` made later answers.
+pub(crate) type AnnounceDone = Box<dyn FnOnce(Result<Option<ClientDispatch>, KernelError>) + Send + 'static>;
+
+enum ClientCascade {
+    /// The host runs the step: the browser posts it and steps nothing.
+    HostRuns,
+    /// The program's `.lolo` kernel trait runs it.
+    Through(String),
+    Native,
+}
+
+fn kernel_dispatch_request(begun: &ClientDispatchBegun) -> Value {
+    let mut request = ValueMap::default();
+    request.insert("trait".into(), Value::string(begun.trait_name.as_str()));
+    request.insert("event".into(), Value::string(begun.event.as_str()));
+    request.insert("payload".into(), begun.payload.clone());
+    Value::object(request)
+}
+
+/// Post `start` to the program's mailbox from the turn that holds it, addressed to `target`'s row.
+fn post_step(
+    turn: &crate::kernel::Turn<'_>,
+    target: Option<(&str, &str)>,
+    start: super::viewer_dispatch::DispatchStart,
+) -> super::viewer_dispatch::ViewerReply {
+    let mut dispatch = super::viewer_dispatch::ViewerDispatch::new(None, None, start);
+    if let Some((trait_name, row)) = target {
+        dispatch = dispatch.addressed_to(trait_name, row);
+    }
+    turn.post_dispatch(dispatch, super::viewer_dispatch::PostTo::Guest { calls_back: false, program_only: false })
+}
+
+impl RuntimeKernel {
+    /// [`crate::kernel::Turn::dispatch_with_server_leg`] as messages of the program's mailbox, answered through `done`
+    /// once the last has run: nothing waits in place for any of them.
+    pub(crate) fn dispatch_with_server_leg_later(
+        self: &Arc<Self>,
+        orbital: &str,
+        trait_name: &str,
+        entity_id: Option<&str>,
+        event: &str,
+        payload: Value,
+        client_id: Option<&str>,
+        done: ClientDispatchDone,
+    ) {
+        let kernel = Arc::clone(self);
+        let (orbital, trait_name, event) = (orbital.to_string(), trait_name.to_string(), event.to_string());
+        let (entity_id, client_id) = (entity_id.map(str::to_string), client_id.map(str::to_string));
+        self.post_host_run(
+            None,
+            false,
+            Box::new(move |turn| {
+                let begun = match turn.begin_client_dispatch(&orbital, &trait_name, entity_id.as_deref(), &event, payload, client_id.as_deref()) {
+                    Ok(begun) => begun,
+                    Err(error) => return done(Err(error)),
+                };
+                let cascade = turn.client_cascade(&begun);
+                let steps = matches!(cascade, ClientCascade::Through(_)).then(|| SelfSteps::new(orbital_core_base::sync::Mutex::new(Some(Vec::new()))));
+                let collecting = steps.clone();
+                let reply = match cascade {
+                    ClientCascade::HostRuns => return done(Ok(turn.finish_begun_client_dispatch(begun, &[]))),
+                    ClientCascade::Native => {
+                        let (name, eid, event, payload) = (begun.trait_name.clone(), begun.eid.clone(), begun.event.clone(), begun.payload.clone());
+                        post_step(
+                            turn,
+                            Some((begun.trait_name.as_str(), begun.eid.as_str())),
+                            Box::new(move |turn| turn.start_dispatch(&name, Some(&eid), &event, payload, None, None)),
+                        )
+                    }
+                    ClientCascade::Through(kernel_trait) => {
+                        let request = kernel_dispatch_request(&begun);
+                        post_step(
+                            turn,
+                            None,
+                            Box::new(move |turn| {
+                                let _collecting = collecting.map(|steps| turn.enter_collecting(steps));
+                                turn.start_dispatch(&kernel_trait, None, "KERNEL_DISPATCH", request, None, None)
+                            }),
+                        )
+                    }
+                };
+                reply.when_ready(move |ran| {
+                    let stepped = steps.map(|steps| steps.lock().take().unwrap_or_default());
+                    match ran {
+                        Err(error) => done(Err(RuntimeKernel::kernel_error(error))),
+                        Ok(ran) => {
+                            let outcomes = stepped.unwrap_or(ran);
+                            kernel.post_host_run(None, false, Box::new(move |turn| done(Ok(turn.finish_begun_client_dispatch(begun, &outcomes)))));
+                        }
+                    }
+                });
+            }),
+        );
+    }
+
+    /// [`crate::kernel::Turn::announce_with_server_leg`] as messages of the program's mailbox, answered through `done`.
+    pub(crate) fn announce_with_server_leg_later(self: &Arc<Self>, route: &str, crumb: Option<&str>, client_id: Option<&str>, done: AnnounceDone) {
+        let kernel = Arc::clone(self);
+        let (route, crumb, client_id) = (route.to_string(), crumb.map(str::to_string), client_id.map(str::to_string));
+        self.post_host_run(
+            None,
+            false,
+            Box::new(move |turn| {
+                let browser_run = turn.kernel().browser_run_traits();
+                let deliveries: std::collections::VecDeque<_> = match turn.route_mount_deliveries(&route, crumb.as_deref()) {
+                    Ok(deliveries) => deliveries.into_iter().filter(|d| browser_run.contains(&d.trait_name)).collect(),
+                    Err(error) => return done(Err(error)),
+                };
+                let Some(first) = deliveries.front().map(|d| d.trait_name.clone()) else {
+                    return done(Ok(None));
+                };
+                let announcing = super::dispatch_scope::Announcing::enter(&turn.kernel().records, turn.session_key());
+                let reply = post_step(turn, None, Box::new(move |turn| turn.start_dispatch_announce(deliveries, None)));
+                reply.when_ready(move |ran| {
+                    drop(announcing);
+                    match ran {
+                        Err(error) => done(Err(RuntimeKernel::kernel_error(error))),
+                        Ok(outcomes) => kernel.post_host_run(
+                            None,
+                            false,
+                            Box::new(move |turn| done(Ok(Some(turn.finish_announced(&first, &outcomes, client_id.as_deref()))))),
+                        ),
+                    }
+                });
+            }),
+        );
+    }
+}
+
 impl crate::kernel::Turn<'_> {
     /// The server-backed traits of the client's mount still awaiting their lifecycle event, as the
     /// `_awaitingInit` a leg carries: a client-only trait's INIT never posts, so the host would hold its
     /// deliveries forever (twin of `withMountedSet`, `almadar-runtime/src/evaluation/client-role.ts`).
     pub fn awaiting_init_value(&self) -> Value {
-        let defs = self.program().trait_definitions.clone();
+        let defs = self.kernel().program().trait_definitions.clone();
         let mut names: Vec<String> = self
             .mount_awaiting()
             .into_iter()
             .filter(|name| {
                 defs.get(name.as_str()).is_none_or(|def| {
-                    !matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
+                    !matches!(self.kernel().dispatch_mode_of(def), DispatchMode::HybridClientOnly)
                 })
             })
             .collect();
@@ -519,17 +651,10 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ClientDispatch, KernelError> {
         let begin = (orbital.to_string(), trait_name.to_string(), entity_id.map(str::to_string), event.to_string(), client_id.map(str::to_string));
         let begun = self.run_entry(move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
-        let through = self
-            .program()
-            .dispatch_kernel
-            .as_ref()
-            .filter(|kernel| kernel.trait_name != trait_name && !kernel.mount.iter().any(|name| name == trait_name))
-            .map(|kernel| kernel.trait_name.clone());
-        let host_runs = self.effect_executor.environment().is_client() && !matches!(begun.mode, DispatchMode::HybridClientOnly);
-        let outcomes = match through {
-            _ if host_runs => Vec::new(),
-            Some(kernel_trait) => self.run_client_dispatch_through(&begun, &kernel_trait)?,
-            None => self.run_client_dispatch(&begun)?,
+        let outcomes = match self.client_cascade(&begun) {
+            ClientCascade::HostRuns => Vec::new(),
+            ClientCascade::Through(kernel_trait) => self.run_client_dispatch_through(&begun, &kernel_trait)?,
+            ClientCascade::Native => self.run_client_dispatch(&begun)?,
         };
         self.run_entry(move |kernel| Ok(kernel.finish_begun_client_dispatch(begun, &outcomes)))
     }
@@ -538,13 +663,17 @@ impl crate::kernel::Turn<'_> {
     /// as a message of the program's mailbox, which steps this kernel's traits with `kernel/step "self"`. The dispatch's
     /// outcomes are those steps', never the `.lolo` kernel's own.
     pub(crate) fn run_client_dispatch_through(&self, begun: &ClientDispatchBegun, kernel_trait: &str) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        let mut request = ValueMap::default();
-        request.insert("trait".into(), Value::string(begun.trait_name.as_str()));
-        request.insert("event".into(), Value::string(begun.event.as_str()));
-        request.insert("payload".into(), begun.payload.clone());
-        *self.introspect.client_run.lock() = Some(Vec::new());
-        let ran = self.dispatch(kernel_trait, None, "KERNEL_DISPATCH", Value::object(request));
-        let outcomes = self.introspect.client_run.lock().take().unwrap_or_default();
+        let request = kernel_dispatch_request(begun);
+        let steps = SelfSteps::new(orbital_core_base::sync::Mutex::new(Some(Vec::new())));
+        let collecting = SelfSteps::clone(&steps);
+        let kernel_trait = kernel_trait.to_string();
+        let ran = self.contain_dispatch(move || {
+            crate::kernel::scheduler::host_wait::serve_entry(self, move |turn| {
+                let _collecting = turn.enter_collecting(collecting);
+                turn.start_dispatch(&kernel_trait, None, "KERNEL_DISPATCH", request, None, None)
+            })
+        });
+        let outcomes = steps.lock().take().unwrap_or_default();
         ran.map(|_| outcomes)
     }
 
@@ -560,13 +689,13 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<ClientDispatchBegun, KernelError> {
         self.admit_entry()?;
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON).to_string();
-        let trait_def = self
+        let trait_def = self.kernel()
             .program()
             .trait_definitions
             .get(trait_name)
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
-        let mode = self.dispatch_mode_of(&trait_def);
+        let mode = self.kernel().dispatch_mode_of(&trait_def);
         let seed_row = self.snapshot_trait(trait_name, Some(&eid)).entity;
         debug!(
             target: "almadar::kernel",
@@ -620,11 +749,16 @@ impl crate::kernel::Turn<'_> {
         let Some((first, outcomes)) = self.announce_browser_run_mount(route, crumb)? else {
             return Ok(None);
         };
+        Ok(Some(self.finish_announced(&first, &outcomes, client_id)))
+    }
+
+    /// The client dispatch a browser kernel's own `$MOUNT` made, from the first listener it served and its outcomes.
+    fn finish_announced(&self, first: &str, outcomes: &[(String, ProcessEventResult)], client_id: Option<&str>) -> ClientDispatch {
         let event = crate::effects::response::LifecycleEvent::Mount.as_str();
-        let mut response = self.response_for(&outcomes, &first, event);
+        let mut response = self.response_for(outcomes, first, event);
         response.fold_rerenders(&self.rerender_stale());
-        Ok(Some(self.finish_client_dispatch(LegSeed {
-            trait_name: &first,
+        self.finish_client_dispatch(LegSeed {
+            trait_name: first,
             event,
             payload: Value::Null,
             entity_id: None,
@@ -632,9 +766,21 @@ impl crate::kernel::Turn<'_> {
             tick: None,
             mode: DispatchMode::HybridClientOnly,
             seed_row: &Value::Null,
-            outcomes: &outcomes,
+            outcomes,
             response,
-        })))
+        })
+    }
+
+    /// Where a begun client dispatch's cascade runs.
+    fn client_cascade(&self, begun: &ClientDispatchBegun) -> ClientCascade {
+        if self.kernel().effect_executor.environment().is_client() && !matches!(begun.mode, DispatchMode::HybridClientOnly) {
+            return ClientCascade::HostRuns;
+        }
+        self.kernel().program()
+            .dispatch_kernel
+            .as_ref()
+            .filter(|kernel| kernel.trait_name != begun.trait_name && !kernel.mount.iter().any(|name| *name == begun.trait_name))
+            .map_or(ClientCascade::Native, |kernel| ClientCascade::Through(kernel.trait_name.clone()))
     }
 
     /// Drain the delegated server effects the cascade collected and, for a client-role kernel,
@@ -653,22 +799,27 @@ impl crate::kernel::Turn<'_> {
             outcomes,
             response,
         } = seed;
-        let (_, delegating_traits) = self.drain_server_leg_collector();
+        let (_, delegating_traits) = self.kernel().drain_server_leg_collector();
         let mut response = response;
         // EXEC-DIST-6: one leg whose own work reaches browser-stored rows and server work refuses the dispatch.
         let mut mixed = false;
         let hybrid = matches!(mode, DispatchMode::HybridClientOnly);
-        let client = self.effect_executor.environment().is_client();
+        let client = self.kernel().effect_executor.environment().is_client();
         let mut owner_legs = 0usize;
         // The client's mount rides every leg so the host holds a seed for a trait this client has not initialized yet.
         let awaiting = self.awaiting_init_value();
-        let with_awaiting = |payload: Value| match payload {
+        let mut unsealed: Option<String> = None;
+        let mut with_awaiting = |event: &str, payload: Value| match payload {
             Value::Object(mut map) => {
                 map.insert("_awaitingInit".into(), awaiting.clone());
                 Some(Value::Object(map))
             }
             Value::Null => Some(Value::object(ValueMap::from_iter([("_awaitingInit".into(), awaiting.clone())]))),
-            other => Some(other),
+            other if awaiting.as_list().is_some_and(|names| names.iter().next().is_none()) => Some(other),
+            _ => {
+                unsealed = Some(format!("leg {event}: a payload that is not a record cannot carry the traits still awaiting INIT"));
+                None
+            }
         };
         let delegated_by = |name: &str| {
             outcomes
@@ -684,9 +835,9 @@ impl crate::kernel::Turn<'_> {
         // posted to it. The host holds every server trait's state and answers with frames.
         let mut server_legs: Vec<EventRequest> = Vec::new();
         if client {
-            let seed_owes = tick.is_none() && (!hybrid || delegating_traits.contains(trait_name) || outcomes.iter().any(|(t, r)| t == trait_name && self.step_owes_host(t, r)));
+            let seed_owes = tick.is_none() && (!hybrid || delegating_traits.contains(trait_name) || outcomes.iter().any(|(t, r)| t == trait_name && self.kernel().step_owes_host(t, r)));
             if seed_owes {
-                let replayed_from = if seed_row.is_null() && self.reads_shared_frame(trait_name) {
+                let replayed_from = if seed_row.is_null() && self.kernel().reads_shared_frame(trait_name) {
                     outcomes
                         .iter()
                         .find(|(t, r)| t == trait_name && r.executed)
@@ -703,7 +854,7 @@ impl crate::kernel::Turn<'_> {
                 server_legs.push(EventRequest {
                     event: event.to_string(),
                     tick: tick.map(str::to_string),
-                    payload: with_awaiting(payload.clone()),
+                    payload: with_awaiting(event, payload.clone()),
                     entity_id: raw_entity_id.map(str::to_string),
                     target_trait: Some(trait_name.to_string()),
                     client_id: client_id.map(str::to_string),
@@ -718,12 +869,12 @@ impl crate::kernel::Turn<'_> {
             let seed_step = outcomes.iter().position(|(t, r)| r.executed && t == trait_name);
             for (_, (t, r)) in outcomes.iter().enumerate().filter(|(i, (_, r))| r.executed && Some(*i) != seed_step) {
                 let Some(entry) = r.entry.as_ref() else { continue };
-                if !self.step_owes_host(t, r) {
+                if !self.kernel().step_owes_host(t, r) {
                     continue;
                 }
                 let Some(delivered) = r.event.clone() else { continue };
                 let delivery = DeliveryRecord::from_value(&entry.view.event);
-                let payload = with_awaiting(Value::clone(&r.payload));
+                let payload = with_awaiting(&delivered, Value::clone(&r.payload));
                 server_legs.push(EventRequest {
                     event: delivered,
                     tick: tick.map(str::to_string),
@@ -742,7 +893,8 @@ impl crate::kernel::Turn<'_> {
                 for unheard in self.unheard_deliveries(t, r, outcomes) {
                     let mut leg = self.unheard_leg(t, unheard, raw_entity_id, client_id);
                     leg.tick = tick.map(str::to_string);
-                    leg.payload = with_awaiting(leg.payload.take().unwrap_or(Value::Null));
+                    let mapped = leg.payload.take().unwrap_or(Value::Null);
+                    leg.payload = with_awaiting(&leg.event, mapped);
                     if !server_legs.iter().any(|posted| same_hop(posted, &leg)) {
                         owner_legs += 1;
                         server_legs.push(leg);
@@ -752,25 +904,14 @@ impl crate::kernel::Turn<'_> {
             // EXEC-DIST-6: each leg runs where its own work is.
             for leg in &mut server_legs {
                 let target = leg.target_trait.clone().unwrap_or_else(|| trait_name.to_string());
-                let (at, mixes) = self.leg_residence(delegated_by(&target));
+                let (at, mixes) = self.kernel().leg_residence(delegated_by(&target));
                 leg.residence = Some(at);
                 mixed |= mixes;
             }
         }
-        if mixed {
-            response.success = false;
-            response.error = Some(format!(
-                "residence: one dispatch of {trait_name} on {event} reaches browser-stored data and server data; split it with an emit and a listen"
-            ));
-            server_legs.clear();
-        }
-        if !server_legs.is_empty() {
-            OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
-        }
-
         // The host holds the circuit state but not a client-side write into a `[shared]` frame: the leg carries the
         // frame the host replays the event from (G-CROSS-260).
-        let shared_frame = self
+        let shared_frame = self.kernel()
             .reads_shared_frame(trait_name)
             .then(|| {
                 outcomes
@@ -781,12 +922,12 @@ impl crate::kernel::Turn<'_> {
                     .filter(|row| !row.is_null())
             })
             .flatten();
-        let stateful_leg =
-            (server_legs.is_empty() && !hybrid && self.effect_executor.environment().is_client())
+        let mut stateful_leg =
+            (server_legs.is_empty() && !hybrid && self.kernel().effect_executor.environment().is_client())
                 .then(|| StatefulLeg {
                     leg: EventRequest {
                         event: event.to_string(),
-                        payload: with_awaiting(payload.clone()),
+                        payload: with_awaiting(event, payload.clone()),
                         entity_id: raw_entity_id.map(str::to_string),
                         target_trait: Some(trait_name.to_string()),
                         client_id: client_id.map(str::to_string),
@@ -807,9 +948,25 @@ impl crate::kernel::Turn<'_> {
                                 .unwrap_or_default(),
                         }]
                     } else {
-                        self.awaiting_of(outcomes)
+                        self.kernel().awaiting_of(outcomes)
                     },
                 });
+        let refusal = if mixed {
+            Some(format!(
+                "residence: one dispatch of {trait_name} on {event} reaches browser-stored data and server data; split it with an emit and a listen"
+            ))
+        } else {
+            unsealed
+        };
+        if let Some(refusal) = refusal {
+            response.success = false;
+            response.error = Some(refusal);
+            server_legs.clear();
+            stateful_leg = None;
+        }
+        if !server_legs.is_empty() {
+            OWNER_DECIDED_LEGS.fetch_add(owner_legs, core::sync::atomic::Ordering::Relaxed);
+        }
         let awaiting = if tick.is_some() || server_legs.is_empty() {
             Vec::new()
         } else if !hybrid {
@@ -819,7 +976,7 @@ impl crate::kernel::Turn<'_> {
                 from: self.get_state(trait_name, raw_entity_id).map(|held| held.current_state.to_string()).unwrap_or_default(),
             }]
         } else {
-            self.awaiting_of(outcomes)
+            self.kernel().awaiting_of(outcomes)
         };
         ClientDispatch {
             response,
@@ -841,16 +998,16 @@ impl crate::kernel::Turn<'_> {
         result: &ProcessEventResult,
         outcomes: &[(String, ProcessEventResult)],
     ) -> Vec<UnheardDelivery> {
-        if !result.executed || self.trait_dispatch_mode(trait_name) != Some(DispatchMode::HybridClientOnly) {
+        if !result.executed || self.kernel().trait_dispatch_mode(trait_name) != Some(DispatchMode::HybridClientOnly) {
             return Vec::new();
         }
-        let source = self.emit_source_on(trait_name, &result.entity_id);
+        let source = self.kernel().emit_source_on(trait_name, &result.entity_id);
         let mut unheard: Vec<UnheardDelivery> = Vec::new();
         for effect in result.effect_results.iter().filter(|effect| !effect.is_failed()) {
             let Effect::Emit { event, payload } = &effect.effect else {
                 continue;
             };
-            for listener in self.local_only(self.program().listeners.matching(event, &source)) {
+            for listener in self.kernel().local_only(self.kernel().program().listeners.matching(event, &source)) {
                 let stepped = outcomes.iter().any(|(name, ran)| {
                     *name == listener.trait_name
                         && ran.executed
@@ -860,7 +1017,7 @@ impl crate::kernel::Turn<'_> {
                 let repeated = unheard.iter().any(|seen| {
                     seen.listener.trait_name == listener.trait_name && seen.listener.triggers == listener.triggers
                 });
-                if listener.key.is_none() && self.host_owns(&listener.trait_name) && !stepped && !repeated {
+                if listener.key.is_none() && self.kernel().host_owns(&listener.trait_name) && !stepped && !repeated {
                     unheard.push(UnheardDelivery {
                         listener,
                         event: event.clone(),
@@ -941,8 +1098,8 @@ impl crate::kernel::Turn<'_> {
         host_left: &[String],
     ) -> Result<Vec<EventRequest>, KernelError> {
         self.admit_entry()?;
-        let _ = self.drain_server_leg_collector();
-        let registered = self.program();
+        let _ = self.kernel().drain_server_leg_collector();
+        let registered = self.kernel().program();
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             registered.entity_definitions.values(),
         )
@@ -989,12 +1146,12 @@ impl crate::kernel::Turn<'_> {
             registered.trait_definitions
                 .get(name)
                 .is_some_and(|def| {
-                    matches!(self.dispatch_mode_of(def), DispatchMode::HybridClientOnly)
+                    matches!(self.kernel().dispatch_mode_of(def), DispatchMode::HybridClientOnly)
                 })
         };
         let unheard_at: Vec<Vec<UnheardDelivery>> =
             steps.iter().map(|(t, r, _, _)| self.unheard_deliveries(t, r, outcomes)).collect();
-        let owner_at: Vec<bool> = steps.iter().map(|(t, r, _, _)| self.owner_decides_step(t, r)).collect();
+        let owner_at: Vec<bool> = steps.iter().map(|(t, r, _, _)| self.kernel().owner_decides_step(t, r)).collect();
         let mut owner_legs = 0usize;
         // A server trait a client-run step reaches is the leg when it or a step its emits reach later needs the server;
         // the steps of its cascade are the host's from it, never legs of their own (EXEC-DIST-10).
@@ -1016,23 +1173,23 @@ impl crate::kernel::Turn<'_> {
                 covered.insert(trait_name.as_str());
                 false
             } else if emitter == Some(trait_name.as_str()) {
-                self.step_owes_host(trait_name, result)
+                self.kernel().step_owes_host(trait_name, result)
             } else if emitter.is_some_and(|e| ran_client_side.contains(e)) {
-                let before = self.step_owes_host(trait_name, result)
+                let before = self.kernel().step_owes_host(trait_name, result)
                     || (!client_only(trait_name)
-                        && chain_needs_server(&chain, i, |j| self.step_owes_host(steps[j].0, steps[j].1)));
+                        && chain_needs_server(&chain, i, |j| self.kernel().step_owes_host(steps[j].0, steps[j].1)));
                 let owned = !client_only(trait_name)
                     && chain_needs_server(&chain, i, |j| owner_at[j] || !unheard_at[j].is_empty());
                 owner_legs += usize::from(!before && owned);
                 before || owned
             } else if client_only(trait_name) {
                 // The host leaves a browser-run listener to the browser (EXEC-ENDPOINT-3a): its server work is the browser's to post.
-                self.step_owes_host(trait_name, result)
+                self.kernel().step_owes_host(trait_name, result)
             } else if (pushed || host_left.iter().any(|t| t == *trait_name))
                 && !emitter.is_some_and(|e| chain.iter().any(|(t, _)| *t == e))
             {
                 // The host keeps its own copy of a trait that commits here first: the step is posted so that copy follows.
-                self.committed_here(trait_name) || self.step_owes_host(trait_name, result)
+                self.kernel().committed_here(trait_name) || self.kernel().step_owes_host(trait_name, result)
             } else {
                 false
             };
@@ -1060,7 +1217,7 @@ impl crate::kernel::Turn<'_> {
                 }),
                 delivery: delivery.clone().map(|delivery| delivery.compacted(leg_payload.as_ref())),
                 dispatch_log: dispatch_log_of(self.kernel(), trait_name, entry),
-                residence: Some(self.leg_residence(delegated.iter().copied()).0),
+                residence: Some(self.kernel().leg_residence(delegated.iter().copied()).0),
                 ..Default::default()
             });
         }
@@ -1071,7 +1228,7 @@ impl crate::kernel::Turn<'_> {
             for unheard in unheard_at[i].iter().cloned() {
                 let mut leg = self.unheard_leg(trait_name, unheard, None, client_id);
                 if !legs.iter().any(|posted| same_hop(posted, &leg)) {
-                    leg.residence = Some(self.leg_residence(core::iter::empty()).0);
+                    leg.residence = Some(self.kernel().leg_residence(core::iter::empty()).0);
                     owner_legs += 1;
                     legs.push(leg);
                 }
@@ -1111,18 +1268,18 @@ impl crate::kernel::Turn<'_> {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
-        if let Some(misfit) = self.response_rows_misfit(response) {
+        if let Some(misfit) = self.kernel().response_rows_misfit(response) {
             return Err(KernelError::InvalidResponse(misfit));
         }
         if let Some(data) = &response.data {
             for (entity_type, rows) in data {
                 for row in rows {
                     let id = wire_row_id(row);
-                    self.entity_source
+                    self.kernel().entity_source
                         .write(entity_type, &id, row)
                         .map_err(KernelError::Internal)?;
                 }
-                self.rows.note_write(entity_type);
+                self.kernel().rows.note_write(entity_type);
             }
         }
         for written in response.effect_results.iter().flatten() {
@@ -1139,23 +1296,23 @@ impl crate::kernel::Turn<'_> {
                                 .map(|id| (id.to_string(), row))
                         });
                         if let Some((id, row)) = written_row {
-                            let held = self
+                            let held = self.kernel()
                                 .entity_source
                                 .find(entity_type, &id)
                                 .map_err(KernelError::Internal)?
                                 .is_some()
-                                || !self
+                                || !self.kernel()
                                     .entity_source
                                     .list(entity_type)
                                     .map_err(KernelError::Internal)?
                                     .is_empty();
                             if held {
-                                self.entity_source
+                                self.kernel().entity_source
                                     .write(entity_type, &id, row)
                                     .map_err(KernelError::Internal)?;
                             }
                         }
-                        self.rows.note_write(entity_type)
+                        self.kernel().rows.note_write(entity_type)
                     }
                     None => {
                         let operations = written.data.as_ref().and_then(|summary| summary.get_path("operations"));
@@ -1168,7 +1325,7 @@ impl crate::kernel::Turn<'_> {
                                 op.get_path("entityType")?.as_str().map(str::to_string)
                             })
                         {
-                            self.rows.note_write(&entity_type);
+                            self.kernel().rows.note_write(&entity_type);
                         }
                     }
                 }
@@ -1188,20 +1345,20 @@ impl crate::kernel::Turn<'_> {
                 if let orbital_core_base::client_effect::ClientEffect::RenderUi { slot, config } =
                     &painted.effect
                 {
-                    self.with_render_viewer(|viewer| self.renders.host_painted(viewer, &painted.trait_name, slot, config.as_ref()));
+                    self.with_render_viewer(|viewer| self.kernel().renders.host_painted(viewer, &painted.trait_name, slot, config.as_ref()));
                 }
             }
         }
 
         let client_only: HashSet<String> = {
-            let defs: Vec<Arc<TraitDefinition>> = self
+            let defs: Vec<Arc<TraitDefinition>> = self.kernel()
                 .program()
                 .trait_definitions
                 .values()
                 .cloned()
                 .collect();
             defs.iter()
-                .filter(|d| self.dispatch_mode_of(d) == DispatchMode::HybridClientOnly)
+                .filter(|d| self.kernel().dispatch_mode_of(d) == DispatchMode::HybridClientOnly)
                 .map(|d| d.name.clone())
                 .collect()
         };
@@ -1210,18 +1367,18 @@ impl crate::kernel::Turn<'_> {
 
         // A host that numbers its record's epoch sends its own traits' states as `state` ops in version order
         // (EXEC-DIST-4); `states` then speaks only for the traits this client commits itself.
-        let versioned = self.inbound_views.versioned();
+        let versioned = self.kernel().inbound_views.versioned();
         let mut moved: Vec<(String, String)> = Vec::new();
         {
             let now_ms = self.entry_ms();
             for (trait_name, state_name) in &response.states {
-                if versioned && !self.committed_here(trait_name) {
+                if versioned && !self.kernel().committed_here(trait_name) {
                     continue;
                 }
-                let frame_id = frames_applied.ids.get(&self.trait_frame_key(trait_name));
+                let frame_id = frames_applied.ids.get(&self.kernel().trait_frame_key(trait_name));
                 let row = frame_id.map_or(RUNTIME_SINGLETON, String::as_str);
                 let now = self.with_held_state(trait_name, row, |s| s.current_state.clone());
-                if !self.host_report_continues(trait_name, now.as_deref(), response) {
+                if !self.kernel().host_report_continues(trait_name, now.as_deref(), response) {
                     continue;
                 }
                 // A step that owed the host nothing ran here; a host that did not run the trait reports its own copy.
@@ -1254,7 +1411,7 @@ impl crate::kernel::Turn<'_> {
             let payload = ev.payload.clone().unwrap_or(Value::Null);
             let host_ran = source.dispatched == Some(true);
             if !host_ran
-                && self.trait_handles(
+                && self.kernel().trait_handles(
                     &source_trait,
                     &self.current_state_name(&source_trait, Some(RUNTIME_SINGLETON)),
                     &ev.event,
@@ -1299,7 +1456,7 @@ impl crate::kernel::Turn<'_> {
                     if client_only.contains(&item.trait_name) {
                         return true;
                     }
-                    let unrun = self.committed_here(&item.trait_name)
+                    let unrun = self.kernel().committed_here(&item.trait_name)
                         && response.transitions.as_ref().is_some_and(|hops| {
                             !hops.iter().any(|hop| {
                                 hop.trait_name == item.trait_name && hop.event.as_deref() == Some(&*item.event)
@@ -1428,7 +1585,7 @@ impl crate::kernel::Turn<'_> {
         }
         // A browser-run seed's host copy is stale once the browser took its own steps, so its lifecycle event runs from
         // the state and row the mount carries, the browser's (EXEC-DIST-9).
-        let registered = self.program();
+        let registered = self.kernel().program();
         let browser_seeds: Vec<TraitFrom> = {
             let defs = &registered.trait_definitions;
             traits
@@ -1440,7 +1597,7 @@ impl crate::kernel::Turn<'_> {
                 })
                 .filter(|t| {
                     defs.get(&t.r#trait)
-                        .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
+                        .is_some_and(|d| self.kernel().dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
                 })
                 .cloned()
                 .collect()
@@ -1482,8 +1639,8 @@ impl crate::kernel::Turn<'_> {
             .iter()
             .filter(|name| {
                 let key = ((*name).clone(), row.clone());
-                let left_waiting = self.session_lives.take_left_waiting(&key);
-                session.as_ref().is_some_and(|session| self.records.take_deferred(session, name, bare_row)) || left_waiting
+                let left_waiting = self.kernel().session_lives.take_left_waiting(&key);
+                session.as_ref().is_some_and(|session| self.kernel().records.take_deferred(session, name, bare_row)) || left_waiting
             })
             .cloned()
             .collect();
@@ -1570,7 +1727,7 @@ impl crate::kernel::Turn<'_> {
         entity_by_trait: Option<&ValueMap>,
         entity_id: Option<&str>,
     ) {
-        let registered = self.program();
+        let registered = self.kernel().program();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         for carried in traits {
             if !registered.trait_definitions
@@ -1608,9 +1765,9 @@ impl crate::kernel::Turn<'_> {
             if persisted_shared && carried_id.is_some() {
                 continue;
             }
-            let slot = self.frame_slot(trait_name, &entity_type, eid);
+            let slot = self.kernel().frame_slot(trait_name, &entity_type, eid);
             self.set_carried_row(slot.clone(), carried_id);
-            let held = self.browser_held(trait_name, row);
+            let held = self.kernel().browser_held(trait_name, row);
             self.write_trait_frame(
                 trait_name,
                 &entity_type,
@@ -1630,7 +1787,7 @@ impl crate::kernel::Turn<'_> {
         let mut stale = HashSet::new();
         for (index, paint) in response.client_effects_by_trait.iter().flatten().enumerate() {
             let trait_name = paint.trait_name.as_str();
-            if !self.committed_here(trait_name) {
+            if !self.kernel().committed_here(trait_name) {
                 continue;
             }
             let now = self.with_held_state(trait_name, RUNTIME_SINGLETON, |s| s.current_state.clone());
@@ -1775,6 +1932,27 @@ mod intake_twin_tests {
         assert!(kernel.response_rows_misfit(&refused).is_some());
         let folded = kernel.program_turn().apply_server_response(&refused, &HashSet::new());
         assert!(matches!(folded, Err(KernelError::InvalidResponse(_))), "{folded:?}");
+    }
+
+    fn posted_while_awaiting(payload: Value) -> ClientDispatch {
+        let kernel = kernel(RuntimeEnvironment::Client);
+        kernel.program_turn().mount_traits(["Board"]);
+        kernel.program_turn().dispatch_with_server_leg("Main", "Board", None, "INIT", payload, Some("tab-1")).unwrap()
+    }
+
+    #[test]
+    fn a_client_leg_whose_payload_is_not_a_record_refuses_to_drop_the_awaiting_traits() {
+        let dispatch = posted_while_awaiting(Value::string("x"));
+        assert!(!dispatch.response.success);
+        assert_eq!(dispatch.response.error.as_deref(), Some("leg INIT: a payload that is not a record cannot carry the traits still awaiting INIT"));
+        assert!(dispatch.server_legs.is_empty() && dispatch.stateful_leg.is_none() && dispatch.awaiting.is_empty());
+    }
+
+    #[test]
+    fn control_a_client_leg_with_a_record_payload_carries_the_awaiting_traits() {
+        let dispatch = posted_while_awaiting(Value::object(ValueMap::from_iter([("n".into(), Value::Number(1.0))])));
+        let sidecar = dispatch.server_legs[0].payload.as_ref().and_then(|p| p.get("_awaitingInit")).cloned();
+        assert_eq!(sidecar, Some(Value::Array(vec![Value::string("Board")].into())));
     }
 
     #[test]

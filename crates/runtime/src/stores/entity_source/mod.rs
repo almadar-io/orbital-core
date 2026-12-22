@@ -123,6 +123,9 @@ pub trait EntitySource: Send + Sync {
     /// answers through a host asks it for no more than `limit` rows.
     fn list_limited(&self, entity_type: &str, limit: usize) -> Result<Vec<Arc<Value>>, String> {
         let mut rows = Vec::new();
+        if limit == 0 {
+            return Ok(rows);
+        }
         self.scan(entity_type, &mut |row| {
             rows.push(Arc::clone(row));
             if rows.len() >= limit {
@@ -257,7 +260,7 @@ fn index_key(value: &Value) -> Option<IndexKey> {
         Value::Bool(b) => Some(IndexKey::Flag(*b)),
         Value::Int(i) => Some(IndexKey::Whole(*i)),
         Value::Number(n) if !n.is_nan() => {
-            if n.fract() == 0.0 && *n >= -9_223_372_036_854_775_808.0 && *n < 9_223_372_036_854_775_808.0 {
+            if n.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(n) {
                 return Some(IndexKey::Whole(*n as i64));
             }
             Some(IndexKey::Number(f64::to_bits(*n)))

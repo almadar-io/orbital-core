@@ -462,7 +462,7 @@ fn success_and_error_constructors_compile_and_default() {
 
 #[test]
 fn from_process_results_fills_states_and_transitioned() {
-    let outcomes = vec![("NoteAppLayout".to_string(), empty_result("browsing", true))];
+    let outcomes = [("NoteAppLayout".to_string(), empty_result("browsing", true))];
     let resp = EventResponse::from_process_results(&outcomes, "NoteAppLayout", "INIT");
     assert!(resp.success);
     assert!(resp.transitioned);
@@ -475,7 +475,7 @@ fn from_process_results_fills_states_and_transitioned() {
 
 #[test]
 fn from_process_results_sets_guard_failed_on_seed_rejection() {
-    let outcomes = vec![("NotePersistor".to_string(), empty_result("idle", false))];
+    let outcomes = [("NotePersistor".to_string(), empty_result("idle", false))];
     let resp = EventResponse::from_process_results(&outcomes, "NotePersistor", "CREATE_DRAFT");
     assert_eq!(
         resp.guard_failed.as_deref(),
@@ -511,7 +511,7 @@ fn from_process_results_reads_only_the_seed_event_for_guard_failed() {
 
 #[test]
 fn control_from_process_results_sets_guard_failed_when_the_seed_event_found_no_arm() {
-    let outcomes = vec![("Finder".to_string(), result_of("SEARCH", "idle", false))];
+    let outcomes = [("Finder".to_string(), result_of("SEARCH", "idle", false))];
     let resp = EventResponse::from_process_results(&outcomes, "Finder", "SEARCH");
     assert_eq!(resp.guard_failed.as_deref(), Some("Finder.SEARCH"));
 }
@@ -584,7 +584,7 @@ fn client_effects_from_render_ui_and_emit_split_correctly() {
         }),
     ];
     result.emit_source = BusEventSource::from_trait("NotePersistor");
-    let outcomes = vec![("NotePersistor".to_string(), result)];
+    let outcomes = [("NotePersistor".to_string(), result)];
     let resp = EventResponse::from_process_results(&outcomes, "NotePersistor", "CREATE_DRAFT");
 
     let effects = resp.client_effects();

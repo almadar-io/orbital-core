@@ -16,9 +16,7 @@ pub(super) struct Landed {
 impl RuntimeKernel {
     /// The credentials every registered program declares (`secret` knobs its `http` auth, `credential-status` and `hash/scrypt` salt slots
     /// read), by registered schema name: the program half of the catalog the credential effects check names against.
-    pub(super) fn program_credentials(
-        &self,
-    ) -> Result<Vec<orbital_core_base::secrets::ProgramCredential>, String> {
+    pub(super) fn program_credentials(&self) -> Vec<orbital_core_base::secrets::ProgramCredential> {
         let schemas = self.program().schemas.clone();
         let mut names: Vec<&String> = schemas.keys().collect();
         names.sort();
@@ -41,7 +39,7 @@ impl RuntimeKernel {
             .iter()
             .cloned()
             .for_each(add);
-        Ok(found)
+        found
     }
 
     /// Name the program whose credentials this kernel's credential effects manage beside its own (an integrations
@@ -505,7 +503,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// Register a trait definition with the state manager.
     /// What a program asks of the session's row store: one table per `persistent:` collection (every entity bound
     /// to it reads and writes the same rows, as `MockPersistenceAdapter` and the TS shell do), the `[runtime]`
     /// entities held in the kernel.
@@ -686,12 +683,9 @@ impl RuntimeKernel {
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
     ) -> Result<Arc<RuntimeKernel>, KernelError> {
-        #[cfg_attr(not(feature = "wire-drivers"), allow(unused_mut))]
-        let mut fork = RuntimeKernel::assemble(config.environment, entity_source, config);
+        let fork = RuntimeKernel::assemble(config.environment, entity_source, config);
         #[cfg(feature = "wire-drivers")]
-        {
-            fork.tls = self.tls.clone();
-        }
+        let fork = RuntimeKernel { tls: self.tls.clone(), ..fork };
         fork.view_records.keep_none();
         fork.settings.record_entity_after.store(
             self.settings.record_entity_after
@@ -769,20 +763,20 @@ impl crate::kernel::Turn<'_> {
     /// that drives it, and the program session for a viewer-less one (EXEC-SEED-2).
     fn with_session_mount<R>(&self, f: impl FnOnce(&mut SessionMount) -> R) -> R {
         match self.session_key() {
-            Some(session) => self.records.with_mount(&session, f),
+            Some(session) => self.kernel().records.with_mount(&session, f),
             None => f(&mut SessionMount::default()),
         }
     }
 
     /// Whether a route mount's `$MOUNT` work is running for this turn's session: nothing is held then (EXEC-SEED-7).
     pub(super) fn mount_announcing(&self) -> bool {
-        self.session_key().is_some_and(|session| self.records.read(&session, |record| record.mount.announcing > 0).unwrap_or(false))
+        self.session_key().is_some_and(|session| self.kernel().records.read(&session, |record| record.mount.announcing > 0).unwrap_or(false))
     }
 
     pub(super) fn mount_holds(&self, item: &CascadeItem) -> bool {
         !self.mount_announcing()
             && !orbital_core_base::events::is_bus_excluded_event(&item.event)
-            && self.session_key().is_some_and(|session| self.records.mount_awaits(&session, &item.trait_name))
+            && self.session_key().is_some_and(|session| self.kernel().records.mount_awaits(&session, &item.trait_name))
     }
 
     /// Hold `item` for its trait's lifecycle event in this session's mount; answers it back when it is not held.
@@ -791,7 +785,7 @@ impl crate::kernel::Turn<'_> {
             return Some(item);
         }
         match self.session_key() {
-            Some(session) => self.records.mount_hold(&session, item),
+            Some(session) => self.kernel().records.mount_hold(&session, item),
             None => Some(item),
         }
     }
@@ -804,7 +798,7 @@ impl crate::kernel::Turn<'_> {
     /// `trait_name`'s instance `row` just ran `event` in this session: when that is the mount's lifecycle step, its held
     /// deliveries. A keyed row's own `INIT` is the row's, never the trait's mount step.
     pub(super) fn release_mount_after(&self, trait_name: &str, row: &str, event: &str) -> Vec<CascadeItem> {
-        if !orbital_core_base::events::is_bus_excluded_event(event) || self.is_keyed_row(trait_name, row) {
+        if !orbital_core_base::events::is_bus_excluded_event(event) || self.kernel().is_keyed_row(trait_name, row) {
             return Vec::new();
         }
         if !self.mount_awaits(trait_name) {
@@ -823,17 +817,17 @@ impl crate::kernel::Turn<'_> {
 
     /// Whether `trait_name` awaits its lifecycle event in this session's mount.
     pub(super) fn mount_awaits(&self, trait_name: &str) -> bool {
-        self.session_key().is_some_and(|session| self.records.mount_awaits(&session, trait_name))
+        self.session_key().is_some_and(|session| self.kernel().records.mount_awaits(&session, trait_name))
     }
 
     /// The traits awaiting their lifecycle event in this session's mount.
     pub(super) fn mount_awaiting(&self) -> Vec<String> {
-        self.session_key().map(|session| self.records.mount_awaiting(&session)).unwrap_or_default()
+        self.session_key().map(|session| self.kernel().records.mount_awaiting(&session)).unwrap_or_default()
     }
 
     /// Whether this session's mount holds a delivery for `trait_name` on `row`.
     pub(super) fn mount_holds_row(&self, trait_name: &str, row: &str) -> bool {
-        self.session_key().is_some_and(|session| self.records.mount_holds_row(&session, trait_name, row))
+        self.session_key().is_some_and(|session| self.kernel().records.mount_holds_row(&session, trait_name, row))
     }
 
     /// EXEC-SEED-8: every instance the current session holds of an entering trait is dropped, so it is made again at its
@@ -843,13 +837,13 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn start_from_initial(&self, traits: &[String]) {
         let session = self.session_key();
         if let Some(session) = &session {
-            self.records.drop_instances_of_traits(session, traits);
+            self.kernel().records.drop_instances_of_traits(session, traits);
         }
         self.with_frames_mut(|frames| frames.retain(|(key, _), _| !traits.contains(key)));
         if let Some(session) = &session {
-            self.records.forget_deadlines_of(session, traits);
+            self.kernel().records.forget_deadlines_of(session, traits);
         }
-        self.with_render_viewer(|viewer| self.renders.forget_traits(viewer, traits.iter().map(String::as_str)));
+        self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, traits.iter().map(String::as_str)));
     }
 
     /// `f` for the process this thread's dispatch runs as: the renders it acts on are its own alone. A reserved session
@@ -893,7 +887,7 @@ impl crate::kernel::Turn<'_> {
             mount.held.clear();
             mount.awaiting.extend(awaiting);
         });
-        self.with_render_viewer(|viewer| self.renders.clear(viewer));
+        self.with_render_viewer(|viewer| self.kernel().renders.clear(viewer));
     }
 
     /// Traits leaving the mount: nothing stays held for them.
@@ -909,7 +903,7 @@ impl crate::kernel::Turn<'_> {
                 mount.held.remove(t);
             }
         });
-        self.with_render_viewer(|viewer| self.renders.forget_traits(viewer, traits.iter().map(String::as_str)));
+        self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, traits.iter().map(String::as_str)));
     }
 
     /// `credential-list`'s raw reply with the credentials the registered programs declare and the installed services registry's catalog beside the store's rows; any
@@ -919,7 +913,7 @@ impl crate::kernel::Turn<'_> {
         let (CredentialAdminOp::List, Value::Object(mut fields)) = (op, reply.clone()) else {
             return Ok(reply);
         };
-        let credentials = self.program_credentials()?;
+        let credentials = self.kernel().program_credentials();
         let mut names: Vec<String> = Vec::new();
         for credential in &credentials {
             if !names.contains(&credential.env_var) {
@@ -1055,6 +1049,23 @@ mod re_registration_tests {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
         kernel.register_schema(program()).unwrap();
         kernel
+    }
+
+    #[test]
+    fn the_roster_flag_follows_the_registered_identity_entity() {
+        let kernel = registered();
+        assert!(!kernel.keeps_roster(), "no identity entity");
+        let mut identity = program();
+        identity.orbitals = from_json_value::<orbital_core_base::schema::types::OrbitalSchema>(&json!({ "name": "app", "typeContractVersion": 1, "orbitals": [{
+            "name": "People",
+            "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [] }] }))
+        .unwrap()
+        .orbitals;
+        kernel.reregister_schema(identity).unwrap();
+        assert!(kernel.keeps_roster(), "an identity entity keeps a roster");
+        kernel.reregister_schema(program()).unwrap();
+        assert!(!kernel.keeps_roster(), "replacing the program clears it");
     }
 
     /// EXEC-CONC-9a: a call open when the program is registered again ends at once, named as re-registered.

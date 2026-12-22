@@ -1,0 +1,13 @@
+error[E0603]: module `scheduler` is private
+ --> tests/compile_fail/cases/a_turn_cannot_call_a_blocking_wait.rs
+  |
+  | use orbital_core_runtime::kernel::scheduler::host_wait::drain_here_until;
+  |                                   ^^^^^^^^^  --------- module `host_wait` is not publicly re-exported
+  |                                   |
+  |                                   private module
+  |
+note: the module `scheduler` is defined here
+ --> src/kernel.rs
+  |
+  | pub(crate) mod scheduler;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^
