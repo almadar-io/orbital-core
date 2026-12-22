@@ -1660,7 +1660,7 @@ fn hybrid_client_only_server_leg(k: &EmbeddedKernel, topology: orbital_core_runt
         flight: None,
         stateful_leg: None,
     };
-    let planned = topology.plan_dispatch(&wire).legs.remove(0);
+    let planned = topology.plan_dispatch(wire).legs.remove(0);
     serde_json::to_value(k.posted_leg(planned.leg, planned.keeps_state, topology)).unwrap()
 }
 

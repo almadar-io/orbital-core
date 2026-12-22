@@ -8,12 +8,12 @@
 //! to); the twin and the cases' own expectations are never rewritten. Each client sets its session up as a real one
 //! does (EXEC-DIST-19, G-CROSS-706): its first refused request mounts, and the retry follows.
 
+use crate::support::client::Client;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::client::bridge::{plan_reseed, HostTopology, ServerBridge, SessionHeld};
-use orbital_core_runtime::client::http::{BridgeError, PushedDispatch};
-use orbital_core_runtime::client::ClientKernel;
+use orbital_core_runtime::client::http::BridgeError;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::wire::{AppliedWire, DispatchWire};
@@ -589,7 +589,7 @@ impl ServerBridge for HostBridge {
 
 /// The Rust client (desktop, terminal) over the same kind of host.
 struct Native {
-    client: ClientKernel,
+    client: Client,
     bridge: Arc<HostBridge>,
     carries: bool,
 }
@@ -598,13 +598,13 @@ impl Native {
     fn new(case: &Json, topology: Topology) -> Self {
         let declared = if topology.holds_state() { HostTopology::HoldsCircuitState } else { HostTopology::CarriesCircuitState };
         let bridge = Arc::new(HostBridge { host: host_of(case, topology), posts: Mutex::new(Vec::new()), topology: declared });
-        let client = ClientKernel::new(schema(&case["program"]), Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>)).unwrap();
+        let client = Client::new(schema(&case["program"]), Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>)).unwrap();
         Self { client, bridge, carries: !topology.holds_state() }
     }
 
     fn push(&self, orbital_name: String, request: EventRequest, response: EventResponse) {
         self.client
-            .fold_host_dispatch(&PushedDispatch { orbital_name, request, response })
+            .frame(&json!({ "type": "dispatch", "orbitalName": orbital_name, "request": to_json(&request), "response": to_json(&response) }))
             .unwrap_or_else(|e| panic!("the pushed dispatch did not fold: {e:?}"));
     }
 
@@ -612,13 +612,12 @@ impl Native {
         let mut transcript = Map::new();
         if let Some(traits) = step.get("mount") {
             let traits = strings(traits);
-            self.client.mount(traits.iter().cloned());
-            let begun = self.client.begin_mount(&seeds_of(&traits), Value::Null).unwrap_or_else(|e| panic!("mount {traits:?}: {e:?}"));
-            self.client.settle_mount(&begun).unwrap_or_else(|e| panic!("mount {traits:?}: {e:?}"));
+            self.client.embedded().mount(traits.clone());
+            self.client.mount(None, &seeds_of(&traits), Value::Null).unwrap_or_else(|e| panic!("mount {traits:?}: {e:?}"));
         } else if let Some(input) = step.get("dispatch") {
             let (trait_name, event) = (input["trait"].as_str().unwrap(), input["event"].as_str().unwrap());
             self.client
-                .dispatch(trait_name, None, event, payload_of(input))
+                .dispatch(trait_name, event, payload_of(input))
                 .unwrap_or_else(|e| panic!("{trait_name}.{event}: {e:?}"));
         } else if let Some(input) = step.get("host") {
             let orbital = input["orbital"].as_str().unwrap();

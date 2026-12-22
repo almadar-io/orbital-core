@@ -2223,7 +2223,7 @@ fn control_a_dispatch_that_calls_no_owner_parks_on_none() {
 // command runs on a turn of the asker.
 mod own_legs {
     use super::*;
-    use orbital_core_runtime::client::ClientKernel;
+    use crate::support::client::Client;
     use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo};
 
     /// A deadline no run of these tests reaches.
@@ -2397,8 +2397,8 @@ mod own_legs {
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Ui" }] }] }]
         }))
         .unwrap();
-        let client = ClientKernel::new(program, None).unwrap();
-        client.dispatch("Ui", None, "BUMP", Value::Null).unwrap();
+        let client = Client::new(program, None).unwrap();
+        client.dispatch("Ui", "BUMP", Value::Null).unwrap();
         let last = serde_json::to_value(&client.snapshot_trait("K", None).entity).unwrap()["last"].clone();
         let kept: serde_json::Value = from_json_str(last.as_str().expect("K kept the list's answer")).unwrap();
         assert!(kept["failed"].is_null(), "{kept}");

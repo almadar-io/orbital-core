@@ -1,8 +1,7 @@
 //! The client port (P-058 step 11 W12): a host drives a client kernel with messages instead of a blocking bridge.
 //! [`ClientPort::post`] only enqueues; [`ClientPort::run`] drains on the calling thread until every job waits on an
 //! answer; [`ClientPort::take`] hands out what the host must do: register the program, post a leg raw, paint, or wake
-//! the kernel later. The jobs, their order and the session revival are the kernel's, the same ones a
-//! blocking caller runs, so a host keeps no mount record, retry loop, call lock or tick timer.
+//! the kernel later. The jobs, their order and the session revival are the kernel's, so a host keeps no mount record, retry loop, call lock or tick timer.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -55,6 +54,19 @@ pub enum LazyAnswer {
     },
     /// The file could not be read.
     Unreadable { message: String },
+}
+
+/// Where a host sees one trait's rendered output.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TraitOutput {
+    /// Nothing the trait renders is on the page.
+    Absent,
+    /// Some of it is near the viewport.
+    OnScreen,
+    /// All of it is away from the viewport.
+    OffScreen,
 }
 
 /// What a host posts into the port.
@@ -146,12 +158,12 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         unread: Option<String>,
     },
-    /// Whether `trait`'s rendered output is on screen, so its `[visible]` ticks run only then (EXEC-TICK-4).
-    OnScreen {
+    /// Where `trait`'s own output is now. The kernel decides which `[visible]` ticks that pauses (EXEC-TICK-4): a
+    /// trait's own, or those of every trait sharing its `[shared]` entity's frame.
+    Shown {
         #[serde(rename = "trait")]
         trait_name: String,
-        #[serde(rename = "onScreen")]
-        on_screen: bool,
+        output: TraitOutput,
     },
     /// The page's locale (none: the first declared): every leg of an input posted after this carries it.
     ViewerLocale {
@@ -320,6 +332,8 @@ pub enum ClientOut {
     },
     /// Close the live stream.
     CloseFeed,
+    /// The traits whose output decides a `[visible]` tick: the host posts [`ClientIn::Shown`] for these.
+    Watch { traits: Vec<String> },
     /// The session's identity changed: keep `identity` where the next start reads it ([`ClientPort`]'s host seeds it
     /// back), or, absent, drop the kept one (the session signed out).
     KeepIdentity {
@@ -687,6 +701,22 @@ struct PortState {
     unreleased: Vec<crate::embed::wire::Left>,
     beyond: Vec<(u64, ByTopology<Vec<AwaitingTrait>>)>,
     pages: Pages,
+    presence: Presence,
+}
+
+/// Which `[visible]` ticks the reported outputs pause.
+#[derive(Default)]
+struct Presence {
+    /// Each trait with a `[visible]` tick, with the traits whose output decides it; read once per loaded program.
+    groups: Option<Vec<(String, Vec<String>)>>,
+    /// The last output reported of each trait: absent when none was.
+    shown: HashMap<String, TraitOutput>,
+}
+
+/// Off screen only when some member of `group` has output and none of it is on screen.
+fn group_on_screen(group: &[String], shown: &HashMap<String, TraitOutput>) -> bool {
+    let outputs = || group.iter().filter_map(|member| shown.get(member));
+    outputs().any(|output| *output == TraitOutput::OnScreen) || !outputs().any(|output| *output == TraitOutput::OffScreen)
 }
 
 impl PortState {
@@ -717,7 +747,7 @@ impl ClientPort {
     /// A port whose kernel reads the program's lazy files through `lazy` where it stands (a native host's files); with
     /// none, each one is asked of the host ([`ClientOut::ReadLazy`]).
     pub fn reading_lazy(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { kernel: ClientKernel::ported(schema, client_id.into(), lazy)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
+        Ok(Self { kernel: ClientKernel::new(schema, client_id.into(), lazy)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
     }
 
     /// The kernel behind the port, for the direct reads (state, circuits, theme).
@@ -810,12 +840,21 @@ impl ClientPort {
         state.outbox.push_back(out);
     }
 
-    /// Ask the host, once, to register the program: until it answers, every input runs its local half and its posts wait.
+    /// Ask the host, once, to register the program, and name the traits it watches: until it answers, every input runs its local half and its posts wait.
     fn ask_register(&self) {
-        let mut state = self.state.lock();
-        if !state.registered && !state.asked && self.kernel.program.is_some() {
+        {
+            let mut state = self.state.lock();
+            if state.registered || state.asked {
+                return;
+            }
             state.asked = true;
             state.outbox.push_back(ClientOut::Register);
+        }
+        if self.kernel.tick_count() == 0 {
+            return;
+        }
+        if let Err(message) = self.watch() {
+            tracing::error!(target: "almadar::client", %message, "the traits a [visible] tick follows could not be named");
         }
     }
 
@@ -932,6 +971,58 @@ impl ClientPort {
         }
     }
 
+    /// The groups that decide the program's `[visible]` ticks, read when first asked for.
+    fn presence_groups(&self) -> Result<Vec<(String, Vec<String>)>, String> {
+        if let Some(groups) = &self.state.lock().presence.groups {
+            return Ok(groups.clone());
+        }
+        let traits = self.kernel.embedded.kernel().program_surface()?.traits;
+        let groups: Vec<(String, Vec<String>)> = traits
+            .iter()
+            .filter(|t| t.ticks.iter().any(|tick| tick.while_visible))
+            .map(|t| {
+                let sharing = traits.iter().filter(|other| if t.shared { other.frame_key == t.frame_key } else { other.name == t.name });
+                (t.name.clone(), sharing.map(|other| other.name.clone()).collect())
+            })
+            .collect();
+        self.state.lock().presence.groups = Some(groups.clone());
+        Ok(groups)
+    }
+
+    /// Name the traits whose output the host reports; a program with no `[visible]` tick names none.
+    fn watch(&self) -> Result<(), String> {
+        let traits: std::collections::BTreeSet<String> = self.presence_groups()?.into_iter().flat_map(|(_, group)| group).collect();
+        if !traits.is_empty() {
+            self.out(ClientOut::Watch { traits: traits.into_iter().collect() });
+        }
+        Ok(())
+    }
+
+    /// A lazy program was loaded: its traits join the groups, and a host told what to watch is told again.
+    fn watch_loaded(&self) -> Result<(), String> {
+        let told = self.state.lock().presence.groups.take().is_some();
+        if told { self.watch() } else { Ok(()) }
+    }
+
+    /// Take where `trait_name`'s output is now, and pause or resume the `[visible]` ticks it decides (EXEC-TICK-4).
+    fn shown(&self, trait_name: String, output: TraitOutput) -> Result<(), String> {
+        let groups = self.presence_groups()?;
+        let decided: Vec<(String, bool)> = {
+            let mut state = self.state.lock();
+            state.presence.shown.insert(trait_name.clone(), output);
+            let shown = &state.presence.shown;
+            groups
+                .into_iter()
+                .filter(|(_, group)| group.contains(&trait_name))
+                .map(|(ticking, group)| (ticking, group_on_screen(&group, shown)))
+                .collect()
+        };
+        for (ticking, on_screen) in decided {
+            self.kernel.embedded.set_trait_on_screen(&ticking, on_screen);
+        }
+        Ok(())
+    }
+
     /// The host read a lazy file: load its program and continue the navigation that waited on it.
     fn lazy_read(&self, input: u64, ask: u64, answer: LazyAnswer) {
         let Some(Parked::Lazy { input: owner, orbital, mut rest, open }) = self.state.lock().parked.remove(&ask) else {
@@ -948,6 +1039,7 @@ impl ClientPort {
                 .and_then(|()| self.kernel.embedded.kernel().install_more_islands(&islands)),
             LazyAnswer::Unreadable { message } => Err(message),
         };
+        let loaded = loaded.and_then(|()| self.watch_loaded());
         let Some(open) = open else {
             if let Err(reason) = loaded {
                 tracing::warn!(target: "almadar::client", orbital = %orbital, reason = %reason, "prefetch: the lazy program could not be read; the navigation to it reads it again");
@@ -1362,10 +1454,10 @@ impl ClientPort {
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
             ClientIn::Kept { identity, locale, trails, unread } => self.restore_kept(input, identity, locale, trails, unread),
-            ClientIn::OnScreen { trait_name, on_screen } => {
-                self.kernel.embedded.set_trait_on_screen(&trait_name, on_screen);
-                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-            }
+            ClientIn::Shown { trait_name, output } => match self.shown(trait_name, output) {
+                Ok(()) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                Err(message) => self.out(ClientOut::failed(input, None, message)),
+            },
             ClientIn::ViewerLocale { locale } => match self.kernel.set_viewer_locale(locale) {
                 Ok(()) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
                 Err(e) => self.out(ClientOut::failed(input, None, e.to_string())),
@@ -1571,7 +1663,7 @@ impl ClientPort {
             Ok(Some(begun)) => {
                 self.out(ClientOut::Local { input, responses: begun.local().to_vec(), awaiting: begun.awaiting() });
                 self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
-                self.enqueue(input, begun.flight.as_ref(), ClientKernel::frame_job(&begun, false));
+                self.enqueue(input, begun.flight.as_ref(), ClientKernel::frame_job(&begun));
             }
             Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
             Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
@@ -1819,7 +1911,7 @@ impl ClientPort {
 
     /// Put `input`'s job in its flight's place, or run it now when it waits for no flight.
     fn enqueue(&self, input: u64, flight: Option<&Arc<Flight>>, job: Job) {
-        let mut job = Box::new(job.streamed());
+        let mut job = Box::new(job);
         let locale = self.kernel.embedded.kernel().viewer_locale();
         self.state.lock().locales.insert(input, locale);
         match flight {

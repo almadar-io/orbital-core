@@ -1,6 +1,7 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use super::*;
 use crate::client::client_kernel::{ClientIn, ClientKernel};
+use crate::support::client::Client;
 
 /// A core started on the kernel's first page, settled.
 fn opened(schema: OrbitalSchema) -> ClientCore {
@@ -547,19 +548,16 @@ fn emit_listener_schema() -> OrbitalSchema {
 #[test]
 fn dispatch_response_does_not_carry_emits_the_cascade_delivered() {
     let schema = emit_listener_schema();
-    let kernel = ClientKernel::new(schema, None).unwrap();
+    let kernel = Client::new(schema, None).unwrap();
     kernel
-        .dispatch("Emitter", None, "INIT", Value::Null)
+        .dispatch("Emitter", "INIT", Value::Null)
         .unwrap();
     kernel
-        .dispatch("Listener", None, "INIT", Value::Null)
+        .dispatch("Listener", "INIT", Value::Null)
         .unwrap();
-    let response = kernel.dispatch("Emitter", None, "GO", Value::Null).unwrap();
-    assert!(
-        response.emitted_events.is_empty(),
-        "the cascade already delivered X: {:?}",
-        response.emitted_events
-    );
+    let settled = kernel.dispatch("Emitter", "GO", Value::Null).unwrap();
+    let emitted: Vec<_> = settled.local.iter().chain(&settled.added).flat_map(|response| &response.emitted_events).collect();
+    assert!(emitted.is_empty(), "the cascade already delivered X: {emitted:?}");
 }
 
 #[test]
@@ -995,7 +993,7 @@ fn exec_tick_4_control_a_host_that_reports_the_trait_off_screen_pauses_its_visib
     let schema = ticking_schema(ticks);
     let name = schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
     let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
-    core.post(ClientIn::OnScreen { trait_name: name, on_screen: false });
+    core.post(ClientIn::Shown { trait_name: name, output: TraitOutput::OffScreen });
     core.run_blocking();
     core.take_painted();
     assert!(!core.drive_ticks_blocking(), "the kernel skips a [visible] tick of a trait reported off screen");
@@ -1760,29 +1758,6 @@ fn a_failed_query_navigate_with_no_page_keeps_the_steps_paint_and_control_report
     assert!(core.status_message.as_ref().is_some_and(|(m, error)| *error && m.contains("no page is open")), "control: {:?}", core.status_message);
 }
 
-fn surface(name: &str, shared: bool, key: &str) -> (String, bool, String) {
-    (name.to_string(), shared, key.to_string())
-}
-
-#[test]
-fn presence_group_is_the_trait_or_every_trait_of_its_shared_frame() {
-    let surfaces = [surface("A", true, "$shared::E"), surface("B", true, "$shared::E"), surface("C", false, "C"), surface("D", true, "$shared::F")];
-    assert_eq!(presence_group(&surfaces, "A"), vec!["A".to_string(), "B".to_string()]);
-    assert_eq!(presence_group(&surfaces, "C"), vec!["C".to_string()]);
-    assert_eq!(presence_group(&surfaces, "Unknown"), vec!["Unknown".to_string()]);
-}
-
-#[test]
-fn a_group_is_on_screen_unless_it_painted_and_none_of_it_is_visible() {
-    let group = vec!["A".to_string(), "B".to_string()];
-    let none = HashMap::new();
-    assert!(group_on_screen(&group, &none), "a trait with no elements counts as on screen");
-    let hidden = HashMap::from([("A".to_string(), false)]);
-    assert!(!group_on_screen(&group, &hidden));
-    let one_visible = HashMap::from([("A".to_string(), false), ("B".to_string(), true)]);
-    assert!(group_on_screen(&group, &one_visible), "a trait sharing the frame is on screen with its visible sibling");
-}
-
 #[test]
 fn report_presence_pauses_and_resumes_a_visible_tick() {
     let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
@@ -1800,11 +1775,11 @@ fn report_presence_pauses_and_resumes_a_visible_tick() {
 #[test]
 fn starting_a_client_posts_no_presence_and_an_unreported_trait_still_ticks() {
     let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
-    assert!(core.on_screen_reported.is_empty(), "start seeds no presence report");
+    assert!(core.shown_reported.is_empty(), "start seeds no presence report");
     assert!(core.drive_ticks_blocking(), "a trait no host reported is on screen by the kernel's default");
     let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
     core.report_presence(&[(name.as_str(), true)]);
-    assert_eq!(core.on_screen_reported.get(&name), Some(&true), "the first real report is still posted");
+    assert_eq!(core.shown_reported.get(&name), Some(&TraitOutput::OnScreen), "the first real report is still posted");
 }
 
 fn shared_pair_core() -> ClientCore {
@@ -1848,16 +1823,16 @@ fn a_shared_group_with_one_member_reported_off_screen_and_one_unreported_follows
 fn presence_folds_raw_boxes() {
     let mut core = shared_pair_core();
     core.report_presence(&[("T", false), ("T", true), ("T", false)]);
-    assert_eq!(core.on_screen_reported.get("T"), Some(&true), "any visible box makes the trait visible");
+    assert_eq!(core.shown_reported.get("T"), Some(&TraitOutput::OnScreen), "any visible box makes the trait visible");
 }
 
 #[test]
 fn control_presence_folds_only_hidden_boxes_to_off_screen() {
     let mut core = shared_pair_core();
     core.report_presence(&[("T", false), ("T", false)]);
-    assert_eq!(core.on_screen_reported.get("T"), Some(&false));
+    assert_eq!(core.shown_reported.get("T"), Some(&TraitOutput::OffScreen));
     core.report_presence(&[]);
-    assert_eq!(core.on_screen_reported.get("T"), Some(&true), "a trait with no box is absent");
+    assert_eq!(core.shown_reported.get("T"), Some(&TraitOutput::Absent), "a trait with no box is absent");
 }
 
 /// A transition's `navigate {external}` reaches the host's external-open queue and moves no page.
@@ -1929,21 +1904,22 @@ fn two_trait_schema(first: &str, second: &str) -> OrbitalSchema {
 }
 
 #[test]
-fn a_refused_program_surface_is_reported_and_posts_no_presence() {
+fn a_refused_program_surface_fails_the_report_by_name() {
     let mut core = ClientCore::new(two_trait_schema("Gate", "Gate"), None);
     assert!(core.kernel().is_some(), "the kernel takes the program");
-    core.report_presence(&[]);
+    core.report_presence(&[("Gate", false)]);
+    core.run_blocking();
     let (message, error) = core.status_message.clone().expect("a status");
     assert!(error && message.contains("ambiguous trait Gate"), "{message}");
-    assert!(core.on_screen_reported.is_empty());
 }
 
 #[test]
-fn control_an_answered_program_surface_posts_presence_and_reports_nothing() {
+fn control_an_answered_program_surface_takes_the_report() {
     let mut core = ClientCore::new(two_trait_schema("Gate", "Lock"), None);
-    core.report_presence(&[]);
+    core.report_presence(&[("Gate", false)]);
+    core.run_blocking();
     assert_eq!(core.status_message, None);
-    assert_eq!(core.on_screen_reported.len(), 2);
+    assert_eq!(core.shown_reported.len(), 1, "the trait with no box was absent already");
 }
 
 #[test]

@@ -4,7 +4,7 @@
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::client::ClientKernel;
+use crate::support::client::Client;
 use serde_json::json;
 
 /// A program whose Ui bumps a counter; with `kernel`, its dispatches go through K, a one-step kernel that hands the
@@ -37,14 +37,13 @@ fn program(kernel: bool) -> OrbitalSchema {
 }
 
 fn bumped(kernel: bool) -> (Vec<(String, String)>, String, serde_json::Value) {
-    let client = ClientKernel::new(program(kernel), None).unwrap();
-    let response = client.dispatch("Ui", None, "BUMP", Value::Null).unwrap();
-    let response = serde_json::to_value(&response).unwrap();
-    let moved = response["transitions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+    let client = Client::new(program(kernel), None).unwrap();
+    let settled = client.dispatch("Ui", "BUMP", Value::Null).unwrap();
+    let moved = settled
+        .local
         .iter()
+        .chain(&settled.added)
+        .flat_map(|response| serde_json::to_value(response).unwrap()["transitions"].as_array().cloned().unwrap_or_default())
         .map(|t| (t["trait"].as_str().unwrap_or_default().to_string(), t["event"].as_str().unwrap_or_default().to_string()))
         .collect();
     let ui = client.snapshot_trait("Ui", None);
@@ -62,27 +61,27 @@ fn a_client_dispatch_through_its_lolo_kernel_moves_what_the_native_cascade_moves
 
 #[test]
 fn the_dispatch_ran_through_the_lolo_kernel() {
-    let client = ClientKernel::new(program(true), None).unwrap();
-    client.dispatch("Ui", None, "BUMP", Value::Null).unwrap();
+    let client = Client::new(program(true), None).unwrap();
+    client.dispatch("Ui", "BUMP", Value::Null).unwrap();
     let last = serde_json::to_value(&client.snapshot_trait("K", None).entity).unwrap()["last"].clone();
     let kept: serde_json::Value = serde_json::from_str(last.as_str().expect("K kept the step's answer")).unwrap();
     let stepped = kept["step"].clone();
     assert_eq!((stepped["fired"].clone(), stepped["to"].clone()), (json!(true), json!("bumped")), "{stepped}");
-    let native = ClientKernel::new(program(false), None).unwrap();
-    native.dispatch("Ui", None, "BUMP", Value::Null).unwrap();
+    let native = Client::new(program(false), None).unwrap();
+    native.dispatch("Ui", "BUMP", Value::Null).unwrap();
     assert!(serde_json::to_value(&native.snapshot_trait("K", None).entity).unwrap()["last"].is_null(), "control: natively K never runs");
 }
 
 #[test]
 fn the_dispatch_kernel_is_mounted_when_the_program_loads() {
-    let client = ClientKernel::new(program(true), None).unwrap();
+    let client = Client::new(program(true), None).unwrap();
     assert_eq!(client.snapshot_trait("K", None).state, "ready", "K ran its INIT at load");
 }
 
 #[test]
 fn edge_a_step_of_self_outside_a_client_dispatch_is_refused() {
-    let client = ClientKernel::new(program(true), None).unwrap();
-    client.dispatch("K", None, "KERNEL_DISPATCH", from_json_value(&json!({ "trait": "Ui", "event": "BUMP" })).unwrap()).unwrap();
+    let client = Client::new(program(true), None).unwrap();
+    client.dispatch("K", "KERNEL_DISPATCH", from_json_value(&json!({ "trait": "Ui", "event": "BUMP" })).unwrap()).unwrap();
     let last = serde_json::to_value(&client.snapshot_trait("K", None).entity).unwrap()["last"].clone();
     let kept: serde_json::Value = serde_json::from_str(last.as_str().expect("K kept the submit's first answer")).unwrap();
     let failure = kept["failure"].as_str().unwrap_or_default();

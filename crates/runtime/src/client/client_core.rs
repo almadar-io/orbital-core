@@ -14,7 +14,7 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, HistoryStep, PortDriver, PortWork};
+use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, HistoryStep, PortDriver, PortWork, TraitOutput};
 use crate::client::helpers::{get_string, SlotContent};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
@@ -180,29 +180,8 @@ pub struct ClientCore {
     next_await_token: u64,
     awaiting_motion: Option<std::time::Duration>,
     ticks_started: orbital_core_base::time_util::Instant,
-    on_screen_reported: HashMap<String, bool>,
-}
-
-/// The traits whose output decides `trait_name`'s presence: itself, or every trait sharing its `[shared]` entity's frame.
-pub fn presence_group(surfaces: &[(String, bool, String)], trait_name: &str) -> Vec<String> {
-    match surfaces.iter().find(|(name, _, _)| name == trait_name) {
-        Some((_, true, frame_key)) => surfaces.iter().filter(|(_, _, key)| key == frame_key).map(|(name, _, _)| name.clone()).collect(),
-        _ => vec![trait_name.to_string()],
-    }
-}
-
-/// Off screen only when some member of `group` has painted output and none of it is visible; a group with no painted
-/// output counts as on screen.
-pub fn group_on_screen(group: &[String], rendered: &HashMap<String, bool>) -> bool {
-    let mut painted = false;
-    for member in group {
-        match rendered.get(member) {
-            Some(true) => return true,
-            Some(false) => painted = true,
-            None => {}
-        }
-    }
-    !painted
+    /// What was last posted of each trait's output: absent when nothing was.
+    shown_reported: HashMap<String, TraitOutput>,
 }
 
 /// What an input posted to the port was, for painting its outs.
@@ -319,7 +298,7 @@ impl ClientCore {
             next_await_token: 0,
             awaiting_motion: None,
             ticks_started: orbital_core_base::time_util::instant_now(),
-            on_screen_reported: HashMap::new(),
+            shown_reported: HashMap::new(),
         };
         match driver {
             Ok(driver) => {
@@ -430,33 +409,25 @@ impl ClientCore {
             .collect()
     }
 
-    /// `(name, shared, frame key)` of every registered trait, as the kernel's program surface answers them.
-    fn presence_surfaces(&self) -> Result<Vec<(String, bool, String)>, String> {
-        let Some(kernel) = self.kernel() else { return Ok(Vec::new()) };
-        let surface = kernel.embedded().kernel().program_surface()?;
-        Ok(surface.traits.into_iter().map(|t| (t.name, t.shared, t.frame_key)).collect())
-    }
-
     /// The host's report of which traits' output is near the viewport: one `(trait, visible)` per box painted now, so a
-    /// trait with no box is absent and any visible box makes it visible. Each trait's group (itself, or every trait sharing its
-    /// `[shared]` frame) decides, and a change posts [`ClientIn::OnScreen`] for that trait (the web's `presenceGroup`).
+    /// trait with no box is absent and any visible box puts it on screen. A change posts [`ClientIn::Shown`]; the
+    /// kernel decides which `[visible]` ticks that pauses.
     pub fn report_presence(&mut self, boxes: &[(&str, bool)]) {
-        let mut rendered: HashMap<String, bool> = HashMap::new();
+        let mut outputs: HashMap<&str, TraitOutput> = HashMap::new();
         for (trait_name, visible) in boxes {
-            *rendered.entry(trait_name.to_string()).or_default() |= *visible;
+            let output = outputs.entry(trait_name).or_insert(TraitOutput::OffScreen);
+            if *visible {
+                *output = TraitOutput::OnScreen;
+            }
         }
-        let surfaces = match self.presence_surfaces() {
-            Ok(surfaces) => surfaces,
-            Err(message) => return self.report_fault(&message),
-        };
         for trait_name in self.trait_names() {
-            let group = presence_group(&surfaces, &trait_name);
-            let on_screen = group_on_screen(&group, &rendered);
-            if self.on_screen_reported.get(&trait_name) == Some(&on_screen) {
+            let output = outputs.get(trait_name.as_str()).copied().unwrap_or(TraitOutput::Absent);
+            let last = self.shown_reported.get(&trait_name).copied().unwrap_or(TraitOutput::Absent);
+            if output == last {
                 continue;
             }
-            self.on_screen_reported.insert(trait_name.clone(), on_screen);
-            self.post(ClientIn::OnScreen { trait_name, on_screen });
+            self.shown_reported.insert(trait_name.clone(), output);
+            self.post(ClientIn::Shown { trait_name, output });
         }
     }
 

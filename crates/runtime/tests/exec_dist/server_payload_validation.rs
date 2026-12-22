@@ -369,7 +369,7 @@ mod native_record_event_admission {
     fn every_entry_that_runs_a_program_refuses_an_unstamped_one_and_runs_the_stamped_control() {
         use orbital_core_runtime::client::bridge::KernelBridge;
         use orbital_core_runtime::client::runtime::OrbitalClientRuntime;
-        use orbital_core_runtime::client::ClientKernel;
+        use crate::support::client::Client;
         use orbital_core_runtime::embed::EmbeddedKernel;
         let field = json!({"name": "value", "type": "string", "required": false});
         let build = |stamp: Option<u32>| -> OrbitalSchema {
@@ -384,7 +384,7 @@ mod native_record_event_admission {
         refusal(EmbeddedServer::new(build(None)).err());
         refusal(EmbeddedKernel::new(build(None), "c").err());
         refusal(KernelBridge::new(build(None)).err());
-        refusal(ClientKernel::new(build(None), None).err());
+        refusal(Client::new(build(None), None).err());
         let runtime = OrbitalClientRuntime::new();
         assert!(matches!(
             runtime.register_schema(build(None)),
@@ -415,7 +415,7 @@ mod native_record_event_admission {
         assert!(stamped.fork_program(control(Some(1))).is_ok());
         assert!(EmbeddedKernel::new(build(Some(1)), "c").is_ok());
         assert!(KernelBridge::new(build(Some(1))).is_ok());
-        assert!(ClientKernel::new(build(Some(1)), None).is_ok());
+        assert!(Client::new(build(Some(1)), None).is_ok());
         assert!(OrbitalClientRuntime::new().register_schema(build(Some(1))).is_ok());
     }
 
