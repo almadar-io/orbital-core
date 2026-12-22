@@ -123,11 +123,11 @@ impl RuntimeKernel {
         let mut held: std::collections::BTreeMap<String, Held> = std::collections::BTreeMap::new();
         self.records.each(|process, record| {
             let kind = match process {
-                super::process::ProcessKey::Program => "program",
-                super::process::ProcessKey::Session(_) => "session",
-                super::process::ProcessKey::Row(..) => "row",
-                super::process::ProcessKey::Frame(_) if record.frame.open => "frame",
-                super::process::ProcessKey::Frame(_) => "retiredFrame",
+                super::process::ProcessId::Program => "program",
+                super::process::ProcessId::Session(_) => "session",
+                super::process::ProcessId::Row(..) => "row",
+                super::process::ProcessId::StoreCall(_) if record.frame.open => "frame",
+                super::process::ProcessId::StoreCall(_) => "retiredFrame",
             };
             for state in record.states.instances() {
                 let at = held.entry(state.trait_name.clone()).or_default();

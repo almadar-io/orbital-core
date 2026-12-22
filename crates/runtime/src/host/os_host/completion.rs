@@ -1680,7 +1680,7 @@ impl KernelCompletionSink {
             None => kernel.is_store_call_row(&site.entity_id).then(|| site.entity_id.clone()),
         };
         let receiver = match frame {
-            Some(frame) => crate::kernel::process::ProcessId::StoreCall(frame),
+            Some(frame) => crate::kernel::process::ProcessId::store_call(&frame),
             None => match self.owner_kernel(key) {
                 Some(owner) => owner,
                 None => return self.drop_completion(key, Down::Refused(format!("the completion of `{key}` was refused: its ask was never booked, so it has no receiver (EXEC-CONC-2)"))),
@@ -2100,7 +2100,7 @@ mod tests {
         assert_eq!(booked.0.store_call.as_deref(), Some("store-9"));
         assert_eq!((booked.0.session(), booked.0.asker(), booked.0.client_id.as_deref(), booked.1), (None, None, None, false));
         let ran_on = sink.owner_kernel("k").unwrap();
-        assert_eq!(ran_on, crate::kernel::process::ProcessId::StoreCall("store-9".to_string()), "a store call's completion runs as its frame");
+        assert_eq!(ran_on, crate::kernel::process::ProcessId::store_call("store-9"), "a store call's completion runs as its frame");
         let viewers = kernel.viewer_owner("tab-a").expect("a served program has session kernels");
         assert_ne!(ran_on, viewers, "a store call's completion runs as the asking session");
     }
@@ -2168,9 +2168,9 @@ mod tests {
     fn a_completion_goes_to_the_receiver_its_booking_named_not_to_one_worked_out_when_it_lands() {
         use crate::kernel::process::ProcessId;
         let (sink, _kernel) = served_sink();
-        let booked = Requester { receiver: Some(ProcessId::Session("tab-z".to_string())), ..Requester::default() };
+        let booked = Requester { receiver: Some(ProcessId::viewer("tab-z")), ..Requester::default() };
         sink.requesters.lock().insert("k".to_string(), (Arc::new(booked), false, None));
-        assert_eq!(sink.owner_kernel("k"), Some(ProcessId::Session("tab-z".to_string())));
+        assert_eq!(sink.owner_kernel("k"), Some(ProcessId::viewer("tab-z")));
     }
 
     #[test]
@@ -3546,7 +3546,7 @@ mod tests {
         let open = sink.begin_dispatch();
         assert!(matches!(open.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
         assert!(kernel.keyed_open(&ProcessId::Program, "k1"), "the key is open in the record of the process that takes its completion");
-        assert!(!kernel.keyed_open(&ProcessId::Session("ana".to_string()), "k1"), "no other process's record holds it");
+        assert!(!kernel.keyed_open(&ProcessId::viewer("ana"), "k1"), "no other process's record holds it");
         complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
         assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "k1 waits while its process's dispatch is open");
         drop(open);
@@ -3559,20 +3559,20 @@ mod tests {
         use crate::kernel::process::ProcessId;
         let (sink, kernel, ran) = lone_sink();
         book(&sink, "k1", &site(None, None), Some("ana"));
-        let hold = kernel.hold_keys(vec![(ProcessId::Session("ana".to_string()), "k1".to_string())]);
+        let hold = kernel.hold_keys(vec![(ProcessId::viewer("ana"), "k1".to_string())]);
         complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
         assert!(ran.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the completion waits while any record holds its key");
         drop(hold);
         assert_eq!(ran.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("DONE"));
-        assert!(!kernel.keyed_open(&ProcessId::Session("ana".to_string()), "k1"));
+        assert!(!kernel.keyed_open(&ProcessId::viewer("ana"), "k1"));
     }
 
     #[test]
     fn a_session_turn_that_defers_a_key_for_a_row_site_postpones_that_rows_completion_and_not_its_own_sessions() {
         use crate::kernel::process::ProcessId;
         let (_sink, kernel, _ran) = lone_sink();
-        let row = ProcessId::Row("Line".to_string(), "r1".to_string());
-        let ana = ProcessId::Session("ana".to_string());
+        let row = ProcessId::row("Line", "r1");
+        let ana = ProcessId::viewer("ana");
         let hold = kernel.hold_keys(vec![(row.clone(), "k1".to_string())]);
         assert!(kernel.keyed_open(&row, "k1"), "the row's own record holds the key");
         assert!(!kernel.keyed_open(&ana, "k1"), "the asking session's record does not");
@@ -3587,7 +3587,7 @@ mod tests {
         use crate::kernel::process::ProcessId;
         let (_sink, kernel, _ran) = lone_sink();
         let site = site(None, None);
-        assert_eq!(kernel.completion_receiver(Some(&site), None, Some("ana")), ProcessId::Session("ana".to_string()));
+        assert_eq!(kernel.completion_receiver(Some(&site), None, Some("ana")), ProcessId::viewer("ana"));
         assert_eq!(kernel.completion_receiver(Some(&site), None, None), ProcessId::Program);
     }
 

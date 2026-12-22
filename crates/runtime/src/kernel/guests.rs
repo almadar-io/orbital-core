@@ -62,7 +62,7 @@ pub struct GuestSession {
     /// The session that opened the guest (`None`: the program): the guest ends with it and only it may address the guest (EXEC-CONC-7).
     pub(crate) opener_session: Option<String>,
     /// The process the guest is linked to and ends with: the opener's session, else the keyed row, else the program.
-    pub(crate) owner: super::dispatch_scope::ProcessKey,
+    pub(crate) owner: super::dispatch_scope::ProcessId,
     /// The opener's viewer runs the guest's `[client]` traits and mounts its pages; the guest answers its server legs.
     pub(crate) split: bool,
     /// Opened with `client: false`: its viewers follow the guest's own stream, so no tick pass of the opener reads it.
@@ -2788,7 +2788,7 @@ struct GuestBuild {
     mount: bool,
     asker_now: Option<f64>,
     opener_session: Option<String>,
-    owner: super::dispatch_scope::ProcessKey,
+    owner: super::dispatch_scope::ProcessId,
     guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -2957,7 +2957,7 @@ struct GuestBoot {
     mount: bool,
     asker_now: Option<f64>,
     opener_session: Option<String>,
-    owner: super::dispatch_scope::ProcessKey,
+    owner: super::dispatch_scope::ProcessId,
     guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -3103,7 +3103,7 @@ struct OpenedGuest {
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
     mount: bool,
     opener_session: Option<String>,
-    owner: super::dispatch_scope::ProcessKey,
+    owner: super::dispatch_scope::ProcessId,
     guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -3852,20 +3852,20 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The process a guest opened by the running step belongs to: the viewer session's, else the keyed row's, else the program.
-    fn guest_owner(&self) -> super::dispatch_scope::ProcessKey {
-        use super::dispatch_scope::{table_key, ProcessKey};
+    fn guest_owner(&self) -> super::dispatch_scope::ProcessId {
+        use super::dispatch_scope::{table_key, ProcessId};
         let session = self.thread_session();
         if session.is_some() {
-            return table_key(session.as_deref()).map_or(ProcessKey::Program, |key| ProcessKey::from(&key));
+            return table_key(session.as_deref()).map_or(ProcessId::Program, |key| ProcessId::from(&key));
         }
         let site = self.scratch().step_site.read().clone();
         let frame = self.scratch().step_frame.read().clone();
         match (site, frame) {
             (Some((trait_name, _)), Some(row)) => match self.row_process(&trait_name, &row) {
-                Some(row_key @ ProcessKey::Row(..)) => row_key,
-                _ => ProcessKey::Program,
+                Some(row_key @ ProcessId::Row(..)) => row_key,
+                _ => ProcessId::Program,
             },
-            _ => ProcessKey::Program,
+            _ => ProcessId::Program,
         }
     }
 
@@ -4566,7 +4566,7 @@ impl GuestSession {
             grants,
             log_tags: None,
             opener_session: None,
-            owner: super::dispatch_scope::ProcessKey::Program,
+            owner: super::dispatch_scope::ProcessId::Program,
             split: false,
             arenas: Vec::new(),
             route: Arc::default(),
@@ -4953,7 +4953,6 @@ mod coalesced_pass_tests {
     use super::{GuestSession, KernelConfig, MountSeed, OrbitalSchema, RuntimeEnvironment, RuntimeKernel, Value, ValueMap};
     use crate::agent_ports::guest_failure;
     use crate::entity_source::InMemoryEntityCache;
-    use crate::kernel::dispatch_scope::ProcessKey;
     use crate::kernel::guest_hosting::{GuestDispatch, GuestHost, GuestLegDone, GuestStepLater, MountDone, SettleDone};
     use crate::kernel::owners::ProcCommand;
     use crate::kernel::process::ProcessId;
@@ -5027,7 +5026,7 @@ mod coalesced_pass_tests {
         session.opener_session = Some("ana".to_string());
         session.host = Some(Arc::new(PassHost { kernel: Arc::clone(&guest), passes: Arc::clone(&passes) }));
         opener.guests.write().insert("guest-1".to_string(), session);
-        let ana = ProcessKey::from(&SessionKey::viewer("ana").expect("a viewer"));
+        let ana = ProcessId::from(&SessionKey::viewer("ana").expect("a viewer"));
         guest.records.write_states_with(&ana, |_| {});
         (opener, guest, passes)
     }
@@ -5037,7 +5036,7 @@ mod coalesced_pass_tests {
     }
 
     fn ana() -> ProcessId {
-        ProcessId::Session("ana".to_string())
+        ProcessId::viewer("ana")
     }
 
     #[test]

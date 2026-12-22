@@ -1,14 +1,12 @@
 //! A guest's sealed snapshots (`kernel/submit` `snapshot`, `restore`, `drop-snapshot`): a deep copy of the guest's in-memory
 //! rows and of every trait instance's state and frame, held in a table the guest owns, so it ends with the guest and is
 //! counted in the bytes the guest holds (EXEC-COST-2).
-use super::dispatch_scope::ProcessKey;
 use super::frame_table::FrameSlot;
 use super::guests::in_owner;
-use super::process::{AsKey, ProcessId};
+use super::process::ProcessId;
 use super::RuntimeKernel;
 use crate::entity_source::RowsCopy;
 use crate::shared_entity::SharedEntity;
-use orbital_core_base::session_key::SessionKey;
 use orbital_core_base::sync::Mutex;
 use orbital_core_eval::state_machine::types::TraitState;
 use std::collections::{HashMap, HashSet};
@@ -17,7 +15,7 @@ use std::sync::Arc;
 
 /// What one process's record held: its trait instances and, for the program and a viewer, its frames.
 pub(super) struct RecordCopy {
-    key: ProcessKey,
+    key: ProcessId,
     states: Vec<TraitState>,
     frames: Option<Vec<(FrameSlot, SharedEntity)>>,
 }
@@ -74,14 +72,6 @@ impl Snapshots {
     }
 }
 
-fn session_of(key: &ProcessKey) -> Option<SessionKey> {
-    match key {
-        ProcessKey::Program => Some(SessionKey::Program),
-        ProcessKey::Session(id) => Some(SessionKey::Viewer(id.clone())),
-        ProcessKey::Row(..) | ProcessKey::Frame(..) => None,
-    }
-}
-
 impl RuntimeKernel {
     /// Copy every record, each in a turn of its owner (EXEC-CONC-7); called in the program's turn, `done` runs in one.
     pub(crate) fn seal(self: &Arc<Self>, rows: RowsCopy, done: Box<dyn FnOnce(Sealed) + Send>) {
@@ -89,11 +79,11 @@ impl RuntimeKernel {
         self.records.each(|key, _| keys.push(key.clone()));
         let records = Arc::new(Mutex::new(Vec::new()));
         let copied = Arc::clone(&records);
-        let copy = move |kernel: &RuntimeKernel, key: &ProcessKey| {
-            let held = kernel.records.read_at(key.key_ref(), |record| RecordCopy {
+        let copy = move |kernel: &RuntimeKernel, key: &ProcessId| {
+            let held = kernel.records.read_at(key.borrowed(), |record| RecordCopy {
                 key: key.clone(),
                 states: record.states.instances().cloned().collect(),
-                frames: session_of(key).map(|_| record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect()),
+                frames: key.session().map(|_| record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect()),
             });
             if let Some(held) = held {
                 copied.lock().push(held);
@@ -109,8 +99,8 @@ impl RuntimeKernel {
     /// [`Self::seal`] copies it; a record it never held ends empty. A process that ended is not made again
     /// (EXEC-CONC-11).
     pub(crate) fn unseal(self: &Arc<Self>, sealed: Arc<Sealed>, done: Box<dyn FnOnce() + Send>) {
-        let held: HashMap<ProcessKey, usize> = sealed.records.iter().enumerate().map(|(at, copy)| (copy.key.clone(), at)).collect();
-        let mut keys: Vec<ProcessKey> = held.keys().cloned().collect();
+        let held: HashMap<ProcessId, usize> = sealed.records.iter().enumerate().map(|(at, copy)| (copy.key.clone(), at)).collect();
+        let mut keys: Vec<ProcessId> = held.keys().cloned().collect();
         let mut live = HashSet::new();
         self.records.each(|key, _| {
             live.insert(key.clone());
@@ -118,7 +108,7 @@ impl RuntimeKernel {
                 keys.push(key.clone());
             }
         });
-        let restore = move |kernel: &RuntimeKernel, key: &ProcessKey| {
+        let restore = move |kernel: &RuntimeKernel, key: &ProcessId| {
             if !kernel.ended_before_restore(key, live.contains(key)) {
                 kernel.restore_record(key, held.get(key).map(|at| &sealed.records[*at]));
             }
@@ -128,23 +118,23 @@ impl RuntimeKernel {
 
     /// Whether `key`'s process ended before its restore turn; `was_live`: it had a record when the restore was asked.
     /// A row removed before that is not counted: the restore puts its stored row back.
-    fn ended_before_restore(&self, key: &ProcessKey, was_live: bool) -> bool {
+    fn ended_before_restore(&self, key: &ProcessId, was_live: bool) -> bool {
         match key {
-            ProcessKey::Program => false,
-            ProcessKey::Session(id) => self.session_ended(id.as_str()) || !self.records.holds(key.key_ref()),
-            ProcessKey::Frame(..) => !self.records.holds(key.key_ref()),
-            ProcessKey::Row(..) => was_live && !self.records.holds(key.key_ref()),
+            ProcessId::Program => false,
+            ProcessId::Session(id) => self.session_ended(id) || !self.records.holds(key.borrowed()),
+            ProcessId::StoreCall(..) => !self.records.holds(key.borrowed()),
+            ProcessId::Row(..) => was_live && !self.records.holds(key.borrowed()),
         }
     }
 
-    fn restore_record(&self, key: &ProcessKey, copy: Option<&RecordCopy>) {
+    fn restore_record(&self, key: &ProcessId, copy: Option<&RecordCopy>) {
         self.records.write_states_with(key, |states| {
             states.clear_instances();
             for state in copy.iter().flat_map(|copy| &copy.states) {
                 states.insert_state(state.clone());
             }
         });
-        let Some(session) = session_of(key) else {
+        let Some(session) = key.session() else {
             return;
         };
         let frames_held = match copy {
@@ -164,8 +154,8 @@ impl RuntimeKernel {
 
     /// `visit` for each key in a message of that key's process (the program's here, whose turn this is); `done` once all
     /// have run, in the program's process. A message dropped unrun drops `done`.
-    fn across_owners(self: &Arc<Self>, keys: Vec<ProcessKey>, visit: impl Fn(&RuntimeKernel, &ProcessKey) + Send + Sync + 'static, done: impl FnOnce() + Send + 'static) {
-        let (own, others): (Vec<_>, Vec<_>) = keys.into_iter().partition(|key| matches!(key, ProcessKey::Program));
+    fn across_owners(self: &Arc<Self>, keys: Vec<ProcessId>, visit: impl Fn(&RuntimeKernel, &ProcessId) + Send + Sync + 'static, done: impl FnOnce() + Send + 'static) {
+        let (own, others): (Vec<_>, Vec<_>) = keys.into_iter().partition(|key| matches!(key, ProcessId::Program));
         for key in &own {
             visit(self, key);
         }
@@ -177,7 +167,7 @@ impl RuntimeKernel {
         let done = Arc::new(Mutex::new(Some(done)));
         for key in others {
             let (kernel, visit, left, done) = (Arc::clone(self), Arc::clone(&visit), Arc::clone(&left), Arc::clone(&done));
-            self.post_process_run(ProcessId::from(&key), Box::new(move |_| {
+            self.post_process_run(key.clone(), Box::new(move |_| {
                 visit(&kernel, &key);
                 if left.fetch_sub(1, Ordering::SeqCst) == 1 {
                     let last = done.lock().take();
@@ -191,23 +181,13 @@ impl RuntimeKernel {
     }
 }
 
-impl From<&ProcessKey> for ProcessId {
-    fn from(key: &ProcessKey) -> Self {
-        match key {
-            ProcessKey::Program => ProcessId::Program,
-            ProcessKey::Session(id) => ProcessId::Session(id.as_str().to_string()),
-            ProcessKey::Row(owner, row) => ProcessId::Row(owner.to_string(), row.to_string()),
-            ProcessKey::Frame(key) => ProcessId::StoreCall(key.to_string()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::owners::ProcCommand;
     use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::session_key::SessionKey;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -216,27 +196,27 @@ mod tests {
     }
 
     /// A served kernel whose process `key` has a record and is held.
-    fn held_process(key: &ProcessKey) -> Arc<RuntimeKernel> {
+    fn held_process(key: &ProcessId) -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
         kernel.serve_here();
         kernel.records.write_states_with(key, |_| {});
-        kernel.proc_command(&ProcCommand::Hold { id: ProcessId::from(key) }, &ProcessId::Program).expect("held");
+        kernel.proc_command(&ProcCommand::Hold { id: key.clone() }, &ProcessId::Program).expect("held");
         kernel
     }
 
-    fn release(kernel: &RuntimeKernel, key: &ProcessKey) {
-        kernel.proc_command(&ProcCommand::Release { id: ProcessId::from(key) }, &ProcessId::Program).expect("released");
+    fn release(kernel: &RuntimeKernel, key: &ProcessId) {
+        kernel.proc_command(&ProcCommand::Release { id: key.clone() }, &ProcessId::Program).expect("released");
         kernel.settle_host_work();
     }
 
-    fn sealing(kernel: &Arc<RuntimeKernel>) -> mpsc::Receiver<Vec<ProcessKey>> {
+    fn sealing(kernel: &Arc<RuntimeKernel>) -> mpsc::Receiver<Vec<ProcessId>> {
         let (tx, rx) = mpsc::channel();
-        kernel.seal(InMemoryEntityCache::new().copy_rows(), Box::new(move |sealed| tx.send(sealed.records.into_iter().map(|copy| copy.key).filter(|key| !matches!(key, ProcessKey::Program)).collect()).expect("the test listens")));
+        kernel.seal(InMemoryEntityCache::new().copy_rows(), Box::new(move |sealed| tx.send(sealed.records.into_iter().map(|copy| copy.key).filter(|key| !matches!(key, ProcessId::Program)).collect()).expect("the test listens")));
         rx
     }
 
-    fn sealed_in_its_own_turn(key: ProcessKey) {
+    fn sealed_in_its_own_turn(key: ProcessId) {
         let kernel = held_process(&key);
         let copied = sealing(&kernel);
         assert!(copied.try_recv().is_err(), "a held process's record was copied outside its turn");
@@ -246,17 +226,17 @@ mod tests {
 
     #[test]
     fn a_rows_record_is_sealed_in_the_rows_own_turn() {
-        sealed_in_its_own_turn(ProcessKey::row("T", "r"));
+        sealed_in_its_own_turn(ProcessId::row("T", "r"));
     }
 
     #[test]
     fn a_store_calls_record_is_sealed_in_its_own_turn() {
-        sealed_in_its_own_turn(ProcessKey::frame("k"));
+        sealed_in_its_own_turn(ProcessId::store_call("k"));
     }
 
     #[test]
     fn a_rows_record_is_restored_in_the_rows_own_turn() {
-        let key = ProcessKey::row("T", "r");
+        let key = ProcessId::row("T", "r");
         let kernel = held_process(&key);
         let (tx, restored) = mpsc::channel();
         kernel.unseal(Arc::new(sealed()), Box::new(move || tx.send(()).expect("the test listens")));
@@ -267,7 +247,7 @@ mod tests {
 
     #[test]
     fn control_an_unheld_rows_record_is_sealed_at_once() {
-        let key = ProcessKey::row("T", "r");
+        let key = ProcessId::row("T", "r");
         let kernel = held_process(&key);
         release(&kernel, &key);
         assert_eq!(sealing(&kernel).recv_timeout(Duration::from_secs(5)), Ok(vec![key]));
@@ -285,8 +265,8 @@ mod tests {
     }
 
     /// A served kernel whose session "ana" is in `state_of_ana`, and a snapshot taken of it.
-    fn sealed_ana() -> (Arc<RuntimeKernel>, ProcessKey, Arc<Sealed>) {
-        let key = ProcessKey::from(&SessionKey::viewer("ana").expect("a viewer"));
+    fn sealed_ana() -> (Arc<RuntimeKernel>, ProcessId, Arc<Sealed>) {
+        let key = ProcessId::from(&SessionKey::viewer("ana").expect("a viewer"));
         let kernel = held_process(&key);
         release(&kernel, &key);
         kernel.records.write_states_with(&key, |states| states.insert_state(state_of_ana()));
@@ -309,7 +289,7 @@ mod tests {
         let _ = kernel.program_turn().await_session_end("ana");
         assert!(kernel.session_ended("ana"));
         restored(&kernel, sealed);
-        assert!(!kernel.records.holds(key.key_ref()), "the restore made the ended session's record again");
+        assert!(!kernel.records.holds(key.borrowed()), "the restore made the ended session's record again");
     }
 
     #[test]
@@ -317,7 +297,7 @@ mod tests {
         let (kernel, key, sealed) = sealed_ana();
         kernel.records.write_states_with(&key, |states| states.clear_instances());
         restored(&kernel, sealed);
-        assert_eq!(kernel.records.read_at(key.key_ref(), |record| record.states.instances().count()), Some(1));
+        assert_eq!(kernel.records.read_at(key.borrowed(), |record| record.states.instances().count()), Some(1));
     }
 
     #[test]

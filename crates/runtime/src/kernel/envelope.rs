@@ -210,7 +210,7 @@ impl crate::kernel::Turn<'_> {
     /// it was going, apart from its envelope id, which numbers the dispatch it was refused in and so differs between kernels.
     pub(super) fn take_key_refusal(&self) -> Option<Value> {
         let session = self.session_key()?;
-        let refused = self.kernel().records.take_key_refused(super::process::KeyRef::of(&session))?;
+        let refused = self.kernel().records.take_key_refused(super::process::ProcessRef::of(&session))?;
         let mut issue = ValueMap::default();
         issue.insert("code".into(), Value::string(refused.reason.as_str().to_string()));
         issue.insert("trait".into(), Value::string(refused.to.trait_name.unwrap_or_default()));

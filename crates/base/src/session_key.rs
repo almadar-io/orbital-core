@@ -14,7 +14,8 @@ pub const SESSION_SEPARATOR: char = '\u{1f}';
 /// Escapes the separator and itself, so a held key holds the separator only once, between its entity id and its session.
 const KEY_ESCAPE: char = '\u{1d}';
 
-/// A viewer's session id: neither empty nor the program's spelling. Only [`SessionKey::viewer`] makes one.
+/// A viewer's session id: neither empty nor the program's spelling.
+/// Only [`SessionKey::viewer`] and [`SessionKey::viewer_shared`] make one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ViewerId(Arc<str>);
 
@@ -45,12 +46,20 @@ impl std::fmt::Display for ReservedSession {
 }
 
 impl SessionKey {
-    /// A viewer's session; the only way to make one.
+    /// A viewer's session.
     pub fn viewer(id: &str) -> Result<Self, ReservedSession> {
         if id.is_empty() || id == PROGRAM_WIRE {
             return Err(ReservedSession(id.to_string()));
         }
         Ok(SessionKey::Viewer(ViewerId(Arc::from(id))))
+    }
+
+    /// [`Self::viewer`] over an id already held shared: no copy.
+    pub fn viewer_shared(id: Arc<str>) -> Result<Self, ReservedSession> {
+        if id.is_empty() || &*id == PROGRAM_WIRE {
+            return Err(ReservedSession(id.to_string()));
+        }
+        Ok(SessionKey::Viewer(ViewerId(id)))
     }
 
     /// `None` is the program session, as a thread's entered session reads.

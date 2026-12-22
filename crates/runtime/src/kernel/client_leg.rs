@@ -198,7 +198,7 @@ impl RuntimeKernel {
     /// trait off the state the step entered (EXEC-QUEUE-11: the moved state stands). Readers never see `from`.
     pub(crate) fn commit_replayed(&self, commit: ProvisionalCommit, new_state: &str, at_millis: i64) {
         let Some(process) = commit.process.as_ref() else { return };
-        self.records.commit_replayed_in(process.key_ref(), &commit, new_state, at_millis);
+        self.records.commit_replayed_in(process.borrowed(), &commit, new_state, at_millis);
     }
 
     /// Put a trait whose replayed step ended without its transition back to the state the step left, unless another

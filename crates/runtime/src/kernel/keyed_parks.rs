@@ -1,8 +1,9 @@
-use super::dispatch_scope::{ProcessKey, ProcessRecords, SessionKey};
+use super::dispatch_scope::ProcessRecords;
 use super::owners::OwnerPool;
-use super::process::{AsKey, ProcessId};
+use super::process::ProcessId;
 use super::RuntimeKernel;
 use crate::resumable::CallSite;
+use orbital_core_base::session_key::PROGRAM_WIRE;
 use orbital_core_base::sync::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -60,13 +61,9 @@ impl KeyedParks {
     }
 }
 
-fn record_key(process: &ProcessId) -> Option<ProcessKey> {
-    match process {
-        ProcessId::Program => Some(ProcessKey::Program),
-        ProcessId::Session(viewer) => SessionKey::viewer(viewer).ok().map(|session| ProcessKey::from(&session)),
-        ProcessId::Row(owner, row) => Some(ProcessKey::row(owner, row)),
-        ProcessId::StoreCall(key) => Some(ProcessKey::frame(key)),
-    }
+/// Whether `process` has a record: a reserved viewer id names none.
+fn has_record(process: &ProcessId) -> bool {
+    !matches!(process, ProcessId::Session(viewer) if viewer.is_empty() || &**viewer == PROGRAM_WIRE)
 }
 
 impl RuntimeKernel {
@@ -76,7 +73,7 @@ impl RuntimeKernel {
     pub(crate) fn completion_receiver(&self, site: Option<&CallSite>, store_call: Option<&str>, viewer: Option<&str>) -> ProcessId {
         let frame = store_call.map(str::to_string).or_else(|| site.filter(|site| self.is_store_call_row(&site.entity_id)).map(|site| site.entity_id.clone()));
         if let Some(frame) = frame {
-            return ProcessId::StoreCall(frame);
+            return ProcessId::store_call(&frame);
         }
         let owner = site.map_or(ProcessId::Program, |site| self.owner_of_site(&site.trait_name, &site.entity_id));
         if owner != ProcessId::Program {
@@ -88,18 +85,17 @@ impl RuntimeKernel {
     /// Hold each key open in its receiver's record: its completion waits in that mailbox until the returned hold is
     /// dropped (EXEC-CONC-1).
     pub(crate) fn hold_keys(&self, keys: Vec<(ProcessId, String)>) -> KeyedHold {
-        let held: Vec<(ProcessId, Option<ProcessKey>, String)> = keys.into_iter().map(|(receiver, key)| (receiver.clone(), record_key(&receiver), key)).collect();
-        for (_, record, key) in &held {
-            if let Some(record) = record {
-                self.records.open_key(record, key);
+        for (receiver, key) in &keys {
+            if has_record(receiver) {
+                self.records.open_key(receiver, key);
             }
         }
-        KeyedHold { records: Arc::clone(&self.records), owners: Arc::clone(&self.owners), held }
+        KeyedHold { records: Arc::clone(&self.records), owners: Arc::clone(&self.owners), held: keys }
     }
 
     /// Whether a dispatch that deferred `key` for `receiver` is still open.
     pub(crate) fn keyed_open(&self, receiver: &ProcessId, key: &str) -> bool {
-        record_key(receiver).is_some_and(|record| self.records.read_at(record.key_ref(), |state| state.keyed_open.contains_key(key)).unwrap_or(false))
+        has_record(receiver) && self.records.read_at(receiver.borrowed(), |state| state.keyed_open.contains_key(key)).unwrap_or(false)
     }
 
     /// How many deferred keys are held open, over every process's record.
@@ -119,14 +115,15 @@ impl RuntimeKernel {
 pub struct KeyedHold {
     records: Arc<ProcessRecords>,
     owners: Arc<OwnerPool>,
-    held: Vec<(ProcessId, Option<ProcessKey>, String)>,
+    held: Vec<(ProcessId, String)>,
 }
 
 impl Drop for KeyedHold {
     fn drop(&mut self) {
-        for (_, record, key) in &self.held {
-            let Some(record) = record else { continue };
-            self.records.close_key(record.key_ref(), key);
+        for (receiver, key) in &self.held {
+            if has_record(receiver) {
+                self.records.close_key(receiver.borrowed(), key);
+            }
         }
         if !self.held.is_empty() {
             self.owners.wake();

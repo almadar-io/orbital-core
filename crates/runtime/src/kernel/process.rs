@@ -1,31 +1,100 @@
 //! The identity of a process of the program (EXEC-CONC-15): the owner of one mailbox in the owner pool's one table.
 //! Where a scheduler places it is not its identity.
 
-use orbital_core_base::session_key::{SessionKey, ViewerId};
-use std::borrow::Borrow;
+use hashbrown::Equivalent;
+use orbital_core_base::session_key::SessionKey;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-/// A process of the program.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A process of the program. A keyed row of a `[shared]` entity is one process for every trait bound to the entity, so
+/// its `Row` parts are the entity, then the row; any other keyed row's are its trait, then the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProcessId {
     /// The program's own state: its boot singletons, its tick passes' ticks, its host dispatches.
     Program,
     /// One viewer's session.
-    Session(String),
+    Session(Arc<str>),
     /// One instance `(trait, row)` of a keyed trait.
-    Row(String, String),
+    Row(Arc<str>, Arc<str>),
     /// One store ask: the driver instances held under its key, run on the row kernel the key chose (EXEC-STORE-4).
-    StoreCall(String),
+    StoreCall(Arc<str>),
+}
+
+/// [`ProcessId`], borrowed: a lookup builds no id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ProcessRef<'a> {
+    Program,
+    Session(&'a str),
+    Row(&'a str, &'a str),
+    StoreCall(&'a str),
+}
+
+// Hashes as its borrowed form, so a table keyed by the id is looked up by either.
+impl Hash for ProcessId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.borrowed().hash(state);
+    }
+}
+
+impl Equivalent<ProcessId> for ProcessRef<'_> {
+    fn equivalent(&self, id: &ProcessId) -> bool {
+        *self == id.borrowed()
+    }
 }
 
 impl ProcessId {
+    pub(crate) fn viewer(id: &str) -> Self {
+        ProcessId::Session(Arc::from(id))
+    }
+
+    pub(crate) fn row(owner: &str, row: &str) -> Self {
+        ProcessId::Row(Arc::from(owner), Arc::from(row))
+    }
+
+    pub(crate) fn store_call(key: &str) -> Self {
+        ProcessId::StoreCall(Arc::from(key))
+    }
+
+    pub(crate) fn borrowed(&self) -> ProcessRef<'_> {
+        match self {
+            ProcessId::Program => ProcessRef::Program,
+            ProcessId::Session(viewer) => ProcessRef::Session(viewer),
+            ProcessId::Row(owner, row) => ProcessRef::Row(owner, row),
+            ProcessId::StoreCall(key) => ProcessRef::StoreCall(key),
+        }
+    }
+
     pub(crate) fn is_session(&self) -> bool {
         matches!(self, ProcessId::Session(_))
     }
 
     pub(crate) fn is_store_call(&self) -> bool {
         matches!(self, ProcessId::StoreCall(_))
+    }
+
+    /// The viewer's id; `None` for every process that is not a viewer's session.
+    pub(super) fn viewer_id(&self) -> Option<&str> {
+        match self {
+            ProcessId::Session(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The viewer's id as shared; `None` for every process that is not a viewer's session.
+    pub(super) fn viewer_arc(&self) -> Option<&Arc<str>> {
+        match self {
+            ProcessId::Session(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The session this process is: the program's or a viewer's; `None` for a keyed row, a store call and a reserved id.
+    pub(super) fn session(&self) -> Option<SessionKey> {
+        match self {
+            ProcessId::Program => Some(SessionKey::Program),
+            ProcessId::Session(id) => SessionKey::viewer_shared(Arc::clone(id)).ok(),
+            ProcessId::Row(..) | ProcessId::StoreCall(_) => None,
+        }
     }
 
     /// The process as the `.lolo` kernel spells an owner: `program`, `session:<viewer>`, `<trait>#<row>` (a `[shared]`
@@ -38,31 +107,48 @@ impl ProcessId {
             ProcessId::StoreCall(key) => format!("store-call:{key}"),
         }
     }
-}
 
-impl ProcessId {
     /// The process a spelling names: the inverse of [`Self::spelled`]. `None` for a spelling that names none.
     pub(crate) fn parse(spelled: &str) -> Option<ProcessId> {
         if spelled == "program" {
             return Some(ProcessId::Program);
         }
         if let Some(viewer) = spelled.strip_prefix("session:") {
-            return (!viewer.is_empty()).then(|| ProcessId::Session(viewer.to_string()));
+            return (!viewer.is_empty()).then(|| ProcessId::viewer(viewer));
         }
         if let Some(key) = spelled.strip_prefix("store-call:") {
-            return (!key.is_empty()).then(|| ProcessId::StoreCall(key.to_string()));
+            return (!key.is_empty()).then(|| ProcessId::store_call(key));
         }
         let (owner, row) = spelled.split_once('#')?;
-        (!owner.is_empty() && !row.is_empty()).then(|| ProcessId::Row(owner.to_string(), row.to_string()))
+        (!owner.is_empty() && !row.is_empty()).then(|| ProcessId::row(owner, row))
+    }
+}
+
+impl<'a> ProcessRef<'a> {
+    pub(super) fn of(session: &'a SessionKey) -> Self {
+        match session {
+            SessionKey::Program => ProcessRef::Program,
+            SessionKey::Viewer(id) => ProcessRef::Session(id.as_str()),
+        }
     }
 
-    /// The record table's borrowed key for this process.
-    pub(super) fn key_ref(&self) -> KeyRef<'_> {
-        match self {
-            ProcessId::Program => KeyRef::Program,
-            ProcessId::Session(viewer) => KeyRef::Session(viewer),
-            ProcessId::Row(owner, row) => KeyRef::Row(owner, row),
-            ProcessId::StoreCall(key) => KeyRef::Frame(key),
+    /// The owned id of the process this names: the one allocation a read that found something to do pays. `None` for a
+    /// reserved viewer id.
+    pub(super) fn owned(&self) -> Option<ProcessId> {
+        match *self {
+            ProcessRef::Program => Some(ProcessId::Program),
+            ProcessRef::Session(id) => SessionKey::viewer(id).ok().map(|session| ProcessId::from(&session)),
+            ProcessRef::Row(owner, row) => Some(ProcessId::row(owner, row)),
+            ProcessRef::StoreCall(key) => Some(ProcessId::store_call(key)),
+        }
+    }
+}
+
+impl From<&SessionKey> for ProcessId {
+    fn from(session: &SessionKey) -> Self {
+        match session {
+            SessionKey::Program => ProcessId::Program,
+            SessionKey::Viewer(id) => ProcessId::Session(Arc::clone(id.arc())),
         }
     }
 }
@@ -177,137 +263,6 @@ impl RecordedEntry {
     }
 }
 
-/// A process as the kernel's record table keys it: the same four processes as [`ProcessId`], held by shared parts. A
-/// keyed row of a `[shared]` entity is one process for every trait bound to the entity, so its `Row` parts are the
-/// entity, then the row; any other keyed row's are its trait, then the row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProcessKey {
-    Program,
-    Session(ViewerId),
-    Row(Arc<str>, Arc<str>),
-    Frame(Arc<str>),
-}
-
-/// A process as a read names it, borrowed: a lookup builds no key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum KeyRef<'a> {
-    Program,
-    Session(&'a str),
-    Row(&'a str, &'a str),
-    Frame(&'a str),
-}
-
-impl<'a> KeyRef<'a> {
-    pub(super) fn of(session: &'a SessionKey) -> Self {
-        match session {
-            SessionKey::Program => KeyRef::Program,
-            SessionKey::Viewer(id) => KeyRef::Session(id.as_str()),
-        }
-    }
-
-    /// The owned key of the process this names: the one allocation a read that found something to do pays.
-    pub(super) fn owned(&self) -> Option<ProcessKey> {
-        match *self {
-            KeyRef::Program => Some(ProcessKey::Program),
-            KeyRef::Session(id) => SessionKey::of(Some(id)).ok().map(|session| ProcessKey::from(&session)),
-            KeyRef::Row(owner, row) => Some(ProcessKey::row(owner, row)),
-            KeyRef::Frame(key) => Some(ProcessKey::frame(key)),
-        }
-    }
-}
-
-impl From<&SessionKey> for ProcessKey {
-    fn from(session: &SessionKey) -> Self {
-        match session {
-            SessionKey::Program => ProcessKey::Program,
-            SessionKey::Viewer(id) => ProcessKey::Session(id.clone()),
-        }
-    }
-}
-
-/// What a record table looks a process up by, owned or borrowed.
-pub(super) trait AsKey {
-    fn key_ref(&self) -> KeyRef<'_>;
-}
-
-impl AsKey for ProcessKey {
-    fn key_ref(&self) -> KeyRef<'_> {
-        match self {
-            ProcessKey::Program => KeyRef::Program,
-            ProcessKey::Session(id) => KeyRef::Session(id.as_str()),
-            ProcessKey::Row(owner, row) => KeyRef::Row(owner, row),
-            ProcessKey::Frame(key) => KeyRef::Frame(key),
-        }
-    }
-}
-
-impl AsKey for KeyRef<'_> {
-    fn key_ref(&self) -> KeyRef<'_> {
-        *self
-    }
-}
-
-impl Hash for ProcessKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key_ref().hash(state);
-    }
-}
-
-impl Hash for dyn AsKey + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.key_ref().hash(state);
-    }
-}
-
-impl PartialEq for dyn AsKey + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.key_ref() == other.key_ref()
-    }
-}
-
-impl Eq for dyn AsKey + '_ {}
-
-impl<'a> Borrow<dyn AsKey + 'a> for ProcessKey {
-    fn borrow(&self) -> &(dyn AsKey + 'a) {
-        self
-    }
-}
-
-impl ProcessKey {
-    pub(super) fn row(owner: &str, row: &str) -> Self {
-        ProcessKey::Row(Arc::from(owner), Arc::from(row))
-    }
-
-    pub(super) fn frame(key: &str) -> Self {
-        ProcessKey::Frame(Arc::from(key))
-    }
-
-    /// The viewer's id; `None` for every process that is not a viewer's session.
-    pub(super) fn viewer_id(&self) -> Option<&str> {
-        match self {
-            ProcessKey::Session(id) => Some(id.as_str()),
-            _ => None,
-        }
-    }
-
-    /// The viewer's id as shared; `None` for every process that is not a viewer's session.
-    pub(super) fn viewer_arc(&self) -> Option<&Arc<str>> {
-        match self {
-            ProcessKey::Session(id) => Some(id.arc()),
-            _ => None,
-        }
-    }
-
-    /// The session this process is: the program's or a viewer's; `None` for a keyed row and a store call.
-    pub(super) fn session(&self) -> Option<SessionKey> {
-        match self {
-            ProcessKey::Program => Some(SessionKey::Program),
-            ProcessKey::Session(id) => Some(SessionKey::Viewer(id.clone())),
-            ProcessKey::Row(..) | ProcessKey::Frame(_) => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{RecordedEntry, RecordedMessage};
@@ -336,6 +291,19 @@ mod tests {
             let again = read(&written).unwrap();
             assert_eq!(serde_json::to_string(&again).unwrap(), written, "{}", kind.as_str());
         }
+    }
+
+    #[test]
+    fn a_process_id_is_spelled_and_found_borrowed() {
+        use super::{ProcessId, ProcessRef};
+        let ids = [ProcessId::Program, ProcessId::viewer("s"), ProcessId::row("T", "r"), ProcessId::store_call("k")];
+        assert_eq!(ids.each_ref().map(ProcessId::spelled), ["program", "session:s", "T#r", "store-call:k"]);
+        let held: hashbrown::HashSet<ProcessId> = ids.iter().cloned().collect();
+        for id in &ids {
+            assert_eq!(ProcessId::parse(&id.spelled()).as_ref(), Some(id));
+            assert!(held.contains(&id.borrowed()));
+        }
+        assert!(!held.contains(&ProcessRef::Session("other")));
     }
 
     #[test]

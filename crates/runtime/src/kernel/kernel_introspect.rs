@@ -412,7 +412,7 @@ impl RuntimeKernel {
         };
         add(ProcessId::Program, 0, false, false, 0, 1);
         self.records.each(|key, _| {
-            add(ProcessId::from(key), 0, false, false, 0, 1);
+            add(key.clone(), 0, false, false, 0, 1);
         });
         for (id, mailbox, held, asking, arrival, rank) in self.mailboxes() {
             add(id, mailbox, held, asking, arrival, rank);

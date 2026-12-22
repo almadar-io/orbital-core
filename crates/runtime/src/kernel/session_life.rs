@@ -147,11 +147,11 @@ impl SessionLives {
     }
 
     /// Link guest `handle` to the process `owner` that opened it.
-    pub(super) fn link_guest(&self, owner: &dispatch_scope::ProcessKey, handle: &str) {
+    pub(super) fn link_guest(&self, owner: &dispatch_scope::ProcessId, handle: &str) {
         self.tables.records.link_guest(owner, handle);
     }
 
-    pub(super) fn unlink_guest(&self, owner: &dispatch_scope::ProcessKey, handle: &str) {
+    pub(super) fn unlink_guest(&self, owner: &dispatch_scope::ProcessId, handle: &str) {
         self.tables.records.unlink_guest(owner, handle);
     }
 
@@ -161,7 +161,7 @@ impl SessionLives {
     }
 
     /// End every guest the process `owner` is linked to.
-    pub(super) fn close_guests_of(&self, owner: dispatch_scope::KeyRef<'_>) {
+    pub(super) fn close_guests_of(&self, owner: dispatch_scope::ProcessRef<'_>) {
         let linked = self.tables.records.take_guest_links(owner);
         for name in linked {
             let closed = self.guests.write().remove(&name);
@@ -306,11 +306,11 @@ impl SessionLives {
             });
         }
         contain_end_step(session, "guests", || {
-            self.close_guests_of(dispatch_scope::KeyRef::of(&key));
+            self.close_guests_of(dispatch_scope::ProcessRef::of(&key));
         });
         contain_end_step(session, "monitors", || {
             if let Some(kernel) = self.kernel() {
-                kernel.notify_proc_down(&super::process::ProcessId::Session(session.to_string()), "ended", None);
+                kernel.notify_proc_down(&super::process::ProcessId::viewer(session), "ended", None);
             }
         });
         self.request_locales.lock().remove(session);

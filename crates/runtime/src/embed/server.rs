@@ -2673,7 +2673,7 @@ mod program_context_tests {
         bounded(|| {
             let server = asking_server();
             let posted = replied_at_once(&server, None, ViewerReply::answered(Ok(DispatchOutcomes::default())));
-            let turn = crate::kernel::owners::YieldedTurn { continuation: server.kernel.program_turn().idle_continuation(), held: None, what: "asking".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+            let turn = crate::kernel::owners::YieldedTurn { continuation: server.kernel.program_turn().idle_continuation(), held: None, what: "asking".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
             let holder = server.kernel.park_for_host(&server.kernel.program_turn(), turn, None, true);
             let landed = server.core.land(None, None, posted);
             let Ok((ServerProgress::Queued { ticket }, _)) = landed else { panic!("the conclusion ran beside the held turn") };

@@ -157,11 +157,11 @@ impl RuntimeKernel {
                 let trait_name = item.trait_name.as_str();
                 let (at, context, to) = match &monitor {
                     ProcessId::Row(owner, row) if self.row_owner(trait_name) == *owner => {
-                        (Some(Box::new((item.trait_name.clone(), row.clone()))), Arc::new(crate::kernel::viewer_dispatch::RunContext::detached()), monitor.clone())
+                        (Some(Box::new((item.trait_name.clone(), row.to_string()))), Arc::new(crate::kernel::viewer_dispatch::RunContext::detached()), monitor.clone())
                     }
                     ProcessId::Program if self.program_wide(trait_name) => (None, Arc::new(crate::kernel::viewer_dispatch::RunContext::detached()), monitor.clone()),
                     ProcessId::Session(session) if !self.program_wide(trait_name) => {
-                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::from(session.as_str())), None, false, false, true);
+                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true);
                         (None, Arc::new(context), monitor.clone())
                     }
                     _ => continue,
@@ -208,7 +208,7 @@ impl RuntimeKernel {
 
     /// Whether this kernel holds the process `id` names: its program, a mailbox in the pool or a record.
     fn proc_exists(&self, id: &ProcessId) -> bool {
-        matches!(id, ProcessId::Program) || self.owners.procs.with(id, |_| ()).is_some() || self.records.holds(id.key_ref())
+        matches!(id, ProcessId::Program) || self.owners.procs.with(id, |_| ()).is_some() || self.records.holds(id.borrowed())
     }
 
     pub(super) fn proc_missing(&self, id: &ProcessId) -> Result<(), ProcFailure> {
@@ -273,8 +273,8 @@ impl RuntimeKernel {
                 );
             }
             _ => {
-                self.session_lives.close_guests_of(id.key_ref());
-                self.records.drop_process(id.key_ref());
+                self.session_lives.close_guests_of(id.borrowed());
+                self.records.drop_process(id.borrowed());
                 self.deliver_proc_down(id, monitors, "ended", None);
                 done(Ok(()));
             }
@@ -289,13 +289,13 @@ impl RuntimeKernel {
                 let id = match kind.as_str() {
                     "session" => {
                         orbital_core_base::session_key::SessionKey::of(Some(key.as_str())).map_err(|_| ProcFailure::new("invalid", format!("`{key}` is not a session's key")))?;
-                        ProcessId::Session(key.clone())
+                        ProcessId::viewer(key)
                     }
                     "row" => match ProcessId::parse(key) {
                         Some(id @ ProcessId::Row(..)) => id,
                         _ => return Err(ProcFailure::new("invalid", format!("a row's key is <trait>#<row>, not `{key}`"))),
                     },
-                    "store-call" if !key.is_empty() => ProcessId::StoreCall(key.clone()),
+                    "store-call" if !key.is_empty() => ProcessId::store_call(key),
                     other => return Err(ProcFailure::new("invalid", format!("a `{other}` process with key `{key}` cannot be made"))),
                 };
                 if self.proc_exists(&id) {
@@ -311,7 +311,7 @@ impl RuntimeKernel {
                 let declared = |name: &str| if self.program().trait_definitions.contains_key(name) { Ok(()) } else { Err(ProcFailure::new("invalid", format!("post: `{name}` is no trait of this program"))) };
                 let sent = match id {
                     ProcessId::Row(owner, row) => {
-                        if trait_name.as_ref().is_some_and(|given| given != owner) {
+                        if trait_name.as_ref().is_some_and(|given| given.as_str() != &**owner) {
                             return Err(ProcFailure::new("invalid", format!("post: {} is a row of `{owner}`, not of `{}`", id.spelled(), trait_name.as_deref().unwrap_or_default())));
                         }
                         let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(owner));
@@ -327,7 +327,7 @@ impl RuntimeKernel {
                         let name = need_trait()?;
                         declared(name)?;
                         let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(name));
-                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::from(session.as_str())), None, false, false, true);
+                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true);
                         SentUnit::posted_to(name, None, event, payload.clone(), delivery, Arc::new(context))
                     }
                     ProcessId::StoreCall(_) => {
@@ -392,7 +392,6 @@ impl RuntimeKernel {
 mod tests {
     use super::*;
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
-    use crate::kernel::process::ProcessKey;
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -403,8 +402,8 @@ mod tests {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
         kernel.serve_here();
         kernel.proc_command(&ProcCommand::Create { kind: "row".into(), key: "Line#r9".into() }, &ProcessId::Program).expect("the row is made");
-        kernel.records.write_states_with(&ProcessKey::row("Line", "r9"), |_| {});
-        (kernel, ProcessId::Row("Line".into(), "r9".into()))
+        kernel.records.write_states_with(&ProcessId::row("Line", "r9"), |_| {});
+        (kernel, ProcessId::row("Line", "r9"))
     }
 
     /// Sessions `ana` and `bob`, each made as a process and holding the lifetime its mount gave it.
@@ -428,7 +427,7 @@ mod tests {
     #[test]
     fn a_dropped_sessions_lifetime_entry_is_gone_without_a_quiet_pass() {
         let kernel = with_sessions();
-        drop_and_settle(&kernel, ProcessId::Session("ana".into()));
+        drop_and_settle(&kernel, ProcessId::viewer("ana"));
         assert_eq!(kernel.session_lives.life_count(), 1, "the dropped session's lifetime stayed");
         assert!(!kernel.session_lives.end_asked("ana"), "the end stayed asked for");
     }
@@ -436,7 +435,7 @@ mod tests {
     #[test]
     fn control_a_dropped_row_leaves_every_session_lifetime() {
         let kernel = with_sessions();
-        drop_and_settle(&kernel, ProcessId::Row("Line".into(), "r9".into()));
+        drop_and_settle(&kernel, ProcessId::row("Line", "r9"));
         assert_eq!(kernel.session_lives.life_count(), 2);
     }
 
@@ -473,7 +472,7 @@ mod tests {
         for (kind, key) in [("session", "ana"), ("row", "Watch#w1")] {
             kernel.proc_command(&ProcCommand::Create { kind: kind.into(), key: key.into() }, &ProcessId::Program).expect("made");
         }
-        kernel.proc_command(&ProcCommand::Hold { id: ProcessId::Row("Watch".into(), "w1".into()) }, &ProcessId::Program).expect("held");
+        kernel.proc_command(&ProcCommand::Hold { id: ProcessId::row("Watch", "w1") }, &ProcessId::Program).expect("held");
         drop(kernel.program_turn().admit_request(Some("ana"), true, true).expect("mounted"));
         kernel
     }
@@ -487,7 +486,7 @@ mod tests {
         let running = Arc::clone(&kernel);
         std::thread::spawn(move || running.session_lives.end_here("ana", None));
         ending.recv_timeout(Duration::from_secs(5)).expect("the end never ran");
-        let (ana, watch) = (ProcessId::Session("ana".into()), ProcessId::Row("Watch".into(), "w1".into()));
+        let (ana, watch) = (ProcessId::viewer("ana"), ProcessId::row("Watch", "w1"));
         kernel.proc_command(&ProcCommand::Monitor { id: ana.clone() }, &watch).expect("monitored");
         let (done, answered) = mpsc::channel();
         kernel.begin_drop(&ana, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
@@ -517,7 +516,7 @@ mod tests {
         let (asking, dropped) = (Arc::clone(&kernel), id.clone());
         kernel.post_host_run(None, false, Box::new(move |_| {
             asking.begin_drop(&dropped, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
-            seen.send(asking.records.holds(dropped.key_ref())).expect("the test listens");
+            seen.send(asking.records.holds(dropped.borrowed())).expect("the test listens");
         }));
         kernel.settle_host_work();
         assert_eq!(before.recv_timeout(Duration::from_secs(5)), Ok(true), "the asking turn removed another process's record");
@@ -530,19 +529,19 @@ mod tests {
         let (kernel, _) = with_row();
         for name in ["ana", "bo"] {
             kernel.proc_command(&ProcCommand::Create { kind: "session".into(), key: name.into() }, &ProcessId::Program).expect("made");
-            kernel.records.write_states_with(&ProcessId::Session(name.into()).key_ref().owned().expect("a session's key"), |_| {});
+            kernel.records.write_states_with(&ProcessId::viewer(name), |_| {});
             kernel.view_records.mark_scratch(name);
             kernel.mount_client(name, "Orbital", ["Trait"]);
         }
         let (done, answered) = mpsc::channel();
-        let (asking, id) = (Arc::clone(&kernel), ProcessId::Session(dropped.into()));
+        let (asking, id) = (Arc::clone(&kernel), ProcessId::viewer(dropped));
         kernel.post_host_run(None, false, Box::new(move |_| {
             asking.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.message)).expect("the test listens")));
         }));
         kernel.settle_host_work();
         assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
         let key = orbital_core_base::session_key::SessionKey::viewer(session).expect("a viewer id");
-        let held = kernel.records.holds(ProcessId::Session(session.into()).key_ref());
+        let held = kernel.records.holds(ProcessId::viewer(session).borrowed());
         let mounted = kernel.mount_ledger.read().held_for(&key);
         (held, kernel.view_records.held_for(&key), mounted, kernel.session_ended(session))
     }
@@ -561,8 +560,8 @@ mod tests {
     /// many monitors its mailbox still holds.
     fn monitors_after_retire(monitored: bool) -> Option<usize> {
         let (kernel, _) = with_row();
-        kernel.records.write_states_with(&ProcessKey::row("Line", "r8"), |_| {});
-        let id = ProcessId::Row("Line".into(), "r8".into());
+        kernel.records.write_states_with(&ProcessId::row("Line", "r8"), |_| {});
+        let id = ProcessId::row("Line", "r8");
         if monitored {
             kernel.proc_command(&ProcCommand::Monitor { id: id.clone() }, &ProcessId::Program).expect("monitored");
         } else {
@@ -591,7 +590,7 @@ mod tests {
         let (done, answered) = mpsc::channel();
         kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
         assert_eq!(answered.try_recv(), Ok(Err("invalid")));
-        assert!(kernel.records.holds(id.key_ref()), "a refused drop removed the record");
+        assert!(kernel.records.holds(id.borrowed()), "a refused drop removed the record");
     }
 
     fn drop_then_maybe_post(mail: bool) -> (Result<(), &'static str>, bool) {
@@ -608,7 +607,7 @@ mod tests {
         }));
         kernel.settle_host_work();
         let answer = answered.recv_timeout(Duration::from_secs(5)).expect("the drop answers");
-        (answer, kernel.records.holds(id.key_ref()))
+        (answer, kernel.records.holds(id.borrowed()))
     }
 
     #[test]
@@ -627,7 +626,7 @@ mod tests {
         let (done, answered) = mpsc::channel();
         let asking = Arc::clone(&kernel);
         kernel.post_host_run(Some("ana"), false, Box::new(move |_| {
-            asking.begin_drop(&ProcessId::Session("ana".into()), Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
+            asking.begin_drop(&ProcessId::viewer("ana"), Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
         }));
         kernel.settle_host_work();
         assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Err("invalid")));

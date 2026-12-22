@@ -69,12 +69,7 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
-pub(super) use super::process::{AsKey, KeyRef, ProcessKey};
-
-/// `key` as the record table looks it up: borrowed, so a read of a record builds no key.
-fn by<'a>(key: &'a KeyRef<'a>) -> &'a (dyn AsKey + 'a) {
-    key
-}
+pub(super) use super::process::{ProcessId, ProcessRef};
 
 /// What a store ask's frame keeps beside what every process holds.
 #[derive(Default)]
@@ -172,7 +167,7 @@ type Slot = Arc<RwLock<ProcessState>>;
 /// at a time, so two processes' commits never wait on each other.
 #[derive(Default)]
 pub(super) struct ProcessRecords {
-    records: RwLock<orbital_core_base::collections::HashMap<ProcessKey, Slot>>,
+    records: RwLock<hashbrown::HashMap<ProcessId, Slot>>,
     /// The live frames of an ended session that were not yet sent, by client, with the kernel clock (ms) at its end: kept
     /// for the declared reconnect window, then dropped (EXEC-DIST-9, `KernelConfig::live_reconnect_window_ms`).
     ended_live: RwLock<HashMap<String, (super::LiveFrames, f64)>>,
@@ -181,7 +176,7 @@ pub(super) struct ProcessRecords {
     /// The processes that may hold a row armed on each deadline tick: every one that does, and perhaps some emptied since
     /// (pruned when a take finds them empty or their record goes). Written under the record's lock, after it, so the
     /// lock order is the table, a record, then this; a reader copies it out before it locks a record.
-    armed_by: RwLock<HashMap<TickKey, std::collections::HashSet<ProcessKey>>>,
+    armed_by: RwLock<HashMap<TickKey, hashbrown::HashSet<ProcessId>>>,
     /// The processes whose record holds each fact the whole-table reads look for. Written under the record's lock, after
     /// it (the same order as `armed_by`); a reader copies it out before it locks a record.
     facts: RwLock<FactIndex>,
@@ -200,15 +195,15 @@ const HOLDS_INSTANCES: u8 = 4;
 /// The processes whose record holds deferred asks, an identity binding or trait instances.
 #[derive(Default)]
 struct FactIndex {
-    asks: std::collections::HashSet<ProcessKey>,
-    identity: std::collections::HashSet<ProcessKey>,
-    instances: std::collections::HashSet<ProcessKey>,
+    asks: hashbrown::HashSet<ProcessId>,
+    identity: hashbrown::HashSet<ProcessId>,
+    instances: hashbrown::HashSet<ProcessId>,
 }
 
 impl ProcessRecords {
     /// Brings the fact index in line with `record`, which the caller holds the lock of; the index is touched only when a
     /// fact appeared or went.
-    fn reindex(&self, key: KeyRef<'_>, record: &mut ProcessState) {
+    fn reindex(&self, key: ProcessRef<'_>, record: &mut ProcessState) {
         let now = if record.deferred_asks.is_empty() { 0 } else { HOLDS_ASKS }
             | if record.identity.is_some() { HOLDS_IDENTITY } else { 0 }
             | if record.states.instances().next().is_some() { HOLDS_INSTANCES } else { 0 };
@@ -228,14 +223,14 @@ impl ProcessRecords {
         record.indexed = now;
     }
 
-    fn unindex_facts(&self, key: &KeyRef<'_>) {
+    fn unindex_facts(&self, key: &ProcessRef<'_>) {
         let mut facts = self.facts.write();
-        facts.asks.remove(by(key));
-        facts.identity.remove(by(key));
-        facts.instances.remove(by(key));
+        facts.asks.remove(key);
+        facts.identity.remove(key);
+        facts.instances.remove(key);
     }
 
-    fn holders(&self, pick: impl FnOnce(&FactIndex) -> &std::collections::HashSet<ProcessKey>) -> Vec<ProcessKey> {
+    fn holders(&self, pick: impl FnOnce(&FactIndex) -> &hashbrown::HashSet<ProcessId>) -> Vec<ProcessId> {
         pick(&self.facts.read()).iter().cloned().collect()
     }
 
@@ -253,11 +248,11 @@ impl ProcessRecords {
     }
 
     pub(super) fn read<R>(&self, session: &SessionKey, f: impl FnOnce(&ProcessState) -> R) -> Option<R> {
-        self.read_at(KeyRef::of(session), f)
+        self.read_at(ProcessRef::of(session), f)
     }
 
     /// `f` over the record of the process `key` names; `None` when it has none.
-    pub(super) fn read_at<R>(&self, key: KeyRef<'_>, f: impl FnOnce(&ProcessState) -> R) -> Option<R> {
+    pub(super) fn read_at<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&ProcessState) -> R) -> Option<R> {
         let slot = self.slot(&key)?;
         let record = slot.read();
         if record.gone {
@@ -266,37 +261,37 @@ impl ProcessRecords {
         Some(f(&record))
     }
 
-    fn slot(&self, key: &KeyRef<'_>) -> Option<Slot> {
-        self.records.read().get(by(key)).cloned()
+    fn slot(&self, key: &ProcessRef<'_>) -> Option<Slot> {
+        self.records.read().get(key).cloned()
     }
 
-    fn slot_or_insert(&self, key: &ProcessKey) -> Slot {
-        if let Some(slot) = self.slot(&key.key_ref()) {
+    fn slot_or_insert(&self, key: &ProcessId) -> Slot {
+        if let Some(slot) = self.slot(&key.borrowed()) {
             return slot;
         }
         self.records.write().entry(key.clone()).or_default().clone()
     }
 
     /// Takes the record `key` names out of the table when `spent` holds of it, decided under the record's lock.
-    fn remove_if(&self, key: KeyRef<'_>, spent: impl Fn(&ProcessState) -> bool) {
+    fn remove_if(&self, key: ProcessRef<'_>, spent: impl Fn(&ProcessState) -> bool) {
         if !self.read_at(key, &spent).unwrap_or(false) {
             return;
         }
         let mut records = self.records.write();
-        let Some(slot) = records.get(by(&key)).cloned() else { return };
+        let Some(slot) = records.get(&key).cloned() else { return };
         let mut record = slot.write();
         if spent(&record) {
             record.gone = true;
             self.unindex_deadlines(&key);
             self.unindex_facts(&key);
             drop(record);
-            records.remove(by(&key));
+            records.remove(&key);
         }
     }
 
     /// [`Self::read`] for a process with no record yet: `f` sees a record that holds nothing.
     pub(super) fn read_or_empty<R>(&self, session: &SessionKey, f: impl FnOnce(&ProcessState) -> R) -> R {
-        let Some(slot) = self.slot(&KeyRef::of(session)) else { return f(&ProcessState::default()) };
+        let Some(slot) = self.slot(&ProcessRef::of(session)) else { return f(&ProcessState::default()) };
         let record = slot.read();
         if record.gone {
             drop(record);
@@ -306,31 +301,31 @@ impl ProcessRecords {
     }
 
     /// `f` for every record, with its key.
-    pub(super) fn each(&self, mut f: impl FnMut(&ProcessKey, &ProcessState)) {
+    pub(super) fn each(&self, mut f: impl FnMut(&ProcessId, &ProcessState)) {
         for (key, slot) in self.records.read().iter() {
             f(key, &slot.read());
         }
     }
 
     fn write<R>(&self, session: &SessionKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
-        self.write_key(&ProcessKey::from(session), f)
+        self.write_key(&ProcessId::from(session), f)
     }
 
     /// `f` over the record of the process `key` names, made when it has none.
-    fn write_key<R>(&self, key: &ProcessKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+    fn write_key<R>(&self, key: &ProcessId, f: impl FnOnce(&mut ProcessState) -> R) -> R {
         loop {
             let slot = self.slot_or_insert(key);
             let mut record = slot.write();
             if !record.gone {
                 let answer = f(&mut record);
-                self.reindex(key.key_ref(), &mut record);
+                self.reindex(key.borrowed(), &mut record);
                 return answer;
             }
         }
     }
 
     /// `f` over the record of the process `key` names when it has one: a process with none gets none made.
-    fn write_existing<R>(&self, key: KeyRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
+    fn write_existing<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
         loop {
             let slot = self.slot(&key)?;
             let mut record = slot.write();
@@ -364,7 +359,7 @@ impl ProcessRecords {
     }
 
     /// Drops the frame of `trait_name`'s `row` from the record of `key` and notes `frame` as a removed row.
-    pub(super) fn drop_refused_frame(&self, key: &ProcessKey, trait_name: &str, row: &str, frame: String) {
+    pub(super) fn drop_refused_frame(&self, key: &ProcessId, trait_name: &str, row: &str, frame: String) {
         self.write_key(key, |record| {
             record.frames.remove_at(trait_name, row);
             record.removed_rows.push(frame);
@@ -379,7 +374,7 @@ impl ProcessRecords {
 
     /// Makes an empty postponed queue for `slot` in the record of `key`.
     #[cfg(test)]
-    pub(super) fn touch_postponed(&self, key: &ProcessKey, slot: (String, String)) {
+    pub(super) fn touch_postponed(&self, key: &ProcessId, slot: (String, String)) {
         self.write_key(key, |record| {
             record.postponed.entry(slot).or_default();
         });
@@ -387,7 +382,7 @@ impl ProcessRecords {
 
     /// Makes `trait_def`'s instance `row` in the record of `key`.
     #[cfg(test)]
-    pub(super) fn create_instance_in(&self, key: &ProcessKey, trait_def: &TraitDefinition, row: &str) {
+    pub(super) fn create_instance_in(&self, key: &ProcessId, trait_def: &TraitDefinition, row: &str) {
         self.write_key(key, |record| {
             record.states.get_or_create_state(trait_def, Some(row), 0).expect("the instance is made");
         });
@@ -395,12 +390,12 @@ impl ProcessRecords {
 
     /// Marks the frame record of `key` open.
     #[cfg(test)]
-    pub(super) fn mark_frame_open(&self, key: &ProcessKey) {
+    pub(super) fn mark_frame_open(&self, key: &ProcessId) {
         self.write_key(key, |record| record.frame.open = true);
     }
 
     /// Puts the trait of `commit` back to the state its step left, in the record of `process`, unless it moved meanwhile.
-    pub(super) fn unmove_commit(&self, process: KeyRef<'_>, commit: &ProvisionalCommit) {
+    pub(super) fn unmove_commit(&self, process: ProcessRef<'_>, commit: &ProvisionalCommit) {
         self.write_existing(process, |record| {
             if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
                 if held.current_state == commit.to {
@@ -411,7 +406,7 @@ impl ProcessRecords {
     }
 
     /// Commits the replayed step of `commit` to `new_state` at `at_millis` in the record of `process`, unless the trait moved.
-    pub(super) fn commit_replayed_in(&self, process: KeyRef<'_>, commit: &ProvisionalCommit, new_state: &str, at_millis: i64) {
+    pub(super) fn commit_replayed_in(&self, process: ProcessRef<'_>, commit: &ProvisionalCommit, new_state: &str, at_millis: i64) {
         self.write_existing(process, |record| {
             if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
                 if held.current_state == commit.to {
@@ -423,12 +418,12 @@ impl ProcessRecords {
     }
 
     /// Counts one more open keyed delivery `key` in the record of `process`.
-    pub(super) fn open_key(&self, process: &ProcessKey, key: &str) {
+    pub(super) fn open_key(&self, process: &ProcessId, key: &str) {
         self.write_key(process, |state| *state.keyed_open.entry(key.to_string()).or_insert(0) += 1);
     }
 
     /// Counts one fewer open keyed delivery `key` in the record of `process`, when it has one.
-    pub(super) fn close_key(&self, process: KeyRef<'_>, key: &str) {
+    pub(super) fn close_key(&self, process: ProcessRef<'_>, key: &str) {
         self.write_existing(process, |state| {
             if let Some(count) = state.keyed_open.get_mut(key) {
                 *count -= 1;
@@ -440,7 +435,7 @@ impl ProcessRecords {
     }
 
     /// Takes the last refused keyed delivery of the record of `process`.
-    pub(super) fn take_key_refused(&self, process: KeyRef<'_>) -> Option<orbital_core_base::envelope::DeliveryRefused> {
+    pub(super) fn take_key_refused(&self, process: ProcessRef<'_>) -> Option<orbital_core_base::envelope::DeliveryRefused> {
         self.write_existing(process, |record| record.key_refused.take()).flatten()
     }
 
@@ -450,12 +445,12 @@ impl ProcessRecords {
     }
 
     /// Takes the ids an uncommitted step minted, from the record of `process`.
-    pub(super) fn take_mem_spare(&self, process: KeyRef<'_>) -> std::collections::VecDeque<i64> {
+    pub(super) fn take_mem_spare(&self, process: ProcessRef<'_>) -> std::collections::VecDeque<i64> {
         self.write_existing(process, |record| std::mem::take(&mut record.mem_spare)).unwrap_or_default()
     }
 
     /// Clears the spare ids of the record of `process`, when it has one.
-    pub(super) fn clear_mem_spare(&self, process: KeyRef<'_>) {
+    pub(super) fn clear_mem_spare(&self, process: ProcessRef<'_>) {
         self.write_existing(process, |record| record.mem_spare.clear());
     }
 
@@ -488,7 +483,7 @@ impl ProcessRecords {
     }
 
     /// `f` over the states of the record of `key`, made when it has none.
-    pub(super) fn write_states_with<R>(&self, key: &ProcessKey, f: impl FnOnce(&mut StateMachineManager) -> R) -> R {
+    pub(super) fn write_states_with<R>(&self, key: &ProcessId, f: impl FnOnce(&mut StateMachineManager) -> R) -> R {
         self.write_key(key, |record| f(&mut record.states))
     }
 
@@ -501,7 +496,7 @@ impl ProcessRecords {
     }
 
     /// Resets `trait_def`'s instance `row` to its initial state at `now_ms` in the record of `process`, when it has one.
-    pub(super) fn reset_trait_in(&self, process: KeyRef<'_>, trait_def: &TraitDefinition, row: &str, now_ms: i64) {
+    pub(super) fn reset_trait_in(&self, process: ProcessRef<'_>, trait_def: &TraitDefinition, row: &str, now_ms: i64) {
         let _ = self.write_existing(process, |record| record.states.reset_trait(trait_def, Some(row), now_ms));
     }
 
@@ -516,24 +511,24 @@ impl ProcessRecords {
     }
 
     /// Gives the record of `process` a live window when it has a record and none.
-    pub(super) fn open_live_window(&self, process: KeyRef<'_>, boot_id: &str, capacity: usize) {
+    pub(super) fn open_live_window(&self, process: ProcessRef<'_>, boot_id: &str, capacity: usize) {
         self.write_existing(process, |record| {
             record.live.get_or_insert_with(|| Box::new(super::LiveFrames::new(boot_id, capacity)));
         });
     }
 
     /// Admits `item` to the live window of the record of `process`; whether it had one.
-    pub(super) fn admit_live(&self, process: KeyRef<'_>, item: crate::effects::LiveBroadcastItem) -> bool {
+    pub(super) fn admit_live(&self, process: ProcessRef<'_>, item: crate::effects::LiveBroadcastItem) -> bool {
         self.write_existing(process, |record| record.live.as_mut().map(|frames| frames.admit(item))).flatten().is_some()
     }
 
     /// Keeps `error` for the next read of the live window of the record of `process`; whether it had one.
-    pub(super) fn fail_live(&self, process: KeyRef<'_>, error: super::KernelError) -> bool {
+    pub(super) fn fail_live(&self, process: ProcessRef<'_>, error: super::KernelError) -> bool {
         self.write_existing(process, |record| record.live.as_mut().map(|frames| frames.fail(error))).flatten().is_some()
     }
 
     /// The next live frame after `cursor` for `client` in the record of `process`, or the failure its window keeps.
-    pub(super) fn next_live(&self, process: KeyRef<'_>, client: &str, cursor: u64) -> Result<Option<(u64, String, crate::effects::LiveBroadcastItem)>, super::KernelError> {
+    pub(super) fn next_live(&self, process: ProcessRef<'_>, client: &str, cursor: u64) -> Result<Option<(u64, String, crate::effects::LiveBroadcastItem)>, super::KernelError> {
         let read = self.write_existing(process, |record| {
             let Some(frames) = record.live.as_mut() else { return Ok(None) };
             match frames.take_failure() {
@@ -557,7 +552,7 @@ impl ProcessRecords {
         match theme {
             Some(theme) => self.write(session, |record| record.theme = Some(theme)),
             None => {
-                self.write_existing(KeyRef::of(session), |record| record.theme = None);
+                self.write_existing(ProcessRef::of(session), |record| record.theme = None);
             }
         }
     }
@@ -567,7 +562,7 @@ impl ProcessRecords {
         match locale {
             Some(locale) => self.write(session, |record| record.locale = Some(locale)),
             None => {
-                self.write_existing(KeyRef::of(session), |record| record.locale = None);
+                self.write_existing(ProcessRef::of(session), |record| record.locale = None);
             }
         }
     }
@@ -597,14 +592,14 @@ impl ProcessRecords {
                 self.set_identity(session, previous);
             }
             None => {
-                self.write_existing(KeyRef::of(session), |record| record.identity = None);
+                self.write_existing(ProcessRef::of(session), |record| record.identity = None);
             }
         }
     }
 
     /// Changes the identity binding of `session` in place when it has one.
     pub(super) fn identity_mut(&self, session: &SessionKey, f: impl FnOnce(&mut super::identity_session::IdentityBinding)) {
-        self.write_existing(KeyRef::of(session), |record| {
+        self.write_existing(ProcessRef::of(session), |record| {
             if let Some(binding) = record.identity.as_mut() {
                 f(binding);
             }
@@ -616,7 +611,7 @@ impl ProcessRecords {
         for process in self.holders(|facts| &facts.identity) {
             #[cfg(test)]
             self.visit_fact_holder();
-            self.write_existing(process.key_ref(), |record| {
+            self.write_existing(process.borrowed(), |record| {
                 if let Some(binding) = record.identity.as_mut() {
                     f(binding);
                 }
@@ -648,7 +643,7 @@ impl ProcessRecords {
                 record.composed.insert(trait_name.to_string(), payload);
             }),
             None => {
-                self.write_existing(KeyRef::of(session), |record| {
+                self.write_existing(ProcessRef::of(session), |record| {
                     record.composed.remove(trait_name);
                 });
             }
@@ -657,7 +652,7 @@ impl ProcessRecords {
 
     /// The frame keys of the keyed rows `session` dropped since its client was last told.
     pub(super) fn take_removed_rows(&self, session: &SessionKey) -> Vec<String> {
-        self.write_existing(KeyRef::of(session), |record| std::mem::take(&mut record.removed_rows)).unwrap_or_default()
+        self.write_existing(ProcessRef::of(session), |record| std::mem::take(&mut record.removed_rows)).unwrap_or_default()
     }
 
     /// Drops the record of `session`, with every table it holds, and answers it.
@@ -680,20 +675,20 @@ impl ProcessRecords {
     }
 
     pub(super) fn drop_session(&self, session: &SessionKey) -> Option<ProcessState> {
-        self.drop_process(KeyRef::of(session))
+        self.drop_process(ProcessRef::of(session))
     }
 
     /// Link guest `handle` to the process `owner`.
-    pub(super) fn link_guest(&self, owner: &ProcessKey, handle: &str) {
+    pub(super) fn link_guest(&self, owner: &ProcessId, handle: &str) {
         self.write_key(owner, |record| record.links.guests.push(handle.to_string()));
     }
 
-    pub(super) fn unlink_guest(&self, owner: &ProcessKey, handle: &str) {
-        self.write_existing(owner.key_ref(), |record| record.links.guests.retain(|linked| linked != handle));
+    pub(super) fn unlink_guest(&self, owner: &ProcessId, handle: &str) {
+        self.write_existing(owner.borrowed(), |record| record.links.guests.retain(|linked| linked != handle));
     }
 
     /// The guests `owner` is linked to, taken out of its record.
-    pub(super) fn take_guest_links(&self, owner: KeyRef<'_>) -> Vec<String> {
+    pub(super) fn take_guest_links(&self, owner: ProcessRef<'_>) -> Vec<String> {
         self.write_existing(owner, |record| std::mem::take(&mut record.links.guests)).unwrap_or_default()
     }
 
@@ -704,8 +699,8 @@ impl ProcessRecords {
     }
 
     /// The exit of the process `key` names: its record goes with every table it holds, and is answered.
-    pub(super) fn drop_process(&self, key: KeyRef<'_>) -> Option<ProcessState> {
-        let slot = self.records.write().remove(by(&key))?;
+    pub(super) fn drop_process(&self, key: ProcessRef<'_>) -> Option<ProcessState> {
+        let slot = self.records.write().remove(&key)?;
         let mut record = slot.write();
         let taken = std::mem::take(&mut *record);
         record.gone = true;
@@ -715,35 +710,35 @@ impl ProcessRecords {
     }
 
     /// Whether the process `key` names has a record.
-    pub(super) fn holds(&self, key: KeyRef<'_>) -> bool {
-        self.records.read().contains_key(by(&key))
+    pub(super) fn holds(&self, key: ProcessRef<'_>) -> bool {
+        self.records.read().contains_key(&key)
     }
 
     /// `trait_name`'s instance `row` as the process `process` names holds it, copied; `None` when it holds none.
-    pub(super) fn state_in(&self, process: KeyRef<'_>, trait_name: &str, row: &str) -> Option<TraitState> {
+    pub(super) fn state_in(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) -> Option<TraitState> {
         self.read_at(process, |record| record.states.get_state(trait_name, Some(row)).cloned()).flatten()
     }
 
     /// Whether the process `process` names holds `trait_name`'s instance `row`.
-    pub(super) fn holds_state(&self, process: KeyRef<'_>, trait_name: &str, row: &str) -> bool {
+    pub(super) fn holds_state(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) -> bool {
         self.read_at(process, |record| record.states.get_state(trait_name, Some(row)).is_some()).unwrap_or(false)
     }
 
     /// Whether a record other than the one `except` names holds `trait_name`'s instance `row`: another session's, the
     /// program's or a keyed row's.
-    pub(super) fn row_held_by_another_record(&self, trait_name: &str, row: &str, except: Option<KeyRef<'_>>) -> bool {
+    pub(super) fn row_held_by_another_record(&self, trait_name: &str, row: &str, except: Option<ProcessRef<'_>>) -> bool {
         let mut held = false;
         self.each(|process, record| {
-            held = held || (Some(process.key_ref()) != except && record.states.get_state(trait_name, Some(row)).is_some());
+            held = held || (Some(process.borrowed()) != except && record.states.get_state(trait_name, Some(row)).is_some());
         });
         held
     }
 
     /// Removes `trait_name`'s instance `row` from the process `process` names; a keyed row's record goes when that
     /// leaves it holding nothing.
-    pub(super) fn remove_state(&self, process: KeyRef<'_>, trait_name: &str, row: &str) {
+    pub(super) fn remove_state(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) {
         self.write_existing(process, |record| record.states.remove_trait_instance(trait_name, Some(row)));
-        if matches!(process, KeyRef::Row(..)) {
+        if matches!(process, ProcessRef::Row(..)) {
             self.remove_if(process, ProcessState::is_idle);
         }
     }
@@ -761,12 +756,12 @@ impl ProcessRecords {
             }
             SessionKey::Program => {
                 for process in self.holders(|facts| &facts.instances) {
-                    if matches!(process, ProcessKey::Session(_)) {
+                    if matches!(process, ProcessId::Session(_)) {
                         continue;
                     }
                     #[cfg(test)]
                     self.visit_fact_holder();
-                    self.read_at(process.key_ref(), |record| take(record));
+                    self.read_at(process.borrowed(), |record| take(record));
                 }
             }
         }
@@ -788,21 +783,21 @@ impl ProcessRecords {
         };
         match session {
             SessionKey::Viewer(_) => {
-                self.write_existing(KeyRef::of(session), clear);
+                self.write_existing(ProcessRef::of(session), clear);
             }
             SessionKey::Program => {
                 for process in self.holders(|facts| &facts.instances) {
-                    if matches!(process, ProcessKey::Session(_)) {
+                    if matches!(process, ProcessId::Session(_)) {
                         continue;
                     }
                     #[cfg(test)]
                     self.visit_fact_holder();
-                    let emptied = self.write_existing(process.key_ref(), |record| {
+                    let emptied = self.write_existing(process.borrowed(), |record| {
                         clear(record);
-                        matches!(process, ProcessKey::Row(..)) && record.is_idle()
+                        matches!(process, ProcessId::Row(..)) && record.is_idle()
                     });
                     if emptied == Some(true) {
-                        self.remove_if(process.key_ref(), ProcessState::is_idle);
+                        self.remove_if(process.borrowed(), ProcessState::is_idle);
                     }
                 }
             }
@@ -839,7 +834,7 @@ impl Announcing {
 impl Drop for Announcing {
     fn drop(&mut self) {
         if let Some(session) = &self.session {
-            self.records.write_existing(KeyRef::of(session), |record| record.mount.announcing = record.mount.announcing.saturating_sub(1));
+            self.records.write_existing(ProcessRef::of(session), |record| record.mount.announcing = record.mount.announcing.saturating_sub(1));
         }
     }
 }
@@ -911,13 +906,13 @@ impl ProcessRecords {
     }
 
     pub(super) fn forget_postponed(&self, session: &SessionKey, instance: &(String, String)) {
-        let ended = self.write_existing(KeyRef::of(session), |record| record.postponed.remove(instance));
+        let ended = self.write_existing(ProcessRef::of(session), |record| record.postponed.remove(instance));
         drop(ended);
     }
 
     /// Forgets the rows `session` armed for `traits` and the instants they fired at.
     pub(super) fn forget_deadlines_of(&self, session: &SessionKey, traits: &[String]) {
-        self.write_existing(KeyRef::of(session), |record| {
+        self.write_existing(ProcessRef::of(session), |record| {
             for ((trait_name, _), armed) in record.deadlines.rows.iter_mut() {
                 if traits.contains(trait_name) {
                     armed.clear();
@@ -946,7 +941,7 @@ impl ProcessRecords {
             match due {
                 Some(due) => {
                     deadlines.rows.entry(slot.clone()).or_default().insert(row.clone(), due);
-                    self.armed_by.write().entry(slot).or_default().insert(ProcessKey::from(session));
+                    self.armed_by.write().entry(slot).or_default().insert(ProcessId::from(session));
                 }
                 None => {
                     if let Some(armed) = deadlines.rows.get_mut(&slot) {
@@ -958,16 +953,16 @@ impl ProcessRecords {
         match due {
             Some(_) => self.write(session, arm),
             None => {
-                self.write_existing(KeyRef::of(session), arm);
+                self.write_existing(ProcessRef::of(session), arm);
             }
         }
     }
 
     /// Every armed row of every process, copied out: its process, tick, row and due instant.
-    pub(super) fn armed_table(&self) -> Vec<(ProcessKey, TickKey, super::deadlines::DeadlineRow, f64)> {
+    pub(super) fn armed_table(&self) -> Vec<(ProcessId, TickKey, super::deadlines::DeadlineRow, f64)> {
         let mut table = Vec::new();
         for (key, session) in self.armed_index() {
-            let rows = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).map(|armed| armed.iter().map(|(row, at)| (row.clone(), *at)).collect::<Vec<_>>())).flatten();
+            let rows = self.read_at(session.borrowed(), |record| record.deadlines.rows.get(&key).map(|armed| armed.iter().map(|(row, at)| (row.clone(), *at)).collect::<Vec<_>>())).flatten();
             for (row, at) in rows.into_iter().flatten() {
                 table.push((session.clone(), key.clone(), row, at));
             }
@@ -978,7 +973,7 @@ impl ProcessRecords {
     /// Records whom `row` of `trait_name` is armed for: the viewer `asker` the step that armed it worked for while any of
     /// its deadline ticks is still armed, and no one otherwise.
     pub(super) fn deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: (String, String), asker: Option<Arc<str>>) {
-        self.write_existing(KeyRef::of(session), |record| {
+        self.write_existing(ProcessRef::of(session), |record| {
             let deadlines = &mut record.deadlines;
             let held = super::deadlines::DeadlineRow::from(row.clone());
             let armed = deadlines.rows.iter().any(|((owner, _), rows)| owner == trait_name && rows.contains_key(&held));
@@ -997,15 +992,15 @@ impl ProcessRecords {
     /// Takes whom a fired `row` of `trait_name` was armed for ([`Self::deadline_armed_for`]).
     pub(super) fn take_deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: &(String, String)) -> Option<Arc<str>> {
         let key = (trait_name.to_string(), row.clone());
-        self.write_existing(KeyRef::of(session), |record| record.deadlines.armed_for.remove(&key)).flatten()
+        self.write_existing(ProcessRef::of(session), |record| record.deadlines.armed_for.remove(&key)).flatten()
     }
 
     /// Takes the rows of `tick` due by `now` off every process's table, each recorded as fired at its instant.
-    pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, now: f64) -> Vec<(ProcessKey, super::deadlines::DeadlineRow)> {
+    pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, now: f64) -> Vec<(ProcessId, super::deadlines::DeadlineRow)> {
         let key: TickKey = (trait_name.into(), tick.into());
         let mut taken = Vec::new();
         for session in self.armed_on(&key) {
-            self.write_existing(session.key_ref(), |record| {
+            self.write_existing(session.borrowed(), |record| {
                 #[cfg(test)]
                 self.deadline_visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let deadlines = &mut record.deadlines;
@@ -1038,7 +1033,7 @@ impl ProcessRecords {
             if ticks.contains(&key) {
                 continue;
             }
-            let due = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).is_some_and(|armed| armed.values().any(|at| *at <= now)));
+            let due = self.read_at(session.borrowed(), |record| record.deadlines.rows.get(&key).is_some_and(|armed| armed.values().any(|at| *at <= now)));
             if due == Some(true) {
                 ticks.insert(key);
             }
@@ -1050,7 +1045,7 @@ impl ProcessRecords {
     pub(super) fn next_deadlines(&self) -> std::collections::BTreeMap<TickKey, f64> {
         let mut next: std::collections::BTreeMap<TickKey, f64> = std::collections::BTreeMap::new();
         for (key, session) in self.armed_index() {
-            let soonest = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).and_then(|armed| armed.values().copied().reduce(f64::min))).flatten();
+            let soonest = self.read_at(session.borrowed(), |record| record.deadlines.rows.get(&key).and_then(|armed| armed.values().copied().reduce(f64::min))).flatten();
             let Some(soonest) = soonest else { continue };
             let at = next.entry(key).or_insert(soonest);
             *at = at.min(soonest);
@@ -1059,19 +1054,19 @@ impl ProcessRecords {
     }
 
     /// The processes that may hold a row armed on `key`, copied out of the index.
-    fn armed_on(&self, key: &TickKey) -> Vec<ProcessKey> {
+    fn armed_on(&self, key: &TickKey) -> Vec<ProcessId> {
         self.armed_by.read().get(key).map(|set| set.iter().cloned().collect()).unwrap_or_default()
     }
 
     /// Every `(tick, process)` pair of the index, copied out.
-    fn armed_index(&self) -> Vec<(TickKey, ProcessKey)> {
+    fn armed_index(&self) -> Vec<(TickKey, ProcessId)> {
         self.armed_by.read().iter().flat_map(|(key, set)| set.iter().map(move |process| (key.clone(), process.clone()))).collect()
     }
 
     /// The process `key` names leaves the deadline index (its record is going).
-    fn unindex_deadlines(&self, key: &KeyRef<'_>) {
+    fn unindex_deadlines(&self, key: &ProcessRef<'_>) {
         for set in self.armed_by.write().values_mut() {
-            set.remove(by(key));
+            set.remove(key);
         }
     }
 
@@ -1084,7 +1079,7 @@ impl ProcessRecords {
     }
 
     /// Forgets the armed instants and the fired ones of `trait_name`'s `row` held by the process `process` names.
-    pub(super) fn forget_row_deadlines(&self, process: KeyRef<'_>, trait_name: &str, row: &str) {
+    pub(super) fn forget_row_deadlines(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) {
         self.write_existing(process, |record| {
             let deadlines = &mut record.deadlines;
             for ((owner, _), armed) in deadlines.rows.iter_mut() {
@@ -1100,7 +1095,7 @@ impl ProcessRecords {
 impl ProcessRecords {
     /// A store ask's frame opens, holding the instance of its driver `driver` under `key`.
     pub(super) fn open_frame(&self, key: &str, driver: &str) {
-        self.write_key(&ProcessKey::frame(key), |record| {
+        self.write_key(&ProcessId::store_call(key), |record| {
             record.frame.open = true;
             if !record.frame.held.iter().any(|held| held == driver) {
                 record.frame.held.push(driver.to_string());
@@ -1110,7 +1105,7 @@ impl ProcessRecords {
 
     /// An instance of `trait_name` is created under `key`: when `key` is an open frame, its record holds it.
     pub(super) fn hold_in_frame(&self, key: &str, trait_name: &str) {
-        self.write_existing(KeyRef::Frame(key), |record| {
+        self.write_existing(ProcessRef::StoreCall(key), |record| {
             if record.frame.open && !record.frame.held.iter().any(|held| held == trait_name) {
                 record.frame.held.push(trait_name.to_string());
             }
@@ -1119,20 +1114,20 @@ impl ProcessRecords {
 
     /// Whether `key` names the frame of a store ask a driver is answering now.
     pub(super) fn frame_open(&self, key: &str) -> bool {
-        self.read_at(KeyRef::Frame(key), |record| record.frame.open).unwrap_or(false)
+        self.read_at(ProcessRef::StoreCall(key), |record| record.frame.open).unwrap_or(false)
     }
 
     /// Whether `key` names a frame whose ask ended but whose instances still wait on the host.
     pub(super) fn frame_retired(&self, key: &str) -> bool {
-        self.read_at(KeyRef::Frame(key), |record| !record.frame.open).unwrap_or(false)
+        self.read_at(ProcessRef::StoreCall(key), |record| !record.frame.open).unwrap_or(false)
     }
 
     /// The open frames and the retired ones.
     pub(super) fn frame_counts(&self) -> (usize, usize) {
         let mut counts = (0, 0);
         self.each(|process, record| match process {
-            ProcessKey::Frame(_) if record.frame.open => counts.0 += 1,
-            ProcessKey::Frame(_) => counts.1 += 1,
+            ProcessId::StoreCall(_) if record.frame.open => counts.0 += 1,
+            ProcessId::StoreCall(_) => counts.1 += 1,
             _ => {}
         });
         counts
@@ -1140,7 +1135,7 @@ impl ProcessRecords {
 
     /// The ask of frame `key` ended: it is no longer the frame a driver answers. Answers the traits it holds.
     pub(super) fn close_frame(&self, key: &str) -> Vec<String> {
-        self.write_existing(KeyRef::Frame(key), |record| {
+        self.write_existing(ProcessRef::StoreCall(key), |record| {
             record.frame.open = false;
             record.frame.held.clone()
         })
@@ -1150,30 +1145,30 @@ impl ProcessRecords {
     /// `trait_name`'s instance under frame `key` is gone: the frame holds it no more, and its record goes when that was
     /// its last and no deferred ask remains.
     pub(super) fn release_from_frame(&self, key: &str, trait_name: &str) {
-        self.write_existing(KeyRef::Frame(key), |record| record.frame.held.retain(|held| held != trait_name));
+        self.write_existing(ProcessRef::StoreCall(key), |record| record.frame.held.retain(|held| held != trait_name));
         self.settle_frame(key);
     }
 
     /// Whether frame `key` holds `trait_name`'s instance.
     pub(super) fn frame_holds(&self, key: &str, trait_name: &str) -> bool {
-        self.read_at(KeyRef::Frame(key), |record| record.frame.held.iter().any(|held| held == trait_name)).unwrap_or(false)
+        self.read_at(ProcessRef::StoreCall(key), |record| record.frame.held.iter().any(|held| held == trait_name)).unwrap_or(false)
     }
 
     /// The record of frame `key` goes once its ask ended and it holds no instance and no deferred ask.
     pub(super) fn settle_frame(&self, key: &str) {
-        self.remove_if(KeyRef::Frame(key), |record| !record.frame.open && record.frame.held.is_empty() && record.deferred_asks.is_empty() && record.states.instances().next().is_none());
+        self.remove_if(ProcessRef::StoreCall(key), |record| !record.frame.open && record.frame.held.is_empty() && record.deferred_asks.is_empty() && record.states.instances().next().is_none());
     }
 
     /// Ends `trait_name`'s `row` in the process `process` names: its deferred asks and postponed deliveries go, and the
     /// record goes when that leaves it holding nothing.
-    pub(super) fn exit_row(&self, process: KeyRef<'_>, trait_name: &str, row: &str) {
+    pub(super) fn exit_row(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) {
         let slot = (trait_name.to_string(), row.to_string());
         let ended = self.write_existing(process, |record| {
             record.deferred_asks.remove(&slot);
             let postponed = record.postponed.remove(&slot);
             (record.is_idle(), postponed)
         });
-        if ended.is_some_and(|(idle, _)| idle) && matches!(process, KeyRef::Row(..)) {
+        if ended.is_some_and(|(idle, _)| idle) && matches!(process, ProcessRef::Row(..)) {
             self.remove_if(process, ProcessState::is_idle);
         }
     }
@@ -1181,7 +1176,7 @@ impl ProcessRecords {
     /// Ends the deferred ask a host key names, in whichever process holds it: the session the key carries, the store
     /// frame at `row`, or `row_owner`'s keyed row. Answers whether one ended.
     pub(super) fn end_ask_of_host_key(&self, session: &SessionKey, trait_name: &str, row: &str, row_owner: &str, key: &str) -> bool {
-        [KeyRef::of(session), KeyRef::Frame(row), KeyRef::Row(row_owner, row)].into_iter().any(|process| self.end_deferred_ask(process, trait_name, row, key).is_some_and(|(removed, _)| removed))
+        [ProcessRef::of(session), ProcessRef::StoreCall(row), ProcessRef::Row(row_owner, row)].into_iter().any(|process| self.end_deferred_ask(process, trait_name, row, key).is_some_and(|(removed, _)| removed))
     }
 }
 
@@ -1207,7 +1202,7 @@ impl ProcessState {
 }
 
 impl ProcessRecords {
-    pub(super) fn has_deferred(&self, process: KeyRef<'_>, trait_name: &str, row: &str) -> bool {
+    pub(super) fn has_deferred(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) -> bool {
         self.read_at(process, |record| record.deferred_asks.get(&(trait_name.to_string(), row.to_string())).is_some_and(|asks| !asks.is_empty())).unwrap_or(false)
     }
 
@@ -1217,14 +1212,14 @@ impl ProcessRecords {
 
     /// Removes the deferred asks of `trait_name`'s `row`; answers whether it held any.
     pub(super) fn take_deferred(&self, session: &SessionKey, trait_name: &str, row: &str) -> bool {
-        self.write_existing(KeyRef::of(session), |record| {
+        self.write_existing(ProcessRef::of(session), |record| {
             record.deferred_asks.remove(&(trait_name.to_string(), row.to_string())).is_some_and(|list| !list.is_empty())
         })
         .unwrap_or(false)
     }
 
     /// Records `ask` for `trait_name`'s `row` unless one with its key and routes is there already.
-    pub(super) fn note_deferred(&self, process: &ProcessKey, trait_name: String, row: String, ask: impl FnOnce() -> super::keyed_rows::DeferredAsk, key: &str, routes: &[String]) {
+    pub(super) fn note_deferred(&self, process: &ProcessId, trait_name: String, row: String, ask: impl FnOnce() -> super::keyed_rows::DeferredAsk, key: &str, routes: &[String]) {
         self.write_key(process, |record| {
             let list = record.deferred_asks.entry((trait_name, row)).or_default();
             if !list.iter().any(|held| held.key == key && held.routes == routes) {
@@ -1243,12 +1238,12 @@ impl ProcessRecords {
     }
 
     /// Ends every deferred ask whose key is in `keys`; answers the `(process, trait, row)` of each row left with none.
-    pub(super) fn end_deferred_of_keys(&self, keys: &[&str]) -> Vec<(ProcessKey, String, String)> {
+    pub(super) fn end_deferred_of_keys(&self, keys: &[&str]) -> Vec<(ProcessId, String, String)> {
         let mut emptied = Vec::new();
         for process in self.holders(|facts| &facts.asks) {
             #[cfg(test)]
             self.visit_fact_holder();
-            self.write_existing(process.key_ref(), |record| {
+            self.write_existing(process.borrowed(), |record| {
                 for ((trait_name, row), list) in record.deferred_asks.iter_mut() {
                     let before = list.len();
                     list.retain(|ask| !keys.contains(&ask.key.as_str()));
@@ -1264,7 +1259,7 @@ impl ProcessRecords {
 
     /// Ends the ask `key` of `trait_name`'s `row`; answers whether it held one and whether that left the row with none,
     /// `None` when the row held none at all.
-    pub(super) fn end_deferred_ask(&self, process: KeyRef<'_>, trait_name: &str, row: &str, key: &str) -> Option<(bool, bool)> {
+    pub(super) fn end_deferred_ask(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, key: &str) -> Option<(bool, bool)> {
         self.write_existing(process, |record| {
             let asks = &mut record.deferred_asks;
             let slot = (trait_name.to_string(), row.to_string());
@@ -1283,7 +1278,7 @@ impl ProcessRecords {
 
     /// Ends the asks of `trait_name`'s `row` that `event` answers under the payload key `answer`; answers whether that
     /// left the row with none, `None` when it held none.
-    pub(super) fn settle_deferred(&self, process: KeyRef<'_>, trait_name: &str, row: &str, event: &str, answer: Option<&str>) -> Option<bool> {
+    pub(super) fn settle_deferred(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, event: &str, answer: Option<&str>) -> Option<bool> {
         if !self.read_at(process, |record| !record.deferred_asks.is_empty()).unwrap_or(false) {
             return None;
         }
@@ -1375,16 +1370,16 @@ impl Renders {
         if content.is_some_and(|content| !content.is_null()) {
             self.records.write(viewer, |record| record.renders.host_painted(trait_name, slot, content));
         } else {
-            self.records.write_existing(KeyRef::of(viewer), |record| record.renders.host_painted(trait_name, slot, content));
+            self.records.write_existing(ProcessRef::of(viewer), |record| record.renders.host_painted(trait_name, slot, content));
         }
     }
 
     pub(super) fn forget_traits<'a>(&self, viewer: &SessionKey, traits: impl IntoIterator<Item = &'a str>) {
-        self.records.write_existing(KeyRef::of(viewer), |record| record.renders.forget_traits(traits));
+        self.records.write_existing(ProcessRef::of(viewer), |record| record.renders.forget_traits(traits));
     }
 
     pub(super) fn clear(&self, viewer: &SessionKey) {
-        self.records.write_existing(KeyRef::of(viewer), |record| record.renders = crate::render_store::ProcessRenders::default());
+        self.records.write_existing(ProcessRef::of(viewer), |record| record.renders = crate::render_store::ProcessRenders::default());
     }
 
     /// A kernel write to each of `entity_types`, in every process that holds a render.
@@ -1396,12 +1391,12 @@ impl Renders {
             }
         });
         for key in holders {
-            self.records.write_existing(key.key_ref(), |record| record.renders.mark_rows_changed(entity_types));
+            self.records.write_existing(key.borrowed(), |record| record.renders.mark_rows_changed(entity_types));
         }
     }
 
     pub(super) fn take_rows_written(&self, process: &SessionKey, mine: impl Fn(&str) -> Option<String>) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
-        self.records.write_existing(KeyRef::of(process), |record| record.renders.take_rows_written(mine)).unwrap_or_default()
+        self.records.write_existing(ProcessRef::of(process), |record| record.renders.take_rows_written(mine)).unwrap_or_default()
     }
 
     /// The repaints of `process`'s renders. They run with its instances taken out of the record, so the readers they
@@ -1419,7 +1414,7 @@ impl Renders {
         rebind_user: impl Fn(&str, &BindingContext, &Value) -> BindingContext,
         rebind_locale: impl Fn(&BindingContext, &Value) -> BindingContext,
     ) -> Vec<crate::render_store::Stale> {
-        let Some(mut lent) = self.records.write_existing(KeyRef::of(process), |record| record.renders.lend()) else {
+        let Some(mut lent) = self.records.write_existing(ProcessRef::of(process), |record| record.renders.lend()) else {
             return Vec::new();
         };
         let out = lent.stale(&self.shared, crate::render_store::StaleReads { meter, islands, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale });
@@ -1996,12 +1991,12 @@ mod session_end_tests {
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
         let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
         guest.opener_session = Some(opener.to_string());
-        guest.owner = ProcessKey::from(&SessionKey::viewer(opener).unwrap());
+        guest.owner = ProcessId::from(&SessionKey::viewer(opener).unwrap());
         kernel.session_lives.link_guest(&guest.owner, handle);
         kernel.guests.write().insert(handle.to_string(), guest);
     }
 
-    fn open_owned_guest(kernel: &RuntimeKernel, owner: ProcessKey, handle: &str) {
+    fn open_owned_guest(kernel: &RuntimeKernel, owner: ProcessId, handle: &str) {
         let source = Arc::new(InMemoryEntityCache::new());
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source.clone() as Arc<dyn EntitySource>, Default::default());
         let mut guest = crate::kernel::GuestSession::fresh(guest_kernel, source, None);
@@ -2014,8 +2009,8 @@ mod session_end_tests {
     #[test]
     fn a_guest_a_keyed_row_opened_ends_with_the_row() {
         let kernel = kernel();
-        open_owned_guest(&kernel, ProcessKey::Row("T".into(), "r1".into()), "guest-1");
-        kernel.session_lives.close_guests_of(KeyRef::Row("T", "r1"));
+        open_owned_guest(&kernel, ProcessId::row("T", "r1"), "guest-1");
+        kernel.session_lives.close_guests_of(ProcessRef::Row("T", "r1"));
         assert!(kernel.guests.read().get("guest-1").is_none());
         assert_eq!(kernel.session_lives.guest_link_count(), 0);
     }
@@ -2024,7 +2019,7 @@ mod session_end_tests {
     #[test]
     fn a_program_process_guest_stays_until_program_close() {
         let kernel = kernel();
-        open_owned_guest(&kernel, ProcessKey::Program, "guest-1");
+        open_owned_guest(&kernel, ProcessId::Program, "guest-1");
         open_named_guest_for(&kernel, "ana", "guest-2");
         kernel.session_lives.end("ana", true);
         assert!(kernel.guests.read().get("guest-1").is_some());
@@ -2121,7 +2116,7 @@ mod record_lock_tests {
         let holder = {
             let records = records.clone();
             std::thread::spawn(move || {
-                records.write_key(&ProcessKey::row("Owner", "a"), |record| {
+                records.write_key(&ProcessId::row("Owner", "a"), |record| {
                     record.removed_rows.push("a".to_string());
                     held_a.send(()).expect("the test waits for it");
                     a_released.recv().expect("the test releases it");
@@ -2133,7 +2128,7 @@ mod record_lock_tests {
         let writer = {
             let records = records.clone();
             std::thread::spawn(move || {
-                records.write_key(&ProcessKey::row("Owner", "b"), |record| record.removed_rows.push("b".to_string()));
+                records.write_key(&ProcessId::row("Owner", "b"), |record| record.removed_rows.push("b".to_string()));
                 wrote_b.send(()).expect("the test waits for it");
             })
         };
@@ -2147,11 +2142,11 @@ mod record_lock_tests {
     #[test]
     fn a_dropped_record_answers_what_it_held_and_a_later_write_makes_a_new_one() {
         let records = ProcessRecords::default();
-        let key = ProcessKey::row("Owner", "a");
+        let key = ProcessId::row("Owner", "a");
         records.write_key(&key, |record| record.removed_rows.push("a".to_string()));
-        let dropped = records.drop_process(key.key_ref()).expect("the record existed");
+        let dropped = records.drop_process(key.borrowed()).expect("the record existed");
         assert_eq!(dropped.removed_rows, vec!["a".to_string()]);
-        assert!(!records.holds(key.key_ref()));
+        assert!(!records.holds(key.borrowed()));
         records.write_key(&key, |record| assert!(record.removed_rows.is_empty()));
     }
 }
@@ -2216,8 +2211,8 @@ mod whole_table_read_tests {
     #[test]
     fn a_cancel_of_keys_does_not_wait_for_a_record_that_holds_no_ask() {
         let records = Arc::new(ProcessRecords::default());
-        records.write_key(&ProcessKey::row("Owner", "idle"), |record| record.removed_rows.push("idle".to_string()));
-        records.write_key(&ProcessKey::row("Owner", "busy"), |record| {
+        records.write_key(&ProcessId::row("Owner", "idle"), |record| record.removed_rows.push("idle".to_string()));
+        records.write_key(&ProcessId::row("Owner", "busy"), |record| {
             record.deferred_asks.insert(("T".to_string(), "busy".to_string()), vec![ask("k1")]);
         });
         let (held, holds) = mpsc::channel();
@@ -2225,7 +2220,7 @@ mod whole_table_read_tests {
         let reader = {
             let records = records.clone();
             std::thread::spawn(move || {
-                records.read_at(KeyRef::Row("Owner", "idle"), |_| {
+                records.read_at(ProcessRef::Row("Owner", "idle"), |_| {
                     held.send(()).expect("the test waits for it");
                     released.recv().expect("the test releases it");
                 });
@@ -2242,7 +2237,7 @@ mod whole_table_read_tests {
         reader.join().expect("the reader ends");
         canceller.join().expect("the canceller ends");
         let emptied = emptied.expect("a cancel waited for a record that holds no ask");
-        assert_eq!(emptied, vec![(ProcessKey::row("Owner", "busy"), "T".to_string(), "busy".to_string())], "control: the record that held the ask loses it");
+        assert_eq!(emptied, vec![(ProcessId::row("Owner", "busy"), "T".to_string(), "busy".to_string())], "control: the record that held the ask loses it");
     }
 }
 
@@ -2263,7 +2258,7 @@ mod fact_index_tests {
     fn crowd(records: &ProcessRecords) {
         for i in 0..50 {
             records.write(&SessionKey::viewer(&format!("idle{i}")).expect("an ordinary viewer id"), |_| ());
-            records.write_key(&ProcessKey::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
+            records.write_key(&ProcessId::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
         }
     }
 
@@ -2271,7 +2266,7 @@ mod fact_index_tests {
     fn a_cancel_of_keys_locks_only_the_records_that_hold_an_ask() {
         let records = ProcessRecords::default();
         crowd(&records);
-        records.write_key(&ProcessKey::row("Owner", "busy"), |record| {
+        records.write_key(&ProcessId::row("Owner", "busy"), |record| {
             record.deferred_asks.insert(("T".to_string(), "busy".to_string()), vec![ask("k1")]);
         });
         records.fact_visits.store(0, SeqCst);
@@ -2305,7 +2300,7 @@ mod fact_index_tests {
 
     fn hold_in_row(kernel: &RuntimeKernel, trait_name: &str, row: &str) {
         let trait_def = kernel.program().trait_definitions[trait_name].clone();
-        kernel.records.write_key(&ProcessKey::row("Owner", row), |record| {
+        kernel.records.write_key(&ProcessId::row("Owner", row), |record| {
             record.states.get_or_create_state(&trait_def, Some(row), 0).expect("the instance is made");
         });
     }
@@ -2317,7 +2312,7 @@ mod fact_index_tests {
             kernel.host_turn(Some(&format!("tab-{i}"))).create_instance("View", RUNTIME_SINGLETON, 0).expect("the instance is made");
         }
         for i in 0..50 {
-            kernel.records.write_key(&ProcessKey::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
+            kernel.records.write_key(&ProcessId::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
         }
         hold_in_row(&kernel, "View", "v1");
         hold_in_row(&kernel, "View", "v2");
@@ -2354,11 +2349,11 @@ mod fact_index_tests {
     #[test]
     fn a_dropped_record_leaves_the_fact_index() {
         let records = ProcessRecords::default();
-        let key = ProcessKey::row("Owner", "a");
+        let key = ProcessId::row("Owner", "a");
         records.write_key(&key, |record| {
             record.deferred_asks.insert(("T".to_string(), "a".to_string()), vec![ask("k1")]);
         });
-        records.drop_process(key.key_ref());
+        records.drop_process(key.borrowed());
         assert!(records.holders(|facts| &facts.asks).is_empty());
     }
 }

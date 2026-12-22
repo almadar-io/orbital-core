@@ -86,12 +86,13 @@ impl RuntimeKernel {
     }
 
     /// What names the process of a keyed row of `trait_name`: its entity when that is `[shared]`, else the trait.
-    pub(super) fn row_owner(&self, trait_name: &str) -> String {
-        let entity = self.entity_type_of(trait_name);
-        if self.entity_is_shared(&entity) {
-            entity
+    pub(super) fn row_owner(&self, trait_name: &str) -> std::sync::Arc<str> {
+        let program = self.program();
+        let entity = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
+        if self.entity_is_shared(entity) {
+            entity.into()
         } else {
-            trait_name.to_string()
+            trait_name.into()
         }
     }
 
@@ -395,7 +396,7 @@ impl crate::kernel::Turn<'_> {
     /// one still waiting on deferred I/O goes when that settles, and the record with the last of them.
     pub(super) fn exit_store_call(&self, key: &str) {
         for trait_name in self.kernel().records.close_frame(key) {
-            if self.kernel().records.has_deferred(KeyRef::Frame(key), &trait_name, key) {
+            if self.kernel().records.has_deferred(ProcessRef::StoreCall(key), &trait_name, key) {
                 continue;
             }
             self.drop_held_frame_instance(key, &trait_name);
@@ -420,21 +421,21 @@ impl crate::kernel::Turn<'_> {
     /// The process whose record holds the deferred asks of `trait_name`'s `row`: the store call at `row`, else for a
     /// keyed row of the program the keyed row, else the thread's session. A keyed row of a `[shared]` entity is the
     /// entity's row, so every trait bound to the entity is one process there.
-    pub(super) fn row_process(&self, trait_name: &str, row: &str) -> Option<ProcessKey> {
+    pub(super) fn row_process(&self, trait_name: &str, row: &str) -> Option<ProcessId> {
         self.with_row_process(trait_name, row, |process| process.owned()).flatten()
     }
 
     /// [`Self::row_process`], read by a borrowed key: a lookup that finds nothing to do allocates no key.
-    pub(super) fn with_row_process<R>(&self, trait_name: &str, row: &str, read: impl FnOnce(KeyRef<'_>) -> R) -> Option<R> {
-        if self.kernel().records.holds(KeyRef::Frame(row)) {
-            return Some(read(KeyRef::Frame(row)));
+    pub(super) fn with_row_process<R>(&self, trait_name: &str, row: &str, read: impl FnOnce(ProcessRef<'_>) -> R) -> Option<R> {
+        if self.kernel().records.holds(ProcessRef::StoreCall(row)) {
+            return Some(read(ProcessRef::StoreCall(row)));
         }
         let session = self.thread_session();
         if session.is_none() && self.kernel().is_keyed_row(trait_name, row) {
-            return Some(read(KeyRef::Row(&self.kernel().row_owner(trait_name), row)));
+            return Some(read(ProcessRef::Row(&self.kernel().row_owner(trait_name), row)));
         }
         let key = table_key(session.as_deref())?;
-        Some(read(KeyRef::of(&key)))
+        Some(read(ProcessRef::of(&key)))
     }
 
     fn has_deferred_asks(&self, trait_name: &str, row: &str) -> bool {
@@ -463,7 +464,7 @@ impl crate::kernel::Turn<'_> {
         if io.suspended() {
             return Err(Fault::Suspended);
         }
-        self.kernel().records.remove_state(KeyRef::Frame(key), trait_name, key);
+        self.kernel().records.remove_state(ProcessRef::StoreCall(key), trait_name, key);
         self.kernel().forget_row_frames(&SessionKey::Program, trait_name, &entity_type, key);
         #[cfg(feature = "wire-drivers")]
         self.kernel().tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
@@ -476,12 +477,12 @@ impl crate::kernel::Turn<'_> {
     fn forget_row_deadlines(&self, trait_name: &str, row: &str) {
         let session = self.thread_session();
         if let Some(here) = table_key(session.as_deref()) {
-            self.kernel().records.forget_row_deadlines(KeyRef::of(&here), trait_name, row);
+            self.kernel().records.forget_row_deadlines(ProcessRef::of(&here), trait_name, row);
         }
         if session.is_some() {
-            self.kernel().records.forget_row_deadlines(KeyRef::Program, trait_name, row);
+            self.kernel().records.forget_row_deadlines(ProcessRef::Program, trait_name, row);
         }
-        self.kernel().records.forget_row_deadlines(KeyRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
+        self.kernel().records.forget_row_deadlines(ProcessRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
     }
 
     /// Drop the row of `trait_name` named `row`: its state, frame and entity row. The entity row stays while another
@@ -490,7 +491,7 @@ impl crate::kernel::Turn<'_> {
         self.kernel().forget_postponed(self.thread_session().as_deref(), trait_name, row);
         let entity_type = self.kernel().entity_type_of(trait_name);
         let here = self.row_process(trait_name, row);
-        let held_elsewhere = self.kernel().records.row_held_by_another_record(trait_name, row, here.as_ref().map(|process| process.key_ref()));
+        let held_elsewhere = self.kernel().records.row_held_by_another_record(trait_name, row, here.as_ref().map(|process| process.borrowed()));
         // The host ask comes before any change to the kernel's own state: a drop that parks on it replays from the
         // state it started in and asks what it asked (EXEC-STEP-7).
         let io = self.step_io();
@@ -509,12 +510,12 @@ impl crate::kernel::Turn<'_> {
         if let Some(session) = self.session_key() {
             self.kernel().forget_row_frames(&session, trait_name, &entity_type, row);
         }
-        if let Some(process @ ProcessKey::Row(..)) = &here {
-            self.kernel().session_lives.close_guests_of(process.key_ref());
+        if let Some(process @ ProcessId::Row(..)) = &here {
+            self.kernel().session_lives.close_guests_of(process.borrowed());
         }
         if let Some(process) = &here {
-            self.kernel().records.remove_state(process.key_ref(), trait_name, row);
-            self.kernel().records.exit_row(process.key_ref(), trait_name, row);
+            self.kernel().records.remove_state(process.borrowed(), trait_name, row);
+            self.kernel().records.exit_row(process.borrowed(), trait_name, row);
         }
         self.forget_row_deadlines(trait_name, row);
         #[cfg(feature = "wire-drivers")]
@@ -522,7 +523,7 @@ impl crate::kernel::Turn<'_> {
         if self.thread_session().is_none() {
             self.kernel().forget_row_asker(trait_name, row);
         }
-        self.kernel().notify_proc_down(&super::process::ProcessId::Row(self.kernel().row_owner(trait_name), row.to_string()), "ended", None);
+        self.kernel().notify_proc_down(&super::process::ProcessId::Row(self.kernel().row_owner(trait_name), row.into()), "ended", None);
         deleted.map_err(KernelError::Internal)?;
         Ok(())
     }
@@ -593,21 +594,21 @@ impl crate::kernel::Turn<'_> {
     /// The row of `trait_name` named `row` lost its last deferred ask outside a step of its own.
     pub(super) fn end_asks_of_row_key(&self, trait_name: &str, row: &str, key: &str) {
         let Some(process) = self.row_process(trait_name, row) else { return };
-        if self.kernel().records.end_deferred_ask(process.key_ref(), trait_name, row, key).is_some_and(|(_, emptied)| emptied) {
+        if self.kernel().records.end_deferred_ask(process.borrowed(), trait_name, row, key).is_some_and(|(_, emptied)| emptied) {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
         }
     }
 
     /// Queue the quiet check of each row this thread's process holds: its session's, a keyed row of the program, or a
     /// store call's; a row of another process is checked by its own.
-    fn queue_quiet_checks(&self, slots: Vec<(ProcessKey, String, String)>) {
+    fn queue_quiet_checks(&self, slots: Vec<(ProcessId, String, String)>) {
         let Some(here) = self.session_key() else { return };
         let scratch = self.scratch();
         let mut checks = scratch.settled_rows.write();
         for (process, trait_name, row) in slots {
             let ours = match &process {
-                ProcessKey::Frame(_) => true,
-                ProcessKey::Row(..) => here == SessionKey::Program,
+                ProcessId::StoreCall(_) => true,
+                ProcessId::Row(..) => here == SessionKey::Program,
                 _ => process.session().is_some_and(|session| session == here),
             };
             if ours && !checks.iter().any(|(t, r)| *t == trait_name && *r == row) {
@@ -734,7 +735,7 @@ mod session_end_tests {
         let kernel = kernel();
         let row = format!("x{SESSION_SEPARATOR}ana");
         let turn = kernel.program_turn();
-        turn.queue_quiet_checks(vec![(ProcessKey::Program, "Keyed".to_string(), row.clone())]);
+        turn.queue_quiet_checks(vec![(ProcessId::Program, "Keyed".to_string(), row.clone())]);
         assert_eq!(*turn.scratch().settled_rows.read(), vec![("Keyed".to_string(), row)]);
     }
 
@@ -746,7 +747,7 @@ mod session_end_tests {
             let (kernel, barrier) = (Arc::clone(&kernel), Arc::clone(&barrier));
             std::thread::spawn(move || {
                 let turn = kernel.host_turn(Some(session));
-                turn.queue_quiet_checks(vec![(ProcessKey::from(&SessionKey::viewer(session).unwrap()), "Keyed".to_string(), session.to_string())]);
+                turn.queue_quiet_checks(vec![(ProcessId::from(&SessionKey::viewer(session).unwrap()), "Keyed".to_string(), session.to_string())]);
                 barrier.wait();
                 turn.take_settled_rows()
             })
@@ -760,7 +761,7 @@ mod session_end_tests {
     fn control_one_thread_takes_the_rows_it_settled_once() {
         let kernel = kernel();
         let turn = kernel.host_turn(Some("ana"));
-        turn.queue_quiet_checks(vec![(ProcessKey::from(&SessionKey::viewer("ana").unwrap()), "Keyed".to_string(), "ana".to_string())]);
+        turn.queue_quiet_checks(vec![(ProcessId::from(&SessionKey::viewer("ana").unwrap()), "Keyed".to_string(), "ana".to_string())]);
         assert_eq!(turn.take_settled_rows(), vec![("Keyed".to_string(), "ana".to_string())]);
         assert!(turn.take_settled_rows().is_empty(), "the rows were not taken");
     }
@@ -769,7 +770,7 @@ mod session_end_tests {
     fn control_a_session_rows_quiet_check_names_its_row() {
         let kernel = kernel();
         let turn = kernel.host_turn(Some("ana"));
-        turn.queue_quiet_checks(vec![(ProcessKey::from(&SessionKey::viewer("ana").unwrap()), "Keyed".to_string(), "x".to_string())]);
+        turn.queue_quiet_checks(vec![(ProcessId::from(&SessionKey::viewer("ana").unwrap()), "Keyed".to_string(), "x".to_string())]);
         assert_eq!(*turn.scratch().settled_rows.read(), vec![("Keyed".to_string(), "x".to_string())]);
     }
 
@@ -831,7 +832,7 @@ mod session_end_tests {
         let kernel = rows_kernel();
         assert!(kernel.is_keyed_row("A", "r1") && kernel.is_keyed_row("B", "r1"), "control: both traits are keyed");
         assert_eq!(kernel.program_turn().row_process("A", "r1"), kernel.program_turn().row_process("B", "r1"));
-        assert_eq!(kernel.program_turn().row_process("A", "r1"), Some(ProcessKey::row("Doc", "r1")));
+        assert_eq!(kernel.program_turn().row_process("A", "r1"), Some(ProcessId::row("Doc", "r1")));
     }
 
     #[test]
@@ -846,9 +847,9 @@ mod session_end_tests {
         let kernel = rows_kernel();
         let process = kernel.program_turn().row_process("C", "r1").expect("a process");
         kernel.records.touch_postponed(&process, ("C".to_string(), "r1".to_string()));
-        assert!(kernel.records.holds(process.key_ref()), "control: the row has a record");
+        assert!(kernel.records.holds(process.borrowed()), "control: the row has a record");
         let _ = kernel.program_turn().drop_keyed_row("C", "r1");
-        assert!(!kernel.records.holds(process.key_ref()), "the dropped row's record is still held");
+        assert!(!kernel.records.holds(process.borrowed()), "the dropped row's record is still held");
     }
 
     #[test]
@@ -857,7 +858,7 @@ mod session_end_tests {
         let other = kernel.program_turn().row_process("C", "r2").expect("a process");
         kernel.records.touch_postponed(&other, ("C".to_string(), "r2".to_string()));
         let _ = kernel.program_turn().drop_keyed_row("C", "r1");
-        assert!(kernel.records.holds(other.key_ref()));
+        assert!(kernel.records.holds(other.borrowed()));
     }
 
     fn made(turn: &crate::kernel::Turn<'_>, trait_name: &str, row: &str) {
@@ -870,7 +871,7 @@ mod session_end_tests {
         assert!(kernel.program_turn().keyed_row_gone("C", "r1"), "control: nothing holds it");
         made(&kernel.program_turn(), "C", "r1");
         assert!(!kernel.program_turn().keyed_row_gone("C", "r1"), "the keyed row's own record holds it");
-        assert_eq!(kernel.records.state_in(KeyRef::Row("C", "r1"), "C", "r1").map(|state| state.current_state), Some("idle".to_string()));
+        assert_eq!(kernel.records.state_in(ProcessRef::Row("C", "r1"), "C", "r1").map(|state| state.current_state), Some("idle".to_string()));
         {
             let turn = kernel.host_turn(Some("ana"));
             assert!(turn.keyed_row_gone("C", "r2"), "control: ana holds no r2");
@@ -886,11 +887,11 @@ mod session_end_tests {
         let kernel = rows_kernel();
         let (ana, ben) = (SessionKey::viewer("ana").unwrap(), SessionKey::viewer("ben").unwrap());
         for session in [&ana, &ben] {
-            instance_in(&kernel, &ProcessKey::from(session), "C", "r1");
+            instance_in(&kernel, &ProcessId::from(session), "C", "r1");
         }
-        assert!(kernel.records.row_held_by_another_record("C", "r1", Some(KeyRef::of(&ana))), "ben holds it beside ana");
-        kernel.records.remove_state(KeyRef::of(&ben), "C", "r1");
-        assert!(!kernel.records.row_held_by_another_record("C", "r1", Some(KeyRef::of(&ana))), "only ana's own record holds it");
+        assert!(kernel.records.row_held_by_another_record("C", "r1", Some(ProcessRef::of(&ana))), "ben holds it beside ana");
+        kernel.records.remove_state(ProcessRef::of(&ben), "C", "r1");
+        assert!(!kernel.records.row_held_by_another_record("C", "r1", Some(ProcessRef::of(&ana))), "only ana's own record holds it");
         assert!(kernel.records.row_held_by_another_record("C", "r1", None), "control: no record is excepted, ana's holds it");
     }
 
@@ -935,7 +936,7 @@ mod session_end_tests {
         kernel.records.row_held_by_another_record(trait_name, key, None)
     }
 
-    fn instance_in(kernel: &RuntimeKernel, process: &ProcessKey, trait_name: &str, key: &str) {
+    fn instance_in(kernel: &RuntimeKernel, process: &ProcessId, trait_name: &str, key: &str) {
         let trait_def = kernel.program().trait_definitions[trait_name].clone();
         kernel.records.create_instance_in(process, &trait_def, key);
     }
@@ -945,12 +946,12 @@ mod session_end_tests {
         let kernel = frame_kernel();
         let turn = kernel.host_turn(Some("ana"));
         kernel.open_store_call("store-1", "Driver");
-        instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
-        instance_in(&kernel, &ProcessKey::Program, "Bystander", "store-1");
+        instance_in(&kernel, &ProcessId::store_call("store-1"), "Driver", "store-1");
+        instance_in(&kernel, &ProcessId::Program, "Bystander", "store-1");
         turn.end_store_call("store-1");
         assert!(!held_anywhere(&kernel, "Driver", "store-1"), "the frame's own instance outlived its exit");
         assert!(held_anywhere(&kernel, "Bystander", "store-1"), "an instance the frame's record does not hold went with it: a scan of the table");
-        assert!(!kernel.records.holds(KeyRef::Frame("store-1")), "the frame's record outlived its exit");
+        assert!(!kernel.records.holds(ProcessRef::StoreCall("store-1")), "the frame's record outlived its exit");
         assert_eq!(turn.thread_session().as_deref(), Some("ana"));
         assert_eq!(kernel.records.read(&SessionKey::Program, |record| record.removed_rows.len()).unwrap_or(0), 0, "the exit was told to the program session's client");
     }
@@ -976,7 +977,7 @@ mod session_end_tests {
         let kernel = frame_kernel();
         kernel.open_store_call("store-1", "Driver");
         step_noop(&kernel, "Bystander", "store-1");
-        assert!(kernel.records.holds_state(KeyRef::Frame("store-1"), "Bystander", "store-1"), "control: the instance was created in the frame's record");
+        assert!(kernel.records.holds_state(ProcessRef::StoreCall("store-1"), "Bystander", "store-1"), "control: the instance was created in the frame's record");
         kernel.program_turn().end_store_call("store-1");
         assert!(!held_anywhere(&kernel, "Bystander", "store-1"), "an instance created under the frame key outlived the frame");
     }
@@ -994,7 +995,7 @@ mod session_end_tests {
     fn control_a_frame_that_has_not_ended_is_the_frame_a_driver_answers() {
         let kernel = frame_kernel();
         kernel.open_store_call("store-1", "Driver");
-        instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
+        instance_in(&kernel, &ProcessId::store_call("store-1"), "Driver", "store-1");
         assert!(kernel.is_store_call_row("store-1") && !kernel.is_retired_store_ask("store-1"));
         assert!(held_anywhere(&kernel, "Driver", "store-1"));
         kernel.program_turn().end_store_call("store-1");
@@ -1005,7 +1006,7 @@ mod session_end_tests {
     fn a_frame_exit_with_a_deferred_ask_open_keeps_its_record_until_the_ask_ends() {
         let kernel = frame_kernel();
         kernel.open_store_call("store-1", "Driver");
-        instance_in(&kernel, &ProcessKey::frame("store-1"), "Driver", "store-1");
+        instance_in(&kernel, &ProcessId::store_call("store-1"), "Driver", "store-1");
         let ask = DeferredAsk {
             key: "k1".to_string(),
             routes: vec!["DONE".to_string()],

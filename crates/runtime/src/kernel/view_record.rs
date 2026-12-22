@@ -719,7 +719,7 @@ impl crate::kernel::Turn<'_> {
                     if def.linked_entity.as_deref() != Some(entity_type.as_str()) || self.kernel().program_wide(sibling) {
                         continue;
                     }
-                    let in_session = self.session_key().is_some_and(|session| self.kernel().records.holds_state(KeyRef::of(&session), sibling, &outcome.entity_id));
+                    let in_session = self.session_key().is_some_and(|session| self.kernel().records.holds_state(ProcessRef::of(&session), sibling, &outcome.entity_id));
                     if !in_session {
                         continue;
                     }
@@ -791,8 +791,8 @@ impl crate::kernel::Turn<'_> {
         if !self.kernel().is_keyed_row(trait_name, row) {
             return false;
         }
-        let in_session = self.session_key().is_some_and(|session| self.kernel().records.holds_state(KeyRef::of(&session), trait_name, row));
-        let in_row = self.kernel().records.holds_state(KeyRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
+        let in_session = self.session_key().is_some_and(|session| self.kernel().records.holds_state(ProcessRef::of(&session), trait_name, row));
+        let in_row = self.kernel().records.holds_state(ProcessRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
         !in_session && !in_row
     }
 

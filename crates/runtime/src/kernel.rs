@@ -708,7 +708,7 @@ pub(crate) struct ProvisionalCommit {
     /// The `@entity` the step read: its replay reads it again, whatever another dispatch wrote meanwhile (G-CROSS-1146).
     pub(crate) entity_before: SharedEntity,
     /// The process whose record holds the instance: the one the step committed in.
-    pub(super) process: Option<ProcessKey>,
+    pub(super) process: Option<ProcessId>,
 }
 
 /// The leg of a server-backed dispatch that delegated nothing: the host holds the circuit state,

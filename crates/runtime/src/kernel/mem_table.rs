@@ -1035,13 +1035,13 @@ impl crate::kernel::Turn<'_> {
     /// The ids an uncommitted step of this thread's process minted, which its replay mints again.
     fn take_mem_spare(&self) -> VecDeque<i64> {
         let Some(session) = self.session_key() else { return VecDeque::new() };
-        self.kernel().records.take_mem_spare(KeyRef::of(&session))
+        self.kernel().records.take_mem_spare(ProcessRef::of(&session))
     }
 
     fn keep_mem_spare(&self, spare: VecDeque<i64>) {
         let Some(session) = self.session_key() else { return };
         if spare.is_empty() {
-            self.kernel().records.clear_mem_spare(KeyRef::of(&session));
+            self.kernel().records.clear_mem_spare(ProcessRef::of(&session));
         } else {
             self.kernel().records.set_mem_spare(&session, spare);
         }

@@ -214,7 +214,7 @@ impl Drop for ParkedCommit {
 /// that committed it, unless another dispatch moved it meanwhile.
 pub(super) fn unmove(records: &super::dispatch_scope::ProcessRecords, commit: &ProvisionalCommit) {
     let Some(process) = commit.process.as_ref() else { return };
-    records.unmove_commit(process.key_ref(), commit);
+    records.unmove_commit(process.borrowed(), commit);
 }
 
 impl RuntimeKernel {

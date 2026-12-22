@@ -608,8 +608,8 @@ mod tests {
     fn a_message_turn_carries_its_process_and_its_unit_flag() {
         use crate::kernel::process::ProcessId;
         let kernel = kernel();
-        let turn = kernel.message_turn(ProcessId::Session("s".to_string()));
-        assert_eq!(turn.acting(), Some(ProcessId::Session("s".to_string())));
+        let turn = kernel.message_turn(ProcessId::viewer("s"));
+        assert_eq!(turn.acting(), Some(ProcessId::viewer("s")));
         assert!(!turn.inside_unit());
         {
             let _unit = turn.enter_unit(Arc::new(super::super::RunContext::unit(None, None, None, false, false)));
@@ -624,10 +624,10 @@ mod tests {
     fn a_turn_acts_as_its_message_whatever_thread_builds_it() {
         use crate::kernel::process::ProcessId;
         let kernel = kernel();
-        let message = kernel.message_turn(ProcessId::Session("s".to_string()));
+        let message = kernel.message_turn(ProcessId::viewer("s"));
         let mailbox = message.mailbox().cloned();
         let on_other = std::thread::scope(|scope| scope.spawn(|| kernel.program_turn().in_message(mailbox).acting()).join().unwrap());
-        assert_eq!(on_other, Some(ProcessId::Session("s".to_string())), "the identity travels with the turn");
+        assert_eq!(on_other, Some(ProcessId::viewer("s")), "the identity travels with the turn");
         assert!(kernel.program_turn().acting().is_none(), "control: a fresh turn on the thread that built the message turn acts as nobody");
     }
 

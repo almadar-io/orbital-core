@@ -41,8 +41,8 @@ impl Turn<'_> {
             payload,
         };
         let call = vec![Value::string(own.address.clone()), own.payload.clone()];
-        // A store driver's own dispatch is part of its store call: whoever waits on that call waits on it.
-        let serves = self.mailbox().and_then(|mailbox| mailbox.store_frame());
+        // A dispatch made while serving a store call is part of it: whoever waits on that call waits on it.
+        let serves = self.mailbox().and_then(|mailbox| mailbox.served_call());
         // The dispatch runs once, in the work; the asking step runs again once it is answered.
         let work = GuestWorkOnce::asked(Box::new(move |answering, done| {
             let done = super::guests::owed(done);

@@ -322,8 +322,8 @@ impl RuntimeKernel {
         }
         let mut holders = Vec::new();
         self.records.each(|key, record| {
-            if let (process::ProcessKey::Session(viewer), Some(_)) = (key, record.live.as_ref()) {
-                holders.push(viewer.as_str().to_string());
+            if let (process::ProcessId::Session(viewer), Some(_)) = (key, record.live.as_ref()) {
+                holders.push(viewer.to_string());
             }
         });
         holders.retain(|client| {
@@ -423,7 +423,7 @@ impl RuntimeKernel {
     /// page made) is kept there and sent on the stream it opens next.
     fn hold_live_window(&self, client: &str) {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return };
-        self.records.open_live_window(dispatch_scope::KeyRef::of(&key), &live_boot_id(), LIVE_FRAME_CAPACITY);
+        self.records.open_live_window(dispatch_scope::ProcessRef::of(&key), &live_boot_id(), LIVE_FRAME_CAPACITY);
     }
 
     /// Whether `client`'s stream has something to read for `item`: the item was published to its window, or a failure was.
@@ -445,7 +445,7 @@ impl RuntimeKernel {
 
     fn live_fail(&self, client: &str, error: KernelError) -> bool {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
-        self.records.fail_live(dispatch_scope::KeyRef::of(&key), error)
+        self.records.fail_live(dispatch_scope::ProcessRef::of(&key), error)
     }
 
     fn live_failed(&self, client: &str) -> bool {
@@ -455,12 +455,12 @@ impl RuntimeKernel {
 
     fn live_admit(&self, client: &str, item: LiveBroadcastItem) -> bool {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
-        self.records.admit_live(dispatch_scope::KeyRef::of(&key), item)
+        self.records.admit_live(dispatch_scope::ProcessRef::of(&key), item)
     }
 
     fn live_next(&self, client: &str, cursor: u64) -> Result<Option<(u64, String, LiveBroadcastItem)>, KernelError> {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return Ok(None) };
-        self.records.next_live(dispatch_scope::KeyRef::of(&key), client, cursor)
+        self.records.next_live(dispatch_scope::ProcessRef::of(&key), client, cursor)
     }
 
     /// How many frames `client`'s window keeps.

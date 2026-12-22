@@ -533,7 +533,7 @@ mod tests {
     fn an_answer_continuation_waits_for_its_processs_parked_turn() {
         let kernel = kernel();
         let held = kernel.program_turn().hold_parked_owner(None);
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asking".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asking".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
         let asking = kernel.park_for_host(&kernel.program_turn(), turn, None, true);
         let (heard, then) = hearing();
         landed().then_posted(Arc::clone(&kernel), None, then);

@@ -180,7 +180,7 @@ impl YieldedTurn {
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
         #[cfg(target_arch = "wasm32")]
         let completion = false;
-        YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None }
+        YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() }
     }
 }
 
@@ -254,7 +254,7 @@ impl Held {
     fn report_owned(&self, kernel: Option<&RuntimeKernel>, site: &CallSite, event: &str, due_tick: bool, result: Result<DispatchOutcomes, DispatchError>) {
         let program = self.program.upgrade();
         if let (Err(error), false, Some(on)) = (&result, due_tick || site.entity_id == crate::process_result::RUNTIME_SINGLETON, program.as_deref().or(kernel)) {
-            on.notify_proc_down(&super::process::ProcessId::Row(on.row_owner(&site.trait_name), site.entity_id.clone()), "crashed", Some(&error.to_string()));
+            on.notify_proc_down(&super::process::ProcessId::Row(on.row_owner(&site.trait_name), site.entity_id.as_str().into()), "crashed", Some(&error.to_string()));
         }
         // A guest's due tick's cascade goes to its outbox, the one path its viewer's pass reads.
         if let (true, Some(sink), Ok(outcomes)) = (due_tick, program.as_deref().or(kernel).and_then(RuntimeKernel::due_sink), &result) {
@@ -573,7 +573,7 @@ impl RuntimeKernel {
         match (parked, frame) {
             (true, Some(frame)) => self.park_store_call_turn(message, &frame, turn),
             (true, None) => self.park_turn(message, turn),
-            (false, Some(frame)) => self.continue_store_call_turn(&frame, turn),
+            (false, Some(frame)) => self.continue_store_call_turn(message, &frame, turn),
             (false, None) => self.continue_owner_turn(message, turn),
         }
     }

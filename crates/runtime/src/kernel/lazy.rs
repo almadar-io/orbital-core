@@ -401,9 +401,9 @@ impl RuntimeKernel {
     /// Every session's frames held for `traits` while their orbital was pending (EXEC-LOAD-2) meet the entity they now
     /// have: a frame whose row does not fit it is refused, as `check_server_delta` refuses a declared frame's, and its removal is owed to the session's painter as a frame removal on the session's next seal (`removed_rows`).
     fn refuse_held_frames_that_misfit(&self, traits: &[String]) {
-        let mut held: Vec<(ProcessKey, String, String, Value)> = Vec::new();
+        let mut held: Vec<(ProcessId, String, String, Value)> = Vec::new();
         self.records.each(|key, record| {
-            if !matches!(key, ProcessKey::Session(_) | ProcessKey::Program) {
+            if !matches!(key, ProcessId::Session(_) | ProcessId::Program) {
                 return;
             }
             for (slot, frame) in record.frames.iter().filter(|(slot, _)| traits.contains(&slot.0)) {

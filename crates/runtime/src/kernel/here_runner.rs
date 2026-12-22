@@ -534,7 +534,7 @@ pub(super) mod tests {
     fn handed_to_the_host(requests: Vec<IoRequest>) -> Vec<PendingRequest> {
         let kernel = kernel();
         let runner = Arc::new(HereRunner::on(Some(Default::default())));
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
         let requests = requests.into_iter().zip(1..).map(|(request, id)| PendingRequest { id: crate::resumable::RequestId::from_raw(id), request }).collect();
         runner.park_asked(&kernel, &kernel.program_turn(), 7, turn, None, false, requests);
         runner.requests_of(7)
@@ -835,7 +835,7 @@ pub(super) mod tests {
         runner.watches.lock().insert(7, vec![watch]);
         runner.link(8, 7);
         runner.link(9, 8);
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
         runner.park_asked(&kernel, &kernel.program_turn(), 9, turn, None, false, vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }]);
         assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Notice::Asking(9)]);
         assert_eq!(runner.asking_under(7), Some(9));
@@ -1012,7 +1012,7 @@ pub(super) mod tests {
     /// An asker waiting on its later work and the turn it posted, parked on a host ask, both under `token`.
     fn park_pair(kernel: &Arc<RuntimeKernel>, runner: &Arc<HereRunner>, token: u64) -> Starting {
         let starting = runner.register_starting(token, true, LaterParked::default());
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
         let requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }];
         runner.park_asked(kernel, &kernel.program_turn(), token, turn, None, false, requests);
         starting
@@ -1042,7 +1042,7 @@ pub(super) mod tests {
         let kernel = kernel();
         let runner = Arc::new(HereRunner::on(Some(Default::default())));
         // A turn with no held driver starts no later work, so it is dropped.
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
         let requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: unkeyed_guest() }];
         runner.park_asked(&kernel, &kernel.program_turn(), 7, turn, None, true, requests);
         assert!(runner.asked.lock().is_empty());

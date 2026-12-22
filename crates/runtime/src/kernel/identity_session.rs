@@ -445,7 +445,7 @@ impl crate::kernel::Turn<'_> {
             held.insert(key.clone(), Arc::clone(&asked));
         }
         drop(held);
-        let row_owners = keys.iter().filter_map(|key| crate::resumable::host_call_parts(key).map(|([_, trait_name, _], _)| (key.clone(), self.kernel().row_owner(trait_name)))).collect();
+        let row_owners = keys.iter().filter_map(|key| crate::resumable::host_call_parts(key).map(|([_, trait_name, _], _)| (key.clone(), self.kernel().row_owner(trait_name).to_string()))).collect();
         let asks = keys.into_iter().map(|key| { let slot = Arc::new(CallSlot::new(format!("deferred ask {key}"), None)); (key, slot) }).collect();
         Some(AskHold { held: Arc::clone(&self.kernel().session_lives.ask_identities), asks, row_owners, deferred: Some(Arc::clone(&self.kernel().records)), calls: Arc::clone(&self.kernel().session_lives.ask_calls) })
     }
