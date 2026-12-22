@@ -40,6 +40,7 @@ fn exempt(rel: &str) -> bool {
         || NATIVE_THREADED.iter().any(|part| rel.contains(part))
         || rel.ends_with("/tests.rs")
         || rel.contains("/tests/")
+        || rel.contains("/runtime/src/step_tests/")
 }
 
 fn offending_lines(source: &str) -> Vec<(usize, String)> {

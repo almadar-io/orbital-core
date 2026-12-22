@@ -99,10 +99,9 @@ pub enum ClientIn {
     Answer { ask: u64, answer: LegAnswer },
     /// The instant the kernel named in [`ClientOut::NextWake`] came: its due ticks run.
     Wake,
-    /// The host wants this client's live stream: the port asks it to open one, and to open it again whenever it drops.
-    FeedStart,
-    /// The host no longer wants the live stream.
-    FeedStop,
+    /// What the host's views hold: `frames` while one paints ticks, `feed` while one hears a live stream the host can
+    /// open. A held stream is asked for again whenever it drops.
+    Views { frames: bool, feed: bool },
     /// The stream the port asked for is open.
     FeedOpened,
     /// The stream closed; `refused` when it could not be opened at all (its ticket was refused).
@@ -113,7 +112,8 @@ pub enum ClientIn {
         id: Option<String>,
         data: String,
     },
-    /// Whether the page is away: a stream left away past the away delay is closed until the page is back.
+    /// Whether the page is away: its `[visible]` ticks pause (EXEC-TICK-4), and a stream left away past the away delay
+    /// is closed until the page is back.
     Presence { away: bool },
     /// The page `mountKey` holds `traits`, opened at `route` when it has one: answered with [`ClientOut::Entered`], and the
     /// legs that release the traits that left are posted. Another key is a new mount.
@@ -146,10 +146,6 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         unread: Option<String>,
     },
-    /// The host went to the background: the kernel's clock stops, keeping each tick's phase.
-    Pause,
-    /// The host is back: the clock runs again, and the paused span is never counted.
-    Resume,
     /// Whether `trait`'s rendered output is on screen, so its `[visible]` ticks run only then (EXEC-TICK-4).
     OnScreen {
         #[serde(rename = "trait")]
@@ -267,6 +263,13 @@ pub enum ClientOut {
         left: Vec<String>,
         /// The open page's orbital trail, root first, the open page last; empty for a page no orbital owns.
         trail: Vec<Crumb>,
+    },
+    /// The settled viewer changed (EXEC-IDENTITY-4): the host starts its program afresh at `path`, or at its first page.
+    ViewerChanged {
+        input: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        path: Option<String>,
     },
     /// One answer of input `input` was folded: what it added, to paint now.
     Folded { input: u64, response: Box<EventResponse> },
@@ -415,6 +418,17 @@ fn trail_href(path: &str) -> String {
     href
 }
 
+/// The page `params` name to return to: a path of this program, never an absolute or protocol-relative URL.
+fn return_path(params: &orbital_core_base::value::ValueMap) -> Option<String> {
+    let Some(Value::String(path)) = params.get("returnTo") else { return None };
+    let local = path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.starts_with("/\\")
+        && !path.chars().any(char::is_control)
+        && !orbital_core_base::schema::types::is_host_sign_in_route(path);
+    local.then(|| path.to_string())
+}
+
 /// One page the port opened: its address, its page and its params.
 #[derive(Debug, Clone, PartialEq)]
 struct Visit {
@@ -438,6 +452,10 @@ struct Pages {
     history: Vec<Visit>,
     /// Bumped when the viewer changes, so the page it re-enters is a new mount.
     viewer_generation: u64,
+    /// What the credential last settled on, held or absent; restoring settles nothing.
+    settled: Option<crate::kernel::page_circuit::HostCredential>,
+    /// Where the host was told to start again after a viewer change; none once a page opened since.
+    restart_at: Option<String>,
     mounted: Option<Mounted>,
     /// Each orbital's trail.
     trails: BTreeMap<String, Vec<TrailEntry>>,
@@ -565,7 +583,7 @@ impl Default for FeedState {
 /// What waits in the port's input list: a host's message, or an answer the host already read under its own scope (a framed
 /// answer's blobs, EXEC-DIST-16b).
 enum Posted {
-    In(ClientIn),
+    In(Box<ClientIn>),
     Read { ask: u64, answer: Box<Result<EventResponse, BridgeError>> },
     /// A typed host's answer to [`ClientOut::Register`]: the topology its bridge read, or why it could not.
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
@@ -709,7 +727,7 @@ impl ClientPort {
 
     /// Enqueue `input`; nothing runs until [`Self::run`]. Answers the input's number, which every out it causes carries.
     pub fn post(&self, input: ClientIn) -> u64 {
-        self.enqueue_input(Posted::In(input))
+        self.enqueue_input(Posted::In(Box::new(input)))
     }
 
     /// Post the answer to [`ClientOut::Post`] `ask` as the host read it: a framed answer read under its blob scope
@@ -955,6 +973,7 @@ impl ClientPort {
     fn record_visit(&self, visit: Visit, step: HistoryStep) -> HistoryStep {
         let mut state = self.state.lock();
         let pages = &mut state.pages;
+        pages.restart_at = None;
         match pages.current.replace(visit) {
             Some(left) if step != HistoryStep::Back => {
                 pages.history.push(left);
@@ -1115,9 +1134,27 @@ impl ClientPort {
     }
 
     fn open_sign_in_screen(&self, input: u64, path: &str, explicit: Option<&Value>, step: HistoryStep) {
+        // A location post for the open sign-in screen names no params: it keeps the ones the screen has.
         let mut params = orbital_core_base::value::ValueMap::default();
+        if explicit.is_none() {
+            let state = self.state.lock();
+            if let Some(open) = state.pages.current.as_ref().filter(|open| orbital_core_base::schema::types::is_host_sign_in_route(&open.path)) {
+                params = open.params.clone();
+            }
+        }
+        let pattern = format!("{}?returnTo", orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE);
+        if let Some(query) = orbital_core_base::route::route_params(&pattern, path) {
+            params.extend(query.into_iter().filter(|(_, value)| value.as_str() != Some("")));
+        }
         if let Some(Value::Object(explicit)) = explicit {
             params.extend(explicit.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if self.kernel.embedded.kernel().host_credential() == Some(crate::kernel::page_circuit::HostCredential::Held) {
+            return match self.landing(&params) {
+                Ok(Some(landing)) => self.open_page(input, &landing, None, None, HistoryStep::Replace, false),
+                Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                Err(e) => self.out(ClientOut::failed(input, None, e)),
+            };
         }
         let visit = Visit { path: path.to_string(), page: String::new(), params: params.clone() };
         let history = self.record_visit(visit, step);
@@ -1146,8 +1183,29 @@ impl ClientPort {
         let back = Value::object([("returnTo".to_string().into(), Value::string(return_to))].into_iter().collect::<orbital_core_base::value::ValueMap>());
         match sign_in.filter(|sign_in| !redirected && *sign_in != path) {
             // An address the host already shows is replaced by the sign-in page's; a navigation pushes it.
-            Some(sign_in) => self.open_page(input, sign_in, Some(&back), None, if step == HistoryStep::Keep { HistoryStep::Replace } else { step }, true),
+            Some(sign_in) => {
+                // The host's own screen survives a reload only through its address.
+                let address = if orbital_core_base::schema::types::is_host_sign_in_route(sign_in) {
+                    format!("{sign_in}?returnTo={}", orbital_core_base::codec::encode_uri_component(return_to))
+                } else {
+                    sign_in.to_string()
+                };
+                self.open_page(input, &address, Some(&back), None, if step == HistoryStep::Keep { HistoryStep::Replace } else { step }, true)
+            }
             None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+        }
+    }
+
+    /// The program's first page (EXEC-ENDPOINT-3).
+    fn first_route(&self) -> Result<Option<String>, String> {
+        self.kernel.embedded.page_circuit(None, None).map(|circuit| circuit.route)
+    }
+
+    /// Where the host's sign-in screen leads: its `returnTo`, else the program's first page.
+    fn landing(&self, params: &orbital_core_base::value::ValueMap) -> Result<Option<String>, String> {
+        match return_path(params) {
+            Some(path) => Ok(Some(path)),
+            None => self.first_route(),
         }
     }
 
@@ -1205,7 +1263,7 @@ impl ClientPort {
 
     fn handle(&self, input: u64, message: Posted, now_ms: u64) {
         let message = match message {
-            Posted::In(message) => message,
+            Posted::In(message) => *message,
             Posted::Read { ask, answer } => return self.answered(input, ask, *answer),
             Posted::Registered(declared) => return self.registered_with(input, declared),
             Posted::Job { flight, mut job } => {
@@ -1260,14 +1318,17 @@ impl ClientPort {
                     state.kept.identity = None;
                     state.kept.signed_out = held;
                     state.outbox.push_back(ClientOut::KeepIdentity { identity: None });
+                    drop(state);
+                    // The credential the host held is gone with it: gated pages close and the sign-in screen opens again.
+                    if self.kernel.embedded.kernel().host_credential() == Some(crate::kernel::page_circuit::HostCredential::Held) {
+                        return self.credential_changed(input, crate::kernel::page_circuit::HostCredential::Absent);
+                    }
                 }
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
-            ClientIn::Start => match self.kernel.embedded.page_circuit(None, None) {
-                Ok(circuit) => match circuit.route {
-                    Some(route) => self.open_page(input, &route, None, None, HistoryStep::Replace, false),
-                    None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
-                },
+            ClientIn::Start => match self.first_route() {
+                Ok(Some(route)) => self.open_page(input, &route, None, None, HistoryStep::Replace, false),
+                Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
                 Err(e) => self.out(ClientOut::failed(input, None, e)),
             },
             ClientIn::OpenOrbital { orbital } => {
@@ -1301,14 +1362,6 @@ impl ClientPort {
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
             ClientIn::Kept { identity, locale, trails, unread } => self.restore_kept(input, identity, locale, trails, unread),
-            ClientIn::Pause => {
-                self.kernel.embedded.frame_pause();
-                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-            }
-            ClientIn::Resume => {
-                self.kernel.embedded.frame_resume();
-                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-            }
             ClientIn::OnScreen { trait_name, on_screen } => {
                 self.kernel.embedded.set_trait_on_screen(&trait_name, on_screen);
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
@@ -1324,12 +1377,21 @@ impl ClientPort {
                     Err(e) => self.out(ClientOut::failed_by(input, None, &e)),
                 }
             }
-            ClientIn::FeedStart => {
-                let mut state = self.state.lock();
-                state.feed.wanted = true;
-                Self::open_feed(&mut state);
+            ClientIn::Views { frames, feed } => {
+                if frames {
+                    self.kernel.embedded.frame_resume();
+                } else {
+                    self.kernel.embedded.frame_pause();
+                }
+                if feed {
+                    let mut state = self.state.lock();
+                    state.feed.wanted = true;
+                    Self::open_feed(&mut state);
+                } else {
+                    self.feed_stop();
+                }
+                self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
-            ClientIn::FeedStop => self.feed_stop(),
             ClientIn::FeedOpened => {
                 let mut state = self.state.lock();
                 state.feed.stream = Stream::Open;
@@ -1376,17 +1438,49 @@ impl ClientPort {
     }
 
     fn credential_changed(&self, input: u64, credential: crate::kernel::page_circuit::HostCredential) {
-        let held = matches!(credential, crate::kernel::page_circuit::HostCredential::Held);
-        let reopen = if self.kernel.embedded.kernel().set_host_credential(credential) { self.state.lock().pages.current.take() } else { None };
-        let return_to = |visit: &Visit| match visit.params.get("returnTo") {
-            Some(Value::String(path)) if held && orbital_core_base::schema::types::is_host_sign_in_route(&visit.path) => Some(path.to_string()),
-            _ => None,
+        use crate::kernel::page_circuit::HostCredential::{Absent, Held};
+        let kernel = self.kernel.embedded.kernel();
+        if !kernel.set_host_credential(credential) {
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
+        let (viewer_changed, visit) = {
+            let mut state = self.state.lock();
+            // The first settle is no change of viewer; one after a restore is, when it settles otherwise than before.
+            let settles = matches!(credential, Held | Absent);
+            let viewer_changed = settles && state.pages.settled.is_some_and(|last| last != credential);
+            if settles {
+                state.pages.settled = Some(credential);
+            }
+            if viewer_changed {
+                state.pages.viewer_generation += 1;
+            }
+            (viewer_changed, state.pages.current.take())
         };
-        match reopen.map(|visit| (return_to(&visit), visit)) {
-            // The host signed in on its own screen: the viewer goes back to the page it was sent from.
-            Some((Some(path), _)) => self.open_page(input, &path, None, None, HistoryStep::Replace, false),
-            Some((None, visit)) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
-            None => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+        // The host signed in on its own screen: the viewer goes back to the page it was sent from.
+        let landing = match &visit {
+            Some(open) if credential == Held && orbital_core_base::schema::types::is_host_sign_in_route(&open.path) => match self.landing(&open.params) {
+                Ok(landing) => landing,
+                Err(e) => return self.out(ClientOut::failed(input, None, e)),
+            },
+            open => open.as_ref().map(|open| open.path.clone()),
+        };
+        // The host restarts before anything opens, so no page mounts twice.
+        if viewer_changed {
+            // A second change before the restart opened a page lands where the first one would have.
+            let path = {
+                let mut state = self.state.lock();
+                if landing.is_some() {
+                    state.pages.restart_at = landing;
+                }
+                state.pages.restart_at.clone()
+            };
+            self.out(ClientOut::ViewerChanged { input, path });
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
+        }
+        match (landing, visit) {
+            (Some(path), Some(visit)) if path != visit.path => self.open_page(input, &path, None, None, HistoryStep::Replace, false),
+            (_, Some(visit)) => self.open_page(input, &visit.path, Some(&Value::object(visit.params)), None, HistoryStep::Keep, false),
+            (_, None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
         }
     }
 
@@ -1539,6 +1633,7 @@ impl ClientPort {
     }
 
     fn presence(&self, away: bool, now_ms: u64) {
+        self.kernel.embedded.set_away(away);
         let mut state = self.state.lock();
         if away {
             if state.feed.away.is_none() {
@@ -1924,7 +2019,7 @@ mod tests {
     fn feed_reopen_is_named_as_the_next_wake() {
         let port = port();
         let outs = |port: &ClientPort| std::iter::from_fn(|| port.take()).collect::<Vec<_>>();
-        port.post(ClientIn::FeedStart);
+        port.post(ClientIn::Views { frames: true, feed: true });
         port.run(0);
         assert!(outs(&port).iter().any(|out| matches!(out, ClientOut::OpenFeed { .. })));
         port.post(ClientIn::FeedClosed { refused: false });

@@ -3,7 +3,6 @@
 //! so the program's singletons still step on the program's kernel one after the other; the viewer's dispatch keeps its
 //! own kernel's thread meanwhile and applies the reply where it popped the unit. Each test has a twin on one kernel.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -46,14 +45,14 @@ fn field(kernel: &RuntimeKernel, session: Option<&str>, trait_name: &str, name: 
 
 fn hit(kernel: &RuntimeKernel, session: &str) {
     let turn = kernel.host_turn(Some(session));
-    turn.dispatch("View", None, "HIT", Value::Null).expect("HIT ran");
+    crate::support::door::run(&turn, "View", None, "HIT", Value::Null).expect("HIT ran");
 }
 
 // The unit of a viewer's dispatch that steps the program's singleton runs on the program's kernel; the viewer's own
 // units run on its session kernel.
 #[test]
 fn a_viewers_unit_on_a_program_singleton_steps_on_the_programs_kernel() {
-    let kernel = super::owner_kernels::served_with(program());
+    let kernel = crate::support::served::served_with(program());
     let schedule = Schedule::new();
     schedule.run_free();
     kernel.follow_schedule(schedule.clone(), "program");
@@ -68,7 +67,7 @@ fn a_viewers_unit_on_a_program_singleton_steps_on_the_programs_kernel() {
 // and every viewer's call reaches the singleton once.
 #[test]
 fn a_session_to_program_to_session_cascade_reads_what_the_singleton_answered() {
-    let served = super::owner_kernels::served_with(program());
+    let served = crate::support::served::served_with(program());
     let single: Arc<RuntimeKernel> = crate::support::TestKernel::server().register(program());
     for kernel in [served, single] {
         for session in ["s1", "s2", "s3"] {

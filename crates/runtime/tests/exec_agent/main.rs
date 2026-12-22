@@ -10,7 +10,6 @@ mod guest_rows;
 
 mod guest_row_owner;
 
-mod guest_sessions;
 
 mod owners_read;
 

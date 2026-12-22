@@ -2,14 +2,13 @@
 //! `crashed` error and the owner goes on with its next message; before, the mailbox's running flag stayed set and no
 //! message of that owner ever ran again. The panic comes from the host's answerer, as a real host's would.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
-use orbital_core_runtime::resumable::{drive_blocking, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +40,6 @@ fn program() -> OrbitalSchema {
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     boomed: Arc<AtomicBool>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
@@ -77,9 +75,9 @@ fn served() -> Served {
         })
     };
     let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
-    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), Arc::clone(&answer), done));
+    let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
     handles.completions.set_sink(sink.clone());
-    Served { kernel, sink, answer, asked, boomed, _handles: handles }
+    Served { kernel, sink, asked, boomed, _handles: handles }
 }
 
 fn until(what: &str, ready: impl Fn() -> bool) {
@@ -93,16 +91,7 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 /// `trait_name`'s `WAIT` run to its end by the host in the program session: its deferred ask.
 fn wait(served: &Served, trait_name: &str) -> (String, CallSite) {
     let before = served.asked.lock().unwrap().len();
-    {
-        let scope = served.sink.begin_dispatch();
-        let answer = Arc::clone(&served.answer);
-        let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
-        served
-            .kernel
-            .program_turn().start_dispatch(trait_name, None, "WAIT", Value::Null, None, None)
-            .and_then(|progress| drive_blocking(&served.kernel, progress, &ask))
-            .expect("WAIT ran to its end");
-    }
+    crate::support::door::run(&served.kernel.program_turn(), trait_name, None, "WAIT", Value::Null).expect("WAIT ran to its end");
     until("the wait was deferred", || served.asked.lock().unwrap().len() > before);
     served.asked.lock().unwrap()[before].clone()
 }

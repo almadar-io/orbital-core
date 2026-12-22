@@ -547,7 +547,7 @@ impl crate::kernel::Turn<'_> {
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     /// A mount batch (`EventRequest.mount`): each seed runs its own lifecycle event, in
     /// order, with the shared `payload`. The client's mount (`_awaitingInit`) is synced
     /// once against every seed, so no seed's held delivery leaves before its own step.
@@ -562,7 +562,7 @@ impl crate::kernel::Turn<'_> {
         self.dispatch_route_mount(None, seeds, entity_id, payload)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     /// [`Self::dispatch_mount`] for a batch that opens `route`: the traits that listen for `$MOUNT` are delivered it, with the
     /// page's `{ page, route, traits, entities }`, and settle before the first seed runs (EXEC-SEED-7).
     pub(crate) fn dispatch_route_mount(

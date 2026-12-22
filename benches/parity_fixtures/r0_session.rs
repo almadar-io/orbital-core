@@ -5,7 +5,7 @@
 
 use crate::scenario_bench::{Driver, Fixture, Scenario, Session, Step};
 use orbital_core::runtime::{EntitySource, InMemoryEntityCache, RuntimeKernel};
-use orbital_core::runtime::kernel::TurnSteps;
+use orbital_core::runtime::kernel::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
 use orbital_core::{EventResponse, OrbitalSchema, RuntimeEnvironment, Value};
 use serde_json::{json, Map, Value as Json};
 use std::sync::Arc;
@@ -55,7 +55,11 @@ impl Session for KernelSession {
         };
         let turn = self.kernel.program_turn();
         let outcomes = turn
-            .dispatch(&step.trait_name, None, &step.event, payload)
+            .post_dispatch(
+                ViewerDispatch::new(None, None, event_start(step.trait_name.clone(), None, step.event.clone(), payload, None, None, None)),
+                PostTo::Viewer,
+            )
+            .wait()
             .map_err(|e| format!("{}.{}: {e}", step.trait_name, step.event))?;
         let response =
             EventResponse::from_process_results(&outcomes, &step.trait_name, &step.event);

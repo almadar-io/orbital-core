@@ -2,7 +2,6 @@
 //! stream cancelled by `cancel-call` (the live feed of a viewer that went away) or booked by a session that ended leaves
 //! no requester behind; a live session's stream keeps its requester and its later items still run as that viewer.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -113,7 +112,7 @@ fn push_item(queue: &Mutex<VecDeque<Value>>) {
 
 fn touch(kernel: &RuntimeKernel, session: &str) {
     let turn = kernel.host_turn(Some(session));
-    turn.dispatch("View", None, "TOUCH", Value::Null).unwrap();
+    crate::support::door::run(&turn, "View", None, "TOUCH", Value::Null).unwrap();
 }
 
 fn view_state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {

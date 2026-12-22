@@ -2,7 +2,6 @@
 //! once its turn has run `UNITS_PER_TURN` units; the rest is its owner's next turn, ahead of the owner's other mail, so
 //! other owners run in between while the dispatch stays one dispatch. Order is decided by a controlled schedule.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -122,7 +121,7 @@ fn served_program(program: OrbitalSchema) -> Served {
 }
 
 fn detached(kernel: &RuntimeKernel, event: &str, key: &str, n: usize) {
-    kernel.detached_turn().dispatch("Desk", None, event, payload(json!({ "key": key, "n": n }))).unwrap();
+    crate::support::door::run(&kernel.detached_turn(), "Desk", None, event, payload(json!({ "key": key, "n": n }))).unwrap();
 }
 
 fn line_state(kernel: &RuntimeKernel, row: &str) -> String {
@@ -154,7 +153,7 @@ fn messages(schedule: &Schedule) -> Vec<(String, String)> {
 /// The steps `kernel` reports for the chain `GO` of `n` started on row `row` of a kernel with no owners: the twin.
 fn unbounded_twin(row: &str, n: usize) -> Vec<Step> {
     let twin = crate::support::TestKernel::server().register(chain_program());
-    let outcomes = twin.program_turn().dispatch("Desk", None, "SEND_GO", payload(json!({ "key": row, "n": n }))).unwrap();
+    let outcomes = crate::support::door::run(&twin.program_turn(), "Desk", None, "SEND_GO", payload(json!({ "key": row, "n": n }))).unwrap();
     assert_eq!(line_state(&twin, row), "finished", "the twin's chain did not finish");
     steps_of(&outcomes)
 }
@@ -304,7 +303,7 @@ fn delivered(schedule: &Schedule, event: &str) -> usize {
 }
 
 fn send_key(kernel: &RuntimeKernel, event: &str, key: &str) {
-    kernel.detached_turn().dispatch("Desk", None, event, payload(json!({ "key": key }))).unwrap();
+    crate::support::door::run(&kernel.detached_turn(), "Desk", None, event, payload(json!({ "key": key }))).unwrap();
 }
 
 // G-ORBITAL-CORE-367: a keyed program-session instance back in its initial state with no open work is freed; one left in

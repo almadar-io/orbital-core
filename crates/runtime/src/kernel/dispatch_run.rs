@@ -319,7 +319,7 @@ pub enum InboundStart {
 
 impl RuntimeKernel {
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn envelope_down(envelope: &Envelope, error: &KernelError) -> EnvelopeVerdict {
         tracing::error!(
             target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
@@ -403,7 +403,7 @@ impl EnvelopeReply {
 }
 
 impl crate::kernel::Turn<'_> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     /// Run an inbound [`Envelope`] as a fresh dispatch of `envelope.event` with `envelope.payload` at its target,
     /// carrying the envelope's hop and causal id so the emits it makes continue the chain (EXEC-QUEUE-9). The
     /// verdict is `Accepted` once the dispatch has run, `Duplicate` for an id already accepted from the sender,
@@ -413,7 +413,7 @@ impl crate::kernel::Turn<'_> {
             .unwrap_or_else(|error| RuntimeKernel::envelope_down(&envelope, &error))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn dispatch_envelope_uncontained(&self, envelope: &Envelope) -> EnvelopeVerdict {
         let early: Arc<std::sync::Mutex<Option<EnvelopeVerdict>>> = Arc::default();
         let admission = Admission::default();
@@ -518,7 +518,7 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
     pub(crate) fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {

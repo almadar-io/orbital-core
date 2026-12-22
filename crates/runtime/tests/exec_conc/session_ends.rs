@@ -2,8 +2,7 @@
 //! turn after the dispatch in hand; whoever asks for it (a dropped stream, an ended request, the host) returns at once.
 //! Order is decided by a controlled schedule; a bounded wait only says that something which must end did end.
 
-use orbital_core_runtime::kernel::TurnSteps;
-use super::owner_kernels::served_with;
+use crate::support::served::served_with;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -54,7 +53,7 @@ fn within_bound(ready: impl Fn() -> bool) -> bool {
 /// `View`'s `TOUCH` in `session`: its row's mark once stepped, `None` when it did not step.
 fn touch(kernel: &RuntimeKernel, session: &str) -> Option<String> {
     let turn = kernel.host_turn(Some(session));
-    let outcomes = turn.dispatch("View", None, "TOUCH", Value::Null).ok()?;
+    let outcomes = crate::support::door::run(&turn, "View", None, "TOUCH", Value::Null).ok()?;
     let (_, result) = outcomes.iter().find(|(name, result)| name == "View" && result.executed)?;
     let entity: serde_json::Value = serde_json::to_value(result.entity_data.to_value()).ok()?;
     entity["mark"].as_str().map(str::to_string)
@@ -264,13 +263,13 @@ fn an_end_asked_while_another_sessions_chain_is_between_yielded_turns_never_bloc
     let neighbour = neighbour_of(&kernel, "tab-a");
     {
         let turn = kernel.host_turn(Some(&neighbour));
-        turn.dispatch("Chain", None, "POKE", Value::Null).expect("the neighbour's session is set up");
+        crate::support::door::run(&turn, "Chain", None, "POKE", Value::Null).expect("the neighbour's session is set up");
     }
     let chain = {
         let kernel = Arc::clone(&kernel);
         std::thread::spawn(move || {
             let turn = kernel.host_turn(Some("tab-a"));
-            turn.dispatch("Chain", None, "GO", from_json_value(&json!({ "n": 20 * UNITS_PER_TURN })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
+            crate::support::door::run(&turn, "Chain", None, "GO", from_json_value(&json!({ "n": 20 * UNITS_PER_TURN })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
         })
     };
     until("tab-a's chain is running", || chain_state(&kernel, "tab-a").as_deref() == Some("running"));

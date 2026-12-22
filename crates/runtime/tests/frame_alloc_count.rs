@@ -2,7 +2,9 @@
 //! `frame-60hz-100` / `frame-60hz-1000` (one frame tick per trait, one `set` each, a shared
 //! entity). Allocations per frame are pinned and only ever go down; time per frame is printed.
 
-use orbital_core_runtime::kernel::TurnSteps;
+#[path = "support/mod.rs"]
+mod support;
+
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_runtime::embed::EmbeddedKernel;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -142,8 +144,9 @@ fn measure(ticking: usize, frames: u64) -> (usize, f64) {
 // (G-ORBITAL-CORE-225); 15778 / 157115.
 // expected after G-ORBITAL-CORE-002 cut: about 9 fewer per ticking trait (pre-tick row held shared, row id borrowed, no
 // emit source without an emit), about 14878 / 148115; coordinator to re-pin from the run.
-const PINNED_100: usize = 15778;
-const PINNED_1000: usize = 157115;
+// 2026-12-22, public door (owner ruling): 13801 / 137431, the same by the removed side door.
+const PINNED_100: usize = 13801;
+const PINNED_1000: usize = 137431;
 
 #[test]
 fn frame_allocation_count_is_pinned() {
@@ -232,7 +235,8 @@ fn frame_wire_dump() {
 // 18973: one render list, only the states a tick moved, `effectResults` only for a subscribed host (P-015 T2, 2026-10-27).
 // 19025: frames are a versioned delta, one `["set", {frame: {fields}}]` op per dispatch (K5, 2026-10-29): the `session`/`from`/`to`/`ops` header is +52 bytes (+0.27%) over the old `entityByTrait` rows (18973); per-op field naming cost 19615 and per-frame ops 19815.
 // 19048: the tick frame carries `fired` keyed by orbital (owner 2026-10-30), one orbital key per frame (+23 bytes) instead of an orbital name per fired trait (22125 after 28d283e).
-const PINNED_WIRE_100: usize = 19048;
+// 2026-12-22, public door (owner ruling): 18648, the same by the removed side door.
+const PINNED_WIRE_100: usize = 18648;
 
 /// The bytes a steady frame of 100 ticking traits puts on the wire, which only ever go down.
 #[test]
@@ -346,15 +350,11 @@ fn stage_breakdown() {
         k.frame(0).unwrap();
     }
     let kernel = k.kernel();
-    let turn = kernel.program_turn();
-    let (a, _) = allocs_of(|| turn.process_tick("FrameTicker7", None, "frameTick").unwrap());
-    println!("process_tick one trait: {a}");
-    let turn = kernel.program_turn();
-    let (a, _) = allocs_of(|| turn.process_tick("FrameTicker7", None, "frameTick").unwrap());
-    println!("process_tick one trait (again): {a}");
-    let turn = kernel.program_turn();
-    let (a, d) = allocs_of(|| turn.dispatch_tick_unrepainted("TickCounterOrbital", "FrameTicker7", None, "frameTick", Some("bench")).unwrap());
-    println!("dispatch_tick_unrepainted one trait: {a} (rerenders {})", d.rerenders.len());
+    let tick = || kernel.fire_due_tick("FrameTicker7", "frameTick", None).1.expect("the tick was sent").unwrap();
+    let (a, _) = allocs_of(tick);
+    println!("fire_due_tick one trait: {a}");
+    let (a, _) = allocs_of(tick);
+    println!("fire_due_tick one trait (again): {a}");
     let turn = kernel.program_turn();
     let (a, r) = allocs_of(|| turn.rerender_stale());
     println!("rerender_stale: {a} (rerenders {})", r.len());
@@ -380,8 +380,7 @@ fn tick_alloc_sites() {
     }
     SITES.with(|s| s.borrow_mut().clear());
     SAMPLING.with(|s| s.set(true));
-    let turn = k.kernel().program_turn();
-    turn.process_tick("FrameTicker7", None, "frameTick").unwrap();
+    k.kernel().fire_due_tick("FrameTicker7", "frameTick", None).1.expect("the tick was sent").unwrap();
     SAMPLING.with(|s| s.set(false));
     let mut tally: std::collections::BTreeMap<String, usize> = Default::default();
     let sites = SITES.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -518,7 +517,7 @@ fn guest_open_memory_of_a_resolved_program() {
     let before = alloc_meter::totals().live;
     alloc_meter::reset_peak(before);
     let turn = kernel.program_turn();
-    turn.dispatch("Opener", None, "GO", read()).expect("dispatches");
+    support::door::run(&turn, "Opener", None, "GO", read()).expect("dispatches");
     let t = alloc_meter::totals();
     println!("guest open+mount: live +{:.1} MB, peak +{:.1} MB", mb(t.live - before), mb(t.peak - before));
     println!("held after open: {:?}", kernel.held_bytes().unwrap());
@@ -526,9 +525,9 @@ fn guest_open_memory_of_a_resolved_program() {
     println!("opener: {}", serde_json::to_string(&turn.snapshot_trait("Opener", None).entity).unwrap_or_default().chars().take(300).collect::<String>());
     drop(turn);
     for round in 1..=5 {
-        kernel.program_turn().dispatch("Opener", None, "LEAVE", orbital_core_base::value::Value::Null).expect("closes");
+        support::door::run(&kernel.program_turn(), "Opener", None, "LEAVE", orbital_core_base::value::Value::Null).expect("closes");
         let closed = alloc_meter::totals().live;
-        kernel.program_turn().dispatch("Opener", None, "GO", read()).expect("dispatches");
+        support::door::run(&kernel.program_turn(), "Opener", None, "GO", read()).expect("dispatches");
         println!("round {round}: live after close +{:.1} MB, after the next open +{:.1} MB", mb(closed - before), mb(alloc_meter::totals().live - before));
     }
 }
@@ -571,12 +570,12 @@ fn a_closed_guest_keeps_none_of_its_program() {
     alloc_meter::set_metering(true);
     let held = |kernel: &std::sync::Arc<RuntimeKernel>| {
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
-        kernel.program_turn().dispatch("Opener", None, "GO", program).expect("opens");
+        support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).expect("opens");
         let entity = kernel.program_turn().snapshot_trait("Opener", None).entity;
         let entity = serde_json::to_value(&entity).unwrap();
         assert!(entity["guest"].as_str().is_some_and(|guest| !guest.is_empty()), "the guest opened: {entity}");
         let open = alloc_meter::totals().live;
-        kernel.program_turn().dispatch("Opener", None, "LEAVE", Value::Null).expect("closes");
+        support::door::run(&kernel.program_turn(), "Opener", None, "LEAVE", Value::Null).expect("closes");
         (open, alloc_meter::totals().live)
     };
     let (_, warm) = (held(&kernel), held(&kernel).1);
@@ -635,12 +634,11 @@ fn def_blob_size_of_a_resolved_program() {
 fn a_frame_fold_equals_the_whole_fold_with_unmoved_states_dropped() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let k = kernel(6);
-    let turn = k.kernel().program_turn();
     let mut outcomes = Vec::new();
     for i in 0..6 {
         let name = format!("FrameTicker{i}");
-        let d = turn.dispatch_tick_own(&name, None, "frameTick", Some("c")).unwrap();
-        outcomes.push((name, d.outcome));
+        let (_, fired) = k.kernel().fire_due_tick(&name, "frameTick", None);
+        outcomes.extend(fired.expect("the tick was sent").unwrap());
     }
     // Make half of them look moved so both kinds are folded.
     for (i, (_, outcome)) in outcomes.iter_mut().enumerate() {

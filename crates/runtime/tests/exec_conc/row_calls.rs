@@ -4,7 +4,6 @@
 //! every caller parks, calls are always admitted, and a parked row turn holds only its own row. Each outcome has a twin
 //! on one kernel with no owners.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -12,7 +11,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::owners::DueTickSent;
 use orbital_core_runtime::kernel::schedule::Schedule;
-use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch};
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchStart, PostTo, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -152,7 +151,7 @@ fn ask(host: &Host, event: &str, body: serde_json::Value) -> (String, CallSite) 
     {
         let turn = host.kernel.host_turn(Some("s1"));
         let event = event.to_string();
-        let start: DispatchStart = Box::new(move |t| t.start_dispatch("View", None, &event, payload(body), None, None));
+        let start: DispatchStart = event_start("View".into(), None, event, payload(body), None, None, None);
         turn.post_dispatch(ViewerDispatch::new(Some("tab-1".to_string()), None, start), PostTo::Viewer).wait().expect("the asking dispatch ran to its end");
     }
     until("the row's ask was deferred", || host.asked.lock().unwrap().len() > before);

@@ -300,9 +300,22 @@ pub struct PageModifiers {
 /// may be declared on it.
 pub const HOST_SIGN_IN_ROUTE: &str = "/login";
 
-/// Whether `path` is [`HOST_SIGN_IN_ROUTE`], ignoring a trailing slash.
+/// Whether `path` is [`HOST_SIGN_IN_ROUTE`], ignoring its query, fragment and a trailing slash.
 pub fn is_host_sign_in_route(path: &str) -> bool {
-    path.trim_end_matches('/') == HOST_SIGN_IN_ROUTE
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    path[..end].trim_end_matches('/') == HOST_SIGN_IN_ROUTE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_host_sign_in_route;
+
+    #[test]
+    fn the_sign_in_route_is_recognized_with_a_query_and_control_another_path_is_not() {
+        assert!(is_host_sign_in_route("/login?returnTo=%2Fvault"));
+        assert!(is_host_sign_in_route("/login/#x"));
+        assert!(!is_host_sign_in_route("/logins?returnTo=%2Flogin"));
+    }
 }
 
 /// One language version of a page: its locale and route.

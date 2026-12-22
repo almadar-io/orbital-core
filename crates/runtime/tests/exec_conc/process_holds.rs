@@ -3,7 +3,6 @@
 //! at the same time. Order is decided by a controlled schedule; a bounded wait only says that something which must end
 //! did end.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::os::{OsError, OsErrorKind};
@@ -167,9 +166,10 @@ fn begin_on(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str,
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&viewer));
         let who = viewer.clone();
+        let event_of = orbital_core_runtime::kernel::viewer_dispatch::event_start(trait_name.into(), None, event.into(), payload(body), None, None, None);
         let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
             started.lock().unwrap().push(who);
-            turn.start_dispatch(trait_name, None, event, payload(body), None, None)
+            event_of(turn)
         });
         let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
@@ -204,7 +204,7 @@ fn steps_of(outcomes: &DispatchOutcomes) -> Vec<Step> {
 fn twin(viewer: &str, event: &str, body: serde_json::Value) -> Vec<Step> {
     let twin = crate::support::TestKernel::server().register(program());
     let turn = twin.host_turn(Some(viewer));
-    steps_of(&turn.dispatch("Chain", None, event, payload(body)).unwrap())
+    steps_of(&crate::support::door::run(&turn, "Chain", None, event, payload(body)).unwrap())
 }
 
 /// Viewers whose dispatches run on the same session kernel as `first`, `first` included.

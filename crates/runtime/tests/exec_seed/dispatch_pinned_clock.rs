@@ -1,8 +1,7 @@
 // A configured dispatch clock stamps exactly its time, on both the straight and the resumable entry; no clock is the wall clock.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
-use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoRequest};
+use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
 use std::sync::Arc;
@@ -94,9 +93,7 @@ fn field(
 }
 
 fn go(kernel: &RuntimeKernel) -> Vec<(String, orbital_core_runtime::process_result::ProcessEventResult)> {
-    kernel.program_turn()
-        .dispatch("Source", None, "GO", Value::Object(Default::default()))
-        .unwrap()
+    crate::support::door::run(&kernel.program_turn(), "Source", None, "GO", Value::Object(Default::default())).unwrap()
 }
 
 const PINNED: f64 = 1_700_000_000_000.0;
@@ -121,13 +118,11 @@ fn a_pinned_clock_stamps_the_resumable_dispatch_too() {
     };
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema()).unwrap();
-    let progress = kernel.program_turn()
-        .start_dispatch("Source", None, "GO", Value::Object(Default::default()), None, None)
-        .unwrap();
-    let answer = |request: &IoRequest| {
+    let answerer = crate::support::answers(move |_: &_, request: &IoRequest| {
         BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
-    };
-    let outcomes = drive_blocking(&kernel, progress, &answer).unwrap();
+    });
+    let _host = crate::support::hosted(&kernel, answerer);
+    let outcomes = go(&kernel);
     assert_eq!(field(&outcomes, "Source", "viaBinding"), PINNED_ISO);
     assert_eq!(field(&outcomes, "Listener", "heardAt"), PINNED_ISO);
 }

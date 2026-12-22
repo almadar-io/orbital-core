@@ -214,14 +214,27 @@ enum Asked {
 
 /// I/O that blocks, for the host to do off the thread that paints ([`ClientCore::run`]).
 #[derive(Debug)]
-pub enum HostCall {
+pub struct HostCall {
+    /// The client that asked: its answer is nobody else's.
+    client: String,
+    io: HostIo,
+}
+
+#[derive(Debug)]
+enum HostIo {
     Register { schema: Box<OrbitalSchema> },
     Leg { ask: u64, orbital: String, leg: Box<crate::effects::response::EventRequest> },
 }
 
 /// A [`HostCall`]'s answer.
 #[derive(Debug)]
-pub enum HostAnswer {
+pub struct HostAnswer {
+    client: String,
+    answered: HostAnswered,
+}
+
+#[derive(Debug)]
+enum HostAnswered {
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
     Leg { ask: u64, response: Box<Result<EventResponse, BridgeError>> },
 }
@@ -229,10 +242,11 @@ pub enum HostAnswer {
 impl HostCall {
     /// Do the call on `bridge`; any thread.
     pub fn call(self, bridge: &dyn crate::client::bridge::ServerBridge) -> HostAnswer {
-        match self {
-            Self::Register { schema } => HostAnswer::Registered(bridge.register(&schema)),
-            Self::Leg { ask, orbital, leg } => HostAnswer::Leg { ask, response: Box::new(bridge.send_request(&orbital, &leg)) },
-        }
+        let answered = match self.io {
+            HostIo::Register { schema } => HostAnswered::Registered(bridge.register(&schema)),
+            HostIo::Leg { ask, orbital, leg } => HostAnswered::Leg { ask, response: Box::new(bridge.send_request(&orbital, &leg)) },
+        };
+        HostAnswer { client: self.client, answered }
     }
 }
 
@@ -256,6 +270,11 @@ impl ClientCore {
         lazy: Option<Arc<dyn crate::LazySource>>,
     ) -> Self {
         let driver = PortDriver::new(schema.clone(), crate::client::client_kernel::next_client_id(), server_bridge, lazy);
+        Self::over(schema, driver)
+    }
+
+    /// A core painting what `driver`'s port answers for `schema`.
+    fn over(schema: OrbitalSchema, driver: Result<PortDriver, crate::kernel::EntryError>) -> Self {
         let current_trait_name = schema
             .orbitals
             .first()
@@ -319,6 +338,25 @@ impl ClientCore {
             self.driver = Some(driver.keeping(keeper));
         }
         self
+    }
+
+    /// Start the program afresh at `path` (its first page when none) for another viewer: nothing the last one read or
+    /// entered stays, and an answer still on its way to them is nobody's ([`Self::answer`]).
+    fn restart(&mut self, path: Option<&str>) {
+        let Some(driver) = self.driver.take() else { return };
+        let mut next = Self::over(self.schema.clone(), driver.afresh());
+        next.await_rows = std::mem::take(&mut self.await_rows);
+        next.awaiting_motion = self.awaiting_motion;
+        next.next_await_token = self.next_await_token;
+        next.pending_external_opens = std::mem::take(&mut self.pending_external_opens);
+        next.painted = true;
+        *self = next;
+        self.start(path);
+    }
+
+    /// The client the port runs as; `None` when the kernel refused the program.
+    fn client(&self) -> Option<&str> {
+        self.driver.as_ref().map(|driver| driver.port().kernel().embedded().client_id())
     }
 
     /// The client kernel the port runs, for the reads a host makes directly (theme, ticks, rows); `None` when the kernel
@@ -426,7 +464,7 @@ impl ClientCore {
     /// the live stream when the host has one. No presence is posted: an unreported trait is on screen by the kernel's default (EXEC-TICK-4).
     pub fn start(&mut self, path: Option<&str>) {
         if self.driver.as_ref().is_some_and(PortDriver::feeds) {
-            self.post(ClientIn::FeedStart);
+            self.post(ClientIn::Views { frames: true, feed: true });
         }
         self.post(match path {
             Some(path) => ClientIn::Location { path: path.to_string() },
@@ -446,17 +484,20 @@ impl ClientCore {
                 return calls;
             }
             let bridged = driver.bridge().is_some();
+            let client = driver.port().kernel().embedded().client_id().to_string();
             let mut again = false;
             for item in work {
                 match item {
-                    PortWork::Register => calls.push(HostCall::Register { schema: Box::new(self.schema.clone()) }),
+                    PortWork::Register => calls.push(HostCall { client: client.clone(), io: HostIo::Register { schema: Box::new(self.schema.clone()) } }),
                     PortWork::Leg { ask, .. } if !bridged => {
                         again = true;
-                        if let Some(driver) = &self.driver {
+                        if let Some(driver) = self.driver.as_ref().filter(|_| self.client() == Some(client.as_str())) {
                             driver.answer(ask, Err(BridgeError::Network("this host has no server".to_string())));
                         }
                     }
-                    PortWork::Leg { ask, orbital, leg } => calls.push(HostCall::Leg { ask, orbital, leg }),
+                    PortWork::Leg { ask, orbital, leg } => calls.push(HostCall { client: client.clone(), io: HostIo::Leg { ask, orbital, leg } }),
+                    // The rest of what a client that was restarted painted is the last viewer's; what it asked the server still goes.
+                    PortWork::Out(_) if self.client() != Some(client.as_str()) => {}
                     PortWork::Out(out) => {
                         again = true;
                         self.fold(*out, now);
@@ -469,12 +510,13 @@ impl ClientCore {
         }
     }
 
-    /// The answer to a [`HostCall`]; the next [`Self::run`] paints what it led to.
+    /// The answer to a [`HostCall`]; the next [`Self::run`] paints what it led to. One the client before a restart asked
+    /// for is dropped.
     pub fn answer(&mut self, answer: HostAnswer) {
-        let Some(driver) = &self.driver else { return };
-        match answer {
-            HostAnswer::Registered(topology) => driver.registered(topology),
-            HostAnswer::Leg { ask, response } => driver.answer(ask, *response),
+        let Some(driver) = self.driver.as_ref().filter(|_| self.client() == Some(answer.client.as_str())) else { return };
+        match answer.answered {
+            HostAnswered::Registered(topology) => driver.registered(topology),
+            HostAnswered::Leg { ask, response } => driver.answer(ask, *response),
         }
     }
 
@@ -489,11 +531,11 @@ impl ClientCore {
             }
             let Some(bridge) = self.bridge() else { return };
             for call in calls {
-                if refused && matches!(call, HostCall::Register { .. }) {
+                if refused && matches!(call.io, HostIo::Register { .. }) {
                     return;
                 }
                 let answer = call.call(bridge.as_ref());
-                refused |= matches!(answer, HostAnswer::Registered(Err(_)));
+                refused |= matches!(answer.answered, HostAnswered::Registered(Err(_)));
                 self.answer(answer);
             }
         }
@@ -578,6 +620,7 @@ impl ClientCore {
                 self.begin_mount(scope);
                 self.painted = true;
             }
+            ClientOut::ViewerChanged { path, .. } => self.restart(path.as_deref()),
             ClientOut::Mounted { input, seeds, awaiting } => {
                 if let Some(Asked::Mount { traits }) = self.asked.get(&input) {
                     if traits.is_empty() {

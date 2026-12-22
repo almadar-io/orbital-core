@@ -217,6 +217,9 @@ type WeakMemo = std::sync::Weak<orbital_core_base::sync::Mutex<MapMemo>>;
 /// Values by `(trait, slot)`, shared across processes.
 type BySlot<T> = orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, T>>>;
 
+/// A render source's marker verdict and the entity fields it names; none until asked.
+type SourceFacts = (Option<bool>, Option<Reads>);
+
 /// What no process owns: the immutable content a slot last rendered and the map memo it last made, by `(trait, slot)`,
 /// so another process's equal render shares those allocations. It holds a value, never a process's state: a memo is
 /// held weakly and goes with the slot that owns it. Locked after a process's record, and never calls back into one.
@@ -226,7 +229,7 @@ pub(crate) struct SharedRenders {
     memos: BySlot<WeakMemo>,
     /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
     /// while it is held, and a repaint asks of every node in it.
-    source_facts: orbital_core_base::sync::RwLock<orbital_core_base::value::ByAllocation<ArrayData, (Option<bool>, Option<Reads>)>>,
+    source_facts: orbital_core_base::sync::RwLock<orbital_core_base::value::ByAllocation<ArrayData, SourceFacts>>,
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
 }

@@ -184,7 +184,8 @@ impl WasmtimeRunner {
                         .typed::<i32, i32>(&caller)
                         .map_err(|e| format!("alloc export: {e:?}"))?;
                     let value = call_value(memory.data(&caller), call, args as u32, meter.as_ref())
-                        .ok_or_else(|| format!("operator {} gave no value", call.op_id))?;
+                        .ok_or_else(|| format!("operator {} gave no value", call.op_id))?
+                        .map_err(|e| format!("operator {}: {e}", call.op_id))?;
                     let mut refused = None;
                     let answer = answer_bytes(&value, call, &mut |size| {
                         match alloc.call(&mut caller, size as i32) {

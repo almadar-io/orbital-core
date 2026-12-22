@@ -1,6 +1,5 @@
 // EXEC-TICK-8: a tick with `afterEntryMs` runs only once its row has been in its state that long (a state's `for Ns`).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -43,11 +42,14 @@ fn kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
 }
 
 fn ask(kernel: &RuntimeKernel) {
-    kernel.program_turn().dispatch("Ask", None, "ASK", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Ask", None, "ASK", Value::Null).unwrap();
 }
 
 fn runs(kernel: &RuntimeKernel) -> bool {
-    kernel.program_turn().process_tick("Ask", None, "askingStateTimeout").unwrap().executed
+    let tick = "askingStateTimeout";
+    let start = orbital_core_runtime::kernel::viewer_dispatch::isolated_step_start("Ask".into(), None, tick.into(), Value::Null, Some(tick.into()), None);
+    let outcomes = crate::support::door::run_start(&kernel.program_turn(), None, start).unwrap();
+    outcomes.iter().find(|(name, _)| name == "Ask").expect("the tick's step is reported").1.executed
 }
 
 #[test]

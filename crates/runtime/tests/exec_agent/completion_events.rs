@@ -2,7 +2,6 @@
 // service result (call-service) or `{ result }` (substrate), `failure` carries `{ error }`, as JS
 // `EffectExecutor.ts` does. Twin of the JS runtime's call-service / program-effect emit tests.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_base::value::ValueMap;
 use orbital_core_runtime::effects::{
@@ -109,7 +108,7 @@ fn kernel_with_policies(
 }
 
 fn after_go(kernel: &RuntimeKernel) -> (String, serde_json::Value) {
-    kernel.program_turn().dispatch("Runner", None, "GO", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Runner", None, "GO", Value::Null).unwrap();
     let snapshot = kernel.program_turn().snapshot_trait("Runner", None);
     let entity = serde_json::to_value(&snapshot.entity).unwrap();
     (snapshot.state, entity["got"].clone())
@@ -301,7 +300,7 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, Json::Array(effect)))
             .unwrap();
-        kernel.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
         let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (snapshot.state, norm(entity["got"].clone()))
@@ -437,8 +436,7 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, effect))
             .unwrap();
-        kernel
-            .program_turn().dispatch("Chat", None, "GO", as_value(&payload))
+        crate::support::door::run(&kernel.program_turn(), "Chat", None, "GO", as_value(&payload))
             .unwrap();
         let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
@@ -554,7 +552,7 @@ mod agent_ports {
         effect: Json,
         answer: orbital_core_runtime::resumable::IoAnswer,
     ) -> (Option<String>, bool, String, Json) {
-        use orbital_core_runtime::resumable::{BlockingHost, IoReply, IoRequest, Progress};
+        use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
         let config = KernelConfig {
             substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
@@ -566,40 +564,28 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(&fixture, effect))
             .unwrap();
-        let mut progress = kernel
-            .program_turn().start_dispatch("Chat", None, "GO", Value::Null, None, None)
-            .unwrap();
-        let mut asked = None;
-        while let Progress::Await {
-            continuation,
-            requests,
-        } = progress
-        {
-            let replies = requests
-                .iter()
-                .map(|p| IoReply {
-                    id: p.id,
-                    answer: match &p.request {
-                        IoRequest::Substrate { key, site, .. } => {
-                            asked = Some((
-                                key.clone(),
-                                site.as_ref()
-                                    .is_some_and(|s| s.emit.success.as_deref() == Some("DONE")),
-                            ));
-                            answer.clone()
-                        }
-                        other => BlockingHost {
-                            source: store.as_ref(),
-                            service: None,
-                            substrate: None,
-                        }
-                        .answer(other),
-                    },
-                })
-                .collect();
-            progress = kernel.resume(continuation, replies).unwrap();
-        }
-        let (key, routed) = asked.expect("GO asked its host for the op");
+        let asked = Arc::new(Mutex::new(None));
+        let _sink = crate::support::hosted(&kernel, {
+            let (asked, store) = (asked.clone(), store.clone());
+            crate::support::answers(move |_: &_, request: &IoRequest| match request {
+                IoRequest::Substrate { key, site, .. } => {
+                    *asked.lock() = Some((
+                        key.clone(),
+                        site.as_ref()
+                            .is_some_and(|s| s.emit.success.as_deref() == Some("DONE")),
+                    ));
+                    answer.clone()
+                }
+                other => BlockingHost {
+                    source: store.as_ref(),
+                    service: None,
+                    substrate: None,
+                }
+                .answer(other),
+            })
+        });
+        crate::support::door::run(&kernel.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
+        let (key, routed) = asked.lock().take().expect("GO asked its host for the op");
         let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let entity = serde_json::to_value(&snapshot.entity).unwrap();
         (key, routed, snapshot.state, norm(entity["got"].clone()))
@@ -607,9 +593,7 @@ mod agent_ports {
 
     /// `GO` runs `effect` against a host answering through `Progress::Await`: the op and arguments of the substrate ask it made.
     fn substrate_ask_of(effect: Json) -> Option<(String, Vec<Value>)> {
-        use orbital_core_runtime::resumable::{
-            BlockingHost, IoAnswer, IoReply, IoRequest, Progress,
-        };
+        use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoRequest};
         let fixture: Json = from_json_str(VECTORS).unwrap();
         let config = KernelConfig {
             substrate_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered)
@@ -621,36 +605,25 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(&fixture, effect))
             .unwrap();
-        let mut progress = kernel
-            .program_turn().start_dispatch("Chat", None, "GO", Value::Null, None, None)
-            .unwrap();
-        let mut asked = None;
-        while let Progress::Await {
-            continuation,
-            requests,
-        } = progress
-        {
-            let replies = requests
-                .iter()
-                .map(|p| IoReply {
-                    id: p.id,
-                    answer: match &p.request {
-                        IoRequest::Substrate { op, args, .. } => {
-                            asked = Some((op.clone(), args.clone()));
-                            IoAnswer::Substrate(Ok(Value::Null))
-                        }
-                        other => BlockingHost {
-                            source: store.as_ref(),
-                            service: None,
-                            substrate: None,
-                        }
-                        .answer(other),
-                    },
-                })
-                .collect();
-            progress = kernel.resume(continuation, replies).unwrap();
-        }
-        asked
+        let asked = Arc::new(Mutex::new(None));
+        let _sink = crate::support::hosted(&kernel, {
+            let (asked, store) = (asked.clone(), store.clone());
+            crate::support::answers(move |_: &_, request: &IoRequest| match request {
+                IoRequest::Substrate { op, args, .. } => {
+                    *asked.lock() = Some((op.clone(), args.clone()));
+                    IoAnswer::Substrate(Ok(Value::Null))
+                }
+                other => BlockingHost {
+                    source: store.as_ref(),
+                    service: None,
+                    substrate: None,
+                }
+                .answer(other),
+            })
+        });
+        crate::support::door::run(&kernel.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
+        let taken = asked.lock().take();
+        taken
     }
 
     #[test]
@@ -829,7 +802,7 @@ mod agent_ports {
         kernel.register_schema(schema).unwrap();
         crate::support::identity::enable(&kernel, &[]);
         crate::support::identity::sign_in(&kernel.program_turn(), user["id"].as_str().unwrap(), json!({}));
-        kernel.program_turn().dispatch("Reader", None, "GO", Value::Null).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Reader", None, "GO", Value::Null).unwrap();
         let entity = serde_json::to_value(&kernel.program_turn().snapshot_trait("Reader", None).entity).unwrap();
         norm(entity["got"].clone())
     }
@@ -883,7 +856,7 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, effect))
             .unwrap();
-        kernel.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
         let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         (
             snapshot.state,
@@ -1042,7 +1015,7 @@ mod agent_ports {
     #[test]
     fn an_effect_reading_the_states_sees_the_transition_it_belongs_to_committed() {
         let kernel = state_reading_kernel();
-        kernel.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
         let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         let got: Json = from_json_str(
             serde_json::to_value(&snapshot.entity).unwrap()["got"]
@@ -1064,7 +1037,7 @@ mod agent_ports {
     #[test]
     fn control_an_event_that_fires_nothing_reads_nothing() {
         let kernel = state_reading_kernel();
-        kernel.program_turn().dispatch("Chat", None, "STAY", Value::Null).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Chat", None, "STAY", Value::Null).unwrap();
         let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
         assert_eq!(snapshot.state, "idle");
         assert!(
@@ -1084,11 +1057,11 @@ mod agent_ports {
         parent
             .register_schema(schema_with(&fixture, json!(["program/inputs", { "stats": true }, options()])))
             .unwrap();
-        parent.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        crate::support::door::run(&parent.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
         let fork = parent
             .fork_session(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default())
             .unwrap();
-        fork.program_turn().dispatch("Chat", None, "GO", Value::Null).unwrap();
+        crate::support::door::run(&fork.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
         let read = |kernel: &RuntimeKernel| {
             norm(serde_json::to_value(&kernel.program_turn().snapshot_trait("Chat", None).entity).unwrap()["got"].clone())["value"]["stats"].clone()
         };
@@ -1170,7 +1143,7 @@ mod substrate_arguments {
             json!(["program/eval", "@payload.program", { "nested": "@payload.program" }, options()]),
             config,
         );
-        k.program_turn().dispatch("Runner", None, "GO", as_value_of(json!({ "program": "p" })))
+        crate::support::door::run(&k.program_turn(), "Runner", None, "GO", as_value_of(json!({ "program": "p" })))
             .unwrap();
         assert_eq!(
             *host.seen.lock(),
@@ -1255,9 +1228,13 @@ fn fetch_as_viewer(policies: serde_json::Value) -> orbital_core_base::effect_typ
         Arc::new(InMemoryEntityCache::new()),
         policies,
     );
-    k.host_turn(Some("viewer"))
-        .process_event("Runner", None, "GO", Value::Null)
-        .unwrap()
+    let start = orbital_core_runtime::kernel::viewer_dispatch::isolated_step_start("Runner".into(), None, "GO".into(), Value::Null, None, None);
+    let outcomes = crate::support::door::run_start(&k.host_turn(Some("viewer")), None, start).unwrap();
+    outcomes
+        .into_iter()
+        .find(|(name, _)| name == "Runner")
+        .expect("the step is reported")
+        .1
         .effect_results
         .into_iter()
         .find(|r| matches!(r.effect, Effect::Fetch { .. }))
@@ -1328,7 +1305,7 @@ mod inbound_wait_over_a_keyed_dispatch {
                         let _ = opened.recv();
                         if dispatching {
                             // As a host answering the ask posts it: in the asker's lineage (EXEC-INBOUND-1).
-                            let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(|turn| turn.start_dispatch("Hook", None, "LATER", Value::Null, None, None));
+                            let start = orbital_core_runtime::kernel::viewer_dispatch::event_start("Hook".into(), None, "LATER".into(), Value::Null, None, None, None);
                             let posted = orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch::new(None, lineage, start);
                             let reply = kernel.program_turn().send_program_dispatch(posted).ok().expect("the program's mailbox took it");
                             reply.wait().expect("the host's dispatch ran");
@@ -1348,12 +1325,13 @@ mod inbound_wait_over_a_keyed_dispatch {
 
         let route = kernel.inbound_route("h").expect("served");
         let wait = kernel.await_inbound(&route);
-        let outcomes = {
-            let scope = sink.begin_dispatch_in(None, Some(wait.lineage()));
-            let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
-            let started = kernel.program_turn().start_inbound(&route, [], "", None).expect("delivered");
-            orbital_core_runtime::resumable::drive_blocking(&kernel, started, &ask).expect("the delivering dispatch ran")
-        };
+        let start = orbital_core_runtime::kernel::inbound::inbound_start(kernel.clone(), route.clone(), Vec::new(), String::new(), None, None);
+        let delivering = orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch::new(None, Some(wait.lineage()), start);
+        let outcomes = kernel
+            .program_turn()
+            .post_dispatch(delivering, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Program)
+            .wait()
+            .expect("the delivering dispatch ran");
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer: {outcomes:?}");
         std::thread::scope(|scope| {
             let waiting = scope.spawn(|| wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(10))));

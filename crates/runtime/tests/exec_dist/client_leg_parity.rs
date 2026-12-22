@@ -121,11 +121,20 @@ fn pushed_of(input: &Json) -> (String, EventRequest, EventResponse) {
     )
 }
 
-/// The fixture host's store: no rows, every write taken as sent.
+fn stored(data: Value, id: &str) -> Value {
+    let mut row = data.as_object().expect("a written row is an object").clone();
+    if !row.contains_key("id") {
+        row.insert("id".into(), Value::string(id));
+    }
+    Value::object(row)
+}
+
+/// The fixture host's store: no rows, every write taken as sent under its id, a row without one as `row-1`.
 fn answer_io(request: IoRequest) -> IoAnswer {
     match request {
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
-        IoRequest::CreateRow { data, .. } | IoRequest::WriteRow { data, .. } => IoAnswer::Row(Ok(data)),
+        IoRequest::CreateRow { data, .. } => IoAnswer::Row(Ok(stored(data, "row-1"))),
+        IoRequest::WriteRow { data, id, .. } => IoAnswer::Row(Ok(stored(data, &id))),
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(Vec::new())),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("the fixture host only lists".to_string()),
         IoRequest::WriteRows { .. } => IoAnswer::WriteUnsupported("the fixture host writes one row at a time".to_string()),

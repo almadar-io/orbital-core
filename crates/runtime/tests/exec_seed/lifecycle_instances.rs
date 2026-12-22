@@ -1,6 +1,5 @@
 //! EXEC-SEED-8 and EXEC-SEED-2: an instance is entered and held per instance (trait + row), never per trait.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
@@ -41,10 +40,10 @@ fn row_state(kernel: &RuntimeKernel, row: &str) -> String {
 fn exec_seed_2_a_keyed_rows_init_does_not_release_the_deliveries_held_for_the_traits_mount_step() {
     let kernel = keyed_kernel();
     kernel.program_turn().mount_traits(["Source", "Row"]);
-    kernel.program_turn().dispatch("Source", None, "PING", from_json_value(&json!({ "key": "a" })).unwrap()).unwrap();
-    kernel.program_turn().dispatch("Row", Some("a"), "INIT", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Source", None, "PING", from_json_value(&json!({ "key": "a" })).unwrap()).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Row", Some("a"), "INIT", Value::Null).unwrap();
     assert_eq!(row_state(&kernel, "a"), "ready", "row a's own INIT does not release the SEED held for Row's mount step");
-    kernel.program_turn().dispatch("Row", None, "INIT", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Row", None, "INIT", Value::Null).unwrap();
     assert_eq!(row_state(&kernel, "a"), "seeded", "control: the trait's own INIT releases the held SEED to row a");
 }
 
@@ -75,7 +74,7 @@ fn timer_kernel(clock: Arc<AtomicU64>) -> std::sync::Arc<RuntimeKernel> {
 fn exec_seed_8_remounting_a_trait_forgets_the_deadlines_its_old_state_armed() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = timer_kernel(Arc::clone(&clock));
-    kernel.program_turn().dispatch("Timer", None, "ARM", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Timer", None, "ARM", Value::Null).unwrap();
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: the armed row is due 500 ms on");
     kernel.program_turn().remount_traits(["Timer"]);
     clock.store(1_800_000_009_000, Ordering::SeqCst);

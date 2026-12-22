@@ -3,7 +3,6 @@
 //! for its result; one begun on a scheduler thread, or on a kernel with no owners served, runs in place. Order is decided
 //! by a controlled schedule; a bounded wait only says that something which must end did end.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::os::{OsError, OsErrorKind};
@@ -181,7 +180,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(viewer.as_str()));
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch(trait_name, None, event, payload(body), None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = orbital_core_runtime::kernel::viewer_dispatch::event_start(trait_name.to_string(), None, event.to_string(), payload(body), None, None, None);
         let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start).naming(trait_name, event)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -305,7 +304,7 @@ fn a_viewers_two_dispatches_run_in_order_and_the_first_yields_to_another_owner()
     let twin = crate::support::TestKernel::server().register(viewer_program());
     let twin_outcomes = {
         let turn = twin.host_turn(Some("tab-a"));
-        turn.dispatch("Chain", None, "GO", payload(json!({ "n": LONG }))).unwrap()
+        crate::support::door::run(&turn, "Chain", None, "GO", payload(json!({ "n": LONG }))).unwrap()
     };
     assert_eq!(steps_of(&chained), steps_of(&twin_outcomes), "the sent chain's outcomes differ from the in-place twin's");
     let ran = messages(&schedule);
@@ -478,7 +477,7 @@ fn refusal_after_the_session(end: bool) -> Option<(&'static str, u16)> {
     }
     let kernel = Arc::clone(&served.kernel);
     let answer = std::thread::spawn(move || {
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(|turn| turn.start_dispatch("Chain", None, "SECOND", Value::Null, None, None));
+        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = orbital_core_runtime::kernel::viewer_dispatch::event_start("Chain".to_string(), None, "SECOND".to_string(), Value::Null, None, None, None);
         let reply = kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, start).naming("Chain", "SECOND")).ok().expect("sent to a's owner");
         reply.wait().err().map(|error| {
             let refusal = error.refusal();

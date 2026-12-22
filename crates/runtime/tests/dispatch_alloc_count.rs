@@ -5,12 +5,13 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use orbital_core_runtime::kernel::TurnSteps;
+use orbital_core_runtime::embed::EmbeddedKernel;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use serde_json::json;
 use orbital_core_base::alloc_meter::{self, CountingAlloc};
 use std::alloc::System;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use {
     orbital_core_base::effect_types::RuntimeEnvironment,
     orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value,
@@ -108,28 +109,14 @@ fn count<R>(f: impl FnOnce() -> R) -> (usize, R) {
 #[test]
 fn search_dispatch_allocation_count_is_pinned() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(
-        RuntimeEnvironment::Client,
-        cache as Arc<dyn EntitySource>,
-        KernelConfig::for_environment(RuntimeEnvironment::Client),
-    );
-    k.register_schema(schema()).unwrap();
-    let turn = k.program_turn();
-    turn.dispatch_with_server_leg("Main", "Finder", None, "INIT", Value::Null, None)
-        .unwrap();
+    let k = EmbeddedKernel::new(schema(), "alloc").unwrap();
+    k.dispatch("Finder", None, "INIT", Value::Null).unwrap();
     let payload = || from_json_value::<Value>(&json!({ "q": "kernel" })).unwrap();
     for _ in 0..3 {
-        let turn = k.program_turn();
-        turn.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", payload(), None)
-            .unwrap();
+        k.dispatch("Finder", None, "SEARCH", payload()).unwrap();
     }
     let p = payload();
-    let (n, r) = count(|| {
-        let turn = k.program_turn();
-        turn.dispatch_with_server_leg("Main", "Finder", None, "SEARCH", p, None)
-            .unwrap()
-    });
+    let (n, r) = count(|| k.dispatch("Finder", None, "SEARCH", p).unwrap());
     assert!(r.response.success, "{:?}", r.response.error);
     println!("ALLOC_SEARCH {n}");
     assert!(
@@ -149,7 +136,9 @@ fn search_dispatch_allocation_count_is_pinned() {
 // 588 -> 600 after the 2026-12-14 main merge, not attributed (G-ORBITAL-CORE-225).
 // 474: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
 // 474 -> 477: a run started for another run steps in a scratch of its own (core 2e594916, EXEC-CONC-11), one per started run.
-const PINNED_SEARCH: usize = 477;
+// 2026-12-22, public door (owner ruling): the same code measures 488 by the removed side door and 510 by this one, so the limit
+// moves by the door's own 22 and the 11 it was already over stay red.
+const PINNED_SEARCH: usize = 499;
 
 fn fetch_schema() -> OrbitalSchema {
     from_json_value(&json!({
@@ -194,9 +183,9 @@ fn fetch_dispatch_allocation_count_is_pinned() {
         cache.write("Ticket", &format!("t{i}"), &row).unwrap();
     }
     let turn = k.program_turn();
-    turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    support::door::run(&turn, "Tickets", None, "LIST", Value::Null).unwrap();
     let turn = k.program_turn();
-    let (n, out) = count(|| turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
+    let (n, out) = count(|| support::door::run(&turn, "Tickets", None, "LIST", Value::Null).unwrap());
     let rows: usize = out
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -217,7 +206,8 @@ fn fetch_dispatch_allocation_count_is_pinned() {
 // 214 -> 207 measured 2026-12-14, same changes (G-ORBITAL-CORE-085).
 // 183: P-086 hot path 2026-12-18 (merge short-cut, foldhash maps, epoch-keyed parse cache, visit digest).
 // 183 -> 184: the viewer's run steps in a scratch of its own (core 2e594916, EXEC-CONC-11).
-const PINNED_FETCH: usize = 184;
+// 2026-12-22, public door (owner ruling): 183 by the removed side door, 181 by this one.
+const PINNED_FETCH: usize = 181;
 
 /// Allocations and bytes `f` allocates, freed or not.
 fn count_bytes<R>(f: impl FnOnce() -> R) -> (usize, usize, R) {
@@ -240,37 +230,37 @@ fn outcome_shape(outcomes: &[(String, orbital_core_runtime::process_result::Proc
         .collect()
 }
 
-/// One workload's second dispatch, measured once through `dispatch` (the kernel answering its own asks) and once through
-/// `start_dispatch` driven by `drive_blocking` (resumable), each on a fresh kernel warmed by a first dispatch; prints
-/// both and asserts only that they did the same. Answers the asks the measured resumable dispatch made.
+/// One workload's second dispatch through the public door, measured on a kernel that answers its own asks and on a
+/// hosted one, each fresh and warmed by a first dispatch; prints both and asserts only that they did the same. Answers
+/// the asks the hosted dispatch made.
 fn engine_pair(workload: &str, kernel: impl Fn() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>), trait_name: &str, event: &str, body: serde_json::Value) -> usize {
-    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoRequest};
+    use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
     let payload = || from_json_value::<Value>(&body).unwrap();
     let (straight_kernel, _) = kernel();
     let turn = straight_kernel.program_turn();
-    turn.dispatch(trait_name, None, event, payload()).unwrap();
+    support::door::run(&turn, trait_name, None, event, payload()).unwrap();
     let p = payload();
     let turn = straight_kernel.program_turn();
-    let (allocs, bytes, straight) = count_bytes(|| turn.dispatch(trait_name, None, event, p).unwrap());
-    println!("ENGINE_PAIR_STRAIGHT {workload} allocs={allocs} bytes={bytes}");
+    let (allocs, bytes, straight) = count_bytes(|| support::door::run(&turn, trait_name, None, event, p).unwrap());
+    println!("ENGINE_PAIR_OWN_ANSWERS {workload} allocs={allocs} bytes={bytes}");
     let (resumable_kernel, store) = kernel();
-    let asks = std::cell::Cell::new(0usize);
-    let answer = |request: &IoRequest| {
-        asks.set(asks.get() + 1);
+    let asks = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&asks);
+    let _sink = support::hosted(&resumable_kernel, support::answers(move |_, request: &IoRequest| {
+        asked.fetch_add(1, Ordering::SeqCst);
         BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(request)
-    };
+    }));
     let resumed = |p: Value| {
         let turn = resumable_kernel.program_turn();
-        let started = turn.start_dispatch(trait_name, None, event, p, None, None).unwrap();
-        drive_blocking(&resumable_kernel, started, &answer).unwrap()
+        support::door::run(&turn, trait_name, None, event, p).unwrap()
     };
     resumed(payload());
-    asks.set(0);
+    asks.store(0, Ordering::SeqCst);
     let p = payload();
     let (allocs, bytes, resumable) = count_bytes(|| resumed(p));
-    println!("ENGINE_PAIR_RESUMABLE {workload} allocs={allocs} bytes={bytes} asks={}", asks.get());
-    assert_eq!(outcome_shape(&straight), outcome_shape(&resumable), "the two engines did different work on {workload}");
-    asks.get()
+    println!("ENGINE_PAIR_HOSTED {workload} allocs={allocs} bytes={bytes} asks={}", asks.load(Ordering::SeqCst));
+    assert_eq!(outcome_shape(&straight), outcome_shape(&resumable), "the hosted kernel did different work on {workload}");
+    asks.load(Ordering::SeqCst)
 }
 
 /// The fetch workload of [`fetch_dispatch_allocation_count_is_pinned`]: `PINNED_FETCH`'s kernel, seeded alike.
@@ -289,7 +279,7 @@ fn fetch_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     (k, cache as Arc<dyn EntitySource>)
 }
 
-/// Design section F.1: the fetch workload through the straight-through and the resumable engine, paired.
+/// The fetch workload on a kernel answering its own asks and on a hosted one, paired.
 #[test]
 fn engine_pair_fetch_allocations() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,9 +300,9 @@ fn the_resumable_engine_costs_no_more_than_straight_through_did() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (kernel, _store) = fetch_kernel();
     let turn = kernel.program_turn();
-    turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    support::door::run(&turn, "Tickets", None, "LIST", Value::Null).unwrap();
     let turn = kernel.program_turn();
-    let (allocs, bytes, _) = count_bytes(|| turn.dispatch("Tickets", None, "LIST", Value::Null).unwrap());
+    let (allocs, bytes, _) = count_bytes(|| support::door::run(&turn, "Tickets", None, "LIST", Value::Null).unwrap());
     println!("ENGINE_RESUMABLE_ANSWER_NOW fetch allocs={allocs} bytes={bytes}");
     assert!(allocs <= STRAIGHT_THROUGH_FETCH_ALLOCATIONS, "allocations rose: {allocs} > {STRAIGHT_THROUGH_FETCH_ALLOCATIONS}");
     assert!(bytes <= STRAIGHT_THROUGH_FETCH_BYTES, "bytes rose: {bytes} > {STRAIGHT_THROUGH_FETCH_BYTES}");
@@ -327,7 +317,7 @@ fn cascade_kernel() -> (Arc<RuntimeKernel>, Arc<dyn EntitySource>) {
     (k, cache)
 }
 
-/// Design section F.1: a cascade with no asks through the straight-through and the resumable engine, paired.
+/// A cascade with no asks on a kernel answering its own asks and on a hosted one, paired.
 #[test]
 fn engine_pair_cascade_allocations() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,9 +413,7 @@ fn replay_schema() -> OrbitalSchema {
 
 #[test]
 fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
-    use orbital_core_runtime::resumable::{
-        drive_blocking, DispatchOutcomes, HostAnswered, IoAnswer, IoRequest, Progress,
-    };
+    use orbital_core_runtime::resumable::{DispatchOutcomes, HostAnswered, IoAnswer, IoRequest};
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // One uncounted run first: a filtered run otherwise counts the one-time tables an earlier test in this binary warms.
     let replay = || {
@@ -435,29 +423,26 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
             Default::default(),
         );
         k.register_schema(replay_schema()).unwrap();
-        let listed = std::cell::RefCell::new(Some(rows_answer(REPLAY_ROWS)));
-        let asked_lists = std::cell::Cell::new(0usize);
-        let answer = |request: &IoRequest| match request {
+        let listed = Mutex::new(Some(rows_answer(REPLAY_ROWS)));
+        let asked_lists = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::clone(&asked_lists);
+        let _sink = support::hosted(&k, support::answers(move |_, request: &IoRequest| match request {
             IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("no push-down".to_string()),
             IoRequest::ListRows { .. } => {
-                asked_lists.set(asked_lists.get() + 1);
+                asked.fetch_add(1, Ordering::SeqCst);
                 listed
-                    .borrow_mut()
+                    .lock()
+                    .unwrap()
                     .take()
                     .expect("the list is asked for once")
             }
             IoRequest::CreateRow { data, .. } => IoAnswer::Row(Ok(data.clone())),
             IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
             other => panic!("unexpected {other:?}"),
-        };
+        }));
         let turn = k.program_turn();
-        let measured = count(|| {
-            let progress: Progress<DispatchOutcomes> = turn
-                .start_dispatch("Browse", None, "GO", Value::Null, None, None)
-                .unwrap();
-            drive_blocking(&k, progress, &answer).unwrap()
-        });
-        (measured, asked_lists.get())
+        let measured = count(|| support::door::run(&turn, "Browse", None, "GO", Value::Null).unwrap());
+        (measured, asked_lists.load(Ordering::SeqCst))
     };
     replay();
     let ((n, outcomes), asked): ((usize, DispatchOutcomes), usize) = replay();
@@ -499,7 +484,9 @@ fn resumable_replay_of_a_list_answer_allocation_count_is_pinned() {
 // 7577: 2026-12-18, the count follows an uncounted warm-up replay, so a filtered run (7627 before) and the whole binary (7595) agree.
 // 7578: 2026-12-19, a build-layout count, not a dispatch allocation: one source (core 3780b62f) counts 7577 and 7578 by
 // build, and the allocation sequences recorded at 3780b62f, 833b8b91 and E3 are the same length (P-086 E3 bisect).
-const PINNED_REPLAY: usize = 7578;
+// 2026-12-22, public door (owner ruling): the same code measures 7962 by the removed side door and 8208 by this one, so the
+// limit moves by the door's own 246 and the 384 it was already over stay red.
+const PINNED_REPLAY: usize = 7824;
 
 fn rows_answer(n: usize) -> orbital_core_runtime::resumable::IoAnswer {
     let rows: Vec<Arc<Value>> = (0..n)
@@ -553,7 +540,7 @@ fn retained_by_loop(blob: &str, steps: usize) -> isize {
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
-    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let out = support::door::run(&turn, "Scanner", None, "SCAN", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     let executed = out.iter().filter(|(_, r)| r.executed).count();
     assert_eq!(executed, steps);
@@ -617,7 +604,7 @@ fn retained_by_counter(steps: usize) -> isize {
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
-    let out = turn.dispatch("Counter", None, "TICK", payload).unwrap();
+    let out = support::door::run(&turn, "Counter", None, "TICK", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     held
@@ -650,7 +637,7 @@ fn allocated_by_loop(blob: &str, steps: usize) -> usize {
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
-    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let out = support::door::run(&turn, "Scanner", None, "SCAN", payload).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     spent
@@ -712,7 +699,7 @@ fn control_a_large_field_read_each_step_is_still_paid_for() {
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
-    let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
+    let out = support::door::run(&turn, "Rewriter", None, "REWRITE", payload).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 10);
     assert!(spent > 10 * BLOB, "a field each step rewrites is built each step: {spent} bytes");
@@ -729,7 +716,7 @@ fn control_a_large_field_rewritten_each_step_is_still_a_new_frame() {
     k.register_schema(scanner_schema(&"x".repeat(1024))).unwrap();
     let payload = from_json_value::<Value>(&json!({ "left": 5 })).unwrap();
     let turn = k.program_turn();
-    let out = turn.dispatch("Scanner", None, "SCAN", payload).unwrap();
+    let out = support::door::run(&turn, "Scanner", None, "SCAN", payload).unwrap();
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 5, "each step's frame differs, so none is a repeat");
 }
 
@@ -772,7 +759,7 @@ fn retained_by_rewrites(blob: &str, steps: usize) -> isize {
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().live;
-    let out = turn.dispatch("Rewriter", None, "REWRITE", payload).unwrap();
+    let out = support::door::run(&turn, "Rewriter", None, "REWRITE", payload).unwrap();
     let held = alloc_meter::totals().live - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), steps);
     held
@@ -833,7 +820,7 @@ fn allocated_by_reads(big: &serde_json::Value, through_let: bool) -> usize {
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
-    let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
+    let out = support::door::run(&turn, "Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     spent
@@ -903,7 +890,7 @@ fn allocated_by_part_reads(list: &serde_json::Value, big: &serde_json::Value, re
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
-    let out = turn.dispatch("Read", None, "READ", Value::Null).unwrap();
+    let out = support::door::run(&turn, "Read", None, "READ", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1, "{read}");
     spent
@@ -982,7 +969,7 @@ fn a_reduce_binds_its_accumulator_without_copying_it() {
         let turn = k.program_turn();
         alloc_meter::set_metering(true);
         let before = alloc_meter::totals().bytes;
-        let out = turn.dispatch("Fold", None, "FOLD", Value::Null).unwrap();
+        let out = support::door::run(&turn, "Fold", None, "FOLD", Value::Null).unwrap();
         let spent = alloc_meter::totals().bytes - before;
         assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
         spent
@@ -1032,7 +1019,7 @@ fn allocated_by_map(list: &serde_json::Value, read: &serde_json::Value) -> usize
     let turn = k.program_turn();
     alloc_meter::set_metering(true);
     let before = alloc_meter::totals().bytes;
-    let out = turn.dispatch("Map", None, "MAP", Value::Null).unwrap();
+    let out = support::door::run(&turn, "Map", None, "MAP", Value::Null).unwrap();
     let spent = alloc_meter::totals().bytes - before;
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     spent
@@ -1092,7 +1079,7 @@ fn control_a_callback_sees_its_declared_parameters_under_any_name() {
         };
         k.register_schema(mapper_schema(&json!(["a", "b"]), json!(["array/map", "@entity.list", body]), out_type)).unwrap();
         let turn = k.program_turn();
-        let out = turn.dispatch("Map", None, "MAP", Value::Null).unwrap();
+        let out = support::door::run(&turn, "Map", None, "MAP", Value::Null).unwrap();
         serde_json::to_value(&out.last().unwrap().1.entity_data).unwrap()["out"].clone()
     };
     assert_eq!(mapped(json!(["fn", ["x", "i"], ["str/concat", "@x", "@x"]])), json!(["aa", "bb"]));
@@ -1149,7 +1136,7 @@ fn fanout_peak_ratio(listeners: usize) -> f64 {
     let base = alloc_meter::totals().live;
     alloc_meter::reset_peak(base);
     let turn = k.program_turn();
-    turn.dispatch("Source", None, "GO", payload).unwrap();
+    support::door::run(&turn, "Source", None, "GO", payload).unwrap();
     (alloc_meter::totals().peak - base) as f64 / size
 }
 
@@ -1172,7 +1159,7 @@ fn fanout_allocs(listeners: usize, rows: usize) -> usize {
     let rows: Vec<serde_json::Value> = (0..rows).map(|i| json!({ "label": "x", "n": i })).collect();
     let payload = from_json_value::<Value>(&json!({ "rows": rows })).unwrap();
     let turn = k.program_turn();
-    count(|| turn.dispatch("Source", None, "GO", payload).unwrap()).0
+    count(|| support::door::run(&turn, "Source", None, "GO", payload).unwrap()).0
 }
 
 /// The cycle check digests a fan-out's shared payload once, not once per listener: the allocations one more listener
@@ -1214,7 +1201,7 @@ fn a_reduce_that_appends_to_its_accumulator_allocates_linearly() {
 /// Live bytes one dispatch of `trait.event` leaves behind, averaged over `runs` after a warm-up.
 fn retained_per_dispatch(k: &RuntimeKernel, trait_name: &str, event: &str, runs: usize) -> f64 {
     let turn = k.program_turn();
-    let dispatch = || turn.dispatch(trait_name, None, event, from_json_value(&json!({ "id": "c-1" })).unwrap()).unwrap();
+    let dispatch = || support::door::run(&turn, trait_name, None, event, from_json_value(&json!({ "id": "c-1" })).unwrap()).unwrap();
     for _ in 0..50 {
         dispatch();
     }
@@ -1466,7 +1453,7 @@ fn projection_allocations(fillers: usize) -> usize {
     );
     k.register_schema(projection_schema(fillers, false)).unwrap();
     let turn = k.program_turn();
-    let outcomes = turn.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let outcomes = support::door::run(&turn, "Notice", None, "GO", Value::Null).unwrap();
     let response = || EventResponse::from_process_results(&outcomes, "Notice", "GO");
     k.client_view(response());
     let full = response();
@@ -1495,7 +1482,7 @@ fn control_an_emit_a_render_pattern_names_still_reaches_the_browser() {
     );
     k.register_schema(projection_schema(2, true)).unwrap();
     let turn = k.program_turn();
-    let outcomes = turn.dispatch("Notice", None, "GO", Value::Null).unwrap();
+    let outcomes = support::door::run(&turn, "Notice", None, "GO", Value::Null).unwrap();
     let view = k.client_view(EventResponse::from_process_results(&outcomes, "Notice", "GO"));
     assert!(view.emitted_events.iter().any(|e| e.event == "NOTED"), "a pattern prop names NOTED, so it stays: {view:?}");
 }
@@ -1591,7 +1578,7 @@ fn retained_by_render(k: &RuntimeKernel, session: &str, tag: &str) -> isize {
     alloc_meter::set_metering(true);
     let before = alloc_meter::thread_held().live;
     let turn = k.host_turn(Some(session));
-    let out = turn.dispatch("Page", None, "SHOW", payload).unwrap();
+    let out = support::door::run(&turn, "Page", None, "SHOW", payload).unwrap();
     assert_eq!(out.iter().filter(|(_, r)| r.executed).count(), 1);
     drop(out);
     // Read once the render's turn has ended: the turn's own run scratch is not what the render keeps.
@@ -1787,8 +1774,8 @@ fn profile_frame_100_ticking_traits() {
         };
         for i in 0..N {
             let name = format!("FrameTicker{i}");
-            let d = turn.dispatch_tick_own(&name, None, "frameTick", Some("prof")).unwrap();
-            outcomes.push((name, d.outcome));
+            let (_, fired) = kernel.fire_due_tick(&name, "frameTick", None);
+            outcomes.extend(fired.expect("the tick was sent").unwrap());
         }
         lap(0, &mut mark, &mut stage);
         let _response = orbital_core_runtime::effects::EventResponse::from_process_results(&outcomes, "", "");

@@ -5,19 +5,18 @@
 // matches, the owned return of the uninstalled input, the wire bytes, and the measured layout, so
 // growth fails a test instead of passing silently under an expectation.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::wire::{PendingRequestWire, ServerProgressWire};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress, ServerResolve};
 use orbital_core_base::language_data::{install_language_data, language_data, load_language_data, LanguageData};
 use orbital_core_runtime::resumable::{BlockingHost, DispatchOutcomes, IoAnswer, IoReply, IoRequest, PendingRequest, Progress, ResolveProgress};
-use {orbital_core_runtime::row_query::{QueryCapabilities, RowPage}, orbital_core_base::row_set::RowSetRef};
+use {orbital_core_runtime::row_query::QueryCapabilities, orbital_core_base::row_set::RowSetRef};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_base::schema::EntityRef;
 use orbital_core_runtime::sidecar_store::{ensure_sidecar, SidecarError, SidecarFetcher};
 use orbital_core_base::behavior_packages::LockedSidecar;
-use {orbital_core_runtime::effects::response::{EventRequest, EventResponse}, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
-use serde_json::{json, Value as Json};
+use {orbital_core_runtime::effects::response::{EventRequest, EventResponse}, orbital_core_base::schema::types::OrbitalSchema};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
@@ -47,10 +46,6 @@ impl Drop for Tmp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn v(j: &Json) -> Value {
-    from_json_value(&j).expect("a value")
 }
 
 fn notes_schema() -> OrbitalSchema {
@@ -313,93 +308,12 @@ fn a_language_data_collision_returns_the_uninstalled_input_not_the_installed_dat
 // Progress / ResolveProgress / ServerProgress / ServerResolve
 // ---------------------------------------------------------------------------------------------
 
-#[test]
-fn progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
-    let server = EmbeddedServer::new(notes_schema()).unwrap();
-    let store = InMemoryEntityCache::new();
-    let mut progress: Progress<DispatchOutcomes> = server
-        .kernel()
-        .program_turn().start_dispatch("Notes", None, "SAVE", Value::Null, None, None)
-        .unwrap();
-    let mut awaits = 0;
-    let outcomes = loop {
-        match progress {
-            Progress::Done(outcomes) => break outcomes,
-            Progress::Await {
-                continuation,
-                requests,
-            } => {
-                awaits += 1;
-                assert!(awaits < 8, "the dispatch does not settle");
-                assert!(!requests.is_empty());
-                progress = server
-                    .kernel()
-                    .resume(continuation, replies(&store, &requests))
-                    .unwrap();
-            }
-        }
-    };
-    assert!(awaits >= 1, "a persist awaits the host store");
-    assert!(outcomes.iter().any(|(name, r)| name == "Notes" && r.executed));
-}
-
-fn tickets_store() -> InMemoryEntityCache {
-    let store = InMemoryEntityCache::new();
-    for row in [
-        json!({ "id": "t1", "status": "open", "owner": "u1" }),
-        json!({ "id": "t2", "status": "open", "owner": "u1" }),
-    ] {
-        store
-            .write("Ticket", row["id"].as_str().unwrap(), &v(&row))
-            .unwrap();
-    }
-    store
-}
-
 fn tickets_ref() -> RowSetRef {
     from_json_value(&json!({
         "entityType": "Ticket", "ids": ["t1", "t2"], "total": 2,
         "query": { "filter": { "kind": "compare", "field": "status", "op": "==", "value": "open" } }
     }))
     .unwrap()
-}
-
-#[test]
-fn resolve_progress_awaits_with_an_unboxed_continuation_and_resumes_by_value() {
-    let server = EmbeddedServer::new(tickets_schema()).unwrap();
-    server
-        .kernel()
-        .set_query_capabilities("Ticket", QueryCapabilities::full());
-    let store = tickets_store();
-    let mut progress: ResolveProgress = server
-        .kernel()
-        .program_turn().start_resolve_rows(&tickets_ref(), None)
-        .unwrap();
-    let mut awaits = 0;
-    let page: RowPage = loop {
-        match progress {
-            ResolveProgress::Done(page) => break page,
-            ResolveProgress::Await {
-                continuation,
-                requests,
-            } => {
-                awaits += 1;
-                assert!(awaits < 8, "the resolve does not settle");
-                if requests.is_empty() {
-                    let (landed, wait) = std::sync::mpsc::channel();
-                    continuation.when_reply_ready(Box::new(move || { let _ = landed.send(()); }));
-                    wait.recv().unwrap();
-                }
-                progress = server
-                    .kernel()
-                    .program_turn().resume_resolve_rows(continuation, replies(&store, &requests))
-                    .unwrap();
-            }
-        }
-    };
-    assert!(awaits >= 1);
-    assert_eq!(page.rows.len(), 2);
-    assert_eq!(page.total, 2);
 }
 
 #[test]

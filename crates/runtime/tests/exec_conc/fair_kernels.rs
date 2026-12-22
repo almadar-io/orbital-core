@@ -2,7 +2,6 @@
 //! kernel runs on whatever thread serves it, and threads are preempted by the OS, so one kernel's long dispatch
 //! never holds another kernel's request, nor another request of the same kernel (a kernel is no unit of exclusion).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -29,11 +28,11 @@ fn kernel() -> Arc<RuntimeKernel> {
 }
 
 fn heavy(kernel: &RuntimeKernel, n: u64) {
-    kernel.program_turn().dispatch("Desk", None, "HEAVY", from_json_value(&json!({ "n": n })).unwrap()).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Desk", None, "HEAVY", from_json_value(&json!({ "n": n })).unwrap()).unwrap();
 }
 
 fn light(kernel: &RuntimeKernel) {
-    kernel.program_turn().dispatch("Desk", None, "LIGHT", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Desk", None, "LIGHT", Value::Null).unwrap();
 }
 
 #[test]
@@ -70,7 +69,7 @@ fn inside_one_process_a_light_request_is_never_refused_and_runs_after_the_held_u
     schedule.await_at("k:unit-begin");
     let waiter = {
         let busy = Arc::clone(&busy);
-        std::thread::spawn(move || busy.program_turn().dispatch("Desk", None, "LIGHT", Value::Null).is_ok())
+        std::thread::spawn(move || crate::support::door::run(&busy.program_turn(), "Desk", None, "LIGHT", Value::Null).is_ok())
     };
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(!waiter.is_finished(), "the light request stepped Desk's process while its held unit ran");

@@ -2,7 +2,7 @@
 // program only registered in a kernel of its own. These pin what that read relies on: registering runs nothing of the
 // program, and the fact is the one `program/inputs { owners: true }` answers on the same registration.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -90,7 +90,7 @@ fn registering_a_program_runs_none_of_its_boot() {
 fn control_program_inputs_owners_on_the_registered_program_gives_the_same_fact() {
     let kernel = registered(&Arc::default());
     let read = value_to_json(&kernel.owners_fact());
-    kernel.program_turn().dispatch("Probe", None, "GO", Value::Null).expect("the probe runs");
+    door::run(&kernel.program_turn(), "Probe", None, "GO", Value::Null).expect("the probe runs");
     let snapshot = kernel.program_turn().snapshot_trait("Probe", None);
     let got = serde_json::to_value(&snapshot.entity).unwrap()["got"].clone();
     assert_eq!(snapshot.state, "done", "{got}");
@@ -145,9 +145,9 @@ fn ids(table: &Json) -> Vec<String> {
 #[test]
 fn proc_table_lists_a_row_and_a_session_sorted_with_their_kinds() {
     let kernel = proc_kernel(proc_granted());
-    kernel.program_turn().dispatch("Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
-    kernel.host_turn(Some("s1")).dispatch("View", None, "NOTE", Value::Null).expect("the session steps");
-    kernel.program_turn().dispatch("Desk", None, "TABLE", Value::Null).expect("the table reads");
+    door::run(&kernel.program_turn(), "Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
+    door::run(&kernel.host_turn(Some("s1")), "View", None, "NOTE", Value::Null).expect("the session steps");
+    door::run(&kernel.program_turn(), "Desk", None, "TABLE", Value::Null).expect("the table reads");
     let table = held(&kernel, "Desk", None, "got");
     let listed = ids(&table);
     assert_eq!(listed, { let mut sorted = listed.clone(); sorted.sort(); sorted }, "sorted by id: {table}");
@@ -160,15 +160,15 @@ fn proc_table_lists_a_row_and_a_session_sorted_with_their_kinds() {
 #[test]
 fn control_proc_table_kinds_keeps_only_the_named_kinds() {
     let kernel = proc_kernel(proc_granted());
-    kernel.program_turn().dispatch("Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
-    kernel.program_turn().dispatch("Desk", None, "ROWS", Value::Null).expect("the table reads");
+    door::run(&kernel.program_turn(), "Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
+    door::run(&kernel.program_turn(), "Desk", None, "ROWS", Value::Null).expect("the table reads");
     assert_eq!(ids(&held(&kernel, "Desk", None, "got")), vec!["Line#r1".to_string()]);
 }
 
 #[test]
 fn proc_self_inside_a_row_step_answers_the_rows_process() {
     let kernel = proc_kernel(proc_granted());
-    kernel.program_turn().dispatch("Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
+    door::run(&kernel.program_turn(), "Line", Some("r1"), "WORK", Value::Null).expect("the row steps");
     let me = held(&kernel, "Line", Some("r1"), "me");
     assert_eq!((me["id"].clone(), me["kind"].clone()), (json!("Line#r1"), json!("row")), "{me}");
 }
@@ -176,7 +176,7 @@ fn proc_self_inside_a_row_step_answers_the_rows_process() {
 #[test]
 fn control_proc_self_in_a_program_step_answers_the_program() {
     let kernel = proc_kernel(proc_granted());
-    kernel.program_turn().dispatch("Desk", None, "ME", Value::Null).expect("the step runs");
+    door::run(&kernel.program_turn(), "Desk", None, "ME", Value::Null).expect("the step runs");
     let me = held(&kernel, "Desk", None, "me");
     assert_eq!((me["id"].clone(), me["kind"].clone()), (json!("program"), json!("program")), "{me}");
 }
@@ -184,7 +184,7 @@ fn control_proc_self_in_a_program_step_answers_the_program() {
 #[test]
 fn control_proc_reads_without_the_grant_are_denied() {
     let kernel = proc_kernel(json!({ "kernel": [{ "target": "introspect", "kinds": ["read"] }] }));
-    let outcomes = kernel.program_turn().dispatch("Desk", None, "TABLE", Value::Null).unwrap();
+    let outcomes = door::run(&kernel.program_turn(), "Desk", None, "TABLE", Value::Null).unwrap();
     let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
     assert!(failure.contains("proc/table: denied"), "{failure}");
 }
@@ -199,7 +199,7 @@ fn proc_all_granted() -> Json {
 
 /// What a submit answered: `{ value: { answers, failed } }`, or the failure the whole ask met.
 fn submit(kernel: &RuntimeKernel, cmds: Json) -> Json {
-    kernel.program_turn().dispatch("Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+    door::run(&kernel.program_turn(), "Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
     held(kernel, "Desk", None, "got")
 }
 
@@ -213,7 +213,7 @@ fn answers(got: &Json) -> Vec<Json> {
 }
 
 fn table(kernel: &RuntimeKernel) -> Json {
-    kernel.program_turn().dispatch("Desk", None, "TABLE", Value::Null).expect("the table reads");
+    door::run(&kernel.program_turn(), "Desk", None, "TABLE", Value::Null).expect("the table reads");
     held(kernel, "Desk", None, "got")
 }
 
@@ -444,7 +444,7 @@ fn a_held_post_does_not_block_a_kernel_step_of_the_same_process() {
     kernel.hold_mail_for_opener();
     submit(&kernel, json!([{ "post": { "id": "program", "trait": "Desk", "message": { "event": "ME" } } }]));
     assert_eq!(entry(&table(&kernel), "program").unwrap()["mailbox"], 1, "the post waits for the opener");
-    kernel.program_turn().dispatch("Desk", None, "ME", Value::Null).expect("the program's own step completes beside the held mail");
+    door::run(&kernel.program_turn(), "Desk", None, "ME", Value::Null).expect("the program's own step completes beside the held mail");
     assert_eq!(held(&kernel, "Desk", None, "me")["id"], json!("program"), "the step ran");
     let taken = submit(&kernel, json!([{ "take": { "id": "program" } }]));
     assert_eq!(answers(&taken)[0]["event"], "ME", "{taken}");
@@ -457,7 +457,7 @@ fn control_a_take_after_a_kernel_step_answers_the_held_mail_in_order() {
     submit(&kernel, json!([
         { "post": { "id": "program", "trait": "Desk", "message": { "event": "A" } } },
         { "post": { "id": "program", "trait": "Desk", "message": { "event": "B" } } }]));
-    kernel.program_turn().dispatch("Desk", None, "ME", Value::Null).expect("the step runs");
+    door::run(&kernel.program_turn(), "Desk", None, "ME", Value::Null).expect("the step runs");
     let taken = submit(&kernel, json!([{ "take": { "id": "program" } }, { "take": { "id": "program" } }]));
     assert_eq!((answers(&taken)[0]["event"].clone(), answers(&taken)[1]["event"].clone()), (json!("A"), json!("B")), "{taken}");
 }
@@ -614,7 +614,7 @@ fn monitored_of(program: OrbitalSchema) -> Arc<RuntimeKernel> {
     kernel.register_schema(program).expect("the program registers");
     kernel.serve_here();
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
-    kernel.program_turn().dispatch("Watch", Some("w1"), "MON", Value::Null).expect("the watcher monitors the line");
+    door::run(&kernel.program_turn(), "Watch", Some("w1"), "MON", Value::Null).expect("the watcher monitors the line");
     kernel
 }
 
@@ -685,7 +685,7 @@ fn sentinel_program() -> OrbitalSchema {
 fn sentinel_monitoring(id: &str) -> Arc<RuntimeKernel> {
     let kernel = monitored_of(sentinel_program());
     let cmds = from_json_value::<Value>(&json!({ "cmds": [{ "monitor": { "id": id } }] })).unwrap();
-    kernel.program_turn().dispatch("Sentinel", None, "MON", cmds).expect("the sentinel monitors");
+    door::run(&kernel.program_turn(), "Sentinel", None, "MON", cmds).expect("the sentinel monitors");
     kernel
 }
 
@@ -730,7 +730,7 @@ fn unkeyed_probe_kernel() -> Arc<RuntimeKernel> {
 #[test]
 fn proc_submit_a_monitor_from_an_unkeyed_traits_row_is_refused_as_invalid() {
     let kernel = unkeyed_probe_kernel();
-    kernel.program_turn().dispatch("Probe", Some("p1"), "MON", Value::Null).expect("the probe row steps");
+    door::run(&kernel.program_turn(), "Probe", Some("p1"), "MON", Value::Null).expect("the probe row steps");
     let answer = held(&kernel, "Probe", Some("p1"), "answer");
     assert_eq!(answer["value"]["failed"], 0, "{answer}");
     assert_eq!(answer["value"]["answers"][0]["failure"]["kind"], "invalid", "{answer}");
@@ -741,7 +741,7 @@ fn proc_submit_a_monitor_from_an_unkeyed_traits_row_is_refused_as_invalid() {
 #[test]
 fn control_proc_submit_a_monitor_from_an_unkeyed_traits_singleton_still_registers() {
     let kernel = unkeyed_probe_kernel();
-    kernel.program_turn().dispatch("Probe", None, "MON", Value::Null).expect("the probe steps");
+    door::run(&kernel.program_turn(), "Probe", None, "MON", Value::Null).expect("the probe steps");
     let answer = held(&kernel, "Probe", None, "answer");
     assert_eq!(answer["value"]["failed"], Json::Null, "{answer}");
 }
@@ -751,7 +751,7 @@ fn proc_down_a_monitored_session_that_ends_notifies_with_ended() {
     let kernel = monitored_of(sentinel_program());
     submit(&kernel, json!([{ "create": { "kind": "session", "key": "tab-a" } }]));
     let cmds = from_json_value::<Value>(&json!({ "cmds": [{ "monitor": { "id": "session:tab-a" } }] })).unwrap();
-    kernel.program_turn().dispatch("Sentinel", None, "MON", cmds).expect("the sentinel monitors the session");
+    door::run(&kernel.program_turn(), "Sentinel", None, "MON", cmds).expect("the sentinel monitors the session");
     kernel.free_session("tab-a");
     settle(&kernel);
     let down = held(&kernel, "Sentinel", None, "down");

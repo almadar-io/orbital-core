@@ -1,6 +1,5 @@
 // One `now` stamp per dispatch: every guard, effect and cascaded listener in a dispatch reads the same value.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
@@ -81,10 +80,17 @@ fn field(
 }
 
 fn go(kernel: &RuntimeKernel) -> Vec<(String, orbital_core_runtime::process_result::ProcessEventResult)> {
-    kernel
-        .program_turn()
-        .dispatch("Source", None, "GO", Value::Object(Default::default()))
+    crate::support::door::run(&kernel.program_turn(), "Source", None, "GO", Value::Object(Default::default())).unwrap()
+}
+
+fn tick(kernel: &RuntimeKernel) -> orbital_core_runtime::process_result::ProcessEventResult {
+    let start = orbital_core_runtime::kernel::viewer_dispatch::isolated_step_start("Source".to_string(), None, "beat".to_string(), Value::Null, Some("beat".to_string()), None);
+    crate::support::door::run_start(&kernel.program_turn(), None, start)
         .unwrap()
+        .into_iter()
+        .find(|(trait_name, _)| trait_name == "Source")
+        .expect("the tick's step answers")
+        .1
 }
 
 #[test]
@@ -111,9 +117,9 @@ fn each_dispatch_gets_its_own_later_stamp() {
 #[test]
 fn each_tick_firing_is_stamped_on_its_own() {
     let kernel = kernel();
-    let first = kernel.program_turn().process_tick("Source", None, "beat").unwrap();
+    let first = tick(&kernel);
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let second = kernel.program_turn().process_tick("Source", None, "beat").unwrap();
+    let second = tick(&kernel);
     let at = |r: &orbital_core_runtime::process_result::ProcessEventResult| {
         r.entity_data
             .to_value()

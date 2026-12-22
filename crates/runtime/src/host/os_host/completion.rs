@@ -853,7 +853,7 @@ pub struct Requester {
 
 impl Requester {
     /// The requester of a dispatch `session`'s client made, for a host crate's tests.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn for_client(session: &str) -> Self {
         let context = crate::kernel::viewer_dispatch::RunContext::detached().in_session(Some(Arc::from(session)));
         Requester { client_id: Some(session.to_string()), context: Arc::new(context), ..Requester::default() }

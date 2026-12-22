@@ -2,7 +2,6 @@
 //! instance, or a keyed row), and a `listens` edge between owners is a message; the fact is static, read once from
 //! the registered program.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use serde_json::{json, Value as Json};
@@ -93,7 +92,7 @@ fn cascade_program() -> OrbitalSchema {
 fn each_outcome_reports_its_owner_and_whether_it_crossed() {
     let kernel = crate::support::TestKernel::server().register(cascade_program());
     let turn = kernel.host_turn(Some("s1"));
-    let outcomes = turn.dispatch("View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+    let outcomes = crate::support::door::run(&turn, "View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
     let owners = kernel.outcome_owners(&outcomes);
     let seen: Vec<(String, String, &str, bool)> = outcomes
         .iter()
@@ -114,7 +113,7 @@ fn each_outcome_reports_its_owner_and_whether_it_crossed() {
 fn each_hop_on_the_wire_carries_the_owner_and_crossing_of_its_outcome() {
     let kernel = crate::support::TestKernel::server().register(cascade_program());
     let turn = kernel.host_turn(Some("s1"));
-    let outcomes = turn.dispatch("View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+    let outcomes = crate::support::door::run(&turn, "View", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
     let mut response = orbital_core_runtime::effects::response::EventResponse::success("");
     kernel.stamp_hops(&mut response, &outcomes);
     let hops = response.transitions.expect("the dispatch ran steps");
@@ -149,7 +148,7 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
     let kernel = crate::support::TestKernel::server().register(painting_program());
     {
         let turn = kernel.host_turn(Some("ana"));
-        turn.dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+        crate::support::door::run(&turn, "Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     }
     let tables = value_to_json(&kernel.tables_fact());
     assert!(table_entries(&tables, "renders") > 0, "the painted instance is not counted: {tables}");
@@ -180,7 +179,7 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
 #[test]
 fn a_dispatch_on_a_thread_that_never_entered_a_session_leaves_no_thread_table() {
     let kernel = crate::support::TestKernel::server().register(painting_program());
-    let outcomes = kernel.program_turn().dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Page" && r.executed), "control: the dispatch ran its step");
     let tables = value_to_json(&kernel.tables_fact());
     for gone in ["sessionThreads", "askerThreads", "seamThreads", "runIdentities"] {

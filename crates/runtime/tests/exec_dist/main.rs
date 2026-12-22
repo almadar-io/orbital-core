@@ -3,7 +3,6 @@
 
 mod client_lazy_page;
 mod client_core_server_resolve;
-mod client_only_ignores_host_state;
 mod client_stale_server_copy;
 mod owner_decided_residence;
 mod client_leg_parity;
@@ -36,5 +35,4 @@ mod server_page_access_reach;
 mod server_transitions;
 mod client_kv_host_ask;
 mod client_browser_host_ask;
-mod client_kept_answer_then_host;
 mod client_mounted_view;

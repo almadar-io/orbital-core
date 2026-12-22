@@ -315,6 +315,65 @@ fn two_page_schema() -> OrbitalSchema {
 }
 
 #[test]
+fn a_viewer_change_opens_the_page_the_kernel_names() {
+    use crate::kernel::page_circuit::HostCredential;
+    let mut program = serde_json::to_value(two_page_schema()).unwrap();
+    program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+    let mut core = opened(from_json_value(&program).unwrap());
+    core.post(ClientIn::Credential { credential: HostCredential::Absent });
+    go(&mut core, "/vault", None);
+    assert_eq!(core.sign_in, Some(Some("/vault".to_string())), "control: signed out, the host is asked to sign in");
+    core.post(ClientIn::Credential { credential: HostCredential::Held });
+    core.run_blocking();
+    assert_eq!(core.current_page.as_deref(), Some("Vault"));
+}
+
+/// A viewer signed in on `/vault`, a gated page of a program whose sign-in is the host's own screen.
+fn signed_in_at_vault() -> ClientCore {
+    let mut program = serde_json::to_value(two_page_schema()).unwrap();
+    program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
+    program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
+    let mut core = opened(from_json_value(&program).unwrap());
+    core.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Held });
+    go(&mut core, "/vault", None);
+    assert_eq!(core.current_page.as_deref(), Some("Vault"));
+    core
+}
+
+#[test]
+fn a_finished_sign_out_starts_a_fresh_client_that_asks_the_host_to_sign_in_again() {
+    let mut core = signed_in_at_vault();
+    assert!(!core.page_main_contents().is_empty(), "control: a signed-in viewer is shown the gated page");
+    core.entities.insert("Note".into(), vec![Arc::new(Value::string("the last viewer's row"))]);
+    let before = core.client().map(str::to_string);
+    core.post(ClientIn::HostAsked { op: "auth/sign-out".into(), succeeded: true });
+    core.run_blocking();
+    assert_ne!(core.client().map(str::to_string), before, "the last viewer's client went on");
+    assert!(core.entities.is_empty(), "the last viewer's rows stayed");
+    assert!(core.page_main_contents().is_empty(), "a signed-out viewer is shown the gated page");
+    assert_eq!(core.sign_in.take(), Some(Some("/vault".to_string())));
+    core.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Held });
+    core.run_blocking();
+    assert!(core.current_page.as_deref() == Some("Vault") && !core.page_main_contents().is_empty(), "signing in again leads back");
+}
+
+#[test]
+fn an_answer_the_last_viewers_client_asked_for_reaches_nobody() {
+    let mut core = signed_in_at_vault();
+    let late = |core: &ClientCore| HostAnswer { client: core.client().unwrap().to_string(), answered: HostAnswered::Registered(Err(BridgeError::Network("late".into()))) };
+    let answer = late(&core);
+    core.post(ClientIn::HostAsked { op: "auth/sign-out".into(), succeeded: true });
+    core.run_blocking();
+    let posted = |core: &ClientCore| core.driver.as_ref().unwrap().post(ClientIn::Wake);
+    let before = posted(&core);
+    core.answer(answer);
+    assert_eq!(posted(&core), before + 1, "the late answer was posted to the next viewer's client");
+    core.answer(late(&core));
+    assert_eq!(posted(&core), before + 3, "control: the client's own answer is posted");
+}
+
+#[test]
 fn the_page_marked_initial_opens_not_the_first() {
     let mut schema = two_page_schema();
     let pages = schema.orbitals[0].pages.as_mut().unwrap();

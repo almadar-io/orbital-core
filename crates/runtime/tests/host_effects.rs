@@ -2,7 +2,6 @@
 // host ask each, the principal comes from the dispatch's @user and never the program, and a failure fires
 // the declared route with `{ error }` and no ask.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use crate::support;
 
@@ -1613,7 +1612,6 @@ mod os_completion {
 
     struct Wired {
         kernel: Arc<RuntimeKernel>,
-        sink: Arc<KernelCompletionSink>,
         handles: Arc<OsHandles>,
         done: mpsc::Receiver<(String, Result<usize, String>)>,
     }
@@ -1706,8 +1704,8 @@ mod os_completion {
             },
         );
         let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, on_done));
-        handles.completions.set_sink(sink.clone());
-        Wired { kernel, sink, handles, done }
+        handles.completions.set_sink(sink);
+        Wired { kernel, handles, done }
     }
 
     fn getenv_reply(name: &str, key: Option<&str>) -> (String, serde_json::Value) {
@@ -1742,10 +1740,8 @@ mod os_completion {
             }
             other => BlockingHost { source: store.as_ref(), service: None, substrate: None }.answer(other),
         });
-        let on_done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
-        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, on_done));
-        let progress = kernel.program_turn().start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
-        sink.drive(progress).unwrap();
+        let _sink = crate::support::hosted(&kernel, answer);
+        crate::support::door::run(&kernel.program_turn(), "Sup", None, "GO", Value::Null).unwrap();
         let held = kernel.program_turn().snapshot_trait("Sup", None);
         (held.state, serde_json::to_value(&held.entity).unwrap()["got"].clone())
     }
@@ -1768,8 +1764,7 @@ mod os_completion {
 
     /// The states `Sup` ended its GO dispatch in.
     fn go_sup(wired: &Wired) -> Vec<String> {
-        let progress = wired.kernel.program_turn().start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
-        let outcomes = wired.sink.drive(progress).unwrap();
+        let outcomes = crate::support::door::run(&wired.kernel.program_turn(), "Sup", None, "GO", Value::Null).unwrap();
         outcomes.iter().filter(|(name, _)| name == "Sup").map(|(_, step)| step.new_state.clone()).collect()
     }
 
@@ -1934,8 +1929,7 @@ mod os_completion {
     fn control_an_unkeyed_read_file_is_answered_inline() {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
-        let progress = wired.kernel.program_turn().start_dispatch("Sup", None, "SLURP_NOW", Value::Null, None, None).unwrap();
-        wired.sink.drive(progress).unwrap();
+        crate::support::door::run(&wired.kernel.program_turn(), "Sup", None, "SLURP_NOW", Value::Null).unwrap();
         let held = wired.kernel.program_turn().snapshot_trait("Sup", None);
         assert_eq!(held.state, "slurped", "answered within the SLURP_NOW dispatch");
         assert_eq!(held.entity.get_path("data").as_deref(), Some(&Value::bytes(b"hello".to_vec())));
@@ -1946,8 +1940,7 @@ mod os_completion {
     fn a_keyed_routed_read_file_is_delivered_as_its_own_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let (wired, _) = wired_file(dir.path());
-        let progress = wired.kernel.program_turn().start_dispatch("Sup", None, "SLURP", Value::Null, None, None).unwrap();
-        let outcomes = wired.sink.drive(progress).unwrap();
+        let outcomes = crate::support::door::run(&wired.kernel.program_turn(), "Sup", None, "SLURP", Value::Null).unwrap();
         // The dispatch's own outcome: its completion may already run on another thread once it ended.
         let ended: Vec<&str> = outcomes.iter().filter(|(name, _)| name == "Sup").map(|(_, step)| step.new_state.as_str()).collect();
         assert_eq!(ended, ["slurping"], "the SLURP dispatch does not take the read in place");
@@ -2065,8 +2058,7 @@ mod os_completion {
     fn control_the_same_chain_answered_inline_is_still_cut_at_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let wired = chain_wired(dir.path(), None, CHAIN_LIMIT);
-        let progress = wired.kernel.program_turn().start_dispatch("Sup", None, "GO", Value::Null, None, None).unwrap();
-        let outcomes = wired.sink.drive(progress).unwrap();
+        let outcomes = crate::support::door::run(&wired.kernel.program_turn(), "Sup", None, "GO", Value::Null).unwrap();
         assert!(outcomes.iter().any(|(_, result)| result.cascade_cut.is_some()), "an inline chain must hit CROSS_TRAIT_CASCADE_CAP");
         assert_ne!(wired.kernel.program_turn().snapshot_trait("Sup", None).state, "done");
         assert!(number_of(&wired, "n") < CHAIN_LIMIT as f64);
@@ -2849,9 +2841,8 @@ mod os_grants_per_orbital {
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_runtime::kernel::RuntimeKernel;
     use orbital_core_runtime::native_host::NativeHost;
-    use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink};
+    use orbital_core_runtime::os_host::completion::CompletionAnswerer;
     use orbital_core_runtime::os_host::OsHandles;
-    use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes};
     use std::sync::Arc;
 
     fn orbital(name: &str, trait_name: &str, grants: Option<Json>) -> Json {
@@ -2892,11 +2883,8 @@ mod os_grants_per_orbital {
             Arc::new(OsHandles::default()),
         );
         let answer: Arc<dyn CompletionAnswerer> = Arc::new(host);
-        let on_done: Arc<CompletionDone> =
-            Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
-        let sink = KernelCompletionSink::new(kernel.clone(), answer, on_done);
-        let progress = kernel.program_turn().start_dispatch(trait_name, None, "GO", Value::Null, None, None).unwrap();
-        sink.drive(progress).unwrap();
+        let _sink = crate::support::hosted(&kernel, answer);
+        crate::support::door::run(&kernel.program_turn(), trait_name, None, "GO", Value::Null).unwrap();
         kernel.program_turn().snapshot_trait(trait_name, None).state
     }
 

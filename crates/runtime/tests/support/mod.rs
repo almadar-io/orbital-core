@@ -13,6 +13,7 @@ use serde_json::{json, Value as Json};
 use std::sync::Arc;
 
 pub mod door;
+pub mod served;
 
 pub fn schema(value: Json) -> OrbitalSchema {
     from_json_value(&value).expect("test schema parses")

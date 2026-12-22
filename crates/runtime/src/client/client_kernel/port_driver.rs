@@ -114,6 +114,7 @@ pub struct PortDriver {
     port: ClientPort,
     bridge: Option<Arc<dyn ServerBridge>>,
     schema: OrbitalSchema,
+    lazy: Option<Arc<dyn crate::LazySource>>,
     keeper: Option<Arc<dyn PortKeeper>>,
     feed: Mutex<FeedSlot>,
 }
@@ -135,7 +136,21 @@ impl PortDriver {
         bridge: Option<Arc<dyn ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy)?, bridge, schema, keeper: None, feed: Mutex::default() })
+        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone())?, bridge, schema, lazy, keeper: None, feed: Mutex::default() })
+    }
+
+    /// A new client of the same program on the same bridge, holding what this one's host kept and the credential it told:
+    /// no row, state or answer of the last viewer's is in it (EXEC-IDENTITY-4).
+    pub fn afresh(&self) -> Result<Self, crate::kernel::EntryError> {
+        let mut next = Self::new(self.schema.clone(), super::next_client_id(), self.bridge.clone(), self.lazy.clone())?;
+        if let Some(keeper) = &self.keeper {
+            next.post(keeper.kept());
+            next = next.keeping(Arc::clone(keeper));
+        }
+        if let Some(credential) = self.port.kernel().embedded().kernel().host_credential() {
+            next.post(ClientIn::Credential { credential });
+        }
+        Ok(next)
     }
 
     /// Keep what the port asks to keep across a restart in `keeper`.
@@ -144,7 +159,7 @@ impl PortDriver {
         self
     }
 
-    /// Whether this host can open a live stream: only then does it post [`ClientIn::FeedStart`].
+    /// Whether this host can open a live stream: only then does it post [`ClientIn::Views`] with `feed`.
     pub fn feeds(&self) -> bool {
         self.bridge.is_some()
     }

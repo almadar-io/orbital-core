@@ -2,13 +2,12 @@
 //! go on meanwhile; once every child is parked, the run waits on all of their replies with one wake: a viewer's message
 //! parks, a host's thread waits in place. No child steps another owner's state in place.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
+use orbital_core_runtime::kernel::viewer_dispatch::{event_start, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink, OsCompletionSink};
 use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
@@ -209,7 +208,7 @@ fn go(served: &Served, viewer: &str) -> Receiver<Result<DispatchOutcomes, String
     let (kernel, viewer) = (Arc::clone(&served.kernel), viewer.to_string());
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&viewer));
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+        let start = event_start("Desk".into(), None, "GO".into(), Value::Null, None, None, None);
         let result = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start)) {
             Ok(reply) => reply.wait().map_err(|e| e.to_string()),
             Err(_) => Err("answered back to run in place".to_string()),
@@ -297,7 +296,7 @@ fn unserved() -> DispatchOutcomes {
     kernel.register_schema(ordered_program(true)).unwrap();
     let rows = InMemoryEntityCache::new();
     let _ = rows;
-    let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(|turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+    let start = event_start("Desk".into(), None, "GO".into(), Value::Null, None, None, None);
     kernel.host_turn(Some("order-alone")).post_dispatch(ViewerDispatch::new(Some("order-alone".to_string()), None, start), orbital_core_runtime::kernel::viewer_dispatch::PostTo::Viewer).wait().unwrap()
 }
 
@@ -318,7 +317,7 @@ fn go_program(served: &Served) -> Receiver<Result<DispatchOutcomes, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let kernel = Arc::clone(&served.kernel);
     std::thread::spawn(move || {
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", Value::Null, None, None));
+        let start = event_start("Desk".into(), None, "GO".into(), Value::Null, None, None, None);
         let result = match kernel.program_turn().send_program_dispatch(ViewerDispatch::new(None, None, start)) {
             Ok(reply) => reply.wait().map_err(|e| e.to_string()),
             Err(_) => Err("answered back to run in place".to_string()),

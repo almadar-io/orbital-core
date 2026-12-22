@@ -8,7 +8,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
-use orbital_core_runtime::kernel::{RuntimeKernel, TurnSteps};
+use orbital_core_runtime::kernel::RuntimeKernel;
 use serde_json::{json, Value as Json};
 use std::sync::Arc;
 
@@ -74,17 +74,17 @@ fn held(kernel: &RuntimeKernel) -> Json {
 }
 
 fn read(kernel: &RuntimeKernel, event: &str) -> Json {
-    kernel.program_turn().dispatch("Desk", None, event, Value::Null).expect("the read runs");
+    crate::support::door::run(&kernel.program_turn(), "Desk", None, event, Value::Null).expect("the read runs");
     held(kernel)
 }
 
 fn submit(kernel: &RuntimeKernel, cmds: Json) -> Json {
-    kernel.program_turn().dispatch("Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+    crate::support::door::run(&kernel.program_turn(), "Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
     held(kernel)
 }
 
 fn psubmit(kernel: &RuntimeKernel, cmds: Json) -> Json {
-    kernel.program_turn().dispatch("Desk", None, "PSUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+    crate::support::door::run(&kernel.program_turn(), "Desk", None, "PSUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
     held(kernel)
 }
 
@@ -106,7 +106,7 @@ fn created(kernel: &RuntimeKernel) {
 }
 
 fn step(kernel: &RuntimeKernel, event: &str) -> (Json, Vec<String>) {
-    kernel.program_turn().dispatch("Desk", None, event, Value::Null).expect("the step runs");
+    crate::support::door::run(&kernel.program_turn(), "Desk", None, event, Value::Null).expect("the step runs");
     let entity = serde_json::to_value(&kernel.program_turn().snapshot_trait("Desk", None).entity).unwrap();
     let entries = entity["queues"][0]["entries"].as_array().unwrap_or_else(|| panic!("the here queue: {entity}")).iter().map(|entry| entry["process"].as_str().unwrap().to_string()).collect();
     (entity["answer"].clone(), entries)
@@ -157,7 +157,7 @@ fn sched_queues_lists_the_here_queue_first_then_each_slot_in_pick_order() {
 fn control_sched_reads_without_the_grant_are_denied() {
     let kernel = sched_kernel(json!({ "kernel": [{ "target": "introspect", "kinds": ["read"] }] }));
     for (event, op) in [("SLOTS", "sched/slots"), ("QUEUES", "sched/queues"), ("RECORDED", "sched/recorded"), ("UNITS", "sched/units")] {
-        let outcomes = kernel.program_turn().dispatch("Desk", None, event, Value::Null).unwrap();
+        let outcomes = crate::support::door::run(&kernel.program_turn(), "Desk", None, event, Value::Null).unwrap();
         let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
         assert!(failure.contains(&format!("{op}: denied")), "{failure}");
     }

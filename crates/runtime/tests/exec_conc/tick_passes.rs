@@ -1,8 +1,7 @@
 //! P-058 L4: a tick pass is data, the due ticks it found; each is a program message of its own, run in bounded turns that park on a
 //! store call, sent again only once its last firing has ended, dropped and counted when the mailbox is full.
 
-use orbital_core_runtime::kernel::TurnSteps;
-use super::owner_kernels::served_with;
+use crate::support::served::served_with;
 use orbital_core_base::bus_event::tick_event_key;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
@@ -229,7 +228,7 @@ fn begin_call(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str) ->
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&viewer));
-        let start: orbital_core_runtime::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch("View", None, event, Value::Null, None, None));
+        let start = orbital_core_runtime::kernel::viewer_dispatch::event_start("View".into(), None, event.into(), Value::Null, None, None, None);
         let begun = match turn.send_viewer_dispatch(ViewerDispatch::new(Some(viewer.clone()), None, start)) {
             Ok(reply) => (true, reply.wait().map_err(|e| e.to_string())),
             Err(_) => (false, Err("answered back to run in place".to_string())),
@@ -353,7 +352,7 @@ fn a_pass_of_many_due_ticks_is_one_turn_per_tick_and_the_programs_next_message_w
         assert_eq!(served.kernel.send_due_tick("Clock", tick), DueTickSent::Sent, "{tick}");
     }
     {
-        served.kernel.detached_turn().dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
+        crate::support::door::run(&served.kernel.detached_turn(), "Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
     }
     schedule.run_free();
     until("the ticks and the row's message ran", || settled(&served.kernel) && line_state(&served.kernel, "between") == "touched");
@@ -560,7 +559,7 @@ mod guest_ticker {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
         kernel.register_schema(schema).unwrap();
         kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(Host { kernel: guest_kernel, crash }))));
-        let guest = kernel.program_turn().dispatch("Opener", None, "GO", payload(json!({ "program": serde_json::to_value(ticking_guest()).unwrap() }))).unwrap();
+        let guest = crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload(json!({ "program": serde_json::to_value(ticking_guest()).unwrap() }))).unwrap();
         drop(guest);
         let handle = serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()["guest"].as_str().unwrap_or_default().to_string();
         (kernel, handle)
@@ -572,7 +571,7 @@ mod guest_ticker {
 
     /// The `emitted` items a pass painted, none when it was idle.
     fn emitted(kernel: &RuntimeKernel, handle: &str) -> usize {
-        match kernel.program_turn().guest_tick_pass(handle).unwrap() {
+        match kernel.guest_live_pass(handle).unwrap() {
             orbital_core_runtime::kernel::GuestTicks::Painted(answer) => value_to_json(&answer)["emitted"].as_array().map_or(0, Vec::len),
             _ => 0,
         }
@@ -680,7 +679,7 @@ mod guest_ticker {
         let (guest, schedule) = guest_served(None);
         let (opener, _handle) = opener_of(Arc::clone(&guest.kernel), None);
         until("the guest ticked", || beats(&schedule) >= 2);
-        opener.program_turn().dispatch("Opener", None, "SHUT", Value::Null).unwrap();
+        crate::support::door::run(&opener.program_turn(), "Opener", None, "SHUT", Value::Null).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         until("the ticks sent ended", || settled(&guest.kernel));
         let closed = beats(&schedule);
