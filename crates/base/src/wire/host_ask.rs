@@ -34,6 +34,11 @@ pub enum RelayedAnswer {
 }
 
 impl RelayedAnswer {
+    /// A host's answer for an ask it has no action for.
+    pub fn for_unanswered(op: &str) -> RelayedAnswer {
+        RelayedAnswer::Unprovided { unprovided: op.to_string() }
+    }
+
     /// An `Unprovided` answer as the `unavailable` refusal `message` words for its op; any other answer unchanged.
     pub fn refuse_unprovided(&self, message: impl FnOnce(&str) -> String) -> RelayedAnswer {
         match self {
@@ -168,6 +173,13 @@ mod tests {
         let refused = answer(r#"{"error":"x","kind":"invalid"}"#).unwrap();
         assert!(route(&ask(Some("TICKED"), None, None), &refused).is_none());
         assert!(route(&RelayedAsk { op: "audio/clock".into(), args: vec![], completion: None }, &refused).is_none());
+    }
+
+    #[test]
+    fn g_cross_1286_for_unanswered_is_unprovided_for_every_op() {
+        for op in ["host/ask", "audio/clock"] {
+            assert_eq!(RelayedAnswer::for_unanswered(op), RelayedAnswer::Unprovided { unprovided: op.into() });
+        }
     }
 
     #[test]

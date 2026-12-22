@@ -4,6 +4,9 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use serde::Serialize;
+
+use crate::json_value::value_to_json;
 use crate::os::{OsError, OsErrorKind, OsOp};
 use crate::os_grants::KvMode;
 use crate::value::Value;
@@ -28,6 +31,91 @@ pub struct KvRequest {
     pub store: String,
     pub mode: KvMode,
     pub action: KvAction,
+}
+
+/// The answer a host outside the kernel reads for a checked `kv/` ask: `{"ok":…}` or `{"error":{kind,message}}`.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KvCheckWire {
+    Ok(KvCheckedWire),
+    Error(OsError),
+}
+
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KvCheckedWire {
+    pub store: String,
+    pub mode: KvMode,
+    pub action: KvActionWire,
+}
+
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum KvActionWire {
+    Get {
+        key: String,
+    },
+    Put {
+        key: String,
+        #[cfg_attr(feature = "ts-export", ts(type = "JsonValue"))]
+        value: serde_json::Value,
+    },
+    Delete {
+        key: String,
+    },
+    Scan {
+        prefix: String,
+        limit: Option<usize>,
+    },
+    Batch {
+        ops: Vec<KvBatchOpWire>,
+    },
+}
+
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum KvBatchOpWire {
+    Put {
+        key: String,
+        #[cfg_attr(feature = "ts-export", ts(type = "JsonValue"))]
+        value: serde_json::Value,
+    },
+    Delete {
+        key: String,
+    },
+}
+
+impl From<BatchOp> for KvBatchOpWire {
+    fn from(op: BatchOp) -> Self {
+        match op {
+            BatchOp::Put(key, value) => Self::Put { key, value: value_to_json(&value) },
+            BatchOp::Delete(key) => Self::Delete { key },
+        }
+    }
+}
+
+impl From<KvAction> for KvActionWire {
+    fn from(action: KvAction) -> Self {
+        match action {
+            KvAction::Get { key } => Self::Get { key },
+            KvAction::Put { key, value } => Self::Put { key, value: value_to_json(&value) },
+            KvAction::Delete { key } => Self::Delete { key },
+            KvAction::Scan { prefix, limit } => Self::Scan { prefix, limit },
+            KvAction::Batch(ops) => Self::Batch { ops: ops.into_iter().map(KvBatchOpWire::from).collect() },
+        }
+    }
+}
+
+impl From<Result<KvRequest, OsError>> for KvCheckWire {
+    fn from(checked: Result<KvRequest, OsError>) -> Self {
+        match checked {
+            Ok(KvRequest { store, mode, action }) => Self::Ok(KvCheckedWire { store, mode, action: action.into() }),
+            Err(error) => Self::Error(error),
+        }
+    }
 }
 
 pub fn fail(op: OsOp, kind: OsErrorKind, what: impl std::fmt::Display) -> OsError {
@@ -192,6 +280,38 @@ mod tests {
         assert_eq!(keys(order_scan(entries.clone(), "a", None)), vec!["a1", "a2"]);
         assert_eq!(keys(order_scan(entries.clone(), "", Some(3))), vec!["a1", "a2", "b"]);
         assert_eq!(keys(order_scan(entries, "", None))[3..], ["\u{FFFF}", "\u{10000}"]);
+    }
+
+    #[test]
+    fn g_cross_1285_the_check_answer_keeps_its_json_shape() {
+        let text = |op, args: &[Value]| {
+            crate::js_readable::to_js_readable_json(&KvCheckWire::from(check_request(op, args))).unwrap()
+        };
+        assert_eq!(
+            text(OsOp::KvGet, &[s("st"), s("k")]),
+            r#"{"ok":{"store":"st","mode":"read","action":{"kind":"get","key":"k"}}}"#
+        );
+        assert_eq!(
+            text(OsOp::KvPut, &[s("st"), s("k"), Value::Number(1.0)]),
+            r#"{"ok":{"store":"st","mode":"write","action":{"kind":"put","key":"k","value":1}}}"#
+        );
+        assert_eq!(
+            text(OsOp::KvDelete, &[s("st"), s("k")]),
+            r#"{"ok":{"store":"st","mode":"write","action":{"kind":"delete","key":"k"}}}"#
+        );
+        assert_eq!(
+            text(OsOp::KvScan, &[s("st"), s("p")]),
+            r#"{"ok":{"store":"st","mode":"read","action":{"kind":"scan","prefix":"p","limit":null}}}"#
+        );
+        let ops: Value = crate::json_value::from_json_str(r#"[{"kind":"put","key":"a","value":true},{"kind":"delete","key":"b"}]"#).unwrap();
+        assert_eq!(
+            text(OsOp::KvBatch, &[s("st"), ops]),
+            r#"{"ok":{"store":"st","mode":"write","action":{"kind":"batch","ops":[{"kind":"put","key":"a","value":true},{"kind":"delete","key":"b"}]}}}"#
+        );
+        assert_eq!(
+            text(OsOp::KvGet, &[s("../x"), s("k")]),
+            r#"{"error":{"kind":"invalid","message":"kv/get: kv store name \"../x\" is not [A-Za-z0-9._-]+"}}"#
+        );
     }
 
     #[test]

@@ -1728,11 +1728,11 @@ fn a_group_is_on_screen_unless_it_painted_and_none_of_it_is_visible() {
 fn report_presence_pauses_and_resumes_a_visible_tick() {
     let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
     let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
-    core.report_presence(&HashMap::from([(name.clone(), false)]));
+    core.report_presence(&[(name.as_str(), false)]);
     core.run_blocking();
     core.take_painted();
     assert!(!core.drive_ticks_blocking());
-    core.report_presence(&HashMap::from([(name, true)]));
+    core.report_presence(&[(name.as_str(), true)]);
     core.run_blocking();
     core.take_painted();
     assert!(core.drive_ticks_blocking());
@@ -1744,7 +1744,7 @@ fn starting_a_client_posts_no_presence_and_an_unreported_trait_still_ticks() {
     assert!(core.on_screen_reported.is_empty(), "start seeds no presence report");
     assert!(core.drive_ticks_blocking(), "a trait no host reported is on screen by the kernel's default");
     let name = core.schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
-    core.report_presence(&HashMap::from([(name.clone(), true)]));
+    core.report_presence(&[(name.as_str(), true)]);
     assert_eq!(core.on_screen_reported.get(&name), Some(&true), "the first real report is still posted");
 }
 
@@ -1766,7 +1766,7 @@ fn shared_pair_core() -> ClientCore {
 #[test]
 fn a_shared_group_with_one_member_reported_off_screen_and_one_unreported_follows_the_kernel_default() {
     let mut core = shared_pair_core();
-    core.report_presence(&HashMap::from([("T".to_string(), false)]));
+    core.report_presence(&[("T", false)]);
     core.run_blocking();
     core.take_painted();
     assert!(
@@ -1774,15 +1774,31 @@ fn a_shared_group_with_one_member_reported_off_screen_and_one_unreported_follows
         "a painted member with nothing visible pauses the group; the unreported member adds no on-screen vote"
     );
     let mut control = shared_pair_core();
-    control.report_presence(&HashMap::from([("T".to_string(), false), ("U".to_string(), false)]));
+    control.report_presence(&[("T", false), ("U", false)]);
     control.run_blocking();
     control.take_painted();
     assert!(!control.drive_ticks_blocking(), "control: both members off screen pauses the tick");
     let mut visible = shared_pair_core();
-    visible.report_presence(&HashMap::from([("T".to_string(), false), ("U".to_string(), true)]));
+    visible.report_presence(&[("T", false), ("U", true)]);
     visible.run_blocking();
     visible.take_painted();
     assert!(visible.drive_ticks_blocking(), "control: any visible member keeps the group on screen");
+}
+
+#[test]
+fn presence_folds_raw_boxes() {
+    let mut core = shared_pair_core();
+    core.report_presence(&[("T", false), ("T", true), ("T", false)]);
+    assert_eq!(core.on_screen_reported.get("T"), Some(&true), "any visible box makes the trait visible");
+}
+
+#[test]
+fn control_presence_folds_only_hidden_boxes_to_off_screen() {
+    let mut core = shared_pair_core();
+    core.report_presence(&[("T", false), ("T", false)]);
+    assert_eq!(core.on_screen_reported.get("T"), Some(&false));
+    core.report_presence(&[]);
+    assert_eq!(core.on_screen_reported.get("T"), Some(&true), "a trait with no box is absent");
 }
 
 /// A transition's `navigate {external}` reaches the host's external-open queue and moves no page.
@@ -1857,7 +1873,7 @@ fn two_trait_schema(first: &str, second: &str) -> OrbitalSchema {
 fn a_refused_program_surface_is_reported_and_posts_no_presence() {
     let mut core = ClientCore::new(two_trait_schema("Gate", "Gate"), None);
     assert!(core.kernel().is_some(), "the kernel takes the program");
-    core.report_presence(&HashMap::new());
+    core.report_presence(&[]);
     let (message, error) = core.status_message.clone().expect("a status");
     assert!(error && message.contains("ambiguous trait Gate"), "{message}");
     assert!(core.on_screen_reported.is_empty());
@@ -1866,7 +1882,7 @@ fn a_refused_program_surface_is_reported_and_posts_no_presence() {
 #[test]
 fn control_an_answered_program_surface_posts_presence_and_reports_nothing() {
     let mut core = ClientCore::new(two_trait_schema("Gate", "Lock"), None);
-    core.report_presence(&HashMap::new());
+    core.report_presence(&[]);
     assert_eq!(core.status_message, None);
     assert_eq!(core.on_screen_reported.len(), 2);
 }

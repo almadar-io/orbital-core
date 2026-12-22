@@ -396,17 +396,21 @@ impl ClientCore {
         Ok(surface.traits.into_iter().map(|t| (t.name, t.shared, t.frame_key)).collect())
     }
 
-    /// The host's report of which traits' output is near the viewport: `rendered` holds a trait only while it has
-    /// elements painted, and says whether any is visible. Each trait's group (itself, or every trait sharing its
+    /// The host's report of which traits' output is near the viewport: one `(trait, visible)` per box painted now, so a
+    /// trait with no box is absent and any visible box makes it visible. Each trait's group (itself, or every trait sharing its
     /// `[shared]` frame) decides, and a change posts [`ClientIn::OnScreen`] for that trait (the web's `presenceGroup`).
-    pub fn report_presence(&mut self, rendered: &HashMap<String, bool>) {
+    pub fn report_presence(&mut self, boxes: &[(&str, bool)]) {
+        let mut rendered: HashMap<String, bool> = HashMap::new();
+        for (trait_name, visible) in boxes {
+            *rendered.entry(trait_name.to_string()).or_default() |= *visible;
+        }
         let surfaces = match self.presence_surfaces() {
             Ok(surfaces) => surfaces,
             Err(message) => return self.report_fault(&message),
         };
         for trait_name in self.trait_names() {
             let group = presence_group(&surfaces, &trait_name);
-            let on_screen = group_on_screen(&group, rendered);
+            let on_screen = group_on_screen(&group, &rendered);
             if self.on_screen_reported.get(&trait_name) == Some(&on_screen) {
                 continue;
             }
