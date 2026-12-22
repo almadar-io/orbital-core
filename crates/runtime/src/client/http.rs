@@ -73,7 +73,7 @@ pub struct PushedDispatch {
 /// reaches this client's declared listeners (Orbital_Core §6; the web twin: `EventTransport.subscribe`).
 #[derive(Debug, Clone)]
 pub enum FeedItem {
-    Dispatch(PushedDispatch),
+    Dispatch(Box<PushedDispatch>),
     Peer(orbital_core_base::bus_event::EmittedEvent),
     /// A live message of this client's own running call (a bus frame targeted at its origin).
     Origin(orbital_core_base::bus_event::EmittedEvent),

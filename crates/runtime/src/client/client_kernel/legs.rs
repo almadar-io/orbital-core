@@ -16,9 +16,15 @@ pub(crate) type Answer = Result<EventResponse, BridgeError>;
 /// One step of a leg sequence.
 pub(crate) enum Step {
     /// Post `leg` to `orbital` and hand the answer back.
-    Post { orbital: String, leg: EventRequest },
+    Post { orbital: String, leg: Box<EventRequest> },
     /// The sequence is over.
-    Done(Result<EventResponse, BridgeError>),
+    Done(Box<Answer>),
+}
+
+impl Step {
+    fn done(answer: Answer) -> Self {
+        Self::Done(Box::new(answer))
+    }
 }
 
 /// Where posting one request stands: first try, the reseed legs after the host ended the session, or the retries.
@@ -37,17 +43,23 @@ struct Posting {
 
 enum Posted {
     Ask(Step),
-    Answered(Answer),
+    Answered(Box<Answer>),
+}
+
+impl Posted {
+    fn done(answer: Answer) -> Self {
+        Self::Answered(Box::new(answer))
+    }
 }
 
 impl Posting {
     fn start(orbital: String, leg: EventRequest) -> (Self, Step) {
-        let step = Step::Post { orbital: orbital.clone(), leg: leg.clone() };
+        let step = Step::Post { orbital: orbital.clone(), leg: Box::new(leg.clone()) };
         (Self { orbital, leg, phase: Phase::First }, step)
     }
 
     fn again(&self) -> Step {
-        Step::Post { orbital: self.orbital.clone(), leg: self.leg.clone() }
+        Step::Post { orbital: self.orbital.clone(), leg: Box::new(self.leg.clone()) }
     }
 
     /// Take the answer to the last post: the next post to make, or the request's answer.
@@ -59,24 +71,24 @@ impl Posting {
                     let plan = plan_reseed(&client.embedded, &SessionHeld { orbital: self.orbital.clone(), entity_id: None, locale: None }, topology);
                     self.reseed(plan, 0, reason)
                 }
-                other => Posted::Answered(other),
+                other => Posted::done(other),
             },
             Phase::Reseed { plan, at, reason } => {
                 let answer = match answer {
                     Ok(answer) => answer,
-                    Err(e) => return Posted::Answered(Err(e)),
+                    Err(e) => return Posted::done(Err(e)),
                 };
                 if answer.success || !plan.legs[at].fold_only_on_success {
                     let none = HashSet::new();
                     if let Err(e) = client.embedded.apply_server_response_since(&answer, &none) {
-                        return Posted::Answered(Err(BridgeError::Server(e)));
+                        return Posted::done(Err(BridgeError::Server(e)));
                     }
                 }
                 self.reseed(plan, at + 1, reason)
             }
             Phase::Retry { left } => {
                 if answer.is_ok() || left == 0 {
-                    return Posted::Answered(answer);
+                    return Posted::done(answer);
                 }
                 self.phase = Phase::Retry { left: left - 1 };
                 Posted::Ask(self.again())
@@ -87,12 +99,12 @@ impl Posting {
     /// Post the reseed leg `at`, or, past the last, the refused request again `plan.retries` times.
     fn reseed(&mut self, plan: ReseedPlan, at: usize, reason: String) -> Posted {
         if let Some(reseed) = plan.legs.get(at) {
-            let step = Step::Post { orbital: reseed.orbital.clone(), leg: reseed.leg.clone() };
+            let step = Step::Post { orbital: reseed.orbital.clone(), leg: Box::new(reseed.leg.clone()) };
             self.phase = Phase::Reseed { plan, at, reason };
             return Posted::Ask(step);
         }
         if plan.retries == 0 {
-            return Posted::Answered(Err(BridgeError::SessionEnded(reason)));
+            return Posted::done(Err(BridgeError::SessionEnded(reason)));
         }
         self.phase = Phase::Retry { left: plan.retries - 1 };
         Posted::Ask(self.again())
@@ -200,7 +212,7 @@ impl Legs {
     /// The answer to the last [`Step::Post`]; the next step.
     pub(crate) fn answered(&mut self, client: &ClientKernel, answer: Answer) -> Step {
         let Some((mut posting, purpose)) = self.posting.take() else {
-            return Step::Done(Err(BridgeError::InvalidRequest("an answer came for no post in flight".into())));
+            return Step::done(Err(BridgeError::InvalidRequest("an answer came for no post in flight".into())));
         };
         match posting.answered(client, self.topology, answer) {
             Posted::Ask(step) => {
@@ -208,6 +220,7 @@ impl Legs {
                 step
             }
             Posted::Answered(answer) => {
+                let answer = *answer;
                 let then = match purpose {
                     Purpose::Leg { orbital, already, client_id } => self.leg_answered(client, orbital, already, client_id, answer),
                     Purpose::Resync { rerender } => self.frames_answered(client, answer, rerender),
@@ -229,7 +242,7 @@ impl Legs {
 
     fn next_leg(&mut self, client: &ClientKernel) -> Step {
         let Some(planned) = self.queue.pop_front() else {
-            return Step::Done(Ok(std::mem::take(&mut self.settled)));
+            return Step::done(Ok(std::mem::take(&mut self.settled)));
         };
         let sent = client.embedded.posted_leg(planned.leg, planned.keeps_state, self.topology);
         let client_id = sent.client_id.clone();
@@ -250,12 +263,12 @@ impl Legs {
         let turn = client.embedded.kernel().program_turn();
         let answer = match answer {
             Ok(answer) => answer,
-            Err(e) => return Some(Step::Done(Err(e))),
+            Err(e) => return Some(Step::done(Err(e))),
         };
         let already: HashSet<(String, String)> = already.into_iter().collect();
         let mut folded = match client.fold(&answer, &already) {
             Ok(folded) => folded,
-            Err(e) => return Some(Step::Done(Err(e))),
+            Err(e) => return Some(Step::done(Err(e))),
         };
         self.surfaced.append(&mut folded.surfaced);
         self.queue.extend(folded.owed.into_iter().map(PlannedLeg::follow_on));
@@ -271,7 +284,7 @@ impl Legs {
     fn fetch_frames(&mut self, client: &ClientKernel, orbital: &str, client_id: Option<String>, since: u64, rerender: bool) -> Step {
         self.orbital = Some(orbital.to_string());
         let Some(session) = client_id else {
-            return Step::Done(Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into())));
+            return Step::done(Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into())));
         };
         let request = resync_leg(&client.embedded, &crate::kernel::FramesResync { session, since });
         self.post(orbital.to_string(), request, Purpose::Resync { rerender })
@@ -280,7 +293,7 @@ impl Legs {
     fn frames_answered(&mut self, client: &ClientKernel, answer: Answer, rerender: bool) -> Option<Step> {
         let answer = match answer {
             Ok(answer) => answer,
-            Err(e) => return Some(Step::Done(Err(e))),
+            Err(e) => return Some(Step::done(Err(e))),
         };
         let mut addition = None;
         if answer.success {
@@ -289,7 +302,7 @@ impl Legs {
                     self.surfaced.append(&mut folded.surfaced);
                     addition = Some(folded.addition);
                 }
-                Err(e) => return Some(Step::Done(Err(e))),
+                Err(e) => return Some(Step::done(Err(e))),
             }
         }
         if rerender {

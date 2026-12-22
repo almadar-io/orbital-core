@@ -57,6 +57,35 @@ impl OirEmitConfig {
     }
 }
 
+/// The fields of a `fetch` effect.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OirFetch {
+    pub entity_type: String,
+    /// Fetch a single entity by ID (generates getById)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<OirExpr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<OirExpr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_by: Option<OirExpr>,
+    /// Pagination offset. Expression-typed so dynamic forms like
+    /// `(* (- @payload.page 1) @config.pageSize)` survive lowering.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<OirExpr>,
+    /// Pagination limit. Expression-typed for the same reason as
+    /// `offset` — schema authors use `@config.pageSize` etc.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<OirExpr>,
+    /// Relation fields to populate via populateRelations()
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include: Option<Vec<String>>,
+    /// `{ field, vector, k }` as one object expression: the nearest `k` rows by cosine similarity (EXEC-FETCH-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest: Option<OirExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emit: Option<OirEmitConfig>,
+}
+
 /// Effect definitions
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self", tag = "kind", rename_all = "kebab-case")]
@@ -85,32 +114,7 @@ pub enum OirEffect {
     },
 
     /// Fetch data from database
-    Fetch {
-        entity_type: String,
-        /// Fetch a single entity by ID (generates getById)
-        #[serde(skip_serializing_if = "Option::is_none")]
-        id: Option<OirExpr>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        filter: Option<OirExpr>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        order_by: Option<OirExpr>,
-        /// Pagination offset. Expression-typed so dynamic forms like
-        /// `(* (- @payload.page 1) @config.pageSize)` survive lowering.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        offset: Option<OirExpr>,
-        /// Pagination limit. Expression-typed for the same reason as
-        /// `offset` — schema authors use `@config.pageSize` etc.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        limit: Option<OirExpr>,
-        /// Relation fields to populate via populateRelations()
-        #[serde(skip_serializing_if = "Option::is_none")]
-        include: Option<Vec<String>>,
-        /// `{ field, vector, k }` as one object expression: the nearest `k` rows by cosine similarity (EXEC-FETCH-2).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        nearest: Option<OirExpr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        emit: Option<OirEmitConfig>,
-    },
+    Fetch(Box<OirFetch>),
 
     /// Persist data to database
     Persist {

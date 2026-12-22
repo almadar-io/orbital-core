@@ -1011,7 +1011,7 @@ fn concat_roots(
 /// The positional index and list of each `array/map` in a `spawn` options object's `env` that maps every element `n` to
 /// `[n null]` (as `object/fromEntries` turns into variables the child inherits from the host): the names it inherits
 /// are the list's elements, known only when the list is a literal or a knob the composer sets.
-fn env_inherit_lists<'a>(op: OsOp, positional: &'a [SExpression]) -> Vec<(usize, &'a SExpression)> {
+fn env_inherit_lists(op: OsOp, positional: &[SExpression]) -> Vec<(usize, &SExpression)> {
     fn collect<'a>(expr: &'a SExpression, at: usize, out: &mut Vec<(usize, &'a SExpression)>) {
         let SExpression::Array(items) = expr else {
             return;
@@ -1088,6 +1088,7 @@ impl FindingSink<'_> {
         }
     }
 
+    #[cfg(feature = "wgsl")]
     fn extend_with<I: IntoIterator<Item = OsGrantFinding>>(&mut self, build: impl FnOnce() -> I) {
         if let Some(out) = self.0.as_deref_mut() {
             out.extend(build());

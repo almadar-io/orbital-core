@@ -231,7 +231,7 @@ pub enum ClientOut {
     /// page a navigation resolved to lives in it. A host whose kernel reads lazy files itself is never asked.
     ReadLazy { ask: u64, file: String },
     /// Post `leg` to `orbital` raw, and post its answer as [`ClientIn::Answer`] `ask`.
-    Post { ask: u64, orbital: String, leg: EventRequest },
+    Post { ask: u64, orbital: String, leg: Box<EventRequest> },
     /// What a dispatch or a wake (input `input`) painted before anything was posted, and the traits now awaiting its legs.
     Local { input: u64, responses: Vec<EventResponse>, awaiting: Vec<AwaitingTrait> },
     /// What a mount (input `input`) painted before anything was posted: the route's own `$MOUNT` first, then each seed
@@ -269,7 +269,7 @@ pub enum ClientOut {
         trail: Vec<Crumb>,
     },
     /// One answer of input `input` was folded: what it added, to paint now.
-    Folded { input: u64, response: EventResponse },
+    Folded { input: u64, response: Box<EventResponse> },
     /// Input `input` is settled: what it added past its folds, in order, and the rejections its folds surfaced, in fold
     /// order; for a live frame, what it folded.
     Done {
@@ -566,14 +566,14 @@ impl Default for FeedState {
 /// answer's blobs, EXEC-DIST-16b).
 enum Posted {
     In(ClientIn),
-    Read { ask: u64, answer: Result<EventResponse, BridgeError> },
+    Read { ask: u64, answer: Box<Result<EventResponse, BridgeError>> },
     /// A typed host's answer to [`ClientOut::Register`]: the topology its bridge read, or why it could not.
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
     /// The session's locale changed under the open page: it enters again (EXEC-SEED-9).
     Reenter,
     /// A job ready to advance: it runs once the register answer is in and, when it holds a flight, once every older
     /// flight is done. `flight` is its place in the order.
-    Job { flight: Option<u64>, job: Job },
+    Job { flight: Option<u64>, job: Box<Job> },
 }
 
 impl Posted {
@@ -598,7 +598,7 @@ enum FeedDue {
 /// What waits for the answer to a post.
 enum Parked {
     /// A job, at its place in the order when it has one.
-    Job { input: u64, number: Option<u64>, job: Job },
+    Job { input: u64, number: Option<u64>, job: Box<Job> },
     /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
     Release { orbital: String, traits: Vec<String> },
     /// A navigation (none: a prefetch) waiting for the host to read lazy orbital `orbital`'s file; `rest` are the
@@ -715,7 +715,7 @@ impl ClientPort {
     /// Post the answer to [`ClientOut::Post`] `ask` as the host read it: a framed answer read under its blob scope
     /// (EXEC-DIST-16b), where [`ClientIn::Answer`] carries the text for the port to read.
     pub fn post_read_answer(&self, ask: u64, answer: Result<EventResponse, BridgeError>) -> u64 {
-        self.enqueue_input(Posted::Read { ask, answer })
+        self.enqueue_input(Posted::Read { ask, answer: Box::new(answer) })
     }
 
     /// Answer [`ClientOut::Register`] from a host whose bridge registers the program itself and reads the topology (a
@@ -844,7 +844,7 @@ impl ClientPort {
     /// Keep what input `input`, begun before the register answer, awaits beyond what it named on a host of each topology.
     fn note_beyond(&self, input: u64, beyond: ByTopology<Vec<AwaitingTrait>>) {
         let mut state = self.state.lock();
-        if !state.registered && !(beyond.carries.is_empty() && beyond.holds.is_empty()) {
+        if !(state.registered || beyond.carries.is_empty() && beyond.holds.is_empty()) {
             state.beyond.push((input, beyond));
         }
     }
@@ -1206,7 +1206,7 @@ impl ClientPort {
     fn handle(&self, input: u64, message: Posted, now_ms: u64) {
         let message = match message {
             Posted::In(message) => message,
-            Posted::Read { ask, answer } => return self.answered(input, ask, answer),
+            Posted::Read { ask, answer } => return self.answered(input, ask, *answer),
             Posted::Registered(declared) => return self.registered_with(input, declared),
             Posted::Job { flight, mut job } => {
                 let advance = job.advance(&self.kernel);
@@ -1706,7 +1706,7 @@ impl ClientPort {
             let ask = state.next_ask;
             state.next_ask += 1;
             state.parked.insert(ask, Parked::Release { orbital: orbital.clone(), traits });
-            state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
+            state.outbox.push_back(ClientOut::Post { ask, orbital, leg: Box::new(leg) });
         }
     }
 
@@ -1724,7 +1724,7 @@ impl ClientPort {
 
     /// Put `input`'s job in its flight's place, or run it now when it waits for no flight.
     fn enqueue(&self, input: u64, flight: Option<&Arc<Flight>>, job: Job) {
-        let mut job = job.streamed();
+        let mut job = Box::new(job.streamed());
         let locale = self.kernel.embedded.kernel().viewer_locale();
         self.state.lock().locales.insert(input, locale);
         match flight {
@@ -1748,9 +1748,9 @@ impl ClientPort {
         }
     }
 
-    fn stepped(&self, input: u64, number: Option<u64>, mut job: Job, advance: Advance) {
+    fn stepped(&self, input: u64, number: Option<u64>, mut job: Box<Job>, advance: Advance) {
         for response in job.take_folded() {
-            self.out(ClientOut::Folded { input, response });
+            self.out(ClientOut::Folded { input, response: Box::new(response) });
         }
         match advance {
             Advance::Post { orbital, mut leg } => {
@@ -1872,7 +1872,7 @@ mod tests {
     }
 
     fn job(flight: Option<u64>) -> Posted {
-        Posted::Job { flight, job: Job::new(None, Vec::new()) }
+        Posted::Job { flight, job: Box::new(Job::new(None, Vec::new())) }
     }
 
     fn taken(port: &ClientPort) -> Option<u64> {

@@ -321,7 +321,7 @@ fn check_expr(expr: &Value, secrets: &[&str], path: &str, out: &mut Vec<SecretFl
         let credential = if head == "credential-status" {
             let slot = items
                 .get(1)
-                .and_then(|selection| from_json_value::<crate::value::Value>(&selection).ok())
+                .and_then(|selection| from_json_value::<crate::value::Value>(selection).ok())
                 .and_then(|selection| {
                     crate::http_wire::parse_credential_status_slot(&selection).ok()
                 });
@@ -655,7 +655,7 @@ fn credential_entry(items: &[Value]) -> Option<&'static CredentialOperand> {
 }
 
 /// The credential operand of a call form whose head is in [`CREDENTIAL_OPERATORS`] and whose key form, if it has one, is `credential`.
-pub fn credential_operand<'a>(items: &'a [Value]) -> Option<(&'static str, &'a Value)> {
+pub fn credential_operand(items: &[Value]) -> Option<(&'static str, &Value)> {
     let entry = credential_entry(items)?;
     items.get(entry.operand).map(|operand| (entry.slot, operand))
 }

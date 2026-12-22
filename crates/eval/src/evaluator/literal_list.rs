@@ -31,11 +31,15 @@ enum Verdict {
 /// The store keeps this beside the lists it types, so `typer` must hold their program weakly.
 pub struct PendingTraitTypes {
     submitted: AtomicBool,
-    typer: Mutex<Option<Box<dyn FnOnce() -> Vec<(Shared<Vec<SExpression>>, ListKind)> + Send + Sync>>>,
+    typer: Mutex<Option<CallbackTyper>>,
 }
 
+/// Each callback list a trait body types, with its kind.
+type CallbackKinds = Vec<(Shared<Vec<SExpression>>, ListKind)>;
+type CallbackTyper = Box<dyn FnOnce() -> CallbackKinds + Send + Sync>;
+
 impl PendingTraitTypes {
-    pub fn new(typer: impl FnOnce() -> Vec<(Shared<Vec<SExpression>>, ListKind)> + Send + Sync + 'static) -> Arc<Self> {
+    pub fn new(typer: impl FnOnce() -> CallbackKinds + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self { submitted: AtomicBool::new(false), typer: Mutex::new(Some(Box::new(typer))) })
     }
 
@@ -257,8 +261,11 @@ struct ExprPlan {
     fingerprint: OnceLock<Option<String>>,
     island: Mutex<(u64, IslandSlot)>,
     tier: AtomicU64,
-    reads: Mutex<Vec<(Vec<Shared<String>>, Option<Arc<super::map_memo::Reads>>)>>,
+    reads: Mutex<KeptReads>,
 }
+
+/// The reads kept per set of callback parameter names.
+type KeptReads = Vec<(Vec<Shared<String>>, Option<Arc<super::map_memo::Reads>>)>;
 
 const TIER_HOT: u64 = u64::MAX;
 const TIER_COLD: u64 = u64::MAX - 1;

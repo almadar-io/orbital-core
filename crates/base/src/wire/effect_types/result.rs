@@ -157,29 +157,6 @@ impl EffectResult {
         }
     }
 
-    /// A fetch delivered by reference (`deliver: ids`): the success payload's `data` is the reference's
-    /// render-prop leaf, `totalCount` its count.
-    pub fn executed_row_set(
-        effect: Effect,
-        reference: &crate::row_set::RowSetRef,
-        total: Option<usize>,
-    ) -> Self {
-        Self {
-            effect,
-            outcome: EffectOutcome::Executed,
-            return_value: Some(crate::row_set::row_set_marker(reference)),
-            error: None,
-            entity_type: Some(reference.entity_type.clone()),
-            total_count: total,
-            persist_success: false,
-            persist_before: false,
-            completion: false,
-            code: None,
-            refused: Vec::new(),
-            batch_failure: None,
-        }
-    }
-
     /// Create a no-op result (effect skipped for this environment)
     pub fn noop(effect: Effect, reason: &str) -> Self {
         Self {

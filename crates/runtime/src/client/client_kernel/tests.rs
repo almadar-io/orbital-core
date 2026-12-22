@@ -2727,7 +2727,7 @@ fn a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest() {
     let input = port.post(add_invoice());
     let outs = answered_by(&port, || as_http(Ok(added_answer())));
     let folded: Vec<&EventResponse> =
-        outs.iter().filter_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then_some(response) } else { None }).collect();
+        outs.iter().filter_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then_some(&**response) } else { None }).collect();
     assert_eq!(folded.len(), 1, "{outs:?}");
     assert_eq!(folded[0].states.get("Tally").map(String::as_str), Some("counting"), "the fold's cascade is in its own out: {folded:?}");
     let Some(ClientOut::Done { responses, .. }) = outs.iter().find(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input)) else {
@@ -2873,7 +2873,7 @@ fn bus_frame(event: &str, trait_name: &str, target: Option<&str>) -> ClientIn {
 fn responses_of(outs: &[ClientOut], input: u64) -> Vec<&EventResponse> {
     outs.iter()
         .flat_map(|out| match out {
-            ClientOut::Folded { input: i, response } if *i == input => vec![response],
+            ClientOut::Folded { input: i, response } if *i == input => vec![&**response],
             ClientOut::Done { input: i, responses, .. } if *i == input => responses.iter().collect(),
             _ => Vec::new(),
         })
@@ -2991,7 +2991,7 @@ fn loaded_by(answer: EventResponse) -> EventResponse {
     let input = port.post(ClientIn::Dispatch { trait_name: "Lister".into(), entity_id: None, event: "LOAD".into(), payload: None });
     let outs = answered_by(&port, || as_http(Ok(answer.clone())));
     outs.iter()
-        .find_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then(|| response.clone()) } else { None })
+        .find_map(|out| if let ClientOut::Folded { input: i, response } = out { (*i == input).then(|| (**response).clone()) } else { None })
         .unwrap_or_else(|| panic!("no fold: {outs:?}"))
 }
 
@@ -3183,7 +3183,7 @@ fn woken_posts(effects: serde_json::Value) -> Vec<(String, crate::effects::respo
     port.run(0);
     taken(&port)
         .into_iter()
-        .filter_map(|out| if let ClientOut::Post { orbital, leg, .. } = out { Some((orbital, leg)) } else { None })
+        .filter_map(|out| if let ClientOut::Post { orbital, leg, .. } = out { Some((orbital, *leg)) } else { None })
         .collect()
 }
 
@@ -4227,7 +4227,7 @@ fn painted_in_order(outs: &[ClientOut], input: u64) -> Vec<String> {
     let mut seen = Vec::new();
     for out in outs {
         let responses: Vec<&EventResponse> = match out {
-            ClientOut::Folded { input: i, response } if *i == input => vec![response],
+            ClientOut::Folded { input: i, response } if *i == input => vec![&**response],
             ClientOut::Done { input: i, responses, .. } if *i == input => responses.iter().collect(),
             _ => continue,
         };

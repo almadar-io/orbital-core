@@ -79,6 +79,8 @@ pub mod row_set;
 pub mod tab;
 #[path = "wire/tab_call.rs"]
 pub mod tab_call;
+#[path = "wire/canvas_wire.rs"]
+pub mod canvas_wire;
 #[cfg(feature = "ts-export")]
 #[path = "wire/wire_ts_export.rs"]
 pub mod wire_ts_export;

@@ -1,4 +1,4 @@
-use orbital_core_base::ir::effects::OirEffect;
+use orbital_core_base::ir::effects::{OirEffect, OirFetch};
 use orbital_core_base::ir::expr::{OirBinaryOp, OirExpr};
 use orbital_core_base::schema::sexpr::SExpression;
 
@@ -210,23 +210,26 @@ fn data_pairs<'a>(out: &mut Vec<Pair<'a>>, args: &'a [SExpression], effect: &'a 
             push(out, args.get(1), value);
         }
         OirEffect::Emit { payload: Some(payload), .. } => push(out, args.get(1), payload),
-        OirEffect::Fetch { id, filter, order_by, offset, limit, nearest, .. } => match fetch_layout(args) {
-            FetchArgs::Options(options) => {
-                push_opt(out, options.get("id"), id);
-                push_opt(out, options.get("filter"), filter);
-                push_opt(out, options.get("orderBy"), order_by);
-                push_opt(out, options.get("offset"), offset);
-                push_opt(out, options.get("limit"), limit);
-                push_opt(out, options.get("nearest"), nearest);
+        OirEffect::Fetch(fetch) => {
+            let OirFetch { id, filter, order_by, offset, limit, nearest, .. } = &**fetch;
+            match fetch_layout(args) {
+                FetchArgs::Options(options) => {
+                    push_opt(out, options.get("id"), id);
+                    push_opt(out, options.get("filter"), filter);
+                    push_opt(out, options.get("orderBy"), order_by);
+                    push_opt(out, options.get("offset"), offset);
+                    push_opt(out, options.get("limit"), limit);
+                    push_opt(out, options.get("nearest"), nearest);
+                }
+                FetchArgs::Id(source) => push_opt(out, Some(source), id),
+                FetchArgs::Positional => {
+                    let [filter_source, order_source, limit_source] = fetch_positional(args);
+                    push_opt(out, filter_source, filter);
+                    push_opt(out, order_source, order_by);
+                    push_opt(out, limit_source, limit);
+                }
             }
-            FetchArgs::Id(source) => push_opt(out, Some(source), id),
-            FetchArgs::Positional => {
-                let [filter_source, order_source, limit_source] = fetch_positional(args);
-                push_opt(out, filter_source, filter);
-                push_opt(out, order_source, order_by);
-                push_opt(out, limit_source, limit);
-            }
-        },
+        }
         OirEffect::Persist { data, .. } => push(out, persist_layout(args).0, data),
         OirEffect::PersistBatch { ops, .. } => batch_pairs(out, args.get(1), ops),
         _ => {}

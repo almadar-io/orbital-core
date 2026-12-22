@@ -39,22 +39,12 @@ impl OirEffect {
 
     /// Create a fetch effect (list all)
     pub fn fetch(entity_type: impl Into<String>) -> Self {
-        Self::Fetch {
-            entity_type: entity_type.into(),
-            id: None,
-            filter: None,
-            order_by: None,
-            offset: None,
-            limit: None,
-            include: None,
-            nearest: None,
-            emit: None,
-        }
+        Self::fetch_with_options(entity_type, None, None, None)
     }
 
     /// Create a fetch effect by ID (single entity)
     pub fn fetch_by_id(entity_type: impl Into<String>, id: OirExpr) -> Self {
-        Self::Fetch {
+        Self::Fetch(Box::new(OirFetch {
             entity_type: entity_type.into(),
             id: Some(id),
             filter: None,
@@ -64,22 +54,12 @@ impl OirEffect {
             include: None,
             nearest: None,
             emit: None,
-        }
+        }))
     }
 
     /// Create a fetch effect with filter
     pub fn fetch_with_filter(entity_type: impl Into<String>, filter: OirExpr) -> Self {
-        Self::Fetch {
-            entity_type: entity_type.into(),
-            id: None,
-            filter: Some(filter),
-            order_by: None,
-            offset: None,
-            limit: None,
-            include: None,
-            nearest: None,
-            emit: None,
-        }
+        Self::fetch_with_options(entity_type, Some(filter), None, None)
     }
 
     /// Create a fetch effect with filter, sort, and limit
@@ -89,7 +69,7 @@ impl OirEffect {
         order_by: Option<OirExpr>,
         limit: Option<OirExpr>,
     ) -> Self {
-        Self::Fetch {
+        Self::Fetch(Box::new(OirFetch {
             entity_type: entity_type.into(),
             id: None,
             filter,
@@ -99,7 +79,7 @@ impl OirEffect {
             include: None,
             nearest: None,
             emit: None,
-        }
+        }))
     }
 
     /// Create a persist batch effect

@@ -234,7 +234,7 @@ pub(super) fn parse_persist(args: &[SExpression]) -> Option<Effect> {
         .last()
         .and_then(|a| a.as_object())
         .and_then(|o| o.get("where"))
-        .map(|w| value_of(w));
+        .map(value_of);
     let before = crate::emit_contract::persist_declares_before(args);
     Some(Effect::Persist {
         operation,
@@ -356,7 +356,7 @@ pub(super) fn parse_call_service(args: &[SExpression]) -> Option<Effect> {
         .unwrap_or(Value::Null);
     let key = match args.get(3) {
         Some(SExpression::Object(options)) => {
-            options.get("key").map(|key| value_of(key))
+            options.get("key").map(value_of)
         }
         _ => None,
     };
@@ -471,7 +471,7 @@ pub(super) fn parse_random_bytes(args: &[SExpression]) -> Option<Effect> {
     if !(1..=2).contains(&args.len()) {
         return None;
     }
-    let trailing = args.get(1).map(|options| value_of(options));
+    let trailing = args.get(1).map(value_of);
     let key = trailing
         .as_ref()
         .and_then(|o| o.as_object())

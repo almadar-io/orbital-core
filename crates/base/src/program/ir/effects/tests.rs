@@ -137,7 +137,7 @@ fn fetch_with_emit_serializes_field() {
         failure: Some("PATIENT_LOAD_FAILED".into()),
         ..Default::default()
     };
-    let eff = OirEffect::Fetch {
+    let eff = OirEffect::Fetch(Box::new(OirFetch {
         entity_type: "Patient".into(),
         id: None,
         filter: None,
@@ -147,7 +147,7 @@ fn fetch_with_emit_serializes_field() {
         include: None,
         nearest: None,
         emit: Some(cfg.clone()),
-    };
+    }));
     let json = serde_json::to_value(&eff).unwrap();
     assert_eq!(
         json["emit"],
@@ -159,8 +159,8 @@ fn fetch_with_emit_serializes_field() {
 
     // Round-trip
     let round: OirEffect = from_json_value(&json).unwrap();
-    if let OirEffect::Fetch { emit, .. } = round {
-        assert_eq!(emit, Some(cfg));
+    if let OirEffect::Fetch(fetch) = round {
+        assert_eq!(fetch.emit, Some(cfg));
     } else {
         panic!("expected Fetch");
     }
@@ -171,8 +171,8 @@ fn fetch_nearest_serializes_only_when_set() {
     let plain = serde_json::to_value(OirEffect::fetch("Doc")).unwrap();
     assert!(plain.get("nearest").is_none());
     let mut eff = OirEffect::fetch("Doc");
-    if let OirEffect::Fetch { nearest, .. } = &mut eff {
-        *nearest = Some(OirExpr::number(3.0));
+    if let OirEffect::Fetch(fetch) = &mut eff {
+        fetch.nearest = Some(OirExpr::number(3.0));
     }
     let json = serde_json::to_value(&eff).unwrap();
     assert!(json.get("nearest").is_some());
@@ -199,8 +199,8 @@ fn legacy_fetch_json_without_emit_deserializes() {
         "entity_type": "Patient",
     });
     let eff: OirEffect = from_json_value(&json).unwrap();
-    if let OirEffect::Fetch { emit, .. } = eff {
-        assert!(emit.is_none());
+    if let OirEffect::Fetch(fetch) = eff {
+        assert!(fetch.emit.is_none());
     } else {
         panic!("expected Fetch");
     }

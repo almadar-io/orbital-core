@@ -173,6 +173,16 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<orbital_core_base::failure::FailureKind>();
     collect.visit::<orbital_core_base::failure::Refusal>();
     collect.visit::<orbital_core_base::os::OsErrorKind>();
+    collect.visit::<orbital_core_base::canvas_wire::AffineAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::PointAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::WorldMatrices>();
+    collect.visit::<orbital_core_base::canvas_wire::SkinnedVertices>();
+    collect.visit::<orbital_core_base::canvas_wire::TriangleAffine>();
+    collect.visit::<orbital_core_base::canvas_wire::VertexBoundsAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::PointerAnswer>();
+    collect.visit::<orbital_core_base::canvas_wire::QueuedEvents>();
+    collect.visit::<orbital_core_base::canvas_wire::SemanticTree<'static>>();
+    collect.visit::<orbital_core_base::canvas_wire::FailedAssets>();
     collect
 }
 
@@ -1107,6 +1117,16 @@ const GUARDED: &[&str] = &[
     "DispatchMode",
     "MountSeed",
     "FrameDelta",
+    "AffineAnswer",
+    "PointAnswer",
+    "WorldMatrices",
+    "SkinnedVertices",
+    "TriangleAffine",
+    "VertexBoundsAnswer",
+    "PointerAnswer",
+    "QueuedEvents",
+    "SemanticTree",
+    "FailedAssets",
 ];
 
 
@@ -1682,6 +1702,6 @@ fn the_types_decoded_by_their_printed_shape_alone_are_the_ones_serde_cannot_desc
     }
     let fallbacks = strict.fallbacks.borrow();
     let names: Vec<&str> = fallbacks.keys().map(String::as_str).collect();
-    assert_eq!(names, ["Accepted", "CanvasTheme", "ClientEffect", "DispatchMode", "FrameDispatch", "FrameOp", "GrantAnchor", "KvCheckWire", "NetPart", "OsOp", "PlayedStep", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "Settled"], "{fallbacks:#?}");
+    assert_eq!(names, ["Accepted", "AffineAnswer", "CanvasTheme", "ClientEffect", "DispatchMode", "FailedAssets", "FrameDispatch", "FrameOp", "GrantAnchor", "KvCheckWire", "NetPart", "OsOp", "PlayedStep", "PointAnswer", "PointerAnswer", "PointerRelease", "QueuedEvents", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "SemanticTree", "Settled", "SkinnedVertices", "TriangleAffine", "VertexBoundsAnswer", "WorldMatrices"], "{fallbacks:#?}");
     assert!(!fallbacks.contains_key("IoRequestWire"), "control: IoRequestWire is decoded from its serde derive");
 }

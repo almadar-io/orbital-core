@@ -220,7 +220,7 @@ fn the_marker_round_trips_through_a_value() {
         total: 7,
         query: Default::default(),
     };
-    let leaf = row_set_marker(&reference);
+    let leaf = row_set_marker(&reference).expect("a readable reference");
     assert_eq!(as_row_set_marker(&leaf), Some(reference));
     // controls: a plain object, a marker without its ref, and a falsy tag are not markers
     assert_eq!(as_row_set_marker(&v(&json!({ "ref": { "entityType": "T" } }))), None);
@@ -243,7 +243,7 @@ fn client_with_painted_ref() -> (std::sync::Arc<RuntimeKernel>, Arc<InMemoryEnti
         "Tickets",
         None,
         "LISTED",
-        v(&json!({ "data": j(&row_set_marker(&reference)), "totalCount": 4 })),
+        v(&json!({ "data": j(&row_set_marker(&reference).expect("a readable reference")), "totalCount": 4 })),
         None,
     )
     .unwrap();
@@ -347,7 +347,7 @@ fn a_slot_painted_after_the_write_is_not_marked_by_it() {
         "Tickets",
         None,
         "LISTED",
-        v(&json!({ "data": j(&row_set_marker(&reference)), "totalCount": 1 })),
+        v(&json!({ "data": j(&row_set_marker(&reference).expect("a readable reference")), "totalCount": 1 })),
         None,
     )
     .unwrap();

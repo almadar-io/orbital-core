@@ -53,7 +53,9 @@ impl std::fmt::Debug for EntropySource {
 /// operands and a closure that runs it on 32 bytes of fresh entropy. The kernel runs the closure with entropy it draws
 /// itself and records only the answer; a replay answers from the record without running the closure.
 #[derive(Clone)]
-pub struct SealedOutputs(Arc<dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync>);
+pub struct SealedOutputs(Arc<SealedSource>);
+
+type SealedSource = dyn Fn(&str, &[Value], &mut dyn FnMut([u8; 32]) -> Value) -> Result<Value, String> + Send + Sync;
 
 impl SealedOutputs {
     pub fn new(
@@ -673,9 +675,7 @@ impl BindingContext {
 
     /// Create a context with entity data
     pub fn with_entity(entity: Value) -> Self {
-        let mut ctx = Self::default();
-        ctx.entity = SharedEntity::whole(entity);
-        ctx
+        Self { entity: SharedEntity::whole(entity), ..Self::default() }
     }
 
     /// Set the entity value

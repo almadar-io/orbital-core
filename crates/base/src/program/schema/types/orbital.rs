@@ -104,7 +104,6 @@ fn deserialize_route_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
 /// docs/Almadar_LOLO_Expects_Proposal.md.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
-#[expect(clippy::large_enum_variant, reason = "public unboxed layout is the API; the Entity variant carries the access policies and propositions inline")]
 pub enum ExpectDeclaration {
     /// `expects entity Customer [identity] { role : "admin" | "member" }` — the `@user`
     /// fields this orbital reads, typed. Bare `expects entity [identity]` (no name, no

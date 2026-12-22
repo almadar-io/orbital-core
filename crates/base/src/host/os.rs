@@ -506,6 +506,9 @@ impl OsDenials {
     }
 }
 
+/// Reads a credential by name and principal; `Ok(None)` holds none.
+pub type CredentialSource<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<Option<String>, String>;
+
 /// `args` of an `os/send` with the segments of its data operand filled in: a list of `{ bytes, credential, encode? }`
 /// objects becomes the one standard-base64 text of their concatenation, each segment being its standard base64 `bytes`
 /// followed by the value of the credential it names, passed through its `encode` when it has one (an empty name is
@@ -516,7 +519,7 @@ pub fn resolve_credential_segments(
     op: OsOp,
     args: &[crate::value::Value],
     principal: Option<&str>,
-    source: Option<&dyn Fn(&str, Option<&str>) -> Result<Option<String>, String>>,
+    source: Option<CredentialSource<'_>>,
 ) -> Result<Vec<crate::value::Value>, OsError> {
     use crate::value::Value;
     let (OsOp::Send, Some(Value::Array(segments))) = (op, args.get(1)) else {

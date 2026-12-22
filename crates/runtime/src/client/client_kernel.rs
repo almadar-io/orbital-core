@@ -60,7 +60,7 @@ struct OrderState {
 enum Slot {
     /// Begun, not yet settled.
     Open,
-    Ready(jobs::Job),
+    Ready(Box<jobs::Job>),
     Running,
     Done(Result<Vec<EventResponse>, BridgeError>),
 }
@@ -780,7 +780,7 @@ impl ClientKernel {
             origin: (routed.leg.target_trait.clone().unwrap_or_default(), routed.leg.event.clone()),
             legs: vec![PlannedLeg::follow_on(routed.clone())],
             flight: None,
-            base: jobs::Base::Fresh(EventResponse { success: true, ..Default::default() }),
+            base: jobs::Base::Fresh(Box::new(EventResponse { success: true, ..Default::default() })),
         });
         let cascades = begun.dispatches.iter().enumerate().map(|(index, (trait_name, dispatch, planned))| {
             let base = if include_local {
@@ -788,7 +788,7 @@ impl ClientKernel {
             } else {
                 EventResponse { success: true, ..Default::default() }
             };
-            Self::post_unit(trait_name, &dispatch.seed.1, planned, jobs::Base::Fresh(base))
+            Self::post_unit(trait_name, &dispatch.seed.1, planned, jobs::Base::Fresh(Box::new(base)))
         });
         jobs::Job::new(first, ticks_own.chain(cascades).collect())
     }
@@ -1241,7 +1241,7 @@ impl ClientKernel {
         }
         let order = &flight.order;
         let mut state = order.state.lock();
-        state.slots.insert(flight.number, Slot::Ready(job));
+        state.slots.insert(flight.number, Slot::Ready(Box::new(job)));
         loop {
             if matches!(state.slots.get(&flight.number), Some(Slot::Done(_))) {
                 let done = state.slots.remove(&flight.number);
@@ -1260,7 +1260,7 @@ impl ClientKernel {
                 Some((number, true)) => {
                     let Some(Slot::Ready(job)) = state.slots.insert(number, Slot::Running) else { continue };
                     drop(state);
-                    let done = self.run_alone(job);
+                    let done = self.run_alone(*job);
                     state = order.state.lock();
                     state.slots.insert(number, Slot::Done(done));
                     order.ready.notify_all();

@@ -246,7 +246,7 @@ pub fn entity_reads(entity: &EntityDefinition, found: &mut dyn FnMut(&str)) {
 
 pub fn trait_ref_reads(trait_ref: &TraitReference, found: &mut dyn FnMut(&str)) {
     let binding = match trait_ref {
-        TraitReference::Reference { binding, .. } => Some(binding),
+        TraitReference::Reference { binding, .. } => Some(&**binding),
         TraitReference::Bound { binding, .. } => Some(&**binding),
         TraitReference::Inline(_) => None,
     };

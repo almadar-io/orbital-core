@@ -316,7 +316,7 @@ impl Fold<'_> {
                             Value::Object(keys.into_iter().zip(results.by_ref()).collect())
                         }
                     };
-                    out.insert(key.into(), result);
+                    out.insert(key, result);
                 }
                 Value::object(out)
             }

@@ -290,21 +290,21 @@ fn fetch_with(options: serde_json::Value) -> OirEffect {
 
 #[test]
 fn a_fetch_nearest_option_lowers_with_its_bindings_and_without_it_the_field_is_absent() {
-    let OirEffect::Fetch { nearest, .. } = fetch_with(serde_json::json!({
+    let OirEffect::Fetch(fetch) = fetch_with(serde_json::json!({
         "nearest": { "field": "embedding", "vector": "@entity.embedding", "k": 3 }
     })) else {
         panic!("not a fetch")
     };
-    let nearest = nearest.expect("nearest lowered");
+    let nearest = fetch.nearest.expect("nearest lowered");
     assert!(nearest
         .collect_bindings()
         .iter()
         .any(|b| b.root == OirBindingRoot::Entity));
     // control: no option, no field
-    let OirEffect::Fetch { nearest, .. } = fetch_with(serde_json::json!({ "limit": 2 })) else {
+    let OirEffect::Fetch(fetch) = fetch_with(serde_json::json!({ "limit": 2 })) else {
         panic!("not a fetch")
     };
-    assert!(nearest.is_none());
+    assert!(fetch.nearest.is_none());
 }
 
 #[test]

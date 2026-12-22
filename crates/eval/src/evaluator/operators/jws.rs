@@ -225,7 +225,7 @@ fn verify(token: &str, keys: &[Value], options: &Options, now_ms: f64) -> EvalRe
     }
     let mut list = Vec::with_capacity(leaves.len());
     for (name, value) in leaves {
-        let value = orbital_core_base::json_value::from_json_value::<Value>(&value).map_err(|error| invalid(error.to_string()))?;
+        let value = orbital_core_base::json_value::from_json_value::<Value>(value).map_err(|error| invalid(error.to_string()))?;
         list.push(Value::Object(
             [("name", Value::string(name.as_str())), ("value", value)]
                 .into_iter()

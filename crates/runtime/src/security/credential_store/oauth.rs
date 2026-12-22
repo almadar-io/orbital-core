@@ -151,7 +151,13 @@ impl std::fmt::Debug for ExchangeTicket {
 #[derive(Debug)]
 pub enum RefreshStart {
     Resolved(Option<String>),
-    Exchange(PendingExchange),
+    Exchange(Box<PendingExchange>),
+}
+
+impl RefreshStart {
+    fn exchange(pending: PendingExchange) -> Self {
+        Self::Exchange(Box::new(pending))
+    }
 }
 
 /// The sealed content of an `oauth` row.
@@ -919,7 +925,7 @@ impl EncryptedCredentialStore {
                 "credential-connect: this host has no transport to refresh the credential",
             )
         })?;
-        match self.send_exchange(pending, transport) {
+        match self.send_exchange(*pending, transport) {
             Ok(_) => Ok(self.resolve(name, principal)),
             Err(error) if error.kind == ConnectFailureKind::InvalidGrant => Ok(None),
             Err(error) => Err(error),
@@ -938,12 +944,12 @@ impl EncryptedCredentialStore {
             return Ok(RefreshStart::Resolved(None));
         };
         if record.metadata {
-            return Ok(RefreshStart::Exchange(self.metadata_pending(name, principal, &record.scopes)));
+            return Ok(RefreshStart::exchange(self.metadata_pending(name, principal, &record.scopes)));
         }
         if let Some(spec) = &record.assertion {
             return self
                 .assertion_pending(name, principal, &record.token_endpoint, spec, &record.scopes)
-                .map(RefreshStart::Exchange);
+                .map(RefreshStart::exchange);
         }
         if let Some(spec) = &record.client_credentials {
             let Some(secret_ref) = record.client_secret_ref.as_deref() else {
@@ -959,7 +965,7 @@ impl EncryptedCredentialStore {
                     (&record.client_id_ref, secret_ref),
                     record.client_auth,
                 )
-                .map(RefreshStart::Exchange);
+                .map(RefreshStart::exchange);
         }
         if let Some(spec) = &record.json_token {
             let (Some(refresh), Some(secret_ref)) = (record.refresh.clone(), record.client_secret_ref.as_deref()) else {
@@ -977,7 +983,7 @@ impl EncryptedCredentialStore {
                     refresh,
                     (&record.client_id_ref, secret_ref),
                 )
-                .map(RefreshStart::Exchange);
+                .map(RefreshStart::exchange);
         }
         let Some(refresh) = record.refresh.clone() else {
             return Ok(RefreshStart::Resolved(None));
@@ -987,8 +993,9 @@ impl EncryptedCredentialStore {
             client_secret: record.client_secret_ref.as_deref(),
             client_auth: record.client_auth,
         };
-        self.refresh_pending(name, principal, &record.token_endpoint, refresh, refs, label, record.refresh_source.clone())
-            .map(RefreshStart::Exchange)
+        let source = record.refresh_source.clone();
+        self.refresh_pending(RefreshGrant { name, principal, token_endpoint: &record.token_endpoint, refresh, refs, label, source })
+            .map(RefreshStart::exchange)
     }
 
     fn refresh_grant_begin(&self, grant: &CredentialGrant) -> Result<PendingExchange, ConnectFailure> {
@@ -1013,15 +1020,15 @@ impl EncryptedCredentialStore {
                 client_secret: grant.client_secret.as_deref(),
                 client_auth: grant.client_auth,
             };
-            return self.refresh_pending(
-                &grant.name,
-                grant.principal.as_deref(),
-                &grant.token_endpoint,
+            return self.refresh_pending(RefreshGrant {
+                name: &grant.name,
+                principal: grant.principal.as_deref(),
+                token_endpoint: &grant.token_endpoint,
                 refresh,
                 refs,
-                None,
-                Some(source.to_string()),
-            );
+                label: None,
+                source: Some(source.to_string()),
+            });
         }
         let held = self.held_record(&grant.name, grant.principal.as_deref());
         let Some((record, label)) = held else {
@@ -1053,27 +1060,19 @@ impl EncryptedCredentialStore {
             client_secret: grant.client_secret.as_deref(),
             client_auth: grant.client_auth,
         };
-        self.refresh_pending(
-            &grant.name,
-            grant.principal.as_deref(),
-            &record.token_endpoint,
+        self.refresh_pending(RefreshGrant {
+            name: &grant.name,
+            principal: grant.principal.as_deref(),
+            token_endpoint: &record.token_endpoint,
             refresh,
             refs,
             label,
-            record.refresh_source.clone(),
-        )
+            source: record.refresh_source.clone(),
+        })
     }
 
-    fn refresh_pending(
-        &self,
-        name: &str,
-        principal: Option<&str>,
-        token_endpoint: &str,
-        refresh: String,
-        refs: ClientRefs<'_>,
-        label: Option<String>,
-        source: Option<String>,
-    ) -> Result<PendingExchange, ConnectFailure> {
+    fn refresh_pending(&self, grant: RefreshGrant<'_>) -> Result<PendingExchange, ConnectFailure> {
+        let RefreshGrant { name, principal, token_endpoint, refresh, refs, label, source } = grant;
         let (client_id, client_secret) = self.resolve_client(refs.client_id, refs.client_secret, refs.client_auth)?;
         let request = refresh_token_request(&RefreshExchange {
             refresh_token: &refresh,
@@ -1102,6 +1101,18 @@ impl EncryptedCredentialStore {
             },
         })
     }
+}
+
+/// One refresh-token grant to send.
+struct RefreshGrant<'a> {
+    name: &'a str,
+    principal: Option<&'a str>,
+    token_endpoint: &'a str,
+    refresh: String,
+    refs: ClientRefs<'a>,
+    label: Option<String>,
+    /// The credential the refresh token was read from, when it is not this one.
+    source: Option<String>,
 }
 
 struct ClientRefs<'a> {

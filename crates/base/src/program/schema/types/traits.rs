@@ -72,7 +72,7 @@ pub enum TraitReference {
         reference: Option<String>,
         /// V4 dual-carry id sibling of `reference` — optional until the Phase-7 flip.
         ref_id: Option<String>,
-        binding: TraitBinding,
+        binding: Box<TraitBinding>,
     },
     /// One shared body written in the atom's own names plus the per-use binding that
     /// `instantiate` applies; `link` turns it into `Inline`.
@@ -605,7 +605,7 @@ impl<'de> Deserialize<'de> for TraitReference {
             let f: TraitReferenceFields =
                 held.read(from_value).map_err(D::Error::custom)?;
             let (reference, ref_id, binding) = f.into_binding();
-            Ok(TraitReference::Reference { reference, ref_id, binding })
+            Ok(TraitReference::Reference { reference, ref_id, binding: Box::new(binding) })
         } else {
             let td = held
                 .read(|value| crate::value_deserialize::read_shared_with(value, |v| from_value::<TraitDefinition>(v).map(Arc::new)))

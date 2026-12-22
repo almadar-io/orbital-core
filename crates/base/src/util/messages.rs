@@ -1083,8 +1083,8 @@ pub fn plural_category(locale: &str, n: f64) -> &'static str {
                 return "few";
             }
             match i % 100.0 {
-                r if r == 1.0 => "one",
-                r if r == 2.0 => "two",
+                1.0 => "one",
+                2.0 => "two",
                 r if r == 3.0 || r == 4.0 => "few",
                 _ => "other",
             }
@@ -1095,9 +1095,9 @@ pub fn plural_category(locale: &str, n: f64) -> &'static str {
             }
             let r = i % 100.0;
             match i {
-                v if v == 0.0 => "zero",
-                v if v == 1.0 => "one",
-                v if v == 2.0 => "two",
+                0.0 => "zero",
+                1.0 => "one",
+                2.0 => "two",
                 _ if (3.0..=10.0).contains(&r) => "few",
                 _ if (11.0..=99.0).contains(&r) => "many",
                 _ => "other",

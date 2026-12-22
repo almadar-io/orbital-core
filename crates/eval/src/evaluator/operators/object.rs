@@ -60,7 +60,7 @@ impl OwningOperator for ObjectEntriesOp {
             Value::Object(map) => {
                 let entries: Vec<Value> = map
                     .into_iter()
-                    .map(|(k, v)| Value::array(vec![Value::String(k.into()), v]))
+                    .map(|(k, v)| Value::array(vec![Value::String(k), v]))
                     .collect();
                 Ok(Value::array(entries))
             }

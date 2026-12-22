@@ -1321,7 +1321,7 @@ mod tests {
         props
             .as_object_mut()
             .unwrap()
-            .insert("entity".into(), row_set_marker(&reference));
+            .insert("entity".into(), row_set_marker(&reference).expect("a readable reference"));
         props
     }
 

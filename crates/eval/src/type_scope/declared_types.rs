@@ -447,7 +447,7 @@ impl<'a> FieldTyper<'a> {
                     }
                     struct_fields.sort_by(|a, b| a.name.cmp(&b.name));
                     // Named-type registration — see `register_named_type_children`'s doc.
-                    register_named_type_children(&struct_fields, &self.0)?;
+                    register_named_type_children(&struct_fields, self.0)?;
                     Ok(OirType::Struct {
                         fields: struct_fields.into(),
                         additional: field.additional_properties.as_deref()

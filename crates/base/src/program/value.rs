@@ -1567,7 +1567,7 @@ impl TryFrom<Value> for SExpression {
             }
             Value::Object(obj) => SExpression::object(
                 obj.into_iter()
-                    .map(|(k, v)| Ok((k.into(), SExpression::try_from(v)?)))
+                    .map(|(k, v)| Ok((k, SExpression::try_from(v)?)))
                     .collect::<Result<_, Self::Error>>()?,
             ),
             Value::Sealed(sealed) => SExpression::try_from(Value::object(Arc::unwrap_or_clone(sealed).fields))?,

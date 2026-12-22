@@ -99,13 +99,12 @@ pub static PATTERN_PROPS_SCHEMA: LazyLock<HashMap<&'static str, HashSet<&'static
     LazyLock::new(|| {
         patterns_map()
             .iter()
-            .filter_map(|(name, def)| {
-                (!def.props_schema.is_empty()).then(|| {
-                    (
-                        name.as_str(),
-                        def.props_schema.keys().map(String::as_str).collect(),
-                    )
-                })
+            .filter(|(_, def)| !def.props_schema.is_empty())
+            .map(|(name, def)| {
+                (
+                    name.as_str(),
+                    def.props_schema.keys().map(String::as_str).collect(),
+                )
             })
             .collect()
     });
@@ -184,13 +183,14 @@ pub static PATTERN_EVENT_PROPS: LazyLock<HashMap<&'static str, HashSet<&'static 
             .collect()
     });
 
+/// One pattern's event-naming props: prop_name -> (registry kind, eventField).
+pub type EventNameProps = HashMap<&'static str, (&'static str, &'static str)>;
+
 /// Every prop that names a bus event, per pattern (pattern_type -> prop_name -> (registry kind, eventField)): the
 /// kinds `event`, `event-ref`, `event-listen`, `callback` (a string value is the event the renderer emits, as
 /// `@almadar/core`'s `EVENT_OUTLET_KINDS`), `event-list` (its `eventField`, default `event`) and `event-map` (its
 /// values). Read from the registry's declared kinds, no name heuristics.
-pub static PATTERN_EVENT_NAME_PROPS: LazyLock<
-    HashMap<&'static str, HashMap<&'static str, (&'static str, &'static str)>>,
-> = LazyLock::new(|| {
+pub static PATTERN_EVENT_NAME_PROPS: LazyLock<HashMap<&'static str, EventNameProps>> = LazyLock::new(|| {
     const KINDS: [&str; 6] = [
         "event",
         "event-ref",
@@ -202,7 +202,7 @@ pub static PATTERN_EVENT_NAME_PROPS: LazyLock<
     patterns_map()
         .iter()
         .filter_map(|(name, def)| {
-            let props: HashMap<&'static str, (&'static str, &'static str)> = def
+            let props: EventNameProps = def
                 .props_schema
                 .iter()
                 .filter_map(|(prop, prop_def)| {

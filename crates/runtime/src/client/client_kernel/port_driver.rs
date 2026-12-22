@@ -105,9 +105,9 @@ pub enum PortWork {
     /// Register the program with the bridge, off the thread that paints, then answer with [`PortDriver::registered`].
     Register,
     /// Send `leg` to `orbital` on the bridge, off the thread that paints, then answer with [`PortDriver::answer`].
-    Leg { ask: u64, orbital: String, leg: EventRequest },
+    Leg { ask: u64, orbital: String, leg: Box<EventRequest> },
     /// Every other out, in order: pages, mounts, folds, trails, failures, the next wake.
-    Out(ClientOut),
+    Out(Box<ClientOut>),
 }
 
 pub struct PortDriver {
@@ -222,7 +222,7 @@ impl PortDriver {
                         }
                     }
                     ClientOut::KeepTrails { .. } => {}
-                    other => work.push(PortWork::Out(other)),
+                    other => work.push(PortWork::Out(Box::new(other))),
                 }
             }
             if !answered {
@@ -302,7 +302,7 @@ impl PortDriver {
                         };
                         self.answer(ask, response);
                     }
-                    PortWork::Out(out) => outs.push(out),
+                    PortWork::Out(out) => outs.push(*out),
                 }
             }
             if !waited {

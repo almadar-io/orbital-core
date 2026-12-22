@@ -641,7 +641,7 @@ fn fold_event_member_renames(
                         orbital_core_base::schema::instantiate::fold_event_typed_members(
                             &mut value,
                             Some(items),
-                            &event_subs,
+                            event_subs,
                         )
                         .then_some((knob.clone(), value))
                     })
@@ -1758,13 +1758,13 @@ fn rewrite_config_bindings_inner(
                     }
                 }
                 let read_by_lambda = items_after_are_lambdas(&lambda_positions, at);
+                let handed_on = at >= 1 && result_operands.contains(&(at - 1));
                 if reads_as_operand
-                    && !(at >= 1 && result_operands.contains(&(at - 1)) && !consumed && !read_by_lambda)
+                    && (!handed_on || consumed || read_by_lambda)
                     && take_declared(item, config_subs, declared)
                 {
                     continue;
                 }
-                let handed_on = at >= 1 && result_operands.contains(&(at - 1));
                 let written = head.as_deref() == Some("set") && at == 2;
                 let item_consumed = if reads_as_operand { !handed_on || consumed || read_by_lambda } else { written || (is_let && consumed) };
                 rewrite_config_bindings_inner(item, config_subs, declared, item_consumed, in_progress);

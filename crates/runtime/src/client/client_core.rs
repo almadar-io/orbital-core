@@ -65,7 +65,7 @@ pub fn host_ask_route(completion: &HostAskCompletion, outcome: &HostAskOutcome) 
         Some(reply) => crate::host_contract::HostContracts::settle_against_reply_text(reply, outcome.clone()),
         None => outcome.clone(),
     };
-    let worded = settled.refuse_unprovided(|op| crate::resumable::unprovided_message(op));
+    let worded = settled.refuse_unprovided(crate::resumable::unprovided_message);
     orbital_core_base::host_ask::return_route(completion, &worded)
 }
 
@@ -215,15 +215,15 @@ enum Asked {
 /// I/O that blocks, for the host to do off the thread that paints ([`ClientCore::run`]).
 #[derive(Debug)]
 pub enum HostCall {
-    Register { schema: OrbitalSchema },
-    Leg { ask: u64, orbital: String, leg: crate::effects::response::EventRequest },
+    Register { schema: Box<OrbitalSchema> },
+    Leg { ask: u64, orbital: String, leg: Box<crate::effects::response::EventRequest> },
 }
 
 /// A [`HostCall`]'s answer.
 #[derive(Debug)]
 pub enum HostAnswer {
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
-    Leg { ask: u64, response: Result<EventResponse, BridgeError> },
+    Leg { ask: u64, response: Box<Result<EventResponse, BridgeError>> },
 }
 
 impl HostCall {
@@ -231,7 +231,7 @@ impl HostCall {
     pub fn call(self, bridge: &dyn crate::client::bridge::ServerBridge) -> HostAnswer {
         match self {
             Self::Register { schema } => HostAnswer::Registered(bridge.register(&schema)),
-            Self::Leg { ask, orbital, leg } => HostAnswer::Leg { ask, response: bridge.send_request(&orbital, &leg) },
+            Self::Leg { ask, orbital, leg } => HostAnswer::Leg { ask, response: Box::new(bridge.send_request(&orbital, &leg)) },
         }
     }
 }
@@ -449,7 +449,7 @@ impl ClientCore {
             let mut again = false;
             for item in work {
                 match item {
-                    PortWork::Register => calls.push(HostCall::Register { schema: self.schema.clone() }),
+                    PortWork::Register => calls.push(HostCall::Register { schema: Box::new(self.schema.clone()) }),
                     PortWork::Leg { ask, .. } if !bridged => {
                         again = true;
                         if let Some(driver) = &self.driver {
@@ -459,7 +459,7 @@ impl ClientCore {
                     PortWork::Leg { ask, orbital, leg } => calls.push(HostCall::Leg { ask, orbital, leg }),
                     PortWork::Out(out) => {
                         again = true;
-                        self.fold(out, now);
+                        self.fold(*out, now);
                     }
                 }
             }
@@ -474,7 +474,7 @@ impl ClientCore {
         let Some(driver) = &self.driver else { return };
         match answer {
             HostAnswer::Registered(topology) => driver.registered(topology),
-            HostAnswer::Leg { ask, response } => driver.answer(ask, response),
+            HostAnswer::Leg { ask, response } => driver.answer(ask, *response),
         }
     }
 
@@ -598,7 +598,7 @@ impl ClientCore {
                 self.await_input(input, &awaiting);
             }
             ClientOut::Awaiting { input, awaiting } => self.await_input(input, &awaiting),
-            ClientOut::Folded { input, response } => self.fold_response(input, response),
+            ClientOut::Folded { input, response } => self.fold_response(input, *response),
             ClientOut::Done { input, responses, item, .. } => {
                 for response in responses {
                     if item.is_some() && !response.success {

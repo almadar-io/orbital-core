@@ -709,7 +709,7 @@ use matching::*;
 pub use matching::{covers, open_refusals, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;
 pub use config_env::{config_env_findings, is_env_value, resolve_config_env, ConfigEnvCode, ConfigEnvFinding, CONFIG_ENV_KEY};
-pub use anchors::{anchored_sexpr, AnchoredPath,EntryProblem, EnvSnapshot, GrantAtom, OsAnchors};
+pub use anchors::{anchored_sexpr, AnchoredPath,EntryProblem, EnvSnapshot, GrantAtom, NonLiteralAnchor, OsAnchors};
 #[cfg(feature = "std")]
 pub use anchors::ToolPaths;
 pub use requirements::{

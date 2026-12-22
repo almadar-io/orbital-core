@@ -194,8 +194,10 @@ struct Inferer<'c> {
     /// The nodes whose declared optional type a refinement narrowed to present; on only for [`trace_narrowed_under`].
     narrowed: RefCell<Option<std::collections::HashSet<*const OirExpr>>>,
     /// The parameter types each lambda was last checked with, by its body's address; on with [`Self::trace`].
-    lambda_params: RefCell<Option<std::collections::HashMap<*const OirExpr, Vec<Option<OirType>>>>>,
+    lambda_params: RefCell<Option<LambdaParamTypes>>,
 }
+
+type LambdaParamTypes = std::collections::HashMap<*const OirExpr, Vec<Option<OirType>>>;
 
 /// The call being checked: its operator, signature and operands.
 #[derive(Clone, Copy)]
@@ -3132,7 +3134,7 @@ fn present_calls(expr: &OirExpr, truth: bool) -> Vec<CallFact> {
             Some(floor) if floor > 0.0 || (floor == 0.0 && !inclusive) => {
                 signed(value, Sign::Positive).into_iter().chain(ends_present(value)).collect()
             }
-            Some(floor) if floor == 0.0 => signed(value, Sign::NonNegative).into_iter().collect(),
+            Some(0.0) => signed(value, Sign::NonNegative).into_iter().collect(),
             _ => Vec::new(),
         }
     };
@@ -3318,9 +3320,9 @@ fn write_out(expr: &OirExpr, inits: &[(String, OirExpr)]) -> OirExpr {
             OirExpr::Call { function: function.clone(), args: args.iter().map(each).collect() }
         }
         OirExpr::BinaryOp { op, left, right } => {
-            OirExpr::BinaryOp { op: op.clone(), left: orbital_core_base::value::Shared::new(each(left)), right: orbital_core_base::value::Shared::new(each(right)) }
+            OirExpr::BinaryOp { op: *op, left: orbital_core_base::value::Shared::new(each(left)), right: orbital_core_base::value::Shared::new(each(right)) }
         }
-        OirExpr::UnaryOp { op, operand } => OirExpr::UnaryOp { op: op.clone(), operand: orbital_core_base::value::Shared::new(each(operand)) },
+        OirExpr::UnaryOp { op, operand } => OirExpr::UnaryOp { op: *op, operand: orbital_core_base::value::Shared::new(each(operand)) },
         OirExpr::Conditional { condition, then_branch, else_branch } => OirExpr::Conditional {
             condition: orbital_core_base::value::Shared::new(each(condition)),
             then_branch: orbital_core_base::value::Shared::new(each(then_branch)),
@@ -4131,12 +4133,13 @@ impl TypeCtx for NoBindingCtx {
 /// `math/cos`) produce a warning. One warning string per offending guard, each naming the trait + guard site.
 pub fn collect_guard_type_warnings(module: &OirModule) -> Vec<String> {
     fn check_guard(guard: &OirExpr, trait_name: &str, site: &str, out: &mut Vec<String>) {
-        match infer_oir_expr_type(guard, &NoBindingCtx) {
-            Some(OirType::Number | OirType::Integer | OirType::Instant | OirType::String | OirType::Array { .. }) => out.push(format!(
+        if let Some(OirType::Number | OirType::Integer | OirType::Instant | OirType::String | OirType::Array { .. }) =
+            infer_oir_expr_type(guard, &NoBindingCtx)
+        {
+            out.push(format!(
                 "{trait_name}: {site} guard does not return boolean \
                  (resolves to a non-boolean type) — it will run with JS truthiness coercion"
-            )),
-            _ => {}
+            ));
         }
     }
 

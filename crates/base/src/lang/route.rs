@@ -50,7 +50,7 @@ pub fn best_path_match<'a>(path: &str, patterns: impl IntoIterator<Item = &'a st
         if !path_matches_pattern(path, pattern) {
             continue;
         }
-        if best.map_or(true, |held| compare_path_specificity(pattern, held) == core::cmp::Ordering::Less) {
+        if best.is_none_or(|held| compare_path_specificity(pattern, held) == core::cmp::Ordering::Less) {
             best = Some(pattern);
         }
     }

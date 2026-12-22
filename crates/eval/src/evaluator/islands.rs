@@ -157,7 +157,7 @@ type OperatorKinds = Vec<Option<(OperatorKind, &'static str)>>;
 fn kind_of(op_id: u32) -> Option<(OperatorKind, &'static str)> {
     static KINDS: OnceLock<OperatorKinds> = OnceLock::new();
     if let Some(kinds) = KINDS.get() {
-        return kinds.get(op_id as usize)?.clone();
+        return *kinds.get(op_id as usize)?;
     }
     let built = {
         let mut kinds: OperatorKinds = Vec::new();

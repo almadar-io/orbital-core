@@ -658,9 +658,7 @@ pub fn message_payload(operator: &str) -> ProducedPayload {
     if let Some(op) = OsOp::from_name(operator) {
         return os_contract(op).event.clone();
     }
-    match operator {
-        _ => ProducedPayload::Opaque,
-    }
+    ProducedPayload::Opaque
 }
 
 /// The declared field names that the produced payload does NOT carry — i.e.

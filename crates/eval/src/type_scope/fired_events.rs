@@ -239,10 +239,8 @@ fn sexpr_has_dynamic_event_binding(
     match expr {
         SExpression::Object(obj) => {
             for (key, value) in obj.iter() {
-                if event_keys.contains(key.as_str()) {
-                    if value.is_binding() {
-                        return true;
-                    }
+                if event_keys.contains(key.as_str()) && value.is_binding() {
+                    return true;
                 }
                 if sexpr_has_dynamic_event_binding(value, event_keys) {
                     return true;

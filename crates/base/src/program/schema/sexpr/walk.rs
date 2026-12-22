@@ -276,7 +276,7 @@ struct StringsAndCalls<'a, 'f> {
 }
 
 impl StringsAndCalls<'_, '_> {
-    fn node<'e>(&mut self, node: &'e SExpression) {
+    fn node(&mut self, node: &SExpression) {
         match node {
             SExpression::Null | SExpression::Bool(_) | SExpression::Number(_) => {}
             SExpression::String(text) => (self.visit)(text.as_str()),

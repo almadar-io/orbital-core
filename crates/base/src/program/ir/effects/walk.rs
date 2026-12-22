@@ -31,12 +31,8 @@ impl OirEffect {
                         .for_each(|b| bindings.push(b));
                 }
             }
-            Self::Fetch {
-                id,
-                filter,
-                nearest,
-                ..
-            } => {
+            Self::Fetch(fetch) => {
+                let OirFetch { id, filter, nearest, .. } = &**fetch;
                 if let Some(n) = nearest {
                     n.collect_bindings()
                         .into_iter()
@@ -299,15 +295,8 @@ impl OirEffect {
                 out.push(value);
             }
             Self::Emit { payload, .. } => push_opt(&mut out, payload),
-            Self::Fetch {
-                id,
-                filter,
-                order_by,
-                offset,
-                limit,
-                nearest,
-                ..
-            } => {
+            Self::Fetch(fetch) => {
+                let OirFetch { id, filter, order_by, offset, limit, nearest, .. } = &**fetch;
                 push_opt(&mut out, id);
                 push_opt(&mut out, filter);
                 push_opt(&mut out, order_by);

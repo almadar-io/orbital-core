@@ -413,9 +413,8 @@ pub fn ir_effect_site(effect: &OirEffect, residence: &Residence) -> RunsOn {
         };
     }
     let entity = match effect {
-        OirEffect::Fetch { entity_type, .. } | OirEffect::Persist { entity_type, .. } => {
-            Some(entity_type.as_str())
-        }
+        OirEffect::Fetch(fetch) => Some(fetch.entity_type.as_str()),
+        OirEffect::Persist { entity_type, .. } => Some(entity_type.as_str()),
         _ => None,
     };
     match entity {

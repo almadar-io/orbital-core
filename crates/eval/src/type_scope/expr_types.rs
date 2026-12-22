@@ -7,7 +7,7 @@
 use super::binding_ctx::ExprReturnCtx;
 use super::trait_scopes::{GuaranteedPayloads, TraitScopes};
 use crate::type_infer::{trace_narrowed_under, trace_step_types_under, trace_types_under, StepTrace};
-use orbital_core_base::ir::{OirEffect, OirExpr, OirType};
+use orbital_core_base::ir::{OirEffect, OirExpr, OirFetch, OirType};
 use super::callback_kinds::literal_map_callback;
 use orbital_core_base::value::Shared;
 use orbital_core_base::schema::{EntityDefinition, OrbitalSchema, SExpression, TraitReference};
@@ -358,7 +358,8 @@ fn call(
                 payload: Some(payload),
                 ..
             } if args.len() >= 2 => arg(2, payload, out),
-            OirEffect::Fetch { id, filter, order_by, offset, limit, nearest, .. } => {
+            OirEffect::Fetch(fetch) => {
+                let OirFetch { id, filter, order_by, offset, limit, nearest, .. } = &**fetch;
                 if let Some(SExpression::Object(options)) = items.get(2) {
                     let lowered_options = [("id", id), ("filter", filter), ("orderBy", order_by), ("offset", offset), ("limit", limit), ("nearest", nearest)];
                     for (key, source) in options.iter() {

@@ -513,7 +513,8 @@ impl<'a> OirValidator<'a> {
         result: &mut ValidationResult,
     ) {
         match effect {
-            OirEffect::Fetch { entity_type, .. } => {
+            OirEffect::Fetch(fetch) => {
+                let entity_type = &fetch.entity_type;
                 if !self.entity_names.contains(entity_type) {
                     result.add_error(ValidationError::error(
                         format!("{}.{}", path, context),

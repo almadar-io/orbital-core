@@ -243,31 +243,19 @@ impl NodeLowerer {
                 if let Some(id) = id {
                     // Fetch by ID: ["fetch", "Entity", { "id": "@payload.id" }]
                     let mut effect = OirEffect::fetch_by_id(&entity, id);
-                    if let OirEffect::Fetch {
-                        include: ref mut inc,
-                        emit: ref mut em,
-                        ..
-                    } = effect
-                    {
-                        *inc = include;
-                        *em = emit_cfg;
+                    if let OirEffect::Fetch(fetch) = &mut effect {
+                        fetch.include = include;
+                        fetch.emit = emit_cfg;
                     }
                     return Ok(OirExpr::effect(effect));
                 }
 
                 let mut effect = OirEffect::fetch_with_options(entity, filter, order_by, limit);
-                if let OirEffect::Fetch {
-                    offset: ref mut off,
-                    include: ref mut inc,
-                    nearest: ref mut near,
-                    emit: ref mut em,
-                    ..
-                } = effect
-                {
-                    *off = offset;
-                    *inc = include;
-                    *near = nearest;
-                    *em = emit_cfg;
+                if let OirEffect::Fetch(fetch) = &mut effect {
+                    fetch.offset = offset;
+                    fetch.include = include;
+                    fetch.nearest = nearest;
+                    fetch.emit = emit_cfg;
                 }
                 return Ok(OirExpr::effect(effect));
             }

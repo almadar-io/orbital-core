@@ -58,7 +58,7 @@ fn core_float(text: &str) -> Option<f64> {
         }
         None => is_decimal(mantissa),
     };
-    let exponent_ok = exponent.map_or(true, |e| {
+    let exponent_ok = exponent.is_none_or(|e| {
         is_decimal(e.strip_prefix(['+', '-']).unwrap_or(e))
     });
     (mantissa_ok && exponent_ok)

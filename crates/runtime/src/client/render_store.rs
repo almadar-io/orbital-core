@@ -214,13 +214,16 @@ pub(crate) fn owner_of(held_under: &str) -> Option<Process> {
 
 type WeakMemo = std::sync::Weak<orbital_core_base::sync::Mutex<MapMemo>>;
 
+/// Values by `(trait, slot)`, shared across processes.
+type BySlot<T> = orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, T>>>;
+
 /// What no process owns: the immutable content a slot last rendered and the map memo it last made, by `(trait, slot)`,
 /// so another process's equal render shares those allocations. It holds a value, never a process's state: a memo is
 /// held weakly and goes with the slot that owns it. Locked after a process's record, and never calls back into one.
 #[derive(Default)]
 pub(crate) struct SharedRenders {
-    last: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, (Value, Value)>>>,
-    memos: orbital_core_base::sync::RwLock<BTreeMap<String, BTreeMap<String, WeakMemo>>>,
+    last: BySlot<(Value, Value)>,
+    memos: BySlot<WeakMemo>,
     /// A render source's marker verdict and the entity fields it names, per array allocation: the source does not change
     /// while it is held, and a repaint asks of every node in it.
     source_facts: orbital_core_base::sync::RwLock<orbital_core_base::value::ByAllocation<ArrayData, (Option<bool>, Option<Reads>)>>,
@@ -1080,7 +1083,7 @@ mod tests {
         let flushed = ctx(json!({}), json!({}));
         let mut store = RenderStore::default();
         let reference = RowSetRef { entity_type: "Task".into(), ids: vec![], total: 0, query: Default::default() };
-        let marker = orbital_core_base::row_set::row_set_marker(&reference);
+        let marker = orbital_core_base::row_set::row_set_marker(&reference).expect("a readable reference");
         let first = val(json!({ "children": [{ "id": "a", "n": 1 }, { "id": "b", "n": 1 }] }));
         store.record(&program(), "App", "e", vec![("main".into(), first.clone(), first.clone(), None)], &flushed);
         assert!(rows(&store, "main").is_empty());
