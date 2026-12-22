@@ -289,6 +289,36 @@ impl RuntimeKernel {
         ticks.into_iter().chain(deadline).chain(self.session_lives.next_expiry_in_ms()).min()
     }
 
+    /// Which of [`Self::next_wake_in_ms`]'s sources name 0 ms at monotonic `now_ms`: a declared tick due, an armed deadline
+    /// past its instant, a session past its expiry. A host whose clock names 0 ms again and again logs these
+    /// (G-ORBITAL-CORE-422).
+    pub fn zero_wake_sources(&self, now_ms: u64) -> Vec<String> {
+        let mut sources = Vec::new();
+        let paused = {
+            let clock = self.deadlines.clock.lock();
+            for (trait_name, tick, kind, in_ms) in clock.rows(now_ms) {
+                if in_ms == 0 {
+                    sources.push(format!("{kind} tick {trait_name}.{tick} is due"));
+                }
+            }
+            clock.is_paused()
+        };
+        if !paused {
+            let now = self.clock_now();
+            for ((trait_name, tick), at) in self.records.next_deadlines() {
+                if at <= now && self.tick_runs(&trait_name, &tick) && !self.due_tick_held(&trait_name, &tick) {
+                    sources.push(format!("deadline {trait_name}.{tick} due at {at} (now {now})"));
+                }
+            }
+        }
+        for (session, left) in self.session_lives.expiry_waits() {
+            if left == 0 {
+                sources.push(format!("session {session} past its expiry"));
+            }
+        }
+        sources
+    }
+
     /// How many milliseconds until the next armed deadline tick is due; `None` with none armed. A client's embedded
     /// clock runs its interval ticks itself and adds only this.
     pub fn next_deadline_in_ms(&self) -> Option<u64> {

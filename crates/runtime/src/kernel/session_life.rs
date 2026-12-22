@@ -360,11 +360,17 @@ impl SessionLives {
     /// A session past its expiry whose own work still runs names no wake: it is freed when that work ends
     /// ([`Self::expired_unfreed`]), or the clock would re-arm at 0 ms until then (G-ORBITAL-CORE-366).
     pub(super) fn next_expiry_in_ms(&self) -> Option<u64> {
-        let expiry = (*self.unconnected_expiry_ms.read())?;
+        self.expiry_waits().into_iter().map(|(_, left)| left).min()
+    }
+
+    /// Each stream-less session that names a wake, with how many milliseconds until its expiry passes (0: past it, and
+    /// freed on the clock's next pass).
+    pub(super) fn expiry_waits(&self) -> Vec<(String, u64)> {
+        let Some(expiry) = *self.unconnected_expiry_ms.read() else { return Vec::new() };
         let now = orbital_core_base::time_util::now_millis();
         let quiet = self.quiet_now();
         let mut busy = false;
-        let next = self
+        let waits = self
             .lives
             .lock()
             .iter()
@@ -373,11 +379,11 @@ impl SessionLives {
                 let left = u64::try_from(life.idle_since_ms.saturating_add(expiry).saturating_sub(now)).unwrap_or(0);
                 let names = left > 0 || quiet(session.as_str(), life);
                 busy |= !names;
-                names.then_some(left)
+                names.then(|| (session.to_string(), left))
             })
-            .min();
+            .collect();
         self.busy_expired.store(busy, std::sync::atomic::Ordering::Release);
-        next
+        waits
     }
 
     /// Whether `session` is past its expiry with no stream and no request yet not freed, its own work still running: when
