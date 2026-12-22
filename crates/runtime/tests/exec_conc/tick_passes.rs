@@ -271,14 +271,11 @@ fn complete_asks_until(served: &Served, what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Under a schedule that picks, every point of the program's and its owners' kernels passes; the picks still wait.
+/// Every pick, the program's too, waits until the test runs the schedule free. No `let_pass("program")`: it passes
+/// `pick:program` as well, and a sent tick then runs beside the sender.
 fn picks_held(kernel: &RuntimeKernel) -> Arc<Schedule> {
     let schedule = Schedule::new();
     schedule.pick_runnables();
-    schedule.let_pass("program");
-    for index in 0..512 {
-        schedule.let_pass(&format!("scheduler-{index}"));
-    }
     kernel.follow_schedule(schedule.clone(), "program");
     schedule
 }
@@ -332,7 +329,7 @@ fn due_ticks_run_one_message_each_in_the_order_sent_and_a_queued_tick_is_not_que
     }
     assert_eq!(served.kernel.send_due_tick("Clock", "a"), DueTickSent::Coalesced, "a queued tick was queued twice");
     assert_eq!(table(&served.kernel, "dueTicksOpen"), 3);
-    // `let_pass` wakes no waiting picker; running free does, and picks the mailbox ready longest as `pick` would.
+    assert_eq!(served.kernel.queued_program_messages(), 3, "a tick left the mailbox while its pick was held");
     schedule.run_free();
     until("every due tick ended", || settled(&served.kernel));
     let ran: Vec<String> = schedule.passed().iter().filter_map(|point| point.strip_prefix("program:message:due-tick:Clock:").map(str::to_string)).collect();
@@ -352,10 +349,16 @@ fn a_pass_of_many_due_ticks_is_one_turn_per_tick_and_the_programs_next_message_w
     for tick in ["a", "b", "c"] {
         assert_eq!(served.kernel.send_due_tick("Clock", tick), DueTickSent::Sent, "{tick}");
     }
-    {
-        served.kernel.detached_turn().dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" }))).unwrap();
-    }
+    // The dispatch waits for its reply, so it is sent from a thread of its own while the picks are held.
+    let (tx, dispatched) = std::sync::mpsc::channel();
+    let kernel = Arc::clone(&served.kernel);
+    std::thread::spawn(move || {
+        let sent = kernel.detached_turn().dispatch("Sender", None, "SEND_TOUCH", payload(json!({ "key": "between" })));
+        let _ = tx.send(sent.map(|_| ()).map_err(|e| e.to_string()));
+    });
+    until("the dispatch is queued behind the ticks", || served.kernel.queued_program_messages() == 4);
     schedule.run_free();
+    dispatched.recv_timeout(Duration::from_secs(5)).expect("the dispatch ended").expect("the dispatch succeeded");
     until("the ticks and the row's message ran", || settled(&served.kernel) && line_state(&served.kernel, "between") == "touched");
     let passed = schedule.passed();
     let at = |suffix: &str| passed.iter().position(|point| point.ends_with(suffix)).unwrap_or_else(|| panic!("{suffix} never ran: {passed:?}"));

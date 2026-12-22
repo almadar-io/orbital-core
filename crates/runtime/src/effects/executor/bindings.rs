@@ -34,17 +34,17 @@ impl EffectExecutor {
         &self,
         id: Option<&Value>,
         ctx: &BindingContext,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, ArgError> {
         match id {
             None => Ok(None),
-            Some(Value::String(raw)) => self.resolve_id(Some(raw), ctx).map(Some),
+            Some(Value::String(raw)) => self.resolve_id(Some(raw), ctx).map(Some).map_err(ArgError::Refused),
             Some(expr) => {
-                let sexpr = SExpression::try_from(expr.clone()).map_err(|e| e.to_string())?;
-                let value = Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| e.to_string())?;
+                let sexpr = SExpression::try_from(expr.clone()).map_err(|e| ArgError::Unevaluated(e.to_string()))?;
+                let value = Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| ArgError::Unevaluated(e.to_string()))?;
                 // A fetch id is stricter than a write's: a fraction names no row.
                 let fraction = matches!(value, Value::Number(n) if n.fract() != 0.0);
                 Self::id_text(&value).filter(|_| !fraction).map(Some).ok_or_else(|| {
-                    format!("fetch id expression resolved to {value:?}, which is not a string or integer")
+                    ArgError::Refused(format!("fetch id expression resolved to {value:?}, which is not a string or integer"))
                 })
             }
         }
@@ -60,37 +60,37 @@ impl EffectExecutor {
         limit: Option<&Value>,
         offset: Option<&Value>,
         ctx: &BindingContext,
-    ) -> Result<Option<Box<RowNearest>>, String> {
+    ) -> Result<Option<Box<RowNearest>>, ArgError> {
         let Some(nearest) = nearest else { return Ok(None) };
         if id.is_some() || order_by.is_some() || limit.is_some() || offset.is_some() {
-            return Err("nearest cannot be combined with id, orderBy, offset or limit".to_string());
+            return Err(ArgError::Refused("nearest cannot be combined with id, orderBy, offset or limit".to_string()));
         }
         let Value::Object(members) = nearest else {
-            return Err("nearest must be { field, vector, k }".to_string());
+            return Err(ArgError::Refused("nearest must be { field, vector, k }".to_string()));
         };
-        let member = |name: &str| -> Result<Value, String> {
+        let member = |name: &str| -> Result<Value, ArgError> {
             let expr = members
                 .get(name)
-                .ok_or_else(|| format!("nearest needs `{name}`"))?;
-            let sexpr = SExpression::try_from(expr.clone()).map_err(|e| e.to_string())?;
-            Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| e.to_string())
+                .ok_or_else(|| ArgError::Refused(format!("nearest needs `{name}`")))?;
+            let sexpr = SExpression::try_from(expr.clone()).map_err(|e| ArgError::Unevaluated(e.to_string()))?;
+            Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| ArgError::Unevaluated(e.to_string()))
         };
         let Value::String(field) = member("field")? else {
-            return Err("nearest `field` must be a string".to_string());
+            return Err(ArgError::Refused("nearest `field` must be a string".to_string()));
         };
         let Value::Array(items) = member("vector")? else {
-            return Err("nearest `vector` must be a [number]".to_string());
+            return Err(ArgError::Refused("nearest `vector` must be a [number]".to_string()));
         };
         let vector = items
             .view()
             .iter()
-            .map(|item| item.as_number().ok_or_else(|| "nearest `vector` must be a [number]".to_string()))
-            .collect::<Result<Vec<f64>, String>>()?;
+            .map(|item| item.as_number().ok_or_else(|| ArgError::Refused("nearest `vector` must be a [number]".to_string())))
+            .collect::<Result<Vec<f64>, ArgError>>()?;
         let k = member("k")?
             .as_int()
             .and_then(|n| usize::try_from(n).ok())
             .and_then(std::num::NonZeroUsize::new)
-            .ok_or_else(|| "nearest `k` must be a positive integer".to_string())?;
+            .ok_or_else(|| ArgError::Refused("nearest `k` must be a positive integer".to_string()))?;
         Ok(Some(Box::new(RowNearest { field: field.into_inner(), vector, k })))
     }
 
@@ -100,7 +100,7 @@ impl EffectExecutor {
         &self,
         value: Option<&Value>,
         ctx: &BindingContext,
-    ) -> Result<Option<usize>, String> {
+    ) -> Result<Option<usize>, ArgError> {
         Ok(self.page_number(value, ctx, "offset")?.filter(|n| *n > 0))
     }
 
@@ -110,9 +110,9 @@ impl EffectExecutor {
         &self,
         value: Option<&Value>,
         ctx: &BindingContext,
-    ) -> Result<Option<usize>, String> {
+    ) -> Result<Option<usize>, ArgError> {
         match self.page_number(value, ctx, "limit")? {
-            Some(0) => Err("fetch limit 0 is invalid: a limit is a whole number of at least 1".to_string()),
+            Some(0) => Err(ArgError::Refused("fetch limit 0 is invalid: a limit is a whole number of at least 1".to_string())),
             limit => Ok(limit),
         }
     }
@@ -122,16 +122,16 @@ impl EffectExecutor {
         value: Option<&Value>,
         ctx: &BindingContext,
         what: &str,
-    ) -> Result<Option<usize>, String> {
+    ) -> Result<Option<usize>, ArgError> {
         let Some(value) = value else { return Ok(None) };
-        let sexpr = SExpression::try_from(value.clone()).map_err(|e| e.to_string())?;
+        let sexpr = SExpression::try_from(value.clone()).map_err(|e| ArgError::Unevaluated(e.to_string()))?;
         let n = Evaluator::new()
             .evaluate(&sexpr, ctx)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| ArgError::Unevaluated(e.to_string()))?
             .number()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ArgError::Refused(e.to_string()))?;
         if n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
-            return Err(format!("fetch {what} {n} is invalid: a whole number from 0 is required"));
+            return Err(ArgError::Refused(format!("fetch {what} {n} is invalid: a whole number from 0 is required")));
         }
         Ok(Some(n as usize))
     }
@@ -141,12 +141,12 @@ impl EffectExecutor {
         &self,
         value: Option<&Value>,
         ctx: &BindingContext,
-    ) -> Result<Option<RowOrder>, String> {
+    ) -> Result<Option<RowOrder>, ArgError> {
         let Some(value) = value else { return Ok(None) };
-        let sexpr = SExpression::try_from(value.clone()).map_err(|e| e.to_string())?;
+        let sexpr = SExpression::try_from(value.clone()).map_err(|e| ArgError::Unevaluated(e.to_string()))?;
         match Evaluator::new()
             .evaluate(&sexpr, ctx)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| ArgError::Unevaluated(e.to_string()))?
         {
             Value::String(spec) if !spec.is_empty() => {
                 let (field, direction) = spec.split_once(':').unwrap_or((spec.as_str(), "asc"));
@@ -159,7 +159,9 @@ impl EffectExecutor {
                     },
                 }))
             }
-            _ => Ok(None),
+            // Null and empty text choose no order.
+            Value::Null | Value::String(_) => Ok(None),
+            other => Err(ArgError::Refused(format!("fetch orderBy resolved to {other:?}, which is not text"))),
         }
     }
 
@@ -182,11 +184,10 @@ impl EffectExecutor {
         &self,
         data: &Value,
         ctx: &BindingContext,
-    ) -> Result<Value, String> {
-        SExpression::try_from(data.clone())
-            .map_err(Into::into)
-            .and_then(|expr| Evaluator::new().evaluate(&expr, ctx))
-            .map_err(|err| format!("persist data failed to evaluate: {err}"))
+    ) -> Result<Value, ArgError> {
+        let failed = |err: String| ArgError::Unevaluated(format!("persist data failed to evaluate: {err}"));
+        let expr = SExpression::try_from(data.clone()).map_err(|err| failed(err.to_string()))?;
+        Evaluator::new().evaluate(&expr, ctx).map_err(|err| failed(err.to_string()))
     }
 
     /// Resolve the target row id for `update` — the effect's own `id` arg

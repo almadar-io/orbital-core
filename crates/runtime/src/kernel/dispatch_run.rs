@@ -437,9 +437,12 @@ impl crate::kernel::Turn<'_> {
         let admission = Admission::default();
         let landing = match self.post_entry(Self::envelope_start(Arc::clone(&judged), Arc::clone(&admission), envelope)) {
             drive::Entry::Sent { reply, program, here } => {
-                if let Some(runner) = here.then(|| program.here_runner.get()).flatten() {
+                if here && program.here_runner.get().is_some() {
                     (reply.landing())(super::scheduler::host_wait::queue_wake(program.owner_pool()));
-                    let _drained = super::scheduler::serve::serve_queue_until(runner.queue(), &|| reply.ready(), super::scheduler::serve::OnIdle::Return);
+                    // A post from inside a turn is refused the drain; its verdict lands through the reply.
+                    if let Err(error) = super::scheduler::host_wait::drain_here_until(program.owner_pool(), || reply.ready()) {
+                        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "a posted envelope's work was not run before returning");
+                    }
                 }
                 Landing::Sent(reply)
             }
@@ -478,7 +481,7 @@ impl crate::kernel::Turn<'_> {
                 *judged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EnvelopeVerdict::Accepted);
                 return Ok(Progress::Done(Vec::new()));
             }
-            let run = kernel.run_of_envelope(envelope.event.clone(), envelope.payload.clone(), admitted);
+            let run = kernel.run_of_envelope(envelope.event.clone(), envelope.payload.clone(), admitted)?;
             kernel.drive_entry(RuntimeKernel::continuation_of(run))
         }
     }
@@ -529,7 +532,10 @@ impl crate::kernel::Turn<'_> {
             Ok(admitted) => admitted,
             Err(verdict) => return InboundStart::Declined(verdict),
         };
-        let run = self.run_of_envelope(envelope.event, envelope.payload, admitted);
+        let run = match self.run_of_envelope(envelope.event, envelope.payload, admitted) {
+            Ok(run) => run,
+            Err(error) => return InboundStart::Admitted(Box::new(Err(error.into()))),
+        };
         InboundStart::Admitted(Box::new(self.drive_entry(RuntimeKernel::continuation_of(run))))
     }
 
@@ -538,10 +544,10 @@ impl crate::kernel::Turn<'_> {
         event: String,
         payload: Value,
         admitted: super::envelope::Admitted,
-    ) -> DispatchRun {
-        let mut run = self.run_of_each(&admitted.targets, None, &event, payload, None, None);
+    ) -> Result<DispatchRun, KernelError> {
+        let mut run = self.run_of_each(&admitted.targets, None, &event, payload, None, None)?;
         run.origin.inbound = Some(admitted.inbound);
-        run
+        Ok(run)
     }
 }
 

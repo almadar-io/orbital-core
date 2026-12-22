@@ -213,7 +213,7 @@ impl HereQueue {
         if in_turn() {
             return;
         }
-        let _ = self.drain(|| false, false, false);
+        let _ = self.drain(|| false, false, false, true);
     }
 
     /// A raw run of a process starts on this thread and holds it until [`Self::released`]: a caller on another thread waits
@@ -237,17 +237,22 @@ impl HereQueue {
     /// Run turns until `ready` holds, or nothing is runnable, no landing is awaited and no other thread runs a turn or holds
     /// a raw run that could make it so.
     pub(crate) fn drain_until(&self, ready: impl Fn() -> bool) -> Drained {
-        self.drain(ready, true, false)
+        self.drain(ready, true, false, true)
+    }
+
+    /// [`Self::drain_until`] that never sleeps: it ends [`Drained::Idle`] where that one would, having armed no stall.
+    pub(super) fn drain_runnable(&self, ready: impl Fn() -> bool) -> Drained {
+        self.drain(ready, true, false, false)
     }
 
     /// A host thread's wait: run turns until `ready` holds, sleeping while nothing is runnable until an offer or
     /// [`Self::wake`]; it never ends [`Drained::Idle`]. Whoever makes `ready` hold off a turn calls [`Self::wake`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn serve_host_until(&self, ready: impl Fn() -> bool) -> Drained {
-        self.drain(ready, true, true)
+        self.drain(ready, true, true, true)
     }
 
-    fn drain(&self, ready: impl Fn() -> bool, awaits_landings: bool, serves: bool) -> Drained {
+    fn drain(&self, ready: impl Fn() -> bool, awaits_landings: bool, serves: bool, sleeps: bool) -> Drained {
         let me = std::thread::current().id();
         let others = |state: &Queue| state.running.iter().chain(&state.holding).any(|thread| *thread != me);
         let mut state = self.lock();
@@ -267,7 +272,7 @@ impl HereQueue {
                             continue;
                         }
                         let held = state.ready.rows(|run| (run.pool() == pool).then(|| run.scheduled_name()));
-                        if !held.is_empty() && awaits_landings && state.landing == 0 {
+                        if sleeps && !held.is_empty() && awaits_landings && state.landing == 0 {
                             match state.stalled.as_ref().map(|expired| expired.load(std::sync::atomic::Ordering::Acquire)) {
                                 Some(true) => {
                                     state.stalled = None;
@@ -280,6 +285,9 @@ impl HereQueue {
                             return Drained::Idle;
                         }
                     }
+                    if !sleeps {
+                        return Drained::Idle;
+                    }
                     state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
                     continue;
                 }
@@ -289,6 +297,9 @@ impl HereQueue {
                 continue;
             }
             if !serves && !(awaits_landings && state.landing > 0) && !others(&state) {
+                return Drained::Idle;
+            }
+            if !sleeps {
                 return Drained::Idle;
             }
             state = self.turn_ended.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());

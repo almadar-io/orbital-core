@@ -1,6 +1,7 @@
 //! Running a step's effects: the traced run, effect expressions, and each leaf effect.
 
 use super::*;
+use crate::effects::executor::ArgError;
 
 #[cfg(test)]
 thread_local! {
@@ -32,17 +33,7 @@ impl crate::kernel::Turn<'_> {
         std::borrow::Cow::Owned(stepped)
     }
 
-    /// Execute effects and capture Set-effect data.
-    pub(super) fn execute_effects_with_entity(
-        &self,
-        effects: &[SExpression],
-        ctx: &BindingContext,
-    ) -> Result<(Vec<EffectResult>, Value, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>), KernelError> {
-        let (effect_results, entity_data, _, _, scopes) = self.execute_effects_traced(effects, ctx, None, false)?;
-        Ok((effect_results, entity_data, scopes))
-    }
-
-    /// `execute_effects_with_entity`, also reporting how each authored effect ran.
+    /// Execute effects and capture Set-effect data, also reporting the thrown failure and how each authored effect ran.
     pub(super) fn execute_effects_traced(
         &self,
         effects: &[SExpression],
@@ -384,7 +375,7 @@ impl crate::kernel::Turn<'_> {
     /// A fetch that carries `entityName:` becomes a fetch of the entity the expression names at this step; the name must
     /// be a declared entity, else the fetch fails with the reason and reads nothing (EXEC-FETCH-7). Any other effect
     /// passes through. Policies, row predicates and limits then apply to the resolved entity as to a static one.
-    fn resolve_fetch_entity(&self, effect: Arc<Effect>, ctx: &BindingContext) -> Result<Arc<Effect>, (Arc<Effect>, String)> {
+    fn resolve_fetch_entity(&self, effect: Arc<Effect>, ctx: &BindingContext) -> Result<Arc<Effect>, (Arc<Effect>, ArgError)> {
         let Effect::Fetch { entity_name: Some(name), .. } = &*effect else {
             return Ok(effect);
         };
@@ -392,16 +383,16 @@ impl crate::kernel::Turn<'_> {
             Ok(Value::String(text)) => text.into_inner(),
             Ok(other) => {
                 let message = format!("fetch `entityName` resolved to {other:?}, which is not a string");
-                return Err((effect, message));
+                return Err((effect, ArgError::Refused(message)));
             }
             Err(fault) => {
                 let message = format!("fetch `entityName` failed to evaluate: {fault}");
-                return Err((effect, message));
+                return Err((effect, ArgError::Unevaluated(message)));
             }
         };
         if !self.kernel().program().entity_definitions.contains_key(&resolved) {
             let message = format!("fetch `entityName` names `{resolved}`, which is not a declared entity");
-            return Err((effect, message));
+            return Err((effect, ArgError::Refused(message)));
         }
         let mut effect = effect;
         if let Effect::Fetch { entity_type, entity_name, .. } = Arc::make_mut(&mut effect) {
@@ -451,10 +442,10 @@ impl crate::kernel::Turn<'_> {
         };
         let effect = match self.resolve_fetch_entity(effect, ctx) {
             Ok(effect) => effect,
-            Err((effect, message)) => {
+            Err((effect, refused)) => {
                 let effect: &Effect = &effect;
-                tracing::error!(site = %self.effect_site(), effect = "fetch", error = %message, "kernel: fetch entityName refused");
-                let failed = EffectResult::failed(effect.clone(), &message);
+                tracing::error!(site = %self.effect_site(), effect = "fetch", error = %refused, "kernel: fetch entityName refused");
+                let failed = refused.into_result(effect.clone());
                 match effect {
                     Effect::Fetch { emit: Some(routes), key, .. } if !routes.is_empty() => {
                         match key.as_ref().map(|k| resolve_call_key(k, ctx)).transpose() {
@@ -515,9 +506,7 @@ impl crate::kernel::Turn<'_> {
                     value: evaluated_value,
                 }));
             }
-            Effect::Fetch {
-                emit: Some(routes), key, ..
-            } if !routes.is_empty() => {
+            Effect::Fetch { emit, key, .. } => {
                 let key = match key.as_ref().map(|k| resolve_call_key(k, ctx)).transpose() {
                     Ok(key) => key,
                     Err(fault) => {
@@ -526,12 +515,15 @@ impl crate::kernel::Turn<'_> {
                         return Ok(());
                     }
                 };
-                let result = self
-                    .kernel().effect_executor
-                    .execute(&effect, ctx)
-                    .with_declared_routes(routes);
-                let completion = fetch_completion_emit(routes, &result, key.as_ref().and_then(Value::as_str));
-                push_with_completion(effect_results, result, completion);
+                let result = self.kernel().effect_executor.execute(&effect, ctx);
+                match emit.as_ref().filter(|routes| !routes.is_empty()) {
+                    Some(routes) => {
+                        let result = result.with_declared_routes(routes);
+                        let completion = fetch_completion_emit(routes, &result, key.as_ref().and_then(Value::as_str));
+                        push_with_completion(effect_results, result, completion);
+                    }
+                    None => effect_results.push(result),
+                }
             }
             Effect::Persist {
                 emit: Some(routes), ..
@@ -1223,7 +1215,7 @@ fn set_value(set: SetValue<'_>, effect_results: &mut Vec<EffectResult>, site: im
 
 /// An effect whose own operands do not evaluate fails as any failed effect does: its declared failure route fires.
 pub(super) fn push_eval_failure(effect: &Effect, fault: EvalError, ctx: &BindingContext, effect_results: &mut Vec<EffectResult>) {
-    let failed = EffectResult::failed(effect.clone(), &OrbitalError::Eval(fault).to_string());
+    let failed = EffectResult::unevaluated(effect.clone(), &OrbitalError::Eval(fault).to_string());
     let completion = effect.emit_routes().and_then(|routes| {
         let declared = match effect {
             Effect::Fetch { key, .. }
@@ -1244,7 +1236,6 @@ pub(super) fn push_eval_failure(effect: &Effect, fault: EvalError, ctx: &Binding
         });
         match effect {
             Effect::Fetch { .. } => fetch_completion_emit(routes, &failed, key.as_deref()),
-            Effect::Persist { .. } | Effect::PersistBatch { .. } => persist_completion_emit(routes, effect, &failed, ctx),
             Effect::Custom { .. } => substrate_completion_emit(routes, &failed, key.as_deref()),
             _ => keyed_call_completion_emit(routes, &failed, None, key.as_deref()),
         }
@@ -1441,7 +1432,46 @@ mod call_key_fault_tests {
     #[test]
     fn a_fetch_refused_for_its_key_fires_its_declared_failure_route() {
         let results = run(serde_json::json!(["fetch", "Task", { "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]));
-        assert!(names_the_key(&results) && results.len() == 2 && emits(&results, "BAD"), "{results:?}");
+        assert!(names_the_key(&results) && results.len() == 2 && emits(&results, "BAD") && !emits(&results, "OK"), "{results:?}");
+        assert!(failure_error(&results, "BAD").is_some_and(|payload| payload.get_path("key").is_none()), "{results:?}");
+    }
+
+    fn step(effects: serde_json::Value) -> (Vec<EffectResult>, Option<String>) {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let turn = kernel.program_turn();
+        let effects: Vec<SExpression> = effects
+            .as_array()
+            .expect("a list of effects")
+            .iter()
+            .map(|effect| orbital_core_base::json_value::from_json_value(effect).expect("an effect"))
+            .collect();
+        let (results, _, _, failure, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, false).expect("runs");
+        (results, failure)
+    }
+
+    #[test]
+    fn a_fetch_refused_for_its_key_with_no_route_fails_the_step_and_reads_no_rows() {
+        let (results, failure) = step(serde_json::json!([["fetch", "Task", { "key": 7 }]]));
+        assert!(failure.is_some(), "{results:?}");
+        assert!(names_the_key(&results) && results.len() == 1 && results[0].is_failed() && results[0].return_value.is_none(), "{results:?}");
+    }
+
+    #[test]
+    fn an_unrouted_fetch_whose_key_does_not_evaluate_fails_the_step_and_later_effects_do_not_run() {
+        let (results, failure) = step(serde_json::json!([["fetch", "Task", { "key": 7 }], ["emit", "LATER"]]));
+        assert!(failure.is_some() && names_the_key(&results) && !emits(&results, "LATER"), "{results:?}");
+    }
+
+    #[test]
+    fn control_an_unrouted_fetch_miss_is_handled_and_later_effects_run() {
+        let (results, failure) = step(serde_json::json!([["fetch", "Task", { "id": "nope" }], ["emit", "LATER"]]));
+        assert!(failure.is_none() && results[0].is_failed() && emits(&results, "LATER"), "{results:?}");
+    }
+
+    #[test]
+    fn control_a_fetch_with_a_text_key_and_no_route_is_not_refused_for_it() {
+        let results = run(serde_json::json!(["fetch", "Task", { "key": "k" }]));
+        assert!(!names_the_key(&results) && results.len() == 1, "{results:?}");
     }
 
     #[test]
@@ -1540,6 +1570,24 @@ mod call_key_fault_tests {
     fn a_refused_fetch_reports_a_key_that_is_not_text() {
         let results = run(serde_json::json!(["fetch", "Task", { "entityName": "Nope", "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]));
         assert!(names_the_key(&results) && results.len() == 2 && emits(&results, "BAD"), "{results:?}");
+    }
+
+    #[test]
+    fn an_on_device_call_refused_for_its_key_fires_its_declared_failure_route() {
+        for effect in [
+            serde_json::json!(["browser/prompt", "t", "s", { "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]),
+            serde_json::json!(["browser/embed", ["t"], { "key": 7, "emit": { "success": "OK", "failure": "BAD" } }]),
+        ] {
+            let results = run(effect);
+            assert!(names_the_key(&results) && results.len() == 2 && results[0].is_failed() && emits(&results, "BAD"), "{results:?}");
+            assert!(failure_error(&results, "BAD").is_some_and(|payload| payload.get_path("key").is_none()), "{results:?}");
+        }
+    }
+
+    #[test]
+    fn control_an_on_device_call_with_a_text_key_is_not_refused_for_it() {
+        let results = run(serde_json::json!(["browser/prompt", "t", "s", { "key": "k", "emit": { "success": "OK", "failure": "BAD" } }]));
+        assert!(!names_the_key(&results) && results.len() == 2, "{results:?}");
     }
 
     #[test]

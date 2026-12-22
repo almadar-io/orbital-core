@@ -17,7 +17,6 @@ use crate::config::KernelConfig;
 use crate::tick_clock::Calendar;
 use crate::kernel::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
 use crate::kernel::viewer_dispatch::{AnswerThen, DispatchStart, Notice, PostTo, ViewerDispatch, ViewerReply};
-use crate::kernel::owners::DueTickSent;
 use crate::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
 use crate::kernel::{EntryError, KernelError, LiveStream, RuntimeKernel, SessionStream};
 use crate::entity_source::EntitySource;
@@ -578,13 +577,10 @@ impl Core {
             None if run.request.entity_id.is_some() => posted(None, PostTo::Program),
             None => match self.kernel.post_due_tick(&tick.trait_name, &tick.tick, token, message) {
                 (_, Some(reply)) => reply,
-                (DueTickSent::Coalesced, None) => {
-                    tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %tick.trait_name, tick = %tick.tick, "a host's tick was not sent: its last firing is still open");
-                    return Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()));
-                }
+                // The kernel logs and counts a tick it does not send (EXEC-CONC-0, EXEC-TICK-10).
                 (sent, None) => {
-                    let refused = format!("tick {} of {} was not sent to the program: {sent:?}", tick.tick, tick.trait_name);
-                    return Err(dispatch_error(DispatchError::Down(crate::kernel::call::Down::Refused(refused))));
+                    tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %tick.trait_name, tick = %tick.tick, ?sent, "a host's tick was not sent");
+                    return Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()));
                 }
             },
             Some(client) => posted(Some(client), PostTo::Viewer),
@@ -977,13 +973,25 @@ impl EmbeddedServer {
     /// whose window has closed and the live items the kernel published, the completions a reply or a timeout released, and the next wake.
     pub fn wake(&self, now_ms: u64) -> Wake {
         let ticks = self.tick_pass(now_ms);
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-        self.kernel.guests_wake();
-        let mut relayed = self.tick_relay.lock().flush_due(now_ms);
-        relayed.extend(self.kernel.take_published_live());
+        self.wake_guests();
+        let relayed = self.take_relayed(now_ms);
         let completions = self.take_released().into_iter().map(|released| CompletionRequestWire { orbital: released.orbital, request: released.request }).collect();
         self.tell_ready();
         Wake { ticks, relayed, completions, next_wake_in_ms: self.next_wake_in_ms(now_ms) }
+    }
+
+    /// The items leaving this server at `now_ms`, taken once: the closed relay window's and the kernel's published ones.
+    /// Every driver of [`Self::next_wake_in_ms`] takes them here; the host relays each through [`Self::live_release`].
+    pub(super) fn take_relayed(&self, now_ms: u64) -> Vec<crate::effects::LiveBroadcastItem> {
+        let mut relayed = self.tick_relay.lock().flush_due(now_ms);
+        relayed.extend(self.kernel.take_published_live());
+        relayed
+    }
+
+    /// The hosted guests' due ticks, where this build keeps no clock of its own for them.
+    pub(super) fn wake_guests(&self) {
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        self.kernel.guests_wake();
     }
 
     /// One wake of the program's clock at `now_ms` as what the host starts: each due tick as the `runTick` request the
@@ -1000,24 +1008,22 @@ impl EmbeddedServer {
         to_js_readable_json(&self.drive_due(now_ms))
     }
 
-    /// Where an inbound delivery stands at `now_ms`: its answer once the route's answer event was emitted, the delivery
-    /// failed, or no `[background]` tick waits on a state its trait is in; else a wait until the clock next has something due.
-    fn inbound_step(&self, route: &orbital_core_base::inbound::InboundRoute, emitted: &[crate::kernel::contract_query::EmittedEventQuery], error: Option<&str>, now_ms: u64) -> InboundStep {
+    /// The answer of an inbound delivery at `now_ms`, `None` while it still waits: it is answered once the route's answer event was emitted, the delivery
+    /// failed, or no `[background]` tick waits on a state its trait is in with the clock still to bring something due.
+    fn inbound_step(&self, route: &orbital_core_base::inbound::InboundRoute, emitted: &[crate::kernel::contract_query::EmittedEventQuery], error: Option<&str>, now_ms: u64) -> Option<orbital_core_base::inbound::InboundAnswer> {
         let empty = Value::object(orbital_core_base::value::ValueMap::default());
         let emits: Vec<(&str, &Value)> = emitted.iter().map(|e| (e.event.as_str(), e.payload.as_ref().unwrap_or(&empty))).collect();
         let answered = error.is_some() || emits.iter().any(|(event, _)| *event == route.answer);
-        if !answered && !self.kernel.program_turn().pending_background_ticks().is_empty() {
-            if let Some(in_ms) = self.next_wake_in_ms(now_ms) {
-                return InboundStep::WakeInMs(in_ms);
-            }
+        if !answered && !self.kernel.program_turn().pending_background_ticks().is_empty() && self.next_wake_in_ms(now_ms).is_some() {
+            return None;
         }
-        InboundStep::Answer(orbital_core_base::inbound::answer_of_response(route, emits, error))
+        Some(orbital_core_base::inbound::answer_of_response(route, emits, error))
     }
 
     /// The delivery whose handler event the host just evaluated: its answer, or an id the kernel keeps it open under until
     /// [`Self::inbound_settle`] answers it. The host's wake timer already names the instant the next tick is due.
     pub fn inbound_hold(&self, route: orbital_core_base::inbound::InboundRoute, emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>, error: Option<String>, now_ms: u64) -> InboundHeld {
-        if let InboundStep::Answer(answer) = self.inbound_step(&route, &emitted, error.as_deref(), now_ms) {
+        if let Some(answer) = self.inbound_step(&route, &emitted, error.as_deref(), now_ms) {
             return InboundHeld::Answer(answer);
         }
         let mut open = self.inbound_open.lock();
@@ -1034,7 +1040,7 @@ impl EmbeddedServer {
         let mut settled = Vec::new();
         for (id, delivery) in open.open.iter_mut() {
             delivery.emitted.extend(emitted.iter().cloned());
-            if let InboundStep::Answer(answer) = self.inbound_step(&delivery.route, &delivery.emitted, delivery.error.as_deref(), now_ms) {
+            if let Some(answer) = self.inbound_step(&delivery.route, &delivery.emitted, delivery.error.as_deref(), now_ms) {
                 settled.push(InboundSettled { id: *id, answer });
             }
         }
@@ -1986,11 +1992,6 @@ pub struct DriveDue {
     pub next_wake_in_ms: Option<u64>,
 }
 
-enum InboundStep {
-    Answer(orbital_core_base::inbound::InboundAnswer),
-    WakeInMs(u64),
-}
-
 /// An inbound delivery the kernel keeps open: its route and every event emitted for it so far.
 struct OpenInbound {
     route: orbital_core_base::inbound::InboundRoute,
@@ -2533,27 +2534,31 @@ mod program_context_tests {
         });
     }
 
+    fn refused_ticks(server: &EmbeddedServer) -> usize {
+        server.kernel.due_tick_tables().into_iter().find(|(name, _)| *name == "dueTicksRefused").expect("the kernel reports its refused ticks").1
+    }
+
     #[test]
-    fn a_refused_host_tick_is_answered_as_a_failure_not_an_empty_success() {
+    fn a_refused_host_tick_is_answered_as_success_and_counted_by_the_kernel() {
         bounded(|| {
             let server = polling_server();
             for _ in 0..crate::kernel::owners::MAILBOX_BOUND {
                 server.kernel.post_host_run(None, false, Box::new(|_| {}));
             }
-            let Err(refusal) = server.start_now(None, "Main", poll_request(), RequestCaller::default(), None) else { panic!("a refused tick was answered as done") };
-            assert_eq!((refusal.code, refusal.status), (Refusal::DISPATCH_REFUSED.code, Refusal::DISPATCH_REFUSED.status));
+            assert_eq!(refused_ticks(&server), 0);
+            let answered = server.start_now(None, "Main", poll_request(), RequestCaller::default(), None);
+            assert!(matches!(answered, Ok((ServerProgress::Done(response), _)) if response.success));
+            assert_eq!(refused_ticks(&server), 1);
         });
     }
 
     #[test]
-    fn control_a_coalesced_host_tick_is_answered_as_an_empty_success() {
+    fn control_a_delivered_host_tick_is_answered_with_its_response() {
         bounded(|| {
             let server = polling_server();
-            let token = server.kernel.host_token().expect("the host answers");
-            let (sent, _reply) = server.kernel.post_due_tick("Host", "poll", token, None);
-            assert_eq!(sent, DueTickSent::Sent);
             let answered = server.start_now(None, "Main", poll_request(), RequestCaller::default(), None);
             assert!(matches!(answered, Ok((ServerProgress::Done(response), _)) if response.success));
+            assert_eq!(refused_ticks(&server), 0);
         });
     }
 

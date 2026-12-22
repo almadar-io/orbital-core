@@ -253,8 +253,7 @@ impl crate::kernel::Turn<'_> {
                     // program-wide instance, as a native delivery to it does.
                     let program_step = *isolated && !*program && context.session().is_some() && self.kernel().program_wide(&plan.trait_name);
                     let step_seed = plan.tick.is_none().then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
-                    super::entry::require_awaiting_sidecar(&plan.payload)?;
-                    let mut begun = self.begin_seed(plan);
+                    let mut begun = self.begin_seed(plan)?;
                     if let Some((trait_name, entity_id)) = step_seed {
                         self.record_trace_step(origin.seq, trait_name, entity_id, &begun);
                     }
@@ -418,7 +417,7 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    pub(super) fn begin_seed(&self, plan: SeedPlan) -> SeedRun {
+    pub(super) fn begin_seed(&self, plan: SeedPlan) -> Result<SeedRun, KernelError> {
         let now = self.scratch().dispatch_now.read().unwrap_or_else(|| self.kernel().clock_now());
         let SeedPlan {
             trait_name,
@@ -435,7 +434,7 @@ impl crate::kernel::Turn<'_> {
         // A server leg carries the client's mount (`_awaitingInit`, never a
         // payload binding): deliveries held for a trait the client has since
         // initialized go out first, ahead of this request's seed.
-        let (payload, awaiting) = take_awaiting_sidecar(payload);
+        let (payload, awaiting) = take_awaiting_sidecar(payload)?;
         let released = match awaiting {
             Some(awaiting) => {
                 let targets: Vec<&str> = lifecycle_targets.iter().map(String::as_str).collect();
@@ -483,7 +482,7 @@ impl crate::kernel::Turn<'_> {
             event = %event_name,
             entity = %eid,
         );
-        SeedRun {
+        Ok(SeedRun {
             eid,
             event_name,
             payload: Arc::new(payload),
@@ -497,7 +496,7 @@ impl crate::kernel::Turn<'_> {
             program,
             for_asker: None,
             span,
-        }
+        })
     }
 
     pub(super) fn step_seed(
@@ -846,10 +845,6 @@ impl crate::kernel::Turn<'_> {
         scope: &UnitScope,
     ) -> Result<bool, Fault> {
         if let Some(pending) = cascade.called.take() {
-            // A drive that parks runs no queue for its callee: the callee's park is told to the caller's token.
-            if !mode.parks && !pending.slot().ready() {
-                self.kernel().callee_asks_host(&pending).map_err(Fault::Kernel)?;
-            }
             if !pending.slot().ready() {
                 cascade.called = Some(pending);
                 return Err(Fault::Suspended);

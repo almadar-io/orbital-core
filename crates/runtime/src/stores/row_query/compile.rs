@@ -22,6 +22,8 @@ pub enum NotExpressible {
     /// on a field the entity does not declare required or default, with no presence guard in an enclosing `and`):
     /// the interpreter keeps the result.
     NullSemantics(String),
+    /// A part that reads no row did not evaluate: a fault, not a form, so no interpreter fallback answers for it.
+    Fault(String),
 }
 
 impl NotExpressible {
@@ -40,6 +42,7 @@ impl std::fmt::Display for NotExpressible {
             Self::Operator(op) => write!(f, "operator `{op}` has no predicate form"),
             Self::Shape(what) => write!(f, "{what}"),
             Self::Binding(binding) => write!(f, "binding `{binding}` does not resolve"),
+            Self::Fault(message) => f.write_str(message),
             Self::NullSemantics(field) => write!(
                 f,
                 "an ordering comparison on `{field}`, which is not declared required and no enclosing `and` guards"
@@ -217,9 +220,12 @@ fn row_free_value(value: &Value, ctx: &BindingContext) -> Option<Result<Value, F
     if reads_row(value) {
         return Some(Err(shape("the expression reads the row")));
     }
-    let unevaluated = || shape("the expression does not evaluate");
-    let Ok(sexpr) = SExpression::try_from(value.clone()) else { return Some(Err(unevaluated())) };
-    Some(Evaluator::new().evaluate(&sexpr, ctx).map_err(|_| unevaluated()))
+    let fault = |e: String| Fail::Not(NotExpressible::Fault(e));
+    let sexpr = match SExpression::try_from(value.clone()) {
+        Ok(sexpr) => sexpr,
+        Err(e) => return Some(Err(fault(e.to_string()))),
+    };
+    Some(Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| fault(e.to_string())))
 }
 
 /// A row-free call in a predicate position: the constant it answers.
@@ -274,20 +280,30 @@ pub(super) fn list_of(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>,
 /// Operands compiled in order into one `and` (or `or`) chain. The evaluator stops at the first truthy operand of an
 /// or (falsy of an and), so an operand after a constant that decides the chain is never evaluated and need not
 /// compile. A constant that does not decide it changes nothing, so it is dropped: a store sees only field predicates.
+/// An operand with no predicate form does not hide a later fault.
 fn chain(
     conjunction: bool,
     operands: impl IntoIterator<Item = Result<RowPredicate, Fail>>,
 ) -> Result<RowPredicate, Fail> {
     let decides = !conjunction;
     let mut of = Vec::new();
+    let mut deferred = None;
     for operand in operands {
-        match operand? {
-            RowPredicate::Const { value } if value == decides => {
-                return Ok(RowPredicate::Const { value: decides })
+        match operand {
+            Ok(RowPredicate::Const { value }) if value == decides => {
+                return deferred.map_or(Ok(RowPredicate::Const { value: decides }), Err)
             }
-            RowPredicate::Const { .. } => {}
-            compiled => of.push(compiled),
+            Ok(RowPredicate::Const { .. }) => {}
+            Ok(compiled) => of.push(compiled),
+            Err(fault @ Fail::Not(NotExpressible::Fault(_))) => return Err(fault),
+            Err(unresolved @ Fail::Unresolved(_)) => return Err(deferred.unwrap_or(unresolved)),
+            Err(inexpressible) => {
+                deferred.get_or_insert(inexpressible);
+            }
         }
+    }
+    if let Some(inexpressible) = deferred {
+        return Err(inexpressible);
     }
     Ok(match (of.len(), conjunction) {
         (0, _) => RowPredicate::Const { value: !decides },
@@ -690,6 +706,8 @@ pub(super) fn compile_expr(
                             {
                                 (Term::Field(f), Term::Const(Value::Null))
                             }
+                            (Err(fault @ Fail::Not(NotExpressible::Fault(_))), _)
+                            | (_, Err(fault @ Fail::Not(NotExpressible::Fault(_)))) => return Err(fault),
                             (left, right) => (left?, right?),
                         };
                         match terms {
@@ -812,10 +830,31 @@ mod row_free_call_tests {
         compile_predicate(&filter, &BindingContext::new(), PredicateRole::Filter, &|_| false)
     }
 
+    fn compile_filter(filter: serde_json::Value) -> Result<RowPredicate, NotExpressible> {
+        let filter = orbital_core_base::json_value::from_json_value(&filter).expect("filter");
+        compile_predicate(&filter, &BindingContext::new(), PredicateRole::Filter, &|_| false)
+    }
+
+    #[test]
+    fn a_row_free_part_that_does_not_evaluate_is_a_fault_even_behind_an_inexpressible_operand() {
+        let fault = serde_json::json!(["=", "@entity.n", ["/", "a", 1]]);
+        let inexpressible = serde_json::json!(["custom/op", "@entity.n"]);
+        for filter in [fault.clone(), serde_json::json!(["and", inexpressible, fault])] {
+            let compiled = compile_filter(filter);
+            assert!(matches!(compiled, Err(NotExpressible::Fault(_))), "{compiled:?}");
+        }
+    }
+
+    #[test]
+    fn control_an_inexpressible_operand_with_no_fault_stays_inexpressible() {
+        let compiled = compile_filter(serde_json::json!(["and", ["custom/op", "@entity.n"], ["=", "@entity.n", ["/", 2, 1]]]));
+        assert!(matches!(compiled, Err(NotExpressible::Operator(_))), "{compiled:?}");
+    }
+
     #[test]
     fn a_call_holding_an_int_with_no_literal_is_not_read_as_a_literal_list() {
         let compiled = member_of(vec![Value::string("str/concat"), Value::Int(BEYOND_EXACT)]);
-        assert!(matches!(compiled, Err(NotExpressible::Shape(_))), "{compiled:?}");
+        assert!(matches!(compiled, Err(NotExpressible::Fault(_))), "{compiled:?}");
     }
 
     #[test]

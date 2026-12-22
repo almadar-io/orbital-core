@@ -4,6 +4,10 @@
 use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
+use orbital_core_base::row_set::RowQuery;
+use orbital_core_runtime::entity_source::QueryAnswer;
+use orbital_core_runtime::row_query::RowPage;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
 use serde_json::json;
 use std::sync::Arc;
@@ -126,6 +130,10 @@ fn control_a_missed_fetch_with_no_failure_route_reports_none() {
 
 /// The ids a `fetch` with `filter` returns over `rows`, in the fetch's order, for a LIST dispatched with `payload`.
 fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serde_json::Value) -> Vec<String> {
+    fetched_ids_by(rows, json!({ "filter": filter, "emit": { "success": "L" } }), payload)
+}
+
+fn fetched_ids_by(rows: serde_json::Value, fetch_cfg: serde_json::Value, payload: serde_json::Value) -> Vec<String> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
             "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [
@@ -134,7 +142,7 @@ fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serd
             "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
                 "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [{ "from": "idle", "to": "idle", "event": "LIST",
-                    "effects": [["fetch", "Ticket", { "filter": filter, "emit": { "success": "L" } }]] }] } }] }]
+                    "effects": [["fetch", "Ticket", fetch_cfg]] }] } }] }]
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
@@ -151,9 +159,16 @@ fn fetched_ids(rows: serde_json::Value, filter: serde_json::Value, payload: serd
     }
     let payload: Value = from_json_value(&payload).unwrap();
     let out = k.program_turn().dispatch("T", None, "LIST", payload).unwrap();
-    out.iter()
+    let fetched = out
+        .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
-        .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
+        .find(|er| matches!(er.effect, orbital_core_base::effect_types::Effect::Fetch { .. }))
+        .unwrap_or_else(|| panic!("no fetch ran: {out:?}"));
+    assert!(fetched.is_executed(), "{fetched:?}");
+    fetched
+        .return_value
+        .iter()
+        .filter_map(|value| value.as_boxed_list())
         .flatten()
         .map(|row| row.get_path("id").as_deref().and_then(|v| v.as_str().map(str::to_string)).unwrap())
         .collect()
@@ -264,6 +279,11 @@ fn control_a_runtime_row_persisted_without_an_id_is_fetched() {
 /// The completion events a fetch dispatch fired, as `(event, payload)`, with the fetch declared by `fetch_cfg`
 /// and OPEN dispatched with `payload` over one seeded row `t0`.
 fn fetch_completions(fetch_cfg: serde_json::Value, payload: serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    fetch_completions_over(Arc::new(InMemoryEntityCache::new()), fetch_cfg, payload, || {})
+}
+
+/// `fetch_completions` over `store`, calling `before_dispatch` once the program is loaded and seeded.
+fn fetch_completions_over(store: Arc<dyn EntitySource>, fetch_cfg: serde_json::Value, payload: serde_json::Value, before_dispatch: impl FnOnce()) -> Vec<(String, serde_json::Value)> {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
             "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
@@ -272,10 +292,10 @@ fn fetch_completions(fetch_cfg: serde_json::Value, payload: serde_json::Value) -
                 "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["fetch", "Ticket", fetch_cfg]] }] } }] }]
     }))
     .unwrap();
-    let cache = Arc::new(InMemoryEntityCache::new());
-    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
     k.register_schema(schema).unwrap();
-    cache.write("Ticket", "t0", &from_json_value(&json!({ "id": "t0" })).unwrap()).unwrap();
+    store.write("Ticket", "t0", &from_json_value(&json!({ "id": "t0" })).unwrap()).unwrap();
+    before_dispatch();
     let out = k.program_turn().dispatch("T", None, "OPEN", from_json_value(&payload).unwrap()).unwrap();
     out.iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -336,12 +356,173 @@ fn control_an_unkeyed_fetch_payloads_are_unchanged() {
     assert!(!fields.contains(&"key"), "{fields:?}");
 }
 
-#[test]
-fn edge_a_key_that_is_not_a_non_empty_string_fails_the_fetch_with_no_completion_row() {
-    for key in [json!(""), json!(7)] {
-        let emitted = fetch_completions(json!({ "key": key, "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } }), json!({}));
-        assert!(emitted.is_empty(), "{emitted:?}");
+/// An in-memory store counting the collection reads it is asked: the reads a fetch of a collection makes. A step's
+/// own frame reads its one row with `read`, so that is not counted.
+#[derive(Default)]
+struct CountingReads {
+    rows: InMemoryEntityCache,
+    reads: AtomicUsize,
+}
+
+impl EntitySource for CountingReads {
+    fn read(&self, t: &str, id: &str) -> Result<Arc<Value>, String> {
+        self.rows.read(t, id)
     }
+    fn write(&self, t: &str, id: &str, d: &Value) -> Result<Value, String> {
+        self.rows.write(t, id, d)
+    }
+    fn create(&self, t: &str, d: &Value) -> Result<Value, String> {
+        self.rows.create(t, d)
+    }
+    fn delete(&self, t: &str, id: &str) -> Result<(), String> {
+        self.rows.delete(t, id)
+    }
+    fn clear(&self) {
+        self.rows.clear()
+    }
+    fn count(&self) -> Result<usize, String> {
+        self.rows.count()
+    }
+    fn list(&self, t: &str) -> Result<Vec<Arc<Value>>, String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.rows.list(t)
+    }
+    fn query_page(&self, t: &str, query: &RowQuery) -> QueryAnswer<RowPage> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.rows.query_page(t, query)
+    }
+}
+
+fn counted_fetch(fetch_cfg: serde_json::Value) -> (Vec<(String, serde_json::Value)>, usize) {
+    let store = Arc::new(CountingReads::default());
+    let emitted = fetch_completions_over(store.clone(), fetch_cfg, json!({}), || store.reads.store(0, Ordering::SeqCst));
+    (emitted, store.reads.load(Ordering::SeqCst))
+}
+
+#[test]
+fn edge_a_key_that_is_not_a_non_empty_string_fires_the_failure_route_and_reads_no_rows() {
+    for key in [json!(""), json!(7)] {
+        let (emitted, reads) = counted_fetch(json!({ "key": key, "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } }));
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(emitted[0].0, "LOAD_FAILED");
+        assert!(emitted[0].1["error"].as_str().is_some_and(|e| e.contains("call key must evaluate to a non-empty string")), "{emitted:?}");
+        assert!(emitted[0].1.get("key").is_none(), "{emitted:?}");
+        assert_eq!(reads, 0, "a fetch refused for its key read the store");
+    }
+}
+
+#[test]
+fn control_a_fetch_with_a_text_key_reads_the_store() {
+    let (emitted, reads) = counted_fetch(json!({ "key": "k", "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } }));
+    assert_eq!(emitted[0].0, "LOADED", "{emitted:?}");
+    assert!(reads > 0, "the counter never saw the read");
+}
+
+/// The fetch's own result over rows `t1` (score 1) and `t2` (no score), under `read_policy`.
+fn fetch_result(read_policy: serde_json::Value, fetch_cfg: serde_json::Value) -> orbital_core_base::effect_types::EffectResult {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+            "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": read_policy, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }, { "name": "score", "type": "number" }] },
+            "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [["fetch", "Ticket", fetch_cfg]] }] } }] }]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    k.register_schema(schema).unwrap();
+    for row in [json!({ "id": "t1", "score": 1 }), json!({ "id": "t2" })] {
+        let id = row["id"].as_str().unwrap().to_string();
+        cache.write("Ticket", &id, &from_json_value::<Value>(&row).unwrap()).unwrap();
+    }
+    let out = k.program_turn().dispatch("T", None, "OPEN", Value::Null).unwrap();
+    out.iter()
+        .flat_map(|(_, r)| r.effect_results.iter())
+        .find(|er| matches!(er.effect, orbital_core_base::effect_types::Effect::Fetch { .. }))
+        .cloned()
+        .expect("the fetch ran")
+}
+
+fn faulting() -> serde_json::Value {
+    json!(["/", "a", 1])
+}
+
+fn row_count(result: &orbital_core_base::effect_types::EffectResult) -> usize {
+    assert!(result.is_executed(), "{result:?}");
+    result.return_value.as_ref().and_then(|v| v.as_boxed_list().map(|l| l.len())).unwrap_or(0)
+}
+
+#[test]
+fn a_fetch_argument_that_gives_nothing_to_use_is_unevaluated_routed_or_not() {
+    let by_score = json!(["=", "@entity.score", faulting()]);
+    let cases = [
+        json!({ "id": faulting() }),
+        json!({ "limit": faulting() }),
+        json!({ "limit": 0 }),
+        json!({ "limit": -1 }),
+        json!({ "offset": faulting() }),
+        json!({ "offset": -1 }),
+        json!({ "orderBy": faulting() }),
+        json!({ "orderBy": 7 }),
+        json!({ "nearest": { "field": "score", "vector": faulting(), "k": 1 } }),
+        json!({ "nearest": { "field": "score", "vector": [1], "k": 0 } }),
+        json!({ "filter": by_score.clone() }),
+        json!({ "id": "t1", "filter": ["=", 1, faulting()] }),
+        json!({ "deliver": "ids", "filter": by_score }),
+    ];
+    for case in cases {
+        let mut unrouted = case.clone();
+        unrouted["emit"] = json!({ "success": "LOADED" });
+        let result = fetch_result(json!(true), unrouted);
+        assert!(result.is_failed() && result.unevaluated, "{case}: {result:?}");
+        assert_eq!(result.routed_failure(), None, "{case}");
+        let mut routed = case.clone();
+        routed["emit"] = json!({ "success": "LOADED", "failure": "LOAD_FAILED" });
+        let result = fetch_result(json!(true), routed);
+        assert!(result.unevaluated, "{case}: {result:?}");
+        assert_eq!(result.routed_failure().as_deref(), Some("LOAD_FAILED"), "{case}");
+    }
+}
+
+#[test]
+fn control_a_fetch_argument_that_evaluates_to_a_usable_value_fetches() {
+    for (case, rows) in [
+        (json!({ "id": "t1" }), 1),
+        (json!({ "limit": 2 }), 2),
+        (json!({ "offset": 1 }), 1),
+        (json!({ "orderBy": "score:desc" }), 2),
+        (json!({ "orderBy": "" }), 2),
+        (json!({ "filter": ["=", ["object/get", "@entity", "score"], ["/", 2, 2]] }), 1),
+    ] {
+        let mut cfg = case.clone();
+        cfg["emit"] = json!({ "success": "LOADED" });
+        assert_eq!(row_count(&fetch_result(json!(true), cfg)), rows, "{case}");
+    }
+}
+
+#[test]
+fn a_faulting_filter_with_a_dotted_order_fails_the_fetch() {
+    let filter = json!(["=", ["object/get", "@entity", "score"], faulting()]);
+    let result = fetch_result(json!(true), json!({ "orderBy": "a.b", "filter": filter, "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } }));
+    assert!(result.is_failed() && result.unevaluated, "{result:?}");
+    assert_eq!(result.routed_failure().as_deref(), Some("LOAD_FAILED"));
+}
+
+#[test]
+fn control_a_dotted_order_with_a_good_filter_fetches_in_that_order() {
+    let rows = json!([
+        { "id": "t1", "projectId": "p1", "status": "open", "score": 1, "meta": { "rank": 1 } },
+        { "id": "t2", "projectId": "p1", "status": "done", "score": 2, "meta": { "rank": 2 } },
+        { "id": "t3", "projectId": "p2", "status": "open", "score": 3, "meta": { "rank": 3 } }
+    ]);
+    let cfg = json!({ "orderBy": "meta.rank:desc", "filter": { "status": "open" }, "emit": { "success": "L" } });
+    assert_eq!(fetched_ids_by(rows, cfg, json!({})), ["t3", "t1"]);
+}
+
+#[test]
+fn control_a_read_policy_that_faults_hides_the_rows_and_is_not_the_fetchs_failure() {
+    let policy = json!(["=", "@entity.id", faulting()]);
+    assert_eq!(row_count(&fetch_result(policy, json!({ "emit": { "success": "LOADED" } }))), 0);
 }
 
 /// EXEC-SEED-5 and G-CROSS-365: a session that bound no identity reads as the anonymous viewer, so a policy naming

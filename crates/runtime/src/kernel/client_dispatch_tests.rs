@@ -1936,7 +1936,9 @@ fn client_holding_an_unsent_locale(kernel: &RuntimeKernel) -> u64 {
 fn a_completion_no_browser_takes_leaves_the_clients_record_unsealed() {
     let kernel = server_kernel_with(store_bound_response_schema());
     let held = client_holding_an_unsent_locale(&kernel);
-    assert!(kernel.sealed_completion_push("RowsDriver", EventResponse::default(), &[], Some("c-1")).is_none());
+    let mut unpushed = EventResponse::default();
+    kernel.host_turn(Some("c-1")).seal_pushed("RowsDriver", &mut unpushed, &[], Some("c-1"));
+    assert!(unpushed.frames.is_none());
     let mut next = EventResponse::default();
     kernel.host_turn(Some("c-1")).seal_frames(&mut next, Vec::new());
     let next = next.frames.expect("the bound locale is owed");
@@ -1948,10 +1950,79 @@ fn a_completion_no_browser_takes_leaves_the_clients_record_unsealed() {
 fn control_a_completion_a_browser_takes_carries_the_unsent_locale() {
     let kernel = server_kernel_with(store_bound_response_schema());
     let held = client_holding_an_unsent_locale(&kernel);
-    let pushed = kernel.sealed_completion_push("Listener", EventResponse::default(), &[], Some("c-1")).expect("a browser runs Listener");
+    let mut pushed = EventResponse::default();
+    kernel.host_turn(Some("c-1")).seal_pushed("Listener", &mut pushed, &[], Some("c-1"));
     let frames = pushed.frames.expect("the bound locale is owed");
     assert_eq!(frames.from, held);
     assert_eq!(frames.locale.and_then(|locale| locale.code).as_deref(), Some("sl"));
+}
+
+/// How many items are released for a push sealed after an unpushed `completing` seal of the same session.
+fn released_after_a_seal_of(completing: &str) -> usize {
+    let kernel = server_kernel_with(store_bound_response_schema());
+    let push = |response: EventResponse| {
+        let ran = HostRan { orbital: None, trait_name: "Listener", event: "DONE", payload: &Value::Null, entity_id: None };
+        let item = kernel.host_dispatch_item(&ran, response, Some("c-1")).expect("a browser runs Listener");
+        kernel.live_release(item).len()
+    };
+    let locale = |code: &str| kernel.records.set_locale(&orbital_core_base::session_key::SessionKey::viewer("c-1").unwrap(), Some(Arc::from(code)));
+    let seal = |trait_name: &str| {
+        let mut response = EventResponse::default();
+        kernel.host_turn(Some("c-1")).seal_pushed(trait_name, &mut response, &[], Some("c-1"));
+        response
+    };
+    client_holding_an_unsent_locale(&kernel);
+    assert_eq!(push(seal("Listener")), 1, "the session's first push");
+    locale("de");
+    seal(completing);
+    push(seal("Listener"))
+}
+
+// EXEC-DIST-7: a push waits for every version before it, so a version nobody is sent would hold the asker's for ever.
+#[test]
+fn a_push_after_an_unpushed_store_driver_step_is_released() {
+    assert_eq!(released_after_a_seal_of("RowsDriver"), 1);
+}
+
+#[test]
+fn control_a_push_after_a_sealed_version_still_unsent_waits() {
+    assert_eq!(released_after_a_seal_of("Listener"), 0);
+}
+
+/// A program whose browser-run `Viewer` counts its `PONG`s.
+fn counting_viewer_kernel() -> Arc<RuntimeKernel> {
+    let mut schema = serde_json::to_value(program_wide_schema()).unwrap();
+    let view = &mut schema["orbitals"][0];
+    view["entity"]["fields"].as_array_mut().unwrap().push(serde_json::json!({ "name": "count", "type": "number" }));
+    view["traits"][0]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["set", "@entity.count", 7]]);
+    server_kernel_with(from_json_value(&schema).unwrap())
+}
+
+// EXEC-DIST-7 / EXEC-DIST-9: a pushed completion carries the frame writes of the browser-run steps it ran.
+#[test]
+fn a_non_browser_traits_completion_that_steps_a_browser_trait_is_pushed_with_its_frames() {
+    let kernel = counting_viewer_kernel();
+    let outcomes = kernel.host_turn(Some("c-1")).dispatch("Viewer", None, "PONG", Value::Null).unwrap();
+    let mut response = EventResponse::from_process_results(&outcomes, "Worker", "GO");
+    kernel.host_turn(Some("c-1")).seal_pushed("Worker", &mut response, &outcomes, Some("c-1"));
+    let ops = serde_json::to_string(&response.frames.as_ref().expect("the write is sealed").ops).unwrap();
+    assert!(ops.contains("\"count\":7"), "{ops}");
+    let pushed = kernel.completion_push("Worker", response).expect("a browser runs Viewer");
+    assert!(pushed.frames.is_some());
+}
+
+#[test]
+fn control_a_non_browser_completion_that_steps_no_browser_trait_seals_nothing() {
+    let kernel = counting_viewer_kernel();
+    let outcomes = kernel.program_turn().dispatch("Relay", None, "HEARD", Value::Null).unwrap();
+    assert!(outcomes.iter().any(|(_, outcome)| outcome.executed));
+    let held = client_holding_an_unsent_locale(&kernel);
+    let mut response = EventResponse::from_process_results(&outcomes, "Worker", "GO");
+    kernel.host_turn(Some("c-1")).seal_pushed("Worker", &mut response, &outcomes, Some("c-1"));
+    assert!(response.frames.is_none());
+    let mut next = EventResponse::default();
+    kernel.host_turn(Some("c-1")).seal_frames(&mut next, Vec::new());
+    assert_eq!(next.frames.expect("the bound locale is owed").from, held);
 }
 
 #[test]

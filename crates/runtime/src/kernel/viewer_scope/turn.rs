@@ -479,12 +479,6 @@ impl<'k> Turn<'k> {
         self.push_entered(Arc::new(context.copied()), false, detached)
     }
 
-    /// Step in this turn's context as the unit of the step `step` names until the guard drops.
-    pub(crate) fn enter_in_step(&self, step: Option<StepHandle>) -> TurnFrame<'_> {
-        let context = self.thread_context().copied().in_step(step);
-        self.enter_context(&context)
-    }
-
     /// Step detached work until the guard drops: its deliveries to other owners are sent, not awaited.
     pub fn enter_detached(&self) -> TurnFrame<'_> {
         self.enter_changed_as(false, true, |_| {})

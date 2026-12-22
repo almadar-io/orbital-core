@@ -70,13 +70,8 @@ impl NetPoll {
         }
     }
 
-    /// Run `job` on a worker once `socket` is readable (data, end of stream, an error or a connection is waiting). The
-    /// poller holds `socket` until then; the token names the watch for [`Self::forget`].
-    pub(crate) fn when_readable(&self, socket: impl AsRawFd + Send + 'static, job: Job) -> std::io::Result<Token> {
-        self.when_readable_for(0, socket, job)
-    }
-
-    /// [`Self::when_readable`] with the job run within `owner`'s share of the workers.
+    /// Run `job` on a worker, within `owner`'s share of them, once `socket` is readable (data, end of stream, an error or
+    /// a connection is waiting). The poller holds `socket` until then; the token names the watch for [`Self::forget`].
     pub(crate) fn when_readable_for(&self, owner: usize, socket: impl AsRawFd + Send + 'static, job: Job) -> std::io::Result<Token> {
         let token = Token(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let fd = socket.as_raw_fd();
@@ -175,7 +170,7 @@ mod tests {
         let held = ReentersOnDrop(Arc::clone(&poll), dropped_tx.clone());
         let asking = Arc::clone(&poll);
         std::thread::spawn(move || {
-            let refused = asking.when_readable(NoSocket, job(move || drop(held))).is_err();
+            let refused = asking.when_readable_for(0, NoSocket, job(move || drop(held))).is_err();
             let _ = answered_tx.send(refused);
         });
         assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(true), "the register is refused and returns");
@@ -183,7 +178,7 @@ mod tests {
 
         let (_client, server) = pair();
         let held = ReentersOnDrop(Arc::clone(&poll), dropped_tx);
-        let token = poll.when_readable(server, job(move || drop(held))).expect("control: a socket registers");
+        let token = poll.when_readable_for(0, server, job(move || drop(held))).expect("control: a socket registers");
         assert!(dropped.try_recv().is_err(), "control: an accepted job is held");
         drop(poll.forget(token));
         assert_eq!(dropped.try_recv(), Ok(()));
@@ -194,7 +189,7 @@ mod tests {
         let poll = NetPoll::shared().expect("a poller");
         let (mut client, server) = pair();
         let (tx, rx) = mpsc::channel();
-        poll.when_readable(server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
+        poll.when_readable_for(0, server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "nothing was sent: the read waits");
         client.write_all(b"x").unwrap();
         rx.recv_timeout(Duration::from_secs(5)).expect("readable: the read runs");
@@ -207,7 +202,7 @@ mod tests {
         client.write_all(b"x").unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let (tx, rx) = mpsc::channel();
-        poll.when_readable(server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
+        poll.when_readable_for(0, server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).expect("the waiting byte makes it readable");
     }
 
@@ -216,7 +211,7 @@ mod tests {
         let poll = NetPoll::shared().expect("a poller");
         let (client, server) = pair();
         let (tx, rx) = mpsc::channel();
-        poll.when_readable(server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
+        poll.when_readable_for(0, server.try_clone().unwrap(), job(move || tx.send(()).unwrap())).unwrap();
         drop(client);
         rx.recv_timeout(Duration::from_secs(5)).expect("end of stream is readable");
     }
@@ -228,7 +223,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (mut before_client, before_server) = pair();
         let before = tx.clone();
-        poll.when_readable(before_server, job(move || before.send("before").unwrap())).unwrap();
+        poll.when_readable_for(0, before_server, job(move || before.send("before").unwrap())).unwrap();
         before_client.write_all(b"x").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("before"));
         assert_eq!(supervise::thread_named(name).map(|t| t.restarts), Some(0), "control: a poll that succeeds is no crash");
@@ -236,7 +231,7 @@ mod tests {
         poll.fail_polls.store(1, Ordering::SeqCst);
         let (mut lost_client, lost_server) = pair();
         let lost = tx.clone();
-        poll.when_readable(lost_server, job(move || lost.send("lost").unwrap())).unwrap();
+        poll.when_readable_for(0, lost_server, job(move || lost.send("lost").unwrap())).unwrap();
         lost_client.write_all(b"x").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while supervise::thread_named(name).map(|t| t.restarts) != Some(1) {
@@ -245,7 +240,7 @@ mod tests {
         }
 
         let (mut after_client, after_server) = pair();
-        poll.when_readable(after_server, job(move || tx.send("after").unwrap())).unwrap();
+        poll.when_readable_for(0, after_server, job(move || tx.send("after").unwrap())).unwrap();
         after_client.write_all(b"x").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("after"), "the restarted poller still serves new sockets");
         let row = supervise::thread_named(name).expect("still running");
@@ -262,7 +257,7 @@ mod tests {
         for n in 0..=supervise::MAX_RESTARTS {
             let (mut client, server) = pair();
             let held = tx.clone();
-            poll.when_readable(server, job(move || held.send(n).unwrap())).unwrap();
+            poll.when_readable_for(0, server, job(move || held.send(n).unwrap())).unwrap();
             client.write_all(b"x").unwrap();
             clients.push(client);
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -275,6 +270,6 @@ mod tests {
         ran.sort_unstable();
         assert_eq!(ran, (0..=supervise::MAX_RESTARTS).collect::<Vec<_>>());
         let (_client, server) = pair();
-        assert!(poll.when_readable(server, job(|| {})).is_err(), "a read was accepted by a given-up poller");
+        assert!(poll.when_readable_for(0, server, job(|| {})).is_err(), "a read was accepted by a given-up poller");
     }
 }

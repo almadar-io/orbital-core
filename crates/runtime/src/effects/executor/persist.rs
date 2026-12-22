@@ -1,6 +1,8 @@
 //! One persist: its scope, policy and derived fields, guards, and the create, update and upsert writes.
 
 use super::*;
+use super::persist_batch::{holds_written, is_replacement};
+use crate::row_query::NotExpressible;
 use crate::entity_access::{
     admit_write, check_update_write, plan_write, read_gate, Denied, EntityAccessPolicies, Existing, Planned, ReadScope, WritePlan,
     ReadSite, WriteActor, WriteMode,
@@ -23,9 +25,9 @@ impl EffectExecutor {
             // Resolve bindings in data before persisting
             let resolved_data = match self.resolve_persist_data(data, ctx) {
                 Ok(resolved) => resolved,
-                Err(message) => {
-                    self.log_store_failure("Persist", entity_type, &message);
-                    return EffectResult::failed(effect, &message);
+                Err(e) => {
+                    self.log_store_failure("Persist", entity_type, &e.to_string());
+                    return e.into_result(effect);
                 }
             };
             self.persist_resolved(
@@ -43,10 +45,14 @@ impl EffectExecutor {
 
     /// The `where: (fn row body)` guard of a single persist as a predicate over the row: the lambda's parameter
     /// names the row, so `@row.f` reads field `f` (compiled by the one `compile_predicate`).
-    pub(super) fn row_where(effect: &Effect, ctx: &BindingContext, declared_required: &[String]) -> Result<Option<RowPredicate>, String> {
-        let Effect::Persist { guard: Some(guard), .. } = effect else {
+    pub(super) fn row_where(effect: &Effect, ctx: &BindingContext, declared_required: &[String]) -> Result<Option<RowPredicate>, ArgError> {
+        let Effect::Persist { guard: Some(guard), operation, .. } = effect else {
             return Ok(None);
         };
+        if matches!(operation, PersistOperation::Create | PersistOperation::Upsert) {
+            return Err(ArgError::Refused("persist `where:` applies to update and delete".to_string()));
+        }
+        let shape = || ArgError::Refused("persist `where:` must be a one-parameter (fn row …)".to_string());
         let lambda = guard.as_boxed_list().filter(|items| items.len() == 3 && items[0].as_str() == Some("fn"));
         let (param, body) = match lambda {
             Some(items) => match (&items[1], &items[2]) {
@@ -54,18 +60,34 @@ impl EffectExecutor {
                 (Value::Array(params), body) if params.as_boxed().is_some_and(|p| p.len() == 1 && p[0].as_str().is_some()) => {
                     (params.as_boxed_or_empty().and_then(|p| p[0].as_str()).unwrap_or_default().to_string(), body)
                 }
-                _ => return Err("persist `where:` must be a one-parameter (fn row …)".to_string()),
+                _ => return Err(shape()),
             },
-            None => return Err("persist `where:` must be a one-parameter (fn row …)".to_string()),
+            None => return Err(shape()),
         };
         if reads_entity(body) {
-            return Err("persist `where:` reads the row through its parameter, never `@entity`".to_string());
+            return Err(ArgError::Refused("persist `where:` reads the row through its parameter, never `@entity`".to_string()));
         }
         let body = bind_row_param(body, &format!("@{param}"));
         compile_predicate(&body, ctx, PredicateRole::Filter, &|f| f == "id" || declared_required.iter().any(|r| r == f))
             .map(Some)
-            .map_err(|why| format!("persist `where:` is not a row predicate: {why:?}"))
+            .map_err(|why| match why {
+                NotExpressible::Fault(m) => ArgError::Unevaluated(format!("persist `where:` failed to evaluate: {m}")),
+                why => ArgError::Refused(format!("persist `where:` is not a row predicate: {why:?}")),
+            })
     }
+
+    /// The failure of a write that did not happen. A refused row key is a refused argument (EXEC-STEP-7).
+    pub(super) fn failed_write(effect: Effect, message: &str, code: Option<ServerEffectCode>) -> EffectResult {
+        let failed = match code {
+            Some(ServerEffectCode::NoRowKey) => ArgError::Refused(message.to_string()).into_result(effect),
+            _ => EffectResult::failed(effect, message),
+        };
+        match code {
+            Some(code) => failed.with_code(code),
+            None => failed,
+        }
+    }
+
 
     /// A row the `where:` guard rejects is `not-found`, the same as an absent row.
     pub(super) fn where_holds(
@@ -170,10 +192,7 @@ impl EffectExecutor {
         }
         let existing = basis.as_ref().map_or(Existing::Absent, Existing::Derive);
         let write = WritePlan { policies, entity: entity_type, op: operation, data, existing, actor, mode: WriteMode::Apply };
-        let mut planned = plan_write(write, ctx).map_err(Self::refusal)?;
-        if let Some(row) = &mut planned.derived_row {
-            *row = Self::with_text_row_id(row);
-        }
+        let planned = plan_write(write, ctx).map_err(Self::refusal)?;
         if let Some(row) = &planned.derived_row {
             match operation {
                 PersistOperation::Create | PersistOperation::Upsert => {
@@ -338,7 +357,7 @@ impl EffectExecutor {
             PersistOperation::Update => RowWriteOp::Update {
                 entity_type: entity_type.to_string(),
                 id: entity_id.to_string(),
-                data: Self::with_text_row_id(data),
+                data: data.clone(),
                 guard: guard.clone(),
             },
             PersistOperation::Delete => RowWriteOp::Delete {
@@ -416,25 +435,20 @@ impl EffectExecutor {
 
     /// The one rule for the key of the row a write addresses, over `id_text`: an update takes its `id` argument, else
     /// the data's `id`; a delete its argument; a create or upsert the data's `id`. `id` is already resolved.
+    /// A data `id` that is not text names no row: the policies compare it with the stored text id.
     pub(super) fn row_key(operation: PersistOperation, id: Option<&str>, data: &Value) -> Option<String> {
-        let named = id.filter(|id| !id.is_empty()).map(str::to_string);
-        let carried = || data.as_object().and_then(|o| o.get("id")).and_then(Self::id_text).filter(|id| !id.is_empty());
+        Self::row_key_ref(operation, id, data).map(str::to_string)
+    }
+
+    /// `row_key`, borrowed from the argument or the data that names it.
+    pub(super) fn row_key_ref<'a>(operation: PersistOperation, id: Option<&'a str>, data: &'a Value) -> Option<&'a str> {
+        let named = id.filter(|id| !id.is_empty());
+        let carried = || data.as_object().and_then(|o| o.get("id")).and_then(Value::as_str).filter(|id| !id.is_empty());
         match operation {
             PersistOperation::Update | PersistOperation::Read => named.or_else(carried),
             PersistOperation::Delete => named,
             PersistOperation::Create | PersistOperation::Upsert => carried(),
         }
-    }
-
-    /// A number naming the row is written as its text, the form every address of it takes. Applied to what goes
-    /// to the store, after the access policies have read the data as written.
-    pub(super) fn with_text_row_id(data: &Value) -> Value {
-        let mut out = data.clone();
-        let id = data.as_object().and_then(|o| o.get("id")).filter(|id| id.as_number().is_some()).and_then(Self::id_text);
-        if let (Some(id), Some(row)) = (id, out.as_object_mut()) {
-            row.insert("id".into(), Value::string(id));
-        }
-        out
     }
 
     /// The key of the row a write of `operation` is about to change, read before the write. `None` when it names
@@ -458,9 +472,8 @@ impl EffectExecutor {
         code: &mut Option<ServerEffectCode>,
         written: &mut Written,
     ) -> Result<Value, String> {
-        let data = &Self::with_text_row_id(data);
-        let key = Self::row_key(PersistOperation::Create, None, data);
-        if let Some(id) = key.as_deref() {
+        let key = Self::row_key_ref(PersistOperation::Create, None, data);
+        if let Some(id) = key {
             let op = RowWriteOp::Create {
                 entity_type: entity_type.to_string(),
                 data: data.clone(),
@@ -482,12 +495,12 @@ impl EffectExecutor {
         }
         // Only here was the key read absent; a `write_where` create that errors says nothing of the row before it.
         let row = persistence.create(entity_type, data).inspect_err(|_| {
-            if let Some(key) = &key {
-                *written = Written::Unknown { key: key.clone(), sent: data.clone() };
+            if let Some(key) = key {
+                *written = Written::Unknown { key: key.to_string(), sent: data.clone() };
             }
         })?;
         Self::identified(entity_type, row).inspect_err(|_| {
-            *written = key.map_or(Written::Unaddressed, Written::Row);
+            *written = key.map_or(Written::Unaddressed, |key| Written::Row(key.to_string()));
         })
     }
 
@@ -530,7 +543,6 @@ impl EffectExecutor {
             )
             .map_err(|denied| Self::refused(denied, code))?;
         }
-        let data = &Self::with_text_row_id(data);
         let op = RowWriteOp::Upsert {
             entity_type: entity_type.to_string(),
             data: data.clone(),
@@ -560,7 +572,8 @@ impl EffectExecutor {
     }
 
     /// Replace a held row on a store with no replacing write: delete, then create. A create that fails puts `current`
-    /// back at once and answers the create's error; if that fails too the row is `Lost`.
+    /// back at once and answers the create's error. If that fails too, the row is read again: it is `Lost` only when
+    /// it is not there, and `Row` when the new row did land.
     fn replace_row(
         persistence: &dyn PersistenceHandler,
         entity_type: &str,
@@ -575,36 +588,57 @@ impl EffectExecutor {
             if persistence.suspended() {
                 return;
             }
-            if let Err(e) = persistence.create(entity_type, current) {
-                *written = Written::Lost(format!("{entity_type} {id} ({e})"));
+            let Err(e) = persistence.create(entity_type, current) else {
+                return;
+            };
+            let held = persistence.find(entity_type, id);
+            if persistence.suspended() {
+                return;
+            }
+            let sent = persistence.as_written(entity_type, next);
+            match held {
+                Ok(Some(row)) if is_replacement(&row, &sent, current.as_object()) => *written = Written::Row(id.to_string()),
+                Ok(Some(row)) if holds_written(&row, current) => {}
+                Ok(Some(_)) => *written = Written::Lost(format!("present, not written by this write: {entity_type} {id} ({e})")),
+                Ok(None) => *written = Written::Lost(format!("lost: {entity_type} {id} ({e})")),
+                Err(read) => *written = Written::Lost(format!("{entity_type} {id} ({e}; {read})")),
             }
         })
     }
 
     /// Put the row at `id` back to exactly `row`: the store's replacing write where it has one, else
-    /// `replace_row` over the row held now.
+    /// `replace_row` over the row held now. `Err` is the "not restored" entry, `lost:` when the row is now gone.
     pub(super) fn restore_row(
         persistence: &dyn PersistenceHandler,
         entity_type: &str,
         id: &str,
         row: &Value,
     ) -> Result<(), String> {
+        let named = |e: String| format!("{entity_type} {id} ({e})");
         let op = RowWriteOp::Upsert {
             entity_type: entity_type.to_string(),
             data: row.clone(),
         };
         if let Some(answered) = persistence.write_where(&op) {
-            return match answered? {
+            return match answered.map_err(named)? {
                 outcome if Self::applied(&outcome) => Ok(()),
-                RowWriteOutcome::Failed { message } => Err(message),
-                other => Err(format!("the host answered a restore with {other:?}")),
+                RowWriteOutcome::Failed { message } => Err(named(message)),
+                other => Err(named(format!("the host answered a restore with {other:?}"))),
             };
         }
-        let Some(current) = persistence.find(entity_type, id)? else {
-            return persistence.create(entity_type, row).map(|_| ());
+        let Some(current) = persistence.find(entity_type, id).map_err(named)? else {
+            return persistence.create(entity_type, row).map(|_| ()).map_err(named);
         };
         let mut written = Written::Nothing;
-        Self::replace_row(persistence, entity_type, id, &current, row, &mut written).map(|_| ())
+        match Self::replace_row(persistence, entity_type, id, &current, row, &mut written) {
+            Ok(_) => Ok(()),
+            Err(e) => match written {
+                // The row holds what was being restored, whatever the store answered.
+                Written::Row(_) => Ok(()),
+                Written::Lost(entry) => Err(entry),
+                _ => Err(named(e)),
+            },
+        }
     }
 
     /// The entry a failed write adds to its failure's "not restored" list, when it left the store changed.
@@ -655,7 +689,7 @@ impl EffectExecutor {
     ) -> EffectResult {
         let mut written = Written::Nothing;
         let write = PushArgs { operation, entity_type, resolved_data, id, effect };
-        let mut result = self.persist_written(write, ctx, &mut written);
+        let mut result = self.persist_written(write, ctx, &mut written, false);
         if result.is_failed() {
             if let Some(entry) = Self::unrestored_entry(entity_type, written) {
                 result.error = result.error.take().map(|error| Self::with_unrestored(error, vec![entry]));
@@ -664,8 +698,15 @@ impl EffectExecutor {
         result
     }
 
-    /// `persist_resolved`, answering in `written` what the write left in the store.
-    pub(super) fn persist_written(&self, write: PushArgs<'_>, ctx: &BindingContext, written: &mut Written) -> EffectResult {
+    /// `persist_resolved`, answering in `written` what the write left in the store; a successful write's key only
+    /// when `undoable`.
+    pub(super) fn persist_written(
+        &self,
+        write: PushArgs<'_>,
+        ctx: &BindingContext,
+        written: &mut Written,
+        undoable: bool,
+    ) -> EffectResult {
         let PushArgs { operation, entity_type, resolved_data, id, effect } = write;
         if let Some(persistence) = &self.persistence {
             let table = self.access_table();
@@ -684,11 +725,7 @@ impl EffectExecutor {
                     Ok(planned) => planned,
                     Err((message, code)) => {
                         self.log_store_failure("Persist", entity_type, &message);
-                        let failed = EffectResult::failed(effect, &message);
-                        return match code {
-                            Some(code) => failed.with_code(code),
-                            None => failed,
-                        };
+                        return Self::failed_write(effect, &message, code);
                     }
                 }
             };
@@ -714,7 +751,7 @@ impl EffectExecutor {
             };
             let row_where = match Self::row_where(&effect, ctx, declared_required) {
                 Ok(row_where) => row_where,
-                Err(message) => return EffectResult::failed(effect, &message),
+                Err(e) => return e.into_result(effect),
             };
             let result = match operation {
                 PersistOperation::Create => self.create_row(persistence.as_ref(), entity_type, resolved_data, &mut code, written),
@@ -766,7 +803,7 @@ impl EffectExecutor {
                                     code = refused;
                                     message
                                 })?;
-                            persistence.update(entity_type, &entity_id, &Self::with_text_row_id(&checked.data))
+                            persistence.update(entity_type, &entity_id, &checked.data)
                         }),
                     },
                 },
@@ -820,6 +857,7 @@ impl EffectExecutor {
             match result {
                 Ok(value) => {
                     let key = match operation {
+                        _ if !undoable => None,
                         PersistOperation::Read => None,
                         PersistOperation::Create => Self::row_key(operation, None, &value),
                         _ => self.addressed_key(operation, resolved_data, id, ctx),
@@ -833,11 +871,7 @@ impl EffectExecutor {
                 }
                 Err(e) => {
                     self.log_store_failure("Persist", entity_type, &e);
-                    let failed = EffectResult::failed(effect, &e);
-                    match code {
-                        Some(code) => failed.with_code(code),
-                        None => failed,
-                    }
+                    Self::failed_write(effect, &e, code)
                 }
             }
         } else {
@@ -872,6 +906,70 @@ mod no_handler_tests {
         assert_eq!(result.error.as_deref(), Some("no persistence handler configured"));
         let emit = FetchEmit { success: Some("SAVED".into()), failure: Some("SAVE_FAILED".into()), ..FetchEmit::default() };
         assert_eq!(result.with_declared_routes(&emit).routed_failure().as_deref(), Some("SAVE_FAILED"));
+    }
+
+    /// A store with no replacing write whose create refuses a row titled `old`, and also the second row titled `new`
+    /// when `refuse_put_back`.
+    struct NoPutBack {
+        rows: InMemoryPersistence,
+        refuse_put_back: bool,
+        created_new: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PersistenceHandler for NoPutBack {
+        fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
+            let title = data.as_object().and_then(|o| o.get("title")).and_then(Value::as_str);
+            if title == Some("old")
+                || (title == Some("new")
+                    && self.created_new.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0
+                    && self.refuse_put_back)
+            {
+                return Err("disk full".to_string());
+            }
+            self.rows.create(entity_type, data)
+        }
+        fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
+            self.rows.read(entity_type, id)
+        }
+        fn find(&self, entity_type: &str, id: &str) -> Result<Option<Value>, String> {
+            self.rows.find(entity_type, id)
+        }
+        fn update(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {
+            self.rows.update(entity_type, id, data)
+        }
+        fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
+            self.rows.delete(entity_type, id)
+        }
+        fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
+            self.rows.list(entity_type)
+        }
+    }
+
+    fn failed_undo(refuse_put_back: bool) -> (String, bool) {
+        let rows = InMemoryPersistence::new();
+        for row in [serde_json::json!({ "id": "a", "title": "old" }), serde_json::json!({ "id": "taken" })] {
+            rows.create("Note", &orbital_core_base::json_value::from_json_value(&row).unwrap()).unwrap();
+        }
+        let store = Arc::new(NoPutBack { rows, refuse_put_back, created_new: Default::default() });
+        let ops = serde_json::json!([["upsert", "Note", { "id": "a", "title": "new" }], ["create", "Note", { "id": "taken" }]]);
+        let ops = orbital_core_base::json_value::from_json_value(&ops).unwrap();
+        let effect = Effect::PersistBatch { ops, emit: None, targets: None };
+        let result = EffectExecutor::server().with_persistence(store.clone()).execute(&effect, &BindingContext::new());
+        (result.error.clone().unwrap(), store.rows.find("Note", "a").unwrap().is_some())
+    }
+
+    #[test]
+    fn a_restore_that_loses_the_row_says_it_is_lost() {
+        let (error, held) = failed_undo(true);
+        assert!(!held);
+        assert!(error.contains("not restored: lost: Note a (disk full)"), "{error}");
+    }
+
+    #[test]
+    fn control_a_restore_that_puts_the_row_back_does_not_say_lost() {
+        let (error, held) = failed_undo(false);
+        assert!(held);
+        assert!(error.contains("not restored: Note a (disk full)") && !error.contains("lost:"), "{error}");
     }
 
     #[test]

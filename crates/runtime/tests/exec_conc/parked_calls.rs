@@ -10,7 +10,7 @@ use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
+use orbital_core_runtime::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
@@ -800,20 +800,29 @@ fn a_unit_calling_another_unit_parks_and_resumes_through_its_mailbox() {
     served.kernel.follow_schedule(schedule.clone(), "program");
     let call = begin_call(&served.kernel, "caller", "GATE", json!({ "key": "kp" }));
     until("the caller is parked and its callee is held", || table(&served.kernel, "parkedOwnerCalls") == 1 && served.held.load(Ordering::SeqCst) == 1);
+    // A turn is recorded after it ran, maybe after its answer (the warm-up's too): each is named by its process and
+    // awaited before what must follow it starts.
+    let position = |ran: &[RecordedEntry], message: RecordedMessage, process: &str| ran.iter().position(|e| e.message == message && e.process == process);
+    let called_at = |ran: &[RecordedEntry]| ran.iter().position(|e| e.message == RecordedMessage::Call);
+    until("the asking turn and the callee's turn are recorded", || {
+        let ran = schedule.recorded();
+        position(&ran, RecordedMessage::Dispatch, "session:caller").is_some() && called_at(&ran).is_some()
+    });
     let (sent, other) = begin_call(&served.kernel, "other", "READ", json!({})).recv_timeout(BOUND).expect("another viewer was not answered while the caller was parked");
     assert!(sent);
     other.expect("the other viewer's dispatch succeeded");
+    until("the other turn is recorded", || position(&schedule.recorded(), RecordedMessage::Dispatch, "session:other").is_some());
     served.hold.open();
     let (sent, result) = call.recv_timeout(BOUND).expect("the caller resumed");
     assert!(sent);
     let outcomes = result.expect("the call succeeded");
     assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "Line" && event == "HOLDW"), "{:?}", call_steps(&outcomes));
-    until("the caller's resume is recorded", || schedule.recorded().iter().any(|e| e.message == RecordedMessage::Continue));
+    until("the caller's resume is recorded", || position(&schedule.recorded(), RecordedMessage::Continue, "session:caller").is_some());
     let ran = schedule.recorded();
-    let asked = ran.iter().position(|e| e.message == RecordedMessage::Dispatch).unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
-    let called = ran.iter().position(|e| e.message == RecordedMessage::Call).unwrap_or_else(|| panic!("the callee's turn: {ran:?}"));
-    let between = ran.iter().rposition(|e| e.message == RecordedMessage::Dispatch && e.process != ran[asked].process).unwrap_or_else(|| panic!("the other turn: {ran:?}"));
-    let resumed = ran.iter().position(|e| e.message == RecordedMessage::Continue && e.process == ran[asked].process).unwrap_or_else(|| panic!("the resume: {ran:?}"));
+    let asked = position(&ran, RecordedMessage::Dispatch, "session:caller").unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
+    let called = called_at(&ran).unwrap_or_else(|| panic!("the callee's turn: {ran:?}"));
+    let between = position(&ran, RecordedMessage::Dispatch, "session:other").unwrap_or_else(|| panic!("the other turn: {ran:?}"));
+    let resumed = position(&ran, RecordedMessage::Continue, "session:caller").unwrap_or_else(|| panic!("the resume: {ran:?}"));
     assert!(asked < called && called < resumed && between < resumed, "{ran:?}");
     no_call_left(&served.kernel, "the parked caller resumed");
 }

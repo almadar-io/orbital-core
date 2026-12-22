@@ -2,7 +2,7 @@
 //! serve they all end in ([`super::serve::serve_until`]) refuses a caller inside a turn ([`outside_turn`]), and only this
 //! module can sleep on a call's [`Bell`].
 
-use super::here::HereQueue;
+use super::here::{Drained, HereQueue};
 use super::serve::{serve_until, OnIdle, Served};
 use crate::kernel::call::Down;
 use crate::kernel::call::{CallSlot, State, Wake};
@@ -121,7 +121,12 @@ impl<T> CallSlot<T> {
 /// A host thread's wait for a call's reply, which it takes: the entry of a dispatch's `ViewerReply::wait`.
 pub(in crate::kernel) fn wait_for_reply<T>(pool: Option<&Arc<OwnerPool>>, slot: &CallSlot<T>) -> Result<Result<T, Down>, KernelError> {
     outside_turn("a dispatch's reply")?;
-    wait_on_host(pool, || slot.ready(), |wake| slot.when_ready(wake), || slot.wait_landed())?;
+    if !slot.ready() {
+        wait_on_host(pool, || slot.ready(), |wake| slot.when_ready(wake), || slot.wait_landed())?;
+    } else if let Some(pool) = pool {
+        // The drains are woken as a registration on a landed slot would wake them, with nothing boxed.
+        let _ = pool.with_here_queue(HereQueue::wake);
+    }
     Ok(slot.wait())
 }
 
@@ -157,8 +162,16 @@ pub(crate) fn queue_wake(pool: &Arc<OwnerPool>) -> Wake {
     })
 }
 
-/// [`wait_in_place`] whose drain also wakes when what `wake_by` watches is filled off any turn.
+/// [`wait_in_place`] whose drain also wakes when what `wake_by` watches is filled off any turn. The calling-thread
+/// scheduler first runs what is runnable without sleeping, and the wake is registered only for a reply still out.
 pub(super) fn wait_in_place_woken(pool: &Arc<OwnerPool>, what: &str, ready: impl Fn() -> bool, wake_by: impl FnOnce(Wake), block: impl FnOnce()) -> Result<(), KernelError> {
+    outside_turn(what)?;
+    if ready() {
+        return Ok(());
+    }
+    if !pool.threads() && pool.with_here_queue(|queue| queue.drain_runnable(&ready)) == Some(Drained::Ready) {
+        return Ok(());
+    }
     wake_by(queue_wake(pool));
     wait_in_place(Some(pool), what, ready, block)
 }
@@ -379,9 +392,33 @@ mod tests {
             let waited = wait_in_place_woken(&waiting, "the probe", looked(|| awaited.ready(), seen), |wake| awaited.when_ready(wake), || {});
             told.send(waited.is_ok())
         });
-        asleep(&looks);
+        // Two looks before the wake is registered and two after, the last under the queue's lock.
+        for _ in 0..4 {
+            looks.recv_timeout(Duration::from_secs(5)).expect("the waiter never looked");
+        }
         child.fill(Ok(()));
         assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true), "the child's answer woke nobody");
+        pool.with_here_queue(|queue| queue.released(hold));
+    }
+
+    #[test]
+    fn a_reply_answered_between_the_drain_and_the_registration_is_not_missed() {
+        let kernel = kernel();
+        let pool = Arc::clone(kernel.owner_pool());
+        let slot = Arc::new(CallSlot::<()>::new("the probe".to_string(), None));
+        // A raw run held elsewhere: a drain that missed the answer would sleep on it.
+        let hold = pool.with_here_queue(HereQueue::held).expect("a calling-thread queue");
+        let (told, done) = mpsc::channel();
+        let (waiting, awaited) = (Arc::clone(&pool), Arc::clone(&slot));
+        std::thread::spawn(move || {
+            let answered_first = |wake: Wake| {
+                awaited.fill(Ok(()));
+                awaited.when_ready(wake);
+            };
+            let waited = wait_in_place_woken(&waiting, "the probe", || awaited.ready(), answered_first, || {});
+            told.send(waited.is_ok())
+        });
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true), "the answer was missed");
         pool.with_here_queue(|queue| queue.released(hold));
     }
 
@@ -414,6 +451,39 @@ mod tests {
             });
         });
         assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(Err("a host's wait was entered from inside a turn".to_string())));
+    }
+
+    struct WaitsForALandedReply {
+        kernel: Arc<RuntimeKernel>,
+        seen: mpsc::Sender<Result<(), String>>,
+    }
+
+    impl Runnable for WaitsForALandedReply {
+        fn turn(&self) -> TurnEnd {
+            let slot = CallSlot::<()>::new("the probe".to_string(), None);
+            slot.fill(Ok(()));
+            let waited = wait_for_reply(Some(self.kernel.owner_pool()), &slot);
+            let _ = self.seen.send(waited.map(|_| ()).map_err(|refused| refused.to_string()));
+            TurnEnd::Empty
+        }
+        fn label(&self) -> String {
+            "waits for a landed reply".to_string()
+        }
+        fn abandoned(&self) {}
+    }
+
+    #[test]
+    fn control_a_landed_replys_wait_inside_a_turn_is_still_refused() {
+        let (told, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = kernel();
+            let turn = Arc::new(WaitsForALandedReply { kernel: Arc::clone(&kernel), seen: told });
+            kernel.owner_pool().with_here_queue(|queue| {
+                queue.offer(turn);
+                queue.settle();
+            });
+        });
+        assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(Err("a dispatch's reply was entered from inside a turn".to_string())));
     }
 
     /// A runner of scheduler threads: its pool has no calling-thread queue to drain.

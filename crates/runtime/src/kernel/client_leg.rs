@@ -25,6 +25,17 @@ pub(crate) struct ClientDispatchBegun {
     seed_row: Value,
 }
 
+impl crate::kernel::Turn<'_> {
+    /// Stamp the hops and seal the frames of a response this session's client is pushed ([`RuntimeKernel::completion_push`]); unpushed, the writes are taken but the record stays (G-CROSS-1208).
+    pub fn seal_pushed(&self, completing: &str, response: &mut EventResponse, outcomes: &[(String, ProcessEventResult)], client: Option<&str>) {
+        self.kernel().stamp_hops(response, outcomes);
+        let writes = self.frame_writes(outcomes, None, false);
+        if client.is_some() && self.kernel().a_browser_takes(completing, response) {
+            self.seal_frames(response, writes);
+        }
+    }
+}
+
 impl RuntimeKernel {
     /// Why a row of `response`'s data does not fit its entity's declaration, when one does not: the one intake check a
     /// client applies to a served response and a guest applies to its own step's answer (G-ORBITAL-CORE-134).
@@ -40,6 +51,17 @@ impl RuntimeKernel {
     /// browser's own run predicted they needed no server (G-CROSS-862, G-CROSS-851).
     pub fn owner_decided_legs(&self) -> usize {
         OWNER_DECIDED_LEGS.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The mount seeds this kernel leaves to the browser (EXEC-ENDPOINT-3a): the browser-run traits, except the ones the
+    /// browser posted because their step owes this host (EXEC-DIST-2).
+    pub fn mount_seeds_left_to_browser(&self, owed: &HashSet<String>) -> HashSet<String> {
+        if self.effect_executor.environment().is_client() {
+            return HashSet::new();
+        }
+        let mut left = self.browser_run_traits();
+        left.retain(|name| !owed.contains(name));
+        left
     }
 
     fn host_owns(&self, trait_name: &str) -> bool {
@@ -405,8 +427,7 @@ impl RuntimeKernel {
         if self.browser_runs(completing) {
             return Some(response);
         }
-        let stepped_for_browser = response.transitions.iter().flatten().any(|hop| self.browser_runs(&hop.trait_name));
-        if !stepped_for_browser {
+        if !self.a_browser_takes(completing, &response) {
             return None;
         }
         let program_wide = self.program_wide_emits(&response);
@@ -414,23 +435,8 @@ impl RuntimeKernel {
         Some(response)
     }
 
-    /// The push a host dispatch owes `client` (EXEC-DIST-9): `None` when there is no client or no browser takes it,
-    /// else the response with its frames sealed against the client's record. The dispatch's frame writes are taken
-    /// either way, but only a pushed delta advances the record, so its version and the identity, theme and locale it
-    /// marks sent stay what the browser holds (G-CROSS-1208).
-    pub fn sealed_completion_push(
-        &self,
-        completing: &str,
-        response: EventResponse,
-        outcomes: &[(String, ProcessEventResult)],
-        client: Option<&str>,
-    ) -> Option<EventResponse> {
-        let turn = self.host_turn(client);
-        let writes = turn.frame_writes(outcomes, None, false);
-        client?;
-        let mut response = self.completion_push(completing, response)?;
-        turn.seal_frames(&mut response, writes);
-        Some(response)
+    fn a_browser_takes(&self, completing: &str, response: &EventResponse) -> bool {
+        self.browser_runs(completing) || response.transitions.iter().flatten().any(|hop| self.browser_runs(&hop.trait_name))
     }
 
     pub fn browser_runs(&self, trait_name: &str) -> bool {
@@ -1953,6 +1959,41 @@ mod intake_twin_tests {
         let dispatch = posted_while_awaiting(Value::object(ValueMap::from_iter([("n".into(), Value::Number(1.0))])));
         let sidecar = dispatch.server_legs[0].payload.as_ref().and_then(|p| p.get("_awaitingInit")).cloned();
         assert_eq!(sidecar, Some(Value::Array(vec![Value::string("Board")].into())));
+    }
+
+    fn split_host() -> Arc<RuntimeKernel> {
+        let machine = json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] });
+        let schema = from_json_value(&json!({
+            "name": "Split", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Split",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Face", "linkedEntity": "Cell", "dispatch": "client", "stateMachine": machine.clone() },
+                    { "name": "Back", "linkedEntity": "Cell", "stateMachine": machine }
+                ],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Face" }, { "ref": "Back" }] }]
+            }]
+        }))
+        .unwrap();
+        let environment = RuntimeEnvironment::Server;
+        let kernel = RuntimeKernel::new(
+            environment,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            crate::config::KernelConfig { environment, ..Default::default() },
+        );
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn a_host_leaves_a_browser_run_mount_seed_to_the_browser() {
+        assert_eq!(split_host().mount_seeds_left_to_browser(&HashSet::new()), HashSet::from(["Face".to_string()]));
+    }
+
+    #[test]
+    fn control_a_browser_run_seed_that_owes_the_host_is_run_here() {
+        assert!(split_host().mount_seeds_left_to_browser(&HashSet::from(["Face".to_string()])).is_empty());
     }
 
     #[test]
