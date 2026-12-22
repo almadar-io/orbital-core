@@ -206,8 +206,8 @@ pub struct ViewerDispatch {
     /// The host's thread that sent it while answering a parked turn's ask (P-058 W19b, EXEC-CONC-1): the asking process
     /// admits it beside that turn, as it admits a call, while this thread answers its ask.
     pub(crate) for_ask: Option<super::process_drive::AskId>,
-    /// The store ask whose driver sent this dispatch, when one did: whoever waits on that call waits on it (EXEC-CONC-14).
-    pub(crate) serves: Option<String>,
+    /// The works this dispatch is part of: whoever waits on one of them waits on it (EXEC-CONC-14).
+    pub(crate) origin: super::process::Origin,
     /// The token a host-answered kernel's host answers this dispatch's asks under: its turn parks on host asks with it
     /// ([`super::here_runner::HereRunner::park_asked`]) instead of answering them in a scope.
     pub(crate) asked_by_host: Option<u64>,
@@ -223,7 +223,7 @@ impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, serves: None, asked_by_host: None, scope: None, locale: None, _ticket }
+        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), asked_by_host: None, scope: None, locale: None, _ticket }
     }
 
     /// This dispatch with its host asks answered under `token` (a host-answered kernel's embedded server).
@@ -279,6 +279,8 @@ pub(crate) struct AnswerContinuation {
     rest: Option<(AnswerThen, Reply)>,
     /// The ask of the dispatch it finishes, when that was sent by the thread answering one: admitted as it was.
     pub(crate) for_ask: Option<super::process_drive::AskId>,
+    /// The works of the dispatch it finishes.
+    pub(crate) origin: super::process::Origin,
 }
 
 impl AnswerContinuation {
@@ -361,6 +363,8 @@ pub struct ViewerReply {
     pub(crate) here: Option<std::sync::Weak<super::owners::OwnerPool>>,
     /// The sent dispatch's `for_ask` ([`ViewerDispatch`]).
     pub(crate) for_ask: Option<super::process_drive::AskId>,
+    /// The sent dispatch's works ([`ViewerDispatch`]).
+    pub(crate) origin: super::process::Origin,
 }
 
 /// The mailbox a viewer's dispatch was sent to and the context it runs in, taken by value when it was sent.
@@ -401,7 +405,7 @@ impl ViewerReply {
         let slot = Arc::new(CallSlot::new("a dispatch run where it was posted".to_string(), None));
         let now = super::scheduler::clock_ns();
         slot.fill(Ok((now, result)));
-        ViewerReply { slot, sent_ns: now, times: Arc::default(), resend: None, here: None, for_ask: None }
+        ViewerReply { slot, sent_ns: now, times: Arc::default(), resend: None, here: None, for_ask: None, origin: super::process::Origin::root() }
     }
 
     /// Run `then` with the result once it lands, on the thread that lands it, at once when it has.
@@ -438,8 +442,9 @@ impl ViewerReply {
     pub fn then_posted(self, on: Arc<RuntimeKernel>, session: Option<String>, then: AnswerThen) {
         let poster = Arc::clone(&on);
         let for_ask = self.for_ask;
+        let origin = self.origin.clone();
         self.when_ready(move |reply| {
-            let answer = AnswerContinuation { rest: Some((then, reply)), for_ask };
+            let answer = AnswerContinuation { rest: Some((then, reply)), for_ask, origin };
             poster.post_answer(session.as_deref(), answer);
         });
         on.settle_host_work();
@@ -520,7 +525,7 @@ impl ViewerBook {
             "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended",
             "a turn of the viewer's dispatch panicked; the message was dropped",
         );
-        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open), std::sync::Weak::clone(program)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None, for_ask: None })
+        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open), std::sync::Weak::clone(program)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None, for_ask: None, origin: super::process::Origin::root() })
     }
 
     /// End every dispatch sent and not answered with `down`.
@@ -600,7 +605,7 @@ mod tests {
     fn an_answer_continuation_waits_for_its_processs_parked_turn() {
         let kernel = kernel();
         let held = kernel.program_turn().hold_parked_owner(None);
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asking".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asking".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: crate::kernel::process::Origin::root() };
         let asking = kernel.park_for_host(&kernel.program_turn(), turn, None, true);
         let (heard, then) = hearing();
         landed().then_posted(Arc::clone(&kernel), None, then);

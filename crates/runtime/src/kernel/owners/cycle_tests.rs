@@ -95,24 +95,36 @@ fn queue_len(pool: &OwnerPool, id: &ProcessId) -> usize {
     pool.procs.with(id, |proc| proc.queue.len()).unwrap_or(0)
 }
 
+fn frame_work(key: &str) -> Work {
+    Work::Frame(Arc::from(key))
+}
+
+fn tick_work() -> Work {
+    let (trait_name, tick) = tick();
+    Work::Tick(trait_name, tick)
+}
+
 fn waits_on_frame(pool: &OwnerPool, id: &ProcessId, key: &str) {
-    pool.procs.with_or_new(id, |proc| proc.waits.push((u64::MAX, vec![WaitOn::Frame(key.to_string())])));
+    pool.procs.with_or_new(id, |proc| proc.waits.push((u64::MAX, vec![frame_work(key)])));
 }
 
 /// The record of a message of `process` whose work serves store call `serves` and is a chain of `firing`.
 fn mailbox(pool: &OwnerPool, process: ProcessId, serves: Option<&str>, firing: Option<(String, String)>) -> Mailbox {
-    let to = pool.place_of(&process);
-    let mut mailbox = MailboxTurn::new(pool.id(), to, MessageKind::Other, process);
+    let mut mailbox = pool.plain_message(process);
     let tags = Arc::get_mut(&mut mailbox).expect("unshared");
-    tags.serves = serves.map(str::to_string);
-    tags.firing = firing;
+    if let Some(key) = serves {
+        tags.origin = tags.origin.also(frame_work(key));
+    }
+    if let Some((trait_name, tick)) = firing {
+        tags.origin = tags.origin.also(Work::Tick(trait_name, tick));
+    }
     mailbox
 }
 
 /// The record of the turn that would run the first message of `id`'s mailbox, and that message.
 fn taken(pool: &OwnerPool, id: &ProcessId) -> (Mailbox, OwnerMessage) {
     let message = pool.procs.with(id, |proc| proc.take(0)).flatten().expect("a message is queued");
-    let tagged = pool.tagged_mailbox_turn(pool.place_of(id), MessageKind::Other, id.clone(), &message, None);
+    let tagged = pool.tagged_mailbox_turn(pool.place_of(id), MessageKind::Other, id.clone(), &message);
     (tagged, message)
 }
 
@@ -172,7 +184,7 @@ fn call_from(sender: ProcessId, serves: Option<&'static str>, wait: impl FnOnce(
 
 fn asking_on_frame(proc: &mut Proc) {
     proc.asking = 1;
-    proc.waits.push((1, vec![WaitOn::Frame("f".to_string())]));
+    proc.waits.push((1, vec![frame_work("f")]));
 }
 
 // H1, hop 1 (call).
@@ -186,7 +198,7 @@ fn a_call_from_a_frames_work_to_a_process_asking_on_that_frame_is_refused() {
 fn control_a_call_to_a_process_only_held_on_that_frame_is_queued() {
     call_from(frame("f"), None, |proc| {
         proc.held = 1;
-        proc.waits.push((1, vec![WaitOn::Frame("f".to_string())]));
+        proc.waits.push((1, vec![frame_work("f")]));
     })
     .assert_queued();
 }
@@ -207,7 +219,7 @@ fn queued_call_then_wait(waited: &'static str) -> Reached {
         let turn = kernel.mailbox_turn(mailbox(&pool, frame("f"), None, None));
         let sent = call_row(&turn, "k1");
         assert_eq!(queue_len(&pool, &line("k1")), 1, "the call was not queued before the wait");
-        OwnerPool::refuse_all(pool.wait_on(&line("k1"), 1, vec![WaitOn::Frame(waited.to_string())], &[]));
+        pool.refuse_all(pool.wait_on(&line("k1"), 1, vec![frame_work(waited)]));
         Reached { queued: queue_len(&pool, &line("k1")), told: call_told(&sent) }
     })
 }
@@ -250,7 +262,7 @@ fn nested_rest_is_refused_for_the_outer_frame(outer: Option<&'static str>) -> bo
 }
 
 fn parked_turn(continuation: DispatchContinuation) -> YieldedTurn {
-    YieldedTurn { continuation, held: None, what: "parked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() }
+    YieldedTurn { continuation, held: None, what: "parked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Origin::root() }
 }
 
 // H3, hop 10 (a nested frame's rest).
@@ -294,7 +306,7 @@ fn pass_and_completion_carry(firing: Option<(String, String)>) -> (bool, bool) {
         let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
         let (pass, _pass_message) = pass_of(&pool, &key);
         let completion = OwnerMessage::Completion(OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "RowsDriver".into(), follow_on: true, entity_id: key.clone(), emit: Default::default() }, key: "k".into(), kind: CompletionKind::Ended, receipt: None, receiver: frame(&key), context: Arc::default() });
-        let completed = pool.tagged_mailbox_turn(pool.place_of(&frame(&key)), MessageKind::Completion, frame(&key), &completion, None);
+        let completed = pool.tagged_mailbox_turn(pool.place_of(&frame(&key)), MessageKind::Completion, frame(&key), &completion);
         (refused_the_tick(&kernel, pass), refused_the_tick(&kernel, completed))
     })
 }
@@ -470,7 +482,7 @@ fn post_to_a_host_waiting_caller(by_the_call: bool) -> Reached {
         let (_turn, sent) = call_from_v(&kernel);
         let (called, _call) = taken(&pool, &line("k1"));
         let session = pool.hold(viewer());
-        let _wait = pool.wait_holding(&sent, Some(&session));
+        let _wait = pool.wait_holding(&sent, Some(&session), &Origin::root());
         let from = if by_the_call { called } else { mailbox(&pool, line("k1"), None, None) };
         post_to_v(&kernel, from)
     })
@@ -525,7 +537,7 @@ fn dispatch_one_hop_from(origin: ProcessId) -> Reached {
         hold_mailbox(&pool, &line("k2"));
         pool.procs.with(&line("k1"), |proc| {
             proc.asking = 1;
-            proc.waits.push((1, vec![WaitOn::Tick(tick()), WaitOn::Program]));
+            proc.waits.push((1, vec![tick_work(), Work::Program]));
         });
         let turn = kernel.mailbox_turn(mailbox(&pool, origin, None, None));
         let _sent = call_row(&turn, "k2").expect("the call is sent and its sender parks");
@@ -560,8 +572,7 @@ fn asked_tick_serves_f(serves: Option<&'static str>) -> bool {
         let (sent, _reply) = kernel.mailbox_turn(asking).answering(&answering).post_asked_tick("Driver", "t", None);
         assert_eq!(sent, DueTickSent::Sent, "the tick was not sent");
         let message = pool.procs.with(&ProcessId::Program, |proc| proc.take(0)).flatten().expect("the tick is queued");
-        let firing = pool.due_ticks.of(&message);
-        let ticking = pool.tagged_mailbox_turn(None, MessageKind::DueTick, ProcessId::Program, &message, firing.as_ref());
+        let ticking = pool.tagged_mailbox_turn(None, MessageKind::DueTick, ProcessId::Program, &message);
         waits_on_frame(&pool, &ProcessId::Program, "f");
         let probe = super::super::process_drive::AskId::mint();
         let _probe = pool.note_asking(&kernel.mailbox_turn(ticking), ProcessId::viewer("probe"), probe);
@@ -642,7 +653,7 @@ fn seeding_left_queued(sender: &'static str) -> usize {
             let seedings = |proc: &mut Proc| proc.queue.iter().filter(|message| matches!(message, OwnerMessage::Dispatch(_))).count();
             let before = probed.procs.with(&ProcessId::Program, seedings).unwrap_or(0);
             probed.procs.with(&ProcessId::Program, |proc| proc.held += 1);
-            OwnerPool::refuse_all(probed.wait_on(&ProcessId::Program, u64::MAX, vec![WaitOn::Frame("f".to_string())], &[]));
+            probed.refuse_all(probed.wait_on(&ProcessId::Program, u64::MAX, vec![frame_work("f")]));
             let after = probed.procs.with(&ProcessId::Program, seedings).unwrap_or(0);
             probed.procs.with(&ProcessId::Program, |proc| {
                 proc.held -= 1;
@@ -696,4 +707,70 @@ fn an_answer_keeps_its_works_after_the_asker_entry_drops() {
 #[test]
 fn control_an_answer_to_an_untagged_asker_carries_no_tick() {
     assert!(!late_tagged_answer_is_part_of_the_tick(None));
+}
+
+/// `message`'s works are exactly `works`.
+fn assert_origin(message: &OwnerMessage, works: &[Work]) {
+    let expected = works.iter().fold(Origin::root(), |origin, work| origin.also(work.clone()));
+    assert_eq!(message.origin(), expected);
+}
+
+#[test]
+fn every_message_kind_has_one_origin() {
+    bounded(|| {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        let sent_by = frame_work("f");
+        let carried = Origin::root().also(sent_by.clone());
+        let waiter = |origin: Origin| {
+            let (reply, _waiting) = pool.viewer_dispatches_reply_to();
+            Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin })
+        };
+        let tick_message = |due: bool| OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, context: Arc::default() };
+        let due_tick = |waiter| OwnerMessage::DueTick { trait_name: "Driver".to_string(), tick: "t".to_string(), waiter, asked_by_host: None, context: Arc::default() };
+
+        assert_origin(&OwnerMessage::Deliver(Box::new(SentUnit::resting_at("Line", "k1"))), &[]);
+        assert_origin(&tick_message(true), &[tick_work()]);
+        assert_origin(&tick_message(false), &[]);
+        assert_origin(&due_tick(None), &[tick_work()]);
+        assert_origin(&due_tick(Some(waiter(carried.clone()))), &[sent_by.clone(), tick_work()]);
+        let completion = OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "RowsDriver".into(), follow_on: true, entity_id: "f".into(), emit: Default::default() }, key: "k".into(), kind: CompletionKind::Ended, receipt: None, receiver: frame("f"), context: Arc::default() };
+        assert_origin(&OwnerMessage::Completion(completion), &[]);
+        assert_origin(&OwnerMessage::EndSession { session: "v".to_string(), ended: None, context: Arc::default() }, &[]);
+        assert_origin(&OwnerMessage::Drop { id: line("k1"), done: Box::new(|_| {}) }, &[]);
+        assert_origin(&OwnerMessage::HostRun { work: Box::new(|_| {}), context: Arc::default(), kind: MessageKind::HostRun, origin: carried.clone() }, &[sent_by.clone()]);
+
+        let mut rest = parked_turn(kernel.program_turn().idle_continuation());
+        rest.origin = carried.clone();
+        assert_origin(&OwnerMessage::Continue(Box::new(rest), None), &[sent_by.clone()]);
+
+        let mut dispatch = never_run();
+        dispatch.origin = carried.clone();
+        let (reply, _waiting) = pool.viewer_dispatches_reply_to();
+        let thread = crate::kernel::viewer_dispatch::ViewerThread { context: Arc::default() };
+        let message = crate::kernel::viewer_dispatch::ViewerMessage { dispatch, thread, viewer: "v".to_string(), reply };
+        assert_origin(&OwnerMessage::Dispatch(Box::new(message)), &[sent_by.clone()]);
+
+        hold_mailbox(&pool, &line("k1"));
+        let turn = kernel.mailbox_turn(mailbox(&pool, viewer(), Some("f"), None));
+        let sent = call_row(&turn, "k1").expect("the call is sent and its sender parks");
+        let call = Work::Call(sent.parked_on_owner_call().expect("parked on the call").serial());
+        let (_tagged, called) = taken(&pool, &line("k1"));
+        assert!(matches!(called, OwnerMessage::Call(..)), "the row was not sent a call");
+        assert_origin(&called, &[sent_by.clone(), call]);
+
+        hold_mailbox(&pool, &ProcessId::Program);
+        let mut answered = ViewerReply::answered(Ok(Vec::new()));
+        answered.origin = carried.clone();
+        answered.then_posted(Arc::clone(&kernel), None, Box::new(|_| {}));
+        let (_tagged, answer) = taken(&pool, &ProcessId::Program);
+        assert!(matches!(answer, OwnerMessage::Answer { .. }), "the program was not sent the answer");
+        assert_origin(&answer, &[sent_by.clone()]);
+
+        let kernel = reading();
+        let opened = read_from(&kernel, Some(tick()));
+        let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
+        let (_tagged, pass) = pass_of(kernel.owner_pool(), &key);
+        assert_origin(&pass, &[Work::Program, tick_work()]);
+    });
 }

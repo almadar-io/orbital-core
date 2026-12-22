@@ -1,6 +1,7 @@
 //! Compiling a filter or an `@read` policy into a row predicate.
 
 use super::*;
+use orbital_core_base::ir::expr::{OirBinding, OirBindingRootRef};
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_eval::evaluator::operators::array::Callback;
 use orbital_core_eval::evaluator::operators::util::int_of;
@@ -16,8 +17,11 @@ pub enum NotExpressible {
     Operator(String),
     /// A form of an expressible operator the compiler does not map (two fields compared, a row path, …).
     Shape(String),
-    /// A binding that does not resolve for this dispatch (a filter only; a policy compiles to `const false`).
+    /// A filter binding that does not resolve for this dispatch.
     Binding(String),
+    /// A policy binding other than `@user` that names nothing here (an unheld root, or an `@held` path): the read
+    /// cannot be judged, so no interpreter fallback may read it as null.
+    Unbound(String),
     /// The evaluator and a predicate read a missing or null value differently here (an ordering comparison
     /// on a field the entity does not declare required or default, with no presence guard in an enclosing `and`):
     /// the interpreter keeps the result.
@@ -43,6 +47,7 @@ impl std::fmt::Display for NotExpressible {
             Self::Shape(what) => write!(f, "{what}"),
             Self::Binding(binding) => write!(f, "binding `{binding}` does not resolve"),
             Self::Fault(message) => f.write_str(message),
+            Self::Unbound(binding) => write!(f, "the policy binding `{binding}` does not resolve"),
             Self::NullSemantics(field) => write!(
                 f,
                 "an ordering comparison on `{field}`, which is not declared required and no enclosing `and` guards"
@@ -51,7 +56,7 @@ impl std::fmt::Display for NotExpressible {
     }
 }
 
-/// Which predicate is being compiled: a policy that cannot be specialised hides every row, a filter is interpreted.
+/// Which predicate is being compiled: it decides what an unresolved binding means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredicateRole {
     Policy,
@@ -746,8 +751,8 @@ pub(super) fn compile_expr(
 
 /// Compile an S-expression (as a `Value`) over `@entity` fields and literals into a [`RowPredicate`].
 /// `@user`, `@payload`, `@config`, `@now` and the like are specialised to their value in `ctx`. A policy
-/// that cannot be specialised compiles to `const false` (a row whose predicate fails is hidden); a filter
-/// that cannot is [`NotExpressible::Binding`]. The compiler never drops a conjunct.
+/// whose binding names nothing is [`NotExpressible::Unbound`]; one reading an absent `@user` (a signed-out viewer)
+/// or missing only a path under a held root hides every row; a filter that cannot be specialised is [`NotExpressible::Binding`]. The compiler never drops a conjunct.
 ///
 /// The evaluator reads a missing or null value as below a number while a predicate fails the comparison.
 /// `orb validate` rejects an ordering over a field that can be missing unless the program guards it (ORB_X_ORDERING_OPTIONAL_OPERAND),
@@ -764,7 +769,13 @@ pub fn compile_predicate(
         Ok(predicate) => Ok(predicate),
         Err(Fail::Not(why)) => Err(why),
         Err(Fail::Unresolved(binding)) => match role {
-            PredicateRole::Policy => Ok(RowPredicate::Const { value: false }),
+            PredicateRole::Policy => match OirBinding::root_of(&binding) {
+                Some(OirBindingRootRef::User) => Ok(RowPredicate::Const { value: false }),
+                // An `@held` path is absent only when its memberships could not be read.
+                Some(OirBindingRootRef::Local("held")) => Err(NotExpressible::Unbound(binding)),
+                _ if ctx.root_is_held(&binding) => Ok(RowPredicate::Const { value: false }),
+                _ => Err(NotExpressible::Unbound(binding)),
+            },
             PredicateRole::Filter => Err(NotExpressible::Binding(binding)),
         },
     }
@@ -855,6 +866,42 @@ mod row_free_call_tests {
     fn a_call_holding_an_int_with_no_literal_is_not_read_as_a_literal_list() {
         let compiled = member_of(vec![Value::string("str/concat"), Value::Int(BEYOND_EXACT)]);
         assert!(matches!(compiled, Err(NotExpressible::Fault(_))), "{compiled:?}");
+    }
+
+    fn value(json: serde_json::Value) -> Value {
+        orbital_core_base::json_value::from_json_value(&json).expect("value")
+    }
+
+    #[test]
+    fn a_policy_binding_that_names_nothing_fails_the_read_and_leaves_no_row() {
+        let policy = value(serde_json::json!(["not", ["=", "@entity.owner", "@payload.who"]]));
+        let ctx = BindingContext::new();
+        let compiled = compile_predicate(&policy, &ctx, PredicateRole::Policy, &|_| false);
+        assert_eq!(compiled, Err(NotExpressible::Unbound("@payload.who".to_string())));
+        let mut rows = vec![value(serde_json::json!({ "id": "a", "owner": "u1" }))];
+        let read = crate::entity_access::apply_read_access(&mut rows, Some(&crate::entity_access::Policy::new(policy)), None, &ctx, "Row");
+        assert!(read.is_err() && rows.is_empty(), "{read:?} {rows:?}");
+    }
+
+    #[test]
+    fn control_a_policy_reading_user_for_a_signed_out_viewer_hides_every_row_without_an_error() {
+        let policy = value(serde_json::json!(["=", "@entity.owner", "@user.id"]));
+        let ctx = BindingContext::new();
+        let compiled = compile_predicate(&policy, &ctx, PredicateRole::Policy, &|_| false);
+        assert_eq!(compiled, Ok(RowPredicate::Const { value: false }));
+        let mut rows = vec![value(serde_json::json!({ "id": "a", "owner": "u1" }))];
+        let read = crate::entity_access::apply_read_access(&mut rows, Some(&crate::entity_access::Policy::new(policy)), None, &ctx, "Row");
+        assert!(read.is_ok() && rows.is_empty(), "{read:?} {rows:?}");
+    }
+
+    #[test]
+    fn control_a_policy_missing_only_a_path_under_a_held_root_hides_every_row() {
+        let policy = value(serde_json::json!(["array/includes", ["default", "@entity.access", []], "@user.email"]));
+        let ctx = orbital_core_eval::evaluator::context::BindingContextBuilder::new()
+            .user(value(serde_json::json!({ "id": "u1" })))
+            .build();
+        let compiled = compile_predicate(&policy, &ctx, PredicateRole::Policy, &|_| false);
+        assert_eq!(compiled, Ok(RowPredicate::Const { value: false }));
     }
 
     #[test]

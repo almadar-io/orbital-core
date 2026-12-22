@@ -2752,6 +2752,97 @@ mod access_check_effects {
         assert!(emitted(&answered).iter().all(|(event, _)| *event != "BAD"));
     }
 
+    /// An access check of `Note` by `identity`, whose every policy reads the channels held through `ChannelMember`;
+    /// the host answers that read with `memberships`, `m1` making `u1` a member of `c1`.
+    fn held_probe(action: &str, channel: &str, identity: Json, memberships: Result<(), &str>) -> (EventResponse, Vec<IoRequest>) {
+        let held = json!(["array/includes", "@held.ChannelMember.channel", ["object/get", "@entity", "channel"]]);
+        let effect = json!(["access-check",
+            { "entity": "Note", "action": action, "row": { "channel": channel }, "identity": identity }, routes()]);
+        let mut program = serde_json::to_value(schema(effect)).unwrap();
+        program["orbitals"][0]["entity"] = json!({
+            "name": "Note", "persistence": "runtime", "read_policy": held, "create_policy": held, "update_policy": held, "delete_policy": held,
+            "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" }]
+        });
+        program["orbitals"][0]["traits"][0]["linkedEntity"] = json!("Note");
+        program["orbitals"][0]["auxiliaryEntities"] = json!([
+            { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            { "name": "ChannelMember", "persistence": "persistent", "collection": "channelmembers",
+                "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
+                    { "name": "member", "type": "relation", "relation": { "entity": "Person", "cardinality": "one" } }] }
+        ]);
+        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+        run_on(server, go(None), |request| {
+            let rows = memberships.map(|()| {
+                vec![std::sync::Arc::new(from_json_value::<Value>(&json!({ "id": "m1", "channel": "c1", "member": "u1" })).unwrap())]
+            });
+            match request {
+                IoRequest::ListRows { .. } => IoAnswer::Rows(rows.map_err(str::to_string)),
+                IoRequest::QueryRows { .. } if memberships.is_err() => IoAnswer::Page(Err("the store is down".to_string())),
+                other => panic!("an access check asks only for the memberships, asked {other:?}"),
+            }
+        })
+    }
+
+    fn held_write(action: &str, channel: &str, memberships: Result<(), &str>) -> EventResponse {
+        held_probe(action, channel, json!({ "id": "u1" }), memberships).0
+    }
+
+    #[test]
+    fn a_write_probe_whose_membership_read_fails_fails_the_probe() {
+        for action in ["create", "update", "delete"] {
+            let failed = held_write(action, "c1", Err("the store is down"));
+            let error = payload_of(&failed, "BAD");
+            assert!(
+                error["error"].as_str().is_some_and(|e| e.contains("the membership read failed") && e.contains("the store is down")),
+                "{action}: {error}"
+            );
+            assert!(emitted(&failed).iter().all(|(event, _)| *event != "OK"), "{action}");
+        }
+    }
+
+    #[test]
+    fn control_a_write_probe_the_memberships_judge_answers_the_verdict() {
+        for action in ["create", "update", "delete"] {
+            for (channel, allowed) in [("c1", true), ("c2", false)] {
+                let answered = held_write(action, channel, Ok(()));
+                assert_eq!(payload_of(&answered, "OK"), json!({ "allowed": allowed }), "{action} {channel}");
+                assert!(emitted(&answered).iter().all(|(event, _)| *event != "BAD"), "{action} {channel}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_read_probe_the_memberships_judge_answers_the_verdict() {
+        for (channel, identity, allowed) in [("c1", "u1", true), ("c2", "u1", false)] {
+            let (answered, seen) = held_probe("read", channel, json!({ "id": identity }), Ok(()));
+            assert!(!seen.is_empty(), "{channel}: the host is asked for the memberships");
+            assert_eq!(payload_of(&answered, "OK"), json!({ "allowed": allowed }), "{channel}");
+            assert!(emitted(&answered).iter().all(|(event, _)| *event != "BAD"), "{channel}");
+        }
+    }
+
+    #[test]
+    fn a_signed_out_probe_of_a_held_policy_is_judged_denied_without_a_membership_read() {
+        for action in ["read", "create", "update", "delete"] {
+            let (answered, seen) = held_probe(action, "c1", Json::Null, Ok(()));
+            assert!(seen.is_empty(), "{action}: nobody holds no membership, asked {seen:?}");
+            assert_eq!(payload_of(&answered, "OK"), json!({ "allowed": false }), "{action}");
+            assert!(emitted(&answered).iter().all(|(event, _)| *event != "BAD"), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_write_probe_of_a_row_the_policy_cannot_judge_fails_and_answers_no_verdict() {
+        let mut program = serde_json::to_value(policed_program(check("Note", "create", "odd", json!({ "id": "u1" })))).unwrap();
+        program["orbitals"][0]["entity"]["create_policy"] =
+            json!(["if", ["=", ["object/get", "@entity", "ownerId"], "odd"], ["object/get", "@entity", "ownerId"], false]);
+        let server = EmbeddedServer::with_load_check(from_json_value(&program).unwrap(), orbital_core_runtime::config::LoadCheck::Report).unwrap();
+        let failed = run_on(server, go(None), |request| panic!("an access check asks the host nothing, asked {request:?}")).0;
+        let error = payload_of(&failed, "BAD");
+        assert!(error["error"].as_str().is_some_and(|e| e.contains("could not be evaluated")), "{error}");
+        assert!(emitted(&failed).iter().all(|(event, _)| *event != "OK"));
+    }
+
     #[test]
     fn an_entity_with_no_policy_allows_every_viewer() {
         let (open, _) = verdict(check("Open", "create", "u9", Json::Null), None);

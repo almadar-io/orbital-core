@@ -1,7 +1,7 @@
 //! Effects the host answers: access checks, random bytes, http, redis, os, beacons, on-device models, tabs and page facts.
 
 use super::*;
-use crate::entity_access::{plan_write, read_gate, Existing, ReadScope, ReadSite, WriteActor, WriteMode, WritePlan};
+use crate::entity_access::{plan_write, read_gate, Denied, Existing, ReadScope, ReadSite, WriteActor, WriteMode, WritePlan};
 
 impl RuntimeKernel {
     /// The rows a host seeds into `entity_type`, made as a persist create makes them (EXEC-DATA-1): intrinsic fields
@@ -24,7 +24,8 @@ impl RuntimeKernel {
     }
 
     /// `access-check`: the registered access policy's verdict on `row` for `identity`, through the one plan fetch and
-    /// persist enforce (`entity_access::plan_write`, `read_gate`); no host ask.
+    /// persist enforce (`entity_access::plan_write`, `read_gate`). A policy naming
+    /// `@held` reads the memberships as the step `step` belongs to.
     pub(super) fn run_access_check(&self, effect: &Effect, step: &BindingContext) -> EffectResult {
         let Effect::AccessCheck { request, .. } = effect else {
             return EffectResult::failed(
@@ -101,7 +102,7 @@ impl RuntimeKernel {
                     ReadScope::Unscoped => true,
                     ReadScope::Scoped(policy) => {
                         let mut rows = vec![row];
-                        let viewer_ctx = match self.held_read_ctx(&[policy.value()], &viewer_ctx) {
+                        let viewer_ctx = match self.step_held_read_ctx(step, &[policy.value()], &viewer_ctx) {
                             Ok(bound) => bound,
                             Err(fault) => return fail(fault.to_string()),
                         };
@@ -127,9 +128,18 @@ impl RuntimeKernel {
                     PersistOperation::Update => (Value::object(ValueMap::default()), Existing::Check(&row)),
                     _ => (Value::Null, Existing::Check(&row)),
                 };
-                let viewer_ctx = self.held_ctx(&crate::entity_access::directives_of(&policies, write), &viewer_ctx);
+                let viewer_ctx = match self.step_held_read_ctx(step, &crate::entity_access::directives_of(&policies, write), &viewer_ctx) {
+                    Ok(bound) => bound,
+                    Err(fault) => return fail(fault.to_string()),
+                };
                 let asked = WritePlan { policies: Some(&policies), entity, op: write, data: &data, existing, actor, mode: WriteMode::Ask };
-                plan_write(asked, &viewer_ctx).is_ok()
+                match plan_write(asked, &viewer_ctx) {
+                    Ok(_) => true,
+                    Err(Denied::Access(_)) => false,
+                    Err(unanswered @ (Denied::Unjudged(_) | Denied::Missing(_) | Denied::Derived(_))) => {
+                        return fail(unanswered.into_message())
+                    }
+                }
             }
         };
         EffectResult::executed_with_value(

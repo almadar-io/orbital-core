@@ -168,9 +168,13 @@ pub(crate) trait Poke {
     fn poke(&self);
 }
 
+static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Where one call's answer lands, whatever the call is: a unit another owner steps, a store driver's work, a guest's
 /// emit. A caller parked on it is woken by its wake (P5-4); more than one caller may wait on one slot.
 pub(crate) struct CallSlot<T> {
+    /// Tells this call from every other of the process: what a wait on it names (EXEC-CONC-14).
+    serial: u64,
     state: Mutex<State<T>>,
     ready: Bell,
     /// What the call is, for the tables that list parked calls.
@@ -188,7 +192,8 @@ impl<T> Default for CallSlot<T> {
 
 impl<T> CallSlot<T> {
     pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
-        CallSlot { state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None }
+        let serial = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CallSlot { serial, state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None }
     }
 
     /// This slot as the call a host answers the callee's asks of under `token`.
@@ -199,6 +204,10 @@ impl<T> CallSlot<T> {
 
     pub(crate) fn token(&self) -> Option<u64> {
         self.token
+    }
+
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
     }
 
     pub(crate) fn what(&self) -> &str {

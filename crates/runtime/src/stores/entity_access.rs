@@ -363,13 +363,14 @@ impl EntityAccessPolicies {
         }
     }
 
-    /// Whether **this entity's author** declared any of the four directives.
+    /// Whether **this entity's author** declared any of the four directives (`@read server` included).
     /// An entity that declared none is a candidate to inherit its collection's
     /// policy (`R-SHADOW-ENTITY-SHARES-COLLECTION-DIRECTIVES-DONT-APPLY`); one
     /// that declared even a single directive keeps exactly what it declared.
     pub fn is_declared(&self) -> bool {
         !self.inherited
             && (self.read.is_some()
+                || self.read_server.is_some()
                 || self.create.is_some()
                 || self.create_server.is_some()
                 || self.update.is_some()
@@ -529,8 +530,11 @@ fn row_check<'a>(
     ctx: &BindingContext,
 ) -> Result<RowCheck<'a>, String> {
     if matches!(value, Value::Array(_) | Value::Bool(_)) {
-        if let Ok(predicate) = crate::row_query::compile_predicate(value, ctx, role, &|field| field == "id") {
-            return Ok(RowCheck::Compiled(predicate));
+        use crate::row_query::NotExpressible;
+        match crate::row_query::compile_predicate(value, ctx, role, &|field| field == "id") {
+            Ok(predicate) => return Ok(RowCheck::Compiled(predicate)),
+            Err(why @ (NotExpressible::Unbound(_) | NotExpressible::Fault(_))) => return Err(why.to_string()),
+            Err(NotExpressible::Operator(_) | NotExpressible::Shape(_) | NotExpressible::Binding(_) | NotExpressible::NullSemantics(_)) => {}
         }
     }
     match declared {
@@ -567,7 +571,7 @@ pub fn apply_read_access(
         Ok(checks) => checks,
         Err(err) => {
             rows.clear();
-            return Err(ReadFault { entity: entity_type.to_string(), message: format!("the read predicate has no expression form: {err}") });
+            return Err(ReadFault { entity: entity_type.to_string(), message: format!("the read predicate could not be judged: {err}") });
         }
     };
     if checks.iter().all(|check| matches!(check, RowCheck::Compiled(_))) {
@@ -671,29 +675,29 @@ impl std::fmt::Display for AccessDenied {
 /// `Read` is not a valid argument here — reads go through [`apply_read_access`].
 ///
 /// Returns `Ok(())` when no policy is declared (today's behavior, unchanged)
-/// or the policy evaluates truthy; `Err` denies the mutation, including when
-/// the predicate fails to evaluate (fail-closed, same rule as reads).
+/// or the policy evaluates truthy; `Err` denies the mutation: [`Denied::Access`] when the policy said no,
+/// [`Denied::Unjudged`] when it could not be evaluated (fail-closed, same rule as reads).
 pub fn check_mutation_access(
     operation: PersistOperation,
     row: &Value,
     policy: Option<&Policy>,
     ctx: &BindingContext,
     entity_type: &str,
-) -> Result<(), AccessDenied> {
+) -> Result<(), Denied> {
     let Some(policy) = policy else {
         return Ok(());
     };
     let predicate = policy
         .expression()
-        .map_err(|err| AccessDenied(format!("{entity_type}: the access policy has no expression form: {err}")))?;
+        .map_err(|err| Denied::Unjudged(AccessDenied(format!("{entity_type}: the access policy has no expression form: {err}"))))?;
     let mut row_ctx = ctx.clone();
     row_ctx.set_entity(row.clone());
     let evaluator = Evaluator::new();
     match evaluator.evaluate(predicate, &row_ctx).and_then(|v| Ok(v.boolean()?)) {
         Ok(true) => Ok(()),
-        Ok(false) => Err(AccessDenied(format!(
+        Ok(false) => Err(Denied::Access(AccessDenied(format!(
             "@{operation:?} denied: the declared access policy for `{entity_type}` rejected this row"
-        ))),
+        )))),
         Err(err) => {
             tracing::warn!(
                 entity_type,
@@ -701,9 +705,9 @@ pub fn check_mutation_access(
                 error = %err,
                 "mutation access predicate failed to evaluate; mutation denied"
             );
-            Err(AccessDenied(format!(
+            Err(Denied::Unjudged(AccessDenied(format!(
                 "@{operation:?} denied: the declared access policy for `{entity_type}` could not be evaluated ({err})"
-            )))
+            ))))
         }
     }
 }
@@ -777,7 +781,7 @@ pub fn check_field_updates(
     program_step: bool,
     ctx: &BindingContext,
     entity_type: &str,
-) -> Result<(), AccessDenied> {
+) -> Result<(), Denied> {
     for (field, rule) in rules {
         if !changed.contains(field) {
             continue;
@@ -785,9 +789,9 @@ pub fn check_field_updates(
         match rule {
             FieldUpdate::Server(reason) => {
                 if !program_step {
-                    return Err(AccessDenied(format!(
+                    return Err(Denied::Access(AccessDenied(format!(
                         "@Update denied: `{entity_type}.{field}` is written only by a program-session step ({reason})"
-                    )));
+                    ))));
                 }
             }
             FieldUpdate::Policy(predicate) => {
@@ -796,15 +800,15 @@ pub fn check_field_updates(
                 match Evaluator::new().evaluate(predicate, &row_ctx).and_then(|v| Ok(v.boolean()?)) {
                     Ok(true) => {}
                     Ok(false) => {
-                        return Err(AccessDenied(format!(
+                        return Err(Denied::Access(AccessDenied(format!(
                             "@Update denied: the declared `@update` of `{entity_type}.{field}` rejected this write"
-                        )))
+                        ))))
                     }
                     Err(err) => {
                         tracing::warn!(entity_type, field = %field, error = %err, "field update predicate failed to evaluate; write denied");
-                        return Err(AccessDenied(format!(
+                        return Err(Denied::Unjudged(AccessDenied(format!(
                             "@Update denied: the declared `@update` of `{entity_type}.{field}` could not be evaluated ({err})"
-                        )));
+                        ))));
                     }
                 }
             }
@@ -991,10 +995,13 @@ pub enum Existing<'a> {
     Check(&'a Value),
 }
 
-/// Why a write has no plan: an access rule refused it, a required column is missing, or a `@derived` field failed.
+/// Why a write has no plan: an access rule refused it or could not be evaluated, a required column is missing, or a
+/// `@derived` field failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Denied {
     Access(AccessDenied),
+    /// The rule could not be evaluated: nobody was judged. The write is refused all the same.
+    Unjudged(AccessDenied),
     Missing(String),
     Derived(String),
 }
@@ -1002,7 +1009,7 @@ pub enum Denied {
 impl Denied {
     pub fn into_message(self) -> String {
         match self {
-            Self::Access(denied) => denied.into_message(),
+            Self::Access(denied) | Self::Unjudged(denied) => denied.into_message(),
             Self::Missing(message) | Self::Derived(message) => message,
         }
     }
@@ -1043,7 +1050,7 @@ pub fn check_update_write(
     mode: WriteMode,
     ctx: &BindingContext,
     entity: &str,
-) -> Result<(), AccessDenied> {
+) -> Result<(), Denied> {
     // A `@derived` value is the kernel's recomputation of the other fields, never a change the step made.
     let changed: Vec<String> = changed_fields(existing, patch)
         .into_iter()
@@ -1174,18 +1181,18 @@ pub fn plan_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Planned,
             match create_rule(create_server, policy.is_some(), actor.program_step, entity).map_err(Denied::Access)? {
                 CreateRule::Allowed => {}
                 CreateRule::CheckPredicate => {
-                    check_mutation_access(PersistOperation::Create, &data, policy, &write_context(op, ctx), entity).map_err(Denied::Access)?;
+                    check_mutation_access(PersistOperation::Create, &data, policy, &write_context(op, ctx), entity)?;
                 }
             }
         }
         PersistOperation::Update => {
             if let Existing::Check(row) = existing {
-                check_update_write(policies, row, &data, actor.program_step, mode, ctx, entity).map_err(Denied::Access)?;
+                check_update_write(policies, row, &data, actor.program_step, mode, ctx, entity)?;
             }
         }
         PersistOperation::Delete => {
             if let (Existing::Check(row), Some(policy)) = (existing, policies.delete.as_ref()) {
-                check_mutation_access(PersistOperation::Delete, row, Some(policy), &write_context(op, ctx), entity).map_err(Denied::Access)?;
+                check_mutation_access(PersistOperation::Delete, row, Some(policy), &write_context(op, ctx), entity)?;
             }
         }
         PersistOperation::Read => {}
@@ -1193,8 +1200,8 @@ pub fn plan_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Planned,
     Ok(Planned { data, derived_row })
 }
 
-/// Where a read runs: the program-session step (EXEC-FIELD-3: not scoped by `@read`) and the client-run step (refused
-/// an `@read server` entity). A viewer resolving rows asks as `VIEWER`: neither.
+/// Where a read runs: the program-session step (EXEC-FIELD-3: not scoped by `@read`), and `client_step`: its rows reach
+/// a client (a client-run step, or a read on behalf of a viewer), which an `@read server` entity refuses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadSite {
     pub program_step: bool,
@@ -1202,7 +1209,7 @@ pub struct ReadSite {
 }
 
 impl ReadSite {
-    pub const VIEWER: Self = Self { program_step: false, client_step: false };
+    pub const VIEWER: Self = Self { program_step: false, client_step: true };
 
     /// The site of the step `ctx` belongs to.
     pub fn of(ctx: &BindingContext) -> Self {
@@ -1222,7 +1229,7 @@ pub enum ReadScope {
     Refused(String),
 }
 
-/// The one gate of a read: `@read server` refuses a client-run step; a program-session step is not scoped by `@read`
+/// The one gate of a read: `@read server` refuses a read whose rows reach a client; a program-session step is not scoped by `@read`
 /// (EXEC-FIELD-3); every other read is scoped by the entity's `@read`. Every door that returns rows asks here.
 pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: ReadSite) -> ReadScope {
     let Some(policies) = policies else {
@@ -1230,7 +1237,7 @@ pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: Re
     };
     if site.client_step && policies.read_server.is_some() {
         return ReadScope::Refused(format!(
-            "{entity} declares `@read server`, so only a server trait reads it; this step runs in the client"
+            "{entity} declares `@read server`, so only a server trait reads it; these rows would reach a client"
         ));
     }
     if !site.program_step && policies.waives(PersistOperation::Read) {
@@ -1875,8 +1882,15 @@ mod tests {
             "Ticket",
         )
         .unwrap_err();
-        assert!(err.to_string().contains("rejected this row"));
-        assert_eq!(err, AccessDenied(err.to_string()));
+        assert!(matches!(&err, Denied::Access(denied) if denied.0.contains("rejected this row")), "{err:?}");
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_evaluated_is_unjudged_and_still_refuses() {
+        let ctx = BindingContextBuilder::new().user(viewer("member-1")).build();
+        let not_boolean = Policy::new(Value::array(vec![Value::string("+"), Value::Int(1), Value::Int(1)]));
+        let err = check_mutation_access(PersistOperation::Delete, &row("r1", "member-1"), Some(&not_boolean), &ctx, "Ticket").unwrap_err();
+        assert!(matches!(&err, Denied::Unjudged(denied) if denied.0.contains("could not be evaluated")), "{err:?}");
     }
 
     fn undeclared() -> EntityAccessPolicies {
@@ -1906,6 +1920,17 @@ mod tests {
     #[test]
     fn a_viewers_read_of_a_persistent_entity_that_states_nothing_for_it_is_refused() {
         assert!(matches!(read_gate(Some(&undeclared()), "Note", ReadSite::VIEWER), ReadScope::Refused(_)));
+    }
+
+    #[test]
+    fn a_read_server_entity_refuses_a_viewer_and_admits_a_server_traits_step() {
+        let server_only = EntityAccessPolicies { read_server: Some("looked up by the server".to_string()), ..undeclared() };
+        for site in [ReadSite::VIEWER, ReadSite { program_step: false, client_step: true }] {
+            assert!(matches!(read_gate(Some(&server_only), "Note", site), ReadScope::Refused(_)), "{site:?}");
+        }
+        for program_step in [false, true] {
+            assert_eq!(read_gate(Some(&server_only), "Note", ReadSite { program_step, client_step: false }), ReadScope::Unscoped);
+        }
     }
 
     #[test]

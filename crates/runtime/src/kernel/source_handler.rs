@@ -41,10 +41,7 @@ impl EntitySourceHandler {
 
     /// This handler asking the host for the step `step` names; `None` when `step` is not a step of this kernel.
     pub(super) fn stepped(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<Self>> {
-        let io = Arc::new(match IoPort::run_ledger_of(step) {
-            Some(run) => self.io.view_in(None, run),
-            None => self.io.view(Some(IoPort::step_of(step)?)),
-        });
+        let io = Arc::new(self.io.view_for(step)?);
         Some(Arc::new(Self { source: io.clone(), io, ..self.clone() }))
     }
 
@@ -552,6 +549,7 @@ impl FetchHandler for EntitySourceHandler {
         let query = Self::compile_fetch(policy.as_ref(), asked, ctx, &required)
         .map_err(|why| match why {
             NotExpressible::Fault(message) => FetchError::Unevaluated(message),
+            why @ NotExpressible::Unbound(_) => FetchError::Unevaluated(why.to_string()),
             why => FetchError::Failed(format!(
                 "{entity_type}: `deliver: ids` needs a fetch expressible as a row query ({why})"
             )),

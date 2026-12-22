@@ -1282,4 +1282,33 @@ mod tests {
         assert_eq!(no_viewer, json!([]), "control: an anonymous read owns no row");
         assert_eq!(null_viewer, no_viewer);
     }
+
+    #[test]
+    fn read_rows_of_a_read_server_entity_is_refused_to_every_viewer() {
+        let k = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig::default(),
+        );
+        let entity = |name: &str, access: serde_json::Value| {
+            let mut entity = json!({ "name": name, "persistence": "persistent", "collection": name, "fields": [{ "name": "id", "type": "string" }] });
+            entity.as_object_mut().expect("an entity").extend(access.as_object().expect("directives").clone());
+            json!({ "name": format!("{name}s"), "entity": entity, "traits": [], "pages": [] })
+        };
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [
+                entity("Secret", json!({ "access_waivers": { "read_server": "looked up by the server" } })),
+                entity("Open", json!({ "read_policy": true })),
+            ]
+        }))
+        .unwrap();
+        k.register_schema(schema).unwrap();
+        let rows: [orbital_core_base::value::Value; 1] = [from_json_value(&json!({ "id": "n1" })).expect("a row")];
+        for viewer in [None, Some(json!({ "id": "u1" }))] {
+            let refused = k.read_rows_as("Secret", &rows, viewer.as_ref(), None, None).unwrap_err();
+            assert!(refused.contains("declares `@read server`"), "{refused}");
+            assert_eq!(k.read_rows_as("Open", &rows, viewer.as_ref(), None, None).unwrap(), json!([{ "id": "n1" }]), "control");
+        }
+    }
 }

@@ -173,14 +173,14 @@ pub(crate) struct Held {
 
 impl YieldedTurn {
     /// The rest of the cascade `held` drives, stopped at `continuation`: not yet parked, resumed or answered.
-    fn of(continuation: DispatchContinuation, held: Held) -> Self {
+    fn of(turn: &crate::kernel::Turn<'_>, continuation: DispatchContinuation, held: Held) -> Self {
         let what = held.what();
         let viewer = matches!(held.reply, Some(ReplyTo::Viewer { .. }));
         #[cfg(not(target_arch = "wasm32"))]
         let completion = matches!(held.reply, Some(ReplyTo::Completion(_)));
         #[cfg(target_arch = "wasm32")]
         let completion = false;
-        YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() }
+        YieldedTurn { continuation, held: Some(held), what, viewer, completion, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: turn.origin() }
     }
 }
 
@@ -485,7 +485,7 @@ impl RuntimeKernel {
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
                 let (holds, frame) = (held.holds_its_process() && continuation.holds_process(), held.frame());
-                return here.park_asked(self, message, token, YieldedTurn::of(continuation, held), frame, holds, requests);
+                return here.park_asked(self, message, token, YieldedTurn::of(message, continuation, held), frame, holds, requests);
             }
         };
         self.yield_held(message, held, continuation, parked);
@@ -508,7 +508,7 @@ impl RuntimeKernel {
             }
         }
         let frame = held.frame();
-        let turn = YieldedTurn::of(continuation, held);
+        let turn = YieldedTurn::of(message, continuation, held);
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         if let AnswerOn::IoPool = on {
             let mut turn = turn;
@@ -569,7 +569,7 @@ impl RuntimeKernel {
         if parked {
             Self::link_callees(&held, &continuation);
         }
-        let turn = YieldedTurn::of(continuation, held);
+        let turn = YieldedTurn::of(message, continuation, held);
         match (parked, frame) {
             (true, Some(frame)) => self.park_store_call_turn(message, &frame, turn),
             (true, None) => self.park_turn(message, turn),
@@ -659,7 +659,7 @@ mod tests {
         let runner: Arc<dyn OwnerRunner> = Arc::clone(&hears) as Arc<dyn OwnerRunner>;
         let (reply, waiting) = kernel.owner_pool().viewer_dispatches_reply_to();
         let site = CallSite { orbital: None, trait_name: "Clock".to_string(), follow_on: true, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
-        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: true });
+        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: true, origin: crate::kernel::process::Origin::root() });
         let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "tick".to_string(), waiter: Some(waiter), due_tick: true, _ticket: None }, HeldScope::Runner(Box::new(NoAsks)), None);
         let failed = DispatchError::Kernel(KernelError::ProcessBusy { process: "Clock".to_string() });
         let text = failed.to_string();

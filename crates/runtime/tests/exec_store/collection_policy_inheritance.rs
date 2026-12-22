@@ -129,6 +129,19 @@ fn an_entity_with_its_own_directives_keeps_them() {
     assert_eq!(t["Ticket"].read.as_ref(), Some(&policy("organism-read")));
 }
 
+#[test]
+fn a_read_server_entity_is_declared_and_takes_no_sibling_policy() {
+    let server_only = EntityAccessPolicies { read_server: Some("read by the server".to_string()), ..undeclared(Some("tickets")) };
+    assert!(server_only.is_declared());
+    let mut t = table(&[("Ticket", declared("tickets", "organism-read")), ("ServerTicket", server_only), ("Shadow", undeclared(Some("others")))]);
+    t.insert("Other".to_string(), declared("others", "other-read"));
+    resolve_collection_inheritance(&mut t);
+
+    assert!(t["ServerTicket"].read.is_none());
+    assert!(!t["ServerTicket"].inherited);
+    assert_eq!(t["Shadow"].read.as_ref(), Some(&policy("other-read")), "control: an entity declaring nothing still inherits");
+}
+
 /// Sharing a collection is not by itself a defect, and an unrelated collection
 /// must not pick anything up. `std-retail-pos` shares `sales` with
 /// `std-retail-store.lolo` and still measured a real 3-vs-6 delta.

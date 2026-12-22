@@ -3441,6 +3441,31 @@ fn pushed_to_a_peer(access: serde_json::Value) -> Vec<String> {
     reached
 }
 
+fn pushed_from(emitter: Option<&str>) -> (bool, bool) {
+    let kernel = guarded_kernel(serde_json::json!({ "read_policy": true }), Arc::new(InMemoryEntityCache::new()));
+    let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
+    let mut anonymous = kernel.open_anonymous_live_stream();
+    let mut item = note_item(note_of("plain"), None);
+    item.source.r#trait = emitter.map(str::to_string);
+    assert_eq!(kernel.live_publish(&item), ["tab-a"], "the host is told to read the stream");
+    (stream.next(&kernel).is_err(), anonymous.next(&kernel).is_err())
+}
+
+#[test]
+fn a_live_item_of_an_unknown_trait_is_a_reported_fault_not_a_delivery() {
+    assert_eq!(pushed_from(Some("Ghost")), (true, true));
+}
+
+#[test]
+fn a_live_item_that_names_no_trait_is_a_reported_fault_not_a_delivery() {
+    assert_eq!(pushed_from(None), (true, true));
+}
+
+#[test]
+fn control_a_live_item_of_a_resolved_trait_is_delivered() {
+    assert_eq!(pushed_from(Some("Writer")), (false, false));
+}
+
 #[test]
 fn a_live_push_of_a_read_none_entity_reaches_no_peer() {
     assert!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read": "only the program reads it" } })).is_empty());

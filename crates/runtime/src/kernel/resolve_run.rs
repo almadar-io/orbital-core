@@ -190,7 +190,7 @@ impl crate::kernel::Turn<'_> {
             c.store = match self.store_driver_run(&ask) {
                 Ok(driver) => {
                     let call = self.kernel().store_calls.own(&ask);
-                    Some(Box::new(self.kernel().store_leg(ask, driver, None, call, self.envelope())))
+                    Some(Box::new(self.kernel().store_leg(ask, driver, None, call, self.envelope(), self.origin())))
                 }
                 Err(message) => {
                     let answer = RuntimeKernel::store_failed(&ask, message);

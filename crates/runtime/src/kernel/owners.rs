@@ -7,7 +7,7 @@
 use super::*;
 use super::scheduler::{Runnable, TurnEnd};
 use crate::resumable::AskRun;
-use super::process::ProcessId;
+use super::process::{Origin, ProcessId, Work};
 
 mod proc_submit;
 mod sched_submit;
@@ -185,6 +185,8 @@ pub(crate) struct DueWaiter {
     pub(crate) for_ask: Option<super::process_drive::AskId>,
     /// The waiter only answers the tick: the runner still reports what it did.
     pub(crate) report: bool,
+    /// The works of the turn that waits on this tick.
+    pub(crate) origin: Origin,
 }
 
 /// What one owner sends another (EXEC-CONC-11): deliveries along crossing edges, in the order the sender made them,
@@ -219,7 +221,7 @@ pub(crate) enum OwnerMessage {
     /// A host's raw run (a start, or the resume of a run parked without holding its process) waiting for its process to
     /// be free (EXEC-CONC-2): it runs as the process's message, and a run it starts takes its process's hold as a host's
     /// raw start does (P-058 W19b-3, one queue).
-    HostRun { work: HostWork, context: Arc<super::viewer_dispatch::RunContext>, kind: MessageKind },
+    HostRun { work: HostWork, context: Arc<super::viewer_dispatch::RunContext>, kind: MessageKind, origin: Origin },
     /// The continuation of a viewer's dispatch that has run and landed, run with its answer as its process's message.
     Answer { answer: Box<super::viewer_dispatch::AnswerContinuation>, context: Arc<super::viewer_dispatch::RunContext> },
     /// The end of one process by `proc/submit` `drop`: its last message.
@@ -346,18 +348,8 @@ pub struct YieldedTurn {
     pub(crate) asked: Option<Asked>,
     /// When it was parked on its call, by the kernel's monotonic clock; 0 when it never was.
     pub(crate) parked_ns: u64,
-    /// The wait-cycle tags of the mailbox turn that parked or yielded it, which its rest's turn takes again
-    /// (EXEC-CONC-14).
-    pub(crate) origin: TurnOrigin,
-}
-
-/// What a mailbox turn's message is part of, as the wait-cycle check reads it.
-#[derive(Clone, Default)]
-pub(crate) struct TurnOrigin {
-    /// The store call it serves.
-    pub(crate) serves: Option<String>,
-    /// The tick firing it is a chain of.
-    pub(crate) firing: Option<(String, String)>,
+    /// The works of the turn that parked or yielded it, which its rest's turn takes again (EXEC-CONC-14).
+    pub(crate) origin: Origin,
 }
 
 /// The later work of a parked turn: the answers so far, how many are still out (the starter counts as one until
@@ -1045,6 +1037,31 @@ impl OwnerMessage {
         }
     }
 
+    /// The works this message is part of (EXEC-CONC-14). A frame's completion gets its works from the store call.
+    fn origin(&self) -> Origin {
+        match self {
+            OwnerMessage::Call(_, call) => call.from.clone(),
+            OwnerMessage::Dispatch(message) => message.dispatch.origin.clone(),
+            OwnerMessage::Continue(turn, _) => turn.origin.clone(),
+            OwnerMessage::DueTick { trait_name, tick, waiter, .. } => waiter.as_ref().map_or_else(Origin::root, |waiter| waiter.origin.clone()).also(Work::Tick(trait_name.clone(), tick.clone())),
+            OwnerMessage::Tick { trait_name, tick, due: true, .. } => Origin::root().also(Work::Tick(trait_name.clone(), tick.clone())),
+            OwnerMessage::Pass(pass) => pass.origin.clone(),
+            OwnerMessage::Answer { answer, .. } => answer.origin.clone(),
+            OwnerMessage::HostRun { origin, .. } => origin.clone(),
+            OwnerMessage::Tick { due: false, .. } | OwnerMessage::Completion(_) | OwnerMessage::Deliver(_) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. } => Origin::root(),
+        }
+    }
+
+    /// Whether a wait cycle can refuse this message: the others are waited on by nobody, or are their process's own.
+    fn refusable(&self) -> bool {
+        match self {
+            OwnerMessage::Dispatch(_) | OwnerMessage::Call(..) | OwnerMessage::Pass(_) | OwnerMessage::Completion(_) | OwnerMessage::Answer { .. } | OwnerMessage::HostRun { .. } => true,
+            OwnerMessage::DueTick { waiter, .. } => waiter.is_some(),
+            OwnerMessage::Tick { due, .. } => *due,
+            OwnerMessage::Deliver(_) | OwnerMessage::Continue(..) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. } => false,
+        }
+    }
+
     /// The session whose state this message steps (EXEC-DIST-9): a message of an ended session is dropped unrun; a host
     /// waiting on a viewer's dispatch hears `SESSION_ENDED` (EXEC-DIST-19), any other waiter `Down::Ended`. A host's answer's route runs whole whatever became of its session, so
     /// a completion and its rest name none. A viewer's dispatch still queued when its session's end is asked is dropped
@@ -1187,19 +1204,13 @@ impl Drop for OpenCount {
 pub(crate) struct OwnerCall {
     _open: OpenCount,
     callee: super::call::Callee<Called>,
-    from: CallFrom,
-}
-
-/// Who sent an owner call: the program's process or not, and the sending turn's tick firing and store call.
-#[derive(Default)]
-struct CallFrom {
-    program: bool,
-    firing: Option<(String, String)>,
-    serves: Option<String>,
+    /// The works of the turn that sent it, and the call itself.
+    from: Origin,
 }
 
 impl OwnerCall {
-    fn new(slot: Arc<CalledSlot>, pool: &Arc<OwnerPool>, from: CallFrom) -> Self {
+    fn new(slot: Arc<CalledSlot>, pool: &Arc<OwnerPool>, turn: &crate::kernel::Turn<'_>) -> Self {
+        let from = turn.origin().also(Work::Call(slot.serial()));
         let callee = super::call::Callee::new(
             slot,
             "the owner ended before it stepped the unit it was called for",
@@ -1311,29 +1322,14 @@ pub(crate) struct MailboxTurn {
     pub(crate) process: ProcessId,
     /// The message's [`OwnerMessage::for_ask`]: what it parks or yields carries it on.
     for_ask: Option<super::process_drive::AskId>,
-    /// The tick firing this message is a chain of, its own or that of the turn waiting on it.
-    firing: Option<(String, String)>,
-    /// The store call this message serves.
-    serves: Option<String>,
+    /// The works this message is part of, read only through [`crate::kernel::Turn::origin`].
+    origin: Origin,
     crashed: std::sync::atomic::AtomicU64,
 }
 
 impl MailboxTurn {
-    /// The store ask whose frame this message is of, when it is one's.
-    pub(crate) fn store_frame(&self) -> Option<String> {
-        match &self.process {
-            ProcessId::StoreCall(frame) => Some(frame.to_string()),
-            _ => None,
-        }
-    }
-
-    /// The store call this message's work serves: its own frame's, else the one it is tagged with.
-    pub(crate) fn served_call(&self) -> Option<String> {
-        self.store_frame().or_else(|| self.serves.clone())
-    }
-
     pub(crate) fn new(pool: u64, to: Option<usize>, kind: MessageKind, process: ProcessId) -> Arc<Self> {
-        Arc::new(MailboxTurn { pool, to, kind, process, for_ask: None, firing: None, serves: None, crashed: std::sync::atomic::AtomicU64::new(0) })
+        Arc::new(MailboxTurn { pool, to, kind, process, for_ask: None, origin: Origin::root(), crashed: std::sync::atomic::AtomicU64::new(0) })
     }
 
     pub(crate) fn note_crash(&self, dispatch: u64) {
@@ -1342,11 +1338,6 @@ impl MailboxTurn {
 
     pub(crate) fn take_crash(&self) -> Option<u64> {
         self.crashed.swap(0, std::sync::atomic::Ordering::Relaxed).checked_sub(1)
-    }
-
-    /// Whether the message is store ask `frame`'s.
-    pub(crate) fn runs_store_call(&self, frame: &str) -> bool {
-        matches!(&self.process, ProcessId::StoreCall(own) if **own == *frame)
     }
 }
 
@@ -1442,7 +1433,7 @@ struct Proc {
     /// The instances parked called units hold (P-058 L2): no call to one runs until its unit's rest has run.
     instances: Vec<HeldInstance>,
     /// What each parked turn, host wait or asking turn holding this process waits on, by the wait's number.
-    waits: Vec<(u64, Vec<WaitOn>)>,
+    waits: Vec<(u64, Vec<Work>)>,
     /// When its queue last went from empty to holding mail, for waking mailboxes in arrival order.
     seq: u64,
     /// The host answers now given to an ask of this process's message synchronously: a host that waits on this process from
@@ -1533,30 +1524,13 @@ impl Proc {
         }
     }
 
-    /// Whether `sent` serves a store call that a turn holding this process waits on, or is sent for the tick firing
-    /// (`origin`) this asking process waits for, and this process does not admit it: it would wait on that turn and that
-    /// turn on it (EXEC-CONC-14).
-    fn closes_wait_cycle(&self, sent: &super::viewer_dispatch::ViewerMessage, origin: Option<&(String, String)>) -> bool {
-        !sent.dispatch.for_ask.is_some_and(|ask| self.answering.contains(&ask))
-            && self.waits.iter().flat_map(|(_, on)| on).any(|on| match on {
-                WaitOn::Frame(frame) => self.occupied() && sent.dispatch.serves.as_ref() == Some(frame),
-                WaitOn::Tick(tick) => self.asking > 0 && origin == Some(tick),
-                WaitOn::Program => false,
-            })
-    }
-
-    /// Whether a call from `from` would wait on this asking process while it waits on the caller (EXEC-CONC-14).
-    fn closes_call_cycle(&self, from: &CallFrom) -> bool {
-        self.asking > 0
-            && self.waits.iter().flat_map(|(_, on)| on).any(|on| match on {
-                WaitOn::Tick(tick) => from.firing.as_ref() == Some(tick),
-                WaitOn::Program => from.program,
-                WaitOn::Frame(_) => false,
-            })
+    /// Whether work of `origin` is something this process waits on, or an answer it gives synchronously.
+    fn waits_on(&self, origin: &Origin) -> bool {
+        self.waits.iter().flat_map(|(_, on)| on).any(|work| origin.part_of(work)) || self.answering.iter().any(|ask| origin.part_of(&Work::Ask(*ask)))
     }
 
     fn waits_for_tick(&self, tick: &(String, String)) -> bool {
-        self.waits.iter().flat_map(|(_, on)| on).any(|on| matches!(on, WaitOn::Tick(waited) if waited == tick))
+        self.waits.iter().flat_map(|(_, on)| on).any(|on| matches!(on, Work::Tick(trait_name, name) if *trait_name == tick.0 && *name == tick.1))
     }
 
     /// Whether a turn of this process is parked or asking: the one hold fact, for every kind of process.
@@ -1788,6 +1762,8 @@ pub(crate) struct OwnerPool {
     held_for_opener: std::sync::atomic::AtomicBool,
     /// Records of finished messages, kept for the next ones a turn runs.
     spare_turns: orbital_core_base::sync::Mutex<Vec<Arc<MailboxTurn>>>,
+    /// What every message of the program's process is part of, made once and shared.
+    program_work: Origin,
 }
 
 /// The finished message records a pool keeps: one per place a turn can run at once is enough to allocate none.
@@ -1810,26 +1786,22 @@ struct ParkedTurn {
     /// The hold the park itself took on `who`, given back once the rest is back at the front of its mailbox.
     hold: Option<SessionCallTurn>,
     for_ask: Option<super::process_drive::AskId>,
-    /// The tick firing the turn is a chain of.
-    firing: Option<(String, String)>,
 }
 
-/// What a held or asking process waits on, under one wait's number.
-enum WaitOn {
-    /// A store call's reply: a dispatch serving it is refused.
-    Frame(String),
-    /// A tick firing the process's tick pass waits for: a call or a dispatch sent from that firing is refused.
-    Tick((String, String)),
-    /// The program's process, which runs the waited tick: a call from it is refused.
-    Program,
+/// Why a mailbox turned a message away.
+#[derive(Clone, Copy)]
+enum Turned {
+    Full,
+    /// It is part of the work its receiver waits on (EXEC-CONC-14).
+    Cycle,
 }
 
 /// A turn parked on host asks: where a tick pass one of them asks records its wait.
 struct Asker {
     ask: super::process_drive::AskId,
     process: ProcessId,
-    firing: Option<(String, String)>,
-    serves: Option<String>,
+    /// The works of the parked turn and of its process; the ask itself is added when read ([`OwnerPool::asker_origin`]).
+    origin: Origin,
     wait: Option<(u64, (String, String))>,
 }
 
@@ -1964,7 +1936,16 @@ impl OwnerPool {
         let place_ids = (0..count).map(|_| super::NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).collect();
         let runner: std::sync::Weak<dyn OwnerRunner> = std::sync::Weak::<super::here_runner::HereRunner>::new();
         let id = NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), guest_name: Default::default(), record: Default::default(), calls: Default::default(), calls_open: Default::default(), id, due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), askers: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default(), spare_turns: Default::default() })
+        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), guest_name: Default::default(), record: Default::default(), calls: Default::default(), calls_open: Default::default(), id, due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), askers: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default(), spare_turns: Default::default(), program_work: Origin::root().also(Work::Program) })
+    }
+
+    /// What a message of `process` is part of by being its own.
+    fn process_origin(&self, process: &ProcessId) -> Origin {
+        match process {
+            ProcessId::Program => self.program_work.clone(),
+            ProcessId::StoreCall(frame) => Origin::root().also(Work::Frame(Arc::clone(frame))),
+            ProcessId::Session(_) | ProcessId::Row(..) => Origin::root(),
+        }
     }
 
     /// This pool's identity among the pools of the process.
@@ -1975,7 +1956,7 @@ impl OwnerPool {
     /// The mailbox message `process` runs, of no particular kind.
     #[cfg(test)]
     pub(crate) fn plain_message(&self, process: ProcessId) -> Arc<MailboxTurn> {
-        MailboxTurn::new(self.id, self.place_of(&process), MessageKind::Other, process)
+        self.mailbox_turn_for(self.place_of(&process), MessageKind::Other, process, None)
     }
 
     /// The program kernel this pool serves.
@@ -2099,74 +2080,85 @@ impl OwnerPool {
     }
 
     fn send_dispatch(self: &Arc<Self>, to: &super::viewer_dispatch::Resend, dispatch: super::viewer_dispatch::ViewerDispatch, how: Deposit) -> super::viewer_dispatch::ViewerReply {
+        let mut dispatch = dispatch;
+        if let Some(asker) = dispatch.for_ask.and_then(|ask| self.asker_origin(ask)) {
+            dispatch.origin.join(&asker);
+        }
         let (reply, mut waiting) = self.viewer_dispatches_reply_to();
         waiting.resend = Some(to.clone());
         waiting.for_ask = dispatch.for_ask;
-        let origin = self.firing_of(dispatch.for_ask);
+        waiting.origin = dispatch.origin.clone();
         let message = Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread: to.thread.clone(), viewer: to.viewer.clone(), reply });
         let id = to.to.clone();
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?id, "owner message");
-        // Judged and put under one lock: a park that starts waiting on the same store call sees the message or refuses it here.
-        let deposited = self.procs.with_or_new(&id, |proc| {
-            if proc.closes_wait_cycle(&message, origin.as_ref()) {
-                return Err((message, true));
-            }
-            if matches!(how, Deposit::Bounded) && proc.queue.len() >= MAILBOX_BOUND {
-                return Err((message, false));
-            }
-            Ok(self.put_in(proc, OwnerMessage::Dispatch(message), how))
-        });
-        match deposited {
+        match self.deposit(&id, OwnerMessage::Dispatch(message), how) {
             Ok(true) => self.start(id),
             Ok(false) => {}
-            Err((message, true)) => Self::refuse_wait_cycle(&id, message),
-            Err((message, false)) => self.end_unrun(None, &id, OwnerMessage::Dispatch(message), Unrun::Refused),
+            Err((message, why)) => self.turn_away(&id, message, why),
         }
         waiting
     }
 
+    /// Answer a message `id`'s mailbox turned away. Called off every lock.
+    fn turn_away(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, why: Turned) {
+        match why {
+            Turned::Full => self.end_unrun(None, id, message, Unrun::Refused),
+            Turned::Cycle => self.refuse_all(vec![(id.clone(), message)]),
+        }
+    }
+
     /// A dispatch that could never be answered is refused to its poster (EXEC-CONC-14). Called off every lock.
     fn refuse_wait_cycle(id: &ProcessId, message: Box<super::viewer_dispatch::ViewerMessage>) {
-        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %id.spelled(), frame = ?message.dispatch.serves, "owner:store-wait-cycle-refused");
+        tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %id.spelled(), origin = ?message.dispatch.origin, "owner:store-wait-cycle-refused");
         message.reply.send(Err(crate::kernel::Turn::refused_post().into()));
     }
 
-    /// The keys of the store calls `run` has open with no reply yet: what a wait for it waits on.
-    fn open_frames(run: &crate::resumable::DispatchContinuation) -> Vec<String> {
-        run.open_store_calls().into_iter().filter(|(call, _)| !call.ready()).map(|(call, _)| call.key().to_string()).collect()
+    /// What `run` is parked on: its store calls with no reply yet and the owner calls it waits for.
+    fn waited(run: &crate::resumable::DispatchContinuation) -> Vec<Work> {
+        let mut on: Vec<Work> = run.open_store_calls().into_iter().filter(|(call, _)| !call.ready()).map(|(call, _)| Work::Frame(Arc::from(call.key()))).collect();
+        let children = RuntimeKernel::child_waits(run);
+        let calls: Vec<&Arc<CalledSlot>> = if children.is_empty() {
+            run.parked_on_owner_call().into_iter().collect()
+        } else {
+            children
+                .iter()
+                .filter_map(|wait| match wait {
+                    ChildWait::Owner(slot) => Some(slot),
+                    ChildWait::Store(_) => None,
+                })
+                .collect()
+        };
+        on.extend(calls.into_iter().filter(|slot| !slot.ready()).map(|slot| Work::Call(slot.serial())));
+        on
     }
 
-    /// Record that wait `id` holds `holders` until the store calls `frames` reply, and extend to every tick pass that
-    /// waits on one of them; the refused messages are answered off every lock ([`Self::refuse_all`]).
-    fn record_wait(&self, id: u64, holders: &[ProcessId], frames: &[String], firing: Option<&(String, String)>) -> Vec<(ProcessId, OwnerMessage)> {
+    /// Record that wait `id` holds `holders` until the work `on` answers, and extend to every tick pass that waits on
+    /// the parked turn of `parked` or on a holder; the refused messages are answered off every lock ([`Self::refuse_all`]).
+    fn record_wait(&self, id: u64, holders: &[ProcessId], on: Vec<Work>, parked: &Origin) -> Vec<(ProcessId, OwnerMessage)> {
         let mut refused = Vec::new();
-        if frames.is_empty() {
+        if on.is_empty() {
             return refused;
         }
-        let on = || frames.iter().cloned().map(WaitOn::Frame).collect::<Vec<_>>();
-        let askers = self.askers.lock();
         for process in holders {
-            refused.extend(self.wait_on(process, id, on(), &askers));
+            refused.extend(self.wait_on(process, id, on.clone()));
         }
+        let askers = self.askers.lock();
         for asker in askers.iter() {
             let Some((wait, tick)) = &asker.wait else { continue };
-            let behind = firing == Some(tick)
-                || holders.iter().any(|holder| match holder {
-                    ProcessId::Program => true,
-                    ProcessId::StoreCall(frame) => self.frames_waited_by(&asker.process).iter().any(|waited| **waited == **frame),
-                    _ => false,
-                });
+            let behind = parked.part_of(&Work::Tick(tick.0.clone(), tick.1.clone()))
+                || parked.part_of(&Work::Program)
+                || holders.iter().any(|holder| matches!(holder, ProcessId::Program))
+                || self.works_waited_by(&asker.process).iter().any(|work| parked.part_of(work) || holders.iter().any(|holder| matches!((holder, work), (ProcessId::StoreCall(own), Work::Frame(frame)) if own == frame)));
             if behind {
-                refused.extend(self.wait_on(&asker.process, *wait, on(), &askers));
+                refused.extend(self.wait_on(&asker.process, *wait, on.clone()));
             }
         }
         refused
     }
 
-    /// The tick firing the turn parked on `ask` is a chain of: what is sent for that ask is that firing's too.
-    fn firing_of(&self, ask: Option<super::process_drive::AskId>) -> Option<(String, String)> {
-        let ask = ask?;
-        self.askers.lock().iter().find(|asker| asker.ask == ask).and_then(|asker| asker.firing.clone())
+    /// The works of the turn parked on `ask`, the ask itself included: what is sent for that ask is part of them too.
+    fn asker_origin(&self, ask: super::process_drive::AskId) -> Option<Origin> {
+        self.askers.lock().iter().find(|asker| asker.ask == ask).map(|asker| asker.origin.also(Work::Ask(ask)))
     }
 
     fn forget_wait<'a>(&self, id: u64, holders: impl Iterator<Item = &'a ProcessId>) {
@@ -2175,45 +2167,61 @@ impl OwnerPool {
         }
     }
 
-    fn refuse_all(refused: Vec<(ProcessId, OwnerMessage)>) {
+    fn refuse_all(self: &Arc<Self>, refused: Vec<(ProcessId, OwnerMessage)>) {
+        const WHY: &str = "a message reached a process that waits for work the message is part of (EXEC-CONC-14)";
         for (process, message) in refused {
             match message {
                 OwnerMessage::Dispatch(message) => Self::refuse_wait_cycle(&process, message),
-                OwnerMessage::Call(_, call) => call.refuse(KernelError::SelfWait("a call reached a process that waits for a tick this caller must run or is part of (EXEC-CONC-14)".to_string())),
-                _ => {}
+                OwnerMessage::Call(_, call) => call.refuse(KernelError::SelfWait(format!("a call reached {}, which waits for work the call is part of (EXEC-CONC-14)", process.spelled()))),
+                OwnerMessage::DueTick { trait_name, tick, waiter: Some(waiter), .. } => {
+                    waiter.reply.send(Err(KernelError::SelfWait(WHY.to_string()).into()));
+                    let step = self.due_ticks.book.lock().chain_ended(&(trait_name, tick));
+                    self.firing_moved(step);
+                }
+                OwnerMessage::Tick { trait_name, tick, due: true, .. } => {
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), trait_name = %trait_name, tick = %tick, why = WHY, "owner:tick-part-refused");
+                    self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let step = self.due_ticks.book.lock().chain_ended(&(trait_name, tick));
+                    self.firing_moved(step);
+                }
+                OwnerMessage::Pass(pass) => self.refuse_call_of(pass.call.key(), WHY.to_string()),
+                OwnerMessage::Completion(completion) => self.refuse_call_of(&completion.key, WHY.to_string()),
+                OwnerMessage::Answer { answer, .. } => {
+                    tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WHY, "owner:answer-refused");
+                    drop(answer);
+                }
+                OwnerMessage::HostRun { work, .. } => {
+                    tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), why = WHY, "owner:host-work-refused");
+                    drop(work);
+                }
+                message @ (OwnerMessage::DueTick { waiter: None, .. } | OwnerMessage::Tick { due: false, .. } | OwnerMessage::Deliver(_) | OwnerMessage::Continue(..) | OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. }) => {
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), message = %message.point_in(&process), "owner: a message no wait cycle refuses was refused and dropped");
+                }
             }
         }
     }
 
-    /// A host thread's wait in place for `run`: the processes its host hold and `session` keep wait on its store calls
-    /// until the guard drops, as a parked turn's do.
-    pub(in crate::kernel) fn wait_holding(self: &Arc<Self>, run: &crate::resumable::DispatchContinuation, session: Option<&SessionCallTurn>) -> WaitHolding {
+    /// A host thread's wait in place for `run`, part of `parked`'s works: the processes its host hold and `session` keep
+    /// wait on what it is parked on until the guard drops, as a parked turn's do.
+    pub(in crate::kernel) fn wait_holding(self: &Arc<Self>, run: &crate::resumable::DispatchContinuation, session: Option<&SessionCallTurn>, parked: &Origin) -> WaitHolding {
         let holders: Vec<ProcessId> = run.host_hold.as_deref().into_iter().chain(session).map(|held| held.process.clone()).collect();
         let id = {
             let mut parked = self.parked.lock();
             parked.next += 1;
             parked.next - 1
         };
-        Self::refuse_all(self.record_wait(id, &holders, &Self::open_frames(run), None));
+        self.refuse_all(self.record_wait(id, &holders, Self::waited(run), parked));
         WaitHolding { pool: Arc::clone(self), id, holders }
     }
 
     /// Record that `process` waits `on` under wait `id`, and take out of its mailbox what would wait on it in turn.
-    fn wait_on(&self, process: &ProcessId, id: u64, on: Vec<WaitOn>, askers: &[Asker]) -> Vec<(ProcessId, OwnerMessage)> {
+    fn wait_on(&self, process: &ProcessId, id: u64, on: Vec<Work>) -> Vec<(ProcessId, OwnerMessage)> {
         self.procs.with_or_new(process, |proc| {
             proc.waits.push((id, on));
             let mut refused = Vec::new();
             let mut at = 0;
             while at < proc.queue.len() {
-                let closes = match &proc.queue[at] {
-                    OwnerMessage::Dispatch(sent) => {
-                        let origin = sent.dispatch.for_ask.and_then(|ask| askers.iter().find(|asker| asker.ask == ask)).and_then(|asker| asker.firing.as_ref());
-                        proc.closes_wait_cycle(sent, origin)
-                    }
-                    OwnerMessage::Call(_, call) => proc.closes_call_cycle(&call.from),
-                    _ => false,
-                };
-                if closes {
+                if self.closes_cycle(proc, &proc.queue[at]) {
                     refused.extend(proc.take(at).map(|message| (process.clone(), message)));
                 } else {
                     at += 1;
@@ -2223,42 +2231,50 @@ impl OwnerPool {
         })
     }
 
-    fn frames_waited_by(&self, process: &ProcessId) -> Vec<String> {
-        self.procs
-            .with(process, |proc| {
-                proc.waits
-                    .iter()
-                    .flat_map(|(_, on)| on)
-                    .filter_map(|on| match on {
-                        WaitOn::Frame(frame) => Some(frame.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn works_waited_by(&self, process: &ProcessId) -> Vec<Work> {
+        self.procs.with(process, |proc| proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect()).unwrap_or_default()
     }
 
-    /// Every store call the program's process or a parked chain of `tick`'s firing waits on, directly or through a frame.
-    fn frames_behind(&self, tick: &(String, String)) -> Vec<String> {
-        let mut frames = self.frames_waited_by(&ProcessId::Program);
-        for parked in self.parked.lock().turns.iter().filter(|parked| parked.firing.as_ref() == Some(tick)) {
-            frames.extend(Self::open_frames(&parked.turn.continuation));
+    /// Whether `proc` holds back a queued part of `tick`'s firing.
+    fn holds_part_of(&self, proc: &Proc, tick: &(String, String)) -> bool {
+        proc.queue.iter().any(|message| matches!(message, OwnerMessage::Tick { trait_name, tick: name, due: true, .. } if *trait_name == tick.0 && *name == tick.1) && !self.admits_under_hold(proc, message))
+    }
+
+    /// Everything `tick`'s firing rests on: what the program's process, the parked chains of the firing and the processes
+    /// holding a queued part of it wait on, and what that work waits on in turn.
+    fn behind(&self, tick: &(String, String)) -> Vec<Work> {
+        let tick_work = Work::Tick(tick.0.clone(), tick.1.clone());
+        let mut works = self.works_waited_by(&ProcessId::Program);
+        for parked in self.parked.lock().turns.iter().filter(|parked| parked.turn.origin.part_of(&tick_work)) {
+            works.extend(Self::waited(&parked.turn.continuation));
         }
+        self.procs.each(|_, proc| {
+            if self.holds_part_of(proc, tick) {
+                works.extend(proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()));
+            }
+        });
         let mut at = 0;
-        while at < frames.len() {
-            for frame in self.frames_waited_by(&ProcessId::store_call(&frames[at])) {
-                if !frames.contains(&frame) {
-                    frames.push(frame);
+        while at < works.len() {
+            let work = works[at].clone();
+            let more = match &work {
+                Work::Frame(frame) => self.works_waited_by(&ProcessId::StoreCall(Arc::clone(frame))),
+                Work::Call(_) => self.parked.lock().turns.iter().filter(|parked| parked.turn.origin.part_of(&work)).flat_map(|parked| Self::waited(&parked.turn.continuation)).collect(),
+                Work::Program | Work::Tick(..) | Work::Ask(_) => Vec::new(),
+            };
+            for next in more {
+                if !works.contains(&next) {
+                    works.push(next);
                 }
             }
             at += 1;
         }
-        frames
+        works
     }
 
     fn note_asking(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, process: ProcessId, ask: super::process_drive::AskId) -> AskerEntry {
-        let mailbox = message.own_mailbox();
-        let asker = Asker { ask, process, firing: mailbox.and_then(|mailbox| mailbox.firing.clone()), serves: mailbox.and_then(|mailbox| mailbox.serves.clone()), wait: None };
+        let mut origin = message.origin();
+        origin.join(&self.process_origin(&process));
+        let asker = Asker { ask, process, origin, wait: None };
         self.askers.lock().push(asker);
         AskerEntry { pool: Arc::clone(self), ask }
     }
@@ -2272,8 +2288,9 @@ impl OwnerPool {
             if let Some((id, _)) = asker.wait.take() {
                 self.forget_wait(id, std::iter::once(&asker.process));
             }
-            let frames = self.frames_behind(tick);
-            if asker.firing.as_ref() == Some(tick) || asker.serves.as_ref().is_some_and(|frame| frames.contains(frame)) {
+            let behind = self.behind(tick);
+            let tick_work = Work::Tick(tick.0.clone(), tick.1.clone());
+            if asker.origin.part_of(&tick_work) || behind.iter().any(|work| asker.origin.part_of(work)) {
                 return false;
             }
             let id = {
@@ -2283,15 +2300,15 @@ impl OwnerPool {
             };
             asker.wait = Some((id, tick.clone()));
             let process = asker.process.clone();
-            let mut on = vec![WaitOn::Tick(tick.clone())];
+            let mut on = vec![tick_work];
             if process != ProcessId::Program {
-                on.push(WaitOn::Program);
+                on.push(Work::Program);
             }
-            on.extend(frames.into_iter().map(WaitOn::Frame));
-            let refused = self.wait_on(&process, id, on, &askers);
+            on.extend(behind);
+            let refused = self.wait_on(&process, id, on);
             (process, refused)
         };
-        Self::refuse_all(refused);
+        self.refuse_all(refused);
         self.wake_process(&process);
         true
     }
@@ -2303,7 +2320,8 @@ impl OwnerPool {
             FiringStep::Done => true,
             FiringStep::Next(message) => {
                 let to = self.process_of(None, &message);
-                self.mail_as(to, message, Deposit::PastBound);
+                // A refusal has already been answered ([`Self::turn_away`]).
+                let _ = self.mail_as(to, message, Deposit::PastBound);
                 false
             }
         }
@@ -2318,7 +2336,8 @@ impl OwnerPool {
         if let Some(tick) = &part {
             self.due_ticks.part_sent(tick);
         }
-        if !self.mail(id, message) {
+        // A part refused as a wait cycle has already had its chain ended ([`Self::refuse_all`]).
+        if let Err(Turned::Full) = self.mail_as(id, message, Deposit::Bounded) {
             if let Some(tick) = part {
                 let step = self.due_ticks.book.lock().chain_ended(&tick);
                 self.firing_moved(step);
@@ -2334,26 +2353,27 @@ impl OwnerPool {
         drop(taken);
     }
 
-    /// Put `message` in the mailbox of process `id`; `false` when the full mailbox refused it ([`Self::end_unrun`]).
+    /// Put `message` in the mailbox of process `id`; `false` when the mailbox turned it away ([`Self::turn_away`]).
     pub(crate) fn mail(self: &Arc<Self>, id: ProcessId, message: OwnerMessage) -> bool {
-        self.mail_as(id, message, Deposit::Bounded)
+        self.mail_as(id, message, Deposit::Bounded).is_ok()
     }
 
-    fn mail_as(self: &Arc<Self>, id: ProcessId, message: OwnerMessage, how: Deposit) -> bool {
+    fn mail_as(self: &Arc<Self>, id: ProcessId, message: OwnerMessage, how: Deposit) -> Result<(), Turned> {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?id, "owner message");
         match self.deposit(&id, message, how) {
             Ok(start) => {
                 if start {
                     self.start(id);
                 }
-                true
+                Ok(())
             }
-            Err(message) => {
-                self.end_unrun(None,&id, message, Unrun::Refused);
-                false
+            Err((message, why)) => {
+                self.turn_away(&id, message, why);
+                Err(why)
             }
         }
     }
+
 
     /// [`Self::mail`] for a `proc/submit` post: in a pool that holds posted mail for its opener it waits to be taken.
     pub(crate) fn post(self: &Arc<Self>, id: ProcessId, message: OwnerMessage) -> bool {
@@ -2380,11 +2400,15 @@ impl OwnerPool {
     }
 
     /// Put `message` in `id`'s mailbox as `how` says; answers whether the mailbox needs starting on a run queue, or the
-    /// message back when the full mailbox refuses it.
-    fn deposit(&self, id: &ProcessId, message: OwnerMessage, how: Deposit) -> Result<bool, OwnerMessage> {
+    /// message back when it closes a wait cycle or the full mailbox refuses it. Judged and put under one lock: a park that
+    /// starts waiting sees the message or refuses it here.
+    fn deposit(&self, id: &ProcessId, message: OwnerMessage, how: Deposit) -> Result<bool, (OwnerMessage, Turned)> {
         self.procs.with_or_new(id, |proc| {
+            if self.closes_cycle(proc, &message) {
+                return Err((message, Turned::Cycle));
+            }
             if matches!(how, Deposit::Bounded) && proc.queue.len() >= MAILBOX_BOUND {
-                return Err(message);
+                return Err((message, Turned::Full));
             }
             Ok(self.put_in(proc, message, how))
         })
@@ -2442,24 +2466,24 @@ impl OwnerPool {
 
     /// Park `turn`, whose dispatch waits on `call`, for `who`'s mailbox: once the call's reply lands, whatever lands it puts
     /// the turn at the front of that mailbox.
-    fn park(self: &Arc<Self>, who: ProcessId, turn: YieldedTurn, for_ask: Option<super::process_drive::AskId>, firing: Option<(String, String)>, call: &super::store_park::StoreCall) {
+    fn park(self: &Arc<Self>, who: ProcessId, turn: YieldedTurn, for_ask: Option<super::process_drive::AskId>, call: &super::store_park::StoreCall) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %who.spelled(), call = %call.key(), "owner:parked-on-call");
-        self.park_until(who, turn, for_ask, firing, None, |wake| call.when_ready(wake));
+        self.park_until(who, turn, for_ask, None, |wake| call.when_ready(wake));
     }
 
     /// Park `turn`, whose dispatch waits on the reply to a call it sent another owner (P5-4), as [`Self::park`] does.
-    fn park_on_owner_call(self: &Arc<Self>, who: ProcessId, turn: YieldedTurn, for_ask: Option<super::process_drive::AskId>, firing: Option<(String, String)>, slot: &CalledSlot) {
+    fn park_on_owner_call(self: &Arc<Self>, who: ProcessId, turn: YieldedTurn, for_ask: Option<super::process_drive::AskId>, slot: &CalledSlot) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %who.spelled(), what = %turn.what, "owner:parked-on-owner-call");
-        self.park_until(who, turn, for_ask, firing, None, |wake| slot.when_ready(wake));
+        self.park_until(who, turn, for_ask, None, |wake| slot.when_ready(wake));
     }
 
     /// Park `turn`, a message of store ask `frame` run on kernel `to` that waits on a call (P-058 L5): the frame's mailbox
     /// runs nothing else until its rest, which goes to the front of the frame's mailbox once the call has its reply.
-    fn park_store_call(self: &Arc<Self>, frame: &str, turn: YieldedTurn, firing: Option<(String, String)>, when_ready: impl FnOnce(super::store_park::Wake)) {
+    fn park_store_call(self: &Arc<Self>, frame: &str, turn: YieldedTurn, when_ready: impl FnOnce(super::store_park::Wake)) {
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame, what = %turn.what, "owner:frame-parked");
         let who = ProcessId::store_call(frame);
         let hold = self.hold(who.clone());
-        self.park_until(who, turn, None, firing, Some(hold), when_ready);
+        self.park_until(who, turn, None, Some(hold), when_ready);
     }
 
     /// Hold `process` while a turn of its is parked: the same for a program, a session, a row and a store call. A called
@@ -2480,25 +2504,26 @@ impl OwnerPool {
         log.1.push_back((at, what));
     }
 
-    fn park_until(self: &Arc<Self>, who: ProcessId, mut turn: YieldedTurn, for_ask: Option<super::process_drive::AskId>, firing: Option<(String, String)>, hold: Option<SessionCallTurn>, when_ready: impl FnOnce(super::store_park::Wake)) {
+    fn park_until(self: &Arc<Self>, who: ProcessId, mut turn: YieldedTurn, for_ask: Option<super::process_drive::AskId>, hold: Option<SessionCallTurn>, when_ready: impl FnOnce(super::store_park::Wake)) {
         turn.parked_ns = super::scheduler::clock_ns();
-        let frames = Self::open_frames(&turn.continuation);
+        let on = Self::waited(&turn.continuation);
+        let origin = turn.origin.clone();
         let holders: Vec<ProcessId> = turn.session_turn.iter().chain(hold.iter()).map(|held| held.process.clone()).collect();
         let id = {
             let mut parked = self.parked.lock();
             let id = parked.next;
             parked.next += 1;
-            parked.turns.push(ParkedTurn { id, who, turn, hold, for_ask, firing: firing.clone() });
+            parked.turns.push(ParkedTurn { id, who, turn, hold, for_ask });
             id
         };
-        let refused = self.record_wait(id, &holders, &frames, firing.as_ref());
+        let refused = self.record_wait(id, &holders, on, &origin);
         let pool = Arc::downgrade(self);
         when_ready(Box::new(move || {
             if let Some(pool) = pool.upgrade() {
                 pool.unpark(id);
             }
         }));
-        Self::refuse_all(refused);
+        self.refuse_all(refused);
     }
 
     fn unpark(self: &Arc<Self>, id: u64) {
@@ -2559,13 +2584,13 @@ impl OwnerPool {
             Unrun::SessionEnded => tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, message = %message.point_in(id), "owner message: a message of an ended session dropped unrun"),
         }
         match (why, id, message) {
-            (Unrun::Refused, _, OwnerMessage::Pass(pass)) => self.refuse_call_of(pass.call.key()),
+            (Unrun::Refused, _, OwnerMessage::Pass(pass)) => self.refuse_call_of(pass.call.key(), refused_text()),
             (Unrun::Refused, _, OwnerMessage::Call(_, call)) => call.end(super::call::Down::Refused(refused_text())),
             (Unrun::Refused, _, OwnerMessage::Dispatch(message)) => message.reply.send(Err(crate::resumable::DispatchError::Down(super::call::Down::Refused(refused_text())))),
             (Unrun::Refused, _, OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. }) => {
                 self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            (Unrun::Refused, _, OwnerMessage::Completion(completion)) => self.refuse_call_of(&completion.key),
+            (Unrun::Refused, _, OwnerMessage::Completion(completion)) => self.refuse_call_of(&completion.key, refused_text()),
             (Unrun::SessionEnded, _, OwnerMessage::Dispatch(message)) => {
                 let session = message.viewer.clone();
                 message.reply.send(Err(crate::resumable::DispatchError::Kernel(super::KernelError::SessionEnded { session })))
@@ -2749,21 +2774,21 @@ impl OwnerPool {
         self.procs.with(&ProcessId::Program, |proc| proc.held > 0).unwrap_or(false)
     }
 
-    /// The store call a called unit parked on `owner` holding `trait_name`'s instance `row` waits on, when `running` is the
-    /// message of that call's frame: the frame reaching that instance waits on its own waiter (P-058 L2, cycle 4).
-    fn instance_waits_on_this_store_call(&self, running: Option<&MailboxTurn>, owner: &ProcessId, trait_name: &str, row: &str) -> Option<String> {
+    /// The store call a called unit parked on `owner` holding `trait_name`'s instance `row` waits on, when work of
+    /// `origin` serves that call: reaching the instance it waits on its own waiter (P-058 L2, cycle 4).
+    fn instance_waits_on_this_store_call(&self, origin: &Origin, owner: &ProcessId, trait_name: &str, row: &str) -> Option<String> {
         let owner_name = self.row_owner(trait_name);
         self.procs
             .with(owner, |proc| proc.instances.iter().find(|held| *held.trait_name == *owner_name && held.row == row).and_then(|held| held.waits_on.clone()))
             .flatten()
-            .filter(|frame| running.is_some_and(|turn| turn.runs_store_call(frame)))
+            .filter(|frame| origin.part_of(&Work::Frame(Arc::from(frame.as_str()))))
     }
 
     /// The call `key` names ends refused (EXEC-CALL-1): whoever waits on it hears the refusal of the message it was
     /// waiting for, as a call of a dropped message does.
-    fn refuse_call_of(&self, key: &str) {
+    fn refuse_call_of(&self, key: &str, why: String) {
         if let Some(program) = self.program.upgrade() {
-            program.store_calls.fail_call(key, &super::call::Down::Refused(refused_text()));
+            program.store_calls.fail_call(key, &super::call::Down::Refused(why));
             program.program_turn().end_store_call(key);
         }
     }
@@ -2780,46 +2805,68 @@ impl OwnerPool {
         !parked.turns.is_empty() || parked.waking > 0
     }
 
+    /// Whether what holds `proc` lets `message` run beside it: the one admission rule, of the scheduler's pick and of the
+    /// wait-cycle test alike.
+    fn admits_under_hold(&self, proc: &Proc, message: &OwnerMessage) -> bool {
+        // What the thread answering an ask the process waits on sent (a dispatch, its continuation, every later piece of
+        // either): the answer waits on it, as a call (EXEC-CONC-1, EXEC-CONC-3).
+        if message.for_ask().is_some_and(|ask| proc.answering.contains(&ask)) {
+            return true;
+        }
+        // The open firing an asked pass waits for, and the queued run of it, are what the answer waits on.
+        if proc.asking > 0 && self.due_ticks.of(message).is_some_and(|firing| proc.waits_for_tick(&firing.tick)) {
+            return true;
+        }
+        let (asking, hold) = (proc.asking > 0, proc.held > 0);
+        match message {
+            // A drop waits for every turn and ask of its process to end; the submit holds it releases itself.
+            OwnerMessage::Drop { .. } => !asking && proc.held == proc.holds_made,
+            // A turn waiting on host asks waits on nobody's caller: only its own rest runs (S9).
+            OwnerMessage::Continue(turn, _) if asking => turn.asked.as_ref().is_some_and(Asked::holds),
+            // The rest of a dispatch is its process's own next message: it runs whatever its owner's hold, which is its
+            // own (P5-4, P-058 L1), and the process's other messages stay behind it in the mailbox until it has ended.
+            OwnerMessage::Continue(turn, _) => !hold || turn.abandoned || turn.continuation.running || turn.viewer || turn.session_turn.is_some() || turn.asked.is_some(),
+            // A call is always admitted, held or not: the turn holding its owner may be waiting on its caller (P-058 L1).
+            // Only one to an instance a parked called unit holds waits (P-058 L2).
+            OwnerMessage::Call(unit, _) => !asking && !proc.instances.iter().any(|held| *held.trait_name == *self.row_owner(unit.trait_name()) && held.row == unit.row()),
+            // A held process runs only what its parked turn names: its rest, a call, an answering dispatch. The rest waits.
+            OwnerMessage::Deliver(_) | OwnerMessage::Tick { .. } | OwnerMessage::Completion(_) | OwnerMessage::DueTick { .. } | OwnerMessage::EndSession { .. } | OwnerMessage::Dispatch(_) | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } => !asking && !hold,
+        }
+    }
+
+    /// Whether `message` is part of work `proc` waits on and cannot run beside the wait (EXEC-CONC-14): it would wait on
+    /// that work and that work on it.
+    fn closes_cycle(&self, proc: &Proc, message: &OwnerMessage) -> bool {
+        if (proc.waits.is_empty() && proc.answering.is_empty()) || !message.refusable() || self.admits_under_hold(proc, message) {
+            return false;
+        }
+        proc.waits_on(&message.origin())
+    }
+
     /// The first message of `id`'s mailbox, in arrival order, that can run now: a completion whose asking
     /// dispatch is still open is postponed and keeps its place ahead of later arrivals (Erlang's selective receive). A
     /// message of a process whose own message is parked on a call or a host ask is postponed the same way: a process's
     /// messages wait for it, and its siblings on the kernel run meanwhile. `facts` is what the queued completions wait
     /// on, `None` with no host. While a recording is followed, a message that records an entry waits for `replayed` too.
     fn runnable_at(&self, proc: &mut Proc, facts: Option<&CompletionFacts>, replayed: Option<&dyn Fn() -> bool>) -> Option<usize> {
-        let hold = proc.held > 0;
         let mut met_completion = false;
-        let asking = proc.asking > 0;
-        let at = proc.queue.iter().position(|message| (match message {
-            // What the thread answering an ask the process waits on sent (a dispatch, its continuation, every later piece
-            // of either): the answer waits on it, as a call (EXEC-CONC-1, EXEC-CONC-3).
-            message if message.for_ask().is_some_and(|ask| proc.answering.contains(&ask)) => true,
-            // The open firing an asked pass waits for, and the queued run of it, are what the answer waits on.
-            message if proc.asking > 0 && self.due_ticks.of(message).is_some_and(|firing| proc.waits_for_tick(&firing.tick)) => true,
-            // A drop waits for every turn and ask of its process to end; the submit holds it releases itself.
-            OwnerMessage::Drop { .. } => !asking && proc.held == proc.holds_made,
-            // A turn waiting on host asks waits on nobody's caller: only its own rest runs (S9).
-            OwnerMessage::Continue(turn, _) if asking => turn.asked.as_ref().is_some_and(Asked::holds),
-            _ if asking => false,
-            // The rest of a dispatch is its process's own next message: it runs whatever its owner's hold, which is its
-            // own (P5-4, P-058 L1), and the process's other messages stay behind it in the mailbox until it has ended.
-            OwnerMessage::Continue(turn, _) if turn.abandoned || turn.continuation.running || turn.viewer || turn.session_turn.is_some() || turn.asked.is_some() => true,
-            // A call is always admitted, held or not: the turn holding its owner may be waiting on its caller (P-058 L1). Only
-            // one to an instance a parked called unit holds waits (P-058 L2).
-            OwnerMessage::Call(unit, _) => !proc.instances.iter().any(|held| *held.trait_name == *self.row_owner(unit.trait_name()) && held.row == unit.row()),
-            // A held process runs only what its parked turn names: its rest, a call, an answering dispatch. The rest waits.
-            _ if hold => false,
-            OwnerMessage::Completion(completion) => match facts {
-                Some(facts) => {
-                    met_completion = true;
-                    facts.of(completion) == Some(false)
+        let at = proc.queue.iter().position(|message| {
+            self.admits_under_hold(proc, message)
+                && match message {
+                    OwnerMessage::Completion(completion) => match facts {
+                        Some(facts) => {
+                            met_completion = true;
+                            facts.of(completion) == Some(false)
+                        }
+                        None => true,
+                    },
+                    // Host work waiting for its process runs after an end of its session already sent, which a mount it
+                    // carries then revives (EXEC-DIST-9).
+                    OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
+                    _ => true,
                 }
-                None => true,
-            },
-            // Host work waiting for its process runs after an end of its session already sent, which a mount it carries
-            // then revives (EXEC-DIST-9).
-            OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
-            _ => true,
-        }) && (!message.records() || replayed.is_none_or(|admits| admits())));
+                && (!message.records() || replayed.is_none_or(|admits| admits()))
+        });
         if met_completion {
             proc.completions = true;
         } else if at.is_none() {
@@ -3002,7 +3049,7 @@ impl OwnerPool {
         let dispatches = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. });
         let began = (frame && matches!(next, OwnerMessage::Pass(_) | OwnerMessage::Continue(..))).then(super::scheduler::clock_ns);
         let turn_began = super::scheduler::clock_ns();
-        let mailbox = self.tagged_mailbox_turn(to, kind, id.clone(), &next, due.as_ref());
+        let mailbox = self.tagged_mailbox_turn(to, kind, id.clone(), &next);
         let message_turn = kernel.mailbox_turn(Arc::clone(&mailbox));
         // A message that panics is dropped, a call's caller answered with the crash, and the mailbox goes on (R3).
         let ran = contained(|| {
@@ -3067,28 +3114,23 @@ impl OwnerPool {
     }
 
 
-    /// The record of the turn that runs `next`, carrying the wait-cycle tags of what `next` is part of.
-    fn tagged_mailbox_turn(&self, to: Option<usize>, kind: MessageKind, process: ProcessId, next: &OwnerMessage, due: Option<&Firing>) -> Arc<MailboxTurn> {
+    /// The record of the turn that runs `next`: its works are its process's and the message's (EXEC-CONC-14).
+    fn tagged_mailbox_turn(&self, to: Option<usize>, kind: MessageKind, process: ProcessId, next: &OwnerMessage) -> Arc<MailboxTurn> {
         let mut mailbox = self.mailbox_turn_for(to, kind, process, next.for_ask());
         if let Some(new) = Arc::get_mut(&mut mailbox) {
-            new.firing = match next {
-                OwnerMessage::Call(_, call) => call.from.firing.clone(),
-                OwnerMessage::Dispatch(message) => self.firing_of(message.dispatch.for_ask),
-                OwnerMessage::Continue(turn, _) => turn.origin.firing.clone(),
-                _ => due.map(|firing| firing.tick.clone()),
-            };
-            new.serves = match next {
-                OwnerMessage::Dispatch(message) => message.dispatch.serves.clone(),
-                OwnerMessage::Continue(turn, _) => new.store_frame().or_else(|| turn.origin.serves.clone()),
-                OwnerMessage::Call(_, call) => new.store_frame().or_else(|| call.from.serves.clone()),
-                _ => new.store_frame(),
-            };
+            new.origin.join(&next.origin());
+            if let ProcessId::StoreCall(key) = &new.process {
+                if let Some(program) = self.program.upgrade() {
+                    new.origin.join(&program.store_calls.origin(key));
+                }
+            }
         }
         mailbox
     }
 
     /// The record of the next message a turn runs: one a finished message left, else a new one.
     fn mailbox_turn_for(&self, to: Option<usize>, kind: MessageKind, process: ProcessId, for_ask: Option<super::process_drive::AskId>) -> Arc<MailboxTurn> {
+        let origin = self.process_origin(&process);
         let spare = self.spare_turns.lock().pop();
         if let Some(mut turn) = spare {
             if let Some(reused) = Arc::get_mut(&mut turn) {
@@ -3096,8 +3138,7 @@ impl OwnerPool {
                 reused.kind = kind;
                 reused.process = process;
                 reused.for_ask = for_ask;
-                reused.firing = None;
-                reused.serves = None;
+                reused.origin = origin;
                 *reused.crashed.get_mut() = 0;
                 return turn;
             }
@@ -3105,13 +3146,16 @@ impl OwnerPool {
         let mut turn = MailboxTurn::new(self.id, to, kind, process);
         if let Some(new) = Arc::get_mut(&mut turn) {
             new.for_ask = for_ask;
+            new.origin = origin;
         }
         turn
     }
 
     /// Keep the record of a message no turn holds any more for the next message.
     fn spare_mailbox_turn(&self, turn: Arc<MailboxTurn>) {
-        if Arc::strong_count(&turn) == 1 {
+        let mut turn = turn;
+        if let Some(finished) = Arc::get_mut(&mut turn) {
+            finished.origin = Origin::root();
             let mut spare = self.spare_turns.lock();
             if spare.len() < SPARE_MAILBOX_TURNS {
                 spare.push(turn);
@@ -3177,6 +3221,10 @@ impl OwnerPool {
     /// Run a host's `work` as the message in hand, in `context`, on a turn that takes its process's hold as a host's does.
     fn run_host_work(&self, in_turn: &crate::kernel::Turn<'_>, context: &Arc<super::viewer_dispatch::RunContext>, kind: MessageKind, work: HostWork) {
         let record = self.mailbox_turn_for(in_turn.mailbox().and_then(|mailbox| mailbox.to), kind, in_turn.mailbox().map_or(ProcessId::Program, |mailbox| mailbox.process.clone()), admitted_for(in_turn));
+        let mut record = record;
+        if let (Some(new), Some(in_hand)) = (Arc::get_mut(&mut record), in_turn.mailbox()) {
+            new.origin = in_hand.origin.clone();
+        }
         let turn = in_turn.message_context_sibling(context).in_message(Some(Arc::clone(&record)));
         let _envelope = turn.enter_context(context);
         work(&turn);
@@ -3195,7 +3243,7 @@ impl OwnerPool {
                 in_turn.message_context_sibling(&pass.context).run_driver_pass(in_turn, *pass, runner);
                 return;
             }
-            OwnerMessage::HostRun { work, context, kind } => {
+            OwnerMessage::HostRun { work, context, kind, .. } => {
                 pool.run_host_work(in_turn, &context, kind, work);
                 return;
             }
@@ -3420,7 +3468,7 @@ impl RuntimeKernel {
 
     /// The rest of a cascade this kernel's turn yielded runs as this owner's next turn, ahead of its other mail (P5-1b).
     pub(crate) fn continue_owner_turn(&self, message: &super::Turn<'_>, mut turn: YieldedTurn) {
-        message.stamp_origin(&mut turn);
+        turn.origin.join(&message.origin());
         let who = message.running_process();
         message.note_rest(turn.continuation.dispatch_id(), false);
         self.owners.send_front(who, Box::new(turn), admitted_for(message), Deposit::Next);
@@ -3428,7 +3476,7 @@ impl RuntimeKernel {
 
     /// The rest of store ask `frame`'s pass, which its turn yielded, runs as the frame's next turn (P5-1b).
     pub(crate) fn continue_store_call_turn(&self, message: &super::Turn<'_>, frame: &str, mut turn: YieldedTurn) {
-        message.stamp_origin(&mut turn);
+        turn.origin.join(&message.origin());
         self.owners.send_front(ProcessId::store_call(frame), Box::new(turn), None, Deposit::Next);
     }
 
@@ -3562,13 +3610,13 @@ impl RuntimeKernel {
 
     /// [`Self::fire_due_tick`] posted, not waited for: a host fires every due tick, then waits on their replies.
     pub fn post_fired_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
-        self.post_waited_tick(trait_name, tick, lineage, None, None, false)
+        self.post_waited_tick(trait_name, tick, lineage, None, None, false, Origin::root())
     }
 
-    fn post_waited_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>, for_ask: Option<super::process_drive::AskId>, asked_by_host: Option<u64>, report: bool) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
+    fn post_waited_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>, for_ask: Option<super::process_drive::AskId>, asked_by_host: Option<u64>, report: bool, origin: Origin) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
         let pool = self.owner_pool();
         let (reply, waiting) = pool.viewer_dispatches_reply_to();
-        let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()), for_ask, report });
+        let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()), for_ask, report, origin });
         match self.send_due_tick_asked(trait_name, tick, Some(waiter), asked_by_host, Deposit::Bounded) {
             DueTickSent::Sent => (DueTickSent::Sent, Some(waiting)),
             sent => (sent, None),
@@ -3580,7 +3628,7 @@ impl RuntimeKernel {
     pub(crate) fn post_due_tick(&self, trait_name: &str, tick: &str, token: u64, from: Option<&crate::kernel::Turn<'_>>) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
         let pool = self.owner_pool();
         let (reply, waiting) = pool.viewer_dispatches_reply_to();
-        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false });
+        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin: from.map_or_else(Origin::root, |turn| turn.origin()) });
         let how = from.map_or(Deposit::Bounded, |turn| turn.deposit_for(pool, &ProcessId::Program));
         match self.send_due_tick_asked(trait_name, tick, Some(waiter), Some(token), how) {
             DueTickSent::Sent => (DueTickSent::Sent, Some(waiting)),
@@ -3618,7 +3666,11 @@ impl RuntimeKernel {
             }
             book.open.insert(key.clone(), 1);
         }
-        if pool.mail_as(pool.process_of(None, &message), message, how) {
+        let sent = pool.mail_as(pool.process_of(None, &message), message, how);
+        if let Err(Turned::Cycle) = sent {
+            return DueTickSent::SelfWait;
+        }
+        if sent.is_ok() {
             // A host holding a token serves through its own drive.
             if asked_by_host.is_none() && !super::scheduler::here::in_turn() {
                 // The tick was sent whether or not the drain ran it: `Sent` is all this answers.
@@ -3679,17 +3731,18 @@ impl crate::kernel::Turn<'_> {
         self.mailbox().filter(|mailbox| mailbox.pool == self.kernel().owners.id())
     }
 
-    /// The tick firing this turn's message is a chain of.
-    fn firing(&self) -> Option<(String, String)> {
-        self.own_mailbox().and_then(|mailbox| mailbox.firing.clone())
-    }
-
-    /// Record this turn's wait-cycle tags on `turn`, the rest it parks or yields. A turn that runs no mailbox message
-    /// has none of its own: the rest keeps what it carries.
-    fn stamp_origin(&self, turn: &mut YieldedTurn) {
+    /// The works this turn is part of (EXEC-CONC-14): those of the mailbox message it runs, else those of the parked turn
+    /// whose ask it answers; a turn of neither is part of none. Another pool's works are never read: its keys are its own.
+    /// A message admitted for an ask is part of that ask.
+    pub(crate) fn origin(&self) -> Origin {
         if let Some(mailbox) = self.own_mailbox() {
-            turn.origin = TurnOrigin { serves: mailbox.serves.clone(), firing: mailbox.firing.clone() };
+            return match mailbox.for_ask {
+                Some(ask) if !mailbox.origin.part_of(&Work::Ask(ask)) => mailbox.origin.also(Work::Ask(ask)),
+                _ => mailbox.origin.clone(),
+            };
         }
+        let pool = &self.kernel().owners;
+        self.answered().filter(|answering| answering.pool() == Some(pool.id())).and_then(|answering| pool.asker_origin(answering.ask())).unwrap_or_else(Origin::root)
     }
 
     /// Whether this turn answers a host ask of a mailbox message it runs, in a raw start that holds that message's turn
@@ -3790,7 +3843,7 @@ impl RuntimeKernel {
         let kernel = self.self_ref.read().clone().and_then(|own| own.upgrade());
         pool.procs.with_or_new(&who, |proc| proc.asking += 1);
         let hold = AskingHold { pool: Arc::clone(&pool), process: who.clone() };
-        message.stamp_origin(&mut turn);
+        turn.origin.join(&message.origin());
         turn.parked_ns = super::scheduler::clock_ns();
         ParkCounts::note(&pool.parks.on_host_asks);
         // A due tick's chain goes on as this turn's rest: the tick stays open until that rest ends.
@@ -3850,7 +3903,7 @@ impl RuntimeKernel {
             pool.procs.with_or_new(&who, |proc| proc.asking += 1);
             AskingHold { pool: Arc::clone(&pool), process: who.clone() }
         });
-        message.stamp_origin(&mut turn);
+        turn.origin.join(&message.origin());
         turn.parked_ns = super::scheduler::clock_ns();
         ParkCounts::note(&pool.parks.on_host_asks);
         message.note_rest(turn.continuation.dispatch_id(), true);
@@ -3863,7 +3916,7 @@ impl RuntimeKernel {
     /// its drive handed over on this thread, and its rest goes to the front of this kernel's mailbox. A turn with no
     /// reply left to wait on is ready: its rest goes there now, as a yielded one does.
     pub(crate) fn park_turn(&self, message: &super::Turn<'_>, mut turn: YieldedTurn) {
-        message.stamp_origin(&mut turn);
+        turn.origin.join(&message.origin());
         turn.session_turn = turn.continuation.held.take().map(|held| *held);
         // A run whose children are all parked waits on all of their replies with one wake (P-058 L7).
         let children = RuntimeKernel::child_waits(&turn.continuation);
@@ -3874,7 +3927,7 @@ impl RuntimeKernel {
             ParkCounts::note(if on_owner { &pool.parks.on_owner_calls } else { &pool.parks.on_store_calls });
             pool.log_park(format!("children:{}", children.len()));
             message.note_rest(turn.continuation.dispatch_id(), true);
-            pool.park_until(who, turn, admitted_for(message), message.firing(), None, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
+            pool.park_until(who, turn, admitted_for(message), None, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
             return;
         }
         let call = turn.continuation.parked_on_call().cloned();
@@ -3885,13 +3938,13 @@ impl RuntimeKernel {
                 ParkCounts::note(&pool.parks.on_store_calls);
                 pool.log_park(format!("store:{}", call.key()));
                 message.note_rest(turn.continuation.dispatch_id(), true);
-                pool.park(who, turn, admitted_for(message), message.firing(), &call);
+                pool.park(who, turn, admitted_for(message), &call);
             }
             (None, Some(slot)) => {
                 ParkCounts::note(&pool.parks.on_owner_calls);
                 pool.log_park(slot.what().to_string());
                 message.note_rest(turn.continuation.dispatch_id(), true);
-                pool.park_on_owner_call(who, turn, admitted_for(message), message.firing(), &slot);
+                pool.park_on_owner_call(who, turn, admitted_for(message), &slot);
             }
             (None, None) => {
                 turn.continuation.running = true;
@@ -3904,14 +3957,14 @@ impl RuntimeKernel {
     /// until that call's reply lands: its rest goes to the front of the frame's mailbox, which runs nothing else meanwhile.
     /// A pass with no reply left to wait on is ready, as in [`Self::park_turn`].
     pub(crate) fn park_store_call_turn(&self, message: &super::Turn<'_>, frame: &str, mut turn: YieldedTurn) {
-        message.stamp_origin(&mut turn);
+        turn.origin.join(&message.origin());
         let pool = &self.owners;
         let children = RuntimeKernel::child_waits(&turn.continuation);
         if !children.is_empty() {
             turn.session_turn = turn.continuation.held.take().map(|held| *held);
             pool.log_park(format!("store-call:{frame}:children:{}", children.len()));
             message.note_store_call_parked();
-            pool.park_store_call(frame, turn, message.firing(), |wake| RuntimeKernel::when_a_child_ready(&children, wake));
+            pool.park_store_call(frame, turn, |wake| RuntimeKernel::when_a_child_ready(&children, wake));
             return;
         }
         if let Some(call) = turn.continuation.parked_on_call().cloned() {
@@ -3919,7 +3972,7 @@ impl RuntimeKernel {
             ParkCounts::note(&pool.parks.on_store_calls);
             pool.log_park(format!("store-call:{frame}:store:{}", call.key()));
             message.note_store_call_parked();
-            pool.park_store_call(frame, turn, message.firing(), |wake| call.when_ready(wake));
+            pool.park_store_call(frame, turn, |wake| call.when_ready(wake));
             return;
         }
         if let Some(slot) = turn.continuation.parked_on_owner_call().cloned() {
@@ -3927,7 +3980,7 @@ impl RuntimeKernel {
             ParkCounts::note(&pool.parks.on_owner_calls);
             pool.log_park(format!("store-call:{frame}:{}", slot.what()));
             message.note_store_call_parked();
-            pool.park_store_call(frame, turn, message.firing(), |wake| slot.when_ready(wake));
+            pool.park_store_call(frame, turn, |wake| slot.when_ready(wake));
             return;
         }
         turn.session_turn = turn.continuation.held.take().map(|held| *held);
@@ -4210,7 +4263,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         match waiting {
-            Some(call) => self.kernel().owners.park(self.running_process(), turn, admitted_for(self), self.firing(), &call),
+            Some(call) => self.kernel().owners.park(self.running_process(), turn, admitted_for(self), &call),
             None => drop(turn),
         }
     }
@@ -4243,6 +4296,7 @@ impl crate::kernel::Turn<'_> {
         let thread = super::viewer_dispatch::ViewerThread::of_turn(self);
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, viewer = %viewer, to = %to.spelled(), "owner:viewer-dispatch");
         let how = self.deposit_for(pool, &to);
+        dispatch.origin.join(&self.origin());
         Ok(pool.send_dispatch(&super::viewer_dispatch::Resend { to, viewer: viewer.to_string(), thread }, dispatch, how))
     }
 
@@ -4287,6 +4341,7 @@ impl crate::kernel::Turn<'_> {
         dispatch.target = row;
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, to = %to.spelled(), "owner:program-dispatch");
         let how = self.deposit_for(pool, &to);
+        dispatch.origin.join(&self.origin());
         Ok(pool.send_dispatch(&super::viewer_dispatch::Resend { to, viewer, thread }, dispatch, how))
     }
 
@@ -4327,7 +4382,11 @@ impl crate::kernel::Turn<'_> {
                 return (DueTickSent::SelfWait, None);
             }
         }
-        self.kernel().post_waited_tick(trait_name, tick, lineage, for_ask, self.parked_asker_host(), true)
+        let mut origin = self.origin();
+        if let Some(asker) = for_ask.and_then(|ask| self.kernel().owner_pool().asker_origin(ask)) {
+            origin.join(&asker);
+        }
+        self.kernel().post_waited_tick(trait_name, tick, lineage, for_ask, self.parked_asker_host(), true, origin)
     }
 
     /// The refusal of a dispatch posted from a thread that waits on itself (EXEC-CONC-14).
@@ -4431,14 +4490,7 @@ impl crate::kernel::Turn<'_> {
         let here = if store_call_work { None } else { self.owner_index() };
         let owner = self.owner_of(pool, trait_name, row, session);
         let row_name = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
-        // A store call's work that reaches the instance a called unit parked on that very store call holds would wait on
-        // its own waiter, or step the state that unit replays (P-058 L2, cycle 4): refused, naming the store edge.
         if store_call_work {
-            if let Some(frame) = pool.instance_waits_on_this_store_call(self.mailbox().map(|mailbox| &**mailbox), &owner, trait_name, row_name) {
-                let edge = NestedCrossing { trait_name: trait_name.to_string(), row: row.map(str::to_string), to: format!("{} (a unit parked on store ask {frame} holds it)", owner.spelled()), from: format!("store ask {frame}'s frame") };
-                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
-                return Err(KernelError::NestedCrossing(edge));
-            }
             return self.crossing(pool, trait_name, row, owner, parks, true);
         }
         if pool.place_of(&owner) != here {
@@ -4452,12 +4504,6 @@ impl crate::kernel::Turn<'_> {
         Ok(UnitOwner::Here)
     }
 
-    /// Whether `owner` is parked on the ask this message was posted for.
-    fn awaited_by(&self, pool: &Arc<OwnerPool>, owner: &ProcessId) -> bool {
-        let ask = self.mailbox().filter(|mailbox| mailbox.pool == pool.id()).and_then(|mailbox| mailbox.for_ask);
-        ask.is_some_and(|ask| pool.procs.with(owner, |proc| proc.asking > 0 && proc.answering.contains(&ask)) == Some(true))
-    }
-
     /// A unit on another process's state: sent when nobody waits on this cascade, else called. A dispatch nested in place
     /// holds its outer dispatch's turn and may not call; a caller that runs a step on the callee's kernel and does not park
     /// would wait on itself: each is refused, naming the edge (owner 2026-12-01).
@@ -4465,9 +4511,13 @@ impl crate::kernel::Turn<'_> {
         if !store_call_work && !self.viewer_waits() {
             return Ok(UnitOwner::Send(Arc::clone(pool), owner));
         }
-        if self.awaited_by(pool, &owner) {
-            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?owner, trait_name, "owner:call-to-the-waiting-asker-refused");
-            return Err(KernelError::SelfWait(format!("work posted for a parked ask called {} on the process waiting for that work, which admits no call until it ends (EXEC-CALL-1)", owner.spelled())));
+        // Work that reaches the instance a called unit parked on the store call it serves holds would wait on its own
+        // waiter, or step the state that unit replays (P-058 L2, cycle 4): refused, naming the store edge.
+        if let Some(frame) = pool.instance_waits_on_this_store_call(&self.origin(), &owner, trait_name, row.unwrap_or(crate::process_result::RUNTIME_SINGLETON)) {
+            let from = if store_call_work { format!("store ask {frame}'s frame") } else { format!("work serving store ask {frame}") };
+            let edge = NestedCrossing { trait_name: trait_name.to_string(), row: row.map(str::to_string), to: format!("{} (a unit parked on store ask {frame} holds it)", owner.spelled()), from };
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, edge = %edge, "owner:nested-crossing-refused");
+            return Err(KernelError::NestedCrossing(edge));
         }
         if self.nested_here() {
             return Err(RuntimeKernel::refused_nested(trait_name, row, &owner, self.owner_index(), false));
@@ -4930,9 +4980,9 @@ mod store_call_tests {
         assert!(kernel.owner_work_in_flight());
         rings("a dispatch's open reply", &mut || drop(open.take()));
         assert!(!kernel.owner_work_in_flight());
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Origin::root() };
         let mut turn = Some(turn);
-        rings("a park's wake", &mut || pool.park_until(ProcessId::Program, turn.take().unwrap(), None, None, None, |wake| wake()));
+        rings("a park's wake", &mut || pool.park_until(ProcessId::Program, turn.take().unwrap(), None, None, |wake| wake()));
     }
 
     // P-058 L1: a turn of the program's mailbox parked on a store call holds that mailbox: its other messages wait; the rest
@@ -4948,8 +4998,8 @@ mod store_call_tests {
         let hold = kernel.program_turn().hold_parked_owner(None);
         assert!(hold.as_ref().is_some_and(|hold| hold.process == ProcessId::Program));
         assert_eq!(kernel.owner_hold_count(), 1);
-        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "held".into(), viewer: false, completion: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() };
-        pool.park(ProcessId::Program, turn, None, None, &call);
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "held".into(), viewer: false, completion: false, session_turn: hold, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Origin::root() };
+        pool.park(ProcessId::Program, turn, None, &call);
         let runnable = |pool: &OwnerPool| {
             pool.procs.with(&ProcessId::Program, |proc| pool.runnable_at(proc, None, None)).flatten()
         };
@@ -5002,8 +5052,8 @@ mod store_call_tests {
         assert_eq!(kernel.row_hold_count(), 0, "the row's hold was not given back");
     }
 
-    /// What a Program message posted for `posted_for` is told on reaching row `k1`, which waits on `waited`.
-    fn call_to_an_asking_row(waited: super::process_drive::AskId, posted_for: Option<super::process_drive::AskId>) -> Result<UnitOwner, KernelError> {
+    /// What `reach` is told on a Program message posted for `posted_for`, while row `k1` waits on `waited`.
+    fn reaching_an_asking_row<T>(waited: super::process_drive::AskId, posted_for: Option<super::process_drive::AskId>, reach: impl FnOnce(&crate::kernel::Turn<'_>) -> T) -> T {
         let kernel = keyed_rows();
         let pool = Arc::clone(kernel.owner_pool());
         pool.procs.with_or_new(&line("k1"), |proc| {
@@ -5012,7 +5062,7 @@ mod store_call_tests {
         });
         let mut mailbox = MailboxTurn::new(pool.id(), None, MessageKind::Other, ProcessId::Program);
         Arc::get_mut(&mut mailbox).expect("unshared").for_ask = posted_for;
-        let reached = kernel.mailbox_turn(mailbox).unit_owner("Line", Some("k1"));
+        let reached = reach(&kernel.mailbox_turn(mailbox));
         pool.procs.with(&line("k1"), |proc| {
             proc.asking = 0;
             proc.answering.clear();
@@ -5020,10 +5070,25 @@ mod store_call_tests {
         reached
     }
 
+    fn call_to_an_asking_row(waited: super::process_drive::AskId, posted_for: Option<super::process_drive::AskId>) -> Result<UnitOwner, KernelError> {
+        reaching_an_asking_row(waited, posted_for, |turn| turn.unit_owner("Line", Some("k1")))
+    }
+
     #[test]
     fn posted_work_that_calls_the_row_waiting_for_it_is_refused_as_a_self_wait() {
         let ask = super::process_drive::AskId::mint();
-        assert!(matches!(call_to_an_asking_row(ask, Some(ask)), Err(KernelError::SelfWait(_))));
+        let told = reaching_an_asking_row(ask, Some(ask), |turn| {
+            let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
+            match turn.start_dispatch("Line", Some("k1"), "WORK", Value::Null, None, None) {
+                Ok(crate::resumable::Progress::Await { continuation, .. }) => match continuation.parked_on_owner_call().and_then(|slot| slot.take()) {
+                    Some(Ok(Err(error))) => format!("{error:?}"),
+                    _ => String::new(),
+                },
+                Ok(crate::resumable::Progress::Done(outcomes)) => format!("{outcomes:?}"),
+                Err(error) => format!("{error:?}"),
+            }
+        });
+        assert!(told.contains("SelfWait") && told.contains("EXEC-CONC-14"), "{told}");
     }
 
     #[test]
@@ -5038,10 +5103,12 @@ mod store_call_tests {
         let kernel = keyed_rows();
         let pool = Arc::clone(kernel.owner_pool());
         let ask = super::process_drive::AskId::mint();
-        pool.askers.lock().push(Asker { ask, process: ProcessId::Program, firing: Some(sender), serves: None, wait: None });
+        let origin = Origin::root().also(Work::Program).also(Work::Tick(sender.0, sender.1));
+        pool.askers.lock().push(Asker { ask, process: ProcessId::Program, origin, wait: None });
         held_mailbox(&pool, &line("k1"));
         pool.procs.with(&line("k1"), |proc| proc.asking = 1);
-        assert!(pool.wait_on(&line("k1"), 1, vec![WaitOn::Tick(driver_tick())], &[]).is_empty());
+        let (waited_trait, waited_tick) = driver_tick();
+        assert!(pool.wait_on(&line("k1"), 1, vec![Work::Tick(waited_trait, waited_tick)]).is_empty());
         let start = super::super::viewer_dispatch::DispatchStart::new(super::super::viewer_dispatch::DispatchName::Event { trait_name: "Line".into(), event: "WORK".into() }, |_| {
             unreachable!("a held mailbox runs nothing")
         });
@@ -5247,7 +5314,7 @@ mod store_call_tests {
             let _hold = running_store_call(&pool, "store-full");
             fill_store_call(&pool, MAILBOX_BOUND);
             let driver = kernel.program_turn().idle_continuation();
-            let pass = OwnerMessage::Pass(Box::new(super::super::store_park::DriverPass { driver, call: call.clone(), context: Arc::default() }));
+            let pass = OwnerMessage::Pass(Box::new(super::super::store_park::DriverPass { driver, call: call.clone(), context: Arc::default(), origin: Origin::root() }));
             let to = Some(pool.store_call_scheduler("store-full"));
             pool.mail(pool.process_of(to, &pass), pass);
             clear_store_call(&pool);
@@ -5312,7 +5379,7 @@ mod store_call_tests {
         let runs = [pool.proc_run(earlier.clone()), pool.proc_run(later.clone())];
         let ranks = || runs.iter().map(|run| run.rank()).collect::<Vec<u8>>();
         assert_eq!(ranks(), [1, 1]);
-        let resume = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0, asked: None, origin: Default::default() };
+        let resume = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0, asked: None, origin: Origin::root() };
         pool.procs.with(&later, |proc| proc.put(OwnerMessage::Continue(Box::new(resume), None), Deposit::PastBound)).expect("the later mailbox");
         assert_eq!(ranks(), [1, 0]);
         assert_eq!(super::super::scheduler::pick::pick(ranks().into_iter().zip(0u64..)), Some(1), "the mailbox the resume reached runs before the earlier one");
@@ -5410,22 +5477,27 @@ mod store_call_tests {
         assert_eq!(ran_order([("mail", false), ("resume", true)]), ["resume", "mail"]);
     }
 
-    /// Whether the tick pass may wait for `Driver.t` when asked from the turn that runs the rest of a turn tagged
-    /// `serves`/`firing`, while the program waits on store call `f`.
-    fn resumed_rest_may_await_the_tick(serves: Option<&str>, firing: Option<(String, String)>) -> bool {
+    fn served_frame(frame: &str) -> Work {
+        Work::Frame(Arc::from(frame))
+    }
+
+    /// Whether the tick pass may wait for `Driver.t` when asked from the turn that runs the rest of a turn that is part
+    /// of `part_of`, while the program waits on store call `f`.
+    fn resumed_rest_may_await_the_tick(part_of: Option<Work>) -> bool {
         let kernel = keyed_rows();
         let pool = Arc::clone(kernel.owner_pool());
         let row = line("k1");
         let to = kernel.place_of_site("Line", "k1");
         pool.procs.with_or_new(&row, |proc| proc.queued = true);
-        pool.procs.with_or_new(&ProcessId::Program, |proc| proc.waits.push((u64::MAX, vec![WaitOn::Frame("f".to_string())])));
+        pool.procs.with_or_new(&ProcessId::Program, |proc| proc.waits.push((u64::MAX, vec![served_frame("f")])));
         let mut parking = MailboxTurn::new(pool.id(), to, MessageKind::Other, row.clone());
         let tags = Arc::get_mut(&mut parking).expect("unshared");
-        tags.serves = serves.map(str::to_string);
-        tags.firing = firing;
+        if let Some(work) = part_of {
+            tags.origin = tags.origin.also(work);
+        }
         kernel.park_turn(&kernel.mailbox_turn(parking), parked_turn(kernel.program_turn().idle_continuation()));
         let rest = pool.procs.with(&row, |proc| proc.take(0)).flatten().expect("the rest is queued");
-        let resumed = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &rest, None);
+        let resumed = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &rest);
         let ask = super::super::process_drive::AskId::mint();
         let entry = pool.note_asking(&kernel.mailbox_turn(resumed), row.clone(), ask);
         let may = pool.await_tick(ask, &driver_tick());
@@ -5437,17 +5509,18 @@ mod store_call_tests {
 
     #[test]
     fn a_resumed_rest_keeps_the_store_call_and_firing_of_the_turn_that_parked() {
-        assert!(!resumed_rest_may_await_the_tick(Some("f"), None), "the store call it serves was lost");
-        assert!(!resumed_rest_may_await_the_tick(None, Some(driver_tick())), "the firing it is a chain of was lost");
+        assert!(!resumed_rest_may_await_the_tick(Some(served_frame("f"))), "the store call it serves was lost");
+        let (trait_name, tick) = driver_tick();
+        assert!(!resumed_rest_may_await_the_tick(Some(Work::Tick(trait_name, tick))), "the firing it is a chain of was lost");
     }
 
     #[test]
     fn control_a_resumed_rest_of_an_untagged_turn_carries_no_tag() {
-        assert!(resumed_rest_may_await_the_tick(None, None));
+        assert!(resumed_rest_may_await_the_tick(None));
     }
 
-    /// The store-call tag of the turn that steps a unit called by a turn that serves `serves`.
-    fn called_turn_serves(serves: Option<&'static str>) -> Option<String> {
+    /// Whether the turn that steps a unit called by a turn that serves `serves` is part of store call `f`.
+    fn called_turn_serves(serves: Option<&'static str>) -> bool {
         let (done, got) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let kernel = keyed_rows();
@@ -5457,26 +5530,29 @@ mod store_call_tests {
             pool.procs.with_or_new(&row, |proc| proc.queued = true);
             let from = Some(pool.session_scheduler("viewer"));
             let mut sending = MailboxTurn::new(pool.id(), from, MessageKind::Other, ProcessId::viewer("viewer"));
-            Arc::get_mut(&mut sending).expect("unshared").serves = serves.map(str::to_string);
+            if let Some(frame) = serves {
+                let tags = Arc::get_mut(&mut sending).expect("unshared");
+                tags.origin = tags.origin.also(served_frame(frame));
+            }
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
             let parked = kernel.mailbox_turn(sending).start_dispatch("Line", Some("k1"), "WORK", Value::Null, None, None);
             let call = pool.procs.with(&row, |proc| proc.take(0)).flatten().expect("the call is queued");
-            let called = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &call, None);
+            let called = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &call);
             drop((call, parked));
             pool.procs.with(&row, |proc| proc.queued = false);
-            let _ = done.send(called.serves.clone());
+            let _ = done.send(called.origin.part_of(&served_frame("f")));
         });
         got.recv_timeout(std::time::Duration::from_secs(5)).expect("the call is sent and its sender does not wait in place")
     }
 
     #[test]
     fn a_called_units_turn_keeps_the_store_call_of_the_turn_that_called() {
-        assert_eq!(called_turn_serves(Some("f")).as_deref(), Some("f"), "the store call it serves was lost");
+        assert!(called_turn_serves(Some("f")), "the store call it serves was lost");
     }
 
     #[test]
     fn control_a_called_units_turn_of_an_untagged_caller_carries_no_store_call() {
-        assert_eq!(called_turn_serves(None), None);
+        assert!(!called_turn_serves(None));
     }
 
     /// `Asker`'s `GO`, run by the program on a turn tagged `serves`, dispatches `Desk.Target.HIT` to session `v`, which a
@@ -5502,12 +5578,12 @@ mod store_call_tests {
             if held {
                 pool.procs.with_or_new(&session, |proc| {
                     proc.held += 1;
-                    proc.waits.push((u64::MAX, vec![WaitOn::Frame("f".to_string())]));
+                    proc.waits.push((u64::MAX, vec![served_frame("f")]));
                 });
             }
             let start = super::super::viewer_dispatch::event_start("Asker".to_string(), Some(crate::process_result::RUNTIME_SINGLETON.to_string()), "GO".to_string(), Value::Null, None, None, None);
             let mut go = super::super::viewer_dispatch::ViewerDispatch::new(Some("v".to_string()), None, start);
-            go.serves = Some(serves.to_string());
+            go.origin = Origin::root().also(served_frame(serves));
             let reply = kernel.program_turn().post_dispatch(go, super::super::viewer_dispatch::PostTo::Program);
             reply.wait().expect("the asker is answered");
             let _ = done.send(pool.procs.with(&session, |proc| proc.queue.len()).unwrap_or(0));
@@ -5527,7 +5603,7 @@ mod store_call_tests {
     }
 
     fn parked_turn(continuation: crate::resumable::DispatchContinuation) -> YieldedTurn {
-        YieldedTurn { continuation, held: None, what: "parked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Default::default() }
+        YieldedTurn { continuation, held: None, what: "parked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: Origin::root() }
     }
 
     // EXEC-CONC-9a: a turn parked with no reply left to wait on is ready. Its rest is its process's next message, ahead of
@@ -5667,7 +5743,7 @@ mod store_call_tests {
         let pool = Arc::clone(&kernel.owners);
         let slot = Arc::new(CalledSlot::default());
         pool.calls.lock().open += 1;
-        drop(OwnerCall::new(Arc::clone(&slot), &pool, CallFrom::default()));
+        drop(OwnerCall::new(Arc::clone(&slot), &pool, &kernel.program_turn()));
         assert!(super::super::scheduler::host_wait::wait_for_reply(Some(&pool), &slot).expect("outside a turn").is_err(), "the caller was not woken with a failure");
         assert_eq!(kernel.owner_call_counts(), (0, 0));
     }
@@ -5759,7 +5835,7 @@ mod store_call_tests {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0, "woken before any reply");
-        drop(OwnerCall::new(Arc::clone(&slot), &pool, CallFrom::default()));
+        drop(OwnerCall::new(Arc::clone(&slot), &pool, &kernel.program_turn()));
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(slot.ready());
         assert!(super::super::scheduler::host_wait::wait_for_reply(Some(&pool), &slot).expect("outside a turn").is_err_and(|error| error.to_string().contains("owner ended")));
@@ -6627,26 +6703,13 @@ impl crate::kernel::Turn<'_> {
         let landing = self.call_landing(|| what.clone());
         let slot = Arc::new(CalledSlot::new(what, landing).tokened(unit.token()));
         pool.calls.lock().open += 1;
-        let mailbox = self.mailbox().filter(|mailbox| mailbox.pool == pool.id());
-        let from = CallFrom { program: mailbox.is_some_and(|mailbox| mailbox.process == ProcessId::Program), firing: mailbox.and_then(|mailbox| mailbox.firing.clone()), serves: mailbox.and_then(|mailbox| mailbox.served_call()) };
-        let call = OwnerCall::new(Arc::clone(&slot), pool, from);
+        let call = OwnerCall::new(Arc::clone(&slot), pool, self);
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %unit.trait_name(), event = %unit.event(), to = %to.spelled(), from = ?self.owner_index(), "owner:call");
-        let message = OwnerMessage::Call(Box::new(unit), call);
         // Judged and put under one lock, as a dispatch is.
-        let deposited = pool.procs.with_or_new(&to, |proc| {
-            if matches!(&message, OwnerMessage::Call(_, call) if proc.closes_call_cycle(&call.from)) {
-                return Err((message, true));
-            }
-            if proc.queue.len() >= MAILBOX_BOUND {
-                return Err((message, false));
-            }
-            Ok(pool.put_in(proc, message, Deposit::Bounded))
-        });
-        match deposited {
+        match pool.deposit(&to, OwnerMessage::Call(Box::new(unit), call), Deposit::Bounded) {
             Ok(true) => pool.start(to),
             Ok(false) => {}
-            Err((message, true)) => OwnerPool::refuse_all(vec![(to, message)]),
-            Err((message, false)) => pool.end_unrun(None, &to, message, Unrun::Refused),
+            Err((message, why)) => pool.turn_away(&to, message, why),
         }
         pool.calls.lock().waiting += 1;
         PendingCall { slot, pool: Arc::downgrade(pool) }
@@ -6711,23 +6774,28 @@ impl RuntimeKernel {
             _ => None,
         };
         let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(session));
-        let start = pool.deposit(&process, OwnerMessage::HostRun { work, context, kind }, if resume { Deposit::Front } else { Deposit::PastBound }).unwrap_or(false);
-        if start {
-            pool.start(process);
+        match pool.deposit(&process, OwnerMessage::HostRun { work, context, kind, origin: Origin::root() }, if resume { Deposit::Front } else { Deposit::PastBound }) {
+            Ok(true) => pool.start(process),
+            Ok(false) => {}
+            Err((message, why)) => pool.turn_away(&process, message, why),
         }
     }
 
     /// Post `answer` to `session`'s process. With no runner left to run it, it is dropped here, which answers it ended.
-    pub(crate) fn post_answer(&self, session: Option<&str>, answer: super::viewer_dispatch::AnswerContinuation) {
+    pub(crate) fn post_answer(&self, session: Option<&str>, mut answer: super::viewer_dispatch::AnswerContinuation) {
         let pool = self.owner_pool();
         if pool.runner().is_none() {
             return drop(answer);
         }
+        if let Some(asker) = answer.for_ask.and_then(|ask| pool.asker_origin(ask)) {
+            answer.origin.join(&asker);
+        }
         let process = host_process(session);
         let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(session.map(Arc::from)));
-        let start = pool.deposit(&process, OwnerMessage::Answer { answer: Box::new(answer), context }, Deposit::Front);
-        if let Ok(true) = start {
-            pool.start(process);
+        match pool.deposit(&process, OwnerMessage::Answer { answer: Box::new(answer), context }, Deposit::Front) {
+            Ok(true) => pool.start(process),
+            Ok(false) => {}
+            Err((message, why)) => pool.turn_away(&process, message, why),
         }
     }
 

@@ -233,6 +233,15 @@ impl IoPort {
         step.as_any().downcast_ref::<RunLedger>().map(|ledger| Arc::clone(&ledger.0))
     }
 
+    /// This port as the context carrying `ledger` sees the host: the run's view for a step-less context, else the
+    /// step's; `None` when `ledger` is not of this kernel.
+    pub(crate) fn view_for(&self, ledger: &dyn StepLedgerRef) -> Option<IoPort> {
+        Some(match Self::run_ledger_of(ledger) {
+            Some(run) => self.view_in(None, run),
+            None => self.view(Some(Self::step_of(ledger)?)),
+        })
+    }
+
     /// The step this view asks for.
     pub(crate) fn step_handle(&self) -> Option<&StepHandle> {
         self.step.as_ref()

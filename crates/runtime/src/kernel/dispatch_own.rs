@@ -41,8 +41,8 @@ impl Turn<'_> {
             payload,
         };
         let call = vec![Value::string(own.address.clone()), own.payload.clone()];
-        // A dispatch made while serving a store call is part of it: whoever waits on that call waits on it.
-        let serves = self.mailbox().and_then(|mailbox| mailbox.served_call());
+        // A dispatch a step makes of itself is part of the step's work, though its turn runs no message.
+        let origin = self.origin();
         // The dispatch runs once, in the work; the asking step runs again once it is answered.
         let work = GuestWorkOnce::asked(Box::new(move |answering, done| {
             let done = super::guests::owed(done);
@@ -51,7 +51,7 @@ impl Turn<'_> {
             let start = event_start(own.trait_name.clone(), Some(row.clone()), own.event.clone(), own.payload.clone(), None, None, None);
             let mut dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
                 .in_locale(asker.locale());
-            dispatch.serves = serves;
+            dispatch.origin = origin;
             let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
             drop(turn);
             reply.when_ready(move |result| done(own_answer(&kernel, &asker, own, &row, result)));

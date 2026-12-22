@@ -667,7 +667,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-544`
+- **G-ORBITAL-CORE-544** [owner-decision] — A row sent to a client is judged by the emitting trait's linked entity, or not at all, because a payload does not say which entity its rows belong to. Owner: orbital-core runtime (`kernel/viewer_scope.rs` `live_item_visible_to`, `effects/response.rs`, `effects/executor/persist.rs` `persist_written`, `kernel/client_leg.rs` `client_view`). Occurrences: (1) a trait bound to entity A that persists entity B has B's row judged by A's `@read` for peers, so an open A leaks an owner-scoped or `@read server` B to every peer; (2) the direct response to the client that caused a step carries a persist's written row and a server step's fetched rows with no `@read` check (G-ORBITAL-CORE-543 occurrence 3, ruled 2026-12-22 "origin client is read-filtered"); the gate cannot be applied in `delivered_to` because completions, running-call messages and error payloads are not rows and would be withheld with them. Two conforming designs await the owner: the refused row keeps its event and loses its fields (payload shape changes for `.lolo` success listeners), or the writer's own success answer is declared not a read. Both need the emit source to name the entity of its rows (a wire-shape change). Reproduction: by reading; (1) a trait linked to an open entity persists a row of an owner-scoped entity with a peer connected. Prevention rung: (3) a kernel twin test per door once ruled.
+  Severity: critical.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-545`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

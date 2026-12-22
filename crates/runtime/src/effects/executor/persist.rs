@@ -145,7 +145,7 @@ impl EffectExecutor {
     /// A refused plan as the message and the code a failed persist carries.
     fn refusal(denied: Denied) -> Refusal {
         match denied {
-            Denied::Access(denied) => (denied.into_message(), Some(ServerEffectCode::Denied)),
+            Denied::Access(denied) | Denied::Unjudged(denied) => (denied.into_message(), Some(ServerEffectCode::Denied)),
             Denied::Missing(message) => (message, None),
             Denied::Derived(message) => (message, Some(ServerEffectCode::DerivedFailed)),
         }
@@ -255,10 +255,11 @@ impl EffectExecutor {
         })
     }
 
-    /// An access policy refused a mutation: the failure is coded `denied` from the typed refusal.
-    pub(super) fn refused(denied: crate::entity_access::AccessDenied, code: &mut Option<ServerEffectCode>) -> String {
-        *code = Some(ServerEffectCode::Denied);
-        denied.into_message()
+    /// A write's rules refused it, or could not be evaluated: the failure's code comes from the typed refusal.
+    pub(super) fn refused(denied: Denied, code: &mut Option<ServerEffectCode>) -> String {
+        let (message, refused_as) = Self::refusal(denied);
+        *code = refused_as;
+        message
     }
 
     /// What one write outcome means as a persist result. A guarded write must carry the pre-image it was

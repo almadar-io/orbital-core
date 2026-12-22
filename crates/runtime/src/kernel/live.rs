@@ -701,7 +701,19 @@ mod tests {
 
     fn kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-        RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default())
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "LiveFixture", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Feeds",
+                "entity": { "name": "Entry", "persistence": "runtime", "read_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Feed", "linkedEntity": "Entry", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+                "pages": []
+            }]
+        }))
+        .expect("the program parses");
+        kernel.register_schema(schema).unwrap();
+        kernel
     }
 
     fn repeating_dispatch() -> (LiveBroadcastItem, EventResponse) {
@@ -1353,7 +1365,7 @@ mod tests {
             "orbitals": [{
                 "name": "People",
                 "entity": { "name": "Person", "identity": true, "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [], "pages": []
+                "traits": [{ "name": "Feed", "linkedEntity": "Person", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }], "pages": []
             }]
         }))
         .expect("the program parses");

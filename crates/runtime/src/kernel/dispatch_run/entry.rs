@@ -178,6 +178,8 @@ impl RuntimeKernel {
                 let kernel = Arc::downgrade(self);
                 let (outer, mut waiting) = pool.viewer_dispatches_reply_to();
                 waiting.resend = Some(resend.clone());
+                waiting.origin = by.origin();
+                let origin = waiting.origin.clone();
                 announce.when_ready(move |announced| {
                     let announced = match announced {
                         Err(error) => return outer.send(Err(error)),
@@ -188,7 +190,9 @@ impl RuntimeKernel {
                         let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) => Some(id.clone()), _ => None };
                         kernel.post_host_run(session.as_deref(), true, Box::new(move |_| {
                             drop(announcing);
-                            pool.resend(&resend, ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref())).when_ready(move |seeded| {
+                            let mut dispatch = ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref());
+                            dispatch.origin = origin;
+                            pool.resend(&resend, dispatch).when_ready(move |seeded| {
                                 outer.send(seeded.map(|seeded| announced.into_iter().chain(seeded).collect()));
                             });
                         }));
@@ -892,7 +896,7 @@ impl crate::kernel::Turn<'_> {
                         }
                         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                         self.schedule_point("reply-wait");
-                        let _wait = self.kernel().owner_pool().wait_holding(&parked, None);
+                        let _wait = self.kernel().owner_pool().wait_holding(&parked, None, &self.origin());
                         if let Err(error) = self.wait_as_host(&[crate::kernel::owners::ChildWait::Owner(slot)]) {
                             self.observe_dispatch(&parked.run, Some(error.to_string()));
                             return Err(DispatchError::Kernel(error));
@@ -922,7 +926,7 @@ impl crate::kernel::Turn<'_> {
                             parked.held = session.map(Box::new);
                             return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                         }
-                        let _wait = self.kernel().owner_pool().wait_holding(&parked, session.as_ref());
+                        let _wait = self.kernel().owner_pool().wait_holding(&parked, session.as_ref(), &self.origin());
                         if let Err(error) = self.wait_as_host(&waits) {
                             self.observe_dispatch(&parked.run, Some(error.to_string()));
                             return Err(DispatchError::Kernel(error));
@@ -957,7 +961,7 @@ impl crate::kernel::Turn<'_> {
                                 parked.held = session.map(Box::new);
                                 return Ok(Progress::Await { continuation: parked, requests: Vec::new() });
                             }
-                            let _wait = self.kernel().owner_pool().wait_holding(&parked, session.as_ref());
+                            let _wait = self.kernel().owner_pool().wait_holding(&parked, session.as_ref(), &self.origin());
                             if let Err(error) = self.wait_as_host(&[crate::kernel::owners::ChildWait::Store(call.clone())]) {
                                 call.give_up();
                                 self.end_asking_frame(&parked);

@@ -142,7 +142,7 @@ pub mod render_report;
 pub use config::{DispatchClock, KernelConfig};
 pub use orbital_core_base::dispatch_mode::{compute as compute_dispatch_mode, DispatchMode};
 pub use embed_index::EmbedIndex;
-pub use entity_access::{apply_read_access, check_mutation_access, collect_user_field_literals, role_satisfying_policy, AccessDenied, scope_fetched_rows, EntityAccessPolicies, EntityAccessTable};
+pub use entity_access::{apply_read_access, check_mutation_access, collect_user_field_literals, role_satisfying_policy, AccessDenied, Denied, scope_fetched_rows, EntityAccessPolicies, EntityAccessTable};
 pub use orbital_core_base::entity_vocabulary::{identity_field, user_field_of, vocabulary, EQUALITY_OPS};
 pub use entity_source::{EntitySource, InMemoryEntityCache, QueryAnswer};
 pub use kernel::{

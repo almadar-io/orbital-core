@@ -150,9 +150,9 @@ fn a_failed_membership_read_denies_the_read_and_the_write() {
     let policy = member_read();
     let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann")).unwrap();
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage").expect_err("the read cannot be judged");
     assert!(rows.is_empty());
-    assert_eq!(compile_predicate(&policy, &bound, PredicateRole::Policy, &|_| true).unwrap(), RowPredicate::Const { value: false });
+    assert!(compile_predicate(&policy, &bound, PredicateRole::Policy, &|_| true).is_err());
     assert!(create_as(&Failing, &viewer("ann"), &message("n", "c1", "ann")).is_err());
 }
 
@@ -162,7 +162,7 @@ fn an_entity_with_no_identity_relation_field_leaves_the_policy_refusing() {
     let policy = v(json!(["array/includes", "@held.Unrelated.channel", ["object/get", "@entity", "channel"]]));
     let bound = resolve_held(&policy, &identity_fields(), &*cache, &viewer("ann")).unwrap();
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage").expect_err("the read cannot be judged");
     assert!(rows.is_empty());
 }
 

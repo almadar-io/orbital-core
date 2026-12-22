@@ -154,6 +154,7 @@ pub mod runtime {
     pub use orbital_core_runtime::entity_access::role_satisfying_policy;
     pub use orbital_core_runtime::entity_access::scope_fetched_rows;
     pub use orbital_core_runtime::entity_access::AccessDenied;
+    pub use orbital_core_runtime::entity_access::Denied;
     pub use orbital_core_runtime::entity_access::EntityAccessPolicies;
     pub use orbital_core_runtime::entity_access::EntityAccessTable;
     pub use orbital_core_runtime::entity_source::EntitySource;

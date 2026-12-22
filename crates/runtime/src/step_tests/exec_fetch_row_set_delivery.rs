@@ -594,3 +594,15 @@ fn control_resolve_rows_omits_a_row_the_policy_judges_hidden() {
     assert_eq!(ids, vec!["t5"]);
     assert_eq!(page.total, 3);
 }
+
+#[test]
+fn resolve_rows_of_a_read_server_entity_is_refused_to_the_viewer_of_a_server_traits_ref() {
+    let mut program = serde_json::to_value(schema(json!({ "deliver": "ids" }), "persistent")).unwrap();
+    program["orbitals"][0]["entity"]["access_waivers"] = json!({ "read_server": "read by the server's traits" });
+    let (k, _) = seeded(RuntimeEnvironment::Server, from_json_value(&program).unwrap());
+    // control: the server trait's own fetch still reads the rows and makes the ref
+    let reference = reference_of(&k);
+    assert_eq!(reference.ids, vec!["t2", "t5"]);
+    let resolved = k.program_turn().resolve_rows(&reference);
+    assert!(resolved.as_ref().is_err_and(|e| e.contains("declares `@read server`")), "{resolved:?}");
+}

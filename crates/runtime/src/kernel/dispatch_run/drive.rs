@@ -159,10 +159,11 @@ impl RuntimeKernel {
 
     /// The leg of `ask`, whose driver's first pass is handed to the ask's frame mailbox, or run here on a kernel no host
     /// serves ([`RuntimeKernel::send_driver_pass`]).
-    pub(crate) fn store_leg(&self, ask: StoreAsk, driver: DispatchContinuation, seed: Option<String>, call: crate::kernel::store_park::StoreCall, context: Arc<crate::kernel::viewer_scope::RunContext>) -> StoreLeg {
+    pub(crate) fn store_leg(&self, ask: StoreAsk, driver: DispatchContinuation, seed: Option<String>, call: crate::kernel::store_park::StoreCall, context: Arc<crate::kernel::viewer_scope::RunContext>, origin: crate::kernel::process::Origin) -> StoreLeg {
         // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
         driver.run.context.carry_detached();
-        match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone(), context }) {
+        self.store_calls.join_origin(call.key(), &origin);
+        match self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone(), context, origin }) {
             Ok(()) => StoreLeg { ask, driver: None, seed, call, round: None },
             Err(pass) => StoreLeg { ask, driver: Some(pass.driver), seed, call, round: None },
         }
@@ -653,13 +654,14 @@ impl crate::kernel::Turn<'_> {
                             let traits = self.hold_driver_traits(&ask.driver).map_err(DispatchError::Kernel)?;
                             held.lock().extend(traits);
                         }
-                        let call = self.kernel().store_calls.call_for(&ask);
+                        let origin = self.origin();
+                        let call = self.kernel().store_calls.call_for(&ask, &origin);
                         if call.follows() {
                             legs.push_back(StoreLeg { ask, driver: None, seed: None, call, round: None });
                             continue;
                         }
                         match self.store_driver_run(&ask) {
-                            Ok(driver) => legs.push_back(self.kernel().store_leg(ask, driver, None, call, self.envelope())),
+                            Ok(driver) => legs.push_back(self.kernel().store_leg(ask, driver, None, call, self.envelope(), origin)),
                             Err(message) => {
                                 self.kernel().store_calls.land(call.key(), &DispatchOutcomes::default());
                                 let answer = RuntimeKernel::store_failed(&ask, message);
@@ -1004,7 +1006,7 @@ impl crate::kernel::Turn<'_> {
         match self.store_driver_run(&ask) {
             Ok(driver) => {
                 let call = self.kernel().store_calls.own(&ask);
-                Some(Box::new(self.kernel().store_leg(ask, driver, Some(origin), call, self.envelope())))
+                Some(Box::new(self.kernel().store_leg(ask, driver, Some(origin), call, self.envelope(), self.origin())))
             }
             Err(message) => {
                 tracing::warn!(driver = %ask.driver, %message, "kernel: store seed not sent");

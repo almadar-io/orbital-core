@@ -693,15 +693,21 @@ impl RuntimeKernel {
         self.presentation.theme_mode.read().unwrap_or_default()
     }
 
-    /// `ctx` with `@held` bound for `directives`, the memberships read from this kernel's own entity source, outside any
-    /// step: nothing is awaited there, and memberships that cannot be read leave the binding unresolved (refused).
-    pub(crate) fn held_ctx<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
-        crate::entity_access::bind_held(directives, &self.program().identity_fields, &*self.io, ctx).unwrap_or(std::borrow::Cow::Borrowed(ctx))
+    /// `ctx` with `@held` bound for `directives`, the memberships read from this kernel's own entity source; a failed or
+    /// awaited membership read is the fault.
+    pub(crate) fn held_read_ctx<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        self.held_read_from(&*self.io, directives, ctx)
     }
 
-    /// [`Self::held_ctx`] for a read, which a failed membership read fails.
-    pub(crate) fn held_read_ctx<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
-        match crate::entity_access::bind_held_read(directives, &self.program().identity_fields, &*self.io, ctx) {
+    /// [`Self::held_read_ctx`] for a read the step `step` makes: the memberships are asked as that step, so a host that
+    /// answers later parks it (EXEC-CONC-9a).
+    pub(crate) fn step_held_read_ctx<'a>(&self, step: &BindingContext, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        let port = step.step_role().ledger.as_deref().and_then(|ledger| self.io.view_for(ledger));
+        self.held_read_from(port.as_ref().unwrap_or(&self.io), directives, ctx)
+    }
+
+    fn held_read_from<'a>(&self, source: &dyn EntitySource, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        match crate::entity_access::bind_held_read(directives, &self.program().identity_fields, source, ctx) {
             (_, Some(fault)) => Err(fault),
             (bound, None) => Ok(bound),
         }
@@ -729,20 +735,20 @@ impl RuntimeKernel {
 
     /// Whether the client viewing as `viewer` may be sent the row a live item carries: the read gate and `@read` of the
     /// entity the emitting trait is bound to (the JS twin: `isRowVisibleToViewer`). One readable judged row admits the
-    /// item; a row that cannot be judged is an error. An item whose trait or entity does not resolve is visible to
-    /// everyone.
+    /// item. `Ok(false)` is a judged refusal; a row that cannot be judged, or an item whose trait or entity does not
+    /// resolve, is an error.
     pub fn live_item_visible_to(
         &self,
         item: &crate::effects::LiveBroadcastItem,
         viewer: &Value,
     ) -> Result<bool, KernelError> {
-        let Some(entity) = item
-            .source
-            .r#trait
-            .as_deref()
-            .and_then(|t| self.linked_entity_of(t))
-        else {
-            return Ok(true);
+        let emitter = item.source.r#trait.as_deref();
+        let Some(entity) = emitter.and_then(|t| self.linked_entity_of(t)).filter(|e| self.program().entity_policies.contains_key(e)) else {
+            return Err(KernelError::Internal(format!(
+                "live item {}: the entity of its emitting trait ({}) does not resolve, so no viewer's read can be judged",
+                item.event,
+                emitter.unwrap_or("none named")
+            )));
         };
         let mut rows = item.judged_rows();
         self.retain_readable_by(&entity, &mut rows, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;

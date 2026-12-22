@@ -1,6 +1,7 @@
 //! The identity of a process of the program (EXEC-CONC-15): the owner of one mailbox in the owner pool's one table.
 //! Where a scheduler places it is not its identity.
 
+use super::process_drive::AskId;
 use hashbrown::Equivalent;
 use orbital_core_base::session_key::SessionKey;
 use std::hash::{Hash, Hasher};
@@ -153,6 +154,70 @@ impl From<&SessionKey> for ProcessId {
     }
 }
 
+/// A piece of work a process can wait on and a message can be part of (EXEC-CONC-14).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Work {
+    /// Done by, or needing, the program's process.
+    Program,
+    /// A due tick's firing.
+    Tick(String, String),
+    /// A store call.
+    Frame(Arc<str>),
+    /// An owner call.
+    Call(u64),
+    /// A host ask.
+    Ask(AskId),
+}
+
+/// The works a message or turn is part of. Never serialized or recorded. Empty allocates nothing; a clone shares.
+#[derive(Clone, Debug)]
+pub(crate) struct Origin(Option<Arc<[Work]>>);
+
+impl Origin {
+    /// Work nobody waits on.
+    pub(crate) const fn root() -> Self {
+        Origin(None)
+    }
+
+    fn works(&self) -> &[Work] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn part_of(&self, work: &Work) -> bool {
+        self.works().contains(work)
+    }
+
+    /// This origin and `work` too.
+    #[must_use]
+    pub(crate) fn also(&self, work: Work) -> Self {
+        if self.part_of(&work) {
+            return self.clone();
+        }
+        Origin(Some(self.works().iter().cloned().chain(std::iter::once(work)).collect()))
+    }
+
+    pub(crate) fn join(&mut self, other: &Origin) {
+        if other.works().iter().all(|work| self.part_of(work)) {
+            return;
+        }
+        if self.0.is_none() {
+            self.0.clone_from(&other.0);
+            return;
+        }
+        let added = other.works().iter().filter(|work| !self.part_of(work));
+        self.0 = Some(self.works().iter().chain(added).cloned().collect::<Vec<_>>().into());
+    }
+}
+
+// A set: the order the works were added in is not part of it.
+impl PartialEq for Origin {
+    fn eq(&self, other: &Self) -> bool {
+        self.works().len() == other.works().len() && other.works().iter().all(|work| self.part_of(work))
+    }
+}
+
+impl Eq for Origin {}
+
 /// The kind of an owner's message, as a record names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -265,9 +330,47 @@ impl RecordedEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordedEntry, RecordedMessage};
+    use super::{Origin, RecordedEntry, RecordedMessage, Work};
     use orbital_core_base::json_value::from_json_str;
     use orbital_core_base::value::Value;
+    use std::sync::Arc;
+
+    fn frame(key: &str) -> Work {
+        Work::Frame(Arc::from(key))
+    }
+
+    #[test]
+    fn the_root_origin_is_part_of_nothing_and_equals_another_root() {
+        assert!(!Origin::root().part_of(&Work::Program));
+        assert_eq!(Origin::root(), Origin::root());
+        assert!(Origin::root().0.is_none());
+        assert_ne!(Origin::root(), Origin::root().also(Work::Program));
+    }
+
+    #[test]
+    fn also_adds_one_work_and_leaves_the_origin_it_started_from() {
+        let first = Origin::root().also(frame("a"));
+        let second = first.also(Work::Call(1));
+        assert!(second.part_of(&frame("a")) && second.part_of(&Work::Call(1)));
+        assert!(!first.part_of(&Work::Call(1)));
+        assert!(!second.part_of(&frame("b")) && !second.part_of(&Work::Call(2)));
+        assert_eq!(second.also(frame("a")), second);
+    }
+
+    #[test]
+    fn join_is_the_union_whatever_the_order() {
+        let tick = Work::Tick("T".to_string(), "beat".to_string());
+        let left = Origin::root().also(frame("a")).also(tick.clone());
+        let right = Origin::root().also(tick.clone()).also(Work::Program);
+        let mut joined = left.clone();
+        joined.join(&right);
+        assert_eq!(joined, Origin::root().also(Work::Program).also(tick).also(frame("a")));
+        let mut from_root = Origin::root();
+        from_root.join(&left);
+        assert_eq!(from_root, left);
+        joined.join(&Origin::root());
+        assert!(joined.part_of(&Work::Program));
+    }
 
     fn read(text: &str) -> Result<RecordedEntry, String> {
         RecordedEntry::read(&from_json_str::<Value>(text).unwrap())

@@ -1462,7 +1462,7 @@
     },
     {
       "name": "dynamic-field-unresolved-policy",
-      "why": "a policy that cannot be specialised hides every row, a dynamic field name included",
+      "why": "a policy whose binding names nothing is not compiled: the read cannot be judged",
       "bindings": {},
       "sexpr": {
         "readPolicy": [
@@ -1476,12 +1476,7 @@
         ]
       },
       "expect": {
-        "compiled": {
-          "policy": {
-            "kind": "const",
-            "value": false
-          }
-        }
+        "interpreted": "not-expressible"
       }
     },
     {
