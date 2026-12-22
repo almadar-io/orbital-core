@@ -5,8 +5,12 @@
 use std::prelude::v1::*;
 
 use crate::link::linked;
-use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::effect_types::{parse_effect, Effect};
+use orbital_core_base::language_data::LanguageDataError;
+use orbital_core_base::schema::sexpr::SObject;
+use orbital_core_base::schema::types::{ListenSource, OrbitalSchema};
 use orbital_core_base::slots::{slot_role, SlotRole};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A transition whose `render-ui` effects render into a non-`main` slot — i.e. an
 /// "open this modal/drawer/overlay/toast/hud" transition. The canonical enumerator
@@ -22,23 +26,9 @@ pub struct SlotTransition {
     pub guarded: bool,
 }
 
-/// Enumerate every transition across `schema` whose effects target a non-`main` slot
-/// with REAL content — i.e. an "open this modal/drawer/overlay/toast/hud" transition.
-/// A `(render-ui <slot> null)` effect *clears* the slot (the closed-circuit convention
-/// every `CLOSE`/`SAVE`/`CANCEL` arm uses to tear the overlay back down) and must NOT
-/// count as an open path (§104 ledger): `modal_open_paths` drives each entry here as a
-/// literal top-level dispatch with a synthesized/empty payload, so a close transition
-/// admitted here fires that close event (and any `listens { Trait.CLOSE -> ... }` bare
-/// route riding it) with an unrealistic empty payload the real event would never carry —
-/// a render_probe artifact, not a genuine payload-forwarding defect (confirmed: a real,
-/// non-empty payload forwards through a bare route unchanged — `bare_listen_route_
-/// forwards_source_payload_unchanged` in `tests/cross_trait_dispatch.rs`).
-/// Effects are parsed through the canonical [`orbital_core_base::effect_types::parse_effect`]. One entry
-/// per (transition source state, distinct non-main slot).
-pub fn non_main_slot_transitions(
-    schema: &OrbitalSchema,
-) -> Result<Vec<SlotTransition>, orbital_core_base::language_data::LanguageDataError> {
-    use std::collections::BTreeSet;
+/// One entry per (source state, non-`main` slot) of every transition that renders content into that slot.
+/// A `null` render clears the slot, so it is not an open path: driving it would fire a close with an empty payload.
+pub fn non_main_slot_transitions(schema: &OrbitalSchema) -> Result<Vec<SlotTransition>, LanguageDataError> {
     let mut out = Vec::new();
     for orbital in &schema.orbitals {
         for tr in &orbital.traits {
@@ -49,9 +39,7 @@ pub fn non_main_slot_transitions(
                 let Some(effects) = &t.effects else { continue };
                 let mut slots: BTreeSet<String> = BTreeSet::new();
                 for eff in effects {
-                    if let Some(orbital_core_base::effect_types::Effect::RenderUi { slot, content }) =
-                        orbital_core_base::effect_types::parse_effect(eff)?
-                    {
+                    if let Some(Effect::RenderUi { slot, content }) = parse_effect(eff)? {
                         if slot_role(&slot) != SlotRole::Main && !content.is_null() {
                             slots.insert(slot);
                         }
@@ -89,18 +77,15 @@ pub struct ModalOpenPath {
     /// The modal trait's own event the open fires (the listen's `triggers`, or the source event).
     pub modal_event: String,
     /// The listen's declared payload mapping from the source event into `modal_event`.
-    pub payload_mapping: Option<orbital_core_base::schema::sexpr::SObject>,
+    pub payload_mapping: Option<SObject>,
 }
 
 /// For every non-`main` slot transition, resolve the (source trait, source event) that
 /// opens it: if the modal trait `listens` for the transition's event from another trait,
 /// that emitter is the source; otherwise the modal trait opens it directly.
-pub fn modal_open_paths(
-    schema: &OrbitalSchema,
-) -> Result<Vec<ModalOpenPath>, orbital_core_base::language_data::LanguageDataError> {
-    type ListenRoute = (String, String, Option<orbital_core_base::schema::sexpr::SObject>);
-    let mut listen_index: std::collections::HashMap<(String, String), Vec<ListenRoute>> =
-        std::collections::HashMap::new();
+pub fn modal_open_paths(schema: &OrbitalSchema) -> Result<Vec<ModalOpenPath>, LanguageDataError> {
+    type ListenRoute = (String, String, Option<SObject>);
+    let mut listen_index: HashMap<(String, String), Vec<ListenRoute>> = HashMap::new();
     for orbital in &schema.orbitals {
         for tr in &orbital.traits {
             let Some(td) = linked(tr) else {
@@ -109,7 +94,7 @@ pub fn modal_open_paths(
             let Some(listens) = &td.listens else { continue };
             for l in listens {
                 let triggers = l.triggers.as_deref().unwrap_or(&l.event);
-                if let Some(src) = listen_source_trait(&l.source) {
+                if let Some(src) = listen_source_trait(l.source.as_ref()) {
                     listen_index
                         .entry((td.name.clone(), triggers.to_string()))
                         .or_default()
@@ -147,8 +132,7 @@ pub fn modal_open_paths(
     Ok(paths)
 }
 
-fn listen_source_trait(source: &Option<orbital_core_base::schema::types::ListenSource>) -> Option<&str> {
-    use orbital_core_base::schema::types::ListenSource;
+fn listen_source_trait(source: Option<&ListenSource>) -> Option<&str> {
     match source {
         Some(ListenSource::Trait { trait_name, .. }) | Some(ListenSource::Orbital { trait_name, .. }) => {
             Some(trait_name.as_str())
@@ -174,10 +158,8 @@ fn listen_source_trait(source: &Option<orbital_core_base::schema::types::ListenS
 /// landing on initial") because a modal's own close arm legitimately lands back on the
 /// initial state WITH a `render-ui <overlay> null` clearing effect — that must not
 /// disqualify it.
-pub fn overlay_only_traits(
-    schema: &OrbitalSchema,
-) -> Result<std::collections::HashSet<String>, orbital_core_base::language_data::LanguageDataError> {
-    let mut out = std::collections::HashSet::new();
+pub fn overlay_only_traits(schema: &OrbitalSchema) -> Result<HashSet<String>, LanguageDataError> {
+    let mut out = HashSet::new();
     for orbital in &schema.orbitals {
         for tr in &orbital.traits {
             let Some(td) = linked(tr) else {
@@ -193,9 +175,7 @@ pub fn overlay_only_traits(
             for t in &sm.transitions {
                 let Some(effects) = &t.effects else { continue };
                 for eff in effects {
-                    if let Some(orbital_core_base::effect_types::Effect::RenderUi { slot, .. }) =
-                        orbital_core_base::effect_types::parse_effect(eff)?
-                    {
+                    if let Some(Effect::RenderUi { slot, .. }) = parse_effect(eff)? {
                         if t.event == "INIT" && t.from.matches(&initial.name) {
                             initial_has_render = true;
                         }

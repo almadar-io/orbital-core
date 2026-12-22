@@ -164,6 +164,11 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<crate::client::bridge::ReseedPlan>();
     collect.visit::<crate::client::ClientIn>();
     collect.visit::<crate::client::ClientOut>();
+    collect.visit::<orbital_core_base::kv_wire::KvCheckWire>();
+    collect.visit::<orbital_core_base::kv_wire::KvEntryWire>();
+    collect.visit::<crate::client::client_core::HostAskRouteWire>();
+    collect.visit::<orbital_core_base::event_wires::EventWire>();
+    collect.visit::<orbital_core_base::lolo_lexer::LoloToken>();
     collect.visit::<orbital_core_base::failure::FailureKind>();
     collect.visit::<orbital_core_base::failure::Refusal>();
     collect.visit::<orbital_core_base::os::OsErrorKind>();
@@ -1086,6 +1091,20 @@ const GUARDED: &[&str] = &[
     "PlayedStep",
     "LiveBroadcastItem",
     "RefusalWire",
+    "EvalOutcomeWire",
+    "GuardOutcomeWire",
+    "EvalTracedWire",
+    "KvCheckWire",
+    "KvEntryWire",
+    "HostAskRouteWire",
+    "EventWire",
+    "LoloToken",
+    "ClientOut",
+    "PageCircuit",
+    "TraitSurface",
+    "DispatchMode",
+    "MountSeed",
+    "FrameDelta",
 ];
 
 
@@ -1509,6 +1528,10 @@ fn every_wire_type_is_declared() {
         "EvalTracedWire",
         "EvalStepWire",
         "EvalStepKind",
+        "KvEntryWire",
+        "EventWire",
+        "LoloToken",
+        "LoloTokenKind",
     ] {
         assert!(
             ts.contains(&format!("export type {name} = ")),
@@ -1650,6 +1673,6 @@ fn the_types_decoded_by_their_printed_shape_alone_are_the_ones_serde_cannot_desc
     }
     let fallbacks = strict.fallbacks.borrow();
     let names: Vec<&str> = fallbacks.keys().map(String::as_str).collect();
-    assert_eq!(names, ["Accepted", "CanvasTheme", "ClientEffect", "DispatchMode", "FrameDispatch", "FrameOp", "GrantAnchor", "NetPart", "OsOp", "PlayedStep", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "Settled"], "{fallbacks:#?}");
+    assert_eq!(names, ["Accepted", "CanvasTheme", "ClientEffect", "DispatchMode", "FrameDispatch", "FrameOp", "GrantAnchor", "KvCheckWire", "NetPart", "OsOp", "PlayedStep", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "Settled"], "{fallbacks:#?}");
     assert!(!fallbacks.contains_key("IoRequestWire"), "control: IoRequestWire is decoded from its serde derive");
 }

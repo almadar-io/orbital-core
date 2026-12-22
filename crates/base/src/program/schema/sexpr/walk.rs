@@ -179,6 +179,69 @@ pub(super) fn plan_value_sources(
     ValueSourceSlots::of_semantics(sem)?.apply(arg_count, is_lambda, condition_dead, walk.skip_dead_branches)
 }
 
+/// How [`SExpression::walk_value_slots`] goes on from a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotStep {
+    /// The node is a source: nothing under it is walked.
+    Source,
+    /// The node is a written-out list: walk its items from this index.
+    Items(usize),
+    /// Follow the declared value slots; a node with none is a source.
+    Slots,
+}
+
+impl SExpression {
+    /// Walks the declared value slots under `self`, giving `found` each source and its path of raw child indices,
+    /// `path` being the path of `self`. False when some slot could not be followed (a lambda with no body); the
+    /// walk goes on past it.
+    pub(crate) fn walk_value_slots<'a>(
+        &'a self,
+        walk: &ValueWalk<'_>,
+        step: &dyn Fn(&SExpression) -> SlotStep,
+        path: &mut Vec<usize>,
+        found: &mut dyn FnMut(&[usize], &'a SExpression),
+    ) -> bool {
+        let mut complete = true;
+        match step(self) {
+            SlotStep::Source => found(path, self),
+            SlotStep::Items(from) => {
+                for (at, item) in self.as_array().into_iter().flatten().enumerate().skip(from) {
+                    path.push(at);
+                    complete &= item.walk_value_slots(walk, step, path, found);
+                    path.pop();
+                }
+            }
+            SlotStep::Slots => {
+                let (Some(slots), Some(args)) = (self.value_source_slots(walk), self.arguments()) else {
+                    found(path, self);
+                    return true;
+                };
+                for slot in slots {
+                    let at = slot.arg();
+                    let Some(arg) = args.get(at) else {
+                        complete = false;
+                        continue;
+                    };
+                    path.push(at + 1);
+                    match slot {
+                        ValueSlot::Arg(_) => complete &= arg.walk_value_slots(walk, step, path, found),
+                        ValueSlot::LambdaBody(_) => match (arg.as_array(), crate::persist_batch::lambda_body(arg)) {
+                            (Some(lambda), Some(body)) => {
+                                path.push(lambda.len() - 1);
+                                complete &= body.walk_value_slots(walk, step, path, found);
+                                path.pop();
+                            }
+                            _ => complete = false,
+                        },
+                    }
+                    path.pop();
+                }
+            }
+        }
+        complete
+    }
+}
+
 /// Borrowed view of a recognized FC-5 dynamic-children tuple
 /// (`["array/map", collection, ["fn", param, item_node]]`). Produced by
 /// [`SExpression::as_mapped_children`].
@@ -220,14 +283,14 @@ impl StringsAndCalls<'_, '_> {
             SExpression::Array(items) => {
                 let at = crate::value::Shared::as_ptr(items) as usize;
                 let shared = crate::value::Shared::is_shared(items);
-                if !(crate::def_refs::counted_before(at, shared) || crate::def_refs::tallied_before(at, shared)) {
+                if !crate::def_refs::seen_before(at, shared) {
                     self.list(items.as_slice());
                 }
             }
             SExpression::Object(fields) => {
                 let at = crate::value::Shared::as_ptr(fields) as usize;
                 let shared = crate::value::Shared::is_shared(fields);
-                if !(crate::def_refs::counted_before(at, shared) || crate::def_refs::tallied_before(at, shared)) {
+                if !crate::def_refs::seen_before(at, shared) {
                     for (_, value) in fields.iter() {
                         self.node(value);
                     }

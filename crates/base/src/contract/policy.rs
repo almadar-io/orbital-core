@@ -34,12 +34,10 @@ pub fn mock_candidates(declared: &str) -> Vec<&str> {
 /// `validate_entity_uniqueness`, so the first match is the only match.
 pub fn identity_entity_def(schema: &OrbitalSchema) -> Option<&EntityDefinition> {
     schema.orbitals.iter().find_map(|orbital| {
-        std::iter::once(&orbital.entity)
-            .chain(orbital.auxiliary_entities.iter().flatten())
-            .find_map(|er| match er {
-                EntityRef::Inline(def) if def.identity => Some(def),
-                _ => None,
-            })
+        orbital.entity_refs().find_map(|er| match er {
+            EntityRef::Inline(def) if def.identity => Some(def),
+            _ => None,
+        })
     })
 }
 
@@ -52,9 +50,7 @@ pub fn inline_entity_defs(schema: &OrbitalSchema) -> Vec<&EntityDefinition> {
     schema
         .orbitals
         .iter()
-        .flat_map(|orbital| {
-            std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten())
-        })
+        .flat_map(|orbital| orbital.entity_refs())
         .filter_map(|er| match er {
             EntityRef::Inline(def) => Some(def),
             _ => None,
@@ -74,7 +70,7 @@ pub fn bind_user_relations(schema: &mut OrbitalSchema) {
         })
     });
     for orbital in &mut schema.orbitals {
-        for er in std::iter::once(&mut orbital.entity).chain(orbital.auxiliary_entities.iter_mut().flatten()) {
+        for er in orbital.entity_refs_mut() {
             let EntityRef::Inline(def) = er else { continue };
             for field in &mut def.fields {
                 if field.relation.as_ref().is_none_or(|r| r.entity != "@user") {

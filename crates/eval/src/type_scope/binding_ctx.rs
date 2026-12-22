@@ -99,31 +99,10 @@ impl TypeCtx for ExprReturnCtx<'_> {
             _ => {
                 // Only a payload field of a primitive kind has a type here: a struct-, list- or entity-typed one is
                 // carried as a bare kind string, which says nothing of its shape.
-                const PRIMITIVE_KINDS: [&str; 16] = [
-                    "string",
-                    "number",
-                    "boolean",
-                    "date",
-                    "datetime",
-                    "timestamp",
-                    "instant",
-                    "email",
-                    "url",
-                    "phone",
-                    "uuid",
-                    "image",
-                    "money",
-                    "bytes",
-                    "int",
-                    "float",
-                ];
                 let mut names: Vec<&String> = self
                     .payload
                     .iter()
-                    .filter(|(_, kind)| {
-                        PRIMITIVE_KINDS.contains(&kind.as_str())
-                            || orbital_core_base::num_width::NumWidth::from_name(kind).is_some()
-                    })
+                    .filter(|(_, kind)| orbital_core_base::schema::is_primitive_kind(kind))
                     .map(|(n, _)| n)
                     .collect();
                 names.sort();
@@ -219,8 +198,7 @@ impl TypeCtx for ExprReturnCtx<'_> {
         use orbital_core_base::schema::EntityRef;
         let schema = self.schema?;
         let declared = schema.orbitals.iter().find_map(|o| {
-            std::iter::once(&o.entity)
-                .chain(o.auxiliary_entities.iter().flatten())
+            o.entity_refs()
                 .find_map(|e| match e {
                     EntityRef::Inline(def) if def.name == name => Some(def.fields.as_slice()),
                     _ => None,

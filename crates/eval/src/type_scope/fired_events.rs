@@ -240,10 +240,8 @@ fn sexpr_has_dynamic_event_binding(
         SExpression::Object(obj) => {
             for (key, value) in obj.iter() {
                 if event_keys.contains(key.as_str()) {
-                    if let SExpression::String(s) = value {
-                        if s.starts_with('@') {
-                            return true;
-                        }
+                    if value.is_binding() {
+                        return true;
                     }
                 }
                 if sexpr_has_dynamic_event_binding(value, event_keys) {
@@ -410,29 +408,7 @@ fn collect_fired_with_knobs(
             let event_keys = ui_event_prop_names();
             for (key, value) in obj.iter() {
                 if event_keys.contains(key.as_str()) {
-                    // A value contributes every declared source that can
-                    // actually render — a branch whose condition provably
-                    // never fires contributes none (`live_sources`; renames
-                    // and descriptor rewrites use `all_sources`, every branch
-                    // even when dead).
-                    for leaf in value.value_leaves(&live_sources()) {
-                        if let SExpression::String(s) = leaf {
-                            // Skip bindings (`@entity.X`, `@payload.Y`) —
-                            // those resolve at runtime to event-name
-                            // strings, but at static analysis we can't know
-                            // the value. Treating `@`-prefixed strings as
-                            // fired would suppress legitimate orphan
-                            // detection.
-                            // …and skip bus-excluded names. A `Button
-                            // action={INIT}` is a DEAD control (the bus never
-                            // delivers INIT/LOAD/$MOUNT), so counting it as an
-                            // emitter let the dead button suppress the very
-                            // warning that would have found it.
-                            if !s.starts_with('@') && !is_bus_excluded_event(s) {
-                                fired.by_control.insert((trait_name.to_string(), s.clone().into_inner()));
-                            }
-                        }
-                    }
+                    insert_control_leaves(trait_name, value, fired);
                 }
                 // `event-map` props (`control-grid.directionEvents`,
                 // `canvas.keyMap`): the prop's own value is an OBJECT whose
@@ -442,15 +418,7 @@ fn collect_fired_with_knobs(
                 if event_map_prop_names().contains(key.as_str()) {
                     if let SExpression::Object(map_values) = value {
                         for map_value in map_values.values() {
-                            for leaf in map_value.value_leaves(&live_sources()) {
-                                if let SExpression::String(s) = leaf {
-                                    if !s.starts_with('@') && !is_bus_excluded_event(s) {
-                                        fired
-                                            .by_control
-                                            .insert((trait_name.to_string(), s.clone().into_inner()));
-                                    }
-                                }
-                            }
+                            insert_control_leaves(trait_name, map_value, fired);
                         }
                     }
                 }
@@ -458,6 +426,19 @@ fn collect_fired_with_knobs(
             }
         }
         _ => {}
+    }
+}
+
+/// Inserts the event names a control's `value` can render: every source that can actually render (a branch whose
+/// condition provably never fires contributes none). A binding is unknown statically, and a bus-excluded name
+/// (`INIT`, `LOAD`, `$MOUNT`) is never delivered, so neither counts as an emitter.
+fn insert_control_leaves(trait_name: &str, value: &SExpression, fired: &mut FiredEvents) {
+    for leaf in value.value_leaves(&live_sources()) {
+        if let SExpression::String(s) = leaf {
+            if !leaf.is_binding() && !is_bus_excluded_event(s) {
+                fired.by_control.insert((trait_name.to_string(), s.clone().into_inner()));
+            }
+        }
     }
 }
 

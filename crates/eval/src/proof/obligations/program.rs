@@ -77,9 +77,7 @@ impl<'a> Program<'a> {
                     traits.push(&**td);
                 }
             }
-            for e in
-                std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten())
-            {
+            for e in orbital.entity_refs() {
                 if let EntityRef::Inline(def) = e {
                     entities.push(def);
                 }

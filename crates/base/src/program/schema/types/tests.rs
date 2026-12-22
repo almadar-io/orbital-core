@@ -1864,3 +1864,18 @@ mod sh3_refusals {
         accepts::<TickDefinition>(tick(json!("5s")));
     }
 }
+
+#[test]
+fn every_field_type_name_is_a_primitive_kind_or_one_of_the_shaped_ones() {
+    let shaped = [
+        "array", "object", "enum", "relation", "trait", "orbital", "behavior", "slot", "pattern", "node", "event",
+        "union", "tuple",
+    ];
+    for name in super::FIELD_TYPE_NAMES {
+        assert_eq!(super::is_primitive_kind(name), !shaped.contains(name), "{name}");
+    }
+    assert!(super::is_primitive_kind("float"), "a spelled alias of number");
+    for text in ["Order", "[string]", "Map<string,number>", "json"] {
+        assert!(!super::is_primitive_kind(text), "control: {text}");
+    }
+}

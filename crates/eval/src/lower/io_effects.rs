@@ -1,5 +1,6 @@
 //! Lowering effects that ask the host: services, HTTP, stores, OS, credentials and OAuth.
 
+use super::options::call_service_layout;
 use super::*;
 
 impl NodeLowerer {
@@ -22,27 +23,21 @@ impl NodeLowerer {
         // Detect trailing options object carrying `emit:` and/or `key:`. Only
         // pulled out of the args list if it carries one of them — a plain
         // trailing object is still treated as the call's args payload.
-        let mut args_end = args.len();
+        let (payload, envelope) = call_service_layout(args);
         let mut emit_cfg: Option<OirEmitConfig> = None;
         let mut key: Option<OirExpr> = None;
 
-        if args.len() > 3 {
-            if let SExpression::Object(obj) = &args[args.len() - 1] {
-                if obj.contains_key("emit") || obj.contains_key("key") {
-                    emit_cfg = self.extract_emit_config(obj)?;
-                    key = match obj.get("key") {
-                        None | Some(SExpression::Null) => None,
-                        Some(k) => Some(self.resolve_sexpr(k)?),
-                    };
-                    args_end -= 1;
-                }
-            }
+        if let Some(obj) = envelope {
+            emit_cfg = self.extract_emit_config(obj)?;
+            key = match obj.get("key") {
+                None | Some(SExpression::Null) => None,
+                Some(k) => Some(self.resolve_sexpr(k)?),
+            };
         }
 
-        let call_args = if args_end > 2 {
-            self.resolve_sexpr(&args[args_end - 1])?
-        } else {
-            OirExpr::object(orbital_core_base::ir::expr::OirFields::default())
+        let call_args = match payload {
+            Some(payload) => self.resolve_sexpr(payload)?,
+            None => OirExpr::object(orbital_core_base::ir::expr::OirFields::default()),
         };
 
         let mut effect = OirEffect::call_service(service, method, call_args);

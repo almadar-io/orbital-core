@@ -39,24 +39,37 @@ pub struct TraitOverrides {
 }
 
 /// A trait of an installed behavior plus its recorded overrides: the typed form of `{"behavior", "trait", ...overrides}`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TraitValue {
     pub behavior: String,
     #[serde(rename = "trait")]
     pub trait_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<IndexMap<String, SExpression>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub events: Option<IndexMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fields: Option<IndexMap<String, String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub listens: Option<Vec<ListenDefinition>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub emits_scope: Option<EventScope>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub linked_entity: Option<String>,
+    #[serde(flatten)]
+    pub overrides: TraitOverrides,
+}
+
+// serde refuses `deny_unknown_fields` beside `flatten`, so the identity keys are taken out by hand and the
+// rest is read strictly as the one override shape.
+impl<'de> Deserialize<'de> for TraitValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut record = Value::deserialize(deserializer)?;
+        let behavior = take_text(&mut record, "behavior", "a trait value")?;
+        let trait_name = take_text(&mut record, "trait", "a trait value")?;
+        let overrides = crate::value_deserialize::from_value_at_path(&record).map_err(D::Error::custom)?;
+        Ok(Self { behavior, trait_name, overrides })
+    }
+}
+
+fn take_text<E: serde::de::Error>(record: &mut Value, key: &str, what: &str) -> Result<String, E> {
+    let Value::Object(fields) = record else {
+        return Err(E::custom(format!("{what} is a record")));
+    };
+    match fields.shift_remove(key) {
+        Some(Value::String(text)) => Ok(text.to_string()),
+        _ => Err(E::custom(format!("{what} needs a text `{key}`"))),
+    }
 }
 
 /// One import an orbital value's own sibling traits compose from.
@@ -95,21 +108,16 @@ pub struct OrbitalValue {
     pub body: OrbitalOverrides,
 }
 
-// serde refuses `deny_unknown_fields` beside `flatten`, so the identity keys are taken out by hand and the
-// rest is read strictly as the one body shape.
 impl<'de> Deserialize<'de> for OrbitalValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
-        let Value::Object(mut fields) = Value::deserialize(deserializer)? else {
+        let mut record = Value::deserialize(deserializer)?;
+        let behavior = take_text(&mut record, "behavior", "an orbital value")?;
+        let orbital = take_text(&mut record, "orbital", "an orbital value")?;
+        let Value::Object(mut fields) = record else {
             return Err(D::Error::custom("an orbital value is a record"));
         };
         let mut take = |key: &str| fields.shift_remove(key);
-        let text = |value: Option<Value>, key: &str| match value {
-            Some(Value::String(text)) => Ok(text.to_string()),
-            _ => Err(D::Error::custom(format!("an orbital value needs a text `{key}`"))),
-        };
-        let behavior = text(take("behavior"), "behavior")?;
-        let orbital = text(take("orbital"), "orbital")?;
         let uses = take("uses").map(|v| crate::value_deserialize::from_value_at_path(&v)).transpose().map_err(D::Error::custom)?;
         let siblings = take("siblings").map(|v| crate::value_deserialize::from_value_at_path(&v)).transpose().map_err(D::Error::custom)?;
         let body = crate::value_deserialize::from_value_at_path(&Value::object(fields)).map_err(D::Error::custom)?;
@@ -331,21 +339,14 @@ fn merge_fields_by_name(base: &mut Option<Vec<SExpression>>, new: Option<Vec<SEx
     }
 }
 
-macro_rules! merge_trait_fields {
-    ($base:expr, $new:expr) => {{
-        let new = $new;
-        merge_map(&mut $base.config, new.config);
-        merge_map(&mut $base.events, new.events);
-        merge_map(&mut $base.fields, new.fields);
-        replace(&mut $base.listens, new.listens);
-        replace(&mut $base.emits_scope, new.emits_scope);
-        replace(&mut $base.linked_entity, new.linked_entity);
-    }};
-}
-
 impl TraitOverrides {
     fn merge(&mut self, new: TraitOverrides) {
-        merge_trait_fields!(self, new);
+        merge_map(&mut self.config, new.config);
+        merge_map(&mut self.events, new.events);
+        merge_map(&mut self.fields, new.fields);
+        replace(&mut self.listens, new.listens);
+        replace(&mut self.emits_scope, new.emits_scope);
+        replace(&mut self.linked_entity, new.linked_entity);
     }
 }
 
@@ -395,7 +396,7 @@ pub fn try_apply_trait_overrides(value: &Value, overrides: &Value) -> Result<Val
         overrides,
         &format!("behavior/apply: overrides of trait {}.traits.{}", base.behavior, base.trait_name),
     )?;
-    merge_trait_fields!(base, over);
+    base.overrides.merge(over);
     typed_to_value(&base)
 }
 
@@ -793,6 +794,14 @@ mod tests {
         assert!(crate::json_value::from_json_value::<TraitValue>(&extra).is_err());
         assert!(crate::json_value::from_json_value::<TraitValue>(&serde_json::json!({ "behavior": "std/std-kanban" })).is_err());
         assert!(crate::json_value::from_json_value::<TraitOverrides>(&serde_json::json!({ "dispatch": "client" })).is_err());
+    }
+
+    #[test]
+    fn a_trait_value_is_its_identity_beside_the_flattened_overrides() {
+        let json = serde_json::json!({ "behavior": "std/std-kanban", "trait": "KanbanBoard", "linkedEntity": "Card", "events": { "OPEN": "VIEW" } });
+        let typed: TraitValue = crate::json_value::from_json_value(&json).expect("deserialize");
+        assert_eq!(typed.overrides.linked_entity.as_deref(), Some("Card"));
+        assert_eq!(serde_json::to_value(&typed).expect("serialize"), json);
     }
 
     #[test]

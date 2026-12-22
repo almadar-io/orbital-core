@@ -283,18 +283,11 @@ fn stamp_orbital(
     let mut ids = OrbitalIds::default();
 
     // Entities (primary + auxiliary).
-    if let EntityRef::Inline(entity) = &mut orbital.entity {
-        let id = minter.mint(IdKind::Entity, &entity.name, None);
-        ids.entities.insert(entity.name.clone(), id.clone());
-        entity.id = Some(id);
-    }
-    if let Some(aux) = orbital.auxiliary_entities.as_mut() {
-        for a in aux.iter_mut() {
-            if let EntityRef::Inline(entity) = a {
-                let id = minter.mint(IdKind::Entity, &entity.name, None);
-                ids.entities.insert(entity.name.clone(), id.clone());
-                entity.id = Some(id);
-            }
+    for entity_ref in orbital.entity_refs_mut() {
+        if let EntityRef::Inline(entity) = entity_ref {
+            let id = minter.mint(IdKind::Entity, &entity.name, None);
+            ids.entities.insert(entity.name.clone(), id.clone());
+            entity.id = Some(id);
         }
     }
 
@@ -471,7 +464,9 @@ fn stamp_config_ref_ids(
             "event" if !raw.starts_with('@') && !definer_knobs.contains(name) => {
                 ids.events_any.get(raw)
             }
-            "trait" => raw.strip_prefix("@trait.").and_then(|n| ids.traits.get(n)),
+            "trait" => orbital_core_base::schema::trait_ref_parts(raw)
+                .filter(|(_, rest)| rest.is_empty())
+                .and_then(|(n, _)| ids.traits.get(n)),
             _ => None,
         };
         if let Some(id) = resolved {

@@ -857,6 +857,32 @@ pub const FIELD_TYPE_NAMES: &[&str] = &[
     "tuple",
 ];
 
+/// Whether a type name is one scalar value: not a list, record, row, language value or unshaped word.
+pub fn is_primitive_kind(kind: &str) -> bool {
+    use crate::ir::types::OirType;
+    matches!(
+        crate::type_compat::compat_kind_oir(kind),
+        OirType::String
+            | OirType::Number
+            | OirType::Integer
+            | OirType::Sized { .. }
+            | OirType::Boolean
+            | OirType::Date
+            | OirType::DateTime
+            | OirType::Instant
+            | OirType::Email
+            | OirType::Url
+            | OirType::Phone
+            | OirType::Uuid
+            | OirType::Image
+            | OirType::Money
+            | OirType::File
+            | OirType::Bytes
+            | OirType::CallKey
+            | OirType::MessageKey
+    )
+}
+
 /// A nullable occurrence or binding makes the substituted value nullable.
 pub fn compose_nullability(occurrence: Option<bool>, binding: Option<bool>) -> Option<bool> {
     match (occurrence, binding) {

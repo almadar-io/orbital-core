@@ -351,7 +351,7 @@ impl ProgramFacts {
         let gated = schema
             .orbitals
             .iter()
-            .flat_map(|o| std::iter::once(&o.entity).chain(o.auxiliary_entities.iter().flatten()))
+            .flat_map(|o| o.entity_refs())
             .filter_map(|er| match er {
                 EntityRef::Inline(e) => e.read_policy.as_ref().map(|_| e.name.clone()),
                 _ => None,

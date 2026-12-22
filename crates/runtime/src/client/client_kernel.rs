@@ -357,9 +357,7 @@ impl ClientKernel {
     fn named(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
         let mut server_hosted = std::collections::HashSet::new();
         for orbital in &schema.orbitals {
-            let entities =
-                std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten());
-            for entity in entities {
+            for entity in orbital.entity_refs() {
                 if let orbital_core_base::schema::types::EntityRef::Inline(def) = entity {
                     if !def.is_client_resident() {
                         server_hosted.insert(def.name.clone());

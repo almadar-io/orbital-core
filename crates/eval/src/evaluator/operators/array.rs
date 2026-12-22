@@ -320,7 +320,7 @@ pub(super) fn whole_count(
 pub struct CountOp;
 impl Operator for CountOp {
     fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
-        if operand == 0 { orbital_core_base::ir::step::OperandRead::InPlace } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+        super::util::operand_read_at(operand, 0, orbital_core_base::ir::step::OperandRead::InPlace)
     }
 
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {

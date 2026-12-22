@@ -2,6 +2,74 @@
 
 use super::*;
 
+// Where each argument of an effect sits in its source tuple: lowering and `paired_children` both read these.
+
+/// The data argument and the trailing `{ emit }` object of `persist`.
+pub(super) fn persist_layout(args: &[SExpression]) -> (Option<&SExpression>, Option<&SObject>) {
+    let mut data_end = args.len();
+    let mut envelope: Option<&SObject> = None;
+    if args.len() > 3 {
+        if let Some(SExpression::Object(obj)) = args.last() {
+            if obj.contains_key("emit") {
+                envelope = Some(obj);
+                data_end -= 1;
+            }
+        }
+    }
+    let data = if data_end > 2 { args.get(data_end - 1) } else { None };
+    (data, envelope)
+}
+
+/// The payload argument and the trailing `{ emit, key }` object of `call-service`.
+pub(super) fn call_service_layout(args: &[SExpression]) -> (Option<&SExpression>, Option<&SObject>) {
+    let mut args_end = args.len();
+    let mut envelope: Option<&SObject> = None;
+    if args.len() > 3 {
+        if let Some(SExpression::Object(obj)) = args.last() {
+            if obj.contains_key("emit") || obj.contains_key("key") {
+                envelope = Some(obj);
+                args_end -= 1;
+            }
+        }
+    }
+    let payload = if args_end > 2 { args.get(args_end - 1) } else { None };
+    (payload, envelope)
+}
+
+/// The watcher's own argument and the `{ emit }` object after the fixed arguments of a watch or a device ask.
+pub(super) fn watch_layout(tail: &[SExpression]) -> (Option<&SExpression>, Option<&SObject>) {
+    match tail {
+        [] => (None, None),
+        [SExpression::Object(obj)] if obj.contains_key("emit") => (None, Some(obj)),
+        [only] => (Some(only), None),
+        [first, SExpression::Object(obj), ..] => (Some(first), Some(obj)),
+        [first, ..] => (Some(first), None),
+    }
+}
+
+/// The form of a `fetch`'s arguments after the entity.
+#[derive(Clone, Copy)]
+pub(super) enum FetchArgs<'a> {
+    Options(&'a SObject),
+    Id(&'a SExpression),
+    Positional,
+}
+
+pub(super) fn fetch_layout(args: &[SExpression]) -> FetchArgs<'_> {
+    match args.get(1) {
+        Some(SExpression::Object(options)) => FetchArgs::Options(options),
+        Some(id @ SExpression::String(s)) if s.starts_with('@') && s.contains('.') && s.ends_with("id") => {
+            FetchArgs::Id(id)
+        }
+        _ => FetchArgs::Positional,
+    }
+}
+
+/// The filter, order and limit of a positional `fetch`.
+pub(super) fn fetch_positional(args: &[SExpression]) -> [Option<&SExpression>; 3] {
+    [args.get(1), args.get(2), args.get(3)]
+}
+
 impl NodeLowerer {
     /// The one options object a camera host ask takes: `{ facing, … emit }`.
     pub(super) fn camera_options<'a>(
@@ -101,26 +169,13 @@ impl NodeLowerer {
         &self,
         tail: &[SExpression],
     ) -> Result<(Option<OirExpr>, Option<OirEmitConfig>), LowerError> {
-        match tail.len() {
-            0 => Ok((None, None)),
-            1 => {
-                if let SExpression::Object(obj) = &tail[0] {
-                    if obj.contains_key("emit") {
-                        return Ok((None, self.extract_emit_config(obj)?));
-                    }
-                }
-                Ok((Some(self.resolve_sexpr(&tail[0])?), None))
-            }
-            _ => {
-                let positional = Some(self.resolve_sexpr(&tail[0])?);
-                let emit_cfg = if let SExpression::Object(obj) = &tail[1] {
-                    self.extract_emit_config(obj)?
-                } else {
-                    None
-                };
-                Ok((positional, emit_cfg))
-            }
-        }
+        let (positional, options) = watch_layout(tail);
+        let positional = positional.map(|arg| self.resolve_sexpr(arg)).transpose()?;
+        let emit_cfg = match options {
+            Some(obj) => self.extract_emit_config(obj)?,
+            None => None,
+        };
+        Ok((positional, emit_cfg))
     }
 
     /// Extract emit config from a single trailing options object for

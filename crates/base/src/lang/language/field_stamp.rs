@@ -131,6 +131,12 @@ fn literal_default(field: &FieldDefinition) -> Option<Value> {
     }
 }
 
+/// The changed paths of a tree, read before anything is borrowed mutably.
+enum StampPlan {
+    List(Vec<(usize, StampPlan)>),
+    Node { contract: Option<&'static str>, children: Option<Box<StampPlan>> },
+}
+
 /// The stamp source of one entity: its named fields' meta.
 pub struct EntityFieldStamps {
     fields: HashMap<String, FieldMeta>,
@@ -150,23 +156,27 @@ impl EntityFieldStamps {
     /// Stamp every fields-contract node of a `render-ui` tree. Only a node a stamp would change is borrowed
     /// mutably, so an already-stamped tree keeps its shared allocations.
     pub fn stamp_tree(&self, node: &mut Value) {
-        if !self.tree_changes(node) {
-            return;
+        if let Some(plan) = self.plan_stamp(node) {
+            self.apply_stamp(node, plan);
         }
-        match node {
-            Value::Array(items) => {
-                for item in items.as_boxed_mut().into_iter().flatten().filter(|item| self.tree_changes(item)) {
-                    self.stamp_tree(item);
+    }
+
+    fn apply_stamp(&self, node: &mut Value, plan: StampPlan) {
+        match (node, plan) {
+            (Value::Array(items), StampPlan::List(changed)) => {
+                if let Some(items) = items.as_boxed_mut() {
+                    for (at, plan) in changed {
+                        self.apply_stamp(&mut items[at], plan);
+                    }
                 }
             }
-            Value::Object(map) => {
-                let contract = map.get("type").and_then(Value::as_str).and_then(get_fields_contract);
-                if let Some(contract) = contract.filter(|contract| self.node_changes(contract, map)) {
+            (Value::Object(map), StampPlan::Node { contract, children }) => {
+                if let Some(contract) = contract {
                     self.stamp_node(contract, map);
                 }
-                if map.get("children").is_some_and(|children| self.tree_changes(children)) {
+                if let Some(plan) = children {
                     if let Some(children) = map.get_mut("children") {
-                        self.stamp_tree(children);
+                        self.apply_stamp(children, *plan);
                     }
                 }
             }
@@ -185,18 +195,22 @@ impl EntityFieldStamps {
         }
     }
 
-    fn tree_changes(&self, node: &Value) -> bool {
+    fn plan_stamp(&self, node: &Value) -> Option<StampPlan> {
         match node {
-            Value::Array(items) => items.view().iter().any(|item| self.tree_changes(&item)),
+            Value::Array(items) => {
+                let changed: Vec<_> = items.as_boxed().into_iter().flatten().enumerate().filter_map(|(at, item)| Some((at, self.plan_stamp(item)?))).collect();
+                (!changed.is_empty()).then_some(StampPlan::List(changed))
+            }
             Value::Object(map) => {
-                let own = map
+                let contract = map
                     .get("type")
                     .and_then(Value::as_str)
                     .and_then(get_fields_contract)
-                    .is_some_and(|contract| self.node_changes(contract, map));
-                own || map.get("children").is_some_and(|children| self.tree_changes(children))
+                    .filter(|contract| self.node_changes(contract, map));
+                let children = map.get("children").and_then(|children| self.plan_stamp(children)).map(Box::new);
+                (contract.is_some() || children.is_some()).then_some(StampPlan::Node { contract, children })
             }
-            _ => false,
+            _ => None,
         }
     }
 

@@ -29,11 +29,6 @@ pub struct KnobUses {
     pub guard_transitions: BTreeMap<usize, BTreeSet<String>>,
 }
 
-fn knob_of(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix("@config.")?;
-    Some(rest.split('.').next().unwrap_or(rest))
-}
-
 impl KnobUses {
     /// One pass over a trait's guards, effects, ticks, listens, emits and config declarations.
     pub fn of(td: &TraitDefinition) -> Self {
@@ -117,7 +112,7 @@ impl KnobUses {
         if let SExpression::Array(items) = effect {
             if let [SExpression::String(op), target, SExpression::String(value)] = items.as_slice() {
                 if op == "set" {
-                    if let Some(knob) = knob_of(value) {
+                    if let Some(knob) = value.strip_prefix("@config.").and_then(config_token_name) {
                         self.note(knob, KnobUse::ValueOnly);
                         scan(target, &mut |knob| self.note(knob, KnobUse::Unplaced));
                         return;
@@ -146,7 +141,7 @@ impl KnobUses {
 }
 
 /// The knob a `@config.` token at the start of `rest` names: the identifier run after it, non-empty.
-fn config_token_name(rest: &str) -> Option<&str> {
+pub fn config_token_name(rest: &str) -> Option<&str> {
     let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
     (end > 0).then(|| &rest[..end])
 }
@@ -318,6 +313,23 @@ mod tests {
         let uses = one(json!(["set", "@entity.x", "@config.label"]));
         assert_eq!(kinds(&uses, "label"), vec![KnobUse::ValueOnly]);
         assert!(!uses.is_structural("label"));
+    }
+
+    #[test]
+    fn config_set_value_with_space_or_dash_marks_the_same_knob_as_text_reads() {
+        for value in ["@config.a b", "@config.a-x"] {
+            let mut read = Vec::new();
+            text_reads(value, &mut |k| read.push(k.to_string()));
+            let uses = one(json!(["set", "@entity.x", value]));
+            assert_eq!(uses.by_knob.keys().cloned().collect::<Vec<_>>(), read, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_set_value_dotted_path_names_its_knob_value_only() {
+        let uses = one(json!(["set", "@entity.x", "@config.a.path"]));
+        assert_eq!(uses.by_knob.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(kinds(&uses, "a"), vec![KnobUse::ValueOnly]);
     }
 
     #[test]

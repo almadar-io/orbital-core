@@ -169,25 +169,41 @@ fn anchored_path_values(
         let values = config_values(path, config)?;
         return values.iter().all(readable).then_some(values);
     }
+    concat_products(&arr[1..], config, |piece, options, _| !config_rooted(piece) || options.iter().all(readable))
+}
+
+/// Each prefix grown by each option, in prefix then option order.
+fn cartesian(prefixes: &[Vec<SExpression>], options: &[SExpression]) -> Vec<Vec<SExpression>> {
+    prefixes
+        .iter()
+        .flat_map(|prefix| {
+            options.iter().map(move |option| {
+                let mut grown = prefix.clone();
+                grown.push(option.clone());
+                grown
+            })
+        })
+        .collect()
+}
+
+/// The `str/concat` of every choice of one option per piece, a config-rooted piece offering each value its knob can
+/// hold. `None` when a knob cannot be listed or `accepts` refuses a piece's options given the prefixes so far.
+fn concat_products<'a>(
+    pieces: impl IntoIterator<Item = &'a SExpression>,
+    config: &IndexMap<String, ConfigField>,
+    accepts: impl Fn(&SExpression, &[SExpression], &[Vec<SExpression>]) -> bool,
+) -> Option<Vec<SExpression>> {
     let mut built: Vec<Vec<SExpression>> = vec![vec![SExpression::string("str/concat")]];
-    for piece in &arr[1..] {
+    for piece in pieces {
         let options = if config_rooted(piece) {
             config_values(piece, config)?
         } else {
             vec![piece.clone()]
         };
-        if !options.iter().all(|o| readable(o) || !config_rooted(piece)) {
+        if !accepts(piece, &options, &built) {
             return None;
         }
-        let mut next = Vec::new();
-        for head in &built {
-            for option in &options {
-                let mut grown = head.clone();
-                grown.push(option.clone());
-                next.push(grown);
-            }
-        }
-        built = next;
+        built = cartesian(&built, &options);
     }
     Some(built.into_iter().map(SExpression::array).collect())
 }
@@ -986,29 +1002,10 @@ fn concat_roots(
     expr: &SExpression,
     config: &IndexMap<String, ConfigField>,
 ) -> Option<Vec<SExpression>> {
-    let mut roots: Vec<Vec<SExpression>> = vec![vec![SExpression::string("str/concat")]];
-    for piece in concat_static_prefix(expr, &config_rooted)? {
-        let options = if config_rooted(piece) {
-            config_values(piece, config)?
-        } else {
-            vec![piece.clone()]
-        };
-        let mut next = Vec::new();
-        for root in &roots {
-            for option in &options {
-                match option {
-                    SExpression::String(text) if !text.starts_with('@') => {
-                        let mut grown = root.clone();
-                        grown.push(option.clone());
-                        next.push(grown);
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        roots = next;
-    }
-    Some(roots.into_iter().map(SExpression::array).collect())
+    let readable = |value: &SExpression| matches!(value, SExpression::String(text) if !text.starts_with('@'));
+    concat_products(concat_static_prefix(expr, &config_rooted)?, config, |_, options, built| {
+        built.is_empty() || options.iter().all(readable)
+    })
 }
 
 /// The positional index and list of each `array/map` in a `spawn` options object's `env` that maps every element `n` to
@@ -1237,16 +1234,7 @@ fn trait_needs(
                     .collect();
                 let mut combos: Vec<Vec<SExpression>> = values.into_iter().map(|v| vec![v]).collect();
                 for (_, options) in &later {
-                    combos = combos
-                        .into_iter()
-                        .flat_map(|prefix| {
-                            options.iter().map(move |o| {
-                                let mut next = prefix.clone();
-                                next.push(o.clone());
-                                next
-                            })
-                        })
-                        .collect();
+                    combos = cartesian(&combos, options);
                 }
                 for combo in combos {
                     let mut substituted = positional.to_vec();

@@ -9,6 +9,7 @@ use std::prelude::v1::*;
 use serde::{Deserialize, Serialize};
 
 use crate::client_effect::HostAskCompletion;
+use crate::failure::FailureKind;
 use crate::value::{Value, ValueMap};
 
 /// One client host ask a guest made: the op, its resolved arguments and where its answer returns in the guest.
@@ -40,10 +41,10 @@ impl RelayedAnswer {
     }
 
     /// An `Unprovided` answer as the `unavailable` refusal `message` words for its op; any other answer unchanged.
-    pub fn refuse_unprovided(&self, message: impl FnOnce(&str) -> String) -> RelayedAnswer {
+    pub fn refuse_unprovided(self, message: impl FnOnce(&str) -> String) -> RelayedAnswer {
         match self {
-            RelayedAnswer::Unprovided { unprovided } => RelayedAnswer::Refused { error: message(unprovided), kind: "unavailable".to_string() },
-            other => other.clone(),
+            RelayedAnswer::Unprovided { unprovided } => RelayedAnswer::Refused { error: message(&unprovided), kind: FailureKind::Unavailable.as_str().to_string() },
+            other => other,
         }
     }
 }
@@ -180,6 +181,14 @@ mod tests {
         for op in ["host/ask", "audio/clock"] {
             assert_eq!(RelayedAnswer::for_unanswered(op), RelayedAnswer::Unprovided { unprovided: op.into() });
         }
+    }
+
+    #[test]
+    fn an_unprovided_answer_is_refused_as_unavailable() {
+        let refused = RelayedAnswer::for_unanswered("audio/clock").refuse_unprovided(|op| format!("no {op}"));
+        assert_eq!(refused, RelayedAnswer::Refused { error: "no audio/clock".into(), kind: FailureKind::Unavailable.as_str().into() });
+        let answered = answer(r#"{"ok":1}"#).unwrap();
+        assert_eq!(answered.clone().refuse_unprovided(|_| "x".into()), answered, "control: an answer is unchanged");
     }
 
     #[test]

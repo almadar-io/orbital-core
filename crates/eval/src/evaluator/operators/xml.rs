@@ -27,14 +27,9 @@ use std::prelude::v1::*;
 
 use super::macros::*;
 use super::*;
-use orbital_core_base::collections::IndexMap;
-use orbital_core_base::schema::instantiate::rewrite_trait_expressions;
-use orbital_core_base::schema::types::{
-    ConfigField, EntityDefinition, EntityRef, ExpectDeclaration, FieldDefinition, FieldUpdate, ListenDefinition, Orbital,
-    OrbitalSchema, PageRef, PayloadField, TraitBinding, TraitDefinition, TraitReference,
-};
-use orbital_core_base::schema::{RewriteVisit, SExpression, SObject};
-use orbital_core_base::value::Shared;
+use orbital_core_base::schema::instantiate::rewrite_orbital_expressions;
+use orbital_core_base::schema::types::{OrbitalSchema, PayloadField};
+use orbital_core_base::schema::{RewriteVisit, SExpression};
 #[cfg(feature = "std")]
 use quick_xml::escape::resolve_xml_entity;
 #[cfg(feature = "std")]
@@ -347,273 +342,6 @@ fn bake_expression(expr: &SExpression, types: &ShapeTypes) -> Option<SExpression
     (!baked.same_node(expr)).then_some(baked)
 }
 
-/// Walks every typed position of an orbital that holds an expression; a shared handle is replaced only when an edit
-/// landed under it, and a trait body shared by several uses is edited once.
-struct Baker<'a> {
-    types: &'a ShapeTypes,
-    changed: bool,
-    bodies: std::collections::HashMap<*const TraitDefinition, std::sync::Arc<TraitDefinition>>,
-}
-
-impl Baker<'_> {
-    fn scoped<T: Clone>(&mut self, current: &T, edit: impl FnOnce(&mut Self, &mut T)) -> Option<T> {
-        let outer = std::mem::take(&mut self.changed);
-        let mut copy = current.clone();
-        edit(self, &mut copy);
-        let inner = std::mem::replace(&mut self.changed, outer);
-        self.changed |= inner;
-        inner.then_some(copy)
-    }
-
-    fn shared<T: Clone>(&mut self, slot: &mut Shared<T>, edit: impl FnOnce(&mut Self, &mut T)) {
-        if let Some(copy) = self.scoped(&**slot, edit) {
-            *slot = Shared::new(copy);
-        }
-    }
-
-    fn arc<T: Clone>(&mut self, slot: &mut std::sync::Arc<T>, edit: impl FnOnce(&mut Self, &mut T)) {
-        if let Some(copy) = self.scoped(&**slot, edit) {
-            *slot = std::sync::Arc::new(copy);
-        }
-    }
-
-    fn expr(&mut self, e: &mut SExpression) {
-        if let Some(baked) = bake_expression(e, self.types) {
-            *e = baked;
-            self.changed = true;
-        }
-    }
-
-    fn opt(&mut self, e: &mut Option<SExpression>) {
-        if let Some(e) = e {
-            self.expr(e);
-        }
-    }
-
-    fn all(&mut self, es: &mut Option<Vec<SExpression>>) {
-        for e in es.iter_mut().flatten() {
-            self.expr(e);
-        }
-    }
-
-    fn object(&mut self, object: &mut SObject) {
-        for value in object.values_mut() {
-            self.expr(value);
-        }
-    }
-
-    fn field(&mut self, f: &mut FieldDefinition) {
-        self.opt(&mut f.default);
-        self.opt(&mut f.derived);
-        if let Some(FieldUpdate::Policy(e)) = &mut f.update {
-            self.expr(e);
-        }
-        if let Some(slot) = &mut f.items {
-            self.shared(slot, |b, v| b.field(v));
-        }
-        if let Some(slot) = &mut f.additional_properties {
-            self.shared(slot, |b, v| b.field(v));
-        }
-        if let Some(slot) = &mut f.properties {
-            self.shared(slot, |b, m| m.values_mut().for_each(|v| b.field(v)));
-        }
-    }
-
-    fn fields(&mut self, fields: &mut [FieldDefinition]) {
-        fields.iter_mut().for_each(|f| self.field(f));
-    }
-
-    fn opt_fields(&mut self, fields: &mut Option<Vec<FieldDefinition>>) {
-        if let Some(fields) = fields {
-            self.fields(fields);
-        }
-    }
-
-    fn knob(&mut self, knob: &mut ConfigField) {
-        self.opt(&mut knob.default);
-        if let Some(slot) = &mut knob.additional_properties {
-            self.shared(slot, |b, v| b.field(v));
-        }
-    }
-
-    fn config(&mut self, config: &mut Option<IndexMap<String, ConfigField>>) {
-        for knob in config.iter_mut().flat_map(|c| c.values_mut()) {
-            self.knob(knob);
-        }
-    }
-
-    fn listen(&mut self, listen: &mut ListenDefinition) {
-        self.opt(&mut listen.guard);
-        self.opt(&mut listen.key);
-    }
-
-    fn listens(&mut self, listens: &mut [ListenDefinition]) {
-        listens.iter_mut().for_each(|l| self.listen(l));
-    }
-
-    fn policies(
-        &mut self,
-        read: &mut Option<SExpression>,
-        create: &mut Option<SExpression>,
-        update: &mut Option<SExpression>,
-        delete: &mut Option<SExpression>,
-        invariants: &mut Option<Vec<SExpression>>,
-    ) {
-        self.opt(read);
-        self.opt(create);
-        self.opt(update);
-        self.opt(delete);
-        self.all(invariants);
-    }
-
-    fn entity_def(&mut self, e: &mut EntityDefinition) {
-        self.shared(&mut e.fields, |b, v| b.fields(v));
-        for row in e.instances.iter_mut().flatten() {
-            self.object(row);
-        }
-        for row in e.locale_instances.iter_mut().flat_map(|m| m.values_mut()).flatten() {
-            self.object(row);
-        }
-        self.policies(
-            &mut e.read_policy,
-            &mut e.create_policy,
-            &mut e.update_policy,
-            &mut e.delete_policy,
-            &mut e.invariants,
-        );
-    }
-
-    fn entity_ref(&mut self, e: &mut EntityRef) {
-        match e {
-            EntityRef::Inline(def) => self.entity_def(def),
-            EntityRef::Extends(extends) => self.opt_fields(&mut extends.fields),
-            EntityRef::Reference(_) => {}
-        }
-    }
-
-    fn binding(&mut self, binding: &mut TraitBinding) {
-        self.config(&mut binding.config);
-        if let Some(listens) = &mut binding.listens {
-            self.listens(listens);
-        }
-    }
-
-    fn trait_def(&mut self, td: &mut TraitDefinition) {
-        let types = self.types;
-        rewrite_trait_expressions(td, |e| bake_expression(e, types).is_some(), &mut |e| self.expr(e));
-        self.config(&mut td.config);
-        for entity in td.data_entities.iter_mut().flatten() {
-            self.entity_def(entity);
-        }
-        if let Some(slot) = &mut td.dropped_listens {
-            self.shared(slot, |b, v| b.listens(v));
-        }
-        if let Some(slot) = &mut td.source_entity_definition {
-            self.arc(slot, |b, v| b.entity_def(v));
-        }
-    }
-
-    fn trait_body(&mut self, body: &mut std::sync::Arc<TraitDefinition>) {
-        let key = std::sync::Arc::as_ptr(body);
-        if let Some(edited) = self.bodies.get(&key) {
-            *body = edited.clone();
-            return;
-        }
-        self.arc(body, |b, v| b.trait_def(v));
-        self.bodies.insert(key, body.clone());
-    }
-
-    fn trait_refs(&mut self, refs: &mut [TraitReference]) {
-        for reference in refs {
-            match reference {
-                TraitReference::Inline(body) => self.trait_body(body),
-                TraitReference::Bound { body, binding } => {
-                    self.trait_body(body);
-                    self.arc(binding, |b, v| b.binding(v));
-                }
-                TraitReference::Reference { binding, .. } => self.binding(binding),
-            }
-        }
-    }
-
-    fn page(&mut self, page: &mut PageRef) {
-        match page {
-            PageRef::Inline(def) => {
-                self.opt(&mut def.address);
-                if let Some(refs) = &mut def.traits {
-                    self.trait_refs(refs);
-                }
-                for section in def.sections.iter_mut().flatten() {
-                    if let Some(props) = &mut section.props {
-                        self.object(props);
-                    }
-                }
-            }
-            PageRef::Object(object) => {
-                self.opt(&mut object.address);
-                if let Some(refs) = &mut object.traits {
-                    self.trait_refs(refs);
-                }
-            }
-            PageRef::Reference(_) => {}
-        }
-    }
-
-    fn expect(&mut self, declaration: &mut ExpectDeclaration) {
-        match declaration {
-            ExpectDeclaration::Identity { shape, .. } => self.opt_fields(shape),
-            ExpectDeclaration::Entity {
-                shape,
-                read_policy,
-                create_policy,
-                update_policy,
-                delete_policy,
-                invariants,
-                ..
-            } => {
-                self.opt_fields(shape);
-                self.policies(read_policy, create_policy, update_policy, delete_policy, invariants);
-            }
-            ExpectDeclaration::State { holds, .. } => self.opt(holds),
-            ExpectDeclaration::Transition { ensures, .. } => self.all(ensures),
-            ExpectDeclaration::Config { knob, .. } => self.knob(knob),
-            ExpectDeclaration::Event { .. } | ExpectDeclaration::Page { .. } => {}
-        }
-    }
-
-    fn orbital(&mut self, orbital: &mut Orbital) {
-        for used in orbital.uses.iter_mut().flatten() {
-            self.config(&mut used.config);
-        }
-        for declaration in orbital.expects.iter_mut().flatten() {
-            self.expect(declaration);
-        }
-        self.entity_ref(&mut orbital.entity);
-        for entity in orbital.auxiliary_entities.iter_mut().flatten() {
-            self.entity_ref(entity);
-        }
-        self.trait_refs(&mut orbital.traits);
-        for page in orbital.pages.iter_mut().flatten() {
-            self.page(page);
-        }
-        if let Some(listens) = &mut orbital.listens {
-            self.listens(listens);
-        }
-        self.config(&mut orbital.config);
-        if let Some(reference) = &mut orbital.reference {
-            self.config(&mut reference.config);
-            self.opt_fields(&mut reference.extend);
-            self.opt_fields(&mut reference.retype);
-            for over in reference.traits.iter_mut().flat_map(|t| t.values_mut()) {
-                self.binding(&mut over.0);
-            }
-            for listen in reference.listens.iter_mut().flatten() {
-                self.listen(&mut listen.listen);
-            }
-        }
-    }
-}
-
 /// Whether the orbital calls `xml/parse` anywhere, read as a stream of steps with each shared expression met once.
 fn calls_xml_parse(orbital: &orbital_core_base::schema::Orbital) -> bool {
     let mut found = false;
@@ -632,8 +360,11 @@ pub fn bake_list_shapes(schema: &mut OrbitalSchema) -> Result<(), serde_json::Er
         if !calls_xml_parse(orbital) {
             continue;
         }
-        let mut baker = Baker { types: &types, changed: false, bodies: std::collections::HashMap::new() };
-        baker.orbital(orbital);
+        rewrite_orbital_expressions(orbital, |e| bake_expression(e, &types).is_some(), &mut |e| {
+            if let Some(baked) = bake_expression(e, &types) {
+                *e = baked;
+            }
+        });
     }
     Ok(())
 }
@@ -659,7 +390,7 @@ impl StrictOperator for XmlValidOp {
 pub struct XmlParseOp;
 impl Operator for XmlParseOp {
     fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
-        if operand == 1 { orbital_core_base::ir::step::OperandRead::Unevaluated } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+        super::util::operand_read_at(operand, 1, orbital_core_base::ir::step::OperandRead::Unevaluated)
     }
 
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {
@@ -702,6 +433,7 @@ fn parsed_with_lists(input: &Value, paths: &[Vec<String>]) -> EvalResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orbital_core_base::schema::types::TraitReference;
 
     fn string(value: &Value) -> &str {
         match value {
@@ -900,6 +632,30 @@ mod tests {
         assert_eq!(o["entity"]["fields"][1]["default"], baked);
         assert_eq!(o["entity"]["invariants"][0], baked);
         assert_eq!(o["pages"][0]["sections"][0]["props"]["v"], baked);
+    }
+
+    #[test]
+    fn bake_reaches_a_listen_payload_mapping_and_a_nested_knob_default() {
+        let call = serde_json::json!(["xml/parse", "@payload.raw", "Feed"]);
+        let baked = serde_json::json!(["xml/parse", "@payload.raw", "Feed", ["list", ["list", "entry"]]]);
+        let mut schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "app",
+            "orbitals": [{
+                "name": "O",
+                "entity": { "name": "E", "persistence": "runtime", "fields": [] },
+                "traits": [],
+                "listens": [{ "event": "GO", "triggers": "GO", "payloadMapping": { "v": call, "keep": "@payload.raw" } }],
+                "config": { "k": { "type": "object", "properties": { "p": { "name": "p", "type": "string", "default": call } } } },
+                "types": { "Feed": [{ "name": "entry", "type": "[object]" }] }
+            }]
+        }))
+        .unwrap();
+        bake_list_shapes(&mut schema).unwrap();
+        let tree = serde_json::to_value(&schema).unwrap();
+        let o = &tree["orbitals"][0];
+        assert_eq!(o["listens"][0]["payloadMapping"]["v"], baked);
+        assert_eq!(o["listens"][0]["payloadMapping"]["keep"], "@payload.raw", "control");
+        assert_eq!(o["config"]["k"]["properties"]["p"]["default"], baked);
     }
 
     #[test]

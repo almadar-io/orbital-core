@@ -66,12 +66,15 @@ impl BrowserFields {
     }
 }
 
+/// Origins by trait name, then event, so a lookup borrows both.
+type ByTrait = HashMap<String, HashMap<String, Origin>>;
+
 /// The client origin table of a program.
 #[derive(Debug, Clone, Default)]
 pub struct ClientOrigin {
-    sendable: HashMap<(String, String), Origin>,
+    sendable: ByTrait,
     /// The credentialed steps a client would otherwise reach, with the first route that would have admitted it.
-    credential_refused: HashMap<(String, String), Origin>,
+    credential_refused: ByTrait,
     /// The fields of each trait's frame the browser reads, by trait name.
     pub reads: HashMap<String, BrowserFields>,
     /// The events some effect's pattern prop names.
@@ -81,7 +84,7 @@ pub struct ClientOrigin {
 impl ClientOrigin {
     /// Why a client may send `event` to `trait_name`; `None` when only the program may.
     pub fn origin(&self, trait_name: &str, event: &str) -> Option<Origin> {
-        self.sendable.get(&(trait_name.to_string(), event.to_string())).copied()
+        self.sendable.get(trait_name)?.get(event).copied()
     }
 
     pub fn can_send(&self, trait_name: &str, event: &str) -> bool {
@@ -100,8 +103,8 @@ impl ClientOrigin {
     }
 }
 
-fn sorted_entries(map: &HashMap<(String, String), Origin>) -> Vec<(&str, &str, Origin)> {
-    let mut out: Vec<(&str, &str, Origin)> = map.iter().map(|((t, e), o)| (t.as_str(), e.as_str(), *o)).collect();
+fn sorted_entries(map: &ByTrait) -> Vec<(&str, &str, Origin)> {
+    let mut out: Vec<(&str, &str, Origin)> = map.iter().flat_map(|(t, events)| events.iter().map(move |(e, o)| (t.as_str(), e.as_str(), *o))).collect();
     out.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
     out
 }
@@ -450,14 +453,14 @@ pub fn client_origin(
                 .map(|t| (def.name.clone(), t.event.clone()))
         })
         .collect();
-    let mut sendable: HashMap<(String, String), Origin> = HashMap::new();
-    let refused: core::cell::RefCell<HashMap<(String, String), Origin>> = core::cell::RefCell::new(HashMap::new());
-    let admit = |sendable: &mut HashMap<(String, String), Origin>, trait_name: &str, event: &str, origin: Origin| -> bool {
+    let mut sendable = ByTrait::new();
+    let refused: core::cell::RefCell<ByTrait> = core::cell::RefCell::new(ByTrait::new());
+    let admit = |sendable: &mut ByTrait, trait_name: &str, event: &str, origin: Origin| -> bool {
         if !matches!(origin, Origin::Input | Origin::Lifecycle) && credentialed.contains(&(trait_name.to_string(), event.to_string())) {
-            refused.borrow_mut().entry((trait_name.to_string(), event.to_string())).or_insert(origin);
+            refused.borrow_mut().entry(trait_name.to_string()).or_default().entry(event.to_string()).or_insert(origin);
             return false;
         }
-        match sendable.entry((trait_name.to_string(), event.to_string())) {
+        match sendable.entry(trait_name.to_string()).or_default().entry(event.to_string()) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(origin);
                 true

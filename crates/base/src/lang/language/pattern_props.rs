@@ -317,21 +317,59 @@ fn is_ui_prop(prop: &super::registry::EmbeddedPatternProp) -> bool {
     prop.types.iter().any(|t| t == "node" || t == "function")
 }
 
-/// Whether `strip_null_optional_props` would change `node`: the read-only twin that lets the mutator leave a
-/// clean tree's shared allocations alone.
-fn needs_strip(node: &crate::value::Value) -> bool {
+/// The changed paths of a tree, read before anything is borrowed mutably.
+enum NullStrip {
+    List(Vec<(usize, NullStrip)>),
+    Node { def: &'static EmbeddedPattern, children: Vec<(crate::value::Shared<String>, NullStrip)> },
+}
+
+fn plan_null_strip(node: &crate::value::Value) -> Option<NullStrip> {
     use crate::value::Value;
     match node {
-        Value::Array(items) => items.view().iter().any(|item| needs_strip(&item)),
-        Value::Object(map) => {
-            let Some(def) = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t)) else { return false };
-            map.iter().any(|(key, value)| match def.props_schema.get(&**key) {
-                Some(prop) if matches!(value, Value::Null) && !prop.required.required_on_parent() => true,
-                Some(prop) => is_ui_prop(prop) && needs_strip(value),
-                None => false,
-            })
+        Value::Array(items) => {
+            let changed: Vec<_> = items.as_boxed().into_iter().flatten().enumerate().filter_map(|(at, item)| Some((at, plan_null_strip(item)?))).collect();
+            (!changed.is_empty()).then_some(NullStrip::List(changed))
         }
-        _ => false,
+        Value::Object(map) => {
+            let def = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t))?;
+            let mut drops = false;
+            let mut children = Vec::new();
+            for (key, value) in map.iter() {
+                let Some(prop) = def.props_schema.get(&**key) else { continue };
+                if matches!(value, Value::Null) && !prop.required.required_on_parent() {
+                    drops = true;
+                } else if is_ui_prop(prop) {
+                    // Only a prop the registry types as a node or a render function holds UI nodes; every other prop is data.
+                    if let Some(plan) = plan_null_strip(value) {
+                        children.push((key.clone(), plan));
+                    }
+                }
+            }
+            (drops || !children.is_empty()).then_some(NullStrip::Node { def, children })
+        }
+        _ => None,
+    }
+}
+
+fn apply_null_strip(node: &mut crate::value::Value, plan: NullStrip) {
+    use crate::value::Value;
+    match (node, plan) {
+        (Value::Array(items), NullStrip::List(changed)) => {
+            if let Some(items) = items.as_boxed_mut() {
+                for (at, plan) in changed {
+                    apply_null_strip(&mut items[at], plan);
+                }
+            }
+        }
+        (Value::Object(map), NullStrip::Node { def, children }) => {
+            map.retain(|key, value| !(matches!(value, Value::Null) && def.props_schema.get(&**key).is_some_and(|prop| !prop.required.required_on_parent())));
+            for (key, plan) in children {
+                if let Some(value) = map.get_mut(key.as_str()) {
+                    apply_null_strip(value, plan);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -340,23 +378,8 @@ fn needs_strip(node: &crate::value::Value) -> bool {
 /// does not name a registry pattern are data and keep their nulls. A tree with nothing to strip is not borrowed
 /// mutably, so a shared allocation stays shared.
 pub fn strip_null_optional_props(node: &mut crate::value::Value) {
-    use crate::value::Value;
-    if !needs_strip(node) {
-        return;
-    }
-    match node {
-        Value::Array(items) => items.as_boxed_mut().into_iter().flatten().filter(|item| needs_strip(item)).for_each(strip_null_optional_props),
-        Value::Object(map) => {
-            let Some(def) = map.get("type").and_then(Value::as_str).and_then(|t| patterns_map().get(t)) else { return };
-            map.retain(|key, value| !(matches!(value, Value::Null) && def.props_schema.get(&**key).is_some_and(|prop| !prop.required.required_on_parent())));
-            // Only a prop the registry types as a node or a render function holds UI nodes; every other prop is data.
-            for (key, value) in map.iter_mut() {
-                if def.props_schema.get(&**key).is_some_and(is_ui_prop) {
-                    strip_null_optional_props(value);
-                }
-            }
-        }
-        _ => {}
+    if let Some(plan) = plan_null_strip(node) {
+        apply_null_strip(node, plan);
     }
 }
 

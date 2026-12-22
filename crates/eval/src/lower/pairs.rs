@@ -2,6 +2,8 @@ use orbital_core_base::ir::effects::OirEffect;
 use orbital_core_base::ir::expr::{OirBinaryOp, OirExpr};
 use orbital_core_base::schema::sexpr::SExpression;
 
+use super::options::{call_service_layout, fetch_layout, fetch_positional, persist_layout, watch_layout, FetchArgs};
+
 type Pair<'a> = (&'a SExpression, &'a OirExpr);
 
 /// Each child expression of `source` with the node `lowered` holds for it, read from how lowering builds `lowered`.
@@ -161,31 +163,24 @@ fn effect_pairs<'a>(source: &'a SExpression, effect: &'a OirEffect) -> Vec<Pair<
         }
         OirEffect::Emit { payload: Some(payload), .. } => push(&mut out, args.get(1), payload),
         OirEffect::Emit { payload: None, .. } => {}
-        OirEffect::Fetch { id, filter, order_by, offset, limit, nearest, .. } => match args.get(1) {
-            Some(options @ SExpression::Object(_)) => {
-                push_opt(&mut out, field(Some(options), "id"), id);
-                push_opt(&mut out, field(Some(options), "filter"), filter);
-                push_opt(&mut out, field(Some(options), "orderBy"), order_by);
-                push_opt(&mut out, field(Some(options), "offset"), offset);
-                push_opt(&mut out, field(Some(options), "limit"), limit);
-                push_opt(&mut out, field(Some(options), "nearest"), nearest);
+        OirEffect::Fetch { id, filter, order_by, offset, limit, nearest, .. } => match fetch_layout(args) {
+            FetchArgs::Options(options) => {
+                push_opt(&mut out, options.get("id"), id);
+                push_opt(&mut out, options.get("filter"), filter);
+                push_opt(&mut out, options.get("orderBy"), order_by);
+                push_opt(&mut out, options.get("offset"), offset);
+                push_opt(&mut out, options.get("limit"), limit);
+                push_opt(&mut out, options.get("nearest"), nearest);
             }
-            _ if id.is_some() => push_opt(&mut out, args.get(1), id),
-            _ => {
-                push_opt(&mut out, args.get(1), filter);
-                push_opt(&mut out, args.get(2), order_by);
-                push_opt(&mut out, args.get(3), limit);
+            FetchArgs::Id(source) => push_opt(&mut out, Some(source), id),
+            FetchArgs::Positional => {
+                let [filter_source, order_source, limit_source] = fetch_positional(args);
+                push_opt(&mut out, filter_source, filter);
+                push_opt(&mut out, order_source, order_by);
+                push_opt(&mut out, limit_source, limit);
             }
         },
-        OirEffect::Persist { data, .. } => {
-            let mut data_end = args.len();
-            if args.len() > 3 && matches!(args.last(), Some(SExpression::Object(obj)) if obj.contains_key("emit")) {
-                data_end -= 1;
-            }
-            if data_end > 2 {
-                push(&mut out, args.get(data_end - 1), data);
-            }
-        }
+        OirEffect::Persist { data, .. } => push(&mut out, persist_layout(args).0, data),
         OirEffect::PersistBatch { ops, .. } => batch_pairs(&mut out, args.get(1), ops),
         OirEffect::Navigate { path, params, crumb, replace } => {
             push(&mut out, args.first(), path);
@@ -195,20 +190,9 @@ fn effect_pairs<'a>(source: &'a SExpression, effect: &'a OirEffect) -> Vec<Pair<
         }
         OirEffect::NavigateBack | OirEffect::RenderUi { .. } => {}
         OirEffect::CallService { args: payload, key, .. } => {
-            let mut args_end = args.len();
-            let mut envelope = None;
-            if args.len() > 3 {
-                if let Some(last @ SExpression::Object(obj)) = args.last() {
-                    if obj.contains_key("emit") || obj.contains_key("key") {
-                        envelope = Some(last);
-                        args_end -= 1;
-                    }
-                }
-            }
-            if args_end > 2 {
-                push(&mut out, args.get(args_end - 1), payload);
-            }
-            push_opt(&mut out, field(envelope, "key"), key);
+            let (payload_source, envelope) = call_service_layout(args);
+            push(&mut out, payload_source, payload);
+            push_opt(&mut out, envelope.and_then(|options| options.get("key")), key);
         }
         OirEffect::CancelCall { key } => push(&mut out, args.first(), key),
         OirEffect::RandomBytes { bytes, key, .. } => {
@@ -245,21 +229,21 @@ fn effect_pairs<'a>(source: &'a SExpression, effect: &'a OirEffect) -> Vec<Pair<
         }
         OirEffect::OsWatchFiles { glob, options, .. } => {
             push(&mut out, args.first(), glob);
-            push_opt(&mut out, watch_trailing(args.get(1..).unwrap_or(&[])), options);
+            push_opt(&mut out, watch_layout(args.get(1..).unwrap_or(&[])).0, options);
         }
         OirEffect::OsWatchProcess { name, subcommand, .. } => {
             push(&mut out, args.first(), name);
-            push_opt(&mut out, watch_trailing(args.get(1..).unwrap_or(&[])), subcommand);
+            push_opt(&mut out, watch_layout(args.get(1..).unwrap_or(&[])).0, subcommand);
         }
         OirEffect::OsWatchPort { port, protocol, .. } => {
             push(&mut out, args.first(), port);
-            push_opt(&mut out, watch_trailing(args.get(1..).unwrap_or(&[])), protocol);
+            push_opt(&mut out, watch_layout(args.get(1..).unwrap_or(&[])).0, protocol);
         }
         OirEffect::OsWatchCron { expression, .. } => push(&mut out, args.first(), expression),
         OirEffect::OsWatchSignal { signal, .. } => push(&mut out, args.first(), signal),
         OirEffect::OsWatchEnv { variable, .. } => push(&mut out, args.first(), variable),
         OirEffect::BrowserOpenFilePicker { options, .. } | OirEffect::BrowserGeolocationCurrent { options, .. } => {
-            push_opt(&mut out, watch_trailing(args), options);
+            push_opt(&mut out, watch_layout(args).0, options);
         }
         OirEffect::BrowserClipboardRead { .. } | OirEffect::BrowserPushSubscribe { .. } => {}
         OirEffect::BrowserClipboardWrite { text, .. } => push(&mut out, args.first(), text),
@@ -302,14 +286,6 @@ fn field<'a>(options: Option<&'a SExpression>, name: &str) -> Option<&'a SExpres
     match options {
         Some(SExpression::Object(fields)) => fields.get(name),
         _ => None,
-    }
-}
-
-fn watch_trailing(tail: &[SExpression]) -> Option<&SExpression> {
-    match tail {
-        [] => None,
-        [only] if matches!(only, SExpression::Object(obj) if obj.contains_key("emit")) => None,
-        [first, ..] => Some(first),
     }
 }
 

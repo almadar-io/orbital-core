@@ -75,12 +75,9 @@ pub fn config_declared_kind(field_type: &str) -> Option<&str> {
 /// Whether a declared type is a list whose items may differ in kind: a list of a union, of `SExpr` or of `trait` nodes.
 pub fn needs_declaration(ty: &orbital_core_base::ir::OirType) -> bool {
     use orbital_core_base::ir::OirType;
-    let peel = |t: &OirType| match t {
-        OirType::Optional { inner } => (**inner).clone(),
-        other => other.clone(),
-    };
-    match peel(ty) {
-        OirType::Array { inner } => matches!(peel(&inner), OirType::Union { .. } | OirType::SExpr | OirType::Trait),
+    use orbital_core_base::signature::unwrap_optional;
+    match unwrap_optional(ty) {
+        OirType::Array { inner } => matches!(unwrap_optional(inner), OirType::Union { .. } | OirType::SExpr | OirType::Trait),
         _ => false,
     }
 }
@@ -1271,14 +1268,9 @@ pub fn coerce_trait_knob_conditions(
 /// field a literal reads wider than (a closed string set, a fixed width, a point in time).
 fn literal_reads_narrower(ty: &orbital_core_base::ir::OirType) -> bool {
     use orbital_core_base::ir::OirType;
-    fn peel(t: &OirType) -> &OirType {
-        match t {
-            OirType::Optional { inner } => peel(inner),
-            other => other,
-        }
-    }
+    use orbital_core_base::signature::unwrap_optional;
     fn record(t: &OirType) -> bool {
-        match peel(t) {
+        match unwrap_optional(t) {
             // A field name written as a string literal reads as a string, not as the field reference it is.
             OirType::Map { .. } | OirType::FieldRef { .. } => true,
             OirType::Array { inner } => record(inner),
@@ -1286,7 +1278,7 @@ fn literal_reads_narrower(ty: &orbital_core_base::ir::OirType) -> bool {
                 !f.required
                     || record(&f.field_type)
                     || matches!(
-                        peel(&f.field_type),
+                        unwrap_optional(&f.field_type),
                         OirType::Enum { .. }
                             | OirType::Sized { .. }
                             | OirType::Date
@@ -1297,7 +1289,7 @@ fn literal_reads_narrower(ty: &orbital_core_base::ir::OirType) -> bool {
             _ => false,
         }
     }
-    match peel(ty) {
+    match unwrap_optional(ty) {
         OirType::Array { inner } => record(inner),
         other => record(other),
     }

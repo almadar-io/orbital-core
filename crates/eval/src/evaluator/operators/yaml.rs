@@ -163,7 +163,7 @@ fn parse_yaml(text: &str) -> Option<Value> {
 pub struct YamlParseOp;
 impl Operator for YamlParseOp {
     fn operand_read(&self, operand: usize) -> orbital_core_base::ir::step::OperandRead {
-        if operand == 1 { orbital_core_base::ir::step::OperandRead::Unevaluated } else { orbital_core_base::ir::step::OperandRead::Evaluated }
+        super::util::operand_read_at(operand, 1, orbital_core_base::ir::step::OperandRead::Unevaluated)
     }
 
     fn evaluate(&self, args: &[SExpression], ctx: &BindingContext) -> EvalResult {

@@ -120,8 +120,7 @@ fn hydrate_with(
         return shapes;
     }
     let Some(def) = schema.orbitals.iter().find_map(|o| {
-        std::iter::once(&o.entity)
-            .chain(o.auxiliary_entities.iter().flatten())
+        o.entity_refs()
             .find_map(|e| match e {
                 orbital_core_base::schema::EntityRef::Inline(def) if def.name == entity => {
                     Some(def)

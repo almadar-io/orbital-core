@@ -594,6 +594,96 @@ pub struct ConfigGatedUse {
     pub knobs: Vec<String>,
 }
 
+/// A family of `{ target, kinds }` grants in which each kind belongs to one named target.
+trait GrantFamily: Clone {
+    type Kind: Copy + PartialEq + 'static;
+    type Target: Copy + PartialEq + 'static;
+    /// The `OsGrants` field, as findings spell it.
+    const FAMILY: &'static str;
+    const TARGETS: &'static [Self::Target];
+    fn entry(resource: String, kinds: Vec<Self::Kind>) -> Self;
+    fn resource(&self) -> &str;
+    fn kinds(&self) -> &[Self::Kind];
+    fn kinds_mut(&mut self) -> &mut Vec<Self::Kind>;
+    fn kind_name(kind: Self::Kind) -> &'static str;
+    fn target_name(target: Self::Target) -> &'static str;
+    fn owner(kind: Self::Kind) -> Self::Target;
+
+    fn named(resource: &str) -> Option<Self::Target> {
+        Self::TARGETS.iter().copied().find(|target| Self::target_name(*target) == resource)
+    }
+
+    fn allows(held: &[Self], kind: Self::Kind) -> bool {
+        held.iter().any(|g| g.kinds().contains(&kind) && Self::named(g.resource()) == Some(Self::owner(kind)))
+    }
+}
+
+macro_rules! grant_family {
+    ($family:literal, $grant:ident, $kind_ty:ident, $target_ty:ident, $lookup:ident { $($variant:ident => $name:literal [$($kind:ident),+]),+ $(,)? }) => {
+        #[doc = concat!("What a `", $family, "` grant's target names.")]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum $target_ty {
+            $($variant),+
+        }
+
+        impl $target_ty {
+            /// The `.lolo` / `.orb` spelling.
+            pub fn name(self) -> &'static str {
+                match self { $($target_ty::$variant => $name),+ }
+            }
+        }
+
+        impl $kind_ty {
+            /// The one target that lists this kind.
+            pub fn target(self) -> $target_ty {
+                match self { $($($kind_ty::$kind)|+ => $target_ty::$variant),+ }
+            }
+        }
+
+        #[doc = concat!("The capability a `", $family, "` grant target names; `None` for any other text.")]
+        pub fn $lookup(target: &str) -> Option<$target_ty> {
+            <$grant as GrantFamily>::named(target)
+        }
+
+        impl GrantFamily for $grant {
+            type Kind = $kind_ty;
+            type Target = $target_ty;
+            const FAMILY: &'static str = $family;
+            const TARGETS: &'static [$target_ty] = &[$($target_ty::$variant),+];
+            fn entry(resource: String, kinds: Vec<$kind_ty>) -> Self {
+                Self { target: resource, kinds }
+            }
+            fn resource(&self) -> &str {
+                &self.target
+            }
+            fn kinds(&self) -> &[$kind_ty] {
+                &self.kinds
+            }
+            fn kinds_mut(&mut self) -> &mut Vec<$kind_ty> {
+                &mut self.kinds
+            }
+            fn kind_name(kind: $kind_ty) -> &'static str {
+                kind.name()
+            }
+            fn target_name(target: $target_ty) -> &'static str {
+                target.name()
+            }
+            fn owner(kind: $kind_ty) -> $target_ty {
+                kind.target()
+            }
+        }
+    };
+}
+
+/// The `OsGrants` fields whose union, cover, narrowing, atoms and problems are the generic family loops.
+macro_rules! each_family {
+    ($apply:ident) => {
+        $apply!(proc);
+        $apply!(sched);
+        $apply!(clock);
+    };
+}
+
 mod matching;
 mod anchors;
 mod config_env;
@@ -618,7 +708,7 @@ pub use static_check::{config_values, OsGrantFinding, OsGrantFindingCode, OsGran
 use matching::*;
 pub use matching::{covers, open_refusals, narrow, narrow_egress, narrow_program_egress, narrow_program_grants, union};
 use anchors::*;
-pub use config_env::{config_env_findings, is_env_value, resolve_config_env, ConfigEnvFinding, CONFIG_ENV_KEY, CONFIG_ENV_UNGRANTED, CONFIG_ENV_UNRESOLVED, CONFIG_ENV_UNSET};
+pub use config_env::{config_env_findings, is_env_value, resolve_config_env, ConfigEnvCode, ConfigEnvFinding, CONFIG_ENV_KEY};
 pub use anchors::{anchored_sexpr, AnchoredPath,EntryProblem, EnvSnapshot, GrantAtom, OsAnchors};
 #[cfg(feature = "std")]
 pub use anchors::ToolPaths;

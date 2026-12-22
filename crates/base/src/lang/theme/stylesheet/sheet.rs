@@ -1,6 +1,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use super::css::{generate_theme_css, program_themes, program_themes_css, theme_font_files};
 use crate::schema::ThemeDefinition;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +35,18 @@ pub struct ThemeSheet {
 }
 
 impl ThemeSheet {
+    /// The sheet Rust's own generator paints for `declared`; the compile-time `std-theme-boot` sheet equals it.
+    pub fn painted(declared: &[ThemeDefinition]) -> Self {
+        let definitions = program_themes(declared);
+        Self {
+            css: program_themes_css(declared),
+            files: theme_font_files(&definitions),
+            blocks: definitions.iter().map(|t| ThemeBlock { name: t.name.to_string(), css: generate_theme_css(t) }).collect(),
+            themes: definitions.iter().map(|t| t.name.to_string()).collect(),
+            definitions,
+        }
+    }
+
     /// The sheet a generate request carries in its `themeSheet` option; a request without one is refused.
     pub fn from_options(options: &BTreeMap<String, serde_json::Value>) -> Result<Self, String> {
         let value = options

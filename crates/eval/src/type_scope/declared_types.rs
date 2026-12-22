@@ -82,14 +82,9 @@ pub fn payload_field_oir_type(
 pub fn declared_entity_names(schema: &OrbitalSchema) -> HashSet<String> {
     let mut names = HashSet::new();
     for orbital in &schema.orbitals {
-        if let EntityRef::Inline(entity) = &orbital.entity {
-            names.insert(entity.name.clone());
-        }
-        if let Some(aux_list) = &orbital.auxiliary_entities {
-            for aux_ref in aux_list {
-                if let EntityRef::Inline(entity) = aux_ref {
-                    names.insert(entity.name.clone());
-                }
+        for entity_ref in orbital.entity_refs() {
+            if let EntityRef::Inline(entity) = entity_ref {
+                names.insert(entity.name.clone());
             }
         }
     }
@@ -211,59 +206,31 @@ pub fn parse_payload_field_type(field_type: &str) -> Result<OirType, ShapeError>
 }
 
 /// Convert a string type name to OirType (for payload fields and
-/// declared config schema). Handles array form `T[]` by recursing on
-/// the inner base type, and `[T]` form (lolo array notation).
+/// declared config schema). Builtins are [`parse_payload_field_type`]'s; a
+/// knob also writes `T[]` and `render-ui`, and a name it carries no shape
+/// for is a string.
 pub fn type_string_to_oir(type_str: &str) -> Result<OirType, ShapeError> {
     let trimmed = type_str.trim();
     if let Some(slots) = orbital_core_base::type_compat::tuple_type_slots(trimmed) {
         return Ok(OirType::Tuple {
             items: slots
                 .into_iter()
-                .map(|t| type_string_to_oir(t))
+                .map(type_string_to_oir)
                 .collect::<Result<_, _>>()?,
         });
     }
     if let Some(base) = trimmed.strip_suffix("[]") {
         return Ok(OirType::array(type_string_to_oir(base)?));
     }
-    if let Some(stripped) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return Ok(OirType::array(type_string_to_oir(stripped)?));
+    if let Some(stripped) = orbital_core_base::ir::types::payload_array_item_type(trimmed) {
+        return Ok(OirType::array(type_string_to_oir(stripped).map_err(|e| e.within("[]"))?));
     }
-    // `Map<K,V>` config-knob type. Delegate to the free
-    // `parse_payload_field_type`, which (unlike this method's `_ => String`
-    // default) resolves a Named value type to `Reference` — so the value
-    // emits as `Record<string, SimParam>`, not `Record<string, string>`.
-    if trimmed.starts_with("Map<") {
-        return parse_payload_field_type(trimmed);
+    if trimmed == "render-ui" {
+        return Ok(OirType::SExpr);
     }
-    Ok(match trimmed {
-        "string" => OirType::String,
-        // Keep the numeric/collection arms converged with
-        // `parse_payload_field_type` — a `float` config knob emitted
-        // `string` when this arm lacked the aliases (TS2352 on the
-        // DEFAULT_CONFIG cast).
-        "number" | "float" | "double" => OirType::Number,
-        "integer" | "int" => OirType::Integer,
-        "boolean" | "bool" => OirType::Boolean,
-        "date" => OirType::Date,
-        "datetime" | "timestamp" => OirType::DateTime,
-        "instant" => OirType::Instant,
-        width if orbital_core_base::num_width::NumWidth::from_name(width).is_some() => {
-            orbital_core_base::num_width::NumWidth::from_name(width).map_or(OirType::Number, |w| w.oir_type())
-        }
-        "array" | "list" => return Err(ShapeError::at(orbital_core_base::ir::types::ShapeGap::BareArrayText)),
-        "object" => OirType::Struct { fields: orbital_core_base::ir::types::no_fields(), additional: None },
-        "json" | "tensor" => return Err(ShapeError::at(orbital_core_base::ir::types::ShapeGap::GenericText(trimmed.to_string()))),
-        // Renderable content — keeps its tag so codegen emits the
-        // canonical pattern-tree type (type-integrity campaign).
-        "node" => OirType::Node,
-        // Layer 3 — render-ui SExpr tree carried as a config knob value.
-        "render-ui" => OirType::SExpr,
-        // `SExpr` brand config knob — emits the recursive `SExpr` TS type.
-        "SExpr" => OirType::SExpr,
-        "MessageKey" => OirType::MessageKey,
-        "CallKey" => OirType::CallKey,
-        _ => OirType::String, // Default to string for unknown types
+    Ok(match parse_payload_field_type(trimmed)? {
+        OirType::Reference { .. } => OirType::String,
+        shape => shape,
     })
 }
 
@@ -291,8 +258,7 @@ impl<'a> FieldTyper<'a> {
             return Ok(());
         };
         let target = self.0.schema.orbitals.iter().find_map(|orbital| {
-            std::iter::once(&orbital.entity)
-                .chain(orbital.auxiliary_entities.iter().flatten())
+            orbital.entity_refs()
                 .filter_map(|entity| match entity {
                     EntityRef::Inline(entity) => Some(entity),
                     _ => None,
@@ -564,20 +530,14 @@ impl<'a> FieldTyper<'a> {
         // carrier; the `Map<…>` field-type string disambiguates from arrays).
         // Inline the value struct so the emitted `Record<string, …>` is
         // self-contained (no undefined alias name). Key is always `string`.
-        if let Some(inner) = field
-            .field_type
-            .trim_start()
-            .strip_prefix("Map<")
-            .and_then(|s| s.strip_suffix('>'))
-        {
+        if let Some((_, value_text)) = orbital_core_base::ir::types::payload_map_item_types(&field.field_type) {
             // The `items` FieldDefinition carrier holds the fully-resolved,
             // inlined value shape (named structs inlined, arrays preserved) and
             // is authoritative for every value type EXCEPT the `SExpr` brand:
             // entity.rs lowers `SExpr` lossily to `FieldType::Object`, so the
             // carrier would degrade it. For a bare `SExpr` value, the
             // field-type string is authoritative — emit the real `SExpr` brand.
-            let value_str = inner.splitn(2, ',').nth(1).map(str::trim).unwrap_or("");
-            let value = if value_str.eq_ignore_ascii_case("SExpr") {
+            let value = if value_text.trim().eq_ignore_ascii_case("SExpr") {
                 OirType::SExpr
             } else {
                 let Some(items) = field.items.as_ref() else {
@@ -721,4 +681,34 @@ pub fn config_field_carried_type(field: &orbital_core_base::schema::ConfigField)
 #[cfg(test)]
 thread_local! {
     pub static DECLARED_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_knob_type_text_reads_every_builtin_as_a_payload_type_text_does() {
+        let aliases = ["float", "double", "integer", "bool", "list", "json", "tensor", "SExpr"];
+        for word in orbital_core_base::schema::FIELD_TYPE_NAMES.iter().copied().chain(aliases) {
+            // A name with no builtin shape is a `Reference` in a payload and a string on a knob.
+            if matches!(parse_payload_field_type(word), Ok(OirType::Reference { .. })) {
+                continue;
+            }
+            for text in [word.to_string(), format!("[{word}]"), format!("Map<string,{word}>")] {
+                let payload = parse_payload_field_type(&text);
+                assert_eq!(format!("{:?}", type_string_to_oir(&text)), format!("{payload:?}"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_knob_type_text_keeps_the_knob_spellings() {
+        for name in ["secret", "@entity", "@user", "Mode", "union", "tuple"] {
+            assert_eq!(type_string_to_oir(name).unwrap(), OirType::String, "{name}");
+        }
+        assert_eq!(type_string_to_oir("render-ui").unwrap(), OirType::SExpr);
+        assert_eq!(type_string_to_oir("string[]").unwrap(), OirType::array(OirType::String));
+        assert_eq!(type_string_to_oir("email").unwrap(), OirType::Email, "control: a builtin keeps its own type");
+    }
 }

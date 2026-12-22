@@ -88,6 +88,11 @@ pub(crate) fn tallied_before(at: usize, shared: bool) -> bool {
         })
 }
 
+/// Whether a once-pass or a counting pass already met the shared node at `at`.
+pub(crate) fn seen_before(at: usize, shared: bool) -> bool {
+    counted_before(at, shared) || tallied_before(at, shared)
+}
+
 /// `value` written by `write` with each list or record that appears in it more than once (the same allocation, a
 /// `Value` or an expression) written in full the first time as `{ "$def": n, "value": … }` and as `{ "$def": n }` after:
 /// a held value nothing repeats is written plainly, and a repeated part is walked and written once (G-ORBITAL-CORE-375).
@@ -125,7 +130,7 @@ fn writing_repeats() -> bool {
 /// a reference in a [`write_with_repeats`] scope, plainly otherwise. `body` is the node's own contents.
 pub(crate) fn write_node<S: serde::Serializer, B: serde::Serialize + ?Sized>(at: usize, shared: bool, serializer: S, body: &B) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap;
-    if counted_before(at, shared) || tallied_before(at, shared) {
+    if seen_before(at, shared) {
         return serializer.serialize_unit();
     }
     // A shared value is hashed once in a digest scope, as a shared expression is (G-ORBITAL-CORE-376).

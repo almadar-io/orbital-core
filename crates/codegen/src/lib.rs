@@ -485,7 +485,7 @@ impl Shapes<'_> {
                     .map(|arg| v(arg.value))
                     .collect::<Result<Vec<_>, _>>()?;
                 match route(operator, &args)? {
-                    Route::Lowered(shape) => shape,
+                    Route::Lowered(_, shape) => shape,
                     Route::Called(shape) => {
                         self.host_calls = true;
                         shape
@@ -549,8 +549,11 @@ impl Shapes<'_> {
             Shape::List(of) if **of != Shape::Bottom => Ok((**of).clone()),
             other => Err(format!("{operator}: {other:?} is not a list of values")),
         };
-        match operator {
-            "array/map" | "array/pmap" if operands.len() == 2 => {
+        let Some(site) = Site::of(operator, operands.len()) else {
+            return Err(format!("no compiled form: {operator}"));
+        };
+        match site {
+            Site::Map => {
                 let item = element(&operand(0)?)?;
                 let (callee, own, captured) = self.callee(values, &operands[1])?;
                 let mut params = match own {
@@ -563,10 +566,7 @@ impl Shapes<'_> {
                 memory(&answer)?;
                 Ok(Shape::List(Box::new(answer)))
             }
-            "array/filter" | "array/reject" | "array/count" | "array/some" | "array/every" | "array/find"
-            | "array/findIndex"
-                if operands.len() == 2 =>
-            {
+            Site::Scan(scan) => {
                 let item = element(&operand(0)?)?;
                 let (callee, own, captured) = self.callee(values, &operands[1])?;
                 let mut params = match own {
@@ -578,20 +578,19 @@ impl Shapes<'_> {
                 if self.function(callee, params)? != Shape::Bool {
                     return Err(format!("{operator}: a predicate that does not always answer a boolean"));
                 }
-                Ok(match operator {
-                    "array/filter" | "array/reject" => Shape::List(Box::new(item)),
-                    "array/count" | "array/findIndex" => Shape::Num,
-                    "array/find" => optional(item),
-                    _ => Shape::Bool,
+                Ok(match scan {
+                    Scan::Filter | Scan::Reject => Shape::List(Box::new(item)),
+                    Scan::Count | Scan::FindIndex => Shape::Num,
+                    Scan::Find => optional(item),
+                    Scan::Any | Scan::All => Shape::Bool,
                 })
             }
-            "array/reduce" | "array/preduce" if operands.len() == 3 => {
+            Site::Reduce { chunked } => {
                 let item = element(&operand(0)?)?;
                 let (callee, own, captured) = self.callee(values, &operands[2])?;
                 if own != 2 {
                     return Err(format!("{operator}: a function of {own} parameters"));
                 }
-                let chunked = operator == "array/preduce";
                 let mut acc = if chunked {
                     join(&operand(1)?, &item)?
                 } else {
@@ -611,7 +610,7 @@ impl Shapes<'_> {
                 }
                 Err(format!("{operator}: the accumulator has no settled shape"))
             }
-            "object/get" if operands.len() == 2 => {
+            Site::ObjectGet => {
                 let (Shape::Record(_) | Shape::Opt(_), Shape::Text(key)) =
                     (operand(0)?, operand(1)?)
                 else {
@@ -619,7 +618,7 @@ impl Shapes<'_> {
                 };
                 Ok(field(&operand(0)?, &key).cloned().unwrap_or(Shape::Null))
             }
-            "as" if operands.len() == 2 => {
+            Site::As => {
                 let cast = operand(0)?;
                 let target = self.module.functions[f]
                     .types
@@ -647,7 +646,6 @@ impl Shapes<'_> {
                 }
                 Ok(cast)
             }
-            _ => Err(format!("no compiled form: {operator}")),
         }
     }
 }
@@ -659,112 +657,246 @@ fn value(values: &HashMap<u32, Shape>, id: ValueId) -> Result<Shape, Refused> {
         .ok_or_else(|| format!("%{} is not yet known", id.0))
 }
 
-/// The shape of an operator the emitter lowers itself; `None` for one called through the kernel.
-fn lowered_shape(operator: &str, args: &[Shape]) -> Result<Option<Shape>, Refused> {
-    let numbers = || args.iter().map(numeric).collect::<Result<Vec<_>, _>>();
-    let any_float = |ns: &[Shape]| ns.contains(&Shape::Float);
-    Ok(Some(match (operator, args.len()) {
-        ("+" | "*", 1..) | ("-", 1..) => {
-            let ns = numbers()?;
-            if any_float(&ns) {
-                Shape::Float
-            } else {
-                Shape::Num
-            }
-        }
-        ("/", 2) => {
-            numbers()?;
-            Shape::Opt(Box::new(Shape::Float))
-        }
-        (">=" | ">" | "<=" | "<", 2) => {
-            numbers()?;
-            Shape::Bool
-        }
-        ("math/max" | "math/min", 1..) => {
-            if numbers()?.iter().any(|s| *s != Shape::Float) {
-                return Err(format!("{operator} of a number that may be an int"));
-            }
-            Shape::Opt(Box::new(Shape::Float))
-        }
-        ("math/sqrt", 1) | ("math/pow", 2) => {
-            numbers()?;
-            Shape::Opt(Box::new(Shape::Float))
-        }
-        ("math/clamp", 3) => {
-            if any_float(&numbers()?) {
-                Shape::Float
-            } else {
-                Shape::Num
-            }
-        }
-        ("vec/add" | "vec/sub", 2) | ("vec/scale", 2) => {
+/// An operator the emitter lowers itself. Inference and emission both match on this, never on the name.
+#[derive(Debug, Clone, Copy)]
+enum Native {
+    Arith(Arith),
+    Div,
+    Compare(Compare),
+    Extreme(Extreme),
+    Sqrt,
+    Pow,
+    Clamp,
+    Vector(VectorOp),
+    Length { root: bool },
+    CircleOverlap,
+    PointInRect,
+    Nth,
+    Fold(Fold),
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Arith {
+    Add,
+    Mul,
+    Sub,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Compare {
+    Ge,
+    Gt,
+    Le,
+    Lt,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Extreme {
+    Max,
+    Min,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VectorOp {
+    Add,
+    Sub,
+    Scale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fold {
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl Native {
+    fn of(operator: &str, arity: usize) -> Option<Native> {
+        Some(match (operator, arity) {
+            ("+", 1..) => Native::Arith(Arith::Add),
+            ("*", 1..) => Native::Arith(Arith::Mul),
+            ("-", 1..) => Native::Arith(Arith::Sub),
+            ("/", 2) => Native::Div,
+            (">=", 2) => Native::Compare(Compare::Ge),
+            (">", 2) => Native::Compare(Compare::Gt),
+            ("<=", 2) => Native::Compare(Compare::Le),
+            ("<", 2) => Native::Compare(Compare::Lt),
+            ("math/max", 1..) => Native::Extreme(Extreme::Max),
+            ("math/min", 1..) => Native::Extreme(Extreme::Min),
+            ("math/sqrt", 1) => Native::Sqrt,
+            ("math/pow", 2) => Native::Pow,
+            ("math/clamp", 3) => Native::Clamp,
+            ("vec/add", 2) => Native::Vector(VectorOp::Add),
+            ("vec/sub", 2) => Native::Vector(VectorOp::Sub),
+            ("vec/scale", 2) => Native::Vector(VectorOp::Scale),
+            ("vec/length", 1) => Native::Length { root: true },
+            ("vec/length-sq", 1) => Native::Length { root: false },
+            ("geo/circle-overlap", 2) => Native::CircleOverlap,
+            ("geo/point-in-rect", 2) => Native::PointInRect,
+            ("array/nth", 2) => Native::Nth,
+            ("array/sum", 1) => Native::Fold(Fold::Sum),
+            ("array/min", 1) => Native::Fold(Fold::Min),
+            ("array/max", 1) => Native::Fold(Fold::Max),
+            ("array/avg", 1) => Native::Fold(Fold::Avg),
+            ("array/range", 2) => Native::Range,
+            _ => return None,
+        })
+    }
+
+    /// The answer's shape; `None` when these shapes are called through the kernel instead.
+    fn shape(self, operator: &str, args: &[Shape]) -> Result<Option<Shape>, Refused> {
+        let numbers = || args.iter().map(numeric).collect::<Result<Vec<_>, _>>();
+        let any_float = |ns: &[Shape]| ns.contains(&Shape::Float);
+        let flat = || {
             if field(&args[0], "z").is_some() || matches!(present(&args[0]), Shape::View(_)) {
                 return Err(format!("{operator} of a vector that may have z"));
             }
-            number_fields(&args[0], &["x", "y"])?;
-            if operator == "vec/scale" {
-                numeric(&args[1])?;
-            } else {
-                number_fields(&args[1], &["x", "y"])?;
-            }
-            flat_vector()
-        }
-        ("vec/length" | "vec/length-sq", 1) => {
-            if field(&args[0], "z").is_some() || matches!(present(&args[0]), Shape::View(_)) {
-                return Err(format!("{operator} of a vector that may have z"));
-            }
-            number_fields(&args[0], &["x", "y"])?;
-            Shape::Float
-        }
-        ("geo/circle-overlap", 2) => {
-            number_fields(&args[0], &["x", "y", "r"])?;
-            number_fields(&args[1], &["x", "y", "r"])?;
-            Shape::Bool
-        }
-        ("geo/point-in-rect", 2) => {
-            number_fields(&args[0], &["x", "y"])?;
-            number_fields(&args[1], &["x", "y", "w", "h"])?;
-            Shape::Bool
-        }
-        ("array/nth", 2) => {
-            numeric(&args[1])?;
-            match present(&args[0]) {
-                Shape::List(of) => optional((**of).clone()),
-                other => return Err(format!("array/nth of {other:?}")),
-            }
-        }
-        ("array/sum" | "array/min" | "array/max" | "array/avg", 1) => match present(&args[0]) {
-            Shape::List(of) if matches!(**of, Shape::Num | Shape::Float) => {
-                if operator == "array/sum" {
-                    Shape::Num
+            number_fields(&args[0], &["x", "y"])
+        };
+        Ok(Some(match self {
+            Native::Arith(_) => {
+                let ns = numbers()?;
+                if any_float(&ns) {
+                    Shape::Float
                 } else {
-                    Shape::Opt(Box::new(Shape::Num))
+                    Shape::Num
                 }
             }
-            _ => return Ok(None),
-        },
-        ("array/range", 2) => {
-            let ns = numbers()?;
-            if !any_float(&ns) {
-                return Err("array/range whose ends may both be ints".to_string());
+            Native::Div => {
+                numbers()?;
+                Shape::Opt(Box::new(Shape::Float))
             }
-            Shape::List(Box::new(Shape::Float))
-        }
-        _ => return Ok(None),
-    }))
+            Native::Compare(_) => {
+                numbers()?;
+                Shape::Bool
+            }
+            Native::Extreme(_) => {
+                if numbers()?.iter().any(|s| *s != Shape::Float) {
+                    return Err(format!("{operator} of a number that may be an int"));
+                }
+                Shape::Opt(Box::new(Shape::Float))
+            }
+            Native::Sqrt | Native::Pow => {
+                numbers()?;
+                Shape::Opt(Box::new(Shape::Float))
+            }
+            Native::Clamp => {
+                if any_float(&numbers()?) {
+                    Shape::Float
+                } else {
+                    Shape::Num
+                }
+            }
+            Native::Vector(op) => {
+                flat()?;
+                match op {
+                    VectorOp::Scale => {
+                        numeric(&args[1])?;
+                    }
+                    VectorOp::Add | VectorOp::Sub => number_fields(&args[1], &["x", "y"])?,
+                }
+                flat_vector()
+            }
+            Native::Length { .. } => {
+                flat()?;
+                Shape::Float
+            }
+            Native::CircleOverlap => {
+                number_fields(&args[0], &["x", "y", "r"])?;
+                number_fields(&args[1], &["x", "y", "r"])?;
+                Shape::Bool
+            }
+            Native::PointInRect => {
+                number_fields(&args[0], &["x", "y"])?;
+                number_fields(&args[1], &["x", "y", "w", "h"])?;
+                Shape::Bool
+            }
+            Native::Nth => {
+                numeric(&args[1])?;
+                match present(&args[0]) {
+                    Shape::List(of) => optional((**of).clone()),
+                    other => return Err(format!("array/nth of {other:?}")),
+                }
+            }
+            Native::Fold(fold) => match present(&args[0]) {
+                Shape::List(of) if matches!(**of, Shape::Num | Shape::Float) => {
+                    if fold == Fold::Sum {
+                        Shape::Num
+                    } else {
+                        Shape::Opt(Box::new(Shape::Num))
+                    }
+                }
+                _ => return Ok(None),
+            },
+            Native::Range => {
+                let ns = numbers()?;
+                if !any_float(&ns) {
+                    return Err("array/range whose ends may both be ints".to_string());
+                }
+                Shape::List(Box::new(Shape::Float))
+            }
+        }))
+    }
+}
+
+/// An operator that takes a function or a written value as an operand, lowered at its site.
+#[derive(Debug, Clone, Copy)]
+enum Site {
+    Map,
+    Scan(Scan),
+    Reduce { chunked: bool },
+    ObjectGet,
+    As,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Scan {
+    Filter,
+    Reject,
+    Count,
+    Any,
+    All,
+    Find,
+    FindIndex,
+}
+
+impl Site {
+    fn of(operator: &str, arity: usize) -> Option<Site> {
+        Some(match (operator, arity) {
+            ("array/map" | "array/pmap", 2) => Site::Map,
+            ("array/filter", 2) => Site::Scan(Scan::Filter),
+            ("array/reject", 2) => Site::Scan(Scan::Reject),
+            ("array/count", 2) => Site::Scan(Scan::Count),
+            ("array/some", 2) => Site::Scan(Scan::Any),
+            ("array/every", 2) => Site::Scan(Scan::All),
+            ("array/find", 2) => Site::Scan(Scan::Find),
+            ("array/findIndex", 2) => Site::Scan(Scan::FindIndex),
+            ("array/reduce", 3) => Site::Reduce { chunked: false },
+            ("array/preduce", 3) => Site::Reduce { chunked: true },
+            ("object/get", 2) => Site::ObjectGet,
+            ("as", 2) => Site::As,
+            _ => return None,
+        })
+    }
 }
 
 /// Where an operator goes for the given argument shapes: lowered here, or called through the kernel.
 enum Route {
-    Lowered(Shape),
+    Lowered(Native, Shape),
     Called(Shape),
 }
 
 /// The one decision inference and emission share; an operator lowered here but refused for these shapes goes to the
 /// kernel when it has a form for them, and keeps its own refusal when it has none.
 fn route(operator: &str, args: &[Shape]) -> Result<Route, Refused> {
-    match lowered_shape(operator, args) {
-        Ok(Some(shape)) => Ok(Route::Lowered(shape)),
+    let lowered = match Native::of(operator, args.len()) {
+        Some(native) => native.shape(operator, args).map(|shape| shape.map(|shape| (native, shape))),
+        None => Ok(None),
+    };
+    match lowered {
+        Ok(Some((native, shape))) => Ok(Route::Lowered(native, shape)),
         Ok(None) => host_call(operator, args).map(|(_, _, shape)| Route::Called(shape)),
         Err(why) => host_call(operator, args)
             .map(|(_, _, shape)| Route::Called(shape))
@@ -921,13 +1053,19 @@ impl Body {
         function
     }
 
+    /// The tag and bits locals of a fresh number.
+    fn fresh_num(&mut self) -> (u32, u32) {
+        let tag = self.local(ValType::I32);
+        (tag, self.local(ValType::I64))
+    }
+
     fn fresh(&mut self, shape: &Shape) -> Loc {
         match shape {
             Shape::Bottom | Shape::Null | Shape::Text(_) => Loc::Unit,
             Shape::Float => Loc::F(self.local(ValType::F64)),
             Shape::Num => {
-                let tag = self.local(ValType::I32);
-                Loc::N(tag, self.local(ValType::I64))
+                let (tag, bits) = self.fresh_num();
+                Loc::N(tag, bits)
             }
             Shape::Bool => Loc::B(self.local(ValType::I32)),
             Shape::Record(fields) | Shape::View(fields) => Loc::R(
@@ -1620,8 +1758,7 @@ impl FnGen<'_, '_, '_> {
                 Loc::F(self.set_float())
             }
             Loc::N(t, b) => {
-                let out = self.body.fresh(&Shape::Num);
-                let Loc::N(ot, ob) = out else { unreachable!() };
+                let (ot, ob) = self.body.fresh_num();
                 self.body
                     .i(Instruction::LocalGet(*b))
                     .i(Instruction::LocalGet(*b))
@@ -1634,7 +1771,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::LocalSet(ob))
                     .i(Instruction::LocalGet(*t))
                     .i(Instruction::LocalSet(ot));
-                out
+                Loc::N(ot, ob)
             }
             other => other.clone(),
         }
@@ -1796,21 +1933,22 @@ impl FnGen<'_, '_, '_> {
             .iter()
             .map(|arg| self.shape(arg.value))
             .collect::<Result<Vec<_>, _>>()?;
-        if let Route::Called(..) = route(operator, &shapes)? {
-            return self.host_call(operator, args, shape);
-        }
-        match operator {
-            "+" | "*" | "-" => {
+        let native = match route(operator, &shapes)? {
+            Route::Lowered(native, _) => native,
+            Route::Called(..) => return self.host_call(operator, args, shape),
+        };
+        match native {
+            Native::Arith(arith) => {
                 let numbers = args
                     .iter()
                     .map(|arg| self.number(arg.value))
                     .collect::<Result<Vec<_>, _>>()?;
-                let (int_op, float_op) = match operator {
-                    "+" => (Instruction::I64Add, Instruction::F64Add),
-                    "*" => (Instruction::I64Mul, Instruction::F64Mul),
-                    _ => (Instruction::I64Sub, Instruction::F64Sub),
+                let (int_op, float_op) = match arith {
+                    Arith::Add => (Instruction::I64Add, Instruction::F64Add),
+                    Arith::Mul => (Instruction::I64Mul, Instruction::F64Mul),
+                    Arith::Sub => (Instruction::I64Sub, Instruction::F64Sub),
                 };
-                if operator == "-" && numbers.len() == 1 {
+                if arith == Arith::Sub && numbers.len() == 1 {
                     return Ok(match &numbers[0] {
                         Loc::F(f) => {
                             self.body
@@ -1827,12 +1965,12 @@ impl FnGen<'_, '_, '_> {
                         }
                     });
                 }
-                let (mut acc, rest) = if operator == "-" {
+                let (mut acc, rest) = if arith == Arith::Sub {
                     (numbers[0].clone(), &numbers[1..])
                 } else if numbers.is_empty() {
                     let (tag, bits) =
                         (self.body.local(ValType::I32), self.body.local(ValType::I64));
-                    let start = i64::from(operator == "*");
+                    let start = i64::from(arith == Arith::Mul);
                     self.body
                         .i(Instruction::I32Const(1))
                         .i(Instruction::LocalSet(tag));
@@ -1840,7 +1978,7 @@ impl FnGen<'_, '_, '_> {
                         .i(Instruction::I64Const(start))
                         .i(Instruction::LocalSet(bits));
                     (Loc::N(tag, bits), &numbers[..])
-                } else if operator == "+" {
+                } else if arith == Arith::Add {
                     (self.zero_plus(&numbers[0]), &numbers[1..])
                 } else {
                     (numbers[0].clone(), &numbers[1..])
@@ -1848,8 +1986,7 @@ impl FnGen<'_, '_, '_> {
                 for operand in rest {
                     acc = match (&acc, operand) {
                         (Loc::N(ta, a), Loc::N(tb, b)) => {
-                            let out = self.body.fresh(&Shape::Num);
-                            let Loc::N(ot, ob) = out else { unreachable!() };
+                            let (ot, ob) = self.body.fresh_num();
                             tagged_arith(
                                 &mut self.body,
                                 &int_op,
@@ -1858,7 +1995,7 @@ impl FnGen<'_, '_, '_> {
                                 (*tb, *b),
                                 (ot, ob),
                             );
-                            out
+                            Loc::N(ot, ob)
                         }
                         _ => {
                             self.body.float(&acc)?;
@@ -1878,7 +2015,7 @@ impl FnGen<'_, '_, '_> {
                     shape,
                 )
             }
-            "/" => {
+            Native::Div => {
                 let (a, b) = (self.number(args[0].value)?, self.number(args[1].value)?);
                 self.body.float(&a)?;
                 let numerator = self.set_float();
@@ -1896,7 +2033,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::F64Div);
                 Ok(Loc::O(present, Box::new(Loc::F(self.set_float()))))
             }
-            ">=" | ">" | "<=" | "<" => {
+            Native::Compare(compare) => {
                 let (a, b) = (self.number(args[0].value)?, self.number(args[1].value)?);
                 let out = self.body.local(ValType::I32);
                 match (&a, &b) {
@@ -1913,11 +2050,11 @@ impl FnGen<'_, '_, '_> {
                         self.body
                             .i(Instruction::LocalGet(*x))
                             .i(Instruction::LocalGet(*y))
-                            .i(match operator {
-                                ">=" => Instruction::F64Ge,
-                                ">" => Instruction::F64Gt,
-                                "<=" => Instruction::F64Le,
-                                _ => Instruction::F64Lt,
+                            .i(match compare {
+                                Compare::Ge => Instruction::F64Ge,
+                                Compare::Gt => Instruction::F64Gt,
+                                Compare::Le => Instruction::F64Le,
+                                Compare::Lt => Instruction::F64Lt,
                             });
                     }
                     _ => {
@@ -1926,18 +2063,18 @@ impl FnGen<'_, '_, '_> {
                         self.body
                             .i(Instruction::Call(self.gen.types.imports + NUM_CMP))
                             .i(Instruction::I32Const(0))
-                            .i(match operator {
-                                ">=" => Instruction::I32GeS,
-                                ">" => Instruction::I32GtS,
-                                "<=" => Instruction::I32LeS,
-                                _ => Instruction::I32LtS,
+                            .i(match compare {
+                                Compare::Ge => Instruction::I32GeS,
+                                Compare::Gt => Instruction::I32GtS,
+                                Compare::Le => Instruction::I32LeS,
+                                Compare::Lt => Instruction::I32LtS,
                             });
                     }
                 }
                 self.body.i(Instruction::LocalSet(out));
                 Ok(Loc::B(out))
             }
-            "math/max" | "math/min" => {
+            Native::Extreme(extreme) => {
                 let present = self.body.local(ValType::I32);
                 let best = self.body.local(ValType::F64);
                 self.body
@@ -1957,10 +2094,9 @@ impl FnGen<'_, '_, '_> {
                         .i(Instruction::I32Eqz)
                         .i(Instruction::LocalGet(x))
                         .i(Instruction::LocalGet(best))
-                        .i(if operator == "math/max" {
-                            Instruction::F64Gt
-                        } else {
-                            Instruction::F64Lt
+                        .i(match extreme {
+                            Extreme::Max => Instruction::F64Gt,
+                            Extreme::Min => Instruction::F64Lt,
                         })
                         .i(Instruction::I32Or);
                     self.body
@@ -1983,12 +2119,12 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::LocalSet(finite));
                 Ok(Loc::O(finite, Box::new(Loc::F(best))))
             }
-            "math/sqrt" | "math/pow" => {
+            Native::Sqrt | Native::Pow => {
                 for arg in args {
                     let n = self.number(arg.value)?;
                     self.body.float(&n)?;
                 }
-                self.body.i(if operator == "math/sqrt" {
+                self.body.i(if matches!(native, Native::Sqrt) {
                     Instruction::F64Sqrt
                 } else {
                     Instruction::Call(POW)
@@ -2002,7 +2138,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::LocalSet(present));
                 Ok(Loc::O(present, Box::new(Loc::F(out))))
             }
-            "math/clamp" => {
+            Native::Clamp => {
                 let ns = args
                     .iter()
                     .map(|arg| self.number(arg.value))
@@ -2025,10 +2161,10 @@ impl FnGen<'_, '_, '_> {
                     Ok(out)
                 }
             }
-            "vec/add" | "vec/sub" | "vec/scale" => {
+            Native::Vector(vector) => {
                 let a = self.record(args[0].value)?;
                 let (ax, ay) = (self.field_float(&a, "x")?, self.field_float(&a, "y")?);
-                let (bx, by) = if operator == "vec/scale" {
+                let (bx, by) = if matches!(vector, VectorOp::Scale) {
                     let k = self.number(args[1].value)?;
                     self.body.float(&k)?;
                     let k = self.set_float();
@@ -2037,10 +2173,10 @@ impl FnGen<'_, '_, '_> {
                     let b = self.record(args[1].value)?;
                     (self.field_float(&b, "x")?, self.field_float(&b, "y")?)
                 };
-                let op = match operator {
-                    "vec/add" => Instruction::F64Add,
-                    "vec/sub" => Instruction::F64Sub,
-                    _ => Instruction::F64Mul,
+                let op = match vector {
+                    VectorOp::Add => Instruction::F64Add,
+                    VectorOp::Sub => Instruction::F64Sub,
+                    VectorOp::Scale => Instruction::F64Mul,
                 };
                 self.body
                     .i(Instruction::LocalGet(ax))
@@ -2057,7 +2193,7 @@ impl FnGen<'_, '_, '_> {
                     ("y".to_string(), Loc::F(y)),
                 ]))
             }
-            "vec/length" | "vec/length-sq" => {
+            Native::Length { root } => {
                 let a = self.record(args[0].value)?;
                 let (x, y) = (self.field_float(&a, "x")?, self.field_float(&a, "y")?);
                 self.body
@@ -2072,12 +2208,12 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::F64Const(0.0))
                     .i(Instruction::F64Mul)
                     .i(Instruction::F64Add);
-                if operator == "vec/length" {
+                if root {
                     self.body.i(Instruction::F64Sqrt);
                 }
                 Ok(Loc::F(self.set_float()))
             }
-            "geo/circle-overlap" => {
+            Native::CircleOverlap => {
                 let a = self.record(args[0].value)?;
                 let (ax, ay, ar) = (
                     self.field_float(&a, "x")?,
@@ -2117,7 +2253,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::LocalSet(out));
                 Ok(Loc::B(out))
             }
-            "geo/point-in-rect" => {
+            Native::PointInRect => {
                 let p = self.record(args[0].value)?;
                 let (px, py) = (self.field_float(&p, "x")?, self.field_float(&p, "y")?);
                 let r = self.record(args[1].value)?;
@@ -2147,7 +2283,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::LocalSet(out));
                 Ok(Loc::B(out))
             }
-            "array/nth" => {
+            Native::Nth => {
                 let (list, list_shape) = self.record(args[0].value)?;
                 let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
                     return Err("nth of a value that is not a list".to_string());
@@ -2203,10 +2339,8 @@ impl FnGen<'_, '_, '_> {
                     element => Ok(Loc::O(present, Box::new(element))),
                 }
             }
-            "array/sum" | "array/min" | "array/max" | "array/avg" if args.len() == 1 => {
-                self.list_fold(operator, args[0].value)
-            }
-            "array/range" => {
+            Native::Fold(fold) => self.list_fold(operator, fold, args[0].value),
+            Native::Range => {
                 let (start, end) = (self.number(args[0].value)?, self.number(args[1].value)?);
                 self.body.float(&start)?;
                 let current = self.set_float();
@@ -2275,7 +2409,6 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::End);
                 Ok(Loc::L(ptr, len))
             }
-            _ => self.host_call(operator, args, shape),
         }
     }
 
@@ -2324,7 +2457,7 @@ impl FnGen<'_, '_, '_> {
     /// `array/sum`, `array/min`, `array/max` and `array/avg` of a list of numbers, as the walker answers them: an
     /// all-int list folds in ints (the sum traps on overflow), any other list folds as floats from the first element
     /// (the sum from -0.0, as `Iterator::sum`), an empty list sums to the int 0 and has no min, max or average.
-    fn list_fold(&mut self, operator: &str, list: ValueId) -> Result<Loc, Refused> {
+    fn list_fold(&mut self, operator: &str, fold: Fold, list: ValueId) -> Result<Loc, Refused> {
         let imports = self.gen.types.imports;
         let (loc, shape) = self.record(list)?;
         let (Loc::L(ptr, len), Shape::List(of)) = (&loc, &shape) else {
@@ -2348,7 +2481,7 @@ impl FnGen<'_, '_, '_> {
             .i(Instruction::I32Ne)
             .i(Instruction::LocalSet(present));
         let folded = self.body.local(ValType::F64);
-        if operator == "array/avg" {
+        if fold == Fold::Avg {
             self.body.i(Instruction::F64Const(-0.0)).i(Instruction::LocalSet(folded));
             self.each_element(list, &of, 0, |this, item| {
                 this.body.i(Instruction::LocalGet(folded));
@@ -2367,8 +2500,8 @@ impl FnGen<'_, '_, '_> {
                 .i(Instruction::LocalSet(bits));
             return Ok(Loc::O(present, Box::new(Loc::N(tag, bits))));
         }
-        let sum = operator == "array/sum";
-        let helper = if operator == "array/max" { FLOAT_MAX } else { FLOAT_MIN };
+        let sum = fold == Fold::Sum;
+        let helper = if fold == Fold::Max { FLOAT_MAX } else { FLOAT_MIN };
         if !sum {
             self.body.i(Instruction::LocalGet(present)).i(Instruction::If(BlockType::Empty));
         }
@@ -2422,7 +2555,7 @@ impl FnGen<'_, '_, '_> {
         } else if !floats {
             let first = self.first_element(list, &of)?;
             self.body.i(Instruction::LocalGet(int_bits(&first)?)).i(Instruction::LocalSet(acc));
-            let wanted = if operator == "array/max" { Instruction::I64GtS } else { Instruction::I64LtS };
+            let wanted = if fold == Fold::Max { Instruction::I64GtS } else { Instruction::I64LtS };
             self.each_element(list, &of, 1, |this, item| {
                 let item_bits = int_bits(item)?;
                 this.body
@@ -2570,8 +2703,11 @@ impl FnGen<'_, '_, '_> {
             }
             SiteOperand::Value { .. } => Err(format!("{operator}: operand {k} is not a function")),
         };
-        match operator {
-            "array/map" | "array/pmap" => {
+        let Some(site) = Site::of(operator, operands.len()) else {
+            return Err(format!("no compiled form: {operator}"));
+        };
+        match site {
+            Site::Map => {
                 let (list, list_shape) = self.record(value(0)?)?;
                 let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
                     return Err("map of a value that is not a list".to_string());
@@ -2628,8 +2764,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::End);
                 Ok(Loc::L(out, *len))
             }
-            "array/filter" | "array/reject" | "array/count" | "array/some" | "array/every" | "array/find"
-            | "array/findIndex" => {
+            Site::Scan(scan) => {
                 let (list, list_shape) = self.record(value(0)?)?;
                 let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
                     return Err(format!("{operator} of a value that is not a list"));
@@ -2650,9 +2785,9 @@ impl FnGen<'_, '_, '_> {
                 self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(tag));
                 self.body.i(Instruction::I64Const(-1)).i(Instruction::LocalSet(bits));
                 self.body
-                    .i(Instruction::I32Const(i32::from(operator == "array/every")))
+                    .i(Instruction::I32Const(i32::from(scan == Scan::All)))
                     .i(Instruction::LocalSet(verdict));
-                if matches!(operator, "array/filter" | "array/reject") {
+                if matches!(scan, Scan::Filter | Scan::Reject) {
                     self.body
                         .i(Instruction::LocalGet(*len))
                         .i(Instruction::I32Const(size as i32))
@@ -2686,12 +2821,12 @@ impl FnGen<'_, '_, '_> {
                     return Err(format!("{operator}: a predicate that does not answer a boolean"));
                 };
                 self.body.i(Instruction::LocalGet(answer));
-                if matches!(operator, "array/reject" | "array/every") {
+                if matches!(scan, Scan::Reject | Scan::All) {
                     self.body.i(Instruction::I32Eqz);
                 }
                 self.body.i(Instruction::If(BlockType::Empty));
-                match operator {
-                    "array/filter" | "array/reject" => {
+                match scan {
+                    Scan::Filter | Scan::Reject => {
                         let to = self.body.element_at(out, count, size);
                         self.body.store(to, 0, &item, of)?;
                         self.body
@@ -2700,27 +2835,27 @@ impl FnGen<'_, '_, '_> {
                             .i(Instruction::I32Add)
                             .i(Instruction::LocalSet(count));
                     }
-                    "array/count" => {
+                    Scan::Count => {
                         self.body
                             .i(Instruction::LocalGet(count))
                             .i(Instruction::I32Const(1))
                             .i(Instruction::I32Add)
                             .i(Instruction::LocalSet(count));
                     }
-                    "array/some" => {
+                    Scan::Any => {
                         self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(verdict));
                         self.body.i(Instruction::Br(2));
                     }
-                    "array/every" => {
+                    Scan::All => {
                         self.body.i(Instruction::I32Const(0)).i(Instruction::LocalSet(verdict));
                         self.body.i(Instruction::Br(2));
                     }
-                    "array/find" => {
+                    Scan::Find => {
                         self.body.assign(&element, &item);
                         self.body.i(Instruction::I32Const(1)).i(Instruction::LocalSet(found));
                         self.body.i(Instruction::Br(2));
                     }
-                    _ => {
+                    Scan::FindIndex => {
                         self.body
                             .i(Instruction::LocalGet(index))
                             .i(Instruction::I64ExtendI32U)
@@ -2737,17 +2872,17 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::Br(0))
                     .i(Instruction::End)
                     .i(Instruction::End);
-                match operator {
-                    "array/filter" | "array/reject" => Ok(Loc::L(out, count)),
-                    "array/count" => {
+                match scan {
+                    Scan::Filter | Scan::Reject => Ok(Loc::L(out, count)),
+                    Scan::Count => {
                         self.body
                             .i(Instruction::LocalGet(count))
                             .i(Instruction::I64ExtendI32U)
                             .i(Instruction::LocalSet(bits));
                         Ok(Loc::N(tag, bits))
                     }
-                    "array/some" | "array/every" => Ok(Loc::B(verdict)),
-                    "array/find" => match element {
+                    Scan::Any | Scan::All => Ok(Loc::B(verdict)),
+                    Scan::Find => match element {
                         Loc::O(inner_present, inner) => {
                             let both = self.body.local(ValType::I32);
                             self.body
@@ -2759,10 +2894,10 @@ impl FnGen<'_, '_, '_> {
                         }
                         element => Ok(Loc::O(found, Box::new(element))),
                     },
-                    _ => Ok(Loc::N(tag, bits)),
+                    Scan::FindIndex => Ok(Loc::N(tag, bits)),
                 }
             }
-            "array/reduce" | "array/preduce" => {
+            Site::Reduce { chunked } => {
                 let (list, list_shape) = self.record(value(0)?)?;
                 let (Loc::L(ptr, len), Shape::List(of)) = (&list, &list_shape) else {
                     return Err("a fold of a value that is not a list".to_string());
@@ -2775,7 +2910,7 @@ impl FnGen<'_, '_, '_> {
                 let start = self.body.coerce(&init, &init_shape, shape)?;
                 self.body.assign(&acc, &start);
                 let index = self.body.local(ValType::I32);
-                if operator == "array/reduce" {
+                if !chunked {
                     self.body
                         .i(Instruction::I32Const(0))
                         .i(Instruction::LocalSet(index))
@@ -2869,7 +3004,7 @@ impl FnGen<'_, '_, '_> {
                     .i(Instruction::End);
                 Ok(acc)
             }
-            "object/get" => {
+            Site::ObjectGet => {
                 let (record, record_shape) = self.record(value(0)?)?;
                 let Shape::Text(key) = self.shape(value(1)?)? else {
                     return Err("object/get of a key not written".to_string());
@@ -2883,8 +3018,7 @@ impl FnGen<'_, '_, '_> {
                     .map(|k| locs[k].1.clone())
                     .unwrap_or(Loc::Unit))
             }
-            "as" => self.loc(value(0)?),
-            _ => Err(format!("no compiled form: {operator}")),
+            Site::As => self.loc(value(0)?),
         }
     }
 }

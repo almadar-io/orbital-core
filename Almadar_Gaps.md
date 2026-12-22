@@ -208,28 +208,8 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: OK3.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-440** [mechanical] — The proc, sched and clock grant families are three copies of one module in `base/src/host/os_grants` (`proc_grant.rs`, `sched_grant.rs`, `clock_grant.rs`, plus three copies of each loop in `matching.rs`), and eval `os_grants.rs` `concat_roots` repeats `anchored_path_values`' str/concat cross-product. Fix: one generic grant family in `matching.rs` run over a family list, and one path-product helper. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R011, R046): crates/base/src/host/os_grants/matching.rs:256, crates/eval/src/os_grants.rs:985. Prevention rung: none (the family list makes a fourth copy unrepresentable).
-  Severity: medium.
-  Root cause: OK3.
-  Evidence: finding.
-  Validate-preventable: no.
-- **G-ORBITAL-CORE-441** [mechanical] — The type vocabulary and entity row shapes are re-listed outside base's shape owner: eval `type_string_to_oir`, the `Map<K,V>` prefix handling and `binding_ctx` `PRIMITIVE_KINDS` beside `base/src/program/ir/types/shape.rs::payload_type_shape`, and `entity_row_type`/`entity_payload_row_type` repeat one loop. Fix: delegate to `payload_type_shape` and one `is_primitive_kind`; fold the two row builders. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R018, R053, R056): crates/base/src/program/ir/types/shape.rs:617, crates/eval/src/type_scope/binding_ctx.rs:102, crates/eval/src/type_scope/declared_types.rs:216. Prevention rung: (1) type system: one predicate; a test that FIELD_TYPE_NAMES equals what payload_type_shape accepts.
-  Severity: medium.
-  Root cause: OK3.
-  Evidence: finding.
-  Validate-preventable: yes (type system).
-- **G-ORBITAL-CORE-442** [mechanical] — `base/src/program/schema/behavior_value.rs` `TraitValue` copies every `TraitOverrides` field and merges them with a macro. Fix: `TraitValue { behavior, trait_name, #[serde(flatten)] overrides }`, as `OrbitalValue` does. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R019): crates/base/src/program/schema/behavior_value.rs:44. Prevention rung: none.
-  Severity: low.
-  Root cause: OK3.
-  Evidence: finding.
-  Validate-preventable: no.
 - **G-ORBITAL-CORE-443** [mechanical] — Introspection operator helpers are pasted across `eval/src/evaluator/operators/{clock,sched,proc,kernel}.rs` and owners (`refuse`, `guest_option`, `readable`, `operand_read`, a `record` constructor), `sched_submit` re-implements `proc_submit::process`, and `kernel_introspect` indexes owners itself. Fix: the helpers in `operators/util.rs`, one record constructor on `Value`/`ValueMap` in base, `sched_submit` calling `proc_submit::process`, `kernel_introspect` calling `proc_kernel_of`. (Intra-Rust copies; the P-092 Rust/.lolo twin is not this.) Occurrences (P-097 review of erlang → main, 2026-12-21; findings R035, R039, R140, R141, R132): crates/eval/src/evaluator/operators/clock.rs:21, crates/eval/src/evaluator/operators/yaml.rs:165, crates/runtime/src/kernel/owners/proc_submit.rs:28, crates/runtime/src/kernel/owners/sched_submit.rs:107, crates/runtime/src/kernel/kernel_introspect.rs:346. Prevention rung: (3) verifiers: a grepwall ban on a second `fn record` in operators.
   Severity: medium.
-  Root cause: OK3.
-  Evidence: finding.
-  Validate-preventable: no.
-- **G-ORBITAL-CORE-444** [mechanical] — Small eval helper copies: `evaluator/context.rs` `set_linear_local` repeats `set_counted_local`'s shadow-clearing prefix; `type_scope` writes the literal map callback twice; a `starts_with('@')` test stands in for `SExpression::is_binding`. Fix: call the one helper each time. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R031, R055, R059): crates/eval/src/evaluator/context.rs:893, crates/eval/src/type_scope/callback_kinds.rs:35, crates/eval/src/type_scope/fired_events.rs:431. Prevention rung: none.
-  Severity: low.
   Root cause: OK3.
   Evidence: finding.
   Validate-preventable: no.

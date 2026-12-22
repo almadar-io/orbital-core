@@ -1094,6 +1094,19 @@ mod grant_variant_tests {
     // `loading_the_operator_table_allocates_under_a_bound` belongs in runtime/tests/dispatch_alloc_count.rs.
 
     #[test]
+    fn a_table_entry_that_does_not_read_is_named() {
+        use crate::language::registry::TableError;
+        let broken = table_with(r#""a":{"opId":"five"}"#);
+        let Err(TableError::Entry { entry, .. }) = broken.typed() else {
+            panic!("the broken entry is named");
+        };
+        assert_eq!(entry, "operator `a`");
+        let mut cut = table_with(r#""a":{}"#);
+        cut.operators = "{".to_string();
+        assert!(matches!(cut.typed(), Err(TableError::Json(_))), "control: unreadable text names no entry");
+    }
+
+    #[test]
     fn an_operator_without_an_op_id_is_refused() {
         let data = table_with(r#""a":{"category":"x","minArity":0,"returnType":"void"}"#);
         let err = super::check_operator_entries(&data).expect_err("refused");

@@ -123,7 +123,6 @@ pub fn signature_of(name: &str) -> Option<Signature<'static>> {
     })
 }
 
-/// A closed `shape` parameter, whose literal argument is checked field by field.
 /// Whether a variable's bound is a record, or a union with one.
 fn bound_reads_a_record(bound: &OperatorTypeRef) -> bool {
     match bound {
@@ -133,6 +132,7 @@ fn bound_reads_a_record(bound: &OperatorTypeRef) -> bool {
     }
 }
 
+/// A closed `shape` parameter, whose literal argument is checked field by field.
 fn is_closed_shape(formal: &OperatorTypeRef) -> bool {
     matches!(formal, OperatorTypeRef::Tagged(OperatorTypeRefKind::Object { fields, open, .. }) if *open != Some(true) && !fields.is_empty())
 }
@@ -256,8 +256,6 @@ impl<'c> Inferer<'c> {
         }
     }
 
-    /// What the checker knows of `expr` as an argument: a type, the null value, an effect (void), an empty list, or
-    /// nothing (undetermined).
     /// A pattern prop is data until an array in it is headed by a value operator, the same rule the kernel resolves
     /// it by: that call is checked in the scope of every `let` around the `render-ui`. A bare `fn` prop is
     /// beta-reduced by the renderer per row, so its parameter has no type here and it is not walked.
@@ -301,6 +299,8 @@ impl<'c> Inferer<'c> {
         }
     }
 
+    /// What the checker knows of `expr` as an argument: a type, the null value, an effect (void), an empty list, or
+    /// nothing (undetermined).
     fn known(&self, expr: &OirExpr) -> Option<Known> {
         if let Some((live, dead)) = live_branch(expr) {
             let mark = self.diagnostics.borrow().len();

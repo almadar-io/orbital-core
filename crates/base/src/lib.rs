@@ -90,6 +90,8 @@ pub mod language;
 pub mod i18n;
 #[path = "lang/lolo_lexer.rs"]
 pub mod lolo_lexer;
+#[path = "lang/lolo_roles.rs"]
+pub mod lolo_roles;
 #[path = "lang/language_data.rs"]
 pub mod language_data;
 #[cfg(feature = "std")]

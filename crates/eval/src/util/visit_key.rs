@@ -4,10 +4,8 @@ use std::prelude::v1::*;
 
 use serde_json::{Number, Value};
 use xxhash_rust::xxh3::Xxh3;
-use orbital_core_base::collections::HashMap;
+use orbital_core_base::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
-
 
 use orbital_core_base::shared_entity::SharedFields;
 use orbital_core_base::value::{Shared, Value as EvalValue};
@@ -42,7 +40,7 @@ impl<'a> VisitFrame<'a> {
 /// unchanged is not digested again and two traits with one field name do not evict each other.
 #[derive(Debug, Default, Clone)]
 pub struct DispatchVisits {
-    steps: HashMap<(u128, u128), ()>,
+    steps: HashSet<(u128, u128)>,
     fields: HashMap<u128, (Arc<EvalValue>, u128)>,
 }
 
@@ -70,12 +68,12 @@ impl DispatchVisits {
     }
 
     pub fn seen(&self, visit: &Visit) -> bool {
-        self.steps.contains_key(&(visit.step, visit.digest))
+        self.steps.contains(&(visit.step, visit.digest))
     }
 
     /// `true` when the step was not visited before (as `HashSet::insert`).
     pub fn record(&mut self, visit: Visit) -> bool {
-        self.steps.insert((visit.step, visit.digest), ()).is_none()
+        self.steps.insert((visit.step, visit.digest))
     }
 
     pub fn contains(&mut self, trait_name: &str, event: &str, from: &str, payload: &EvalValue, frame: &VisitFrame<'_>) -> bool {
@@ -210,8 +208,6 @@ static BYTES_DIGESTS: orbital_core_base::sync::LazyLock<orbital_core_base::sync:
     orbital_core_base::sync::LazyLock::new(|| {
         orbital_core_base::sync::Mutex::new(BytesDigests { by_address: orbital_core_base::value::ByAllocation::default() })
     });
-
-
 
 /// The xxh3-128 of a bytes value. A large one is digested once per allocation for the life of the process: values are
 /// immutable, and the memo holds only a weak handle, so a freed allocation whose address is reused never matches.

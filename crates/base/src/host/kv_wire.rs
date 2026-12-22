@@ -33,6 +33,15 @@ pub struct KvRequest {
     pub action: KvAction,
 }
 
+/// One kv row on the wire.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct KvEntryWire {
+    pub key: String,
+    #[cfg_attr(feature = "ts-export", ts(type = "JsonValue"))]
+    pub value: serde_json::Value,
+}
+
 /// The answer a host outside the kernel reads for a checked `kv/` ask: `{"ok":…}` or `{"error":{kind,message}}`.
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize)]

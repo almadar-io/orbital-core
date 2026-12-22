@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// One atom per entry and kind: its path, its label and the entry holding that kind alone.
+pub(super) fn family_atoms<G: GrantFamily>(held: &[G], mut atom: impl FnMut(String, String, G)) {
+    for (i, g) in held.iter().enumerate() {
+        for kind in g.kinds() {
+            atom(
+                format!("{}[{i}]", G::FAMILY),
+                format!("{} {:?} {}", G::FAMILY, g.resource(), G::kind_name(*kind)),
+                G::entry(g.resource().to_string(), vec![*kind]),
+            );
+        }
+    }
+}
+
+pub(super) fn family_problems<G: GrantFamily>(held: &[G], problem: &mut impl FnMut(String, String)) {
+    for (i, g) in held.iter().enumerate() {
+        let at = format!("{}[{i}]", G::FAMILY);
+        match G::named(g.resource()) {
+            None => {
+                let names: Vec<String> = G::TARGETS.iter().map(|target| format!("`{}`", G::target_name(*target))).collect();
+                let listed = match names.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+                    _ => names.concat(),
+                };
+                problem(at.clone(), format!("{:?} is not {listed}", g.resource()));
+            }
+            Some(target) => {
+                for kind in g.kinds().iter().filter(|kind| G::owner(**kind) != target) {
+                    let name = G::kind_name(*kind);
+                    problem(at.clone(), format!("{:?} does not grant `{name}`; `{name}` is a `{}` kind", g.resource(), G::target_name(G::owner(*kind))));
+                }
+            }
+        }
+        if g.kinds().is_empty() {
+            problem(at, format!("{:?} grants no kind", g.resource()));
+        }
+    }
+}
+
 impl OsGrants {
     /// Every entry split to one mode / kind each, each as a grant set of its own.
     pub fn atoms(&self) -> Vec<GrantAtom> {
@@ -108,42 +146,14 @@ impl OsGrants {
                 });
             }
         }
-        for (i, g) in self.proc.iter().enumerate() {
-            for kind in &g.kinds {
-                out.push(GrantAtom {
-                    path: format!("proc[{i}]"),
-                    label: format!("proc {:?} {}", g.target, kind.name()),
-                    grants: OsGrants {
-                        proc: vec![ProcGrant { target: g.target.clone(), kinds: vec![*kind] }],
-                        ..OsGrants::default()
-                    },
-                });
-            }
+        macro_rules! atoms_of {
+            ($field:ident) => {
+                family_atoms(&self.$field, |path, label, entry| {
+                    out.push(GrantAtom { path, label, grants: OsGrants { $field: vec![entry], ..OsGrants::default() } })
+                })
+            };
         }
-        for (i, g) in self.sched.iter().enumerate() {
-            for kind in &g.kinds {
-                out.push(GrantAtom {
-                    path: format!("sched[{i}]"),
-                    label: format!("sched {:?} {}", g.target, kind.name()),
-                    grants: OsGrants {
-                        sched: vec![SchedGrant { target: g.target.clone(), kinds: vec![*kind] }],
-                        ..OsGrants::default()
-                    },
-                });
-            }
-        }
-        for (i, g) in self.clock.iter().enumerate() {
-            for kind in &g.kinds {
-                out.push(GrantAtom {
-                    path: format!("clock[{i}]"),
-                    label: format!("clock {:?} {}", g.target, kind.name()),
-                    grants: OsGrants {
-                        clock: vec![ClockGrant { target: g.target.clone(), kinds: vec![*kind] }],
-                        ..OsGrants::default()
-                    },
-                });
-            }
-        }
+        each_family!(atoms_of);
         for (i, g) in self.ffi.iter().enumerate() {
             out.push(GrantAtom {
                 path: format!("ffi[{i}]"),
@@ -312,45 +322,12 @@ impl OsGrants {
                 problem(format!("kernel[{i}]"), format!("{:?} grants no kind", g.target));
             }
         }
-        for (i, g) in self.proc.iter().enumerate() {
-            match proc_target(&g.target) {
-                None => problem(format!("proc[{i}]"), format!("{:?} is not `introspect`, `lifecycle` or `mailbox`", g.target)),
-                Some(target) => {
-                    for kind in g.kinds.iter().filter(|kind| kind.target() != target) {
-                        problem(format!("proc[{i}]"), format!("{:?} does not grant `{}`; `{}` is a `{}` kind", g.target, kind.name(), kind.name(), kind.target().name()));
-                    }
-                }
-            }
-            if g.kinds.is_empty() {
-                problem(format!("proc[{i}]"), format!("{:?} grants no kind", g.target));
-            }
+        macro_rules! problems_of {
+            ($field:ident) => {
+                family_problems(&self.$field, &mut problem)
+            };
         }
-        for (i, g) in self.clock.iter().enumerate() {
-            match clock_target(&g.target) {
-                None => problem(format!("clock[{i}]"), format!("{:?} is not `introspect` or `deadline`", g.target)),
-                Some(target) => {
-                    for kind in g.kinds.iter().filter(|kind| kind.target() != target) {
-                        problem(format!("clock[{i}]"), format!("{:?} does not grant `{}`; `{}` is a `{}` kind", g.target, kind.name(), kind.name(), kind.target().name()));
-                    }
-                }
-            }
-            if g.kinds.is_empty() {
-                problem(format!("clock[{i}]"), format!("{:?} grants no kind", g.target));
-            }
-        }
-        for (i, g) in self.sched.iter().enumerate() {
-            match sched_target(&g.target) {
-                None => problem(format!("sched[{i}]"), format!("{:?} is not `introspect` or `queue`", g.target)),
-                Some(target) => {
-                    for kind in g.kinds.iter().filter(|kind| kind.target() != target) {
-                        problem(format!("sched[{i}]"), format!("{:?} does not grant `{}`; `{}` is a `{}` kind", g.target, kind.name(), kind.name(), kind.target().name()));
-                    }
-                }
-            }
-            if g.kinds.is_empty() {
-                problem(format!("sched[{i}]"), format!("{:?} grants no kind", g.target));
-            }
-        }
+        each_family!(problems_of);
         for (i, g) in self.ffi.iter().enumerate() {
             if g.library.is_empty() {
                 problem(format!("ffi[{i}]"), format!("{:?} names no library", g.symbol));

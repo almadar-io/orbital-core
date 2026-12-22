@@ -207,6 +207,38 @@ pub(super) fn extend_missing<T: Clone + PartialEq>(into: &mut Vec<T>, from: &[T]
     }
 }
 
+pub(super) fn family_union<G: GrantFamily>(into: &mut Vec<G>, from: &[G]) {
+    for grant in from {
+        match into.iter_mut().find(|g| g.resource() == grant.resource()) {
+            Some(held) => extend_missing(held.kinds_mut(), grant.kinds()),
+            None => into.push(grant.clone()),
+        }
+    }
+}
+
+fn family_kinds<'a, G: GrantFamily>(asker: &'a [G], resource: &'a str) -> impl Iterator<Item = G::Kind> + 'a {
+    asker.iter().filter(move |g| g.resource() == resource).flat_map(|g| g.kinds().iter().copied())
+}
+
+pub(super) fn family_missing<G: GrantFamily>(asker: &[G], guest: &[G], missing: &mut Vec<String>) {
+    for grant in guest {
+        let held: Vec<G::Kind> = family_kinds(asker, grant.resource()).collect();
+        for kind in missing_kinds(&held, grant.kinds(), G::kind_name) {
+            missing.push(format!("{} {:?} [{kind}]", G::FAMILY, grant.resource()));
+        }
+    }
+}
+
+pub(super) fn family_narrow<G: GrantFamily>(asker: &[G], guest: &[G]) -> Vec<G> {
+    guest
+        .iter()
+        .filter_map(|grant| {
+            let kinds = held_kinds(family_kinds(asker, grant.resource()), grant.kinds());
+            (!kinds.is_empty()).then(|| G::entry(grant.resource().to_string(), kinds))
+        })
+        .collect()
+}
+
 impl OsGrants {
     pub fn is_empty(&self) -> bool {
         OsGrants { config_gated: Vec::new(), ..self.clone() } == OsGrants::default()
@@ -253,24 +285,12 @@ impl OsGrants {
                 None => self.gpu.push(grant.clone()),
             }
         }
-        for grant in &other.proc {
-            match self.proc.iter_mut().find(|g| g.target == grant.target) {
-                Some(held) => extend_missing(&mut held.kinds, &grant.kinds),
-                None => self.proc.push(grant.clone()),
-            }
+        macro_rules! union_one {
+            ($field:ident) => {
+                family_union(&mut self.$field, &other.$field)
+            };
         }
-        for grant in &other.sched {
-            match self.sched.iter_mut().find(|g| g.target == grant.target) {
-                Some(held) => extend_missing(&mut held.kinds, &grant.kinds),
-                None => self.sched.push(grant.clone()),
-            }
-        }
-        for grant in &other.clock {
-            match self.clock.iter_mut().find(|g| g.target == grant.target) {
-                Some(held) => extend_missing(&mut held.kinds, &grant.kinds),
-                None => self.clock.push(grant.clone()),
-            }
-        }
+        each_family!(union_one);
         for grant in &other.anchored.fs {
             match self
                 .anchored
@@ -670,24 +690,12 @@ pub fn covers(asker: &OsGrants, guest: &OsGrants) -> Result<(), Vec<String>> {
             missing.push(format!("gpu {:?} [{kind}]", grant.target));
         }
     }
-    for grant in &guest.proc {
-        let held: Vec<ProcKind> = asker.proc.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()).collect();
-        for kind in missing_kinds(&held, &grant.kinds, ProcKind::name) {
-            missing.push(format!("proc {:?} [{kind}]", grant.target));
-        }
+    macro_rules! missing_one {
+        ($field:ident) => {
+            family_missing(&asker.$field, &guest.$field, &mut missing)
+        };
     }
-    for grant in &guest.sched {
-        let held: Vec<SchedKind> = asker.sched.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()).collect();
-        for kind in missing_kinds(&held, &grant.kinds, SchedKind::name) {
-            missing.push(format!("sched {:?} [{kind}]", grant.target));
-        }
-    }
-    for grant in &guest.clock {
-        let held: Vec<ClockKind> = asker.clock.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()).collect();
-        for kind in missing_kinds(&held, &grant.kinds, ClockKind::name) {
-            missing.push(format!("clock {:?} [{kind}]", grant.target));
-        }
-    }
+    each_family!(missing_one);
     for grant in guest.ffi.iter().filter(|grant| !asker.ffi.contains(grant)) {
         missing.push(format!("ffi {:?} {}", grant.library, grant.symbol));
     }
@@ -779,24 +787,12 @@ pub fn narrow(asker: &OsGrants, guest: &OsGrants) -> OsGrants {
             out.gpu.push(GpuGrant { target: grant.target.clone(), kinds });
         }
     }
-    for grant in &guest.proc {
-        let kinds = held_kinds(asker.proc.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()), &grant.kinds);
-        if !kinds.is_empty() {
-            out.proc.push(ProcGrant { target: grant.target.clone(), kinds });
-        }
+    macro_rules! narrow_one {
+        ($field:ident) => {
+            out.$field = family_narrow(&asker.$field, &guest.$field)
+        };
     }
-    for grant in &guest.sched {
-        let kinds = held_kinds(asker.sched.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()), &grant.kinds);
-        if !kinds.is_empty() {
-            out.sched.push(SchedGrant { target: grant.target.clone(), kinds });
-        }
-    }
-    for grant in &guest.clock {
-        let kinds = held_kinds(asker.clock.iter().filter(|g| g.target == grant.target).flat_map(|g| g.kinds.iter().copied()), &grant.kinds);
-        if !kinds.is_empty() {
-            out.clock.push(ClockGrant { target: grant.target.clone(), kinds });
-        }
-    }
+    each_family!(narrow_one);
     out.ffi = guest.ffi.iter().filter(|grant| asker.ffi.contains(grant)).cloned().collect();
     for (store, modes) in &guest.kv {
         let literal = !store.contains(['*', '?']);
@@ -841,9 +837,12 @@ pub fn union(a: &OsGrants, b: &OsGrants) -> OsGrants {
     out.mem.extend(b.mem.iter().cloned());
     out.kernel.extend(b.kernel.iter().cloned());
     out.gpu.extend(b.gpu.iter().cloned());
-    out.proc.extend(b.proc.iter().cloned());
-    out.sched.extend(b.sched.iter().cloned());
-    out.clock.extend(b.clock.iter().cloned());
+    macro_rules! append_one {
+        ($field:ident) => {
+            out.$field.extend(b.$field.iter().cloned())
+        };
+    }
+    each_family!(append_one);
     out.ffi.extend(b.ffi.iter().filter(|g| !a.ffi.contains(g)).cloned());
     for (store, modes) in &b.kv {
         let held = out.kv.entry(store.clone()).or_default();

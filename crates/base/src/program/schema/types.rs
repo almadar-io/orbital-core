@@ -361,7 +361,7 @@ pub use entity::{
     compose_nullability, tuple_slots_of, AccessWaivers, AssetAspect, AssetDimension, Cardinality,
     EntityDefinition, EntityIndex, IndexNearest, FieldDefinition, FieldUpdate, FieldProjection, FieldType, FIELD_TYPE_NAMES, OnDelete,
     Persistence, RelationDefinition, SemanticAssetRef, TagReading, TypeVarName, UnionVariantChoice,
-    VisualStyle, FRAMEWORK_STAMPED_FIELDS,
+    VisualStyle, FRAMEWORK_STAMPED_FIELDS, is_primitive_kind,
 };
 pub use events::{
     callsite_payload_path, capture_callsite_payload, collect_callsite_payload_paths,

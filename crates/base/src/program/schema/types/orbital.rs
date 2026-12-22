@@ -253,6 +253,15 @@ impl Orbital {
     pub fn is_spec(&self) -> bool {
         self.spec
     }
+
+    /// The primary entity, then the auxiliaries in declared order.
+    pub fn entity_refs(&self) -> impl Iterator<Item = &EntityRef> {
+        std::iter::once(&self.entity).chain(self.auxiliary_entities.iter().flatten())
+    }
+
+    pub fn entity_refs_mut(&mut self) -> impl Iterator<Item = &mut EntityRef> {
+        std::iter::once(&mut self.entity).chain(self.auxiliary_entities.iter_mut().flatten())
+    }
 }
 
 // =============================================================================

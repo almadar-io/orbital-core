@@ -71,22 +71,25 @@ pub fn host_ask_route(completion: &HostAskCompletion, outcome: &HostAskOutcome) 
 
 /// The dispatch a client host's answer to a host ask starts: the asking trait and row, and the route event and payload
 /// its outcome fires (EXEC-DIST-13).
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct HostAskRoute {
+pub struct HostAskRouteWire {
     #[serde(rename = "trait")]
     pub trait_name: String,
     #[serde(rename = "entityId", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
     pub entity_id: Option<String>,
     pub event: String,
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject"))]
     pub payload: Value,
 }
 
 /// [`host_ask_route`] over JSON, the one door every client host returns a host ask through: `completion_json` is the
 /// ask's [`HostAskCompletion`], `outcome_json` its [`HostAskOutcome`]; `None` when the ask declared no route for it.
-pub fn host_ask_route_json(completion_json: &str, outcome_json: &str) -> Result<Option<HostAskRoute>, String> {
+pub fn host_ask_route_json(completion_json: &str, outcome_json: &str) -> Result<Option<HostAskRouteWire>, String> {
     let completion: HostAskCompletion = orbital_core_base::json_value::parse_deep_json(completion_json, "completion_json")?;
     let outcome: HostAskOutcome = orbital_core_base::json_value::parse_deep_json(outcome_json, "outcome_json")?;
-    Ok(host_ask_route(&completion, &outcome).map(|(event, payload)| HostAskRoute { trait_name: completion.trait_name, entity_id: completion.entity_id, event, payload }))
+    Ok(host_ask_route(&completion, &outcome).map(|(event, payload)| HostAskRouteWire { trait_name: completion.trait_name, entity_id: completion.entity_id, event, payload }))
 }
 
 /// A page mount whose trait failed to start (the web paints it as the `error-state` named by `TRAIT_MOUNT_ERROR_TESTID`).
@@ -266,7 +269,7 @@ impl ClientCore {
             driver: None,
             current_orbital_idx: 0,
             current_trait_name,
-            current_state: "browsing".to_string(),
+            current_state: String::new(),
             ui_slots: HashMap::new(),
             slot_faults: HashMap::new(),
             trait_content: ValueMap::default(),
@@ -563,6 +566,7 @@ impl ClientCore {
                 if let Some(first) = scope.first() {
                     self.current_trait_name = first.clone();
                 }
+                self.read_active_state();
                 self.page_scope = Some(scope.iter().cloned().collect());
                 self.current_page = Some(page);
                 self.page_path = Some(path);
@@ -869,12 +873,20 @@ impl ClientCore {
         self.take_painted()
     }
 
+    /// The displayed state is the one the kernel holds for the active trait, never a guess.
+    fn read_active_state(&mut self) {
+        if let Some(kernel) = self.kernel() {
+            self.current_state = kernel.embedded().get_state(&self.current_trait_name, None);
+        }
+    }
+
     /// Drive and display `trait_name` (its orbital and page), clearing what was shown.
     pub fn set_active_trait(&mut self, trait_name: &str) {
         if let Some(idx) = self.orbital_index_of_trait(trait_name) {
             self.current_orbital_idx = idx;
         }
         self.current_trait_name = trait_name.to_string();
+        self.read_active_state();
         self.show_page_of(trait_name);
         self.ui_slots.clear();
         self.trait_content.clear();
@@ -891,6 +903,7 @@ impl ClientCore {
                 .and_then(|t| t.trait_name())
                 .unwrap_or("Unknown")
                 .to_string();
+            self.read_active_state();
             self.ui_slots.clear();
             self.trait_content.clear();
             self.trait_rendered_empty.clear();
@@ -1181,7 +1194,7 @@ impl ClientCore {
                 .schema
                 .orbitals
                 .iter()
-                .flat_map(|o| std::iter::once(&o.entity).chain(o.auxiliary_entities.iter().flatten()))
+                .flat_map(|o| o.entity_refs())
                 .filter_map(|entity| match entity {
                     orbital_core_base::schema::types::EntityRef::Inline(def) => kernel.held_rows(&def.name).map(|rows| (def.name.clone(), rows)),
                     _ => None,
@@ -1234,8 +1247,9 @@ impl ClientCore {
         // Advance the displayed state from the whole-orbital snapshot only when the
         // ACTIVE trait is present in it (a background per-trait INIT elsewhere must not
         // clobber the view the user is looking at).
-        if let Some(new_state) = response.states.get(&active) {
-            self.current_state = new_state.clone();
+        match response.states.get(&active) {
+            Some(state) => self.current_state = state.clone(),
+            None => self.read_active_state(),
         }
 
         // Clear the non-`main` slots about to be re-rendered; `main` is per source (below).
