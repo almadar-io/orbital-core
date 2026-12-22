@@ -101,7 +101,7 @@ fn visible_kernel() -> EmbeddedKernel {
     }))
     .unwrap();
     let k = EmbeddedKernel::new(schema, "c").unwrap();
-    k.remount(vec!["V".to_string(), "P".to_string(), "U".to_string()]);
+    k.remount(vec!["V".to_string(), "P".to_string(), "U".to_string()]).unwrap();
     k
 }
 

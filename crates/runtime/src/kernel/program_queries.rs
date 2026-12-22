@@ -91,10 +91,6 @@ impl RuntimeKernel {
         self.program().each_inline_page(visit)
     }
 
-    pub(super) fn each_inline_page_of(&self, visit: impl FnMut(&str, &orbital_core_base::schema::types::PageDefinition)) {
-        self.program().each_inline_page_of(visit)
-    }
-
     /// Every trait a route page places, whatever it handles, and every trait those embed through `@trait.X` (a client
     /// frame on that page, EXEC-EVAL-9).
     pub(super) fn route_page_traits(&self) -> HashSet<String> {
@@ -197,8 +193,7 @@ impl crate::kernel::Turn<'_> {
     /// renders it inline, so a mount of its own would paint it without that payload.
     fn awaits_composer(&self, trait_name: &str) -> bool {
         use super::callsite_capture::{
-            config_references_callsite_payload, references_callsite_payload,
-            repaint_lifecycle_event,
+            repaint_lifecycle_event, value_references_callsite_payload,
         };
         if !self.kernel()
             .program()
@@ -219,8 +214,8 @@ impl crate::kernel::Turn<'_> {
         else {
             return false;
         };
-        let reads_payload = references_callsite_payload(&def)
-            || config_references_callsite_payload(&self.kernel().trait_config_defaults(&def));
+        let reads_payload = self.kernel().program().callsite_readers.contains(trait_name)
+            || value_references_callsite_payload(&self.kernel().trait_config_defaults(&def));
         reads_payload
             && self
                 .mount_state_of(trait_name)

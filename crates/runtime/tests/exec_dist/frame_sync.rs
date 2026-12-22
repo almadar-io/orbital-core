@@ -147,7 +147,7 @@ fn init(t: &str) -> MountSeed {
 
 /// The client mounts `traits` the way the web host does: its stateful legs posted and their answers folded.
 fn mount_client(host: &EmbeddedServer, client: &EmbeddedKernel, traits: &[&str]) {
-    client.mount(traits.iter().map(|t| t.to_string()).collect());
+    client.mount(traits.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = traits.iter().map(|t| init(t)).collect();
     let mount = client.dispatch_mount(&seeds, None, Value::Null).unwrap();
     assert!(mount.failed.is_none(), "{:?}", mount.failed);

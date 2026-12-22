@@ -32,7 +32,7 @@ fn defs(list: Vec<TraitDefinition>) -> HashMap<String, TraitDefinition> {
 fn embed_index_inverts_trait_embed_ids() {
     let child = trait_def("Child", "child-1", &[]);
     let host = trait_def("Host", "host-1", &[("slot", "child-1")]);
-    let idx = EmbedIndex::build(&defs(vec![child, host]));
+    let idx = EmbedIndex::build(&defs(vec![child, host])).unwrap();
     assert_eq!(idx.ancestors("Child"), &["Host".to_string()]);
     assert!(idx.ancestors("Host").is_empty());
     assert!(idx.ancestors("Unknown").is_empty());
@@ -43,7 +43,7 @@ fn embed_index_transitive_chain_innermost_first() {
     let child = trait_def("Child", "child-1", &[]);
     let host = trait_def("Host", "host-1", &[("slot", "child-1")]);
     let grandhost = trait_def("Grandhost", "grand-1", &[("slot2", "host-1")]);
-    let idx = EmbedIndex::build(&defs(vec![child, host, grandhost]));
+    let idx = EmbedIndex::build(&defs(vec![child, host, grandhost])).unwrap();
     assert_eq!(
         idx.ancestors("Child"),
         &["Host".to_string(), "Grandhost".to_string()],
@@ -59,7 +59,7 @@ fn embed_index_transitive_chain_innermost_first() {
 fn embed_index_cycle_guard_terminates() {
     let a = trait_def("A", "a-1", &[("slot", "b-1")]);
     let b = trait_def("B", "b-1", &[("slot", "a-1")]);
-    let idx = EmbedIndex::build(&defs(vec![a, b]));
+    let idx = EmbedIndex::build(&defs(vec![a, b])).unwrap();
     assert!(idx.ancestors("A").len() <= 2);
     assert!(idx.ancestors("B").len() <= 2);
 }

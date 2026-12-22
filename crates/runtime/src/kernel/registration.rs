@@ -406,7 +406,7 @@ impl RuntimeKernel {
                 if let Some(trait_def) = self.resolve_trait_definition(trait_ref, &schema) {
                     let scan = match scanned.get(&Arc::as_ptr(&trait_def)) {
                         Some((_, scan)) => Arc::clone(scan),
-                        None => Arc::new(super::callsite_capture::scan(&trait_def)),
+                        None => Arc::new(super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?),
                     };
                     scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), Arc::clone(&scan)));
                     Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan);
@@ -459,9 +459,9 @@ impl RuntimeKernel {
         // schema's — an embed spanning two registrations must still resolve
         // (mirrors the entity-policy table's additive re-run above).
         let embed_index = EmbedIndex::build_with(next.trait_definitions.as_ref(), |def| match next.embedded_trait_refs.get(&def.name) {
-            Some(kept) => std::borrow::Cow::Owned(kept.to_vec()),
-            None => std::borrow::Cow::Owned(super::callsite_capture::embedded_trait_refs(def)),
-        });
+            Some(kept) => Ok(std::borrow::Cow::Owned(kept.to_vec())),
+            None => super::callsite_capture::embedded_trait_refs(def).map(std::borrow::Cow::Owned).map_err(|e| unwalkable(&def.name, e)),
+        })?;
         next.embed_index = Arc::new(embed_index);
 
         info!(schema = %schema_name, "Schema registered successfully");
@@ -704,10 +704,10 @@ impl RuntimeKernel {
 
     /// One definition per trait, held by the registry alone.
     #[cfg(test)]
-    pub(super) fn register_trait_into(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>) -> super::callsite_capture::TraitScan {
-        let scan = super::callsite_capture::scan(&trait_def);
+    pub(super) fn register_trait_into(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>) -> Result<(), KernelError> {
+        let scan = super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?;
         Self::register_trait_scanned(next, trait_def, &scan);
-        scan
+        Ok(())
     }
 
     /// [`Self::register_trait_into`] with the body's scan already read (a trait the program shares is scanned once).
@@ -715,6 +715,11 @@ impl RuntimeKernel {
         debug!(trait_name = %trait_def.name, "Registering trait");
         Self::register_sealed_emit_fields(next, &trait_def);
         Arc::make_mut(&mut next.embedded_trait_refs).insert(trait_def.name.clone(), Arc::clone(&scan.refs));
+        if scan.callsite_payload {
+            Arc::make_mut(&mut next.callsite_readers).insert(trait_def.name.clone());
+        } else if next.callsite_readers.contains(&trait_def.name) {
+            Arc::make_mut(&mut next.callsite_readers).remove(&trait_def.name);
+        }
         Arc::make_mut(&mut next.trait_definitions).insert(trait_def.name.clone(), trait_def);
     }
 
@@ -722,7 +727,7 @@ impl RuntimeKernel {
     #[cfg(test)]
     pub(super) fn register_trait(&self, trait_def: Arc<TraitDefinition>) -> Result<(), KernelError> {
         self.build_program(|next, _| {
-            Self::register_trait_into(next, trait_def);
+            Self::register_trait_into(next, trait_def)?;
             Ok(true)
         })
     }
@@ -1108,6 +1113,11 @@ mod re_registration_tests {
         let Value::Object(reply) = reply else { panic!("a record") };
         assert_eq!(crate::kernel::reply_wait::dispatch_reply(&reply, &payload).unwrap().events, vec!["DONE".to_string()]);
     }
+}
+
+/// A trait whose body cannot be walked refuses the program: its call sites would be read as absent (EXEC-BOUND-2).
+fn unwalkable(trait_name: &str, error: orbital_core_base::serde_walk::WalkError) -> KernelError {
+    KernelError::Internal(format!("trait `{trait_name}` could not be walked for its references: {error}"))
 }
 
 /// Parse each `tree/fold` declaration the registering schema writes into the snapshot's table, once per text, read

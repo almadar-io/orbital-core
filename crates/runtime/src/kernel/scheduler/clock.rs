@@ -1,6 +1,6 @@
 //! The kernel's one clock (P-058 step 11 W7, Erlang's timer wheel): every timer the kernel keeps is an entry in a
-//! [`Deadlines`] table. Natively one supervised thread sleeps until the earliest and runs what is due; a timer's job only
-//! sends a message, so the clock thread never runs kernel work itself. Where there is no thread, the table's holder takes
+//! [`Deadlines`] table. Natively one supervised thread sleeps until the earliest and delivers what is due; a [`Timer`] is
+//! data naming its owner, so the clock thread never runs the owner's work itself. Where there is no thread, the table's holder takes
 //! what is due at the instant its host wakes it. Nothing else in the kernel sleeps to keep time.
 
 use std::collections::BTreeMap;
@@ -10,9 +10,19 @@ use crate::os_host::supervise::{self, Exit};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 use orbital_core_base::sync::{Condvar, Mutex};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 use std::time::Duration;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+use super::here::HereQueue;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+use super::Ready;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+use crate::kernel::reply_wait::CallGate;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+use crate::kernel::RuntimeKernel;
 
 /// An armed entry of a [`Deadlines`] table: its instant, then its place among entries of that instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,8 +71,47 @@ impl<T> Deadlines<T> {
     }
 }
 
+/// What the clock delivers when a timer falls due: each variant names one fixed, non-blocking step.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-type Job = Box<dyn FnOnce() + Send + 'static>;
+pub(crate) enum Timer {
+    /// A kept clock's wake: its pass is sent to the scheduler.
+    Pass { kernel: Weak<RuntimeKernel>, generation: u64 },
+    /// A waiting answer's timeout: a turn of the scheduler ends the call, as its wakes are its waiter's work.
+    Answer(Ready),
+    /// A follow's wait ran out: it is marked and the queue's drains are woken.
+    Stall { expired: Arc<AtomicBool>, queue: Weak<HereQueue> },
+    /// A `program/dispatch { reply }` wait ran out: its route is sent to a worker.
+    Reply(Weak<CallGate>),
+    #[cfg(test)]
+    Test(Box<dyn FnOnce() + Send>),
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Timer {
+    fn deliver(self) {
+        match self {
+            Timer::Pass { kernel, generation } => crate::kernel::deadlines::post_pass(kernel, generation),
+            Timer::Answer(ready) => {
+                if let Err(ready) = super::Schedulers::shared().enqueue(ready, 0) {
+                    ready.abandoned();
+                }
+            }
+            Timer::Stall { expired, queue } => {
+                expired.store(true, Ordering::Release);
+                if let Some(queue) = queue.upgrade() {
+                    queue.wake();
+                }
+            }
+            Timer::Reply(gate) => {
+                if let Some(gate) = gate.upgrade() {
+                    gate.ran_out();
+                }
+            }
+            #[cfg(test)]
+            Timer::Test(run) => run(),
+        }
+    }
+}
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 const NS_PER_MS: u64 = 1_000_000;
@@ -70,7 +119,7 @@ const NS_PER_MS: u64 = 1_000_000;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[derive(Default)]
 struct Table {
-    due: Deadlines<Job>,
+    due: Deadlines<Timer>,
     started: bool,
 }
 
@@ -93,13 +142,13 @@ impl Clock {
         SHARED.get_or_init(Arc::default)
     }
 
-    /// Run `job` on the clock thread once `delay` has passed.
-    pub(crate) fn after(self: &Arc<Self>, delay: Duration, job: impl FnOnce() + Send + 'static) {
+    /// Deliver `timer` once `delay` has passed.
+    pub(crate) fn after(self: &Arc<Self>, delay: Duration, timer: Timer) {
         let mut table = self.table.lock();
-        // Rounded up, so a job never runs before its delay has passed.
+        // Rounded up, so a timer is never delivered before its delay has passed.
         let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
         let at_ms = orbital_core_base::time_util::monotonic_ns().saturating_add(delay_ns).div_ceil(NS_PER_MS);
-        table.due.arm(at_ms, Box::new(job));
+        table.due.arm(at_ms, timer);
         if !table.started {
             table.started = true;
             let clock = Arc::clone(self);
@@ -110,6 +159,11 @@ impl Clock {
             }
         }
         self.moved.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn after_run(self: &Arc<Self>, delay: Duration, run: impl FnOnce() + Send + 'static) {
+        self.after(delay, Timer::Test(Box::new(run)));
     }
 
     /// Armed timers, for the table report.
@@ -123,8 +177,8 @@ impl Clock {
                 let mut table = self.table.lock();
                 loop {
                     let now_ns = orbital_core_base::time_util::monotonic_ns();
-                    if let Some(job) = table.due.take_due(now_ns / NS_PER_MS) {
-                        break job;
+                    if let Some(timer) = table.due.take_due(now_ns / NS_PER_MS) {
+                        break timer;
                     }
                     match table.due.next_due_ms() {
                         Some(at_ms) => {
@@ -137,7 +191,7 @@ impl Clock {
                     }
                 }
             };
-            due();
+            due.deliver();
         }
     }
 }
@@ -171,7 +225,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         for (name, ms) in [("late", 40u64), ("early", 5), ("middle", 20)] {
             let tx = tx.clone();
-            clock.after(Duration::from_millis(ms), move || tx.send(name).unwrap());
+            clock.after_run(Duration::from_millis(ms), move || tx.send(name).unwrap());
         }
         let order: Vec<&str> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
         assert_eq!(order, ["early", "middle", "late"]);
@@ -184,7 +238,7 @@ mod tests {
         let clock = Arc::new(Clock::default());
         let (tx, rx) = mpsc::channel();
         let armed = Instant::now();
-        clock.after(Duration::from_millis(30), move || tx.send(Instant::now()).unwrap());
+        clock.after_run(Duration::from_millis(30), move || tx.send(Instant::now()).unwrap());
         let ran = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(ran.duration_since(armed) >= Duration::from_millis(30));
     }

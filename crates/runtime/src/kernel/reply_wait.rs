@@ -134,17 +134,19 @@ impl CallGate {
         job();
     }
 
+    /// The kernel's clock reached the end of the wait.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn ran_out(self: &Arc<Self>) {
+        let ran_out = timed_out(&self.wanted);
+        self.replied(Err(ran_out));
+    }
+
     /// The wait runs on the kernel's clock, from the moment the dispatch has answered.
     fn arm(self: &Arc<Self>) {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         {
             let gate = Arc::downgrade(self);
-            super::scheduler::clock::Clock::shared().after(std::time::Duration::from_millis(self.wanted.timeout_ms), move || {
-                if let Some(gate) = gate.upgrade() {
-                    let ran_out = timed_out(&gate.wanted);
-                    gate.replied(Err(ran_out));
-                }
-            });
+            super::scheduler::clock::Clock::shared().after(std::time::Duration::from_millis(self.wanted.timeout_ms), super::scheduler::clock::Timer::Reply(gate));
         }
     }
 }

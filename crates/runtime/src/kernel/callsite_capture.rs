@@ -10,7 +10,8 @@ use std::prelude::v1::*;
 use std::sync::Arc;
 
 use orbital_core_base::schema::sexpr::SExpression;
-use orbital_core_base::serde_walk;
+use orbital_core_base::serde_walk::{self, WalkError};
+use orbital_core_base::value::Value;
 use orbital_core_base::schema::types::{ConfigField, StateDefinition, StateMachine, TraitDefinition, TransitionDefinition};
 use std::collections::{HashMap, HashSet};
 
@@ -29,21 +30,21 @@ fn add(into: &mut Names, name: &str) {
     }
 }
 
-#[cfg(test)]
-fn as_json<T: serde::Serialize>(value: &T) -> serde_json::Value {
-    serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+/// Every string value an expression holds, read from the tree: nothing to serialize, so nothing can fail.
+fn expr_strings(expr: &SExpression, visit: &mut dyn FnMut(&str)) {
+    expr.walk_strings_and_calls(visit, "", 0, &mut |_| {});
 }
 
-fn trait_refs<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
-    serde_walk::strings(value, &mut |s| {
+fn trait_refs(expr: &SExpression, into: &mut Names) {
+    expr_strings(expr, &mut |s| {
         if let Some(name) = orbital_core_base::schema::trait_ref_name(s) {
             add(into, name);
         }
     });
 }
 
-pub(super) fn config_keys<T: serde::Serialize + ?Sized>(value: &T, into: &mut Names) {
-    serde_walk::strings(value, &mut |s| {
+pub(super) fn config_keys(expr: &SExpression, into: &mut Names) {
+    expr_strings(expr, &mut |s| {
         if let Some(rest) = s.strip_prefix(CONFIG_BINDING_PREFIX) {
             let key = rest.split('.').next().unwrap_or_default();
             if !key.is_empty() {
@@ -53,28 +54,30 @@ pub(super) fn config_keys<T: serde::Serialize + ?Sized>(value: &T, into: &mut Na
     });
 }
 
-fn contains_prefixed<T: serde::Serialize + ?Sized>(value: &T, prefix: &str) -> bool {
+/// Whether a knob's default holds an `@callsitePayload.<field>` binding.
+pub fn config_references_callsite_payload(default: &SExpression) -> bool {
     let mut found = false;
-    serde_walk::strings(value, &mut |s| found |= s.starts_with(prefix));
+    expr_strings(default, &mut |s| found |= s.starts_with(CALLSITE_PAYLOAD_PREFIX));
     found
 }
 
 /// Whether a resolved config value holds an `@callsitePayload.<field>` binding.
-pub fn config_references_callsite_payload<T: serde::Serialize + ?Sized>(config: &T) -> bool {
-    contains_prefixed(config, CALLSITE_PAYLOAD_PREFIX)
-}
-
-/// Whether the trait's own config or state machine reads `@callsitePayload.<field>`.
-pub fn references_callsite_payload(def: &TraitDefinition) -> bool {
-    def.config
-        .as_ref()
-        .is_some_and(|config| contains_prefixed(config, CALLSITE_PAYLOAD_PREFIX))
-        || contains_prefixed(&def.state_machine, CALLSITE_PAYLOAD_PREFIX)
+pub(super) fn value_references_callsite_payload(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.starts_with(CALLSITE_PAYLOAD_PREFIX),
+        Value::Array(items) => items.as_boxed().is_some_and(|items| items.iter().any(value_references_callsite_payload)),
+        Value::Object(map) => map.values().any(value_references_callsite_payload),
+        Value::Sealed(sealed) => sealed.fields().values().any(value_references_callsite_payload),
+        Value::Lambda(lambda) => {
+            lambda.params.iter().any(|p| p.starts_with(CALLSITE_PAYLOAD_PREFIX)) || config_references_callsite_payload(&lambda.body)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Int(_) | Value::Bytes(_) | Value::Blob(_) => false,
+    }
 }
 
 /// Every `@trait.X` a trait names in its config or state machine, in the order first met, itself excluded.
-pub(crate) fn embedded_trait_refs(def: &TraitDefinition) -> Names {
-    Arc::unwrap_or_clone(scan(def).refs)
+pub(crate) fn embedded_trait_refs(def: &TraitDefinition) -> Result<Names, WalkError> {
+    scan(def).map(|scan| Arc::unwrap_or_clone(scan.refs))
 }
 
 /// What registration reads from a trait's body, from one JSON reading of its config and state machine.
@@ -82,7 +85,7 @@ pub(crate) fn embedded_trait_refs(def: &TraitDefinition) -> Names {
 pub(crate) struct TraitScan {
     /// [`embedded_trait_refs`].
     pub(crate) refs: Arc<Names>,
-    /// [`references_callsite_payload`].
+    /// Whether the trait's own config or state machine reads `@callsitePayload.<field>`.
     pub(crate) callsite_payload: bool,
     /// Each `tree/fold` declaration text the whole trait writes.
     pub(crate) folds: Vec<String>,
@@ -95,6 +98,8 @@ const FOLD_TEXT_AT: usize = 4;
 struct Typed<'a, 'v, 'f> {
     visit: &'a mut (dyn FnMut(&str) + 'v),
     found: &'a mut (dyn FnMut(&[Option<&str>]) + 'f),
+    /// The first refusal of an untyped part.
+    walked: Result<(), WalkError>,
 }
 
 impl Typed<'_, '_, '_> {
@@ -107,7 +112,10 @@ impl Typed<'_, '_, '_> {
     }
 
     fn untyped<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
-        serde_walk::strings_and_calls(value, &mut *self.visit, FOLD_HEAD, FOLD_WIDTH, &mut *self.found);
+        let walked = serde_walk::strings_and_calls(value, &mut *self.visit, FOLD_HEAD, FOLD_WIDTH, &mut *self.found);
+        if self.walked.is_ok() {
+            self.walked = walked;
+        }
     }
 
     fn text(&mut self, text: &str) {
@@ -168,7 +176,7 @@ impl Typed<'_, '_, '_> {
     }
 }
 
-pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
+pub(crate) fn scan(def: &TraitDefinition) -> Result<TraitScan, WalkError> {
     let mut refs = Names::new();
     let mut callsite_payload = false;
     let mut folds = Vec::new();
@@ -188,28 +196,29 @@ pub(crate) fn scan(def: &TraitDefinition) -> TraitScan {
         entity_ref_ids: _, trait_embed_ids: _, emits, listens, dropped_listens, state_machine, ticks, config, data_entities,
         dispatch: _, source_behavior, source_declaration, source_entity_definition, type_params, type_args: _, use_view: _,
     } = def;
-    serde_walk::once(|| {
-        let mut typed = Typed { visit: &mut visit, found: &mut found };
+    serde_walk::once(|| -> Result<(), WalkError> {
+        let mut typed = Typed { visit: &mut visit, found: &mut found, walked: Ok(()) };
         if let Some(config) = config {
             for field in config.values() {
                 typed.config_field(field);
             }
         }
         typed.state_machine(state_machine);
-        serde_walk::calls(entity_contract, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(effect_row, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(emits, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(listens, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(dropped_listens, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(ticks, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(data_entities, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(source_behavior, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(source_declaration, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(source_entity_definition, FOLD_HEAD, FOLD_WIDTH, &mut found);
-        serde_walk::calls(type_params, FOLD_HEAD, FOLD_WIDTH, &mut found);
-    });
+        typed.walked?;
+        serde_walk::calls(entity_contract, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(effect_row, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(emits, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(listens, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(dropped_listens, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(ticks, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(data_entities, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(source_behavior, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(source_declaration, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(source_entity_definition, FOLD_HEAD, FOLD_WIDTH, &mut found)?;
+        serde_walk::calls(type_params, FOLD_HEAD, FOLD_WIDTH, &mut found)
+    })?;
     refs.retain(|name| name != &def.name);
-    TraitScan { refs: Arc::new(refs), callsite_payload, folds }
+    Ok(TraitScan { refs: Arc::new(refs), callsite_payload, folds })
 }
 
 /// The states `def` shows `child` in: the target of each transition whose effects embed it (`@trait.<child>`, or
@@ -218,18 +227,19 @@ pub(super) fn embedding_states(def: &TraitDefinition, child: &str) -> Names {
     let mut via_config = Names::new();
     for (key, field) in def.config.iter().flatten() {
         let mut refs = Names::new();
-        trait_refs(field, &mut refs);
+        field.default.iter().for_each(|default| trait_refs(default, &mut refs));
         if refs.iter().any(|r| r == child) {
             add(&mut via_config, key);
         }
     }
     let mut states = Names::new();
     for transition in &def.state_machine.transitions {
-        let effects = &transition.effects;
         let mut refs = Names::new();
-        trait_refs(effects, &mut refs);
         let mut keys = Names::new();
-        config_keys(effects, &mut keys);
+        for effect in transition.effects.iter().flatten() {
+            trait_refs(effect, &mut refs);
+            config_keys(effect, &mut keys);
+        }
         if refs.iter().any(|r| r == child) || keys.iter().any(|k| via_config.contains(k)) {
             add(&mut states, &transition.to);
         }
@@ -240,8 +250,8 @@ pub(super) fn embedding_states(def: &TraitDefinition, child: &str) -> Names {
 /// Whether any transition of `def` paints a slot (`render-ui`).
 pub(super) fn renders(def: &TraitDefinition) -> bool {
     let mut paints = false;
-    for t in &def.state_machine.transitions {
-        serde_walk::walk(&t.effects, &mut |step| paints |= step == serde_walk::Step::Str { at: Some(0), text: "render-ui" });
+    for effects in def.state_machine.transitions.iter().filter_map(|t| t.effects.as_ref()) {
+        SExpression::walk_list_strings_and_calls(effects, &mut |_| {}, "render-ui", 1, &mut |_| paints = true);
     }
     paints
 }
@@ -250,9 +260,9 @@ pub(super) fn renders(def: &TraitDefinition) -> bool {
 /// needs a re-render under the referrer's payload: a child that reads `@callsitePayload`, or is a
 /// pass-through to a descendant that does. One orbital's traits, so same-named traits of sibling
 /// orbitals never alias.
-pub fn capture_children(traits: &[&TraitDefinition]) -> HashMap<String, Names> {
-    let scans: Vec<(&str, TraitScan)> = traits.iter().map(|t| (t.name.as_str(), scan(t))).collect();
-    capture_children_scanned(&scans.iter().map(|(name, scan)| (*name, scan)).collect::<Vec<_>>())
+pub fn capture_children(traits: &[&TraitDefinition]) -> Result<HashMap<String, Names>, WalkError> {
+    let scans = traits.iter().map(|t| Ok((t.name.as_str(), scan(t)?))).collect::<Result<Vec<_>, WalkError>>()?;
+    Ok(capture_children_scanned(&scans.iter().map(|(name, scan)| (*name, scan)).collect::<Vec<_>>()))
 }
 
 /// [`capture_children`] of traits already [`scan`]ned.
@@ -295,14 +305,14 @@ pub(crate) fn capture_children_scanned(traits: &[(&str, &TraitScan)]) -> HashMap
 /// whose value on `def` holds `@trait.X`.
 pub fn embedded_by_effects(def: &TraitDefinition, effects: &[&SExpression]) -> Names {
     let mut refs = Names::new();
-    trait_refs(effects, &mut refs);
+    let mut keys = Names::new();
+    for effect in effects {
+        trait_refs(effect, &mut refs);
+        config_keys(effect, &mut keys);
+    }
     if let Some(config) = &def.config {
-        let mut keys = Names::new();
-        config_keys(effects, &mut keys);
-        for key in keys {
-            if let Some(field) = config.get(&key) {
-                trait_refs(field, &mut refs);
-            }
+        for default in keys.iter().filter_map(|key| config.get(key)?.default.as_ref()) {
+            trait_refs(default, &mut refs);
         }
     }
     refs.retain(|name| name != &def.name);
@@ -383,9 +393,9 @@ mod tests {
         };
         serde_walk::once(|| {
             if let Some(config) = &def.config {
-                serde_walk::strings_and_calls(config, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+                serde_walk::strings_and_calls(config, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found).unwrap();
             }
-            serde_walk::strings_and_calls(&def.state_machine, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found);
+            serde_walk::strings_and_calls(&def.state_machine, &mut visit, FOLD_HEAD, FOLD_WIDTH, &mut found).unwrap();
         });
         refs.retain(|name| name != &def.name);
         TraitScan { refs: Arc::new(refs), callsite_payload, folds }
@@ -409,22 +419,26 @@ mod tests {
             }
         }));
         for d in [host(), child(true), child(false), rich] {
-            let (typed, serde) = (scan(&d), scan_by_serde(&d));
+            let (typed, serde) = (scan(&d).unwrap(), scan_by_serde(&d));
             assert_eq!((typed.refs, typed.callsite_payload), (serde.refs, serde.callsite_payload));
             assert_eq!(typed.folds, serde.folds);
         }
     }
 
     fn json_scan(d: &TraitDefinition) -> (Names, bool) {
-        let config = d.config.as_ref().map(as_json);
-        let machine = as_json(&d.state_machine);
         let mut refs = Names::new();
-        if let Some(config) = &config {
-            trait_refs(config, &mut refs);
+        let mut payload = false;
+        let mut visit = |text: &str| {
+            if let Some(name) = orbital_core_base::schema::trait_ref_name(text) {
+                add(&mut refs, name);
+            }
+            payload |= text.starts_with(CALLSITE_PAYLOAD_PREFIX);
+        };
+        if let Some(config) = &d.config {
+            serde_walk::strings(&serde_json::to_value(config).unwrap(), &mut visit).unwrap();
         }
-        trait_refs(&machine, &mut refs);
+        serde_walk::strings(&serde_json::to_value(&d.state_machine).unwrap(), &mut visit).unwrap();
         refs.retain(|name| name != &d.name);
-        let payload = config.as_ref().is_some_and(|c| contains_prefixed(c, CALLSITE_PAYLOAD_PREFIX)) || contains_prefixed(&machine, CALLSITE_PAYLOAD_PREFIX);
         (refs, payload)
     }
 
@@ -443,25 +457,25 @@ mod tests {
                 ]
             }
         }));
-        let scanned = scan(&d);
+        let scanned = scan(&d).unwrap();
         assert_eq!(((*scanned.refs).clone(), scanned.callsite_payload), json_scan(&d));
         assert_eq!(*scanned.refs, vec!["Panel".to_string(), "Child".to_string()], "a key never counts, nor the trait itself");
         assert!(scanned.callsite_payload);
         let plain = host();
-        assert_eq!({ let s = scan(&plain); (Arc::unwrap_or_clone(s.refs), s.callsite_payload) }, json_scan(&plain), "control: the fixture host");
+        assert_eq!({ let s = scan(&plain).unwrap(); (Arc::unwrap_or_clone(s.refs), s.callsite_payload) }, json_scan(&plain), "control: the fixture host");
     }
 
     #[test]
     fn a_child_that_reads_the_capture_is_a_capture_child_of_its_referrer() {
         let (h, c) = (host(), child(true));
-        let map = capture_children(&[&h, &c]);
+        let map = capture_children(&[&h, &c]).unwrap();
         assert_eq!(map["Host"], vec!["Child".to_string()]);
     }
 
     #[test]
     fn control_a_child_that_never_reads_it_is_not() {
         let (h, c) = (host(), child(false));
-        assert!(capture_children(&[&h, &c]).is_empty());
+        assert!(capture_children(&[&h, &c]).unwrap().is_empty());
     }
 
     #[test]
@@ -476,7 +490,7 @@ mod tests {
             json!({ "name": "Leaf", "config": { "c": { "type": "string", "default": "@callsitePayload.x" } },
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }),
         );
-        let map = capture_children(&[&h, &mid, &leaf]);
+        let map = capture_children(&[&h, &mid, &leaf]).unwrap();
         assert_eq!(map["Host"], vec!["Child".to_string()]);
         assert_eq!(map["Child"], vec!["Leaf".to_string()]);
     }
@@ -539,9 +553,17 @@ mod tests {
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.x", fold("effect-fold")]] }] }
         }));
-        let mut folds = scan(&d).folds;
+        let mut folds = scan(&d).unwrap().folds;
         folds.sort();
         assert_eq!(folds, ["config-fold", "effect-fold", "tick-fold"]);
-        assert!(scan(&host()).folds.is_empty());
+        assert!(scan(&host()).unwrap().folds.is_empty());
+    }
+
+    #[test]
+    fn a_resolved_value_names_the_capture_at_any_depth() {
+        let held: Value = from_json_value(&json!({ "a": [{ "b": "@callsitePayload.id" }] })).unwrap();
+        assert!(value_references_callsite_payload(&held));
+        let plain: Value = from_json_value(&json!({ "@callsitePayload.key": [1, "static"] })).unwrap();
+        assert!(!value_references_callsite_payload(&plain), "control: a key never counts");
     }
 }

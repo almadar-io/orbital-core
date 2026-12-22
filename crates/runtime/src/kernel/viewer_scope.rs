@@ -400,7 +400,7 @@ impl SessionEntry {
 impl Drop for SessionEntry {
     fn drop(&mut self) {
         if let Some((lives, session)) = self.scratch.take() {
-            lives.end(&session, false);
+            lives.end_scratch(&session);
         }
     }
 }
@@ -464,18 +464,9 @@ impl RuntimeKernel {
     }
 
     /// Whether `session` was freed and not revived since, or its end was asked for (its messages are dropped from then
-    /// on), or is a scratch session whose guard dropped: a scratch id is never reused, so it needs no ended mark.
+    /// on), or is a scratch session whose guard dropped, as the session owner recorded it.
     pub fn session_ended(&self, session: &str) -> bool {
-        self.sessions.ended_sessions.read().contains_key(session) || self.session_lives.end_asked(session) || self.scratch_dropped(session)
-    }
-
-    /// Whether `session` is a scratch id this kernel issued whose guard has dropped.
-    fn scratch_dropped(&self, session: &str) -> bool {
-        let Some(digits) = session.strip_prefix(SCRATCH_PREFIX) else { return false };
-        let canonical = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && (digits == "0" || !digits.starts_with('0'));
-        let issued = canonical
-            && digits.parse::<u64>().is_ok_and(|n| n < self.sessions.scratch_sessions.load(std::sync::atomic::Ordering::Relaxed));
-        issued && !self.view_records.scratch_live(session)
+        self.sessions.ended_sessions.read().contains_key(session) || self.session_lives.end_asked(session) || self.session_lives.scratch_dropped(session)
     }
 
     /// Open an ended `session` again: a mount that carries the client's own copy rebuilds it.

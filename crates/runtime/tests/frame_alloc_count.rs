@@ -80,7 +80,7 @@ fn kernel(ticking: usize) -> EmbeddedKernel {
     }))
     .unwrap();
     let k = EmbeddedKernel::new(schema, "bench").unwrap();
-    k.remount((0..ticking).map(|i| format!("FrameTicker{i}")).collect());
+    k.remount((0..ticking).map(|i| format!("FrameTicker{i}")).collect()).unwrap();
     k
 }
 

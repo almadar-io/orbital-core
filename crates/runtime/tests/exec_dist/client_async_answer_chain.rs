@@ -264,7 +264,7 @@ mod browser {
         let host = Arc::new(Host { server, deferred: Mutex::new(Vec::new()), states: Mutex::new(Default::default()) });
         let client = Client::new(program(), Some(Arc::new(Bridge(Arc::clone(&host))) as Arc<dyn ServerBridge>)).unwrap();
         let traits = ["Starter", "Worker", "Listener"].map(String::from);
-        client.embedded().mount(traits.to_vec());
+        client.embedded().mount(traits.to_vec()).unwrap();
         let seeds: Vec<MountSeed> = traits.iter().map(|t| MountSeed { r#trait: t.clone(), event: LifecycleEvent::Init }).collect();
         client.mount(None, &seeds, Value::Null).expect("the browser mounts and the mount settles");
         (client, host)

@@ -249,7 +249,9 @@ impl crate::kernel::Turn<'_> {
         target: Option<(&str, &str)>,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
-        match self.post_entry_to(None, target, start) {
+        // The posted entry serves the tab its posting turn's host scope serves.
+        let client = self.thread_context().host().and_then(|host| host.client()).map(|client| client.to_string());
+        match self.post_entry_to(client, target, start) {
             Entry::Sent { reply, program, .. } => crate::kernel::scheduler::host_wait::await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error),
             Entry::Refused(error) => Err(error),
         }

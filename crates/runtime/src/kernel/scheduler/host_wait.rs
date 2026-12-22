@@ -204,6 +204,39 @@ pub(in crate::kernel) fn wait_for_lineage(pool: &Arc<OwnerPool>, lineage: &Mount
     wait_on_host(Some(pool), || landed.ready(), |wake| landed.when_ready(wake), || landed.wait_landed())
 }
 
+/// An answer's timeout as the clock sends it to the scheduler: the fill runs the slot's wakes, off the clock thread.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+struct TimedOut<T>(std::sync::Weak<CallSlot<T>>);
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl<T: Send + 'static> TimedOut<T> {
+    fn fill(slot: std::sync::Weak<CallSlot<T>>) {
+        if let Some(slot) = slot.upgrade() {
+            slot.fill(Err(Down::Timeout));
+        }
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl<T: Send + 'static> super::Runnable for TimedOut<T> {
+    fn turn(&self) -> super::TurnEnd {
+        Self::fill(self.0.clone());
+        super::TurnEnd::Empty
+    }
+
+    fn label(&self) -> String {
+        "answer-timeout".to_string()
+    }
+
+    // No scheduler thread took it: a worker ends the call, so its waiter is not left forever.
+    fn abandoned(&self) {
+        let slot = self.0.clone();
+        if let Err(error) = crate::os_host::workers::Workers::shared().submit(move || Self::fill(slot)) {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "an answer's timeout could not be posted");
+        }
+    }
+}
+
 /// A host thread's wait for a delivery's answer slot, filled with [`Down::Timeout`] by an entry of the scheduler's
 /// deadline table once `timeout` passes (EXEC-INBOUND-1).
 #[cfg(feature = "std")]
@@ -211,12 +244,8 @@ pub(in crate::kernel) fn wait_for_answer<T: Send + 'static>(pool: Option<&Arc<Ow
     #[cfg(not(target_arch = "wasm32"))]
     let deadline = {
         if let Some(timeout) = timeout {
-            let slot = Arc::downgrade(slot);
-            super::clock::Clock::shared().after(timeout, move || {
-                if let Some(slot) = slot.upgrade() {
-                    slot.fill(Err(Down::Timeout));
-                }
-            });
+            let ran_out: super::Ready = Arc::new(TimedOut(Arc::downgrade(slot)));
+            super::clock::Clock::shared().after(timeout, super::clock::Timer::Answer(ran_out));
         }
         None
     };
@@ -251,6 +280,8 @@ pub(in crate::kernel) fn await_served_entry(kernel: &RuntimeKernel, reply: Viewe
 mod tests {
     use super::super::{Runnable, TurnEnd};
     use super::*;
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    use super::super::clock::Clock;
     use crate::config::KernelConfig;
     use crate::entity_source::InMemoryEntityCache;
     use crate::kernel::mount_barrier::LineageTicket;
@@ -574,5 +605,33 @@ mod tests {
             told.send(waited.is_ok())
         });
         assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn another_deadline_fires_after(wake_holds: Duration) -> bool {
+        let slot = Arc::new(CallSlot::<()>::new("a timed-out answer".to_string(), None));
+        slot.when_ready(Box::new(move || std::thread::sleep(wake_holds)));
+        let waited = Arc::clone(&slot);
+        let waiter = std::thread::spawn(move || wait_for_answer(None, &waited, Some(Duration::from_millis(10))).map_err(|e| e.to_string()));
+        std::thread::sleep(Duration::from_millis(2));
+        let (sent, fired) = mpsc::channel();
+        Clock::shared().after_run(Duration::from_millis(40), move || {
+            let _ = sent.send(());
+        });
+        let fired = fired.recv_timeout(Duration::from_millis(400)).is_ok();
+        assert_eq!(waiter.join().expect("the waiter ends"), Ok(()));
+        fired
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_slow_wake_of_a_timed_out_answer_delays_no_other_deadline() {
+        assert!(another_deadline_fires_after(Duration::from_millis(800)), "the wake ran on the clock thread");
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn control_a_quick_wake_of_a_timed_out_answer_delays_no_other_deadline() {
+        assert!(another_deadline_fires_after(Duration::ZERO));
     }
 }

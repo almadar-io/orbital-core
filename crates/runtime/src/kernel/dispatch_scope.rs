@@ -87,14 +87,14 @@ pub(super) struct FrameLife {
 }
 
 /// A deadline tick's `(trait, tick)` names, shared with every pass that reads them.
-pub(super) type TickKey = (orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>);
+pub(super) type TickKey = (orbital_core_base::value::Shared<String>, super::deadlines::DeadlineKey);
 
-/// The deadline ticks a process armed: `(trait, tick)` to each armed `(state entity, entity id)` and its due instant.
+/// The deadline ticks a process armed: `(trait, tick)` to each armed [`super::deadlines::DeadlineRow`] and its due instant.
 #[derive(Default)]
 pub(super) struct ArmedDeadlines {
-    pub(super) rows: std::collections::BTreeMap<TickKey, std::collections::BTreeMap<(String, String), f64>>,
+    pub(super) rows: std::collections::BTreeMap<TickKey, std::collections::BTreeMap<super::deadlines::DeadlineRow, f64>>,
     /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
-    pub(super) fired: std::collections::BTreeMap<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>, (String, String)), f64>,
+    pub(super) fired: std::collections::BTreeMap<(orbital_core_base::value::Shared<String>, super::deadlines::DeadlineKey, super::deadlines::DeadlineRow), f64>,
     /// The viewer a program-session row was armed for, by `(trait, row)`: its tick fires working for that viewer, as a
     /// completion does (EXEC-FIELD-3).
     pub(super) armed_for: std::collections::BTreeMap<(String, (String, String)), Arc<str>>,
@@ -929,10 +929,12 @@ impl ProcessRecords {
 
     /// Arms `row` of `tick` at `due`, or disarms it when `due` is `None`; a row fires once per instant, so one that
     /// already fired at `due` is disarmed.
-    pub(super) fn rearm_deadline(&self, session: &SessionKey, trait_name: &str, tick: &str, row: (String, String), due: Option<f64>) {
+    pub(super) fn rearm_deadline(&self, session: &SessionKey, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, row: impl Into<super::deadlines::DeadlineRow>, due: Option<f64>) {
+        let tick: super::deadlines::DeadlineKey = tick.into();
+        let row: super::deadlines::DeadlineRow = row.into();
         let arm = |record: &mut ProcessState| {
             let deadlines = &mut record.deadlines;
-            let slot: TickKey = (trait_name.into(), tick.into());
+            let slot: TickKey = (trait_name.into(), tick.clone());
             let fired_key = (slot.0.clone(), slot.1.clone(), row.clone());
             let due = match (due, deadlines.fired.get(&fired_key).copied()) {
                 (Some(at), Some(last)) if at == last => None,
@@ -962,7 +964,7 @@ impl ProcessRecords {
     }
 
     /// Every armed row of every process, copied out: its process, tick, row and due instant.
-    pub(super) fn armed_table(&self) -> Vec<(ProcessKey, TickKey, (String, String), f64)> {
+    pub(super) fn armed_table(&self) -> Vec<(ProcessKey, TickKey, super::deadlines::DeadlineRow, f64)> {
         let mut table = Vec::new();
         for (key, session) in self.armed_index() {
             let rows = self.read_at(session.key_ref(), |record| record.deadlines.rows.get(&key).map(|armed| armed.iter().map(|(row, at)| (row.clone(), *at)).collect::<Vec<_>>())).flatten();
@@ -978,7 +980,8 @@ impl ProcessRecords {
     pub(super) fn deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: (String, String), asker: Option<Arc<str>>) {
         self.write_existing(KeyRef::of(session), |record| {
             let deadlines = &mut record.deadlines;
-            let armed = deadlines.rows.iter().any(|((owner, _), rows)| owner == trait_name && rows.contains_key(&row));
+            let held = super::deadlines::DeadlineRow::from(row.clone());
+            let armed = deadlines.rows.iter().any(|((owner, _), rows)| owner == trait_name && rows.contains_key(&held));
             let key = (trait_name.to_string(), row);
             match asker.filter(|_| armed) {
                 Some(asker) => {
@@ -998,7 +1001,7 @@ impl ProcessRecords {
     }
 
     /// Takes the rows of `tick` due by `now` off every process's table, each recorded as fired at its instant.
-    pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: &str, now: f64) -> Vec<(ProcessKey, (String, String))> {
+    pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, now: f64) -> Vec<(ProcessKey, super::deadlines::DeadlineRow)> {
         let key: TickKey = (trait_name.into(), tick.into());
         let mut taken = Vec::new();
         for session in self.armed_on(&key) {
@@ -1007,7 +1010,7 @@ impl ProcessRecords {
                 self.deadline_visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let deadlines = &mut record.deadlines;
                 let Some(armed) = deadlines.rows.get_mut(&key) else { return };
-                let due: Vec<((String, String), f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
+                let due: Vec<(super::deadlines::DeadlineRow, f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
                 for (row, at) in due {
                     armed.remove(&row);
                     deadlines.fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
@@ -1086,10 +1089,10 @@ impl ProcessRecords {
             let deadlines = &mut record.deadlines;
             for ((owner, _), armed) in deadlines.rows.iter_mut() {
                 if owner == trait_name {
-                    armed.retain(|(state_entity, entity_id), _| state_entity != row && entity_id != row);
+                    armed.retain(|held, _| !matches!(held, super::deadlines::DeadlineRow::Instance(state_entity, entity_id) if state_entity == row || entity_id == row));
                 }
             }
-            deadlines.fired.retain(|(owner, _, (state_entity, entity_id)), _| owner != trait_name || (state_entity != row && entity_id != row));
+            deadlines.fired.retain(|(owner, _, held), _| owner != trait_name || !matches!(held, super::deadlines::DeadlineRow::Instance(state_entity, entity_id) if state_entity == row || entity_id == row));
         });
     }
 }
@@ -1770,6 +1773,19 @@ mod session_end_tests {
         assert!(!kernel.session_ended("scratch-x") && !kernel.session_ended("scratch-01") && !kernel.session_ended("scratch-99"), "an id this kernel never issued reads as ended");
     }
 
+    #[test]
+    fn a_session_spelled_like_a_scratch_one_is_not_scratch_without_the_owners_record() {
+        let kernel = kernel();
+        drop(kernel.enter_scratch_session());
+        kernel.set_ended_session_expiry(Some(std::time::Duration::from_secs(60)));
+        for named in ["scratch-1", "scratch-00", "scratch-"] {
+            assert!(!kernel.session_ended(named), "{named} was read as a dropped scratch session from its spelling");
+        }
+        assert!(kernel.session_ended("scratch-0"), "control: the minted and dropped scratch session is ended");
+        kernel.set_ended_session_expiry(Some(std::time::Duration::ZERO));
+        assert!(!kernel.session_ended("scratch-0"), "a dropped scratch session's record outlived the declared expiry");
+    }
+
     /// `Src`'s `GO` emits `OPEN` with the payload's key; the page trait `SessionRow` and, with `program_wide`, the boot
     /// trait `Keyed` hear it `per` that key and move to `open`, so the row is not quiet.
     fn keyed_rows(program_wide: bool) -> Arc<RuntimeKernel> {
@@ -2172,13 +2188,13 @@ mod deadline_index_tests {
         let records = ProcessRecords::default();
         armed(&records, "a", "r1", 10.0);
         armed(&records, "b", "r2", 30.0);
-        assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), orbital_core_base::value::Shared::from("due")))), Some(&10.0));
+        assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), crate::kernel::deadlines::DeadlineKey::from("due")))), Some(&10.0));
         assert_eq!(records.take_due_deadlines("Line", "due", 20.0).len(), 1);
         assert!(records.take_due_deadlines("Line", "due", 20.0).is_empty(), "a row fires once per instant");
         assert_eq!(records.take_due_deadlines("Line", "due", 40.0).len(), 1);
         assert!(records.due_deadline_ticks(50.0).is_empty());
         armed(&records, "a", "r3", 60.0);
-        assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), orbital_core_base::value::Shared::from("due")))), Some(&60.0), "a process emptied once is armed again");
+        assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), crate::kernel::deadlines::DeadlineKey::from("due")))), Some(&60.0),"a process emptied once is armed again");
     }
 }
 

@@ -246,7 +246,7 @@ fn embed_bubble_realizes_every_declared_host_transition_listener() {
             _ => None,
         })
         .collect();
-    let embed_index = EmbedIndex::build(&trait_definitions);
+    let embed_index = EmbedIndex::build(&trait_definitions).unwrap();
 
     let mut checked = 0;
     for listener_def in trait_definitions.values() {

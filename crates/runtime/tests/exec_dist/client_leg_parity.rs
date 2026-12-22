@@ -389,7 +389,7 @@ impl Web {
 
     /// `dispatchMount` and `settleMount`: the topology's groups in flight order, then the hops.
     fn mount(&self, traits: &[String], took: &mut Took) {
-        self.client.mount(traits.to_vec());
+        self.client.mount(traits.to_vec()).unwrap();
         let mount = self
             .client
             .dispatch_mount(&seeds_of(traits), None, Value::Null)
@@ -612,7 +612,7 @@ impl Native {
         let mut transcript = Map::new();
         if let Some(traits) = step.get("mount") {
             let traits = strings(traits);
-            self.client.embedded().mount(traits.clone());
+            self.client.embedded().mount(traits.clone()).unwrap();
             self.client.mount(None, &seeds_of(&traits), Value::Null).unwrap_or_else(|e| panic!("mount {traits:?}: {e:?}"));
         } else if let Some(input) = step.get("dispatch") {
             let (trait_name, event) = (input["trait"].as_str().unwrap(), input["event"].as_str().unwrap());

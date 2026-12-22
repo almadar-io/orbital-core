@@ -321,11 +321,6 @@ impl ViewRecords {
         self.parts.lock().get(key).is_some_and(|view| view.scratch)
     }
 
-    /// Whether `session` is a scratch session whose guard has not dropped.
-    pub(super) fn scratch_live(&self, session: &str) -> bool {
-        table_key(Some(session)).is_some_and(|key| self.is_scratch(&key))
-    }
-
     /// `process` ended: its view goes with it.
     pub(super) fn drop_process(&self, process: &SessionKey) {
         self.parts.lock().remove(process);

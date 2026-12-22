@@ -121,7 +121,7 @@ fn approve(copy: Held) -> (Vec<(String, Option<String>)>, Option<String>) {
     let client = EmbeddedKernel::new(bench(), "tab").unwrap();
     if copy != Held::None {
         let traits = ["Page", "Gate", "Workflow"];
-        client.mount(traits.iter().map(|t| t.to_string()).collect());
+        client.mount(traits.iter().map(|t| t.to_string()).collect()).unwrap();
         let seeds: Vec<MountSeed> =
             traits.iter().map(|t| MountSeed { r#trait: t.to_string(), event: LifecycleEvent::Init }).collect();
         let mount = client.dispatch_mount(&seeds, None, Value::Null).unwrap();

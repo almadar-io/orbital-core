@@ -28,6 +28,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
     /// Each trait's embedded children (`@trait.X`), read once when it registers.
     pub(crate) embedded_trait_refs: Arc<HashMap<String, Arc<Vec<String>>>>,
+    /// The traits whose own config or state machine reads `@callsitePayload`, read once when each registers.
+    pub(crate) callsite_readers: Arc<HashSet<String>>,
     /// Every registered inline entity definition, additive across registrations.
     pub(crate) entity_definitions: Arc<HashMap<String, Arc<EntityDefinition>>>,
     /// Every `tree/fold` declaration the registered programs write, parsed once when each registered, by its text.
@@ -128,6 +130,7 @@ impl ProgramSnapshot {
             endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
             embedded_trait_refs: Arc::clone(&self.embedded_trait_refs),
+            callsite_readers: Arc::clone(&self.callsite_readers),
             entity_definitions: Arc::clone(&self.entity_definitions),
             fold_definitions: Arc::clone(&self.fold_definitions),
             entity_defaults: Arc::clone(&self.entity_defaults),

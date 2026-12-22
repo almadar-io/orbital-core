@@ -30,9 +30,6 @@ pub fn dispatch_failure(response: &EventResponse) -> Option<String> {
                 .join(", "),
         );
     }
-    if let Some(guard) = &response.guard_failed {
-        return Some(format!("guard failed: {guard}"));
-    }
     if !response.success {
         return Some(
             response
@@ -236,15 +233,30 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_wire_answer_of_a_refused_dispatch_carries_the_failure_text() {
         let text = |s: &str| Value::string(s.to_string());
         let object = |json: Json| from_json_value::<Value>(&json).unwrap();
-        let refused = EventResponse { guard_failed: Some("T.GO".to_string()), ..EventResponse::default() };
+        let kernel = crate::kernel::RuntimeKernel::new(
+            orbital_core_base::effect_types::RuntimeEnvironment::Server,
+            std::sync::Arc::new(crate::entity_source::InMemoryEntityCache::new()) as std::sync::Arc<dyn crate::entity_source::EntitySource>,
+            Default::default(),
+        );
+        let program = serde_json::json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{
+            "name": "O",
+            "entity": { "name": "Row", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "T", "linkedEntity": "Row", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "guard": ["=", 1, 2] }] } }]
+        }] });
+        kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
+        let outcomes = kernel.program_turn().dispatch("T", None, "GO", Value::Null).expect("GO dispatches");
+        let refused = EventResponse::from_process_results(&outcomes, "T", "GO");
         let answer = from_json_value::<Value>(&serde_json::to_value(&refused).unwrap()).unwrap();
         let args = vec![text("O.T.GO"), object(serde_json::json!({})), object(serde_json::json!({ "orbital": "O", "event": "GO", "wire": true }))];
         let shaped = program_answer("program/dispatch", &args, answer).unwrap();
-        assert_eq!(shaped.get("failure").and_then(Value::as_str), Some("guard failed: T.GO"), "{shaped:?}");
+        assert_eq!(shaped.get("failure").and_then(Value::as_str), Some("guard-rejected"), "{shaped:?}");
         assert!(shaped.get("emittedEvents").is_some(), "the whole response is kept: {shaped:?}");
     }
 

@@ -280,7 +280,7 @@ fn a_mount_leg_names_the_server_backed_traits_still_awaiting_their_init() {
         "Lister".to_string(),
         "Loader".to_string(),
         "Badge".to_string(),
-    ]);
+    ]).unwrap();
     let mount = k
         .dispatch_mount(&[seed("Loader")], None, Value::Null)
         .unwrap();
@@ -298,7 +298,7 @@ fn control_a_mount_leg_awaits_exactly_the_server_seeds_it_posts() {
         "Lister".to_string(),
         "Loader".to_string(),
         "Badge".to_string(),
-    ]);
+    ]).unwrap();
     let mount = k
         .dispatch_mount(
             &[seed("Lister"), seed("Loader"), seed("Badge")],
@@ -582,7 +582,7 @@ fn mounted_seeds(stateful: bool) -> Vec<String> {
         "Picker".to_string(),
         "Asker".to_string(),
         "Quiet".to_string(),
-    ]);
+    ]).unwrap();
     let mount = k
         .dispatch_mount(
             &[seed("Picker"), seed("Asker"), seed("Quiet")],
@@ -652,7 +652,7 @@ fn client_cascade_schema(server_c: bool) -> OrbitalSchema {
 
 fn client_cascade_mount(server_c: bool, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
     let k = EmbeddedKernel::new(client_cascade_schema(server_c), "c1").unwrap();
-    k.mount(order.iter().map(|t| t.to_string()).collect());
+    k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
 }
@@ -697,7 +697,7 @@ fn with_client_traits(schema: OrbitalSchema, names: &[&str]) -> OrbitalSchema {
 
 fn mount_of(schema: OrbitalSchema, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
     let k = EmbeddedKernel::new(schema, "c1").unwrap();
-    k.mount(order.iter().map(|t| t.to_string()).collect());
+    k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
 }
@@ -771,7 +771,7 @@ fn client_retry_schema(server: bool) -> OrbitalSchema {
 
 fn client_retry_mount(server: bool, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
     let k = EmbeddedKernel::new(client_retry_schema(server), "c1").unwrap();
-    k.mount(order.iter().map(|t| t.to_string()).collect());
+    k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
 }
@@ -807,7 +807,7 @@ fn host_answered_attempt() -> EventResponse {
 #[test]
 fn the_fold_of_the_hosts_attempt_posts_the_server_trait_the_client_step_asks() {
     let k = EmbeddedKernel::new(client_retry_schema(true), "c1").unwrap();
-    k.mount(vec!["Board".to_string()]);
+    k.mount(vec!["Board".to_string()]).unwrap();
     k.dispatch_mount(&[seed("Board")], None, Value::Null).unwrap();
     let applied = k.apply_server_response(&host_answered_attempt(), &HashSet::new()).unwrap();
     let to_gh = applied
@@ -820,7 +820,7 @@ fn the_fold_of_the_hosts_attempt_posts_the_server_trait_the_client_step_asks() {
 #[test]
 fn control_an_answer_with_no_emit_posts_no_leg_to_gh() {
     let k = EmbeddedKernel::new(client_retry_schema(true), "c1").unwrap();
-    k.mount(vec!["Board".to_string()]);
+    k.mount(vec!["Board".to_string()]).unwrap();
     k.dispatch_mount(&[seed("Board")], None, Value::Null).unwrap();
     let applied = k.apply_server_response(&EventResponse { success: true, ..Default::default() }, &HashSet::new()).unwrap();
     assert!(applied.server_legs.is_empty());
@@ -881,7 +881,7 @@ fn a_mount_cascade_that_reaches_the_server_trait_through_a_server_relay_posts_th
     let mut silent = Vec::new();
     for order in &orders {
         let k = EmbeddedKernel::new(client_retry_two_hop_schema(true), "c1").unwrap();
-        k.mount(order.iter().map(|t| t.to_string()).collect());
+        k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
         let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
         let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
         let reaches_server = mount
@@ -964,7 +964,7 @@ fn a_client_init_that_reaches_a_server_hop_before_an_os_ask_posts_the_hop_as_the
 fn control_a_client_init_whose_server_traits_are_all_seeded_posts_their_lifecycle_legs() {
     for order in permutations(&["Find", "Match", "Sources"]) {
         let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(true), "c1").unwrap();
-        k.mount(order.iter().map(|t| t.to_string()).collect());
+        k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
         let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
         let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
         let posted: Vec<String> = mount.legs.iter().flat_map(|l| l.seeds.iter().map(|s| s.trait_name.clone())).collect();
@@ -993,7 +993,7 @@ fn a_mount_group_answer_folds_when_every_flight_the_batch_opened_is_in_a_group()
     let mut stuck = Vec::new();
     for order in permutations(&["Find", "Match", "Sources"]) {
         let k = EmbeddedKernel::new(client_to_pure_server_hop_schema(true), "c1").unwrap();
-        k.mount(order.iter().map(|t| t.to_string()).collect());
+        k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
         let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
         let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
         let grouped: HashSet<String> = mount.stateful_legs.iter().flat_map(|l| l.seeds.iter().map(|s| s.trait_name.clone())).collect();
@@ -1068,7 +1068,7 @@ fn browser_chain_schema(page: serde_json::Value, direct: bool) -> OrbitalSchema 
 
 fn browser_chain_mount(page: serde_json::Value, direct: bool, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
     let k = EmbeddedKernel::new(browser_chain_schema(page, direct), "c1").unwrap();
-    k.mount(order.iter().map(|t| t.to_string()).collect());
+    k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_mount(&seeds, None, Value::Null).unwrap()
 }
@@ -1178,7 +1178,7 @@ fn announce_mount(route: Option<&str>) -> orbital_core_runtime::embed::wire::Mou
 
 fn announce_mount_of(route: Option<&str>, order: &[&str]) -> orbital_core_runtime::embed::wire::MountWire {
     let k = EmbeddedKernel::new(mount_announce_schema(), "c1").unwrap();
-    k.mount(order.iter().map(|t| t.to_string()).collect());
+    k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_route_mount_crumbed(route, Some("Seven"), &seeds, None, Value::Null).unwrap()
 }
@@ -1258,7 +1258,7 @@ fn client_only_route_schema(with_seeder: bool) -> OrbitalSchema {
 
 fn landing_mount(route: &str, order: &[&str], with_seeder: bool) -> orbital_core_runtime::embed::wire::MountWire {
     let k = EmbeddedKernel::new(client_only_route_schema(with_seeder), "c1").unwrap();
-    k.mount(order.iter().map(|t| t.to_string()).collect());
+    k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     k.dispatch_route_mount_crumbed(Some(route), None, &seeds, None, Value::Null).unwrap()
 }
@@ -1479,7 +1479,7 @@ fn route_query_schema(route_q: bool) -> OrbitalSchema {
 /// Responder carrying ASK's payload.
 fn route_query_posted(route_q: bool, order: &[&str], stateful: bool) -> (Vec<String>, bool) {
     let k = EmbeddedKernel::new(route_query_schema(route_q), "c1").unwrap();
-    k.mount(order.iter().map(|t| t.to_string()).collect());
+    k.mount(order.iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<MountSeed> = order.iter().map(|t| seed(t)).collect();
     let mount = k.dispatch_mount(&seeds, None, Value::Null).unwrap();
     let legs = if stateful { &mount.stateful_legs } else { &mount.legs };
@@ -1543,7 +1543,7 @@ fn route_param_init_schema() -> OrbitalSchema {
 #[test]
 fn g_orb_668_a_browser_kernel_route_mount_runs_init_with_the_routes_params() {
     let k = EmbeddedKernel::new(route_param_init_schema(), "c1").unwrap();
-    k.mount(vec!["ItemForm".to_string()]);
+    k.mount(vec!["ItemForm".to_string()]).unwrap();
     let mount = k.dispatch_route_mount_crumbed(Some("/forms/7"), None, &[seed("ItemForm")], None, Value::Null).unwrap();
     assert!(mount.failed.is_none(), "{:?}", mount.failed);
     assert_eq!(mount.seeds.len(), 1);

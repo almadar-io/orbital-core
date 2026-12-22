@@ -353,8 +353,9 @@ fn read_access_allocation_count_is_pinned() {
         Some(&filter),
         &ctx,
         "Ticket",
-    );
-    let (n, ()) = count(|| {
+    )
+    .expect("the warm read is judged");
+    let (n, read) = count(|| {
         orbital_core_runtime::entity_access::apply_read_access(
             &mut rows,
             Some(&policy),
@@ -363,6 +364,7 @@ fn read_access_allocation_count_is_pinned() {
             "Ticket",
         )
     });
+    read.expect("the read is judged");
     assert_eq!(rows.len(), 25);
     println!("ALLOC_READ_ACCESS {n}");
     assert!(
@@ -1722,7 +1724,7 @@ fn ticking_kernel(n: usize) -> orbital_core_runtime::embed::EmbeddedKernel {
     }))
     .unwrap();
     let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "prof").unwrap();
-    k.remount((0..n).map(|i| format!("FrameTicker{i}")).collect());
+    k.remount((0..n).map(|i| format!("FrameTicker{i}")).collect()).unwrap();
     for i in 0..n {
         k.dispatch(&format!("FrameTicker{i}"), None, "INIT", Value::Null).unwrap();
     }

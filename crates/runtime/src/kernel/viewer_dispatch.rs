@@ -74,6 +74,8 @@ pub struct ViewerDispatch {
     /// The host's thread that sent it while answering a parked turn's ask (P-058 W19b, EXEC-CONC-1): the asking process
     /// admits it beside that turn, as it admits a call, while this thread answers its ask.
     pub(crate) for_ask: Option<super::process_drive::AskId>,
+    /// The store ask whose driver sent this dispatch, when one did: whoever waits on that call waits on it (EXEC-CONC-14).
+    pub(crate) serves: Option<String>,
     /// The token a host-answered kernel's host answers this dispatch's asks under: its turn parks on host asks with it
     /// ([`super::here_runner::HereRunner::park_asked`]) instead of answering them in a scope.
     pub(crate) asked_by_host: Option<u64>,
@@ -89,7 +91,7 @@ impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, scope: None, locale: None, _ticket }
+        ViewerDispatch { client_id, lineage, start, target: None, named: None, route: None, announces: false, for_ask: None, serves: None, asked_by_host: None, scope: None, locale: None, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.

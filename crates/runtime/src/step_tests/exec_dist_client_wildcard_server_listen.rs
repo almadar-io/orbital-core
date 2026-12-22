@@ -178,7 +178,7 @@ fn mount_seed(t: &str) -> orbital_core_runtime::effects::MountSeed {
 fn mounted_desk_posts(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
     let k =
         orbital_core_runtime::embed::EmbeddedKernel::new(held_schema(server_source), "c1").unwrap();
-    k.mount(vec!["Board".to_string(), "Desk".to_string()]);
+    k.mount(vec!["Board".to_string(), "Desk".to_string()]).unwrap();
     let mount = k
         .dispatch_mount(
             &[mount_seed("Board"), mount_seed("Desk")],
@@ -239,7 +239,7 @@ fn fold_schema(server_source: serde_json::Value) -> OrbitalSchema {
 
 fn folded_legs(server_source: serde_json::Value) -> Vec<(String, Option<String>)> {
     let k = orbital_core_runtime::embed::EmbeddedKernel::new(fold_schema(server_source), "c1").unwrap();
-    k.mount(vec!["Desk".to_string()]);
+    k.mount(vec!["Desk".to_string()]).unwrap();
     let answer = orbital_core_runtime::effects::response::EventResponse {
         success: true,
         transitioned: true,
@@ -344,7 +344,7 @@ fn direct_fold_legs(direct: bool) -> Vec<(String, Option<String>)> {
     }))
     .unwrap();
     let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "c1").unwrap();
-    k.mount(vec!["Desk".to_string()]);
+    k.mount(vec!["Desk".to_string()]).unwrap();
     let answer = orbital_core_runtime::effects::response::EventResponse {
         success: true,
         transitioned: true,

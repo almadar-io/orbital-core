@@ -41,15 +41,18 @@ impl Turn<'_> {
             payload,
         };
         let call = vec![Value::string(own.address.clone()), own.payload.clone()];
+        // A store driver's own dispatch is part of its store call: whoever waits on that call waits on it.
+        let serves = self.mailbox().and_then(|mailbox| mailbox.store_frame());
         // The dispatch runs once, in the work; the asking step runs again once it is answered.
         let work = GuestWorkOnce::asked(Box::new(move |answering, done| {
             let done = super::guests::owed(done);
             let turn = kernel.asked_turn(&asker).answering(answering);
             let row = turn.addressed_dispatch_row(&own.trait_name, &own.event, &own.payload);
             let start = event_start(own.trait_name.clone(), Some(row.clone()), own.event.clone(), own.payload.clone(), None, None, None);
-            let dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
+            let mut dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
                 .naming(&own.trait_name, &own.event)
                 .in_locale(asker.locale());
+            dispatch.serves = serves;
             let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
             drop(turn);
             reply.when_ready(move |result| done(own_answer(&kernel, &asker, own, &row, result)));
@@ -250,6 +253,20 @@ mod tests {
         served.schedule.recorded().into_iter().filter(|entry| entry.message == RecordedMessage::Dispatch && entry.event.as_deref() == Some("HIT")).collect()
     }
 
+    /// The target's recorded dispatches, once there is one: a message is recorded after its turn, so its completion can
+    /// be stored first.
+    fn target_ran_at_least_once(served: &Served) -> Vec<RecordedEntry> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ran = target_ran(served);
+            if !ran.is_empty() {
+                return ran;
+            }
+            assert!(std::time::Instant::now() < deadline, "the posted input still runs");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// The target's dispatch and the asker's resume, once both have ended: a message is recorded after its turn.
     fn target_then_resume(served: &Served) -> (RecordedEntry, RecordedEntry) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -372,7 +389,8 @@ mod tests {
     #[test]
     fn a_reply_option_on_a_self_dispatch_still_holds_its_reply_wait() {
         let options = json!({ "key": "k1", "emit": { "success": "DONE", "failure": "REFUSED" } });
-        let effect = json!(["program/dispatch", "Desk.Target.HIT", { "title": "x" }, { "reply": { "match": "title", "timeoutMs": 5000 } }, options]);
+        // No emit answers `NEVER`, so the wait is still open however fast the target runs.
+        let effect = json!(["program/dispatch", "Desk.Target.HIT", { "title": "x" }, { "reply": { "match": "title", "events": ["NEVER"], "timeoutMs": 60000 } }, options]);
         let served = served(effect, false);
         go(&served, None);
         assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
@@ -396,7 +414,7 @@ mod tests {
         let got = completed(&served, None);
         assert_eq!(got["key"], json!("k1"), "{got}");
         assert_eq!(got["value"]["ok"], json!(true), "{got}");
-        assert_eq!(target_ran(&served).len(), 1);
+        assert_eq!(target_ran_at_least_once(&served).len(), 1);
     }
 
     #[test]
@@ -409,7 +427,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the first call completes: {}", got_of(&served, None));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(target_ran(&served).len(), 1, "the refused call ran nothing");
+        assert_eq!(target_ran_at_least_once(&served).len(), 1, "the refused call ran nothing");
     }
 
     #[test]
@@ -452,11 +470,7 @@ mod tests {
     fn control_a_cancelled_key_drops_the_outcome() {
         let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1"), json!(["cancel-call", "k1"])]);
         start(&served, None);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while target_ran(&served).is_empty() {
-            assert!(std::time::Instant::now() < deadline, "the posted input still runs");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        target_ran_at_least_once(&served);
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(got_of(&served, None), serde_json::Value::Null);
     }

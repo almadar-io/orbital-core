@@ -24,7 +24,7 @@ fn kernel(effects: Value) -> EmbeddedKernel {
     }))
     .unwrap();
     let k = EmbeddedKernel::new(schema, "tab-1").unwrap();
-    k.remount(vec!["Editor".to_string()]);
+    k.remount(vec!["Editor".to_string()]).unwrap();
     k
 }
 

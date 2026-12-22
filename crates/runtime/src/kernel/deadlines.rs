@@ -5,31 +5,64 @@
 use super::*;
 use super::resumable::DispatchOutcomes;
 use crate::tick_clock::ClockKind;
+use orbital_core_base::value::Shared;
 
 /// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
 pub(super) type ArmedRow = (Option<Arc<str>>, String, String);
 
-/// The tick name an armed event (`clock/submit` `arm`) holds in the deadline table: `$armed:<key>`, its row the event.
+/// How an armed event's tick is named where it leaves the table as text (a due tick handed to a host, and handed back).
 const ARMED_PREFIX: &str = "$armed:";
-const ARMED_ROW: &str = "$armed";
 
-/// What a tick name of the deadline table holds: a tick its trait declares, or the key of an armed event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeadlineKey<'a> {
-    Declared,
-    Armed(&'a str),
+/// What the deadline table holds rows for: a tick its trait declares, or an event armed (`clock/submit` `arm`) under a
+/// key. [`ARMED_PREFIX`] is reserved: no declared tick's name begins with it. Armed events order first, as their text does.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum DeadlineKey {
+    Armed(Shared<String>),
+    Declared(Shared<String>),
 }
 
-/// [`ARMED_PREFIX`] is reserved: no declared tick's name begins with it.
-fn deadline_key(tick: &str) -> DeadlineKey<'_> {
-    tick.strip_prefix(ARMED_PREFIX).map_or(DeadlineKey::Declared, DeadlineKey::Armed)
+impl DeadlineKey {
+    /// Read the text a host hands back ([`Self::spelled`]).
+    pub(super) fn parse(tick: &str) -> Self {
+        tick.strip_prefix(ARMED_PREFIX).map_or_else(|| Self::Declared(tick.into()), |key| Self::Armed(key.into()))
+    }
+
+    pub(super) fn spelled(&self) -> Shared<String> {
+        match self {
+            Self::Armed(key) => Shared::new(format!("{ARMED_PREFIX}{}", key.as_str())),
+            Self::Declared(tick) => tick.clone(),
+        }
+    }
 }
 
-/// The event the row armed under `key` names.
-fn armed_event<'a>(key: &str, row: &'a str) -> Result<&'a str, String> {
-    row.strip_prefix(ARMED_ROW)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .ok_or_else(|| format!("clock/table: the deadline armed under {key} names no event: {row}"))
+/// A declared tick's name; an armed event's key is only ever built as [`DeadlineKey::Armed`].
+impl From<&str> for DeadlineKey {
+    fn from(tick: &str) -> Self {
+        Self::Declared(tick.into())
+    }
+}
+
+/// What one armed row of a [`DeadlineKey`] holds: a declared tick's instance, or the event an armed key delivers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DeadlineRow {
+    Instance(String, String),
+    Event(String),
+}
+
+impl From<(String, String)> for DeadlineRow {
+    fn from((state_entity, entity_id): (String, String)) -> Self {
+        Self::Instance(state_entity, entity_id)
+    }
+}
+
+/// Why the row held under an armed key delivers nothing, or a declared tick's row steps nothing.
+fn misplaced_row(tick: &DeadlineKey, row: &DeadlineRow) -> String {
+    match (tick, row) {
+        (DeadlineKey::Armed(key), DeadlineRow::Instance(state_entity, entity_id)) => {
+            format!("clock/table: the deadline armed under {} names no event: {state_entity}:{entity_id}", key.as_str())
+        }
+        _ => format!("clock/table: tick {} holds {row:?} for a row", tick.spelled().as_str()),
+    }
 }
 
 /// One row of the kernel's clock table (`clock/table`): what is armed, when, for which trait.
@@ -62,7 +95,7 @@ type DueTicks = Vec<(orbital_core_base::value::Shared<String>, orbital_core_base
 pub(crate) struct DueName {
     interval: bool,
     trait_name: orbital_core_base::value::Shared<String>,
-    tick: orbital_core_base::value::Shared<String>,
+    tick: DeadlineKey,
 }
 
 /// One tick a pass runs, as [`RuntimeKernel::take_due_tick`] took it.
@@ -113,6 +146,26 @@ impl KeptClock {
             return 0;
         }
         self.crashes.front().map_or(0, |oldest| oldest.saturating_add(window).saturating_sub(now))
+    }
+}
+
+/// A kept clock's timer fell due: its pass is sent to the scheduler, unless a later arming replaced it.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(super) fn post_pass(kernel: std::sync::Weak<RuntimeKernel>, generation: u64) {
+    let Some(held) = kernel.upgrade() else { return };
+    {
+        let mut kept = held.deadlines.kept.lock();
+        if kept.generation != generation {
+            return;
+        }
+        kept.armed = None;
+        kept.passing = true;
+    }
+    let home = usize::try_from(generation).unwrap_or_default();
+    let pass: super::scheduler::Ready = Arc::new(ClockPass { kernel, generation });
+    if let Err(pass) = super::scheduler::Schedulers::shared().enqueue(pass, home) {
+        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "no scheduler thread runs: the clock's pass is dropped");
+        pass.abandoned();
     }
 }
 
@@ -285,7 +338,7 @@ impl RuntimeKernel {
     }
 
     /// Arm the kept clock's one timer for the next wake, unless one is armed no later or a pass is in hand, which arms the
-    /// next itself as it ends. The timer's job only sends the pass to the scheduler (EXEC-CONC-2).
+    /// next itself as it ends. The timer only sends the pass to the scheduler (EXEC-CONC-2).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn arm_kept_clock(&self) {
         if self.deadlines.kept.lock().kernel.is_none() {
@@ -309,23 +362,7 @@ impl RuntimeKernel {
         if zero_wakes == ZERO_WAKES_LOGGED {
             tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, passes = zero_wakes, sources = ?self.zero_wake_sources(now), "the kernel's clock is due again after every pass");
         }
-        super::scheduler::clock::Clock::shared().after(std::time::Duration::from_millis(wait), move || {
-            let Some(held) = kernel.upgrade() else { return };
-            {
-                let mut kept = held.deadlines.kept.lock();
-                if kept.generation != generation {
-                    return;
-                }
-                kept.armed = None;
-                kept.passing = true;
-            }
-            let home = usize::try_from(generation).unwrap_or_default();
-            let pass: super::scheduler::Ready = Arc::new(ClockPass { kernel, generation });
-            if let Err(pass) = super::scheduler::Schedulers::shared().enqueue(pass, home) {
-                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "no scheduler thread runs: the clock's pass is dropped");
-                pass.abandoned();
-            }
-        });
+        super::scheduler::clock::Clock::shared().after(std::time::Duration::from_millis(wait), super::scheduler::clock::Timer::Pass { kernel, generation });
     }
 
     /// One pass of the kept clock, as a scheduler's turn: the ticks due go to the guest's host or to the program's mailbox.
@@ -375,7 +412,7 @@ impl RuntimeKernel {
     /// [`Self::due_ticks_at`] without the quiet sessions' expiry: a browser's frame, whose one session its page ends.
     pub(crate) fn ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
         let (mut due, deadlines) = self.due_selection(now_ms, || self.clock_now(), calendar, None);
-        due.extend(deadlines);
+        due.extend(deadlines.into_iter().map(|(trait_name, tick)| (trait_name, tick.spelled())));
         due
     }
 
@@ -437,6 +474,7 @@ impl RuntimeKernel {
         if !paused {
             let now = self.clock_now();
             for ((trait_name, tick), at) in self.records.next_deadlines() {
+                let tick = tick.spelled();
                 if at <= now && self.tick_runs(&trait_name, &tick) && !self.due_tick_held(&trait_name, &tick) {
                     sources.push(format!("deadline {trait_name}.{tick} due at {at} (now {now})"));
                 }
@@ -484,7 +522,7 @@ impl RuntimeKernel {
 impl RuntimeKernel {
     /// Whether `tick` names an armed event and no declared tick.
     pub fn is_armed_tick(&self, tick: &str) -> bool {
-        matches!(deadline_key(tick), DeadlineKey::Armed(_))
+        matches!(DeadlineKey::parse(tick), DeadlineKey::Armed(_))
     }
 
     /// Arm `event` for `trait_name` at the epoch instant `at` under `key`, held by the process of `session` (`None`: the
@@ -493,7 +531,7 @@ impl RuntimeKernel {
     pub(crate) fn arm_event(&self, session: Option<&str>, key: &str, trait_name: &str, event: &str, at: f64) -> Result<bool, String> {
         let table = table_key(session).ok_or_else(|| "the session id is reserved".to_string())?;
         let replaced = self.cancel_event(key);
-        self.records.rearm_deadline(&table, trait_name, &format!("{ARMED_PREFIX}{key}"), (ARMED_ROW.to_string(), format!("{ARMED_ROW}:{event}")), Some(at));
+        self.records.rearm_deadline(&table, trait_name, DeadlineKey::Armed(key.into()), DeadlineRow::Event(event.to_string()), Some(at));
         self.wake_moved();
         Ok(replaced)
     }
@@ -502,11 +540,11 @@ impl RuntimeKernel {
     pub(crate) fn cancel_event(&self, key: &str) -> bool {
         let mut cancelled = false;
         for (process, (trait_name, name), row, _) in self.records.armed_table() {
-            if deadline_key(&name) != DeadlineKey::Armed(key) {
+            if !matches!(&name, DeadlineKey::Armed(held) if held.as_str() == key) {
                 continue;
             }
             if let Some(session) = process.session() {
-                self.records.rearm_deadline(&session, trait_name.as_str(), name.as_str(), row, None);
+                self.records.rearm_deadline(&session, trait_name.as_str(), name, row, None);
                 cancelled = true;
             }
         }
@@ -526,17 +564,25 @@ impl RuntimeKernel {
     /// it: an event fires once, and its key is free to arm again at the same instant.
     pub(super) fn take_due_events(&self, trait_name: &str, tick: &str, now: f64) -> TakenEvents {
         let (mut events, mut failed) = (Vec::new(), Vec::new());
-        let DeadlineKey::Armed(key) = deadline_key(tick) else {
+        let held = DeadlineKey::parse(tick);
+        if !matches!(held, DeadlineKey::Armed(_)) {
             failed.push(format!("clock/table: {tick} of {trait_name} is no armed event's tick"));
             return (events, failed);
-        };
-        for (session, state_entity, entity_id) in self.take_due_rows(trait_name, tick, now) {
+        }
+        let mut taken: Vec<(Option<Arc<str>>, DeadlineRow)> = self
+            .records
+            .take_due_deadlines(trait_name, held.clone(), now)
+            .into_iter()
+            .map(|(session, row)| (session.viewer_arc().cloned(), row))
+            .collect();
+        taken.sort();
+        for (session, row) in taken {
             if let Some(table) = table_key(session.as_deref()) {
-                self.records.rearm_deadline(&table, trait_name, tick, (state_entity, entity_id.clone()), None);
+                self.records.rearm_deadline(&table, trait_name, held.clone(), row.clone(), None);
             }
-            match armed_event(key, &entity_id) {
-                Ok(event) => events.push((session, event.to_string())),
-                Err(message) => failed.push(message),
+            match row {
+                DeadlineRow::Event(event) => events.push((session, event)),
+                row => failed.push(misplaced_row(&held, &row)),
             }
         }
         (events, failed)
@@ -562,15 +608,17 @@ impl RuntimeKernel {
             rows.push(ClockRow { key: format!("{trait_name}.{tick}"), at: now + in_ms as f64, trait_name, kind, fires: tick, rows: covered, session: None });
         }
         if !self.tick_paused() {
-            for (process, (trait_name, tick), (state_entity, entity_id), at) in self.records.armed_table() {
+            for (process, (trait_name, tick), row, at) in self.records.armed_table() {
                 let session = process.viewer_arc().map(|viewer| viewer.to_string());
-                let (key, kind, fires, covered) = match deadline_key(&tick) {
-                    DeadlineKey::Armed(key) => {
-                        let event = armed_event(key, &entity_id)?;
-                        (key.to_string(), ClockKind::Deadline, event.to_string(), Vec::new())
+                let (key, kind, fires, covered) = match (&tick, row) {
+                    (DeadlineKey::Armed(key), DeadlineRow::Event(event)) => (key.to_string(), ClockKind::Deadline, event, Vec::new()),
+                    (DeadlineKey::Declared(name), DeadlineRow::Instance(state_entity, entity_id)) => {
+                        if !self.tick_runs(trait_name.as_str(), name.as_str()) || self.due_tick_held(trait_name.as_str(), name.as_str()) {
+                            continue;
+                        }
+                        (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), name.as_str()), ClockKind::Tick, name.to_string(), vec![entity_id])
                     }
-                    DeadlineKey::Declared if self.tick_runs(trait_name.as_str(), tick.as_str()) && !self.due_tick_held(trait_name.as_str(), tick.as_str()) => (format!("{}.{}:{state_entity}:{entity_id}", trait_name.as_str(), tick.as_str()), ClockKind::Tick, tick.to_string(), vec![entity_id]),
-                    DeadlineKey::Declared => continue,
+                    (tick, row) => return Err(misplaced_row(tick, &row)),
                 };
                 rows.push(ClockRow { key, at, trait_name: trait_name.to_string(), kind, fires, rows: covered, session });
             }
@@ -599,7 +647,10 @@ impl RuntimeKernel {
             .records
             .take_due_deadlines(trait_name, tick_name, now)
             .into_iter()
-            .map(|(session, (state_entity, entity_id))| (session.viewer_arc().cloned(), state_entity, entity_id))
+            .filter_map(|(session, row)| match row {
+                DeadlineRow::Instance(state_entity, entity_id) => Some((session.viewer_arc().cloned(), state_entity, entity_id)),
+                DeadlineRow::Event(_) => None,
+            })
             .collect();
         taken.sort();
         taken
@@ -611,7 +662,7 @@ impl RuntimeKernel {
         if !self.records.any_armed() {
             return DueTicks::new();
         }
-        self.records.due_deadline_ticks(self.clock_now()).into_iter().collect()
+        self.records.due_deadline_ticks(self.clock_now()).into_iter().map(|(trait_name, tick)| (trait_name, tick.spelled())).collect()
     }
 
     /// The one decision of which ticks are due at monotonic `now_ms` and, for deadline rows, at epoch `deadline_now`: the
@@ -627,7 +678,7 @@ impl RuntimeKernel {
         if ended {
             interval.clear();
         }
-        let runs = |(trait_name, tick): &super::dispatch_scope::TickKey| self.tick_runs(trait_name, tick);
+        let runs = |(trait_name, tick): &super::dispatch_scope::TickKey| self.tick_runs(trait_name, &tick.spelled());
         deadlines.retain(&runs);
         (interval, deadlines)
     }
@@ -635,14 +686,14 @@ impl RuntimeKernel {
     /// The ticks [`Self::due_selection`] picks, each to be taken with [`Self::take_due_tick`] as it runs.
     pub(super) fn due_tick_names(&self, now_ms: u64, deadline_now: f64, calendar: impl FnMut() -> crate::tick_clock::Calendar, viewer: Option<&str>) -> impl Iterator<Item = DueName> {
         let (interval, deadlines) = self.due_selection(now_ms, || deadline_now, calendar, viewer);
-        let interval = interval.into_iter().map(|(trait_name, tick)| DueName { interval: true, trait_name, tick });
+        let interval = interval.into_iter().map(|(trait_name, tick)| DueName { interval: true, trait_name, tick: DeadlineKey::Declared(tick) });
         interval.chain(deadlines.into_iter().map(|(trait_name, tick)| DueName { interval: false, trait_name, tick }))
     }
 
     /// Take one tick [`Self::due_tick_names`] named, at the moment it runs: an interval tick's rows as its run lists them, an
     /// armed tick's events and a deadline tick's due rows off the table, by the session that armed them (EXEC-TICK-9).
     pub(super) fn take_due_tick(&self, due: &DueName, deadline_now: f64) -> Vec<DueTick> {
-        let (trait_name, tick) = (due.trait_name.to_string(), due.tick.to_string());
+        let (trait_name, tick) = (due.trait_name.to_string(), due.tick.spelled().to_string());
         if due.interval {
             let listed = match self.entity_source.list(&self.tick_entity_type(&trait_name)) {
                 Ok(listed) => listed,
@@ -661,7 +712,7 @@ impl RuntimeKernel {
             };
             return vec![DueTick::Interval { trait_name, tick, rows }];
         }
-        if self.is_armed_tick(&tick) {
+        if matches!(due.tick, DeadlineKey::Armed(_)) {
             let (events, failed) = self.take_due_events(&trait_name, &tick, deadline_now);
             let mut taken: Vec<DueTick> = failed.into_iter().map(|message| DueTick::Failed { trait_name: trait_name.clone(), tick: tick.clone(), message }).collect();
             // An armed event an earlier tick of the pass cancelled leaves nothing to take, and nothing runs.
@@ -695,7 +746,10 @@ impl RuntimeKernel {
         self.records
             .next_deadlines()
             .into_iter()
-            .filter(|((trait_name, tick), _)| self.tick_runs(trait_name, tick) && !self.due_tick_held(trait_name, tick))
+            .filter(|((trait_name, tick), _)| {
+                let tick = tick.spelled();
+                self.tick_runs(trait_name, &tick) && !self.due_tick_held(trait_name, &tick)
+            })
             .map(|(_, at)| at)
             .reduce(f64::min)
     }
@@ -737,7 +791,7 @@ impl crate::kernel::Turn<'_> {
             let Some(key) = table_key(session.as_deref()) else { continue };
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
                 let due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
-                self.kernel().records.rearm_deadline(&key, &def.name, &tick.name, (state_entity.clone(), entity_id.clone()), due);
+                self.kernel().records.rearm_deadline(&key, &def.name, tick.name.as_str(), (state_entity.clone(), entity_id.clone()), due);
             }
             // A program-session row armed by a step that worked for a viewer fires working for that viewer (EXEC-FIELD-3).
             if session.is_none() {
@@ -1002,11 +1056,36 @@ mod clock_tests {
         assert!(due.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "a stopped clock fires nothing");
     }
 
+    /// An instance row under an armed key: the one row that delivers no event.
+    fn garbled() -> (String, String) {
+        ("garbled".to_string(), "garbled".to_string())
+    }
+
+    #[test]
+    fn a_declared_tick_named_armed_is_not_read_as_an_armed_event() {
+        let kernel = registered(serde_json::json!([]));
+        let table = table_key(None).unwrap();
+        let row = ("Pulse".to_string(), "r1".to_string());
+        kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::Declared("$armed:k".into()), row, Some(1.0));
+        assert!(!kernel.cancel_event("k"), "a declared tick was cancelled as the event armed under k");
+        let rows = kernel.clock_rows().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].kind, rows[0].fires.as_str()), (ClockKind::Tick, "$armed:k"));
+    }
+
+    #[test]
+    fn control_a_deadline_key_reads_back_from_its_text() {
+        for (key, text) in [(DeadlineKey::Armed("k:1".into()), "$armed:k:1"), (DeadlineKey::Declared("beat".into()), "beat")] {
+            assert_eq!(key.spelled().as_str(), text);
+            assert_eq!(DeadlineKey::parse(text), key);
+        }
+    }
+
     #[test]
     fn an_armed_row_naming_no_event_fails_the_clock_table() {
         let kernel = registered(serde_json::json!([]));
         let table = table_key(None).unwrap();
-        kernel.records.rearm_deadline(&table, "Pulse", &format!("{ARMED_PREFIX}k"), (ARMED_ROW.to_string(), "garbled".to_string()), Some(1.0));
+        kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::Armed("k".into()), garbled(), Some(1.0));
         let error = kernel.clock_rows().expect_err("a row with no event is not listed as an event named nothing");
         assert!(error.contains("garbled"), "{error}");
     }
@@ -1031,7 +1110,7 @@ mod clock_tests {
         let kernel = registered(serde_json::json!([]));
         let table = table_key(None).unwrap();
         let tick = format!("{ARMED_PREFIX}k");
-        kernel.records.rearm_deadline(&table, "Pulse", &tick, (ARMED_ROW.to_string(), "garbled".to_string()), Some(1.0));
+        kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::parse(&tick), garbled(), Some(1.0));
         let (events, failed) = kernel.take_due_events("Pulse", &tick, 2.0);
         assert!(events.is_empty());
         assert!(failed.len() == 1 && failed[0].contains("garbled"), "{failed:?}");
@@ -1061,7 +1140,7 @@ mod clock_tests {
     fn a_bad_armed_row_does_not_lose_the_ticks_due_beside_it() {
         let kernel = registered(serde_json::json!([]));
         let table = table_key(None).unwrap();
-        kernel.records.rearm_deadline(&table, "Pulse", &format!("{ARMED_PREFIX}a"), (ARMED_ROW.to_string(), "garbled".to_string()), Some(1.0));
+        kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::Armed("a".into()), garbled(), Some(1.0));
         kernel.arm_event(None, "b", "Pulse", "DONE", 1.0).unwrap();
         let taken = described(kernel.take_due_ticks(1000, 1000, None));
         assert_eq!(taken.len(), 2, "{taken:?}");
@@ -1081,7 +1160,7 @@ mod clock_tests {
     fn a_clock_take_past_a_bad_row_answers_only_its_ticks_and_counts_the_failure() {
         let kernel = registered(serde_json::json!([]));
         let table = table_key(None).unwrap();
-        kernel.records.rearm_deadline(&table, "Pulse", &format!("{ARMED_PREFIX}a"), (ARMED_ROW.to_string(), "garbled".to_string()), Some(1.0));
+        kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::Armed("a".into()), garbled(), Some(1.0));
         kernel.arm_event(None, "b", "Pulse", "DONE", 1.0).unwrap();
         let before = kernel.failed_instants();
         let take = crate::kernel::owners::ClockCommand::Take { now: 1000.0, session: None };
@@ -1096,7 +1175,7 @@ mod clock_tests {
         let kernel = registered(serde_json::json!([]));
         let table = table_key(None).unwrap();
         let tick = format!("{ARMED_PREFIX}k");
-        kernel.records.rearm_deadline(&table, "Pulse", &tick, (ARMED_ROW.to_string(), "garbled".to_string()), Some(1.0));
+        kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::parse(&tick), garbled(), Some(1.0));
         let before = kernel.failed_instants();
         assert!(kernel.program_turn().start_dispatch_tick("Pulse", None, &tick).is_err());
         assert_eq!(kernel.failed_instants() - before, 1);
@@ -1110,7 +1189,7 @@ mod clock_tests {
     }
 
     fn named(kernel: &RuntimeKernel, viewer: Option<&str>) -> DueTicks {
-        kernel.due_tick_names(1000, kernel.clock_now(), noon, viewer).map(|due| (due.trait_name, due.tick)).collect()
+        kernel.due_tick_names(1000, kernel.clock_now(), noon, viewer).map(|due| (due.trait_name, due.tick.spelled())).collect()
     }
 
     // EXEC-TICK-6: both entries answer one selection, paused or not, and after a session ended.

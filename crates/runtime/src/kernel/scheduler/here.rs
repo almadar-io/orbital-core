@@ -308,12 +308,7 @@ impl HereQueue {
     fn arm_stall(queue: std::sync::Weak<HereQueue>) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         let expired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let passed = std::sync::Arc::clone(&expired);
-        super::clock::Clock::shared().after(FOLLOW_BOUND, move || {
-            passed.store(true, std::sync::atomic::Ordering::Release);
-            if let Some(queue) = queue.upgrade() {
-                queue.wake();
-            }
-        });
+        super::clock::Clock::shared().after(FOLLOW_BOUND, super::clock::Timer::Stall { expired: passed, queue });
         expired
     }
 }

@@ -361,7 +361,7 @@ fn finder(resolver_init: bool) -> EmbeddedKernel {
 
 /// The page mounts every trait and seeds those with a lifecycle arm, as a route's mount does (EXEC-ENDPOINT-3).
 fn host_answered_resolve(k: &EmbeddedKernel, seeded: &[&str]) -> String {
-    k.mount(["Find", "Match", "Resolver"].iter().map(|t| t.to_string()).collect());
+    k.mount(["Find", "Match", "Resolver"].iter().map(|t| t.to_string()).collect()).unwrap();
     let seeds: Vec<orbital_core_runtime::effects::MountSeed> = seeded
         .iter()
         .map(|t| orbital_core_runtime::effects::MountSeed { r#trait: t.to_string(), event: orbital_core_runtime::effects::LifecycleEvent::Init })
@@ -439,7 +439,7 @@ fn init_seed(t: &str) -> orbital_core_runtime::effects::MountSeed {
 
 fn figures_after(first: &[&str], then: &[&str]) -> String {
     let k = figures();
-    k.mount(["Figures", "Fetcher"].iter().map(|t| t.to_string()).collect());
+    k.mount(["Figures", "Fetcher"].iter().map(|t| t.to_string()).collect()).unwrap();
     let run = |names: &[&str]| {
         let seeds: Vec<_> = names.iter().map(|t| init_seed(t)).collect();
         k.dispatch_mount(&seeds, None, Value::Null).unwrap();

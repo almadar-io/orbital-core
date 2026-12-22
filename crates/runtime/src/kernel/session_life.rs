@@ -84,6 +84,9 @@ pub(super) struct SessionLives {
     /// When each ended session was marked, in milliseconds; a mark older than the host's declared expiry is pruned.
     ended_at: Mutex<HashMap<String, i64>>,
     ended_expiry_ms: RwLock<Option<i64>>,
+    /// The scratch sessions whose guard dropped, and when: the kind is recorded at the drop, never read from the id.
+    /// Kept as long as an ended mark.
+    dropped_scratch: Mutex<HashMap<String, i64>>,
     /// The locale each session's last request entered, the one work that session starts with no request in hand (a tick, a
     /// completion, a repaint) reads when no `locale/set` bound one (G-CROSS-992).
     request_locales: Mutex<HashMap<String, Arc<str>>>,
@@ -140,7 +143,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process `owner` that opened it.
@@ -264,6 +267,18 @@ impl SessionLives {
     /// freed again keeps every trait it held in its mark.
     pub(super) fn free(&self, session: &str) {
         self.end(session, true);
+    }
+
+    /// The guard of the scratch session `session` dropped: recorded first, so a message checked from here on is
+    /// dropped, then ended with no ended mark (a scratch id is never reused, so no mount revives it).
+    pub(super) fn end_scratch(&self, session: &str) {
+        self.dropped_scratch.lock().insert(session.to_string(), orbital_core_base::time_util::now_millis());
+        self.end(session, false);
+    }
+
+    /// Whether `session` is a scratch session whose guard dropped.
+    pub(super) fn scratch_dropped(&self, session: &str) -> bool {
+        self.dropped_scratch.lock().contains_key(session)
     }
 
     /// End `session`, every path alike (EXEC-DIST-9): the guests it opened, its view record, its instances, frames and
@@ -448,6 +463,7 @@ impl SessionLives {
             return;
         };
         let now = orbital_core_base::time_util::now_millis();
+        self.dropped_scratch.lock().retain(|_, at| now.saturating_sub(*at) < expiry);
         let _lives = self.lives.lock();
         let mut stamps = self.ended_at.lock();
         let expired: Vec<String> = stamps.iter().filter(|(_, at)| now.saturating_sub(**at) >= expiry).map(|(session, _)| session.clone()).collect();

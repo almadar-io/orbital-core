@@ -308,11 +308,19 @@
         "transitioned": false,
         "states": {},
         "emittedEvents": [],
+        "rejections": [
+          {
+            "code": "guard-rejected",
+            "trait": "Chat",
+            "from": "idle",
+            "event": "CLEAR"
+          }
+        ],
         "guardFailed": "Chat.CLEAR"
       },
       "outcome": {
         "ok": false,
-        "error": "guard failed: Chat.CLEAR"
+        "error": "guard-rejected"
       }
     },
     {

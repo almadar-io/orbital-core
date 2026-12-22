@@ -31,17 +31,17 @@ impl EmbedIndex {
     /// chain innermost-first with a visited guard bounded by the map size.
     pub fn build<T: std::borrow::Borrow<TraitDefinition>>(
         trait_definitions: &HashMap<String, T>,
-    ) -> Self {
+    ) -> Result<Self, orbital_core_base::serde_walk::WalkError> {
         Self::build_with(trait_definitions, |def| {
-            std::borrow::Cow::Owned(crate::callsite_capture::embedded_trait_refs(def))
+            crate::callsite_capture::embedded_trait_refs(def).map(std::borrow::Cow::Owned)
         })
     }
 
     /// [`Self::build`] reading each trait's embedded refs from `refs` (registration keeps them), not its body again.
-    pub fn build_with<'a, T: std::borrow::Borrow<TraitDefinition>>(
+    pub fn build_with<'a, T: std::borrow::Borrow<TraitDefinition>, E>(
         trait_definitions: &HashMap<String, T>,
-        refs: impl Fn(&TraitDefinition) -> std::borrow::Cow<'a, [String]>,
-    ) -> Self {
+        refs: impl Fn(&TraitDefinition) -> Result<std::borrow::Cow<'a, [String]>, E>,
+    ) -> Result<Self, E> {
         let mut id_to_name: HashMap<&str, &str> = HashMap::new();
         for def in trait_definitions.values().map(std::borrow::Borrow::borrow) {
             if let Some(id) = &def.id {
@@ -79,7 +79,7 @@ impl EmbedIndex {
         for host_name in sorted_hosts {
             let Some(host) = trait_definitions.get(host_name) else { continue };
             let mut children: Vec<&String> = Vec::new();
-            let named = refs(host.borrow());
+            let named = refs(host.borrow())?;
             children.extend(named.iter());
             children.sort_unstable();
             for child in children.into_iter().filter(|child| trait_definitions.contains_key(*child)) {
@@ -103,7 +103,7 @@ impl EmbedIndex {
             host_chain.insert(trait_name.clone(), chain);
         }
 
-        Self { host_chain }
+        Ok(Self { host_chain })
     }
 
     /// Innermost-first ancestor chain for `trait_name` (its direct host

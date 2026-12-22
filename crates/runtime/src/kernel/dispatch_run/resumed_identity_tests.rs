@@ -28,9 +28,13 @@ fn hold_keyed(name: &str, key: &str, success: &str) -> serde_json::Value {
 
 /// A run that blocks (a park nobody wakes) fails here and never hangs the test.
 fn bounded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    bounded_named("the run", run)
+}
+
+fn bounded_named<T: Send + 'static>(what: &str, run: impl FnOnce() -> T + Send + 'static) -> T {
     let (done, result) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(run()));
-    result.recv_timeout(SETTLE * 3).expect("the run did not end")
+    result.recv_timeout(SETTLE * 3).unwrap_or_else(|error| panic!("{what} did not end: {error}"))
 }
 
 /// `deferred_store`: the store driver answers a write from a reply that arrives later, as a socket driver does.
@@ -136,13 +140,17 @@ fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, 
 }
 
 fn drive_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str) -> Seen {
+    drive_schema(program(deferred_store, framed), deferred_store, framed, viewer, signed_in, ask_key)
+}
+
+fn drive_schema(schema: orbital_core_base::schema::types::OrbitalSchema, deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str) -> Seen {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()
     };
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
-    kernel.register_schema(program(deferred_store, framed)).expect("registered");
+    kernel.register_schema(schema).expect("registered");
     let handles = Arc::new(crate::os_host::OsHandles::default());
     let native = Arc::new(
         crate::native_host::NativeHost::new(
@@ -202,6 +210,35 @@ fn drive_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool
     };
     std::mem::forget(handles);
     Seen { owner, completions, desk }
+}
+
+/// The deferred store driver holding on the plain keyed form, which the kernel runs itself.
+fn own_hold_program(framed: bool) -> orbital_core_base::schema::types::OrbitalSchema {
+    let mut schema = value_to_json(&orbital_core_base::value_serialize::to_value(&program(true, framed)).expect("serializes"));
+    let hold = json!(["program/dispatch", "Rows.RowsDriver.HOLD", {}, { "key": "@payload.key", "emit": { "success": "DRV_GOT", "failure": "NOPE" } }]);
+    let orbitals = schema["orbitals"].as_array_mut().expect("orbitals");
+    let rows = orbitals.iter_mut().find(|orbital| orbital["name"] == "Rows").expect("Rows");
+    rows["traits"][0]["stateMachine"]["transitions"][0]["effects"][1] = hold;
+    from_json_value(&schema).expect("the schema parses")
+}
+
+/// EXEC-CONC-14: a driver's own dispatch while a frame's cascade waits on it ends, answered or refused; it never hangs.
+#[test]
+fn a_store_driver_dispatching_to_itself_under_a_framed_write_ends() {
+    let seen = bounded_named("the framed write waiting on a store driver that dispatches to itself", || {
+        drive_schema(own_hold_program(true), true, true, "tab-a", true, "k1")
+    });
+    assert!(seen.completions.iter().all(Result::is_ok), "a dispatch failed: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("u1"), "completions: {:?}", seen.completions);
+}
+
+#[test]
+fn control_a_store_driver_dispatching_to_itself_under_the_viewers_own_completion_ends() {
+    let seen = bounded_named("the viewer's completion waiting on a store driver that dispatches to itself", || {
+        drive_schema(own_hold_program(false), true, false, "tab-a", true, "k1")
+    });
+    assert!(seen.completions.iter().all(Result::is_ok), "a dispatch failed: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("u1"), "completions: {:?}", seen.completions);
 }
 
 #[test]
