@@ -36,7 +36,8 @@ impl From<SessionEnded> for RequestFailure {
 }
 
 /// What the host knows of a request that the request does not say.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RequestCaller {
     /// The request came from a browser: one naming no client runs in a scratch session of its own.
     pub wire: bool,

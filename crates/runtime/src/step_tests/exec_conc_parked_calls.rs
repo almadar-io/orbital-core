@@ -4,7 +4,7 @@
 //! before. Order is decided by the host's answers and a controlled schedule; a bounded wait only says that something
 //! which must end did end.
 use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
-use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::json_value::{from_json_str, from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -2400,7 +2400,7 @@ mod own_legs {
         let client = ClientKernel::new(program, None).unwrap();
         client.dispatch("Ui", None, "BUMP", Value::Null).unwrap();
         let last = serde_json::to_value(&client.snapshot_trait("K", None).entity).unwrap()["last"].clone();
-        let kept: serde_json::Value = serde_json::from_str(last.as_str().expect("K kept the list's answer")).unwrap();
+        let kept: serde_json::Value = from_json_str(last.as_str().expect("K kept the list's answer")).unwrap();
         assert!(kept["failed"].is_null(), "{kept}");
         let stepped: Vec<_> = kept["answers"].as_array().unwrap_or_else(|| panic!("{kept}")).iter().map(|answer| answer["step"]["to"].clone()).collect();
         assert_eq!(stepped, vec![json!("bumped"), json!("idle")], "{kept}");

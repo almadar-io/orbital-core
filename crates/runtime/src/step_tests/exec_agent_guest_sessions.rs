@@ -6266,7 +6266,7 @@ fn control_a_route_open_with_no_postponed_delivery_answers() {
     let mut guest = mount_postponing_guest();
     // Seer's mount answer emits nothing, so no delivery waits for Shelf.
     let quiet = serde_json::to_string(&guest).unwrap_or_default().replace(r#",["emit","NOTED",{"page":"@payload.page"}]"#, "");
-    guest = serde_json::from_str(&quiet).unwrap_or(guest);
+    guest = from_json_str(&quiet).unwrap_or(guest);
     assert!(!quiet.contains(r#"["emit","NOTED""#), "the control's Seer emits nothing");
     let (_, after) = open_shop(guest, json!({ "route": "/home" }));
     assert!(after.get("refused").is_none_or(serde_json::Value::is_null), "{after}");
@@ -6291,7 +6291,7 @@ fn a_postponed_mount_delivery_is_replayed_after_the_page_inits_so_its_row_moves(
 #[test]
 fn control_a_route_open_with_no_postponed_delivery_leaves_the_row_unmoved() {
     let quiet = serde_json::to_string(&mount_postponing_guest()).unwrap_or_default().replace(r#",["emit","NOTED",{"page":"@payload.page"}]"#, "");
-    let guest: serde_json::Value = serde_json::from_str(&quiet).expect("the quiet guest parses");
+    let guest: serde_json::Value = from_json_str(&quiet).expect("the quiet guest parses");
     let (kernel, _) = open_shop(guest, json!({ "route": "/home" }));
     let read = shop_event(&kernel, "STEP", json!({ "address": "Shelf.REPORT" }));
     assert!(painted(&read["got"]).contains(&"seen:0".to_string()), "no delivery, no increment: {read}");
