@@ -9,7 +9,7 @@ use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::row_set::RowPredicate;
 use orbital_core_base::ir::types::field_shape;
 use orbital_core_base::schema::types::{
-    EntityDefinition, EntityRef, FieldDefinition, OrbitalSchema, Persistence, FRAMEWORK_STAMPED_FIELDS,
+    EntityDefinition, EntityRef, FieldDefinition, FieldType, OrbitalSchema, Persistence, FRAMEWORK_STAMPED_FIELDS,
 };
 use orbital_core_base::type_compat::{field_declarations_disagree, sub};
 
@@ -53,8 +53,8 @@ impl StrictOperator for RowFitsOp {
         }
         let Some(stored) = program_entities(args[0], "stored")? else { return Ok(Value::Null) };
         let Some(declared) = program_entities(args[1], "declared")? else { return Ok(Value::Null) };
-        let misfits = store_misfits(&stored, &declared);
-        let changed = changed_fields(&stored, &declared);
+        let misfits = store_misfits(&stored, &declared)?;
+        let changed = changed_fields(&stored, &declared)?;
         let answer = serde_json::json!({ "fits": misfits.is_empty(), "misfits": misfits, "changed": changed });
         from_json_value::<Value>(&answer).map_err(|e| EvalError::InvalidArgument(format!("row/fits: {e}")).into())
     }
@@ -88,8 +88,10 @@ fn field_named<'a>(entity: &'a EntityDefinition, name: &str) -> Option<&'a Field
     entity.fields.iter().find(|field| field.name.as_deref() == Some(name))
 }
 
-fn field_shape_text(field: &FieldDefinition) -> String {
-    serde_json::to_value(field).map(|json| json.to_string()).unwrap_or_default()
+fn field_shape_text(field: &FieldDefinition) -> Result<String, OrbitalError> {
+    serde_json::to_value(field)
+        .map(|json| json.to_string())
+        .map_err(|e| EvalError::InvalidArgument(format!("row/fits: {e}")).into())
 }
 
 fn may_not_fit(was: &FieldDefinition, now: &FieldDefinition) -> bool {
@@ -99,12 +101,14 @@ fn may_not_fit(was: &FieldDefinition, now: &FieldDefinition) -> bool {
     }
 }
 
-fn type_and_values(field: &FieldDefinition) -> serde_json::Value {
-    let json = serde_json::to_value(field).unwrap_or_default();
-    serde_json::json!([json.get("type"), json.get("values")])
+fn type_and_values(field: &FieldDefinition) -> (&FieldType, &Option<Vec<String>>) {
+    (&field.field_type, &field.values)
 }
 
-fn changed_fields(stored: &[EntityDefinition], declared: &[EntityDefinition]) -> Vec<serde_json::Value> {
+fn changed_fields(
+    stored: &[EntityDefinition],
+    declared: &[EntityDefinition],
+) -> Result<Vec<serde_json::Value>, OrbitalError> {
     let persistent = |entity: &EntityDefinition| entity.persistence == Some(Persistence::Persistent);
     let mut changed = Vec::new();
     for next in declared.iter().filter(|entity| persistent(entity)) {
@@ -118,30 +122,38 @@ fn changed_fields(stored: &[EntityDefinition], declared: &[EntityDefinition]) ->
                 changed.push(serde_json::json!({
                     "entity": next.name,
                     "field": name,
-                    "from": field_shape_text(was),
-                    "to": field_shape_text(now),
+                    "from": field_shape_text(was)?,
+                    "to": field_shape_text(now)?,
                 }));
             }
         }
     }
-    changed
+    Ok(changed)
 }
 
-fn store_misfits(stored: &[EntityDefinition], declared: &[EntityDefinition]) -> Vec<serde_json::Value> {
+fn store_misfits(
+    stored: &[EntityDefinition],
+    declared: &[EntityDefinition],
+) -> Result<Vec<serde_json::Value>, OrbitalError> {
     let persistent = |entity: &EntityDefinition| entity.persistence == Some(Persistence::Persistent);
     let mut misfits = Vec::new();
     for next in declared.iter().filter(|entity| persistent(entity)) {
         let Some(old) = stored.iter().find(|entity| entity.name == next.name && persistent(entity)) else {
             continue;
         };
-        let mut misfit = |field: &str, reason: &str, was: Option<&FieldDefinition>, now: Option<&FieldDefinition>| {
+        let mut misfit = |field: &str,
+                          reason: &str,
+                          was: Option<&FieldDefinition>,
+                          now: Option<&FieldDefinition>|
+         -> Result<(), OrbitalError> {
             misfits.push(serde_json::json!({
                 "entity": next.name,
                 "field": field,
                 "reason": reason,
-                "stored": was.map(field_shape_text),
-                "declared": now.map(field_shape_text),
+                "stored": was.map(field_shape_text).transpose()?,
+                "declared": now.map(field_shape_text).transpose()?,
             }));
+            Ok(())
         };
         for was in old.fields.iter() {
             let Some(name) = was.name.as_deref() else { continue };
@@ -149,21 +161,21 @@ fn store_misfits(stored: &[EntityDefinition], declared: &[EntityDefinition]) -> 
                 None => {
                     let stamped = FRAMEWORK_STAMPED_FIELDS.contains(&name) || was.intrinsic == Some(true);
                     if was.required == Some(true) && !stamped {
-                        misfit(name, "removed", Some(was), None);
+                        misfit(name, "removed", Some(was), None)?;
                     }
                 }
                 Some(now) => {
                     if may_not_fit(was, now) {
-                        misfit(name, "retyped", Some(was), Some(now));
+                        misfit(name, "retyped", Some(was), Some(now))?;
                     }
                 }
             }
         }
         for name in next.required_create_field_names() {
             if field_named(old, &name).is_none() {
-                misfit(&name, "added", None, field_named(next, &name));
+                misfit(&name, "added", None, field_named(next, &name))?;
             }
         }
     }
-    misfits
+    Ok(misfits)
 }

@@ -184,12 +184,7 @@ pub fn overlay_only_traits(
                 continue;
             };
             let sm = &td.state_machine;
-            let Some(initial) = sm
-                .states
-                .iter()
-                .find(|s| s.is_initial.unwrap_or(false))
-                .or_else(|| sm.states.first())
-            else {
+            let Some(initial) = sm.states.iter().find(|s| s.is_initial.unwrap_or(false)) else {
                 continue;
             };
 
@@ -267,6 +262,40 @@ mod tests {
             vec!["OPEN"],
             "only the real-content OPEN transition should be enumerated, got {events:?}"
         );
+    }
+
+    fn modal_only_schema(closed: serde_json::Value) -> OrbitalSchema {
+        from_json_value(&(serde_json::json!({
+            "name": "App",
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Modal",
+                    "linkedEntity": "Item",
+                    "stateMachine": {
+                        "states": [closed, { "name": "open" }],
+                        "transitions": [
+                            { "from": "closed", "to": "open", "event": "OPEN",
+                              "effects": [["render-ui", "modal", { "type": "form" }]] }
+                        ]
+                    }
+                }]
+            }]
+        })))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_machine_with_no_initial_state_is_not_read_as_overlay_only() {
+        let schema = modal_only_schema(serde_json::json!({ "name": "closed" }));
+        assert!(overlay_only_traits(&schema).expect("table").is_empty());
+    }
+
+    #[test]
+    fn control_a_machine_with_a_marked_initial_state_is_overlay_only() {
+        let schema = modal_only_schema(serde_json::json!({ "name": "closed", "isInitial": true }));
+        assert!(overlay_only_traits(&schema).expect("table").contains("Modal"));
     }
 
     #[test]

@@ -13,7 +13,6 @@
 //! variable no argument bound. It is never a type: handed to a type variable it is an error
 //! (`ORB_X_OPERATOR_ARG_UNDETERMINED`), because a variable never stands for an unknown.
 
-use orbital_core_base::json_value::{from_json_value};
 use std::cell::RefCell;
 
 use orbital_core_base::ir::{
@@ -272,14 +271,20 @@ impl<'c> Inferer<'c> {
                         return;
                     }
                     if is_value_operator(head) {
-                        let lowered = serde_json::to_value(value)
-                            .and_then(|v| from_json_value::<orbital_core_base::schema::SExpression>(&v))
-                            .ok()
-                            .and_then(|sexpr| crate::lower::lower_sexpr(&sexpr).ok());
-                        if let Some(call) = lowered {
-                            self.infer(&call);
-                            return;
+                        let sexpr = orbital_core_base::schema::SExpression::from(value);
+                        match crate::lower::lower_sexpr(&sexpr) {
+                            Ok(call) => {
+                                self.infer(&call);
+                            }
+                            Err(refused) => self.diagnostics.borrow_mut().push(Diagnostic {
+                                function: head.clone(),
+                                index: 0,
+                                mismatch: Mismatch::Undetermined { reason: refused.to_string() },
+                                expression: sexpr.to_string(),
+                                argument: sexpr.to_string(),
+                            }),
                         }
+                        return;
                     }
                 }
                 items.iter().for_each(|item| self.check_pattern_value(item));
@@ -3972,6 +3977,31 @@ mod tests {
                 },
             ],
         )
+    }
+
+    fn render_ui_prop(prop: orbital_core_base::ir::OirValue) -> OirExpr {
+        let mut pattern = orbital_core_base::ir::OirPattern::new("typography");
+        pattern.config.insert("content".to_string(), prop);
+        OirExpr::Effect {
+            effect: orbital_core_base::value::Shared::new(orbital_core_base::ir::OirEffect::RenderUi { slot: "main".to_string(), pattern }),
+        }
+    }
+
+    #[test]
+    fn a_pattern_call_that_cannot_lower_is_reported() {
+        use orbital_core_base::ir::OirValue;
+        let prop = OirValue::Array(vec![OirValue::from("array/len")]);
+        let found = check_oir_expr(&render_ui_prop(prop), &NoCtx);
+        assert_eq!(found.len(), 1);
+        assert!(matches!(found[0].mismatch, Mismatch::Undetermined { .. }));
+        assert_eq!(found[0].function, "array/len");
+    }
+
+    #[test]
+    fn a_well_formed_pattern_call_reports_nothing() {
+        use orbital_core_base::ir::OirValue;
+        let prop = OirValue::Array(vec![OirValue::from("str/concat"), OirValue::from("a"), OirValue::from("b")]);
+        assert!(check_oir_expr(&render_ui_prop(prop), &NoCtx).is_empty());
     }
 
     #[test]

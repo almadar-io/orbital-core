@@ -1068,13 +1068,13 @@ impl RuntimeKernel {
     }
 
     /// The bytes each of this kernel's tables holds (EXEC-COST-2).
-    pub fn held_bytes(&self) -> HeldTables {
-        let mut tables = self.held_into(&mut orbital_core_base::held::HeldBytes::default());
+    pub fn held_bytes(&self) -> Result<HeldTables, serde_json::Error> {
+        let mut tables = self.held_into(&mut orbital_core_base::held::HeldBytes::default())?;
         tables.host = self.io.substrate_held();
-        tables
+        Ok(tables)
     }
 
-    fn held_into(&self, held: &mut orbital_core_base::held::HeldBytes) -> HeldTables {
+    fn held_into(&self, held: &mut orbital_core_base::held::HeldBytes) -> Result<HeldTables, serde_json::Error> {
         let start = held.bytes();
         self.io.held(held);
         let rows = held.since(start);
@@ -1088,21 +1088,21 @@ impl RuntimeKernel {
         let frames = held.since(start);
         let start = held.bytes();
         for schema in self.program().schemas.values() {
-            held.program(schema);
+            held.program(schema)?;
         }
         let program = held.since(start);
         let start = held.bytes();
         for guest in self.guests.read().values() {
-            guest.kernel.held_into(held);
-            guest.held_lazy(held);
-            guest.snapshots.held(held);
+            guest.kernel.held_into(held)?;
+            guest.held_lazy(held)?;
+            guest.snapshots.held(held)?;
             if let Some(source) = &guest.source {
                 source.held(held);
             }
         }
         let guests = held.since(start);
         let arenas = self.mem.read().held_bytes();
-        HeldTables { rows, frames, program, guests, arenas, host: 0 }
+        Ok(HeldTables { rows, frames, program, guests, arenas, host: 0 })
     }
 
     /// Get runtime statistics.

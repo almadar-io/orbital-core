@@ -1804,12 +1804,12 @@ fn control_a_guest_dispatch_that_does_not_ask_for_cost_answers_none_and_a_non_bo
 #[test]
 fn a_guest_holds_bytes_while_open_and_its_opener_holds_none_of_them_once_it_closes() {
     let (kernel, _, _) = opened();
-    let empty = kernel.held_bytes().guests;
+    let empty = kernel.held_bytes().unwrap().guests;
     run(&kernel, "ADD");
-    let with_note = kernel.held_bytes().guests;
+    let with_note = kernel.held_bytes().unwrap().guests;
     assert!(with_note > empty, "a note the guest persisted is held: {empty} -> {with_note}");
     run(&kernel, "CLOSE");
-    assert_eq!(kernel.held_bytes().guests, 0, "nothing of a closed guest is held");
+    assert_eq!(kernel.held_bytes().unwrap().guests, 0, "nothing of a closed guest is held");
 }
 
 // EXEC-COST-2: held memory is counted per table, not estimated.
@@ -1930,20 +1930,20 @@ fn a_registered_pmap_over_a_tree_fold_reads_the_program_table_and_equals_the_map
 #[test]
 fn twenty_opens_and_closes_return_the_held_programs_and_bytes_to_baseline() {
     let (kernel, _) = settled_opener();
-    let baseline = kernel.held_bytes();
+    let baseline = kernel.held_bytes().unwrap();
     assert!(baseline.program > 0, "the opener's registered program is counted: {baseline:?}");
     let mut gone = Vec::new();
     for round in 0..20 {
         let after = run(&kernel, "GO");
         let handle = after["guest"].as_str().unwrap_or_default().to_string();
         let guest = kernel.guest_kernel(&handle).unwrap_or_else(|| panic!("round {round}: the guest is open: {after}"));
-        let open = kernel.held_bytes();
+        let open = kernel.held_bytes().unwrap();
         assert!(open.guests > baseline.guests, "round {round}: an open guest's program and rows are counted: {open:?}");
         gone.push(Arc::downgrade(&guest));
         drop(guest);
         run(&kernel, "CLOSE");
         assert!(kernel.guest_kernel(&handle).is_none(), "round {round}: the closed guest is not reachable");
-        let closed = kernel.held_bytes();
+        let closed = kernel.held_bytes().unwrap();
         assert_eq!(closed.guests, baseline.guests, "round {round}: nothing of the closed guest is held");
         assert_eq!(closed.program, baseline.program, "round {round}: the opener's program is unchanged");
     }
@@ -4078,12 +4078,12 @@ mod kernel_step {
     fn submit_snapshot_is_counted_in_held_bytes_until_it_is_dropped() {
         let kernel = sealing_kernel();
         committed(&kernel, 0);
-        let before = kernel.held_bytes().guests;
+        let before = kernel.held_bytes().unwrap().guests;
         let id = snapshot_of(&kernel);
-        let sealed = kernel.held_bytes().guests;
+        let sealed = kernel.held_bytes().unwrap().guests;
         assert!(sealed > before, "a snapshot is held: {before} -> {sealed}");
         seal(&kernel, json!([{ "drop-snapshot": { "snapshot": id } }]));
-        assert!(kernel.held_bytes().guests < sealed, "a dropped snapshot is freed");
+        assert!(kernel.held_bytes().unwrap().guests < sealed, "a dropped snapshot is freed");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! OIR values, the map aliases and module metadata.
 
 use super::*;
+use crate::schema::sexpr::{SExpression, SObject};
 
 /// Name -> minted id, sorted by name (deterministic IR wire).
 pub type OirIdMap = IndexMap<String, String>;
@@ -109,6 +110,25 @@ impl<T: Into<OirValue>> From<Vec<T>> for OirValue {
     }
 }
 
+/// The exact inverse of the lowerer's `sexpr_to_value`.
+impl From<&OirValue> for SExpression {
+    fn from(value: &OirValue) -> Self {
+        match value {
+            OirValue::Null => SExpression::Null,
+            OirValue::Bool(b) => SExpression::Bool(*b),
+            OirValue::Number(n) => SExpression::Number(*n),
+            OirValue::String(s) => SExpression::String(crate::intern::shared(s)),
+            OirValue::Array(items) => crate::intern::list(items.iter().map(SExpression::from).collect()),
+            OirValue::Object(fields) => crate::intern::record(
+                fields
+                    .iter()
+                    .map(|(key, field)| (crate::intern::shared(key), SExpression::from(field)))
+                    .collect::<SObject>(),
+            ),
+        }
+    }
+}
+
 /// Compilation metadata
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -136,5 +156,32 @@ pub fn invoked_services_in(
     }
     for child in e.child_exprs() {
         invoked_services_in(child, names);
+    }
+}
+
+#[cfg(test)]
+mod sexpr_tests {
+    use super::*;
+
+    #[test]
+    fn an_oir_value_converts_to_the_expression_it_was_made_from() {
+        let source = r#"{"b":true,"a":[null,2.5,"@entity.x",["+",1,2]],"$def":{}}"#;
+        let value: OirValue = crate::json_value::from_json_str(source).unwrap();
+        let expression = SExpression::from(&value);
+        let SExpression::Object(fields) = &expression else { panic!("object") };
+        assert_eq!(fields.keys().map(|k| k.as_str()).collect::<Vec<_>>(), vec!["b", "a", "$def"]);
+        assert_eq!(
+            fields.values().nth(2),
+            Some(&crate::intern::record(SObject::default()))
+        );
+        assert_eq!(
+            fields.values().nth(1),
+            Some(&SExpression::from(vec![
+                SExpression::Null,
+                SExpression::Number(2.5),
+                SExpression::from("@entity.x"),
+                SExpression::from(vec![SExpression::from("+"), SExpression::Number(1.0), SExpression::Number(2.0)]),
+            ]))
+        );
     }
 }

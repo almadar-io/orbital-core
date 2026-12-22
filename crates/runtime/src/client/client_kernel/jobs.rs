@@ -133,14 +133,31 @@ impl Job {
                         self.settled = Some(base);
                         continue;
                     }
-                    let mut sequence = Legs::new(legs, base, self.folds);
+                    let topology = match client.topology() {
+                        Ok(topology) => topology,
+                        Err(e) => {
+                            if let Some(flight) = flight {
+                                client.embedded.end_flight(flight);
+                            }
+                            self.units.clear();
+                            return Advance::Done(Err(e));
+                        }
+                    };
+                    let mut sequence = Legs::new(legs, base, self.folds, topology);
                     let step = sequence.start(client);
                     self.running = Some((sequence, flight));
                     step
                 }
                 Unit::Resync { orbital, client_id, since } => {
+                    let topology = match client.topology() {
+                        Ok(topology) => topology,
+                        Err(e) => {
+                            self.units.clear();
+                            return Advance::Done(Err(e));
+                        }
+                    };
                     let settled = self.carry();
-                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, self.folds);
+                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, self.folds, topology);
                     self.running = Some((sequence, None));
                     step
                 }

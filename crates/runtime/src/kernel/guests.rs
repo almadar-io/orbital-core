@@ -440,24 +440,25 @@ impl GuestLazy {
 }
 
 impl GuestLazy {
-    fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {
+    fn held(&self, held: &mut orbital_core_base::held::HeldBytes) -> Result<(), serde_json::Error> {
         if let LazyFrom::Carried(programs) = &self.from {
             for (file, program) in programs {
                 held.raw(file.capacity() as u64);
-                held.serialized(program);
+                held.serialized(program)?;
             }
         }
         for (file, program) in self.read.lock().iter() {
             held.raw(file.capacity() as u64);
-            held.serialized(program);
+            held.serialized(program)?;
         }
+        Ok(())
     }
 }
 
 impl GuestSession {
     /// The lazy programs this guest carries or has read (EXEC-COST-2).
-    pub(crate) fn held_lazy(&self, held: &mut orbital_core_base::held::HeldBytes) {
-        self.lazy.held(held);
+    pub(crate) fn held_lazy(&self, held: &mut orbital_core_base::held::HeldBytes) -> Result<(), serde_json::Error> {
+        self.lazy.held(held)
     }
 }
 
@@ -474,9 +475,10 @@ impl LazySource for GuestLazySource {
 }
 
 /// The part of `program` a split guest's viewer runs: its `[client]` traits and pages.
-fn client_program_of(program: &OrbitalSchema) -> Value {
+fn client_program_of(program: &OrbitalSchema) -> Result<Value, serde_json::Error> {
     orbital_core_base::runs_on::client_program(
-        orbital_core_base::value_serialize::to_canonical_value(program).unwrap_or(Value::Null),
+        orbital_core_base::value_serialize::to_canonical_value(program)
+            .map_err(<serde_json::Error as serde::ser::Error>::custom)?,
     )
 }
 
@@ -2453,7 +2455,7 @@ impl crate::kernel::Turn<'_> {
             let client = match split && give_client {
                 false => None,
                 true => {
-                    let mut client = client_program_of(&schema);
+                    let mut client = client_program_of(&schema).map_err(|e| failure(format!("program/open: the client program: {e}")))?;
                     if let Some((kernel, program)) = &client_kernel {
                         if let Some(program) = program {
                             with_client_kernel(&mut client, program).map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel.program`: {e}")))?;
@@ -2842,7 +2844,7 @@ impl crate::kernel::Turn<'_> {
                 error: format!("program/lazy: {}", refused.message),
                 errors: refused.errors,
             })?;
-        let program = client_program_of(&child);
+        let program = client_program_of(&child).map_err(|e| failure(format!("program/lazy: the client program: {e}")))?;
         let islands = client_islands(&child, &program);
         let mut answer = orbital_core_base::value::ValueMap::from_iter([
             ("file".into(), Value::String(file.as_str().into())),

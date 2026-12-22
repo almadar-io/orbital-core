@@ -1829,3 +1829,44 @@ fn control_an_app_navigate_opens_nothing_outside() {
     go(&mut core, "/notes", None);
     assert!(core.pending_external_opens.is_empty());
 }
+
+/// Two orbitals, each with one trait; the same trait name in both makes the program surface ambiguous.
+fn two_trait_schema(first: &str, second: &str) -> OrbitalSchema {
+    let orbital = |name: &str, entity: &str, trait_name: &str| {
+        serde_json::json!({
+            "name": name,
+            "entity": { "name": entity, "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": trait_name,
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }]
+                }
+            }]
+        })
+    };
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1,
+        "orbitals": [orbital("Left", "Note", first), orbital("Right", "Card", second)]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_refused_program_surface_is_reported_and_posts_no_presence() {
+    let mut core = ClientCore::new(two_trait_schema("Gate", "Gate"), None);
+    assert!(core.kernel().is_some(), "the kernel takes the program");
+    core.report_presence(&HashMap::new());
+    let (message, error) = core.status_message.clone().expect("a status");
+    assert!(error && message.contains("ambiguous trait Gate"), "{message}");
+    assert!(core.on_screen_reported.is_empty());
+}
+
+#[test]
+fn control_an_answered_program_surface_posts_presence_and_reports_nothing() {
+    let mut core = ClientCore::new(two_trait_schema("Gate", "Lock"), None);
+    core.report_presence(&HashMap::new());
+    assert_eq!(core.status_message, None);
+    assert_eq!(core.on_screen_reported.len(), 2);
+}

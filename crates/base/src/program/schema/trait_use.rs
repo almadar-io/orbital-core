@@ -5,7 +5,7 @@ use std::prelude::v1::*;
 
 use crate::schema::entity_slots::entity_slot_sites;
 use crate::schema::sexpr::SExpression;
-use crate::schema::types::TraitDefinition;
+use crate::schema::types::{ConfigField, PayloadField, TraitBinding, TraitDefinition};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -160,6 +160,66 @@ impl TraitUse {
             &mut self.entity_sets,
             Some(&mut self.trait_refs),
         );
+    }
+}
+
+/// Every entity name `td`'s declarations link it to: its linked entity, its entity slots, its `entity` knobs'
+/// defaults, and the event payloads it declares as an entity or a relation to one.
+pub fn declared_entity_links(td: &TraitDefinition) -> HashSet<String> {
+    let mut links = TraitUse::of(td).entity_slots;
+    links.extend(td.linked_entity.clone());
+    links.extend(entity_knob_defaults(td.config.iter().flat_map(|c| c.values())));
+    let emitted = td.emits.iter().flat_map(|e| e.iter()).map(|e| (&e.payload_entity, &e.payload_schema));
+    let declared = td.state_machine.events.iter().flatten().map(|e| (&e.payload_entity, &e.payload_schema));
+    for (entity, schema) in emitted.chain(declared) {
+        links.extend(entity.clone());
+        for field in schema.iter().flat_map(|s| s.iter()) {
+            payload_entity_links(field, &mut links);
+        }
+    }
+    links
+}
+
+/// [`declared_entity_links`] of a shared body as one use names them: its entity renames, its rebound entity and its
+/// `entity` knob values.
+pub fn bound_entity_links(body: &TraitDefinition, binding: &TraitBinding) -> HashSet<String> {
+    let mut links: HashSet<String> = declared_entity_links(body)
+        .into_iter()
+        .map(|name| match (&binding.linked_entity, &body.linked_entity) {
+            (Some(to), Some(from)) if *from == name => to.clone(),
+            _ => match binding.entities.iter().flatten().find(|(from, _)| from.as_str() == name) {
+                Some((_, to)) => to.as_str().to_string(),
+                None => name,
+            },
+        })
+        .collect();
+    links.extend(binding.linked_entity.clone());
+    links.extend(entity_knob_defaults(binding.config.iter().flat_map(|c| c.values())));
+    links
+}
+
+fn entity_knob_defaults<'a>(fields: impl Iterator<Item = &'a ConfigField> + 'a) -> impl Iterator<Item = String> + 'a {
+    fields.filter(|field| field.field_type == "entity").filter_map(|field| match &field.default {
+        Some(SExpression::String(name)) => Some(name.to_string()),
+        _ => None,
+    })
+}
+
+fn payload_entity_links(field: &PayloadField, links: &mut HashSet<String>) {
+    if let Some(entity) = &field.entity {
+        links.insert(entity.as_str().to_string());
+    }
+    if let Some(relation) = &field.relation {
+        links.insert(relation.entity.clone());
+    }
+    let nested = field
+        .properties
+        .iter()
+        .flat_map(|p| p.iter())
+        .chain(field.items.as_deref())
+        .chain(field.additional_properties.as_deref());
+    for field in nested {
+        payload_entity_links(field, links);
     }
 }
 

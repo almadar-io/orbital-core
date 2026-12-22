@@ -71,21 +71,13 @@ pub enum ThemeError {
     },
 }
 
-fn owning_axis(key: &str) -> &'static str {
-    if key.starts_with("transition-") {
-        "motion"
-    } else {
-        "interaction"
-    }
-}
-
 fn check_typography(theme: &str, place: &str, typography: Option<&crate::schema::ThemeMap>) -> Result<(), ThemeError> {
     match crate::schema::types::axis_owned_typography_key(typography) {
-        Some(key) => Err(ThemeError::TypographyKeyOnAxis {
+        Some(var) => Err(ThemeError::TypographyKeyOnAxis {
             theme: theme.to_string(),
-            key,
+            key: var.name,
             place: place.to_string(),
-            axis: owning_axis(key),
+            axis: var.group.axis(),
         }),
         None => Ok(()),
     }

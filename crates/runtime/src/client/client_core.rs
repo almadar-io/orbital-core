@@ -390,28 +390,20 @@ impl ClientCore {
     }
 
     /// `(name, shared, frame key)` of every registered trait, as the kernel's program surface answers them.
-    fn presence_surfaces(&self) -> Vec<(String, bool, String)> {
-        let Some(kernel) = self.kernel() else { return Vec::new() };
-        let Ok(surface) = kernel.embedded().contract_query(crate::kernel::contract_query::ContractQuery::ProgramSurface) else {
-            return Vec::new();
-        };
-        let Some(traits) = surface.get("traits").and_then(serde_json::Value::as_array) else { return Vec::new() };
-        traits
-            .iter()
-            .filter_map(|entry| {
-                let name = entry.get("name")?.as_str()?.to_string();
-                let shared = entry.get("shared").and_then(serde_json::Value::as_bool).unwrap_or(false);
-                let frame_key = entry.get("frameKey")?.as_str()?.to_string();
-                Some((name, shared, frame_key))
-            })
-            .collect()
+    fn presence_surfaces(&self) -> Result<Vec<(String, bool, String)>, String> {
+        let Some(kernel) = self.kernel() else { return Ok(Vec::new()) };
+        let surface = kernel.embedded().kernel().program_surface()?;
+        Ok(surface.traits.into_iter().map(|t| (t.name, t.shared, t.frame_key)).collect())
     }
 
     /// The host's report of which traits' output is near the viewport: `rendered` holds a trait only while it has
     /// elements painted, and says whether any is visible. Each trait's group (itself, or every trait sharing its
     /// `[shared]` frame) decides, and a change posts [`ClientIn::OnScreen`] for that trait (the web's `presenceGroup`).
     pub fn report_presence(&mut self, rendered: &HashMap<String, bool>) {
-        let surfaces = self.presence_surfaces();
+        let surfaces = match self.presence_surfaces() {
+            Ok(surfaces) => surfaces,
+            Err(message) => return self.report_fault(&message),
+        };
         for trait_name in self.trait_names() {
             let group = presence_group(&surfaces, &trait_name);
             let on_screen = group_on_screen(&group, rendered);
@@ -556,11 +548,11 @@ impl ClientCore {
                     self.trait_content.shift_remove(gone.as_str());
                     self.trait_rendered_empty.remove(gone);
                 }
-                let scope: Vec<String> = self
-                    .kernel()
-                    .and_then(|kernel| kernel.page_mounts(&page).ok())
-                    .map(|seeds| seeds.into_iter().map(|seed| seed.r#trait).collect())
-                    .unwrap_or_default();
+                let Some(mounts) = self.kernel().map(|kernel| kernel.page_mounts(&page)) else { return };
+                let scope: Vec<String> = match mounts {
+                    Ok(seeds) => seeds.into_iter().map(|seed| seed.r#trait).collect(),
+                    Err(error) => return self.report_fault(&error.to_string()),
+                };
                 if let Some(idx) = (0..self.schema.orbitals.len()).find(|&idx| pages_of(&self.schema, idx).any(|p| p.name == page)) {
                     self.current_orbital_idx = idx;
                 }
@@ -621,7 +613,7 @@ impl ClientCore {
                     Some(Asked::Mount { traits }) if !traits.is_empty() => self.fail_mount(message.clone()),
                     _ => {}
                 }
-                self.status_message = Some((format!("Error: {message}"), true));
+                self.report_fault(&message);
                 self.painted = true;
                 self.end_input(input);
             }
@@ -633,6 +625,17 @@ impl ClientCore {
             ClientOut::Entered { .. } => {}
             other => tracing::debug!(target: "almadar::client", out = ?other, "port out with nothing to paint"),
         }
+    }
+
+    /// Paint `message` as the status error; one already shown repaints nothing.
+    fn report_fault(&mut self, message: &str) {
+        let status = Some((format!("Error: {message}"), true));
+        if self.status_message == status {
+            return;
+        }
+        tracing::error!(target: "almadar::client", %message, "client fault");
+        self.status_message = status;
+        self.painted = true;
     }
 
     fn fold_response(&mut self, input: u64, response: EventResponse) {
@@ -949,8 +952,13 @@ impl ClientCore {
 
     /// The kernel's `canvasTheme`, when this core is driven by a [`ClientKernel`].
     pub fn canvas_theme(&self) -> Option<serde_json::Value> {
-        self.kernel()
-            .map(|kernel| kernel.canvas_theme())
+        match self.kernel()?.canvas_theme() {
+            Ok(theme) => Some(theme),
+            Err(error) => {
+                tracing::error!(target: "almadar::client", %error, "canvas theme");
+                None
+            }
+        }
     }
 
     pub fn resolved_theme(&self) -> Option<orbital_core_base::theme::ResolvedTheme> {

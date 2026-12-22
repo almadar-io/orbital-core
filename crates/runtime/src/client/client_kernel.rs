@@ -623,9 +623,9 @@ impl ClientKernel {
 
     /// The resolved theme's `canvasTheme` (orbital-core `canvas_theme`): what the Rust-drawn scenes
     /// paint with, as the mobile hosts read it from the kernel snapshot.
-    pub fn canvas_theme(&self) -> serde_json::Value {
+    pub fn canvas_theme(&self) -> Result<serde_json::Value, BridgeError> {
         let theme = self.embedded.kernel().program_turn().resolved_theme();
-        serde_json::to_value(crate::canvas_theme::canvas_theme(&theme.tokens)).unwrap_or_default()
+        serde_json::to_value(crate::canvas_theme::canvas_theme(&theme.tokens)).map_err(|e| BridgeError::Parse(format!("canvas theme: {e}")))
     }
 
     /// The theme's busy delay for awaiting skeletons, or `None` when the theme leaves them off

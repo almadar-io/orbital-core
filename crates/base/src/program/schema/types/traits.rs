@@ -978,7 +978,7 @@ impl TraitDefinition {
 /// Provenance metadata attached to a trait that was cloned from a `uses[]`
 /// import during the inline phase. Serialised on the resolved `.orb` JSON
 /// so Studio can group L2 cards by source behavior.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceBehaviorMetadata {
     /// Behavior name (e.g. `"std-stat-card"`) — the resolved `from:` value.
@@ -1030,7 +1030,7 @@ impl<'de> Deserialize<'de> for DispatchMode {
 }
 
 /// Configuration field definition
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigField {
     /// `field R T`: the record `R` as a type string (`@entity`, `@entity(<knob>)`, `@payload(<knob>)`, an entity or
     /// alias name, `$r`). A record alias carries its shape in `properties`.

@@ -25,18 +25,19 @@ pub(crate) struct Sealed {
 }
 
 impl Sealed {
-    fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {
+    fn held(&self, held: &mut orbital_core_base::held::HeldBytes) -> Result<(), serde_json::Error> {
         held.raw(core::mem::size_of::<Self>() as u64);
         self.rows.held(held);
         for record in &self.records {
             for state in &record.states {
-                held.serialized(state);
+                held.serialized(state)?;
             }
             for ((trait_name, row), frame) in record.frames.iter().flatten() {
                 held.raw((trait_name.capacity() + row.capacity()) as u64);
                 held.entity(frame);
             }
         }
+        Ok(())
     }
 }
 
@@ -61,11 +62,12 @@ impl Snapshots {
         self.sealed.lock().remove(id).is_some()
     }
 
-    pub(crate) fn held(&self, held: &mut orbital_core_base::held::HeldBytes) {
+    pub(crate) fn held(&self, held: &mut orbital_core_base::held::HeldBytes) -> Result<(), serde_json::Error> {
         for (id, sealed) in self.sealed.lock().iter() {
             held.raw(id.capacity() as u64);
-            sealed.held(held);
+            sealed.held(held)?;
         }
+        Ok(())
     }
 }
 

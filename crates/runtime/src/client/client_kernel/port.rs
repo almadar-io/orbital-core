@@ -423,6 +423,14 @@ struct Visit {
     params: orbital_core_base::value::ValueMap,
 }
 
+/// The last page the port mounted: what its mount key names.
+struct Mounted {
+    path: String,
+    viewer_generation: u64,
+    params: orbital_core_base::value::ValueMap,
+    number: u64,
+}
+
 /// The page the port has open and the pages before it.
 #[derive(Default)]
 struct Pages {
@@ -430,6 +438,7 @@ struct Pages {
     history: Vec<Visit>,
     /// Bumped when the viewer changes, so the page it re-enters is a new mount.
     viewer_generation: u64,
+    mounted: Option<Mounted>,
     /// Each orbital's trail.
     trails: BTreeMap<String, Vec<TrailEntry>>,
     /// The orbital whose trail the open page is on; none for a page no orbital owns.
@@ -1119,14 +1128,24 @@ impl ClientPort {
         }
         self.kernel.follow_route_locale(path);
         // New params on the open path are a new mount: the seeds run again with them.
-        let mut keyed: Vec<(&str, &Value)> = visit.params.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        keyed.sort_by(|a, b| a.0.cmp(b.0));
-        let params_key = serde_json::to_string(&keyed).unwrap_or_default();
-        let mount_key = format!("{path}#{}#{params_key}", self.state.lock().pages.viewer_generation);
+        let mounted = {
+            let state = self.state.lock();
+            let viewer_generation = state.pages.viewer_generation;
+            let number = match &state.pages.mounted {
+                Some(last) if last.path == path && last.viewer_generation == viewer_generation && last.params == visit.params => last.number,
+                last => last.as_ref().map_or(0, |last| last.number + 1),
+            };
+            Mounted { path: path.to_string(), viewer_generation, params: visit.params.clone(), number }
+        };
+        let mount_key = format!("open:{}", mounted.number);
         match self.kernel.embedded.enter(Some(path), &mount_key, circuit.traits.clone()) {
             Ok(entered) => {
                 let locale = self.session_locale();
-                self.state.lock().pages.entered_locale = locale;
+                {
+                    let mut state = self.state.lock();
+                    state.pages.entered_locale = locale;
+                    state.pages.mounted = Some(mounted);
+                }
                 let history = self.record_visit(visit.clone(), step);
                 let trail = self.follow_trail(&circuit, path, crumb);
                 let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();

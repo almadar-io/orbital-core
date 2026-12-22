@@ -579,10 +579,6 @@ pub fn compose(inner: &TraitBinding, outer: &TraitBinding) -> Option<TraitBindin
     })
 }
 
-fn differs<T: serde::Serialize>(a: &T, b: &T) -> bool {
-    serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
-}
-
 fn text(value: &str) -> Option<NonEmptyText> {
     NonEmptyText::new(value.to_string()).ok()
 }
@@ -646,14 +642,14 @@ fn bind_by_diff_unrecorded(body: &TraitDefinition, linked: &TraitDefinition) -> 
     }
     let mut config = IndexMap::default();
     for (key, field) in linked_config.into_iter().flatten() {
-        if body_config.and_then(|b| b.get(key)).is_none_or(|declared| differs(declared, field)) {
+        if body_config.and_then(|b| b.get(key)).is_none_or(|declared| declared != field) {
             config.insert(key.clone(), field.clone());
         }
     }
     if !config.is_empty() {
         binding.config = Some(config);
     }
-    if differs(&body.type_args, &linked.type_args) {
+    if body.type_args != linked.type_args {
         let args = linked.type_args.as_ref().ok_or(ShareRefusal::TypeArgsDiff)?;
         binding.type_args = Some(
             args.iter()
@@ -662,11 +658,11 @@ fn bind_by_diff_unrecorded(body: &TraitDefinition, linked: &TraitDefinition) -> 
                 .ok_or(ShareRefusal::TypeArgsDiff)?,
         );
     }
-    if differs(&body.source_entity_definition, &linked.source_entity_definition) {
+    if body.source_entity_definition != linked.source_entity_definition {
         binding.source_entity_definition =
             Some(Arc::clone(linked.source_entity_definition.as_ref().ok_or(ShareRefusal::SourceEntityDiff)?));
     }
-    if differs(&body.source_behavior, &linked.source_behavior) {
+    if body.source_behavior != linked.source_behavior {
         binding.source_behavior = linked.source_behavior.clone();
     }
     Ok(binding)
@@ -766,7 +762,12 @@ pub fn share_uses(schema: &mut OrbitalSchema, log: &mut RefusalLog) -> Result<Sh
     let check = |(_, _, body, td): &(usize, usize, Arc<TraitDefinition>, Arc<TraitDefinition>), log: &mut RefusalLog| -> Option<TraitBinding> {
         match bind_by_diff(body, td, log) {
             Ok(binding) => match instantiate(body, &binding) {
-                Ok(linked) if Arc::ptr_eq(&linked, td) || serde_json::to_value(&*linked).ok() == serde_json::to_value(&**td).ok() => Some(binding),
+                Ok(linked)
+                    if Arc::ptr_eq(&linked, td)
+                        || matches!((serde_json::to_value(&*linked), serde_json::to_value(&**td)), (Ok(a), Ok(b)) if a == b) =>
+                {
+                    Some(binding)
+                }
                 Ok(_) => {
                     log.record("share_uses", ShareRefusal::DiffMismatch);
                     None
@@ -1012,6 +1013,7 @@ fn normalize_field_default(f: &mut FieldDefinition) {
 mod link_tests {
     use super::*;
     use orbital_core_base::json_value::{from_json_value, program_document};
+    use orbital_core_base::schema::sexpr::SExpression;
 
     fn body_json() -> serde_json::Value {
         serde_json::json!({
@@ -1204,6 +1206,17 @@ mod link_tests {
         assert!(binding.event_id_renames.is_some() && binding.events.is_some() && binding.source_behavior.is_some());
         let out = instantiate(&body, &binding).expect("instantiate");
         assert_eq!(serde_json::to_value(&*out).unwrap(), serde_json::to_value(&copy).unwrap());
+    }
+
+    #[test]
+    fn bind_by_diff_keeps_a_knob_that_differs_only_in_forward_source() {
+        let body = trait_of(&configured_body_json());
+        let mut linked = body.clone();
+        for field in linked.config.as_mut().expect("config").values_mut() {
+            field.forward_source = Some(SExpression::from("@config.title"));
+        }
+        let binding = bind_by_diff(&body, &linked, &mut RefusalLog::default()).expect("binding");
+        assert!(binding.config.is_some_and(|config| config.contains_key("label")));
     }
 
     #[test]

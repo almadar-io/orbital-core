@@ -25,15 +25,11 @@ impl StrictOperator for EntityRelationsOp {
             .filter_map(|field| {
                 let field_name = field.name.as_deref().filter(|n| !n.is_empty())?;
                 let relation = field.relation.as_ref()?;
-                let cardinality = match &relation.cardinality {
-                    Some(c) => serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(),
-                    None => "one".to_string(),
-                };
                 Some(Value::object(ValueMap::from_iter([
                     ("field".into(), text(field_name)),
                     ("entity".into(), text(&relation.entity)),
-                    ("cardinality".into(), text(&cardinality)),
-                    ("display".into(), text(relation.display.as_deref().unwrap_or_default())),
+                    ("cardinality".into(), text(relation.cardinality_or_one().wire_name())),
+                    ("display".into(), text(relation.display.as_deref().unwrap_or(""))),
                 ])))
             })
             .collect::<Vec<_>>();

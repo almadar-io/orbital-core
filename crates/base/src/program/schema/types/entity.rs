@@ -17,7 +17,7 @@ use super::*;
 pub const FRAMEWORK_STAMPED_FIELDS: &[&str] = &["id", "createdAt", "updatedAt"];
 
 /// Entity definition - the data schema for an orbital
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityDefinition {
     /// Entity name
@@ -152,7 +152,7 @@ pub struct IndexNearest {
 }
 
 /// Twin of `@almadar/core`'s entity asset metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticAssetRef {
     pub role: String,
     pub category: String,
@@ -168,7 +168,7 @@ pub struct SemanticAssetRef {
     pub aspect: Option<AssetAspect>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VisualStyle {
     Pixel,
@@ -179,7 +179,7 @@ pub enum VisualStyle {
     Isometric,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AssetDimension {
     #[serde(rename = "2d")]
     TwoDimensional,
@@ -187,7 +187,7 @@ pub enum AssetDimension {
     ThreeDimensional,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AssetAspect {
     #[serde(rename = "1:1")]
     Square,
@@ -304,7 +304,7 @@ pub enum FieldUpdate {
 }
 
 /// Field definition within an entity
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldDefinition {
     /// `field R T`: the record `R` as a type string (`@entity`, `@entity(<knob>)`, `@payload(<knob>)`, an entity or
@@ -938,6 +938,11 @@ impl RelationDefinition {
             Some(Cardinality::Many | Cardinality::OneToMany | Cardinality::ManyToMany)
         )
     }
+
+    /// An undeclared cardinality is one.
+    pub fn cardinality_or_one(&self) -> &Cardinality {
+        self.cardinality.as_ref().unwrap_or(&Cardinality::One)
+    }
 }
 
 /// Relation cardinality
@@ -952,4 +957,35 @@ pub enum Cardinality {
     OneToMany,
     #[serde(rename = "many-to-many")]
     ManyToMany,
+}
+
+impl Cardinality {
+    pub fn wire_name(&self) -> &'static str {
+        match self {
+            Cardinality::One => "one",
+            Cardinality::Many => "many",
+            Cardinality::ManyToOne => "many-to-one",
+            Cardinality::OneToMany => "one-to-many",
+            Cardinality::ManyToMany => "many-to-many",
+        }
+    }
+}
+
+#[cfg(test)]
+mod cardinality_tests {
+    use super::Cardinality;
+
+    #[test]
+    fn the_wire_name_is_the_serde_name_of_every_variant() {
+        for cardinality in [
+            Cardinality::One,
+            Cardinality::Many,
+            Cardinality::ManyToOne,
+            Cardinality::OneToMany,
+            Cardinality::ManyToMany,
+        ] {
+            let serialized = serde_json::to_value(&cardinality).unwrap();
+            assert_eq!(serialized.as_str(), Some(cardinality.wire_name()));
+        }
+    }
 }

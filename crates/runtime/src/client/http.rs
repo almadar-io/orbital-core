@@ -168,15 +168,13 @@ fn read_frames(stream: impl std::io::BufRead, mut deliver: impl FnMut(Option<Str
 pub struct SyncServerBridge {
     base_url: String,
     bearer: Bearer,
-    /// What the host declared in its `/register` answer; stateless until it has answered.
-    topology: std::sync::Arc<std::sync::RwLock<crate::client::bridge::HostTopology>>,
 }
 
 /// The bearer the native host holds for its viewer, shared by every clone of a bridge and read at each request, so a
 /// sign-in, a refresh or a sign-out takes hold on the next leg, ticket or stream reconnect. Core knows no provider: the
 /// host puts the token here (EXEC-IDENTITY-4).
 #[cfg(feature = "client-http")]
-type Bearer = std::sync::Arc<std::sync::RwLock<Option<String>>>;
+type Bearer = std::sync::Arc<orbital_core_base::sync::RwLock<Option<String>>>;
 
 /// A posted event's answer, with the host's `409 { code: "SESSION_ENDED" }` read as [`BridgeError::SessionEnded`] (the web
 /// transport's rule) and any other refusal's body kept.
@@ -211,7 +209,7 @@ fn raw(sent: Result<ureq::Response, ureq::Error>) -> Result<(u16, String), Bridg
 
 #[cfg(feature = "client-http")]
 fn authorized(request: ureq::Request, bearer: &Bearer) -> ureq::Request {
-    match bearer.read().ok().and_then(|held| held.clone()) {
+    match bearer.read().clone() {
         Some(token) => request.set("authorization", &format!("Bearer {token}")),
         None => request,
     }
@@ -224,15 +222,10 @@ impl SyncServerBridge {
         let base_url = base_url.into();
         info!(url = %base_url, "Creating SyncServerBridge");
 
-        Self { base_url, bearer: Bearer::default(), topology: Default::default() }
+        Self { base_url, bearer: Bearer::default() }
     }
 
-    /// What the host declared when [`Self::register`] last succeeded (stateless before it has).
-    pub fn topology(&self) -> crate::client::bridge::HostTopology {
-        self.topology.read().map(|held| *held).unwrap_or_default()
-    }
-
-    /// Post `schema` to the host's `/api/orbitals/register` and keep the topology its answer declares (the web
+    /// Post `schema` to the host's `/api/orbitals/register` and answer the topology it declares (the web
     /// transport's `register`).
     pub fn register(&self, schema: &orbital_core_base::schema::types::OrbitalSchema) -> Result<crate::client::bridge::HostTopology, BridgeError> {
         let url = format!("{}/api/orbitals/register", self.base_url);
@@ -240,18 +233,12 @@ impl SyncServerBridge {
         if matches!(status, 404 | 405) {
             warn!(url = %url, status, "the host has no register route and declared no topology: its circuit state is carried on every leg");
         }
-        let declared = crate::client::refusal::topology_of_register(status, &body)?;
-        if let Ok(mut held) = self.topology.write() {
-            *held = declared;
-        }
-        Ok(declared)
+        crate::client::refusal::topology_of_register(status, &body)
     }
 
     /// Hold `bearer` for every later request of this bridge and its clones; `None` sends none (signed out).
     pub fn set_bearer(&self, bearer: Option<String>) {
-        if let Ok(mut held) = self.bearer.write() {
-            *held = bearer;
-        }
+        *self.bearer.write() = bearer;
     }
 
     /// Get the server base URL
@@ -463,7 +450,7 @@ impl ServerBridgeBuilder {
             .base_url
             .ok_or_else(|| BridgeError::InvalidRequest("Server URL is required".to_string()))?;
 
-        Ok(SyncServerBridge { base_url, bearer: Bearer::default(), topology: Default::default() })
+        Ok(SyncServerBridge { base_url, bearer: Bearer::default() })
     }
 }
 
@@ -525,10 +512,7 @@ mod tests {
     fn a_bridge_takes_its_topology_from_the_hosts_register_answer() {
         use crate::client::bridge::HostTopology;
         let bridge = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"stateful"}"#));
-        assert_eq!(bridge.topology(), HostTopology::CarriesCircuitState, "nothing is declared before the host answers");
         assert_eq!(bridge.register(&program()).unwrap(), HostTopology::HoldsCircuitState);
-        assert_eq!(bridge.topology(), HostTopology::HoldsCircuitState);
-        assert_eq!(bridge.clone().topology(), HostTopology::HoldsCircuitState, "a clone shares the one answer");
     }
 
     #[test]
@@ -545,7 +529,6 @@ mod tests {
         use crate::client::bridge::HostTopology;
         let bridge = SyncServerBridge::new(host_answering("404 Not Found", ""));
         assert_eq!(bridge.register(&program()).unwrap(), HostTopology::CarriesCircuitState);
-        assert_eq!(bridge.topology(), HostTopology::CarriesCircuitState);
     }
 
     #[test]
@@ -555,7 +538,6 @@ mod tests {
         assert!(matches!(refusing.register(&program()), Err(BridgeError::Server(_))));
         let unknown = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"holds"}"#));
         assert!(matches!(unknown.register(&program()), Err(BridgeError::Parse(_))));
-        assert_eq!(unknown.topology(), HostTopology::CarriesCircuitState);
     }
 
     #[test]

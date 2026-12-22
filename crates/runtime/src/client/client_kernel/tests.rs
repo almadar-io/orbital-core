@@ -4407,3 +4407,55 @@ fn control_a_plan_of_a_dispatch_with_no_legs_equals_the_unflown_wires() {
     let plan = kernel.plan(&dispatch).unwrap();
     assert_eq!(planned_json(&plan.by), planned_json(&ByTopology::of_dispatch(&wire)));
 }
+
+fn resync_job() -> super::jobs::Job {
+    super::jobs::Job::new(None, vec![super::jobs::Unit::Resync { orbital: "Main".into(), client_id: Some("legs-test".into()), since: 0 }])
+}
+
+#[test]
+fn a_leg_with_no_declared_topology_fails_by_name() {
+    let kernel = ClientKernel::ported(books_schema(), "legs-test".into(), None).unwrap();
+    let advance = resync_job().advance(&kernel);
+    assert!(
+        matches!(&advance, super::jobs::Advance::Done(Err(BridgeError::InvalidRequest(message))) if message.contains("register")),
+        "a leg is never shaped for a topology nobody declared"
+    );
+}
+
+#[test]
+fn control_a_leg_with_a_declared_topology_is_posted() {
+    let kernel = ClientKernel::ported(books_schema(), "legs-test".into(), None).unwrap();
+    kernel.registered(HostTopology::CarriesCircuitState);
+    assert!(matches!(resync_job().advance(&kernel), super::jobs::Advance::Post { .. }));
+}
+
+fn navigate_with_tab(tab: Value) -> ClientIn {
+    ClientIn::Navigate {
+        path: "/notes".into(),
+        params: Some(Value::object([("tab".to_string().into(), tab)].into_iter().collect::<ValueMap>())),
+        crumb: None,
+        replace: None,
+    }
+}
+
+#[test]
+fn two_param_sets_that_serialize_alike_are_two_mounts() {
+    let port = routed_port();
+    port.post(navigate_with_tab(Value::Number(f64::NAN)));
+    port.run(0);
+    assert_eq!(seeds_mounted(&taken(&port)), ["ListTrait"]);
+    port.post(navigate_with_tab(Value::Null));
+    port.run(0);
+    assert_eq!(seeds_mounted(&taken(&port)), ["ListTrait"], "other params are another mount");
+}
+
+#[test]
+fn control_the_same_params_open_one_mount() {
+    let port = routed_port();
+    port.post(navigate_with_tab(Value::Null));
+    port.run(0);
+    assert_eq!(seeds_mounted(&taken(&port)), ["ListTrait"]);
+    port.post(navigate_with_tab(Value::Null));
+    port.run(0);
+    assert!(seeds_mounted(&taken(&port)).is_empty());
+}

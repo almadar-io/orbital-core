@@ -5,7 +5,7 @@
 use std::prelude::v1::*;
 
 use super::ClientKernel;
-use crate::client::bridge::{plan_reseed, resync_leg, PlannedLeg, ReseedPlan, SessionHeld};
+use crate::client::bridge::{plan_reseed, resync_leg, HostTopology, PlannedLeg, ReseedPlan, SessionHeld};
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, TransitionRejection};
 use std::collections::{HashSet, VecDeque};
@@ -51,12 +51,11 @@ impl Posting {
     }
 
     /// Take the answer to the last post: the next post to make, or the request's answer.
-    fn answered(&mut self, client: &ClientKernel, answer: Answer) -> Posted {
+    fn answered(&mut self, client: &ClientKernel, topology: HostTopology, answer: Answer) -> Posted {
         match std::mem::replace(&mut self.phase, Phase::First) {
             Phase::First => match answer {
                 Err(BridgeError::SessionEnded(reason)) => {
                     tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %self.orbital, %reason, "session refused: mounting again");
-                    let topology = client.known_topology().ok().flatten().unwrap_or_default();
                     let plan = plan_reseed(&client.embedded, &SessionHeld { orbital: self.orbital.clone(), entity_id: None, locale: None }, topology);
                     self.reseed(plan, 0, reason)
                 }
@@ -119,6 +118,8 @@ pub(crate) struct Legs {
     settled: EventResponse,
     posting: Option<(Posting, Purpose)>,
     folds: Folds,
+    /// What the host these legs go to declared.
+    topology: HostTopology,
     /// Each fold's addition, in order, when the folds stream.
     folded: Vec<EventResponse>,
     /// The rejections the folds surfaced, in fold order.
@@ -129,7 +130,7 @@ pub(crate) struct Legs {
 
 impl Legs {
     /// `legs` posted, folded per `folds` into `settled`.
-    pub(crate) fn new(legs: Vec<PlannedLeg>, settled: EventResponse, folds: Folds) -> Self {
+    pub(crate) fn new(legs: Vec<PlannedLeg>, settled: EventResponse, folds: Folds, topology: HostTopology) -> Self {
         // Streamed, what was settled before the first post goes out ahead of the folds it leads to.
         let (settled, folded) = match folds {
             Folds::Settle => (settled, Vec::new()),
@@ -143,6 +144,7 @@ impl Legs {
             settled,
             posting: None,
             folds,
+            topology,
             folded,
             surfaced: Vec::new(),
             orbital: None,
@@ -183,8 +185,9 @@ impl Legs {
         since: u64,
         settled: EventResponse,
         folds: Folds,
+        topology: HostTopology,
     ) -> (Self, Step) {
-        let mut legs = Self::new(Vec::new(), settled, folds);
+        let mut legs = Self::new(Vec::new(), settled, folds, topology);
         let step = legs.fetch_frames(client, orbital, client_id, since, false);
         (legs, step)
     }
@@ -199,7 +202,7 @@ impl Legs {
         let Some((mut posting, purpose)) = self.posting.take() else {
             return Step::Done(Err(BridgeError::InvalidRequest("an answer came for no post in flight".into())));
         };
-        match posting.answered(client, answer) {
+        match posting.answered(client, self.topology, answer) {
             Posted::Ask(step) => {
                 self.posting = Some((posting, purpose));
                 step
@@ -228,8 +231,7 @@ impl Legs {
         let Some(planned) = self.queue.pop_front() else {
             return Step::Done(Ok(std::mem::take(&mut self.settled)));
         };
-        let topology = client.known_topology().ok().flatten().unwrap_or_default();
-        let sent = client.embedded.posted_leg(planned.leg, planned.keeps_state, topology);
+        let sent = client.embedded.posted_leg(planned.leg, planned.keeps_state, self.topology);
         let client_id = sent.client_id.clone();
         let orbital = planned.orbital;
         let purpose = Purpose::Leg { orbital: orbital.clone(), already: planned.already_delivered, client_id };

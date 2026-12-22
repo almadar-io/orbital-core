@@ -464,7 +464,7 @@ fn load_memory_of_a_resolved_program() {
     let mounted = kernel.dispatch_route_mount(Some("/"), &seeds, None, orbital_core_base::value::Value::Null);
     let t = alloc_meter::totals();
     println!("mount of {} seeds ({}): live +{:.1} MB, peak +{:.1} MB", seeds.len(), if mounted.is_ok() { "ok" } else { "failed" }, mb(t.live - before_mount), mb(t.peak - before_mount));
-    println!("held after mount: {:?}", kernel.kernel().held_bytes());
+    println!("held after mount: {:?}", kernel.kernel().held_bytes().unwrap());
     let answer_bytes = mounted.as_ref().map(|m| serde_json::to_string(m).map(|t| t.len()).unwrap_or(0)).unwrap_or(0);
     if let (Ok(out), Ok(m)) = (std::env::var("ORB_LOAD_OUT"), mounted.as_ref()) {
         std::fs::write(out, serde_json::to_string(m).expect("answer")).expect("writes the answer");
@@ -521,7 +521,7 @@ fn guest_open_memory_of_a_resolved_program() {
     turn.dispatch("Opener", None, "GO", read()).expect("dispatches");
     let t = alloc_meter::totals();
     println!("guest open+mount: live +{:.1} MB, peak +{:.1} MB", mb(t.live - before), mb(t.peak - before));
-    println!("held after open: {:?}", kernel.held_bytes());
+    println!("held after open: {:?}", kernel.held_bytes().unwrap());
     let turn = kernel.program_turn();
     println!("opener: {}", serde_json::to_string(&turn.snapshot_trait("Opener", None).entity).unwrap_or_default().chars().take(300).collect::<String>());
     drop(turn);

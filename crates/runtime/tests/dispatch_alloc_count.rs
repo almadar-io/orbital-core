@@ -1944,7 +1944,7 @@ fn counting_a_programs_held_bytes_writes_no_text_and_counts_a_shared_expression_
     let expanded = serde_json::to_vec(&schema).unwrap().len() as u64;
     let window = alloc_meter::PeakWindow::open();
     let mut held = orbital_core_base::held::HeldBytes::default();
-    held.serialized(&schema);
+    held.serialized(&schema).unwrap();
     let peak = window.close().unwrap();
     println!("HELD_PEAK {peak} HELD {} EXPANDED {expanded}", held.bytes());
     assert!(peak < 64 * 1024, "counting held {peak} bytes");

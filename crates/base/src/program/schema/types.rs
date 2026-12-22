@@ -397,7 +397,7 @@ pub use theme::{
     InteractionTokens, MotionEntryTokens, MotionIntent, MotionIntentMap, MotionShapeTokens, MotionTokens, SceneTokens,
     SpacingScale, SurfaceTokens, ThemeDefinition, ThemeMap, ThemeRef, ThemeTokens, ThemeVariant,
     TypeIntent, TypeIntentMap, TypeScale, TypeScaleEntry, TypeScaleTokens, TypeSizeKey, TypeSlot,
-    TypeWeight, axis_owned_typography_key, AXIS_OWNED_TYPOGRAPHY_KEYS, BASE_BUSY_DELAY_MS,
+    TypeWeight, axis_owned_typography_key, AxisOwnedVar, AxisVarGroup, AXIS_OWNED_VARS, BASE_BUSY_DELAY_MS,
 };
 pub use traits::{
     retired_trait_keys, ConfigField, DispatchMode, EntityFieldContract, RetiredTraitKey,

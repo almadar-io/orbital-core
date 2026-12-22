@@ -376,17 +376,13 @@ impl<'a> FieldTyper<'a> {
             oir_field.relation = Some(OirRelation {
                 target_entity: relation.entity.clone(),
                 target_entity_id: relation.entity_id.clone(),
-                cardinality: relation
-                    .cardinality
-                    .as_ref()
-                    .map(|c| match c {
-                        Cardinality::One => OirCardinality::ManyToOne,
-                        Cardinality::Many => OirCardinality::OneToMany,
-                        Cardinality::OneToMany => OirCardinality::OneToMany,
-                        Cardinality::ManyToOne => OirCardinality::ManyToOne,
-                        Cardinality::ManyToMany => OirCardinality::ManyToMany,
-                    })
-                    .unwrap_or(OirCardinality::ManyToOne),
+                cardinality: match relation.cardinality_or_one() {
+                    Cardinality::One => OirCardinality::ManyToOne,
+                    Cardinality::Many => OirCardinality::OneToMany,
+                    Cardinality::OneToMany => OirCardinality::OneToMany,
+                    Cardinality::ManyToOne => OirCardinality::ManyToOne,
+                    Cardinality::ManyToMany => OirCardinality::ManyToMany,
+                },
                 foreign_key: None,
                 display: relation.display.clone(),
             });
