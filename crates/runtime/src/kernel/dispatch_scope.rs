@@ -1015,6 +1015,11 @@ impl ProcessRecords {
         taken
     }
 
+    /// Whether any process may hold an armed deadline row.
+    pub(super) fn any_armed(&self) -> bool {
+        !self.armed_index().is_empty()
+    }
+
     /// The deadline ticks some process has a row due for by `now`.
     pub(super) fn due_deadline_ticks(&self, now: f64) -> std::collections::BTreeSet<TickKey> {
         let mut ticks = std::collections::BTreeSet::new();

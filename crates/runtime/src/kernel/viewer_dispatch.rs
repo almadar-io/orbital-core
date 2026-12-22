@@ -329,11 +329,14 @@ pub enum HostWait {
 }
 
 /// A viewer's dispatch sent and not yet answered.
-struct OpenDispatch(Arc<std::sync::atomic::AtomicUsize>);
+struct OpenDispatch(Arc<std::sync::atomic::AtomicUsize>, std::sync::Weak<RuntimeKernel>);
 
 impl Drop for OpenDispatch {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if let Some(program) = self.1.upgrade() {
+            program.ring_host();
+        }
     }
 }
 
@@ -363,7 +366,8 @@ pub(crate) struct ViewerBook {
 }
 
 impl ViewerBook {
-    pub(crate) fn reply_to(&self) -> (ViewerReplyTo, ViewerReply) {
+    /// `program`'s bell rings once the reply is let go.
+    pub(crate) fn reply_to(&self, program: &std::sync::Weak<RuntimeKernel>) -> (ViewerReplyTo, ViewerReply) {
         let slot = Arc::new(CallSlot::new("viewer dispatch".to_string(), None));
         self.calls.enroll(&slot);
         self.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -373,7 +377,7 @@ impl ViewerBook {
             "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended",
             "a turn of the viewer's dispatch panicked; the message was dropped",
         );
-        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None })
+        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open), std::sync::Weak::clone(program)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None })
     }
 
     /// End every dispatch sent and not answered with `down`.

@@ -377,6 +377,7 @@ impl Drop for AskingHold {
             self.pool.procs.retire(&self.process);
         }
         self.pool.wake_process(&self.process);
+        self.pool.ring_host();
     }
 }
 
@@ -1608,7 +1609,7 @@ impl OwnerPool {
     /// A reply for work a host waits on that the kernel answers itself, ended with the viewers' dispatches when the program ends.
     /// On the calling-thread scheduler a send only enqueues, so its reply's waiter runs what is runnable until it lands.
     pub(crate) fn viewer_dispatches_reply_to(self: &Arc<Self>) -> (super::viewer_dispatch::ViewerReplyTo, super::viewer_dispatch::ViewerReply) {
-        let (reply, mut waiting) = self.viewer_dispatches.reply_to();
+        let (reply, mut waiting) = self.viewer_dispatches.reply_to(&self.program);
         if !self.threads() {
             waiting.here = Some(Arc::downgrade(self));
         }
@@ -1812,6 +1813,7 @@ impl OwnerPool {
             }
             self.send_front(who, Box::new(turn));
             self.parked.lock().waking -= 1;
+            self.ring_host();
             drop(hold);
         }
     }
@@ -1894,6 +1896,13 @@ impl OwnerPool {
     /// Start a drain of every idle mailbox that holds messages: a dispatch whose completions were postponed has ended.
     pub(crate) fn wake(self: &Arc<Self>) {
         self.wake_where(|_, _| true);
+    }
+
+    /// Work a host's idle test counts ([`Self::busy`]) has ended: its bell rings, whether or not a turn is left to ring it.
+    fn ring_host(&self) {
+        if let Some(program) = self.program.upgrade() {
+            program.ring_host();
+        }
     }
 
     /// Start a drain of `id`'s mailbox when it is idle and holds messages.
@@ -2829,7 +2838,7 @@ impl RuntimeKernel {
         if !pool.procs.with(process, |proc| proc.answering.contains(&thread)).unwrap_or(false) {
             return None;
         }
-        let (reply, waiting) = pool.viewer_dispatches.reply_to();
+        let (reply, waiting) = pool.viewer_dispatches.reply_to(&pool.program);
         let why = format!("process {process:?} waits on the host's answer to its ask: a host's wait on it would wait on its own answer");
         tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?process, "owner:host-wait-on-answering-process-refused");
         reply.send(Err(crate::resumable::DispatchError::Down(super::call::Down::Refused(why))));
@@ -4127,6 +4136,32 @@ mod store_call_tests {
         let _unit = stepping(&turn);
         let _seam = turn.enter_store_seam();
         assert!(matches!(turn.unit_owner("Line", Some("k1")).unwrap(), UnitOwner::Call(..)));
+    }
+
+    // G-ORBITAL-CORE-422: a host asleep on the bell reads `owner_work_in_flight` when it rings, so whatever ends that work
+    // rings after it has ended, with no turn left to ring for it.
+    #[test]
+    fn work_in_flight_that_ends_with_no_turn_left_rings_the_hosts_bell() {
+        let kernel = served_on(true, serde_json::json!({ "name": "idle", "typeContractVersion": 1, "orbitals": [] }));
+        let pool = Arc::clone(kernel.owner_pool());
+        let bell = kernel.host_wake();
+        let rings = |what: &str, end: &mut dyn FnMut()| {
+            let before = bell.generation();
+            end();
+            assert_ne!(bell.generation(), before, "{what} ended and rang nothing");
+        };
+        let who = ProcessId::Session("bo".to_string());
+        pool.procs.with_or_new(&who, |proc| proc.asking += 1);
+        let mut asking = Some(AskingHold { pool: Arc::clone(&pool), process: who });
+        rings("an ask", &mut || drop(asking.take()));
+        assert!(!kernel.owner_work_in_flight());
+        let mut open = Some(pool.viewer_dispatches_reply_to());
+        assert!(kernel.owner_work_in_flight());
+        rings("a dispatch's open reply", &mut || drop(open.take()));
+        assert!(!kernel.owner_work_in_flight());
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        let mut turn = Some(turn);
+        rings("a park's wake", &mut || pool.park_until(ProcessId::Program, turn.take().unwrap(), None, |wake| wake()));
     }
 
     // P-058 L1: a turn of the program's mailbox parked on a store call holds that mailbox: its other messages wait; the rest

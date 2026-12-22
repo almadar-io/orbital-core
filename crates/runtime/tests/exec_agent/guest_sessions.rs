@@ -3721,7 +3721,10 @@ mod kernel_step {
     #[test]
     fn control_sched_reads_without_options_answer_the_asking_kernel() {
         let kernel = sched_reading(json!([["sched/queues"], ["sched/queues", { "guest": "self" }]]));
-        assert_eq!(step(&kernel, 0), step(&kernel, 1));
+        let (own, named) = (step(&kernel, 0), step(&kernel, 1));
+        assert_eq!(own[0]["queue"], "here", "{own}");
+        // The slots after it are the whole process's, so another kernel's work moves them between the two reads.
+        assert_eq!(own[0], named[0]);
     }
 
     fn delivery(payload: serde_json::Value) -> serde_json::Value {

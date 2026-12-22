@@ -578,8 +578,8 @@ mod guest_ticker {
         let clock: orbital_core_runtime::config::DispatchClock = {
             let armed = Arc::clone(&armed);
             Arc::new(move || {
-                // The tick's run crashes; the clock's own timer, which reads the time to find what is due, does not.
-                if armed.load(Ordering::SeqCst) && std::thread::current().name() != Some("orb-clock") {
+                // The clock's own pass reads no time here: no deadline is armed, so only the tick's run crashes.
+                if armed.load(Ordering::SeqCst) {
                     panic!("an injected tick crash");
                 }
                 1_000.0
