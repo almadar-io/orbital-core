@@ -4,6 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::completion_route::{RouteEnd, RouteRun};
 use super::owners::{AnswerOn, CalledAnswer, ChildWait, HostHandle, OwnerRunner, YieldedTurn};
+use super::process::Sender;
 use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
 use super::RuntimeKernel;
 use crate::resumable::{Asking, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, LaterDone, PendingRequest, Progress, Turn};
@@ -11,14 +12,33 @@ use orbital_core_base::value::Value;
 use std::sync::{Arc, Weak};
 
 /// The identity of one host answer: a dispatch its host sends from inside the answer names it, and the process whose
-/// work waits on the answer admits that dispatch beside the waiting work (EXEC-CONC-3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AskId(u64);
+/// work waits on the answer admits that dispatch beside the waiting work (EXEC-CONC-3). It also says whether its asker
+/// waits in place for the answer, which is no part of its identity (EXEC-CONC-14).
+#[derive(Clone, Copy, Debug)]
+pub struct AskId(u64, Sender);
+
+impl PartialEq for AskId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for AskId {}
+
+impl core::hash::Hash for AskId {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl AskId {
     pub(crate) fn mint() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        AskId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        AskId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), Sender::Waits)
+    }
+
+    pub(crate) fn sender(&self) -> Sender {
+        self.1
     }
 }
 
@@ -41,6 +61,12 @@ impl Answering {
 
     pub(crate) fn of(ask: AskId, dispatch: u64, pool: Option<u64>, parked: bool) -> Self {
         Answering { ask, dispatch: Some(dispatch), pool, parked, host: None }
+    }
+
+    /// This answer for work of an ask that completes later ([`IoRequest::completes_later`]): its asker waits on nothing.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn unwaited(self) -> Self {
+        Answering { ask: AskId(self.ask.0, Sender::DoesNotWait), ..self }
     }
 
     /// This answer for a turn whose asks the host answers under `token`.

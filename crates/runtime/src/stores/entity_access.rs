@@ -22,6 +22,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::shared_entity::SharedEntity;
 use orbital_core_base::value::Value;
 use std::collections::HashMap;
+use crate::kernel::reads_root;
 
 /// Every literal an expression compares against `@user.<field>` (any field),
 /// keyed by field name — the `SExpression` twin of `orbital-compiler`'s
@@ -559,6 +560,10 @@ pub fn apply_read_access(
     if policy.is_none() && filter.is_none() {
         return Ok(());
     }
+    if let Some(fault) = policy.and_then(|policy| unjudged_policy(policy, ctx)) {
+        rows.clear();
+        return Err(fault);
+    }
     let evaluator = Evaluator::new();
     let before = rows.len();
     let roles = [
@@ -690,6 +695,9 @@ pub fn check_mutation_access(
     let predicate = policy
         .expression()
         .map_err(|err| Denied::Unjudged(AccessDenied(format!("{entity_type}: the access policy has no expression form: {err}"))))?;
+    if let Some(fault) = unjudged_held(predicate, ctx) {
+        return Err(Denied::Unjudged(AccessDenied(fault.to_string())));
+    }
     let mut row_ctx = ctx.clone();
     row_ctx.set_entity(row.clone());
     let evaluator = Evaluator::new();
@@ -795,6 +803,9 @@ pub fn check_field_updates(
                 }
             }
             FieldUpdate::Policy(predicate) => {
+                if let Some(fault) = unjudged_held(predicate, ctx) {
+                    return Err(Denied::Unjudged(AccessDenied(fault.to_string())));
+                }
                 let mut row_ctx = ctx.clone();
                 row_ctx.set_entity(existing.clone());
                 match Evaluator::new().evaluate(predicate, &row_ctx).and_then(|v| Ok(v.boolean()?)) {
@@ -1135,6 +1146,11 @@ pub fn plan_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Planned,
         ))));
     }
     let prepared = prepare_new_row(policies, op, data, ctx.now_millis(), Blank::Null);
+    let computes = matches!(op, PersistOperation::Create | PersistOperation::Upsert)
+        || (op == PersistOperation::Update && !matches!(existing, Existing::Absent));
+    if let Some(fault) = policies.derived_fields.iter().filter(|_| computes).find_map(|(_, expr)| unjudged_held(expr, ctx)) {
+        return Err(Denied::Unjudged(AccessDenied(fault.to_string())));
+    }
     let (data, derived_row) = if policies.derived_fields.is_empty() {
         (prepared, None)
     } else {
@@ -1479,6 +1495,67 @@ fn bind_memberships<'a>(
     let named = Value::array(directives.iter().map(|directive| (*directive).clone()).collect::<Vec<Value>>());
     let (bound, fault) = resolve_memberships(&named, identity_fields, source, ctx)?;
     Ok((std::borrow::Cow::Owned(bound), fault))
+}
+
+/// The local a write's or read's context carries a membership fault in, until a rule that reads `@held` judges it.
+/// No `.lolo` name can spell it.
+const HELD_FAULT: &str = "held:fault";
+
+/// The membership fault `ctx` carries, when `rule` reads `@held` anywhere: the rule cannot be judged.
+fn unjudged_held(rule: &SExpression, ctx: &BindingContext) -> Option<ReadFault> {
+    let fault = ctx.resolve(HELD_FAULT)?;
+    if !reads_root(rule, &|root| root == HELD_ROOT) {
+        return None;
+    }
+    let text = |key: &str| fault.get_path(key).as_deref().and_then(Value::as_str).unwrap_or_default().to_string();
+    Some(ReadFault { entity: text("entity"), message: text("message") })
+}
+
+/// [`unjudged_held`] of an expression held as a value, a persist's `where:` body.
+pub(crate) fn unjudged_value(rule: &Value, ctx: &BindingContext) -> Option<ReadFault> {
+    unjudged_held(&SExpression::try_from(rule.clone()).ok()?, ctx)
+}
+
+/// [`unjudged_held`] of a declared directive.
+pub(crate) fn unjudged_policy(policy: &Policy, ctx: &BindingContext) -> Option<ReadFault> {
+    unjudged_held(policy.expression().ok()?, ctx)
+}
+
+fn carrying(mut ctx: BindingContext, fault: ReadFault) -> BindingContext {
+    let mut carried = orbital_core_base::value::ValueMap::default();
+    carried.insert("entity".into(), Value::string(fault.entity));
+    carried.insert("message".into(), Value::string(fault.message));
+    ctx.set_local(HELD_FAULT, Value::object(carried));
+    ctx
+}
+
+/// [`bind_held_read`] for a persist, whose judging rule is not chosen yet: a failed membership read, or an entity
+/// `@held` cannot key by the viewer, is carried in the context and leaves only a rule that reads `@held` unjudged.
+/// `Err` is a membership read still awaited.
+pub fn bind_held_persist<'a>(
+    directives: &[&Value],
+    identity_fields: &HashMap<String, String>,
+    source: &dyn crate::entity_source::EntitySource,
+    ctx: &'a BindingContext,
+) -> Result<std::borrow::Cow<'a, BindingContext>, ReadFault> {
+    let (bound, fault) = bind_memberships(directives, identity_fields, source, ctx)?;
+    Ok(match fault {
+        Some(fault) => std::borrow::Cow::Owned(carrying(bound.into_owned(), fault)),
+        None => bound,
+    })
+}
+
+/// The answer of a persistence handler that holds no store of memberships: a rule that reads `@held` is unjudged.
+pub fn without_memberships<'a>(directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+    let mut references = Vec::new();
+    directives.iter().for_each(|directive| held_references(directive, &mut references));
+    match references.into_iter().next() {
+        Some((entity, _)) => {
+            let fault = ReadFault { entity, message: "no store of memberships to read".to_string() };
+            std::borrow::Cow::Owned(carrying(ctx.clone(), fault))
+        }
+        None => std::borrow::Cow::Borrowed(ctx),
+    }
 }
 
 pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identity_field, user_field_of};

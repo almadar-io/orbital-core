@@ -650,7 +650,7 @@ impl crate::kernel::Turn<'_> {
             ctx.set_state(Value::string(new_state.clone()));
             ctx.from_state = Some(std::sync::Arc::from(current_state.current_state.as_str()));
             ctx.to_state = Some(std::sync::Arc::from(new_state.as_str()));
-            let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name), true);
+            let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name), super::step_effects::RunTrace::Kept);
             drop(site);
             let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
             drop(unit_steps);

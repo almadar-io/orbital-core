@@ -517,11 +517,6 @@ impl IoRequest {
         }
     }
 
-    /// Whether answering this ask never waits on I/O: a keyed ask at a call site completes later (the host books it and
-    /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. An `os` op completes later only
-    /// when its port declares it does ([`OsOp::defers_completion`]) or it is a stream; a keyed call of any other op (a
-    /// connect, a spawn, a `kv` write) is answered when it is made. Every other ask is synchronous host I/O, which a
-    /// scheduler thread hands to the I/O pool (S9, P-058 W19b-2).
     /// The unkeyed guest work this ask carries when it answers through a callback: a parked turn's answerer starts it and
     /// waits on no thread for it (G-ORBITAL-CORE-366).
     pub fn later_guest_work(&self) -> Option<&GuestWorkOnce> {
@@ -562,6 +557,11 @@ impl IoRequest {
         }
     }
 
+    /// Whether answering this ask never waits on I/O: a keyed ask at a call site completes later (the host books it and
+    /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. An `os` op completes later only
+    /// when its port declares it does ([`OsOp::defers_completion`]) or it is a stream; a keyed call of any other op (a
+    /// connect, a spawn, a `kv` write) is answered when it is made. Every other ask is synchronous host I/O, which a
+    /// scheduler thread hands to the I/O pool (S9, P-058 W19b-2).
     pub fn answers_without_io(&self) -> bool {
         match self {
             IoRequest::CallService { key, site, .. } => key.is_some() && site.is_some(),
@@ -584,7 +584,6 @@ impl IoRequest {
     }
 }
 
-/// The events a `call-service` call site routes its outcome and live messages to.
 /// Who an ask is made for, carried by the ask (P-058 step 11): the session the asking step runs in, or for a program-session
 /// step the viewer it works for (EXEC-FIELD-3). `None` is the program session.
 /// The kernel's sink adds the tab the asking dispatch serves and the route mount whose work it is (P-058 step 11 W9), so
@@ -683,6 +682,7 @@ impl PartialEq for Asker {
 
 impl Eq for Asker {}
 
+/// The events a `call-service` call site routes its outcome and live messages to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CallRoutes {
     pub success: Option<String>,

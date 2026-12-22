@@ -118,13 +118,7 @@ impl RuntimeKernel {
                         orbital: orbital.to_string(),
                         name: page.name.clone(),
                         path: page.path.clone(),
-                        traits: page
-                            .traits
-                            .iter()
-                            .flatten()
-                            .filter_map(|t| t.trait_name())
-                            .map(str::to_string)
-                            .collect(),
+                        traits: page.listed_traits().map(str::to_string).collect(),
                         label: page.label.clone(),
                         is_initial: page.is_initial == Some(true),
                         is_not_found: page.is_not_found == Some(true),

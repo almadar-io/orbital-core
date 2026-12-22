@@ -213,7 +213,7 @@ fn one_host_thread_on_a_calling_thread_kernel_reaches_its_rows_in_order() {
         }
     }
     until("every row stepped", || !kernel.owner_work_in_flight());
-    let delivered: Vec<String> = schedule.recorded().into_iter().filter(|entry| entry.message == RecordedMessage::Call).map(|entry| entry.process).collect();
+    let delivered: Vec<String> = schedule.recorded().into_iter().filter(|entry| entry.message() == RecordedMessage::Call).map(|entry| entry.process).collect();
     assert_eq!(delivered.len(), 6, "{delivered:?}");
     for (at, process) in delivered.iter().enumerate() {
         assert!(process.ends_with(&format!("#k{at}")), "the rows were reached out of order: {delivered:?}");

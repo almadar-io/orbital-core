@@ -19,6 +19,7 @@ use crate::tick_clock::Calendar;
 use crate::kernel::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
 use crate::kernel::viewer_dispatch::{AnswerThen, DispatchName, DispatchStart, Notice, PostTo, ViewerDispatch, ViewerReply};
 use crate::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
+use crate::kernel::process::Sender;
 use crate::kernel::{Answering, AskId, EntryError, KernelError, LiveStream, RuntimeKernel, SessionStream};
 use crate::entity_source::EntitySource;
 use crate::effects::response::{EventRequest, EventResponse};
@@ -679,7 +680,8 @@ impl Core {
             }
             let turn = self.kernel.host_turn(run.runs_in());
             match message {
-                Some(message) => message.carrying(turn).post_dispatch(dispatch, to),
+                // The posting message answers `Queued` and concludes by continuation: nothing waits in place.
+                Some(message) => message.carrying(turn).post_dispatch(dispatch.sent_by(Sender::DoesNotWait, &message.origin()), to),
                 None => turn.post_dispatch(dispatch, to),
             }
         };
@@ -1058,7 +1060,7 @@ impl EmbeddedServer {
     pub fn tick_pass(&self, now_ms: u64) -> BTreeMap<String, Vec<FiredTick>> {
         let due = self.kernel.due_ticks_at(now_ms, || Calendar::at(self.kernel.clock_now() as i64));
         let mut by_orbital: BTreeMap<String, Vec<FiredTick>> = BTreeMap::new();
-        for (trait_name, tick) in due {
+        for crate::tick_clock::TickRef { trait_name, tick } in due {
             let Some(orbital) = self.kernel.tick_orbital(&trait_name, &tick) else { continue };
             let orbital = orbital.as_str();
             let entry = FiredTick { trait_name: trait_name.to_string(), tick: tick.to_string() };
@@ -3067,6 +3069,80 @@ mod published_live_tests {
         let server = desk(json!(["log", "go"]));
         go(&server);
         assert!(server.wake(0).relayed.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod relayed_tick_tests {
+    use super::*;
+    use orbital_core_base::bus_event::tick_event_key;
+    use serde_json::json;
+
+    /// `Pulse`'s tick `beat` over `Note`, read under `read_policy`.
+    fn board(read_policy: serde_json::Value) -> EmbeddedServer {
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
+            "name": "own", "typeContractVersion": 1, "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "read_policy": read_policy,
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
+                "traits": [{ "name": "Pulse", "linkedEntity": "Note",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                    "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "beat"]] }] }] }] }))
+        .unwrap();
+        EmbeddedServer::new(schema).unwrap()
+    }
+
+    fn relayed(server: &EmbeddedServer) -> crate::effects::LiveBroadcastItem {
+        server.tick_pause();
+        let request = tick_request(&FiredTick { trait_name: "Pulse".to_string(), tick: "beat".to_string() });
+        assert!(server.relay_tick("Desk", &request, 0));
+        let mut items = server.wake(DEFAULT_WINDOW_MS).relayed;
+        assert_eq!(items.len(), 1);
+        items.remove(0)
+    }
+
+    const DEFAULT_WINDOW_MS: u64 = crate::embed::tick_relay::DEFAULT_TICK_RELAY_INTERVAL_MS;
+
+    fn publish(server: &EmbeddedServer, item: &crate::effects::LiveBroadcastItem) -> Vec<u64> {
+        let streams = server.live_publish(&serde_json::to_string(item).unwrap()).unwrap();
+        orbital_core_base::json_value::from_json_str(&streams).unwrap()
+    }
+
+    #[test]
+    fn a_relayed_server_tick_names_its_ticking_trait() {
+        let item = relayed(&board(json!(true)));
+        assert_eq!(item.source.r#trait.as_deref(), Some("Pulse"));
+    }
+
+    #[test]
+    fn a_relayed_server_tick_does_not_fail_a_peers_stream() {
+        let server = board(json!(true));
+        let stream = server.open_live_stream("tab-a", None).unwrap();
+        assert_eq!(publish(&server, &relayed(&server)), [stream]);
+        let frame = server.live_stream_next(stream).expect("the stream stays open");
+        assert!(frame.contains(&tick_event_key("beat")), "{frame}");
+        assert_eq!(server.live_stream_next(stream).expect("no error follows"), "null");
+    }
+
+    #[test]
+    fn control_a_tick_with_no_peers_relays_to_no_stream() {
+        let server = board(json!(true));
+        assert!(publish(&server, &relayed(&server)).is_empty());
+    }
+
+    // G-ORBITAL-CORE-544: pins current behaviour, not the target (the tick item carries no row to judge).
+    #[test]
+    fn today_a_relayed_tick_under_a_row_read_rule_is_dropped_silently() {
+        let server = board(json!(["=", "@entity.owner", "@user.id"]));
+        server.kernel.host_turn(Some("ana")).bind_test_identity(Value::object(orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from("ana"))])));
+        let stream = server.open_live_stream("ana", None).unwrap();
+        let tick = relayed(&server);
+        assert!(publish(&server, &tick).is_empty());
+        assert_eq!(server.live_stream_next(stream).expect("the stream does not fail"), "null");
+
+        let mut owned = tick;
+        owned.payload = Some(Value::object(orbital_core_base::value::ValueMap::from_iter([("owner".into(), Value::from("ana"))])));
+        assert_eq!(publish(&server, &owned), [stream], "control: a row the peer owns reaches it");
     }
 }
 

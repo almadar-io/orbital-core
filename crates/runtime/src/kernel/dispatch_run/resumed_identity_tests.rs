@@ -333,7 +333,7 @@ struct Fired {
     /// The earliest armed deadline once the ask's answer ran.
     armed: Option<f64>,
     /// The deadline ticks due once their instant passed.
-    due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>,
+    due: crate::tick_clock::DueTicks,
     /// The boot trait's state after the host's tick pass ran the due ticks: `fired` when the deadline fired.
     answerer: String,
 }
@@ -387,7 +387,7 @@ fn drive_deadline(in_completion: bool, ask_key: &str) -> Fired {
     let armed = kernel.next_deadline_ms();
     std::thread::sleep(Duration::from_millis(60));
     let due = kernel.due_deadline_ticks();
-    for (trait_name, tick) in &due {
+    for crate::tick_clock::TickRef { trait_name, tick } in &due {
         let progress = kernel.host_turn(None).start_dispatch_tick(trait_name, None, tick).expect("the tick started");
         sink.drive(progress).expect("the tick ran");
     }

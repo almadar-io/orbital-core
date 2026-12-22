@@ -208,6 +208,8 @@ pub struct ViewerDispatch {
     pub(crate) for_ask: Option<super::process_drive::AskId>,
     /// The works this dispatch is part of: whoever waits on one of them waits on it (EXEC-CONC-14).
     pub(crate) origin: super::process::Origin,
+    /// Whether its sender waits for the reply: no turn on its way adds works to a send nobody waits on.
+    sender: super::process::Sender,
     /// The token a host-answered kernel's host answers this dispatch's asks under: its turn parks on host asks with it
     /// ([`super::here_runner::HereRunner::park_asked`]) instead of answering them in a scope.
     pub(crate) asked_by_host: Option<u64>,
@@ -223,7 +225,24 @@ impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), asked_by_host: None, scope: None, locale: None, _ticket }
+        ViewerDispatch { client_id, lineage, start, target: None, for_ask: None, origin: super::process::Origin::root(), sender: super::process::Sender::Waits, asked_by_host: None, scope: None, locale: None, _ticket }
+    }
+
+    /// This dispatch sent by `sender`, a step that is part of `works`.
+    pub(crate) fn sent_by(mut self, sender: super::process::Sender, works: &super::process::Origin) -> Self {
+        self.origin = match sender {
+            super::process::Sender::Waits => works.clone(),
+            super::process::Sender::DoesNotWait => works.for_unwaited_send(),
+        };
+        self.sender = sender;
+        self
+    }
+
+    /// Add the works of a turn on this dispatch's way, when its sender waits.
+    pub(crate) fn join_waited(&mut self, works: &super::process::Origin) {
+        if self.sender == super::process::Sender::Waits {
+            self.origin.join(works);
+        }
     }
 
     /// This dispatch with its host asks answered under `token` (a host-answered kernel's embedded server).
@@ -287,10 +306,6 @@ pub(crate) struct AnswerContinuation {
 }
 
 impl AnswerContinuation {
-    pub(crate) fn new(then: AnswerThen, reply: Reply) -> Self {
-        AnswerContinuation { rest: Some((then, reply)), for_ask: None, origin: super::process::Origin::root() }
-    }
-
     pub(crate) fn run(mut self, turn: &super::Turn<'_>) {
         if let Some((then, reply)) = self.rest.take() {
             then(Ok((turn, reply)));

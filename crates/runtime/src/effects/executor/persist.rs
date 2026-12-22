@@ -68,6 +68,9 @@ impl EffectExecutor {
             return Err(ArgError::Refused("persist `where:` reads the row through its parameter, never `@entity`".to_string()));
         }
         let body = bind_row_param(body, &format!("@{param}"));
+        if let Some(fault) = crate::entity_access::unjudged_value(&body, ctx) {
+            return Err(ArgError::Unevaluated(fault.to_string()));
+        }
         compile_predicate(&body, ctx, PredicateRole::Filter, &|f| f == "id" || declared_required.iter().any(|r| r == f))
             .map(Some)
             .map_err(|why| match why {
@@ -330,6 +333,8 @@ impl EffectExecutor {
         let ctx = &*crate::entity_access::write_context(operation, ctx);
         match policy {
             None => Ok(None),
+            // A carried membership fault is judged on the read path, never compiled over an unbound `@held`.
+            Some(policy) if crate::entity_access::unjudged_policy(policy, ctx).is_some() => Err(()),
             Some(policy) => compile_predicate(policy.value(), ctx, PredicateRole::Filter, &|f| {
                 f == "id" || declared_required.iter().any(|r| r == f)
             })
@@ -671,7 +676,10 @@ impl EffectExecutor {
             ReadScope::Unscoped => None,
         };
         let mut rows = vec![persistence.read(entity_type, entity_id)?];
-        crate::entity_access::apply_read_access(&mut rows, policy.as_ref(), None, ctx, entity_type).map_err(|fault| fault.to_string())?;
+        crate::entity_access::apply_read_access(&mut rows, policy.as_ref(), None, ctx, entity_type).map_err(|fault| {
+            *code = RefusedAs::Unevaluated;
+            fault.to_string()
+        })?;
         rows.pop().ok_or_else(|| {
             *code = RefusedAs::Code(ServerEffectCode::Denied);
             format!("@Read denied: the declared `@read` of `{entity_type}` hides this row")
@@ -715,23 +723,12 @@ impl EffectExecutor {
             let table = self.access_table();
             let policies = table.get(entity_type);
             let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
-            let bound = if operation == PersistOperation::Read {
-                match persistence.bind_held_read(&directives, ctx) {
-                    Ok(bound) => bound,
-                    Err(fault) => {
-                        let message = fault.to_string();
-                        self.log_store_failure("Persist", entity_type, &message);
-                        return Self::failed_write(effect, &message, RefusedAs::Plain);
-                    }
-                }
-            } else {
-                match persistence.bind_held_read(&directives, ctx) {
-                    Ok(bound) => bound,
-                    Err(fault) => {
-                        let (message, code) = Self::refusal(Denied::Unjudged(AccessDenied(fault.to_string())));
-                        self.log_store_failure("Persist", entity_type, &message);
-                        return Self::failed_write(effect, &message, code);
-                    }
+            let bound = match persistence.bind_held_read(&directives, ctx) {
+                Ok(bound) => bound,
+                Err(fault) => {
+                    let (message, code) = Self::refusal(Denied::Unjudged(AccessDenied(fault.to_string())));
+                    self.log_store_failure("Persist", entity_type, &message);
+                    return Self::failed_write(effect, &message, code);
                 }
             };
             let ctx = &*bound;
@@ -938,6 +935,13 @@ mod no_handler_tests {
     }
 
     impl PersistenceHandler for NoPutBack {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             let title = data.as_object().and_then(|o| o.get("title")).and_then(Value::as_str);
             if title == Some("old")

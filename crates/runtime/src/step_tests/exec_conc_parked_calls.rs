@@ -800,8 +800,8 @@ fn a_unit_calling_another_unit_parks_and_resumes_through_its_mailbox() {
     until("the caller is parked and its callee is held", || table(&served.kernel, "parkedOwnerCalls") == 1 && served.held.load(Ordering::SeqCst) == 1);
     // A turn is recorded after it ran, maybe after its answer (the warm-up's too): each is named by its process and
     // awaited before what must follow it starts.
-    let position = |ran: &[RecordedEntry], message: RecordedMessage, process: &str| ran.iter().position(|e| e.message == message && e.process == process);
-    let called_at = |ran: &[RecordedEntry]| ran.iter().position(|e| e.message == RecordedMessage::Call);
+    let position = |ran: &[RecordedEntry], message: RecordedMessage, process: &str| ran.iter().position(|e| e.message() == message && e.process == process);
+    let called_at = |ran: &[RecordedEntry]| ran.iter().position(|e| e.message() == RecordedMessage::Call);
     until("the asking turn and the callee's turn are recorded", || {
         let ran = schedule.recorded();
         position(&ran, RecordedMessage::Dispatch, "session:caller").is_some() && called_at(&ran).is_some()
@@ -838,7 +838,7 @@ fn control_a_unit_with_no_call_never_parks() {
     assert!(sent);
     result.expect("the dispatch succeeded");
     assert_eq!(table(&served.kernel, "parksOnOwnerCalls"), parks);
-    assert!(!schedule.recorded().iter().any(|e| e.message == RecordedMessage::Continue), "{:?}", schedule.recorded());
+    assert!(!schedule.recorded().iter().any(|e| e.message() == RecordedMessage::Continue), "{:?}", schedule.recorded());
     no_call_left(&served.kernel, "a dispatch with no call");
 }
 
@@ -2348,10 +2348,10 @@ mod own_legs {
         ended.recv_timeout(BOUND).expect("the parked asker resumed").expect("the submit ended");
         answered_both(&opened.kernel);
         assert!(opened.kernel.next_deadline_in_ms().is_some(), "the asker's arm never ran");
-        until("the asker's resume is recorded", || schedule.recorded().iter().any(|e| e.message == RecordedMessage::Continue));
+        until("the asker's resume is recorded", || schedule.recorded().iter().any(|e| e.message() == RecordedMessage::Continue));
         let ran = schedule.recorded();
-        let asked = ran.iter().position(|e| e.message == RecordedMessage::Dispatch).unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
-        let resumed = ran.iter().position(|e| e.message == RecordedMessage::Continue).unwrap_or_else(|| panic!("the resume: {ran:?}"));
+        let asked = ran.iter().position(|e| e.message() == RecordedMessage::Dispatch).unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
+        let resumed = ran.iter().position(|e| e.message() == RecordedMessage::Continue).unwrap_or_else(|| panic!("the resume: {ran:?}"));
         assert!(asked < resumed, "{ran:?}");
         assert_eq!(ran[resumed].process, ran[asked].process, "the asker resumes on its own process: {ran:?}");
     }
@@ -2360,7 +2360,7 @@ mod own_legs {
     fn control_a_list_of_only_own_commands_answers_in_place() {
         let opened = opened();
         let schedule = follow(&opened.kernel);
-        let resumes = || schedule.recorded().iter().filter(|e| e.message == RecordedMessage::Continue).count();
+        let resumes = || schedule.recorded().iter().filter(|e| e.message() == RecordedMessage::Continue).count();
         let submit = |cmds: serde_json::Value| {
             let (parked, resumed) = (parks(&opened.kernel), resumes());
             submitted(&opened.kernel, cmds).recv_timeout(BOUND).expect("the submit ended").expect("the submit succeeded");

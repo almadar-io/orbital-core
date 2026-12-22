@@ -566,7 +566,7 @@ fn away_clock() -> TickClock {
 }
 
 fn due_at(clock: &mut TickClock, now_ms: u64) -> Vec<String> {
-    clock.due(now_ms, || Calendar::at(0)).into_iter().map(|(_, tick)| tick.to_string()).collect()
+    clock.due(now_ms, || Calendar::at(0)).into_iter().map(|due| due.tick.to_string()).collect()
 }
 
 #[test]

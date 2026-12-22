@@ -3,6 +3,7 @@
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::os::{OsError, OsErrorKind};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -298,14 +299,57 @@ fn nested(inner: Json) -> Served {
         json!([ask_key(), ["fetch", "Note", { "id": "inner", "emit": { "success": "TOLD", "failure": "UNTOLD" } }]]),
         json!([]),
     );
+    called(outer, driver("Notes", "Echo", inner, json!([])))
+}
+
+/// `Desk.GO` calls `Node` k1's `GO` under the two store drivers; `Desk.PING` is a declared input of the caller.
+fn called(rows: Json, notes: Json) -> Served {
     let fields = json!([{ "name": "key", "type": "string" }, { "name": "id", "type": "string" }, { "name": "peer", "type": "string" }]);
     let desk = json!({ "name": "Desk", "linkedEntity": "Job",
         "emits": [{ "event": "READ", "scope": "external", "payloadSchema": fields }],
-        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-            { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "READ", { "key": "k1", "id": "a", "peer": "" }]] }] } });
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+            "events": [{ "key": "GO", "name": "GO", "input": true }, { "key": "PING", "name": "PING", "input": true, "payloadSchema": key_schema() }],
+            "transitions": [
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "READ", { "key": "k1", "id": "a", "peer": "" }]] },
+                { "from": "idle", "to": "idle", "event": "PING", "effects": [] }] } });
     let mut row = node(got(), json!([]));
     row["listens"].as_array_mut().expect("Node listens").push(json!({ "event": "READ", "triggers": "GO", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }));
-    store_program_with(vec![row, feeder(), desk], outer, driver("Notes", "Echo", inner, json!([])))
+    store_program_with(vec![row, feeder(), desk], rows, notes)
+}
+
+/// The `Rows` driver waits (so `Node` k1 is parked on its read), then dispatches `Desk.PING` keyed (the program's message) and answers the read on
+/// that dispatch's completion.
+fn keyed_back() -> Served {
+    let tell = json!(["program/dispatch", "Work.Desk.PING", { "key": "k1" }, { "key": "tell", "emit": { "success": "TOLD", "failure": "UNTOLD" } }]);
+    called(driver("Rows", "Mirror", json!([ask_key(), os_wait()]), json!([tell])), waiting("Notes", "Echo"))
+}
+
+// The send carries only the driver's store call; `Desk` waits on its call to k1, which waits on that store call.
+#[test]
+fn a_drivers_keyed_dispatch_into_the_session_that_waits_on_its_asker_is_refused_as_a_self_wait() {
+    bounded(|| {
+        let served = keyed_back();
+        let desk = post(&served, "Desk", None, "GO", json!({}));
+        asks(&served, 1);
+        settle();
+        complete(&served, 0);
+        answered(&desk, "Desk.GO");
+        assert!(note(&served, "Node", Some("k1")).contains(REFUSAL), "{}", note(&served, "Node", Some("k1")));
+    });
+}
+
+// The same dispatch, with k1 reading for a host thread: the program waits on nothing.
+#[test]
+fn control_a_drivers_keyed_dispatch_into_an_idle_session_runs() {
+    bounded(|| {
+        let served = keyed_back();
+        let row = post(&served, "Node", Some("k1"), "GO", json!({ "id": "a", "peer": "" }));
+        asks(&served, 1);
+        settle();
+        complete(&served, 0);
+        answered(&row, "k1's read");
+        assert_eq!(note(&served, "Node", Some("k1")), "got");
+    });
 }
 
 // Cycle: the program waits on its call to k1; k1 waits on the outer frame, that on the inner one; the inner driver's
@@ -438,16 +482,33 @@ fn run_ticking(served: &Served) {
     answered(&row, "k1's read");
 }
 
-// Cycle: the frame is asking (`Proc.asking`, `Asker.wait` = the tick); the beat's identical read follows the frame's own
-// call, so the program's turn waits on that frame (`Proc.waits`) and the frame on the tick.
+// The frame is asking (`Proc.asking`, `Asker.wait` = the tick), so the beat's identical read does not follow the
+// frame's own call: it opens its own, whose driver run waits until the test fails its `os/wait` and then answers.
 #[test]
-fn an_asked_tick_whose_fetch_joins_the_askers_own_read_is_refused() {
+fn an_asked_tick_whose_fetch_would_join_its_askers_open_read_reads_on_its_own() {
     bounded(|| {
         let beat = json!(["fetch", "Ticket", { "id": "same", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]);
-        let served = ticking_driver(beat);
-        run_ticking(&served);
-        let (row, tick) = (note(&served, "Line", Some("k1")), note(&served, "Pulse", None));
-        assert!(row.contains(REFUSAL) || tick.contains(REFUSAL), "row: {row} / tick: {tick}");
+        let again = json!(["os/wait", 7, { "key": "again", "emit": { "success": "WAITED", "failure": "WAIT_FAILED" } }]);
+        let tick = json!(["program/tick", { "emit": { "success": "TOLD", "failure": "UNTOLD" } }]);
+        let mut rows = driver("Rows", "Mirror", json!([ask_key(), os_wait()]), json!([again, tick]));
+        for transition in rows["traits"][0]["stateMachine"]["transitions"].as_array_mut().expect("the driver's transitions") {
+            if transition["event"] == "WAIT_FAILED" {
+                transition["effects"] = json!([found()]);
+            }
+        }
+        let served = ticked(json!([]), json!([["set", "@entity.note", "got"]]), beat, rows);
+        let row = post(&served, "Line", Some("k1"), "READ", json!({}));
+        asks(&served, 1);
+        complete(&served, 0);
+        asks(&served, 3);
+        let (key, site) = served.asked.lock().unwrap()[2].clone();
+        let sink = Arc::clone(&served.sink);
+        std::thread::spawn(move || sink.complete(&site, &key, Err(OsError::new(OsErrorKind::Io, "the test's own read"))))
+            .join()
+            .unwrap();
+        answered(&row, "k1's read");
+        assert_eq!(note(&served, "Line", Some("k1")), "got", "program/tick did not answer success");
+        until("the tick's read was answered", || note(&served, "Pulse", None) == "seen");
     });
 }
 
@@ -565,5 +626,79 @@ fn control_the_next_firing_of_the_same_tick_is_not_refused() {
             assert_eq!(field(&served, "Pulse", None, "count").as_f64(), Some(f64::from(round + 1)), "the beat did not fire");
             past_interval(&served);
         }
+    });
+}
+
+/// A viewer's `Front.GO` is heard by the program-wide `Seeder`, which dispatches `target` of its own program while the
+/// viewer's session waits on the call that delivered it; `options` are the dispatch's besides its routes.
+fn asked_for_a_viewer(target: &str, key: Option<&str>, held: bool) -> Served {
+    let [ok, no] = answered_routes("idle");
+    let mut options = routes();
+    if let Some(key) = key {
+        options["key"] = json!(key);
+    }
+    let front = json!({ "name": "Front", "linkedEntity": "Job",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+            "events": [{ "key": "GO", "name": "GO", "input": true }, { "key": "KICK", "name": "KICK" }, { "key": "PING", "name": "PING", "input": true }],
+            "transitions": [
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "KICK", {}]] },
+                { "from": "idle", "to": "idle", "event": "PING", "effects": [] }] } });
+    let mut kick = vec![json!(["program/dispatch", target, {}, options])];
+    if held {
+        kick.push(json!(["fetch", "Ticket", { "id": "held", "emit": { "success": "GOT", "failure": "MISSED" } }]));
+    }
+    let seeder = json!({ "name": "Seeder", "linkedEntity": "Job",
+        "listens": [{ "event": "KICK", "triggers": "KICK", "source": { "kind": "trait", "trait": "Front" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "KICK", "effects": kick },
+            { "from": "idle", "to": "idle", "event": "GOT", "effects": [] },
+            { "from": "idle", "to": "idle", "event": "MISSED", "effects": [] },
+            ok, no] } });
+    let tool = json!({ "name": "Tool", "linkedEntity": "Job",
+        "stateMachine": { "states": [{ "name": "ready", "isInitial": true }, { "name": "done" }],
+            "events": [{ "key": "RUN", "name": "RUN", "input": true }],
+            "transitions": [{ "from": "ready", "to": "done", "event": "RUN", "effects": [] }] } });
+    let work = json!({ "name": "Work", "entity": job(), "traits": [front, seeder, tool], "pages": [
+        { "name": "Desk", "path": "/desk", "traits": [{ "ref": "Front" }] },
+        { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Seeder" }, { "ref": "Tool" }] }] });
+    serve(program(vec![stored("Ticket", "Rows"), work, waiting("Rows", "Mirror")]))
+}
+
+fn viewer_goes(served: &Served) {
+    let turn = served.kernel.host_turn(Some("s-alice"));
+    crate::support::door::run_as(&turn, Some("s-alice"), "Front", None, "GO", Value::Null).expect("the viewer's GO");
+}
+
+// The asker's step holds the viewer's call open on a read until the test completes its driver's `os/wait`.
+#[test]
+fn a_keyed_dispatch_asked_for_a_viewer_runs_while_the_viewers_session_still_waits() {
+    bounded(|| {
+        let served = asked_for_a_viewer("Work.Tool.RUN", Some("t1"), true);
+        let kernel = Arc::clone(&served.kernel);
+        let (tx, went) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let turn = kernel.host_turn(Some("s-alice"));
+            let _ = tx.send(crate::support::door::run_as(&turn, Some("s-alice"), "Front", None, "GO", Value::Null).map(|_| ()).map_err(|e| format!("{e:?}")));
+        });
+        asks(&served, 1);
+        settle();
+        assert!(went.try_recv().is_err(), "the viewer's session is not waiting");
+        complete(&served, 0);
+        assert_eq!(went.recv_timeout(INNER).expect("the viewer's GO"), Ok(()));
+        until("the asker was answered", || !note(&served, "Seeder", None).is_empty());
+        assert_eq!(note(&served, "Seeder", None), "ok");
+        let tool = served.kernel.host_turn(None).get_state("Tool", None).map(|s| s.current_state);
+        assert_eq!(tool.as_deref(), Some("done"));
+    });
+}
+
+// Control: unkeyed, the asking step waits, so a dispatch into the session that waits on it is a cycle.
+#[test]
+fn control_an_unkeyed_dispatch_into_the_process_that_waits_on_it_is_still_refused() {
+    bounded(|| {
+        let served = asked_for_a_viewer("Work.Front.PING", None, false);
+        viewer_goes(&served);
+        until("the asker was answered", || !note(&served, "Seeder", None).is_empty());
+        assert!(note(&served, "Seeder", None).contains(REFUSAL), "{}", note(&served, "Seeder", None));
     });
 }

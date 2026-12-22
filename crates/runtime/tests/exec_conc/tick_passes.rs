@@ -493,8 +493,8 @@ mod guest_ticker {
         fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn due(&self, due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>) {
-            for (trait_name, tick) in due {
+        fn due(&self, due: orbital_core_runtime::tick_clock::DueTicks) {
+            for orbital_core_runtime::TickRef { trait_name, tick } in due {
                 if let Some(armed) = &self.crash {
                     armed.store(true, Ordering::SeqCst);
                 }

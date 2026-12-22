@@ -169,6 +169,20 @@ pub(crate) enum Work {
     Ask(AskId),
 }
 
+impl Work {
+    /// Whether this work can itself wait on further work.
+    pub(crate) fn rests(&self) -> bool {
+        matches!(self, Work::Frame(_) | Work::Call(_))
+    }
+}
+
+/// Whether a message's sender waits in place for its reply: only then is the message part of the sender's works (EXEC-CONC-14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sender {
+    Waits,
+    DoesNotWait,
+}
+
 /// The works a message or turn is part of. Never serialized or recorded. Empty allocates nothing; a clone shares.
 #[derive(Clone, Debug)]
 pub(crate) struct Origin(Option<Arc<[Work]>>);
@@ -185,6 +199,18 @@ impl Origin {
 
     pub(crate) fn part_of(&self, work: &Work) -> bool {
         self.works().contains(work)
+    }
+
+    /// Whether any of these works can wait on further work.
+    pub(crate) fn rests(&self) -> bool {
+        self.works().iter().any(Work::rests)
+    }
+
+    /// What a send nobody waits on is still part of: a store frame stays open until its driver emits the reply, which the
+    /// send's answer may be what it waits for.
+    #[must_use]
+    pub(crate) fn for_unwaited_send(&self) -> Self {
+        self.works().iter().filter(|work| matches!(work, Work::Frame(_))).fold(Origin::root(), |origin, work| origin.also(work.clone()))
     }
 
     /// This origin and `work` too.
@@ -261,34 +287,148 @@ impl RecordedMessage {
 
 /// One message a process started, as the `.lolo` kernel replays it (G-CROSS-993): the recorded-schedule format of the
 /// host twins (`twin.schema.json`, `recordedEntry`). The message's schedule point is spelled from it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedEntry {
     pub process: String,
-    pub message: RecordedMessage,
-    #[serde(rename = "trait", skip_serializing_if = "Option::is_none")]
-    pub trait_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub event: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tick: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    /// The route a mount's dispatch opens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub route: Option<String>,
-    /// A completion's kind, spelled in its point only.
-    #[serde(skip)]
-    pub completion: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub what: RecordedWhat,
     pub units: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parked: Option<bool>,
 }
 
+/// What a recorded message carries, by kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedWhat {
+    Deliver { trait_name: String, event: String },
+    Tick { trait_name: String, tick: String },
+    /// The completion's kind is spelled in its point only, so an entry read from the format has none.
+    Completion { key: String, kind: Option<&'static str> },
+    Call { trait_name: String, event: String },
+    DueTick { trait_name: String, tick: String },
+    Continue { key: String },
+    EndSession { key: String },
+    Dispatch(DispatchTarget),
+    Pass { key: String },
+    HostRun,
+    Drop { key: String },
+}
+
+/// What a recorded dispatch starts at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchTarget {
+    /// Nothing is recording: the names are not copied out.
+    Unnamed,
+    Event { trait_name: String, event: String },
+    Each { event: String },
+    Announce { route: String },
+    Mount { route: String },
+    /// `seeds`, or a kernel entry.
+    Kernel { key: String },
+}
+
+impl serde::Serialize for RecordedEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Written<'a> {
+            process: &'a str,
+            message: RecordedMessage,
+            #[serde(rename = "trait", skip_serializing_if = "Option::is_none")]
+            trait_name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            event: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tick: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            route: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            units: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parked: Option<bool>,
+        }
+        let written = Written {
+            process: &self.process,
+            message: self.message(),
+            trait_name: self.trait_name(),
+            event: self.event(),
+            tick: self.tick(),
+            key: self.key(),
+            route: self.route(),
+            units: self.units,
+            parked: self.parked,
+        };
+        serde::Serialize::serialize(&written, serializer)
+    }
+}
+
 impl RecordedEntry {
-    pub(crate) fn of(process: String, message: RecordedMessage) -> Self {
-        RecordedEntry { process, message, trait_name: None, event: None, tick: None, key: None, route: None, completion: None, units: None, parked: None }
+    pub(crate) fn of(process: String, what: RecordedWhat) -> Self {
+        RecordedEntry { process, what, units: None, parked: None }
+    }
+
+    pub fn message(&self) -> RecordedMessage {
+        match &self.what {
+            RecordedWhat::Deliver { .. } => RecordedMessage::Deliver,
+            RecordedWhat::Tick { .. } => RecordedMessage::Tick,
+            RecordedWhat::Completion { .. } => RecordedMessage::Completion,
+            RecordedWhat::Call { .. } => RecordedMessage::Call,
+            RecordedWhat::DueTick { .. } => RecordedMessage::DueTick,
+            RecordedWhat::Continue { .. } => RecordedMessage::Continue,
+            RecordedWhat::EndSession { .. } => RecordedMessage::EndSession,
+            RecordedWhat::Dispatch(_) => RecordedMessage::Dispatch,
+            RecordedWhat::Pass { .. } => RecordedMessage::Pass,
+            RecordedWhat::HostRun => RecordedMessage::HostRun,
+            RecordedWhat::Drop { .. } => RecordedMessage::Drop,
+        }
+    }
+
+    pub fn trait_name(&self) -> Option<&str> {
+        match &self.what {
+            RecordedWhat::Deliver { trait_name, .. }
+            | RecordedWhat::Tick { trait_name, .. }
+            | RecordedWhat::Call { trait_name, .. }
+            | RecordedWhat::DueTick { trait_name, .. }
+            | RecordedWhat::Dispatch(DispatchTarget::Event { trait_name, .. }) => Some(trait_name),
+            _ => None,
+        }
+    }
+
+    pub fn event(&self) -> Option<&str> {
+        match &self.what {
+            RecordedWhat::Deliver { event, .. }
+            | RecordedWhat::Call { event, .. }
+            | RecordedWhat::Dispatch(DispatchTarget::Event { event, .. } | DispatchTarget::Each { event }) => Some(event),
+            RecordedWhat::Dispatch(DispatchTarget::Announce { .. }) => Some("$MOUNT"),
+            _ => None,
+        }
+    }
+
+    pub fn tick(&self) -> Option<&str> {
+        match &self.what {
+            RecordedWhat::Tick { tick, .. } | RecordedWhat::DueTick { tick, .. } => Some(tick),
+            _ => None,
+        }
+    }
+
+    pub fn key(&self) -> Option<&str> {
+        match &self.what {
+            RecordedWhat::Completion { key, .. }
+            | RecordedWhat::Continue { key }
+            | RecordedWhat::EndSession { key }
+            | RecordedWhat::Pass { key }
+            | RecordedWhat::Drop { key }
+            | RecordedWhat::Dispatch(DispatchTarget::Kernel { key }) => Some(key),
+            RecordedWhat::Dispatch(DispatchTarget::Mount { .. }) => Some("mount"),
+            _ => None,
+        }
+    }
+
+    /// The route a mount's dispatch opens.
+    pub fn route(&self) -> Option<&str> {
+        match &self.what {
+            RecordedWhat::Dispatch(DispatchTarget::Announce { route } | DispatchTarget::Mount { route }) => Some(route),
+            _ => None,
+        }
     }
 
     /// A record of the recorded-schedule format (`sched/recorded`, `twin.schema.json`'s `recordedEntry`) as an entry: the
@@ -319,7 +459,27 @@ impl RecordedEntry {
             Some(Value::Bool(parked)) => Some(*parked),
             Some(_) => return Err("`parked` is true or false".to_string()),
         };
-        Ok(RecordedEntry { trait_name: text("trait")?, event: text("event")?, tick: text("tick")?, key: text("key")?, route: text("route")?, units, parked, ..RecordedEntry::of(process, message) })
+        use RecordedMessage as Kind;
+        let what = match (message, text("trait")?, text("event")?, text("tick")?, text("key")?, text("route")?) {
+            (Kind::Deliver, Some(trait_name), Some(event), None, None, None) => RecordedWhat::Deliver { trait_name, event },
+            (Kind::Call, Some(trait_name), Some(event), None, None, None) => RecordedWhat::Call { trait_name, event },
+            (Kind::Tick, Some(trait_name), None, Some(tick), None, None) => RecordedWhat::Tick { trait_name, tick },
+            (Kind::DueTick, Some(trait_name), None, Some(tick), None, None) => RecordedWhat::DueTick { trait_name, tick },
+            (Kind::Completion, None, None, None, Some(key), None) => RecordedWhat::Completion { key, kind: None },
+            (Kind::Continue, None, None, None, Some(key), None) => RecordedWhat::Continue { key },
+            (Kind::EndSession, None, None, None, Some(key), None) => RecordedWhat::EndSession { key },
+            (Kind::Pass, None, None, None, Some(key), None) => RecordedWhat::Pass { key },
+            (Kind::Drop, None, None, None, Some(key), None) => RecordedWhat::Drop { key },
+            (Kind::HostRun, None, None, None, None, None) => RecordedWhat::HostRun,
+            (Kind::Dispatch, None, None, None, None, None) => RecordedWhat::Dispatch(DispatchTarget::Unnamed),
+            (Kind::Dispatch, Some(trait_name), Some(event), None, None, None) => RecordedWhat::Dispatch(DispatchTarget::Event { trait_name, event }),
+            (Kind::Dispatch, None, Some(event), None, None, None) => RecordedWhat::Dispatch(DispatchTarget::Each { event }),
+            (Kind::Dispatch, None, Some(event), None, None, Some(route)) if event == "$MOUNT" => RecordedWhat::Dispatch(DispatchTarget::Announce { route }),
+            (Kind::Dispatch, None, None, None, Some(key), Some(route)) if key == "mount" => RecordedWhat::Dispatch(DispatchTarget::Mount { route }),
+            (Kind::Dispatch, None, None, None, Some(key), None) => RecordedWhat::Dispatch(DispatchTarget::Kernel { key }),
+            _ => return Err(format!("a `{}` record does not carry these fields", message.as_str())),
+        };
+        Ok(RecordedEntry { units, parked, ..RecordedEntry::of(process, what) })
     }
 
     /// The schedule point that records this message's start on its process.
@@ -330,7 +490,7 @@ impl RecordedEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{Origin, RecordedEntry, RecordedMessage, Work};
+    use super::{DispatchTarget, Origin, RecordedEntry, RecordedMessage, RecordedWhat, Work};
     use orbital_core_base::json_value::from_json_str;
     use orbital_core_base::value::Value;
     use std::sync::Arc;
@@ -381,19 +541,70 @@ mod tests {
         let spelled = RecordedMessage::ALL.map(RecordedMessage::as_str);
         assert_eq!(spelled, ["deliver", "tick", "completion", "call", "due-tick", "continue", "end-session", "dispatch", "pass", "host-run", "drop"]);
         for kind in RecordedMessage::ALL {
-            let base = RecordedEntry::of("program".to_string(), kind);
-            let text = |value: &str| Some(value.to_string());
-            let entry = match kind {
-                RecordedMessage::Deliver | RecordedMessage::Call => RecordedEntry { trait_name: text("T"), event: text("E"), units: Some(2), parked: Some(false), ..base },
-                RecordedMessage::Tick | RecordedMessage::DueTick => RecordedEntry { trait_name: text("T"), tick: text("beat"), ..base },
-                RecordedMessage::Completion | RecordedMessage::Continue | RecordedMessage::EndSession | RecordedMessage::Pass | RecordedMessage::Drop => RecordedEntry { key: text("k"), ..base },
-                RecordedMessage::Dispatch => RecordedEntry { route: text("/a"), event: text("$MOUNT"), ..base },
-                RecordedMessage::HostRun => base,
+            let text = |value: &str| value.to_string();
+            let what = match kind {
+                RecordedMessage::Deliver => RecordedWhat::Deliver { trait_name: text("T"), event: text("E") },
+                RecordedMessage::Call => RecordedWhat::Call { trait_name: text("T"), event: text("E") },
+                RecordedMessage::Tick => RecordedWhat::Tick { trait_name: text("T"), tick: text("beat") },
+                RecordedMessage::DueTick => RecordedWhat::DueTick { trait_name: text("T"), tick: text("beat") },
+                RecordedMessage::Completion => RecordedWhat::Completion { key: text("k"), kind: Some("complete") },
+                RecordedMessage::Continue => RecordedWhat::Continue { key: text("k") },
+                RecordedMessage::EndSession => RecordedWhat::EndSession { key: text("k") },
+                RecordedMessage::Pass => RecordedWhat::Pass { key: text("k") },
+                RecordedMessage::Drop => RecordedWhat::Drop { key: text("k") },
+                RecordedMessage::Dispatch => RecordedWhat::Dispatch(DispatchTarget::Announce { route: text("/a") }),
+                RecordedMessage::HostRun => RecordedWhat::HostRun,
             };
+            let base = RecordedEntry::of("program".to_string(), what);
+            let entry = match kind {
+                RecordedMessage::Deliver | RecordedMessage::Call => RecordedEntry { units: Some(2), parked: Some(false), ..base },
+                _ => base,
+            };
+            assert_eq!(entry.message(), kind);
             let written = serde_json::to_string(&entry).unwrap();
             let again = read(&written).unwrap();
             assert_eq!(serde_json::to_string(&again).unwrap(), written, "{}", kind.as_str());
         }
+    }
+
+    #[test]
+    fn every_recorded_kind_writes_the_bytes_the_struct_wrote() {
+        let text = |value: &str| value.to_string();
+        let plain = |what| RecordedEntry::of("program".to_string(), what);
+        let counted = |what, units, parked| RecordedEntry { units: Some(units), parked: Some(parked), ..plain(what) };
+        let dispatch = |target| plain(RecordedWhat::Dispatch(target));
+        let rows = [
+            (counted(RecordedWhat::Deliver { trait_name: text("T"), event: text("E") }, 2, false), r#"{"process":"program","message":"deliver","trait":"T","event":"E","units":2,"parked":false}"#),
+            (plain(RecordedWhat::Call { trait_name: text("T"), event: text("E") }), r#"{"process":"program","message":"call","trait":"T","event":"E"}"#),
+            (plain(RecordedWhat::Tick { trait_name: text("T"), tick: text("beat") }), r#"{"process":"program","message":"tick","trait":"T","tick":"beat"}"#),
+            (plain(RecordedWhat::DueTick { trait_name: text("T"), tick: text("beat") }), r#"{"process":"program","message":"due-tick","trait":"T","tick":"beat"}"#),
+            (plain(RecordedWhat::Completion { key: text("k"), kind: Some("complete") }), r#"{"process":"program","message":"completion","key":"k"}"#),
+            (counted(RecordedWhat::Continue { key: text("k") }, 0, true), r#"{"process":"program","message":"continue","key":"k","units":0,"parked":true}"#),
+            (plain(RecordedWhat::EndSession { key: text("k") }), r#"{"process":"program","message":"end-session","key":"k"}"#),
+            (plain(RecordedWhat::Pass { key: text("k") }), r#"{"process":"program","message":"pass","key":"k"}"#),
+            (plain(RecordedWhat::Drop { key: text("k") }), r#"{"process":"program","message":"drop","key":"k"}"#),
+            (plain(RecordedWhat::HostRun), r#"{"process":"program","message":"host-run"}"#),
+            (dispatch(DispatchTarget::Unnamed), r#"{"process":"program","message":"dispatch"}"#),
+            (dispatch(DispatchTarget::Event { trait_name: text("T"), event: text("E") }), r#"{"process":"program","message":"dispatch","trait":"T","event":"E"}"#),
+            (dispatch(DispatchTarget::Each { event: text("E") }), r#"{"process":"program","message":"dispatch","event":"E"}"#),
+            (dispatch(DispatchTarget::Announce { route: text("/a") }), r#"{"process":"program","message":"dispatch","event":"$MOUNT","route":"/a"}"#),
+            (dispatch(DispatchTarget::Mount { route: text("/a") }), r#"{"process":"program","message":"dispatch","key":"mount","route":"/a"}"#),
+            (dispatch(DispatchTarget::Kernel { key: text("seeds") }), r#"{"process":"program","message":"dispatch","key":"seeds"}"#),
+        ];
+        for (mut entry, literal) in rows {
+            assert_eq!(serde_json::to_string(&entry).unwrap(), literal);
+            let again = read(literal).unwrap();
+            if let RecordedWhat::Completion { kind, .. } = &mut entry.what {
+                *kind = None;
+            }
+            assert_eq!(again, entry, "{literal}");
+            assert_eq!(serde_json::to_string(&again).unwrap(), literal);
+        }
+    }
+
+    #[test]
+    fn a_record_with_a_field_no_kind_carries_is_refused() {
+        assert_eq!(read(r#"{"process":"program","message":"deliver","key":"k"}"#), Err("a `deliver` record does not carry these fields".to_string()));
     }
 
     #[test]
@@ -416,6 +627,6 @@ mod tests {
 
     #[test]
     fn control_a_known_message_kind_is_read() {
-        assert_eq!(read(r#"{"process":"program","message":"host-run"}"#), Ok(RecordedEntry::of("program".to_string(), RecordedMessage::HostRun)));
+        assert_eq!(read(r#"{"process":"program","message":"host-run"}"#), Ok(RecordedEntry::of("program".to_string(), RecordedWhat::HostRun)));
     }
 }

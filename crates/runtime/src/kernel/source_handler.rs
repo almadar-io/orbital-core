@@ -109,7 +109,7 @@ impl PersistenceHandler for EntitySourceHandler {
         self.stepped(step).map(|handler| handler as Arc<dyn PersistenceHandler>)
     }
     fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
-        self.held_read(directives, ctx)
+        crate::entity_access::bind_held_persist(directives, &self.snapshot().identity_fields, &*self.source, ctx)
     }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
         let data = &*self.canonical(entity_type, data);

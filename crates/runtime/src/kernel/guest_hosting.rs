@@ -9,6 +9,7 @@ use std::prelude::v1::*;
 use super::resumable::DispatchOutcomes;
 use super::RuntimeKernel;
 use crate::effects::response::MountSeed;
+use crate::tick_clock::{DueTicks, TickRef};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
@@ -72,7 +73,13 @@ pub(crate) struct Admitted {
     pub(crate) row: Option<String>,
     pub(crate) payload: Value,
     pub(crate) frame: IsolatedFrame,
+    pub(crate) end: StepEnd,
+    /// Where the id `end` is kept under is left, for the asker to drop it if the run never concludes.
+    pub(crate) registered: Arc<Mutex<Option<u64>>>,
 }
+
+/// The tail of an admitted hosted step's run, run by the turn that ends it.
+pub(crate) type StepEnd = Box<dyn FnOnce(&crate::kernel::Turn<'_>, Result<DispatchOutcomes, String>) + Send>;
 
 /// Where a hosted guest's mount is answered.
 pub type MountDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + 'static>;
@@ -203,9 +210,9 @@ pub trait GuestHost: Send + Sync {
     /// The guest kernel's own clock found `due` (trait, tick) ticks due: each goes to the guest kernel's mailbox as a
     /// message of its own (P-058 L4), and what it moves goes to the guest's outbox while a viewer watches. A host
     /// overrides this only to hold ticks a `.lolo` kernel runs instead.
-    fn due(&self, due: Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>) {
+    fn due(&self, due: DueTicks) {
         let kernel = self.kernel();
-        for (trait_name, tick) in due {
+        for TickRef { trait_name, tick } in due {
             kernel.send_due_tick(trait_name.as_str(), tick.as_str());
         }
     }

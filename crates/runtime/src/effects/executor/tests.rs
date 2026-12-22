@@ -1208,6 +1208,13 @@ mod derived_fields {
     struct Stopping(Arc<InMemoryPersistence>);
 
     impl PersistenceHandler for Stopping {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             self.0.create(entity_type, data)
         }
@@ -1324,6 +1331,13 @@ mod derived_fields {
     pub(super) struct Pushing(pub(super) Arc<InMemoryPersistence>);
 
     impl PersistenceHandler for Pushing {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             self.0.create(entity_type, data)
         }
@@ -2280,6 +2294,79 @@ mod field_updates {
     }
 
     #[test]
+    fn a_server_create_under_a_rule_that_never_reads_held_is_judged_when_the_memberships_cannot_be_read() {
+        let store = Arc::new(InMemoryPersistence::new());
+        let mut table = EntityAccessTable::new();
+        table.insert(
+            "Invite".to_string(),
+            EntityAccessPolicies {
+                create_server: Some("created when an invite is accepted".to_string()),
+                create: Some(crate::entity_access::Policy::new(v(json!(["array/includes", "@held.Membership.doc", "@user.id"])))),
+                ..Default::default()
+            },
+        );
+        let executor = EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
+        let ctx = orbital_core_eval::evaluator::context::BindingContextBuilder::new()
+            .user(v(json!({ "id": "u1" })))
+            .step_role(orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() })
+            .build();
+        let created = executor.execute(&create_invite("i1"), &ctx);
+        assert!(created.is_executed(), "{created:?}");
+        let refused = executor.execute(&create_invite("i2"), &viewer("u1", "member"));
+        assert!(refused.is_failed() && refused.unevaluated && refused.code.is_none(), "control: the rule that judges reads @held: {refused:?}");
+        assert!(store.find("Invite", "i2").unwrap().is_none());
+    }
+
+    /// A program step's server-only update, so `@update` (which reads `@held`) is not asked, on a handler that cannot
+    /// read memberships.
+    fn server_only_update_under_a_fault(derived: serde_json::Value, guard: serde_json::Value) -> EffectResult {
+        let store = Arc::new(InMemoryPersistence::new());
+        store.create("Member", &v(json!({ "id": "u1", "teamId": "" }))).unwrap();
+        let mut table = EntityAccessTable::new();
+        table.insert(
+            "Member".to_string(),
+            EntityAccessPolicies {
+                update: Some(crate::entity_access::Policy::new(v(json!(["array/includes", "@held.Membership.doc", "@user.id"])))),
+                field_updates: vec![("teamId".to_string(), FieldUpdate::Server("set by the membership flow".to_string()))],
+                derived_fields: vec![("seen".to_string(), from_json_value(&derived).unwrap())],
+                ..Default::default()
+            },
+        );
+        let executor = EffectExecutor::server().with_persistence(store).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
+        let effect = Effect::Persist {
+            operation: PersistOperation::Update,
+            entity_type: "Member".to_string(),
+            data: v(json!({ "teamId": "t1" })),
+            id: Some("u1".to_string()),
+            emit: None,
+            guard: Some(v(guard)),
+            before: false,
+        };
+        executor.execute(&effect, &program_step())
+    }
+
+    fn assert_unjudged(result: EffectResult) {
+        assert!(result.is_failed() && result.unevaluated && result.code.is_none(), "{result:?}");
+        assert_eq!(result.error.as_deref().unwrap_or_default().matches("could not be judged").count(), 1, "{result:?}");
+    }
+
+    #[test]
+    fn a_where_guard_that_reads_held_is_unjudged_when_the_memberships_cannot_be_read() {
+        let held = json!(["fn", "row", ["array/includes", ["default", "@held.Membership.doc", []], "@row.id"]]);
+        assert_unjudged(server_only_update_under_a_fault(json!("seen"), held));
+        let read_none = server_only_update_under_a_fault(json!("seen"), json!(["fn", "row", ["=", "@row.id", "u1"]]));
+        assert!(read_none.is_executed(), "control: {read_none:?}");
+    }
+
+    #[test]
+    fn a_derived_field_that_reads_held_is_unjudged_when_the_memberships_cannot_be_read() {
+        let guard = json!(["fn", "row", ["=", "@row.id", "u1"]]);
+        assert_unjudged(server_only_update_under_a_fault(json!(["default", "@held.Membership.doc", []]), guard.clone()));
+        let read_none = server_only_update_under_a_fault(json!(["object/get", "@entity", "id"]), guard);
+        assert!(read_none.is_executed(), "control: {read_none:?}");
+    }
+
+    #[test]
     fn a_seed_write_creates_a_server_created_row() {
         let (executor, store) = invite_executor(true);
         let seed = role(orbital_core_eval::evaluator::context::StepRole { seed_writer: true, ..Default::default() });
@@ -2627,6 +2714,13 @@ mod unreadable_pre_image {
     }
 
     impl PersistenceHandler for FailsOneRead {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             self.rows.create(entity_type, data)
         }
@@ -2959,6 +3053,13 @@ mod unreadable_pre_image {
     }
 
     impl PersistenceHandler for LandsThenErrors {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             let id = data.as_object().and_then(|o| o.get("id")).and_then(Value::as_str).unwrap_or("");
             if self.rows.find(entity_type, id)?.is_some() {
@@ -3018,6 +3119,13 @@ mod unreadable_pre_image {
     struct Faulty(InMemoryPersistence);
 
     impl PersistenceHandler for Faulty {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             let mut row = self.0.create(entity_type, data)?;
             if data.as_object().and_then(|o| o.get("title")).and_then(Value::as_str) == Some("anon") {
@@ -3063,6 +3171,13 @@ mod unreadable_pre_image {
     struct FailsNewTitle(InMemoryPersistence);
 
     impl PersistenceHandler for FailsNewTitle {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             if data.as_object().and_then(|o| o.get("title")).and_then(Value::as_str) == Some("new") {
                 return Err("disk full".to_string());
@@ -3178,6 +3293,13 @@ mod unreadable_pre_image {
     }
 
     impl PersistenceHandler for WritesThenErrors {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             if titled(data, "refused") {
                 return Err("disk full".to_string());
@@ -3302,6 +3424,13 @@ mod unreadable_pre_image {
     struct Retitled(InMemoryPersistence);
 
     impl PersistenceHandler for Retitled {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             self.0.create(entity_type, data)
         }
@@ -3365,6 +3494,13 @@ mod unreadable_pre_image {
     }
 
     impl PersistenceHandler for Appears {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             self.store.create(entity_type, data)
         }

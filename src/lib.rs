@@ -192,6 +192,7 @@ pub mod runtime {
     pub use orbital_core_runtime::tick_clock;
     pub use orbital_core_runtime::tick_clock::Calendar;
     pub use orbital_core_runtime::tick_clock::TickClock;
+    pub use orbital_core_runtime::tick_clock::TickRef;
     pub use orbital_core_runtime::trait_owners;
     pub use orbital_core_runtime::trait_owners::TraitOwners;
 }
@@ -351,4 +352,5 @@ pub use orbital_core_runtime::server_leg::ServerLegCollector;
 pub use orbital_core_runtime::step_replay;
 pub use orbital_core_runtime::tick_clock::Calendar;
 pub use orbital_core_runtime::tick_clock::TickClock;
+pub use orbital_core_runtime::tick_clock::TickRef;
 pub use orbital_core_runtime::trait_owners::TraitOwners;

@@ -331,6 +331,20 @@ fn page_circuit_reports_the_traits_a_page_trait_embeds_transitively() {
 }
 
 #[test]
+fn placed_and_mounted_traits_start_from_the_pages_listed_traits() {
+    let k = embed_kernel(true);
+    let mut listed: Vec<String> = Vec::new();
+    k.each_inline_page(|page| listed.extend(page.listed_traits().map(str::to_string)));
+    assert_eq!(listed, ["Host"]);
+    let all = ["Host", "Child", "Leaf"].map(str::to_string);
+    assert_eq!(k.placed_by_route_page(), [("Home".to_string(), all.to_vec())]);
+    assert_eq!(names(k.program_turn().route_mounts("/")), all);
+    let bare = kernel(serde_json::json!([{ "name": "Bare", "path": "/" }]), &["T"]);
+    assert_eq!(bare.placed_by_route_page(), [("Bare".to_string(), Vec::new())], "control: a page with no traits");
+    assert!(bare.program_turn().route_mounts("/").is_empty());
+}
+
+#[test]
 fn page_circuit_without_an_embed_has_no_embedded_traits() {
     let c = embed_kernel(false).program_turn().page_circuit(None, None).unwrap();
     assert!(c.embedded.is_empty());

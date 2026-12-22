@@ -45,6 +45,7 @@ pub(super) struct KernelState {
     live: orbital_core_base::sync::Mutex<Vec<Arc<super::run_scratch::RunScratch>>>,
     /// What each dry isolated run puts back when it ends, by dispatch.
     pub(super) step_restores: orbital_core_base::sync::Mutex<HashMap<u64, StepRestore>>,
+    pub(super) step_ends: orbital_core_base::sync::Mutex<HashMap<u64, super::guest_hosting::StepEnd>>,
 }
 
 /// What a dry step's trait held before the step was framed.
@@ -108,7 +109,7 @@ impl KernelState {
         program: super::program_snapshot::ProgramSlot,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { io, program, guests, owner: std::sync::OnceLock::new(), live: orbital_core_base::sync::Mutex::new(Vec::new()), step_restores: Default::default() }
+        Self { io, program, guests, owner: std::sync::OnceLock::new(), live: orbital_core_base::sync::Mutex::new(Vec::new()), step_restores: Default::default(), step_ends: Default::default() }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
@@ -838,7 +839,6 @@ impl StepKernel {
         let run = move |done: StepDone| {
             // A hosted guest's step is posted by its host as the guest's message; any other kernel's step is that
             // kernel's message.
-            let hosted = host.is_some();
             let named = session.clone();
             let step_name = match &tick {
                 Some(tick) => DispatchName::Tick { trait_name: trait_name.clone(), tick: tick.clone() },
@@ -925,18 +925,31 @@ impl StepKernel {
             };
             // A hosted guest's step is checked and run in the guest's own message: this thread only hands it to the host.
             let answered: Arc<orbital_core_base::sync::Mutex<Option<Result<Value, String>>>> = Default::default();
-            let admitted_tail: Arc<orbital_core_base::sync::Mutex<Option<IsolatedTail>>> = Default::default();
+            let registered: Arc<orbital_core_base::sync::Mutex<Option<u64>>> = Default::default();
+            // What the run's tail answered; `answered` holds what admission answered with no run.
+            let finished: Arc<orbital_core_base::sync::Mutex<Option<Result<Value, String>>>> = Default::default();
             let admit: super::guest_hosting::Admission = {
                 let answered = Arc::clone(&answered);
-                let admitted_tail = Arc::clone(&admitted_tail);
+                let registered = Arc::clone(&registered);
+                let finished = Arc::clone(&finished);
                 Box::new(move |turn: &crate::kernel::Turn<'_>| {
                     let sink: LaterStep = Default::default();
                     let sent = step(turn, Some(Arc::clone(&sink)), None);
                     let left = sink.lock().take();
                     match left {
-                        Some((admitted, tail)) => {
-                            *admitted_tail.lock() = Some(tail);
-                            Some(admitted)
+                        Some((row, payload, frame, tail)) => {
+                            let end: super::guest_hosting::StepEnd = Box::new(move |turn: &crate::kernel::Turn<'_>, ran: Result<crate::resumable::DispatchOutcomes, String>| {
+                                let _session = tail.session.clone().map(|name| turn.enter_session(&name));
+                                let _program_step = turn.enter_program_step(tail.program);
+                                let _identity = tail.identity.clone().map(|identity| turn.enter_run_identity(identity));
+                                let ran = hosted_step_of(ran, &tail.trait_name);
+                                // Contained as the run it ends is: `end_framed_run` is outside `drive_entry`'s containment.
+                                let answer = turn
+                                    .contain_dispatch(|| Ok::<_, crate::resumable::DispatchError>(turn.finish_isolated(tail, ran, None)))
+                                    .unwrap_or_else(|crashed| Err(crashed.to_string()));
+                                *finished.lock() = Some(answer);
+                            });
+                            Some(super::guest_hosting::Admitted { row, payload, frame, end, registered })
                         }
                         None => {
                             *answered.lock() = Some(settled(sent));
@@ -955,14 +968,25 @@ impl StepKernel {
             };
             let asked_trait = trait_name.clone();
             let ended: super::guest_hosting::StepDone = Box::new(move |outcomes| {
-                let answer = answered.lock().take();
-                if let Some(answer) = answer {
+                // A run that was dropped never concluded: its tail has no turn to run in and is dropped here.
+                let unrun = registered.lock().take();
+                if let Some(dispatch) = unrun {
+                    kernel.introspect.step_ends.lock().remove(&dispatch);
+                }
+                let unadmitted = answered.lock().take();
+                if let Some(answer) = unadmitted {
                     return done(answer);
                 }
-                let tail = admitted_tail.lock().take();
-                match tail {
-                    Some(tail) => post_hosted_finish(kernel, tail, outcomes, done),
-                    None => done(Err(outcomes.err().unwrap_or_else(|| format!("the host ran no step of {asked_trait}")))),
+                let finished = finished.lock().take();
+                match (outcomes, finished) {
+                    (Ok(_), Some(answer)) => done(answer),
+                    (Ok(_), None) => done(Err(format!("the host ran no step of {asked_trait}"))),
+                    (Err(error), None) if unrun.is_none() => done(Err(error)),
+                    // The host's failure of an admitted step is the answer, whatever the run built.
+                    (Err(error), _) => {
+                        let reply = crate::resumable::DispatchError::Kernel(KernelError::Internal(error)).to_string();
+                        done(Err(KernelError::Internal(reply).to_string()))
+                    }
                 }
             });
             host.step_later(super::guest_hosting::GuestStepLater {
@@ -1331,7 +1355,7 @@ fn submit_failure(message: String) -> crate::effects::executor::SubstrateFailure
 type StepDone = Box<dyn FnOnce(Result<Value, String>) + Send>;
 
 /// Where a hosted guest's admitted step leaves what its host runs and what answers it.
-type LaterStep = Arc<orbital_core_base::sync::Mutex<Option<(super::guest_hosting::Admitted, IsolatedTail)>>>;
+type LaterStep = Arc<orbital_core_base::sync::Mutex<Option<(Option<String>, Value, super::guest_hosting::IsolatedFrame, IsolatedTail)>>>;
 
 impl PreparedStep {
     /// Start the step, answering through `done`.
@@ -1389,8 +1413,8 @@ pub(super) struct IsolatedStep<'a> {
     later: Option<LaterStep>,
 }
 
-/// What a step's answer is built from once its run has landed: owned, so a hosted guest's step can finish in a later
-/// message of its process.
+/// What a step's answer is built from once its run has landed: owned, so a hosted guest's step can finish when its
+/// run ends.
 struct IsolatedTail {
     hosted: bool,
     trait_name: String,
@@ -1420,24 +1444,6 @@ fn hosted_step_of(outcomes: Result<crate::resumable::DispatchOutcomes, String>, 
                 .ok_or_else(|| format!("the host ran no step of {trait_name}"))
         })
         .map_err(|error| Fault::Kernel(KernelError::Internal(error)))
-}
-
-/// Build a hosted step's answer as a message of the guest's program process, never where its host answered.
-fn post_hosted_finish(kernel: Arc<RuntimeKernel>, tail: IsolatedTail, outcomes: Result<crate::resumable::DispatchOutcomes, String>, done: StepDone) {
-    let session = tail.session.clone();
-    let reply = outcomes.map_err(|message| crate::resumable::DispatchError::Kernel(KernelError::Internal(message)));
-    let then: super::viewer_dispatch::AnswerThen = Box::new(move |landed| match landed {
-        Ok((turn, reply)) => {
-            let _session = tail.session.clone().map(|name| turn.enter_session(&name));
-            let _program_step = turn.enter_program_step(tail.program);
-            let _identity = tail.identity.clone().map(|identity| turn.enter_run_identity(identity));
-            let ran = hosted_step_of(reply.map_err(|error| error.to_string()), &tail.trait_name);
-            done(turn.finish_isolated(tail, ran, None));
-        }
-        Err(down) => done(Err(down.to_string())),
-    });
-    kernel.post_answer(session.as_deref(), super::viewer_dispatch::AnswerContinuation::new(then, reply));
-    kernel.settle_host_work();
 }
 
 /// The effects a step may run as data; every other effect with a host or a side effect is an ask.
@@ -1785,8 +1791,7 @@ impl crate::kernel::Turn<'_> {
         if input.host.is_some() {
             if let (Some(sink), Some(frame)) = (input.later.take(), hosted_frame) {
                 *self.scratch().dispatch_now.write() = None;
-                let admitted = super::guest_hosting::Admitted { row: stepped_row.map(str::to_string), payload: input.payload, frame };
-                *sink.lock() = Some((admitted, tail));
+                *sink.lock() = Some((stepped_row.map(str::to_string), input.payload, frame, tail));
                 return Ok(Value::Null);
             }
             return Err("a hosted guest's step is admitted in the message that runs it".to_string());
@@ -1853,7 +1858,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The queue directives an isolated run staged in its own scratch, put where its answer is built.
-    fn take_step_directives(&self, ran_in: &super::run_scratch::RunScratch) {
+    pub(super) fn take_step_directives(&self, ran_in: &super::run_scratch::RunScratch) {
         let directed = std::mem::take(&mut *ran_in.isolated_directives.write());
         self.scratch().isolated_directives.write().extend(directed);
     }

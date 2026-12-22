@@ -39,7 +39,8 @@ fn schema_creating_under(create_policy: serde_json::Value) -> OrbitalSchema {
         "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                    { "name": "sender", "type": "string" }, { "name": "body", "type": "string" }],
         "read_policy": held(),
-        "create_policy": create_policy
+        "create_policy": create_policy,
+        "update_policy": held()
     });
     let member = json!({
         "name": "ChannelMember", "persistence": "persistent", "collection": "channelmembers",
@@ -65,6 +66,12 @@ fn schema_creating_under(create_policy: serde_json::Value) -> OrbitalSchema {
                     { "from": "idle", "to": "idle", "event": "LIST_BOTH", "effects": [["fetch", "Note", route.clone()], ["fetch", "ChatMessage", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "LIST_NOTES", "effects": [["fetch", "Note", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "LIST_NAMED", "effects": [["fetch", "ChatMessage", { "entityName": "@payload.entity", "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "PUT", "effects": [["persist", "upsert", "ChatMessage", "@payload.data", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "READ", "effects": [["persist", "read", "ChatMessage", "a", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "READ_PAIR", "effects": [["persist", "read", "ChatMessage", "a", route.clone()], ["persist", "read", "ChatMessage", "b", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "READ_BARE", "effects": [["persist", "read", "ChatMessage", "a"], ["fetch", "Note", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "READ_PAIR_BARE", "effects": [["persist", "read", "ChatMessage", "a"], ["persist", "read", "ChatMessage", "b"], ["fetch", "Note", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "CHECK", "effects": [["access-check", { "entity": "ChatMessage", "action": "create", "row": "@payload.data", "identity": { "id": "ann" } }, route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "ChatMessage", "@payload.data", route]] }
                 ] } }],
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Chat" }] }]
@@ -226,10 +233,10 @@ fn exec_fetch_7_a_name_that_is_not_a_string_fails_the_fetch() {
 /// One request of `session` on a kernel whose rows a host holds, every row ask waiting for the host's answer: the entity
 /// each round asked for, and the effects' results. `ChannelMember` reads fail when `memberships_fail`.
 fn over_a_waiting_host(pushed_down: bool, memberships_fail: bool, session: &str, event: &str, payload: serde_json::Value) -> (Vec<String>, Vec<EffectResult>, Arc<InMemoryEntityCache>) {
-    waiting_host_over(schema(), pushed_down, memberships_fail, session, event, payload)
+    waiting_host_over(schema(), pushed_down, memberships_fail, Some(session), event, payload)
 }
 
-fn waiting_host_over(schema: OrbitalSchema, pushed_down: bool, memberships_fail: bool, session: &str, event: &str, payload: serde_json::Value) -> (Vec<String>, Vec<EffectResult>, Arc<InMemoryEntityCache>) {
+fn waiting_host_over(schema: OrbitalSchema, pushed_down: bool, memberships_fail: bool, session: Option<&str>, event: &str, payload: serde_json::Value) -> (Vec<String>, Vec<EffectResult>, Arc<InMemoryEntityCache>) {
     // A host answers by store name.
     let (host, rows) = (Arc::new(InMemoryEntityCache::new()), InMemoryEntityCache::new());
     seed(&rows);
@@ -262,7 +269,11 @@ fn waiting_host_over(schema: OrbitalSchema, pushed_down: bool, memberships_fail:
         }
         answer
     }));
-    let outcomes = run(&kernel.host_turn(Some(session)), "Chat", None, event, v(payload)).unwrap();
+    let turn = match session {
+        Some(session) => kernel.host_turn(Some(session)),
+        None => kernel.program_turn(),
+    };
+    let outcomes = run(&turn, "Chat", None, event, v(payload)).unwrap();
     let asked = asked.lock().unwrap().clone();
     (asked, outcomes.into_iter().flat_map(|(_, r)| r.effect_results).collect(), host)
 }
@@ -316,7 +327,7 @@ fn control_g_cross_1300_a_membership_read_that_fails_still_refuses() {
 fn create_outside(memberships_fail: bool, channel: &str) -> (EffectResult, bool) {
     let data = json!({ "data": { "id": "n1", "channel": channel, "sender": "ann", "body": "new" } });
     let schema = schema_creating_under(outside("@held.ChannelMember.channel"));
-    let (_, results, host) = waiting_host_over(schema, true, memberships_fail, "ann", "ADD", data);
+    let (_, results, host) = waiting_host_over(schema, true, memberships_fail, Some("ann"), "ADD", data);
     let persist = results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported");
     (persist, host.find("chatmessages", "n1").unwrap().is_some())
 }
@@ -344,4 +355,79 @@ fn a_create_under_a_held_rule_over_an_entity_with_no_identity_relation_is_refuse
     let refused = add(&kernel, "ann", "n1", "c1", "ann");
     assert!(matches!(refused.outcome, EffectOutcome::Failed) && refused.unevaluated, "{refused:?}");
     assert!(cache.find("ChatMessage", "n1").unwrap().is_none());
+}
+
+fn put_own(create_policy: serde_json::Value) -> (EffectResult, bool) {
+    let data = json!({ "data": { "id": "n1", "channel": "c1", "sender": "ann", "body": "new" } });
+    let (_, results, host) = waiting_host_over(schema_creating_under(create_policy), true, true, Some("ann"), "PUT", data);
+    let persist = results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported");
+    (persist, host.find("chatmessages", "n1").unwrap().is_some())
+}
+
+fn own() -> serde_json::Value {
+    json!(["=", ["object/get", "@entity", "sender"], "@user.id"])
+}
+
+#[test]
+fn an_upsert_that_creates_under_a_rule_that_never_reads_held_is_judged_when_the_memberships_cannot_be_read() {
+    let (created, landed) = put_own(own());
+    assert!(matches!(created.outcome, EffectOutcome::Executed) && landed, "{created:?}");
+}
+
+#[test]
+fn a_create_under_a_rule_that_reads_held_in_any_branch_is_unjudged_when_the_memberships_cannot_be_read() {
+    let (refused, landed) = put_own(json!(["or", own(), held()]));
+    assert!(matches!(refused.outcome, EffectOutcome::Failed) && !landed, "{refused:?}");
+    assert!(refused.unevaluated && refused.code.is_none(), "another branch never admits: {refused:?}");
+}
+
+#[test]
+fn a_single_persist_read_with_a_membership_fault_fails_the_same_way_as_one_in_a_batch() {
+    for event in ["READ", "READ_PAIR", "READ_BARE", "READ_PAIR_BARE"] {
+        let (_, results, _) = over_a_waiting_host(true, true, "ann", event, json!({}));
+        let read = results.iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the read is reported");
+        assert!(matches!(read.outcome, EffectOutcome::Failed) && read.unevaluated && read.code.is_none(), "{event}: {read:?}");
+        assert!(!results.iter().any(|r| matches!(r.effect, Effect::Fetch { .. })), "{event}: the step stops: {results:?}");
+    }
+}
+
+/// `ChatMessage` created only by the program (`@create server` beside a `@create` that reads `@held`), `Chat` a `boot`
+/// trait, so its own dispatch is a program-session step.
+fn program_created_schema() -> OrbitalSchema {
+    let mut program = serde_json::to_value(schema_creating_under(held())).unwrap();
+    program["orbitals"][0]["entity"]["access_waivers"] = json!({ "create_server": "the program creates it" });
+    program["orbitals"][0]["pages"] = json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Chat" }] }]);
+    from_json_value(&program).unwrap()
+}
+
+/// The `ADD` write and the `CHECK` probe of the same create, by `session` (`None` is the program's own step).
+fn write_and_probe(schema: OrbitalSchema, memberships_fail: bool, session: Option<&str>) -> (EffectResult, EffectResult) {
+    let data = json!({ "data": { "id": "n1", "channel": "c1", "sender": "ann", "body": "new" } });
+    let ask = |event: &str| {
+        let (_, results, _) = waiting_host_over(schema.clone(), true, memberships_fail, session, event, data.clone());
+        results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. } | Effect::AccessCheck { .. })).expect("the effect is reported")
+    };
+    (ask("ADD"), ask("CHECK"))
+}
+
+#[test]
+fn a_probe_fails_on_any_unreadable_membership_even_where_the_write_is_judged() {
+    let failed_probe = |probe: &EffectResult| {
+        matches!(probe.outcome, EffectOutcome::Failed) && probe.error.as_deref().is_some_and(|e| e.contains("the membership read failed"))
+    };
+    let (write, probe) = write_and_probe(schema_creating_under(json!(["or", own(), held()])), true, Some("ann"));
+    assert!(matches!(write.outcome, EffectOutcome::Failed) && write.unevaluated, "{write:?}");
+    assert!(failed_probe(&probe), "{probe:?}");
+    let (write, probe) = write_and_probe(program_created_schema(), true, None);
+    assert!(matches!(write.outcome, EffectOutcome::Executed), "the program's create asks no `@create`: {write:?}");
+    assert!(failed_probe(&probe), "{probe:?}");
+}
+
+#[test]
+fn control_a_probe_answers_and_the_write_lands_when_the_memberships_read() {
+    for (schema, session) in [(schema_creating_under(json!(["or", own(), held()])), Some("ann")), (program_created_schema(), None)] {
+        let (write, probe) = write_and_probe(schema, false, session);
+        assert!(matches!(write.outcome, EffectOutcome::Executed), "{write:?}");
+        assert_eq!(probe.return_value, Some(v(json!({ "allowed": true }))), "{probe:?}");
+    }
 }

@@ -752,6 +752,13 @@ mod no_handler_tests {
     }
 
     impl PersistenceHandler for Errs {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             let row = self.0.create(entity_type, &Self::stored_form(data))?;
             match field(data, "title").as_deref() {
@@ -846,6 +853,13 @@ mod no_handler_tests {
     }
 
     impl PersistenceHandler for Counting {
+        fn bind_held_read<'a>(
+            &self,
+            directives: &[&Value],
+            ctx: &'a orbital_core_eval::evaluator::context::BindingContext,
+        ) -> Result<std::borrow::Cow<'a, orbital_core_eval::evaluator::context::BindingContext>, crate::entity_access::ReadFault> {
+            Ok(crate::entity_access::without_memberships(directives, ctx))
+        }
         fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
             self.rows.create(entity_type, data)
         }

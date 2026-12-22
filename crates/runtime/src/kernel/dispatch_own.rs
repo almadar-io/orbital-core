@@ -4,6 +4,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use super::process::Sender;
 use super::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
 use super::{HostRan, RuntimeKernel, Turn};
 use crate::effects::executor::SubstrateFailure;
@@ -41,7 +42,8 @@ impl Turn<'_> {
             payload,
         };
         let call = vec![Value::string(own.address.clone()), own.payload.clone()];
-        // A dispatch a step makes of itself is part of the step's work, though its turn runs no message.
+        // Unkeyed, the step waits for the answer; keyed, the answer comes later as the call site's event.
+        let sender = if self.step_io().keyed_call() { Sender::DoesNotWait } else { Sender::Waits };
         let origin = self.origin();
         // The dispatch runs once, in the work; the asking step runs again once it is answered.
         let work = GuestWorkOnce::asked(Box::new(move |answering, done| {
@@ -49,9 +51,9 @@ impl Turn<'_> {
             let turn = kernel.asked_turn(&asker).answering(answering);
             let row = turn.addressed_dispatch_row(&own.trait_name, &own.event, &own.payload);
             let start = event_start(own.trait_name.clone(), Some(row.clone()), own.event.clone(), own.payload.clone(), None, None, None);
-            let mut dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
-                .in_locale(asker.locale());
-            dispatch.origin = origin;
+            let dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
+                .in_locale(asker.locale())
+                .sent_by(sender, &origin);
             let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
             drop(turn);
             reply.when_ready(move |result| done(own_answer(&kernel, &asker, own, &row, result)));
@@ -249,7 +251,7 @@ mod tests {
     }
 
     fn target_ran(served: &Served) -> Vec<RecordedEntry> {
-        served.schedule.recorded().into_iter().filter(|entry| entry.message == RecordedMessage::Dispatch && entry.event.as_deref() == Some("HIT")).collect()
+        served.schedule.recorded().into_iter().filter(|entry| entry.message() == RecordedMessage::Dispatch && entry.event() == Some("HIT")).collect()
     }
 
     /// The target's recorded dispatches, once there is one: a message is recorded after its turn, so its completion can
@@ -271,8 +273,8 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let recorded = served.schedule.recorded();
-            let target = recorded.iter().find(|entry| entry.message == RecordedMessage::Dispatch && entry.event.as_deref() == Some("HIT"));
-            let resume = recorded.iter().find(|entry| entry.message == RecordedMessage::Continue);
+            let target = recorded.iter().find(|entry| entry.message() == RecordedMessage::Dispatch && entry.event() == Some("HIT"));
+            let resume = recorded.iter().find(|entry| entry.message() == RecordedMessage::Continue);
             if let (Some(target), Some(resume)) = (target, resume) {
                 return (target.clone(), resume.clone());
             }

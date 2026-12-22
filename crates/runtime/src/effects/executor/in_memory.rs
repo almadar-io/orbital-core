@@ -45,6 +45,10 @@ impl InMemoryPersistence {
 }
 
 impl PersistenceHandler for InMemoryPersistence {
+    fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        Ok(crate::entity_access::without_memberships(directives, ctx))
+    }
+
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
         let table = self.table_or_create(entity_type);
         let mut collection = table.write();

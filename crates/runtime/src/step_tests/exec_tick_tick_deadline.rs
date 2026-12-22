@@ -3,7 +3,7 @@
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::tick_clock::{Calendar, TickClock};
+use orbital_core_runtime::tick_clock::{Calendar, DueTicks, TickClock, TickRef};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
@@ -61,11 +61,11 @@ fn arm(kernel: &RuntimeKernel, session: Option<&str>, ms: u64) {
     crate::support::door::run(&kernel.host_turn(session), "Timer", None, "ARM", from_json_value(&json!({ "ms": ms })).unwrap()).unwrap();
 }
 
-fn pair(trait_name: &str, tick: &str) -> (orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>) {
-    (trait_name.into(), tick.into())
+fn pair(trait_name: &str, tick: &str) -> TickRef {
+    TickRef { trait_name: trait_name.into(), tick: tick.into() }
 }
 
-fn due(kernel: &RuntimeKernel) -> Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)> {
+fn due(kernel: &RuntimeKernel) -> DueTicks {
     kernel.due_deadline_ticks()
 }
 
@@ -184,7 +184,7 @@ fn control_outside_its_states_a_deadline_tick_is_not_armed() {
     let kernel = kernel(Arc::clone(&clock));
     crate::support::door::run(&kernel.program_turn(), "Timer", None, "ASK", Value::Null).unwrap();
     clock.store(1_800_000_000_500, Ordering::SeqCst);
-    assert!(!due(&kernel).iter().any(|(_, tick)| tick == "fire"), "the row is asking, not armed");
+    assert!(!due(&kernel).iter().any(|TickRef { tick, .. }| tick == "fire"), "the row is asking, not armed");
 
     let mut program = serde_json::to_value(schema()).unwrap();
     program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["to"] = json!("idle");
@@ -194,7 +194,7 @@ fn control_outside_its_states_a_deadline_tick_is_not_armed() {
         .register(from_json_value(&program).unwrap());
     arm(&held_instant, None, 500);
     clock.store(1_800_000_001_500, Ordering::SeqCst);
-    assert!(!due(&held_instant).iter().any(|(_, tick)| tick == "fire"), "a row holding a passed instant outside `armed` is not due");
+    assert!(!due(&held_instant).iter().any(|TickRef { tick, .. }| tick == "fire"), "a row holding a passed instant outside `armed` is not due");
     assert!(!fire(&held_instant));
 }
 
@@ -203,7 +203,7 @@ fn the_interval_clock_never_fires_a_deadline_tick() {
     let mut clock = TickClock::from_schema(&schema());
     let mut fired = Vec::new();
     for now in [0, 100, 200, 5_000, 10_000] {
-        fired.extend(clock.due(now, Calendar::local_now).into_iter().map(|(trait_name, tick)| (trait_name.to_string(), tick.to_string())));
+        fired.extend(clock.due(now, Calendar::local_now).into_iter().map(|TickRef { trait_name, tick }| (trait_name.to_string(), tick.to_string())));
     }
     assert!(fired.iter().all(|(_, tick)| tick == "beat"), "only the interval tick: {fired:?}");
     assert!(fired.iter().any(|(_, tick)| tick == "beat"), "control: the interval tick fires");

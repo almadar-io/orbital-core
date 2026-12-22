@@ -1,0 +1,395 @@
+//! The pool's setup, its host runner and its reports.
+
+use super::*;
+
+/// What the host holds for the dispatch a scope of its serves, opaque to the kernel: a run started on a turn that carries
+/// it carries it, and a unit that run calls another owner for is answered in it.
+pub type HostHandle = Arc<dyn CallerScope>;
+
+/// What a [`HostHandle`] is to the kernel: a runner recovers its own handle's type, and no other code tests it.
+pub trait CallerScope: std::any::Any + Send + Sync {
+    /// The scope a unit its dispatch calls on another owner is answered in; `None` when the runner that owns it makes one.
+    fn ask_scope(&self) -> Option<Box<dyn super::process_drive::AskScope>> {
+        None
+    }
+
+    /// The tab the dispatch this run belongs to serves.
+    fn client(&self) -> Option<Arc<str>> {
+        None
+    }
+}
+
+/// What a host does for the messages its pool's mailboxes run: it gives the scope each dispatch's asks are answered in,
+/// hears what a cascade nobody waits on did, and keeps the book of the keyed asks it deferred. The kernel drives every
+/// cascade itself (P-058 step 11, W3).
+pub trait OwnerRunner: Send + Sync {
+    /// Whether scheduler threads run the mailboxes this runner's pool holds. A runner that answers `false` has them run on the
+    /// calling thread, in the canonical order (EXEC-CONC-2).
+    fn threads(&self) -> bool {
+        true
+    }
+    /// The run queue of the calling-thread scheduler this runner runs its mailboxes on; none when scheduler threads do.
+    fn here_queue(&self) -> Option<&super::scheduler::here::HereQueue> {
+        None
+    }
+    /// Whether the kernel answers its steps' asks at the ask point itself: a kernel no host drives.
+    fn kernel_answers(&self) -> bool {
+        false
+    }
+    /// The scope the asks of the dispatch `of` names are answered in, for as long as that dispatch lives.
+    fn scope(&self, of: super::process_drive::AskScopeOf<'_>) -> Box<dyn super::process_drive::AskScope>;
+    /// A delivery's, a tick's or a host answer's route ended with `result`: `event` and `payload` are the route's,
+    /// `client_id` the tab that asked.
+    fn report(&self, site: &crate::resumable::CallSite, event: &str, payload: &Value, client_id: Option<&str>, result: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>);
+    /// Run a host's answer taken from a mailbox. `postponed` says the mailbox held it until [`Self::completion_waits`]
+    /// answered false; a store call's completion is run with `false`.
+    fn run_completion(&self, kernel: &RuntimeKernel, message: &super::Turn<'_>, completion: OwnerCompletion, postponed: bool);
+    /// Whether the dispatch that asked `key` is still open: its completion is postponed in the owner's mailbox until it
+    /// ends (EXEC-CONC-1).
+    fn completion_waits(&self, key: &str, session_waits: &dyn Fn(&str) -> bool) -> bool;
+    /// Hold the due `tick` of `trait_name` for the `.lolo` driver that runs this host's ticks; `false` with none.
+    fn hold_due_tick_for_driver(&self, _trait_name: &str, _tick: &str) -> bool {
+        false
+    }
+    /// Take the live items the kernel built, in order; the host relays each through `RuntimeKernel::live_release`.
+    fn publish_live(&self, _items: Vec<crate::effects::LiveBroadcastItem>) {}
+}
+
+static NEXT_POOL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What one kernel's mailbox turns have cost: messages run, and nanoseconds they ran (zero where the host has no monotonic
+/// clock).
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct TurnStats {
+    pub(crate) entries: u64,
+    pub(crate) held_ns: u64,
+}
+
+/// How many schedulers run sessions, and as many again rows: one per core the program kernel does not already hold, at
+/// least one.
+fn scheduler_count() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 9) - 1
+}
+
+impl OwnerPool {
+    /// The program's one pool, made with its kernel (P-058 W19b): every process's mailbox and the scheduler places. A host
+    /// serves it ([`RuntimeKernel::serve_owners`]); until then nothing runs its mailboxes.
+    pub(crate) fn new(program: std::sync::Weak<RuntimeKernel>) -> Arc<Self> {
+        let sessions = scheduler_count();
+        let count = 2 * sessions;
+        let place_ids = (0..count).map(|_| super::NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).collect();
+        let runner: std::sync::Weak<dyn OwnerRunner> = std::sync::Weak::<super::here_runner::HereRunner>::new();
+        let id = NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), guest_name: Default::default(), record: Default::default(), calls: Default::default(), calls_open: Default::default(), id, due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), askers: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default(), spare_turns: Default::default(), program_work: Origin::root().also(Work::Program) })
+    }
+
+    /// This pool's identity among the pools of the process.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The program kernel this pool serves.
+    pub(crate) fn program(&self) -> std::sync::Weak<RuntimeKernel> {
+        self.program.clone()
+    }
+
+    /// The one kernel every process of the program steps on (P-058 W16).
+    pub(super) fn kernel(&self) -> Option<Arc<RuntimeKernel>> {
+        self.program.upgrade()
+    }
+
+    /// A reply for work a host waits on that the kernel answers itself, ended with the viewers' dispatches when the program ends.
+    /// On the calling-thread scheduler a send only enqueues, so its reply's waiter runs what is runnable until it lands.
+    pub(crate) fn viewer_dispatches_reply_to(self: &Arc<Self>) -> (super::viewer_dispatch::ViewerReplyTo, super::viewer_dispatch::ViewerReply) {
+        let (reply, mut waiting) = self.viewer_dispatches.reply_to(&self.program);
+        if !self.threads() {
+            waiting.here = Some(Arc::downgrade(self));
+        }
+        (reply, waiting)
+    }
+
+    pub(super) fn runner(&self) -> Option<Arc<dyn OwnerRunner>> {
+        self.runner.read().upgrade()
+    }
+
+    pub(crate) fn threads(&self) -> bool {
+        self.threads.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn serve(&self, runner: std::sync::Weak<dyn OwnerRunner>) {
+        self.threads.store(runner.upgrade().is_none_or(|runner| runner.threads()), std::sync::atomic::Ordering::Release);
+        *self.runner.write() = runner;
+    }
+
+    /// The pool's calling-thread run queue, while its runner lives and runs mailboxes there.
+    pub(crate) fn with_here_queue<R>(&self, f: impl FnOnce(&super::scheduler::here::HereQueue) -> R) -> Option<R> {
+        let runner = self.runner()?;
+        runner.here_queue().map(f)
+    }
+
+    /// Whether a turn of `session` waits on a call or a host ask, or its rest waits to run: the session is not quiet
+    /// (EXEC-DIST-9).
+    fn session_waits(&self, session: &str) -> bool {
+        let who = ProcessId::viewer(session);
+        let held = self.procs.with(&who, |proc| proc.occupied() || proc.queue.iter().any(|message| matches!(message, OwnerMessage::Continue(..)))).unwrap_or(false);
+        held || self.parked.lock().turns.iter().any(|parked| parked.who == who && !parked.turn.abandoned)
+    }
+
+    /// The viewer sessions with an owner message waiting in some mailbox.
+    fn sessions_with_mail(&self) -> std::collections::HashSet<String> {
+        let mut sessions = std::collections::HashSet::new();
+        self.procs.each(|_, proc| sessions.extend(proc.queue.iter().filter_map(|message| message.requesting_session().map(str::to_string))));
+        sessions
+    }
+
+    /// Whether a parked turn holds the program's mailbox (P-058 L1).
+    fn program_held(&self) -> bool {
+        self.procs.with(&ProcessId::Program, |proc| proc.held > 0).unwrap_or(false)
+    }
+
+    /// Whether any owner has messages waiting or one running, or a scheduler is running a dispatch it was handed
+    /// directly (a completion of its row's ask): the program has work no open call shows.
+    fn busy(&self) -> bool {
+        let mut any = false;
+        self.procs.each(|_, proc| any |= proc.queued || !proc.queue.is_empty() || proc.asking > 0);
+        if any || self.viewer_dispatches.open() > 0 {
+            return true;
+        }
+        let parked = self.parked.lock();
+        !parked.turns.is_empty() || parked.waking > 0
+    }
+}
+
+impl RuntimeKernel {
+    /// Hand program-wide rows to scheduler kernels from now on, their dispatches run by `runner` (EXEC-CONC-10). The
+    /// schedulers are made the first time a row needs one.
+    pub fn serve_owners(self: &Arc<Self>, runner: std::sync::Weak<dyn OwnerRunner>) {
+        self.io.set_rows_in_kernel(runner.upgrade().is_some_and(|runner| runner.kernel_answers()));
+        self.owners.serve(runner.clone());
+        // A replaced handle is dropped once its guard is released (EXEC-CONC-15).
+        let replaced = self.owner_runner.write().replace(runner);
+        drop(replaced);
+        *self.self_ref.write() = Some(Arc::downgrade(self));
+    }
+
+    /// Give a kernel no host drives its Program mailbox, run on the calling-thread scheduler (EXEC-CONC-2): from now on a
+    /// host's dispatch is a message to its process, bounded at [`UNITS_PER_TURN`] units a turn, and the caller drains until
+    /// the reply lands. A kernel a host already serves keeps that host.
+    pub fn serve_here(self: &Arc<Self>) {
+        if self.owner_runner.read().is_some() {
+            return;
+        }
+        self.serve_with(super::here_runner::HereRunner::on(Some(Default::default())));
+    }
+
+    /// Serve this guest's mailboxes on `opener`'s scheduler, named `name` there (EXEC-CONC-7): its own queue
+    /// gives way to the opener's calling-thread queue, or to the scheduler threads that run the opener.
+    pub(crate) fn serve_as_guest_of(self: &Arc<Self>, opener: &RuntimeKernel, name: &str) -> Result<(), KernelError> {
+        let queue = match opener.owners.threads() {
+            true => None,
+            false => {
+                let shared = opener.here_runner.get().and_then(|runner| runner.shared_queue());
+                let served = shared.filter(|queue| opener.owners.with_here_queue(|served| std::ptr::eq(served, &**queue)) == Some(true));
+                let Some(served) = served else {
+                    let opened_by = opener.owners.guest_name.read().as_ref().map_or_else(|| format!("the program kernel of pool {}", opener.owners.id()), |guest| format!("the guest {guest}"));
+                    return Err(KernelError::Internal(format!("guest {name}: its opener, {opened_by}, runs its mailboxes on the calling thread on a queue no guest can share")));
+                };
+                Some(served)
+            }
+        };
+        *self.owners.guest_name.write() = Some(Arc::from(name));
+        self.serve_with(super::here_runner::HereRunner::on(queue));
+        Ok(())
+    }
+
+    fn serve_with(self: &Arc<Self>, runner: super::here_runner::HereRunner) {
+        let runner = Arc::new(runner);
+        let replaced = self.here_runner.take();
+        self.here_runner.set(Some(Arc::clone(&runner)));
+        let runner: Arc<dyn OwnerRunner> = runner;
+        self.serve_owners(Arc::downgrade(&runner));
+        drop(replaced);
+    }
+
+    /// What each owner's mailbox turns have cost (EXEC-CONC-10): the program kernel's and each scheduler's, for the host's
+    /// report.
+    pub(crate) fn turn_stats(&self) -> Vec<(String, TurnStats)> {
+        let pool = &self.owners;
+        let stats = pool.turns.lock();
+        let at = |slot: usize| stats.get(slot).copied().unwrap_or_default();
+        let mut out = vec![("program".to_string(), at(0))];
+        out.extend((0..pool.place_ids.len()).map(|index| (format!("scheduler-{index}"), at(index + 1))));
+        out
+    }
+
+    /// Messages waiting across the owner pool's mailboxes, each mailbox locked in turn.
+    pub(crate) fn waiting_messages(&self) -> usize {
+        let pool = &self.owners;
+        let mut total = 0;
+        pool.procs.each(|_, proc| total += proc.queue.len() + proc.opener_mail.len());
+        total
+    }
+
+    /// The steps each place ran, by trait and event: (owner, trait, event, count, wall nanoseconds).
+    pub(crate) fn step_costs(&self) -> Vec<(String, String, String, u64, u64)> {
+        let mut out: Vec<(String, String, String, u64, u64)> = self
+            .step_costs
+            .iter()
+            .flat_map(|shard| {
+                let shard = shard.lock();
+                shard
+                    .iter()
+                    .flat_map(|(place, by_trait)| by_trait.iter().flat_map(move |(trait_name, by_event)| by_event.iter().map(move |(event, (count, ns))| (owner_label(*place), trait_name.clone(), event.clone(), *count, *ns))))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort_by_key(|row| std::cmp::Reverse(row.4));
+        out
+    }
+
+    /// The store calls with messages waiting or running in their own mailbox.
+    pub(crate) fn store_call_mailbox_count(&self) -> usize {
+        let pool = &self.owners;
+        let mut total = 0;
+        pool.procs.each(|id, _| total += usize::from(id.is_store_call()));
+        total
+    }
+
+    /// Whether an owner kernel has a message waiting or running (EXEC-CONC-10): a host that ends a program once it is
+    /// idle counts this as work in flight, as it counts an open call.
+    pub fn owner_work_in_flight(&self) -> bool {
+        let pool = &self.owners;
+        pool.busy()
+    }
+
+    /// How many messages the program's mailbox holds waiting for their turn.
+    pub fn queued_program_messages(&self) -> usize {
+        self.owners.procs.with(&ProcessId::Program, |proc| proc.queue.len()).unwrap_or(0)
+    }
+
+    /// The ends of `session` its scheduler's mailbox holds, in mailbox order: `true` for one a host's thread waits on.
+    pub fn queued_session_ends(&self, session: &str) -> Vec<bool> {
+        let pool = &self.owners;
+        pool.procs
+            .with(&ProcessId::viewer(session), |proc| {
+                proc.queue
+                    .iter()
+                    .filter_map(|message| match message {
+                        OwnerMessage::EndSession { session: queued, ended, .. } if queued == session => Some(ended.is_some()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Answer every open owner call and viewer reply with `down`: the program ended.
+    pub(in crate::kernel) fn end_owner_and_viewer_calls(&self, down: &super::call::Down) {
+        let pool = &self.owners;
+        pool.viewer_dispatches.end_open(down);
+        pool.calls_open.end_all(down);
+    }
+
+    /// Viewers' dispatches sent and not answered, and those still waiting in a mailbox.
+    pub(crate) fn viewer_dispatch_counts(&self) -> (usize, usize) {
+        let pool = &self.owners;
+        let mut queued = 0;
+        pool.procs.each(|_, proc| queued += proc.queue.iter().filter(|message| matches!(message, OwnerMessage::Dispatch(_))).count());
+        (pool.viewer_dispatches.open(), queued)
+    }
+
+    /// The viewer sessions with an owner message waiting (EXEC-CONC-10): such a session is not quiet.
+    pub(crate) fn sessions_with_owner_mail(&self) -> std::collections::HashSet<String> {
+        self.owners.sessions_with_mail()
+    }
+
+    /// Whether a dispatch of `session` waits on a call: that session's completions and ticks wait in its mailbox.
+    pub(crate) fn session_waits_on_call(&self, session: &str) -> bool {
+        self.owners.session_waits(session)
+    }
+
+    /// The sessions waiting on a call, and the dispatches waiting for such a session's turn.
+    pub(crate) fn session_call_counts(&self) -> (usize, usize) {
+        let mut held = 0;
+        self.owners.procs.each(|id, proc| held += usize::from(id.is_session() && proc.held > 0));
+        (held, 0)
+    }
+
+    /// A dispatch that deferred keys has ended: its owners' postponed completions may run now.
+    pub(crate) fn wake_postponed(&self) {
+        self.owners.wake();
+    }
+
+    /// The owner pool when its mailboxes run on scheduler threads, not on the calling thread.
+    pub(in crate::kernel) fn owner_pool_on_threads(&self) -> Option<Arc<OwnerPool>> {
+        Some(Arc::clone(self.owner_pool())).filter(|pool| pool.threads())
+    }
+
+    pub(crate) fn owner_pool(&self) -> &Arc<OwnerPool> {
+        &self.owners
+    }
+
+    /// The program's mailbox, when a parked turn holds it now (P-058 L1).
+    pub(crate) fn owner_hold_count(&self) -> usize {
+        usize::from(self.owners.program_held())
+    }
+
+    /// The row processes parked turns hold now (P-058 L6).
+    pub(crate) fn row_hold_count(&self) -> usize {
+        let pool = &self.owners;
+        let mut held = 0;
+        pool.procs.each(|id, proc| held += usize::from(matches!(id, ProcessId::Row(..)) && proc.held > 0));
+        held
+    }
+
+    /// The scheduler `viewer`'s dispatches run on.
+    pub(crate) fn viewer_owner(&self, viewer: &str) -> Option<ProcessId> {
+        Some(ProcessId::viewer(viewer))
+    }
+
+    /// Start this program's owner pool now rather than at its first dispatch, when a host serves its owners; answers
+    /// whether one serves them.
+    pub fn start_owners(&self) -> bool {
+        true
+    }
+
+    /// Every process of this kernel's pool with a mailbox: its id, the mail waiting, whether a turn of it is parked on a
+    /// call and whether one waits on a host ask.
+    pub(crate) fn mailboxes(&self) -> Vec<(ProcessId, usize, bool, bool, u64, u8)> {
+        let mut out = Vec::new();
+        self.owner_pool().procs.each(|id, proc| {
+            let mail = !proc.queue.is_empty() || !proc.opener_mail.is_empty();
+            let arrival = if mail { proc.seq } else { 0 };
+            let rank = if mail { proc.rank.load(std::sync::atomic::Ordering::Acquire) } else { RANK_LAST };
+            out.push((id.clone(), proc.queue.len() + proc.opener_mail.len(), proc.held > 0, proc.asking > 0, arrival, rank));
+        });
+        out
+    }
+
+    /// Posted mail in this kernel's pool waits for its opener to take it.
+    pub fn hold_mail_for_opener(&self) {
+        self.owner_pool().held_for_opener.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether posted mail in this kernel's pool waits for its opener to take it.
+    pub fn holds_mail_for_opener(&self) -> bool {
+        self.owner_pool().held_for_opener.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The scheduler place `trait_name`'s row `row` steps at; `None` for the program's own.
+    pub fn place_of_site(&self, trait_name: &str, row: &str) -> Option<usize> {
+        let owner = self.owner_of_site(trait_name, row);
+        self.owners.place_of(&owner)
+    }
+
+    /// The scheduler place a viewer's session steps at, once a host serves the program's owners.
+    pub fn place_of_viewer(&self, viewer: &str) -> Option<usize> {
+        let owner = self.viewer_owner(viewer)?;
+        self.owners.place_of(&owner)
+    }
+
+    /// The scheduler place a store call steps at, once a host serves the program's owners.
+    pub fn place_of_store_call(&self, frame: &str) -> Option<usize> {
+        self.owner_pool().place_of(&ProcessId::store_call(frame))
+    }
+}

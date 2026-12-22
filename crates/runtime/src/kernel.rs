@@ -1504,6 +1504,7 @@ use values::*;
 use config_forward::*;
 use effect_bindings::*;
 use completion::*;
+pub(crate) use completion::reads_root;
 pub use dispatch_scope::LocaleGuard;
 pub use identity_session::HostViewer;
 pub use identity_session::SessionViewerWire;

@@ -11,7 +11,7 @@ const NATIVE_THREADED: [&str; 8] = [
     "/kernel/deadlines.rs",
     "/kernel/call.rs",
     "/kernel/inbound.rs",
-    "/kernel/owners.rs",
+    "/kernel/owners/store_call_tests.rs",
     "/kernel/scheduler/",
     "/kernel/resumable/answer.rs",
     "/security/credentials.rs",

@@ -163,7 +163,11 @@ impl crate::kernel::Turn<'_> {
         let Some(session) = self.session_key() else {
             return;
         };
-        let opened = super::dispatch_scope::SessionPage { page: Arc::from(page), route: Arc::from(route), params: self.kernel().route_mount_payload(route) };
+        let opened = super::dispatch_scope::SessionPage {
+            page: Arc::from(page),
+            route: Arc::from(route),
+            params: self.kernel().route_mount_payload(route),
+        };
         self.kernel().records.set_page(&session, opened);
     }
 
@@ -178,12 +182,18 @@ impl crate::kernel::Turn<'_> {
 
     /// The page this thread's session last opened by a route mount.
     pub fn session_page(&self) -> Option<Arc<str>> {
-        self.kernel().records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.page))).flatten()
+        self.kernel()
+            .records
+            .read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.page)))
+            .flatten()
     }
 
     /// The route this thread's session last opened a page by.
     pub fn session_route(&self) -> Option<Arc<str>> {
-        self.kernel().records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.route))).flatten()
+        self.kernel()
+            .records
+            .read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.route)))
+            .flatten()
     }
 
     /// The payload a mount or lifecycle request runs with and is checked against (EXEC-SEED-7, EXEC-DIST-15): the params
@@ -198,7 +208,12 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// A route mount's payload for `seeds`, for every entry that runs one (EXEC-SEED-7, EXEC-DIST-15).
-    pub(crate) fn mount_payload(&self, route: Option<&str>, seeds: &[crate::effects::response::MountSeed], payload: Value) -> Value {
+    pub(crate) fn mount_payload(
+        &self,
+        route: Option<&str>,
+        seeds: &[crate::effects::response::MountSeed],
+        payload: Value,
+    ) -> Value {
         self.route_params(route, seeds.iter().map(|seed| seed.r#trait.as_str()), payload)
     }
 
@@ -240,12 +255,16 @@ impl crate::kernel::Turn<'_> {
 
     /// Each running instance of `trait_name` in this thread's session: `{ entityId, state }`.
     pub(super) fn session_instances(&self, trait_name: &str) -> Value {
-        let held: Vec<(String, String)> = self.session_key().map(|session| self.kernel().records.instances_of(&session, trait_name)).unwrap_or_default();
+        let held: Vec<(String, String)> = self
+            .session_key()
+            .map(|session| self.kernel().records.instances_of(&session, trait_name))
+            .unwrap_or_default();
         Value::array(
             held.into_iter()
                 .map(|(entity_id, state)| {
                     let mut row = ValueMap::default();
-                    row.insert("entityId".into(), Value::string(crate::process_result::public_entity_id(&entity_id).to_string()));
+                    let id = crate::process_result::public_entity_id(&entity_id);
+                    row.insert("entityId".into(), Value::string(id.to_string()));
                     row.insert("state".into(), Value::string(state));
                     Value::object(row)
                 })

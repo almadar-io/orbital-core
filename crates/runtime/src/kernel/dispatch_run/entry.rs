@@ -849,6 +849,14 @@ impl crate::kernel::Turn<'_> {
         if let Some(restore) = restore {
             self.restore_isolated_step(restore);
         }
+        let end = framed.and_then(|dispatch| self.kernel().introspect.step_ends.lock().remove(&dispatch));
+        if let Some(end) = end {
+            end(self, match driven {
+                Ok(Progress::Done(outcomes)) => Ok(outcomes.clone()),
+                Ok(Progress::Await { .. }) => return,
+                Err(error) => Err(error.to_string()),
+            });
+        }
     }
 
     fn resume_uncontained(
@@ -1283,14 +1291,34 @@ impl crate::kernel::Turn<'_> {
         tick: Option<&str>,
         mut frame: Option<super::guest_hosting::IsolatedFrame>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        let mut tail = None;
         let continuation = match frame.as_mut().and_then(|frame| frame.admit.take()) {
             Some(admit) => {
                 self.admit_entry()?;
                 let Some(admitted) = admit(self) else { return Ok(Progress::Done(Default::default())) };
-                self.isolated_continuation(trait_name, admitted.row.as_deref(), event_name, admitted.payload, tick, Some(admitted.frame))?
+                match self.isolated_continuation(trait_name, admitted.row.as_deref(), event_name, admitted.payload, tick, Some(admitted.frame)) {
+                    Ok(continuation) => {
+                        tail = Some((admitted.end, admitted.registered));
+                        continuation
+                    }
+                    Err(error) => {
+                        (admitted.end)(self, Err(error.to_string()));
+                        return Err(error);
+                    }
+                }
             }
             None => self.isolated_continuation(trait_name, row, event_name, payload, tick, frame)?,
         };
+        if let Some((end, registered)) = tail {
+            let dispatch = continuation.dispatch_id();
+            let ran_in = Arc::clone(continuation.run.run_scratch());
+            let end: super::guest_hosting::StepEnd = Box::new(move |turn: &crate::kernel::Turn<'_>, ran: Result<DispatchOutcomes, String>| {
+                turn.take_step_directives(&ran_in);
+                end(turn, ran);
+            });
+            self.kernel().introspect.step_ends.lock().insert(dispatch, end);
+            *registered.lock() = Some(dispatch);
+        }
         self.drive_entry(continuation)
     }
 

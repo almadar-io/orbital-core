@@ -22,6 +22,15 @@ use std::sync::Arc;
 /// Cron ticks are re-checked at most this often (calendar-minute resolution is enough).
 const CRON_CHECK_INTERVAL_MS: u64 = 1000;
 
+/// One tick found due: the trait that runs it and the tick's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TickRef {
+    pub trait_name: Shared<String>,
+    pub tick: Shared<String>,
+}
+
+pub type DueTicks = Vec<TickRef>;
+
 /// One calendar moment, in the viewer's local time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Calendar {
@@ -393,13 +402,13 @@ impl TickClock {
         }
     }
 
-    /// The `(trait, tick)` pairs due on this pass, in declaration order. `calendar` is read only
+    /// The ticks due on this pass, in declaration order. `calendar` is read only
     /// when a cron tick reaches its once-a-second check.
     pub fn due(
         &mut self,
         now_ms: u64,
         calendar: impl FnMut() -> Calendar,
-    ) -> Vec<(Shared<String>, Shared<String>)> {
+    ) -> DueTicks {
         self.due_among(now_ms, calendar, |_, _| true)
     }
 
@@ -411,7 +420,7 @@ impl TickClock {
         now_ms: u64,
         mut calendar: impl FnMut() -> Calendar,
         runs: impl Fn(&str, &str) -> bool,
-    ) -> Vec<(Shared<String>, Shared<String>)> {
+    ) -> DueTicks {
         if self.paused {
             return Vec::new();
         }
@@ -470,7 +479,7 @@ impl TickClock {
                 },
             };
             if fire {
-                due.push((Shared::clone(&entry.trait_name), Shared::clone(&entry.tick_name)));
+                due.push(TickRef { trait_name: Shared::clone(&entry.trait_name), tick: Shared::clone(&entry.tick_name) });
             }
         }
         due
@@ -533,8 +542,8 @@ mod tests {
         assert_ne!(Calendar::at(at).minute_key, Calendar::at(at + 60_000).minute_key);
     }
 
-    fn names(due: Vec<(Shared<String>, Shared<String>)>) -> Vec<String> {
-        due.into_iter().map(|(_, tick)| tick.to_string()).collect()
+    fn names(due: DueTicks) -> Vec<String> {
+        due.into_iter().map(|due| due.tick.to_string()).collect()
     }
 
     fn clock(ticks: serde_json::Value) -> TickClock {
@@ -742,7 +751,7 @@ mod tests {
         assert!(c.away());
         assert_eq!(names(c.due(100, || cal(1, 0))), ["beat"], "away: the visible tick stays off after the redeclare");
         c.set_away(false);
-        assert!(c.due(250, || cal(1, 0)).iter().all(|(_, tick)| tick.as_str() != "seen"), "back: no catch-up burst");
+        assert!(c.due(250, || cal(1, 0)).iter().all(|due| due.tick.as_str() != "seen"), "back: no catch-up burst");
         assert!(names(c.due(300, || cal(1, 0))).contains(&"seen".to_string()));
     }
 

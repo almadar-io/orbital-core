@@ -159,8 +159,8 @@ impl crate::kernel::Turn<'_> {
             let done = super::guests::owed(done);
             let calendar = crate::tick_clock::Calendar::at(kernel.clock_now() as i64);
             let mut due = kernel.due_ticks_at(kernel.clock_monotonic_ms(), || calendar);
-            due.retain(|(trait_name, tick)| !kernel.hold_due_tick_for_driver(trait_name, tick));
-            let due = due.into_iter().map(|(trait_name, tick)| (trait_name.to_string(), tick.to_string())).collect();
+            due.retain(|due| !kernel.hold_due_tick_for_driver(&due.trait_name, &due.tick));
+            let due = due.into_iter().map(|due| (due.trait_name.to_string(), due.tick.to_string())).collect();
             run_in_due_order(kernel, *asked, lineage, due, PassTally::default(), done);
         }));
         // A written `key` is not honoured until the embedded host can complete kernel-run keyed work (G-ORBITAL-CORE-478).
@@ -371,7 +371,7 @@ impl crate::kernel::Turn<'_> {
 
         let site = super::dispatch::StepSite::enter_unframed(self, &ctx, trait_name, entity_id, false);
         let tick_step = self.enter_tick_step();
-        let executed = self.execute_effects_traced(&tick.effects, &ctx, None, false);
+        let executed = self.execute_effects_traced(&tick.effects, &ctx, None, super::step_effects::RunTrace::Dropped);
         drop(tick_step);
         drop(site);
         drop(unit_steps);
@@ -937,7 +937,7 @@ mod tests {
     fn ticks_and_resumes(served: &Served, expected: usize) -> Vec<RecordedEntry> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let ran: Vec<_> = served.schedule.recorded().into_iter().filter(|entry| matches!(entry.message, RecordedMessage::DueTick | RecordedMessage::Continue)).collect();
+            let ran: Vec<_> = served.schedule.recorded().into_iter().filter(|entry| matches!(entry.message(), RecordedMessage::DueTick | RecordedMessage::Continue)).collect();
             if ran.len() >= expected {
                 return ran;
             }
@@ -977,7 +977,7 @@ mod tests {
         let served = served(1);
         assert_eq!(go(&served), both());
         let ran = ticks_and_resumes(&served, 3);
-        let shape: Vec<_> = ran.iter().map(|entry| (entry.message, entry.tick.as_deref())).collect();
+        let shape: Vec<_> = ran.iter().map(|entry| (entry.message(), entry.tick())).collect();
         assert_eq!(shape, [(RecordedMessage::DueTick, Some("beat")), (RecordedMessage::DueTick, Some("bell")), (RecordedMessage::Continue, None)], "{ran:?}");
         assert!(ran.iter().all(|entry| entry.process == ran[0].process), "the asker is on the ticks' own process: {ran:?}");
     }
@@ -988,7 +988,7 @@ mod tests {
         assert!(served.kernel.hand_tick_out("Pulse", "beat"));
         let answered = dispatched(&served.kernel, "Asker", None, "GO");
         assert!(answered.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "the pass went on past an open firing");
-        assert!(served.schedule.recorded().iter().all(|entry| entry.message != RecordedMessage::DueTick), "a tick ran over an open firing");
+        assert!(served.schedule.recorded().iter().all(|entry| entry.message() != RecordedMessage::DueTick), "a tick ran over an open firing");
         served.kernel.tick_handed_back("Pulse", "beat");
         let outcomes = answered.recv_timeout(std::time::Duration::from_secs(5)).expect("the asker is resumed").expect("GO dispatches");
         let got = outcomes.iter().rev().find(|(_, outcome)| outcome.event.as_deref() == Some("TICKED")).map(|(_, outcome)| value_to_json(&outcome.entity_data.to_value())["got"].clone());
@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(go(&served), both());
         assert!(served.kernel.recent_parks().iter().any(|(_, what)| what == "Line:WORK"), "beat parked on its owner call: {:?}", served.kernel.recent_parks());
         let ran = ticks_and_resumes(&served, 4);
-        let shape: Vec<_> = ran.iter().map(|entry| (entry.message, entry.tick.as_deref())).collect();
+        let shape: Vec<_> = ran.iter().map(|entry| (entry.message(), entry.tick())).collect();
         let expected = [(RecordedMessage::DueTick, Some("beat")), (RecordedMessage::Continue, None), (RecordedMessage::DueTick, Some("bell")), (RecordedMessage::Continue, None)];
         assert_eq!(shape, expected, "{ran:?}");
     }
@@ -1065,7 +1065,7 @@ mod tests {
         served.sink.park_completions();
         assert_eq!(go(&served), json!({ "ran": [] }));
         assert_eq!(served.sink.offered_runs().len(), 2, "both ticks are the driver's to run");
-        let ran: Vec<_> = ticks_and_resumes(&served, 1).iter().map(|entry| entry.message).collect();
+        let ran: Vec<_> = ticks_and_resumes(&served, 1).iter().map(|entry| entry.message()).collect();
         assert_eq!(ran, [RecordedMessage::Continue]);
     }
 
@@ -1084,7 +1084,7 @@ mod tests {
     fn control_a_pass_with_nothing_due_sends_no_tick_and_answers_an_empty_ran() {
         let served = served(3_600_000);
         assert_eq!(go(&served), json!({ "ran": [] }));
-        let ran: Vec<_> = ticks_and_resumes(&served, 1).iter().map(|entry| entry.message).collect();
+        let ran: Vec<_> = ticks_and_resumes(&served, 1).iter().map(|entry| entry.message()).collect();
         assert_eq!(ran, [RecordedMessage::Continue]);
     }
 

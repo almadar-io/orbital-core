@@ -159,5 +159,5 @@ pub use projected_payload::projected_payload;
 pub use orbital_core_base::policy::{identity_entity_def, identity_entity_name, owner_columns_from_policy, owner_fields_from_schema, stamp_owner};
 pub use server_leg::ServerLegCollector;
 pub use orbital_core_base::theme::{resolve_theme, ResolvedTheme, ThemeError, ThemeMode, ThemePresets};
-pub use tick_clock::{Calendar, TickClock};
+pub use tick_clock::{Calendar, TickClock, TickRef};
 pub use trait_owners::TraitOwners;

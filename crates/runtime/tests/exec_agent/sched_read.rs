@@ -219,7 +219,7 @@ fn arrive(kernel: &Arc<RuntimeKernel>, arrival: &[&str], together: bool) {
 }
 
 fn session_order(entries: &[RecordedEntry]) -> Vec<(String, RecordedMessage, Option<String>, Option<String>)> {
-    entries.iter().filter(|e| e.process.starts_with("session:")).map(|e| (e.process.clone(), e.message, e.trait_name.clone(), e.event.clone())).collect()
+    entries.iter().filter(|e| e.process.starts_with("session:")).map(|e| (e.process.clone(), e.message(), e.trait_name().map(str::to_string), e.event().map(str::to_string))).collect()
 }
 
 fn noted(kernel: &Arc<RuntimeKernel>, session: &str) -> Json {

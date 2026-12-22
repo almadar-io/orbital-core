@@ -49,7 +49,7 @@ fn fetch_entity(fetch: &SExpression) -> Option<&str> {
 
 /// Whether `expr` reads a binding whose root `set` names, in a bare binding or inside a template string. The tokens are
 /// the ones the evaluator interpolates.
-fn reads_root(expr: &SExpression, set: &dyn Fn(&str) -> bool) -> bool {
+pub(crate) fn reads_root(expr: &SExpression, set: &dyn Fn(&str) -> bool) -> bool {
     match expr {
         SExpression::String(text) => text.match_indices('@').any(|(at, _)| {
             BindingContext::binding_token_end(text, at)

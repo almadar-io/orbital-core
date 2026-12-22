@@ -1,6 +1,7 @@
 //! EXEC-CONC-14: a message that is part of the work its receiver waits on is refused, at every hop.
 
 use super::*;
+use crate::kernel::process::Sender;
 use crate::entity_source::{EntitySource, InMemoryEntityCache};
 use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart, PostTo, ViewerDispatch, ViewerReply};
 use crate::resumable::{DispatchContinuation, Progress};
@@ -439,14 +440,14 @@ fn call_from_v(kernel: &RuntimeKernel) -> (crate::kernel::Turn<'_>, DispatchCont
     (turn, sent)
 }
 
-fn post_to_v(kernel: &RuntimeKernel, from: Mailbox) -> Reached {
+fn post_to_v(kernel: &RuntimeKernel, from: Mailbox, sender: Sender) -> Reached {
     let turn = kernel.host_turn(Some("v")).in_message(Some(from));
-    let told = reply_told(turn.post_dispatch(never_run(), PostTo::Viewer));
+    let told = reply_told(turn.post_dispatch(never_run().sent_by(sender, &Origin::root()), PostTo::Viewer));
     Reached { queued: queue_len(kernel.owner_pool(), &viewer()), told }
 }
 
 /// What session `v`, parked on its call, is sent by the callee's work on that call, or by an unrelated turn of the callee.
-fn post_to_a_parked_caller(by_the_call: bool) -> Reached {
+fn post_to_a_parked_caller(by_the_call: bool, sender: Sender) -> Reached {
     bounded(move || {
         let kernel = keyed_rows();
         kernel.viewer_owner("v").expect("a served program has session kernels");
@@ -457,20 +458,81 @@ fn post_to_a_parked_caller(by_the_call: bool) -> Reached {
         kernel.park_turn(&turn, parked_turn(sent));
         assert_eq!(kernel.parked_call_count(), 1, "the caller did not park");
         let from = if by_the_call { called } else { mailbox(&pool, line("k1"), None, None) };
-        post_to_v(&kernel, from)
+        post_to_v(&kernel, from, sender)
     })
+}
+
+/// What session `v`, parked on its call, is sent by guest work of an ask the callee's turn on that call makes, the ask
+/// answered as `answered` says.
+fn guest_work_post_to_a_parked_caller(answered: fn(crate::kernel::Answering) -> crate::kernel::Answering) -> Reached {
+    bounded(move || {
+        let kernel = keyed_rows();
+        kernel.viewer_owner("v").expect("a served program has session kernels");
+        let pool = Arc::clone(kernel.owner_pool());
+        let (turn, mut sent) = call_from_v(&kernel);
+        let (called, _call) = taken(&pool, &line("k1"));
+        sent.held = Some(Box::new(pool.hold(viewer())));
+        kernel.park_turn(&turn, parked_turn(sent));
+        let ask = super::super::process_drive::AskId::mint();
+        let _entry = pool.note_asking(&kernel.mailbox_turn(called), ProcessId::viewer("probe"), ask);
+        let answering = answered(crate::kernel::Answering::of(ask, 1, Some(pool.id()), true));
+        let posting = kernel.host_turn(Some("v")).answering(&answering);
+        let told = reply_told(posting.post_dispatch(never_run(), PostTo::Guest { calls_back: false }));
+        Reached { queued: queue_len(&pool, &viewer()), told }
+    })
+}
+
+#[test]
+fn a_keyed_guest_dispatch_into_its_askers_pool_waits_in_the_mailbox() {
+    guest_work_post_to_a_parked_caller(crate::kernel::Answering::unwaited).assert_queued();
+}
+
+#[test]
+fn control_an_unkeyed_guest_dispatch_into_its_askers_pool_is_refused() {
+    guest_work_post_to_a_parked_caller(|answering| answering).assert_refused();
 }
 
 // H9, hop 7 (park on an owner call).
 #[test]
 fn a_dispatch_from_work_of_a_call_its_target_waits_on_is_refused() {
-    post_to_a_parked_caller(true).assert_refused();
+    post_to_a_parked_caller(true, Sender::Waits).assert_refused();
 }
 
 // H9 control.
 #[test]
 fn control_a_dispatch_from_the_callees_unrelated_turn_waits_in_the_mailbox() {
-    post_to_a_parked_caller(false).assert_queued();
+    post_to_a_parked_caller(false, Sender::Waits).assert_queued();
+}
+
+#[test]
+fn a_dispatch_nobody_waits_on_from_work_of_a_call_its_target_waits_on_waits_in_the_mailbox() {
+    post_to_a_parked_caller(true, Sender::DoesNotWait).assert_queued();
+}
+
+/// A send nobody waits on, by a step serving store call `serves`, to session `v`, held and waiting on store call `f`.
+fn unwaited_post_serving(serves: &'static str) -> Reached {
+    bounded(move || {
+        let kernel = keyed_rows();
+        kernel.viewer_owner("v").expect("a served program has session kernels");
+        let pool = Arc::clone(kernel.owner_pool());
+        hold_mailbox(&pool, &viewer());
+        pool.procs.with(&viewer(), |proc| proc.held = 1);
+        waits_on_frame(&pool, &viewer(), "f");
+        let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, line("k1"), None, None)));
+        let dispatch = never_run().sent_by(Sender::DoesNotWait, &Origin::root().also(frame_work(serves)));
+        let told = reply_told(turn.post_dispatch(dispatch, PostTo::Viewer));
+        Reached { queued: queue_len(&pool, &viewer()), told }
+    })
+}
+
+#[test]
+fn a_dispatch_nobody_waits_on_stays_part_of_the_store_frame_it_serves() {
+    unwaited_post_serving("f").assert_refused();
+}
+
+#[test]
+fn control_a_dispatch_nobody_waits_on_serving_another_frame_is_queued() {
+    unwaited_post_serving("g").assert_queued();
 }
 
 /// The same post while a host thread waits in place for the call.
@@ -484,7 +546,7 @@ fn post_to_a_host_waiting_caller(by_the_call: bool) -> Reached {
         let session = pool.hold(viewer());
         let _wait = pool.wait_holding(&sent, Some(&session), &Origin::root());
         let from = if by_the_call { called } else { mailbox(&pool, line("k1"), None, None) };
-        post_to_v(&kernel, from)
+        post_to_v(&kernel, from, Sender::Waits)
     })
 }
 

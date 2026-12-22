@@ -199,9 +199,9 @@ impl NativeHost {
             }
         }
         let work = match (&self.substrate_later, &self.substrate) {
-            (Some(later), _) => later(op, args, &asker.clone().answered_by(ask)),
+            (Some(later), _) => later(op, args, &asker.clone().answered_by(&ask.unwaited())),
             (None, Some(handler)) => {
-                let (handler, op, args, asker) = (handler.clone(), op.clone(), args.clone(), asker.clone().answered_by(ask));
+                let (handler, op, args, asker) = (handler.clone(), op.clone(), args.clone(), asker.clone().answered_by(&ask.unwaited()));
                 Box::new(move || handler.run_as(&asker, &op, &args)) as SubstrateWork
             }
             (None, None) => return None,
@@ -234,7 +234,7 @@ impl NativeHost {
             self.handles.completions.sink()?;
             let work = work.clone();
             if work.answers_later() {
-                let ask = *ask;
+                let ask = ask.unwaited();
                 return Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| work.start_asked(&ask, done)));
             }
             return Some(crate::os_host::completion::Completions::defer_guest(&self.handles.completions, key, site, move || work.run()));
@@ -247,7 +247,7 @@ impl NativeHost {
         if let IoRequest::Guest { leg: Some(_), reply: None, .. } = &request {
             return Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| serve_guest_leg_later(&request, done)));
         }
-        let ask = *ask;
+        let ask = ask.unwaited();
         Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| run_guest_later(&ask, &request, done)))
     }
 
@@ -321,6 +321,7 @@ pub(crate) mod tests {
     use crate::effects::executor::SubstrateFailure;
     use crate::entity_source::InMemoryEntityCache;
     use crate::kernel::RuntimeKernel;
+    use crate::kernel::process::Sender;
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::schema::types::OrbitalSchema;
 
@@ -490,6 +491,49 @@ pub(crate) mod tests {
         release.send(()).unwrap();
         let (key, _) = settled.recv_timeout(std::time::Duration::from_secs(2)).expect("the first settles");
         assert_eq!(key, "deps");
+    }
+
+    struct Senders(orbital_core_base::sync::Mutex<std::sync::mpsc::Sender<Sender>>);
+
+    impl SubstrateHandler for Senders {
+        fn run(&self, _: &str, _: &[Value]) -> Result<Value, SubstrateFailure> {
+            Ok(Value::Null)
+        }
+
+        fn run_as(&self, asker: &crate::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+            self.0.lock().send(asker.answering().expect("the host names its answer").ask().sender()).unwrap();
+            self.run(op, args)
+        }
+    }
+
+    /// The sender the handler or the guest work is told, for the ask `request`.
+    fn asked_sender(request: impl FnOnce(std::sync::mpsc::Sender<Sender>) -> IoRequest) -> Sender {
+        let (tx, senders) = std::sync::mpsc::channel();
+        let (host, _settled) = sinking_host(true);
+        let host = host.with_substrate(Some(Arc::new(Senders(orbital_core_base::sync::Mutex::new(tx.clone())))));
+        let ask = Answering::of(crate::kernel::process_drive::AskId::mint(), 1, None, false);
+        host.answer(&ask, &request(tx));
+        senders.recv_timeout(std::time::Duration::from_secs(2)).expect("the work ran")
+    }
+
+    fn guest_work(told: std::sync::mpsc::Sender<Sender>) -> IoRequest {
+        let IoRequest::Substrate { site, .. } = keyed("program/dispatch", Some("k1")) else { unreachable!() };
+        let work = crate::resumable::GuestWorkOnce::asked(Box::new(move |answering, done| {
+            told.send(answering.ask().sender()).unwrap();
+            done(Ok(Value::Null));
+        }));
+        IoRequest::GuestWork { op: "program/dispatch", work, key: Some("k1".to_string()), site, reply: None }
+    }
+
+    #[test]
+    fn a_keyed_deferrals_ask_is_one_nobody_waits_on() {
+        assert_eq!(asked_sender(|_| keyed("program/read", Some("k1"))), Sender::DoesNotWait);
+        assert_eq!(asked_sender(guest_work), Sender::DoesNotWait);
+    }
+
+    #[test]
+    fn control_an_unkeyed_asks_sender_waits() {
+        assert_eq!(asked_sender(|_| keyed("program/read", None)), Sender::Waits);
     }
 
     #[test]

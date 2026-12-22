@@ -45,7 +45,7 @@ struct Points {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 type Refused = (u64, String, Box<dyn FnOnce() + Send>);
 
-pub use super::process::{RecordedEntry, RecordedMessage};
+pub use super::process::{DispatchTarget, RecordedEntry, RecordedMessage, RecordedWhat};
 
 /// One point a kernel passed: the mailbox it was passed on (`pick` for a pick point) and what was passed there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,19 +87,18 @@ impl std::fmt::Display for PointStep {
 impl RecordedEntry {
     /// What the start of this message passes on its process.
     pub(crate) fn step(&self) -> PointStep {
-        let text = |field: &Option<String>| field.clone().unwrap_or_default();
-        let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
         let frame = self.process.strip_prefix("store-call:");
-        let message = |what: Option<String>| PointStep::Message { kind: self.message.as_str(), what, process: self.process.clone() };
-        match (self.message, frame) {
-            (RecordedMessage::Completion, Some(frame)) => PointStep::Named(format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default())),
-            (RecordedMessage::Completion, None) => message(Some(format!("{}:{key}", self.completion.unwrap_or_default()))),
-            (RecordedMessage::Continue, Some(frame)) => PointStep::Named(format!("store-call:{frame}:continue:{key}")),
-            (RecordedMessage::Pass, _) => PointStep::Named(format!("store-call:{key}:pass")),
-            (RecordedMessage::Dispatch, _) => message(None),
-            (RecordedMessage::Tick | RecordedMessage::DueTick, _) => message(Some(format!("{trait_name}:{tick}"))),
-            (RecordedMessage::Deliver | RecordedMessage::Call, _) => message(Some(format!("{trait_name}:{event}"))),
-            (RecordedMessage::Continue, None) | (RecordedMessage::EndSession | RecordedMessage::HostRun | RecordedMessage::Drop, _) => message(Some(key)),
+        let message = |what: Option<String>| PointStep::Message { kind: self.message().as_str(), what, process: self.process.clone() };
+        match (&self.what, frame) {
+            (RecordedWhat::Completion { key, kind }, Some(frame)) => PointStep::Named(format!("store-call:{frame}:completion:{}:{key}", kind.unwrap_or_default())),
+            (RecordedWhat::Completion { key, kind }, None) => message(Some(format!("{}:{key}", kind.unwrap_or_default()))),
+            (RecordedWhat::Continue { key }, Some(frame)) => PointStep::Named(format!("store-call:{frame}:continue:{key}")),
+            (RecordedWhat::Pass { key }, _) => PointStep::Named(format!("store-call:{key}:pass")),
+            (RecordedWhat::Dispatch(_), _) => message(None),
+            (RecordedWhat::Tick { trait_name, tick } | RecordedWhat::DueTick { trait_name, tick }, _) => message(Some(format!("{trait_name}:{tick}"))),
+            (RecordedWhat::Deliver { trait_name, event } | RecordedWhat::Call { trait_name, event }, _) => message(Some(format!("{trait_name}:{event}"))),
+            (RecordedWhat::Continue { key }, None) | (RecordedWhat::EndSession { key } | RecordedWhat::Drop { key }, _) => message(Some(key.clone())),
+            (RecordedWhat::HostRun, _) => message(Some(String::new())),
         }
     }
 }
@@ -632,15 +631,21 @@ mod tests {
 
     #[test]
     fn a_completions_key_stays_whole_in_what_the_message_names() {
-        let entry = RecordedEntry { completion: Some("complete"), key: Some("a:b".to_string()), ..RecordedEntry::of("program".to_string(), RecordedMessage::Completion) };
+        let entry = RecordedEntry::of("program".to_string(), RecordedWhat::Completion { key: "a:b".to_string(), kind: Some("complete") });
         assert_eq!(entry.step(), PointStep::Message { kind: "completion", what: Some("complete:a:b".to_string()), process: "program".to_string() });
         assert_eq!(PassedPoint { mailbox: "program".to_string(), step: entry.step() }.to_string(), "program:message:completion:complete:a:b");
     }
 
     #[test]
     fn control_a_frames_completion_is_a_named_point_not_a_message() {
-        let entry = RecordedEntry { completion: Some("complete"), key: Some("k".to_string()), ..RecordedEntry::of("store-call:f".to_string(), RecordedMessage::Completion) };
+        let entry = RecordedEntry::of("store-call:f".to_string(), RecordedWhat::Completion { key: "k".to_string(), kind: Some("complete") });
         assert_eq!(entry.step(), PointStep::Named("store-call:f:completion:complete:k".to_string()));
+    }
+
+    #[test]
+    fn a_host_runs_point_names_an_empty_what() {
+        let entry = RecordedEntry::of("program".to_string(), RecordedWhat::HostRun);
+        assert_eq!(PassedPoint { mailbox: "program".to_string(), step: entry.step() }.to_string(), "program:message:host-run:");
     }
 
     #[test]

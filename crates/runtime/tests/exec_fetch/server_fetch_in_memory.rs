@@ -575,3 +575,29 @@ fn an_unsigned_session_fetches_and_resolves_as_the_anonymous_viewer() {
     resolved.sort();
     assert_eq!(resolved, vec!["anon", "lesson"], "row-set resolve");
 }
+
+/// The contract `readRows` door over a persistent `Ticket` carrying `access`, as viewer `u1`.
+fn read_rows_door(access: serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut entity = json!({ "name": "Ticket", "persistence": "persistent", "collection": "tickets", "fields": [{ "name": "id", "type": "string" }] });
+    entity.as_object_mut().unwrap().extend(access.as_object().unwrap().clone());
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "sf", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Main", "entity": entity, "traits": [], "pages": [] }]
+    }))
+    .unwrap();
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+    k.register_schema(schema).unwrap();
+    k.contract_query(from_json_value(&json!({ "kind": "readRows", "entity": "Ticket", "rows": [{ "id": "n1" }], "viewer": { "id": "u1" } })).unwrap())
+}
+
+/// EXEC-FETCH-4a: the `readRows` door.
+#[test]
+fn read_rows_gives_a_viewer_no_row_of_a_persistent_entity_with_no_read_rule() {
+    let refused = read_rows_door(json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.contains("states no @read rule")), "{refused:?}");
+}
+
+#[test]
+fn control_read_rows_answers_a_persistent_entity_read_by_anyone() {
+    assert_eq!(read_rows_door(json!({ "read_policy": true })).unwrap(), json!([{ "id": "n1" }]));
+}

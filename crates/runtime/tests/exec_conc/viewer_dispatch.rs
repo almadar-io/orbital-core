@@ -10,7 +10,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::owners::UNITS_PER_TURN;
-use orbital_core_runtime::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
+use orbital_core_runtime::kernel::schedule::{DispatchTarget, RecordedEntry, RecordedMessage, RecordedWhat, Schedule};
 use orbital_core_runtime::kernel::viewer_dispatch::{each_event_start, DispatchName, DispatchStart, ViewerDispatch};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
@@ -341,13 +341,7 @@ fn recorded_dispatches(viewers: &[&str]) -> Vec<RecordedEntry> {
 fn dispatch_of(process: &str) -> RecordedEntry {
     RecordedEntry {
         process: process.to_string(),
-        message: RecordedMessage::Dispatch,
-        trait_name: Some("Chain".to_string()),
-        event: Some("SECOND".to_string()),
-        tick: None,
-        key: None,
-        route: None,
-        completion: None,
+        what: RecordedWhat::Dispatch(DispatchTarget::Event { trait_name: "Chain".to_string(), event: "SECOND".to_string() }),
         units: Some(4),
         parked: Some(false),
     }
@@ -404,7 +398,13 @@ fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_ke
 type Recorded = Vec<(String, RecordedMessage, Option<String>, Option<String>)>;
 
 fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
-    mount_entries(route, listening).into_iter().map(|entry| (entry.process, entry.message, entry.event, entry.route)).collect()
+    mount_entries(route, listening)
+        .into_iter()
+        .map(|entry| {
+            let (message, event, route) = (entry.message(), entry.event().map(str::to_string), entry.route().map(str::to_string));
+            (entry.process, message, event, route)
+        })
+        .collect()
 }
 
 fn mount_entries(route: Option<&str>, listening: bool) -> Vec<RecordedEntry> {
@@ -450,7 +450,7 @@ fn a_route_mounts_dispatch_records_its_route() {
 #[test]
 fn control_a_mount_with_no_route_records_none() {
     assert_eq!(recorded_mount(None, false), [("session:a".to_string(), RecordedMessage::Dispatch, None, None)]);
-    let keys: Vec<Option<String>> = mount_entries(None, false).into_iter().map(|entry| entry.key).collect();
+    let keys: Vec<Option<String>> = mount_entries(None, false).into_iter().map(|entry| entry.key().map(str::to_string)).collect();
     assert_eq!(keys, [Some("seeds".to_string())]);
 }
 
@@ -467,7 +467,7 @@ fn a_dispatch_to_each_of_several_traits_records_its_event() {
     });
     assert_eq!(heard.recv_timeout(BOUND), Ok(Ok(())));
     until("the dispatch is recorded", || !schedule.recorded().is_empty());
-    let events: Vec<(RecordedMessage, Option<String>)> = schedule.recorded().into_iter().map(|entry| (entry.message, entry.event)).collect();
+    let events: Vec<(RecordedMessage, Option<String>)> = schedule.recorded().into_iter().map(|entry| (entry.message(), entry.event().map(str::to_string))).collect();
     assert_eq!(events, [(RecordedMessage::Dispatch, Some("SECOND".to_string()))]);
 }
 
@@ -485,7 +485,14 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
 }
 
 fn recorded_of(schedule: &Schedule) -> Vec<(String, RecordedMessage)> {
-    schedule.recorded().into_iter().map(|entry| (entry.process, entry.message)).collect()
+    schedule
+        .recorded()
+        .into_iter()
+        .map(|entry| {
+            let message = entry.message();
+            (entry.process, message)
+        })
+        .collect()
 }
 
 fn free_followed() -> (Served, Arc<Schedule>) {

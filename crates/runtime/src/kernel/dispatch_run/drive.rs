@@ -652,7 +652,7 @@ impl crate::kernel::Turn<'_> {
                             held.lock().extend(traits);
                         }
                         let origin = self.origin();
-                        let call = self.kernel().store_calls.call_for(&ask, &origin, |frame| self.kernel().owner_pool().join_refusal(frame, &origin));
+                        let call = self.kernel().store_calls.call_for(&ask, &origin, |frame| self.kernel().owner_pool().join_closes_cycle(frame, &origin));
                         if call.follows() {
                             legs.push_back(StoreLeg { ask, driver: None, seed: None, call, round: None });
                             continue;

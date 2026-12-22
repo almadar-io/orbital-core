@@ -4,7 +4,7 @@
 
 use super::*;
 use super::resumable::DispatchOutcomes;
-use crate::tick_clock::ClockKind;
+use crate::tick_clock::{ClockKind, DueTicks, TickRef};
 use orbital_core_base::value::Shared;
 
 /// An armed row: the session that owns it (`None` for the program session), its state entity and its entity id.
@@ -92,8 +92,6 @@ pub(crate) struct Deadlines {
     kept: orbital_core_base::sync::Mutex<KeptClock>,
 }
 
-/// What a guest's host takes the due `(trait, tick)` pairs with, in place of the kernel sending each to its own mailbox.
-type DueTicks = Vec<(orbital_core_base::value::Shared<String>, orbital_core_base::value::Shared<String>)>;
 /// A tick a pass is due to run, named before any of the pass runs.
 pub(crate) struct DueName {
     interval: bool,
@@ -113,6 +111,7 @@ pub(crate) enum DueTick {
 /// The armed events taken, each with the session that holds it, and why each row that delivers none could not.
 pub(super) type TakenEvents = (Vec<(Option<Arc<str>>, String)>, Vec<String>);
 
+/// What a guest's host takes the due ticks with, in place of the kernel sending each to its own mailbox.
 type DueHook = Arc<dyn Fn(DueTicks) + Send + Sync>;
 
 /// The program's clock as the kernel keeps it on a host's scheduler threads ([`RuntimeKernel::keep_clock`]): the kernel
@@ -382,7 +381,7 @@ impl RuntimeKernel {
                 match hook {
                     Some(hook) => hook(due),
                     None => {
-                        for (trait_name, tick) in due {
+                        for TickRef { trait_name, tick } in due {
                             self.send_due_tick(trait_name.as_str(), tick.as_str());
                         }
                     }
@@ -415,7 +414,7 @@ impl RuntimeKernel {
     /// [`Self::due_ticks_at`] without the quiet sessions' expiry: a browser's frame, whose one session its page ends.
     pub(crate) fn ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
         let (mut due, deadlines) = self.due_selection(now_ms, || self.clock_now(), calendar, None);
-        due.extend(deadlines.into_iter().map(|(trait_name, tick)| (trait_name, tick.spelled())));
+        due.extend(deadlines.into_iter().map(|(trait_name, tick)| TickRef { trait_name, tick: tick.spelled() }));
         due
     }
 
@@ -665,7 +664,7 @@ impl RuntimeKernel {
         if !self.records.any_armed() {
             return DueTicks::new();
         }
-        self.records.due_deadline_ticks(self.clock_now()).into_iter().map(|(trait_name, tick)| (trait_name, tick.spelled())).collect()
+        self.records.due_deadline_ticks(self.clock_now()).into_iter().map(|(trait_name, tick)| TickRef { trait_name, tick: tick.spelled() }).collect()
     }
 
     /// The one decision of which ticks are due at monotonic `now_ms` and, for deadline rows, at epoch `deadline_now`: the
@@ -689,7 +688,7 @@ impl RuntimeKernel {
     /// The ticks [`Self::due_selection`] picks, each to be taken with [`Self::take_due_tick`] as it runs.
     pub(super) fn due_tick_names(&self, now_ms: u64, deadline_now: f64, calendar: impl FnMut() -> crate::tick_clock::Calendar, viewer: Option<&str>) -> impl Iterator<Item = DueName> {
         let (interval, deadlines) = self.due_selection(now_ms, || deadline_now, calendar, viewer);
-        let interval = interval.into_iter().map(|(trait_name, tick)| DueName { interval: true, trait_name, tick: DeadlineKey::Declared(tick) });
+        let interval = interval.into_iter().map(|TickRef { trait_name, tick }| DueName { interval: true, trait_name, tick: DeadlineKey::Declared(tick) });
         interval.chain(deadlines.into_iter().map(|(trait_name, tick)| DueName { interval: false, trait_name, tick }))
     }
 
@@ -875,7 +874,7 @@ mod clock_tests {
         assert_eq!(kernel.next_wake_in_ms(0), Some(0), "a tick no pass has captured is due on the next pass");
         assert!(kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
         assert_eq!(kernel.next_wake_in_ms(400), Some(600));
-        assert_eq!(kernel.due_ticks_at(1000, noon), [(orbital_core_base::value::Shared::from("Pulse"), orbital_core_base::value::Shared::from("beat"))]);
+        assert_eq!(kernel.due_ticks_at(1000, noon), [TickRef { trait_name: "Pulse".into(), tick: "beat".into() }]);
         assert_eq!(kernel.tick_orbital("Pulse", "beat").as_deref(), Some("Clock"));
     }
 
@@ -967,7 +966,7 @@ mod clock_tests {
             }
         }));
         let tick = due.recv_timeout(std::time::Duration::from_secs(5)).expect("the kept clock fires the declared tick");
-        assert_eq!(tick, (orbital_core_base::value::Shared::from("Pulse"), orbital_core_base::value::Shared::from("beat")));
+        assert_eq!(tick, TickRef { trait_name: "Pulse".into(), tick: "beat".into() });
         kernel.stop_clock();
     }
 
@@ -1187,12 +1186,12 @@ mod clock_tests {
     fn beating_and_armed(session: Option<&str>) -> Arc<RuntimeKernel> {
         let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }]));
         kernel.arm_event(session, "k", "Pulse", "DONE", 1.0).unwrap();
-        assert!(kernel.due_ticks_at(0, noon).iter().all(|(_, tick)| tick.as_str() != "beat"), "the first pass only captures the clock");
+        assert!(kernel.due_ticks_at(0, noon).iter().all(|due| due.tick.as_str() != "beat"), "the first pass only captures the clock");
         kernel
     }
 
     fn named(kernel: &RuntimeKernel, viewer: Option<&str>) -> DueTicks {
-        kernel.due_tick_names(1000, kernel.clock_now(), noon, viewer).map(|due| (due.trait_name, due.tick.spelled())).collect()
+        kernel.due_tick_names(1000, kernel.clock_now(), noon, viewer).map(|due| TickRef { trait_name: due.trait_name, tick: due.tick.spelled() }).collect()
     }
 
     // EXEC-TICK-6: both entries answer one selection, paused or not, and after a session ended.

@@ -243,13 +243,13 @@ fn a_due_armed_row_delivers_its_event_exactly_once_and_the_next_wake_moves_on() 
     now.store(START + 100, Ordering::SeqCst);
     let due = kernel.due_deadline_ticks();
     assert_eq!(due.len(), 1, "{due:?}");
-    for (trait_name, tick) in due {
+    for orbital_core_runtime::TickRef { trait_name, tick } in due {
         let (_, outcomes) = kernel.fire_due_tick(trait_name.as_str(), tick.as_str(), None);
         outcomes.expect("the firing was waited for").expect("the event dispatch ran");
     }
     assert_eq!(hits(&kernel), 1, "the event reached its trait once");
     assert!(kernel.due_deadline_ticks().is_empty(), "the row left the table as it fired");
-    assert!(kernel.due_ticks_at(0, noon).iter().all(|(_, tick)| !tick.as_str().starts_with("$armed:")), "and nothing fires it again");
+    assert!(kernel.due_ticks_at(0, noon).iter().all(|due| !due.tick.as_str().starts_with("$armed:")), "and nothing fires it again");
     assert_eq!(hits(&kernel), 1, "exactly once");
     assert!(kernel.next_deadline_in_ms().is_none(), "the next wake moved on: no deadline remains");
     assert_eq!(read(&kernel, "NEXT")["key"], "Beat.pulse");

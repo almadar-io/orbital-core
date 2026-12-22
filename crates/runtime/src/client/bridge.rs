@@ -115,19 +115,17 @@ impl HostTopology {
         let DispatchLegs { server_legs, mode, already_delivered, awaiting, flight, stateful_leg } = wire;
         if !server_legs.is_empty() {
             let keeps_state = self == Self::CarriesCircuitState || matches!(mode, DispatchMode::HybridClientOnly);
-            return PlannedDispatch {
-                legs: server_legs
-                    .into_iter()
-                    .map(|routed| PlannedLeg {
-                        orbital: routed.orbital,
-                        leg: routed.leg,
-                        keeps_state,
-                        already_delivered: already_delivered.clone(),
-                    })
-                    .collect(),
-                awaiting,
-                layer: flight,
-            };
+            let mut legs: Vec<PlannedLeg> = server_legs
+                .into_iter()
+                .map(|routed| PlannedLeg { orbital: routed.orbital, leg: routed.leg, keeps_state, already_delivered: Vec::new() })
+                .collect();
+            if let Some((last, rest)) = legs.split_last_mut() {
+                for leg in rest {
+                    leg.already_delivered = already_delivered.clone();
+                }
+                last.already_delivered = already_delivered;
+            }
+            return PlannedDispatch { legs, awaiting, layer: flight };
         }
         match (self, stateful_leg) {
             (Self::HoldsCircuitState, Some(stateful)) => PlannedDispatch {
@@ -190,7 +188,13 @@ impl ByTopology<PlannedDispatch> {
 
     /// What `legs` posts to a host of each topology.
     pub fn of_legs(legs: DispatchLegs) -> Self {
-        ByTopology { carries: HostTopology::CarriesCircuitState.plan_dispatch(legs.clone()), holds: HostTopology::HoldsCircuitState.plan_dispatch(legs) }
+        // With no server leg a host that carries the circuit state is posted nothing, so nothing is copied for it.
+        let carries = if legs.server_legs.is_empty() {
+            PlannedDispatch::default()
+        } else {
+            HostTopology::CarriesCircuitState.plan_dispatch(legs.clone())
+        };
+        ByTopology { carries, holds: HostTopology::HoldsCircuitState.plan_dispatch(legs) }
     }
 }
 

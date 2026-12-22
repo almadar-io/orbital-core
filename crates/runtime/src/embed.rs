@@ -1328,7 +1328,7 @@ impl EmbeddedKernel {
             }
         };
         let owners = self.trait_owners();
-        for (trait_name, tick) in due {
+        for crate::tick_clock::TickRef { trait_name, tick } in due {
             let orbital = owners.owning_orbital(&trait_name)?;
             if self.kernel.is_armed_tick(&tick) {
                 match turn.dispatch_armed_tick(&trait_name, &tick) {

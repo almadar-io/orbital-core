@@ -482,9 +482,9 @@ mod tests {
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn following(names: [&str; 2]) -> (Arc<HereQueue>, Arc<crate::kernel::schedule::Schedule>) {
-        use crate::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
+        use crate::kernel::schedule::{DispatchTarget, RecordedEntry, RecordedWhat, Schedule};
         let schedule = Schedule::new();
-        schedule.allow_recorded("program", &names.map(|name| RecordedEntry::of(name.to_string(), RecordedMessage::Dispatch)));
+        schedule.allow_recorded("program", &names.map(|name| RecordedEntry::of(name.to_string(), RecordedWhat::Dispatch(DispatchTarget::Unnamed))));
         let queue = Arc::new(HereQueue::default());
         queue.follow(1, schedule.clone());
         (queue, schedule)

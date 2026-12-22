@@ -1902,71 +1902,9 @@ fn guest_answer_unchecked(
     kernel.stamp_emitted_sources(&mut response);
     response.fold_rerenders(rerenders);
     let (rendered, navigations) = paints_of(&response, orbitals, embedded);
-    let host_asks: Vec<Value> = response
-        .client_effects_by_trait
-        .iter()
-        .flatten()
-        .filter_map(|step| match &step.effect {
-            ClientEffect::HostAsk {
-                op,
-                args,
-                completion,
-            } => Some(Value::record([
-                ("trait", Value::string(step.trait_name.clone())),
-                ("op", Value::string(op.clone())),
-                (
-                    "ask",
-                    Value::string(orbital_core_base::host_ask::write(
-                        op,
-                        args,
-                        completion.as_ref(),
-                    )),
-                ),
-            ])),
-            _ => None,
-        })
-        .collect();
-    let emitted: Vec<Value> = response
-        .emitted_events
-        .iter()
-        .map(|e| {
-            let mut fields = ValueMap::from_iter([
-                ("event".into(), Value::string(e.event.clone())),
-                ("payload".into(), e.payload.clone().unwrap_or(Value::Null)),
-            ]);
-            if e.external == Some(true) {
-                fields.insert("external".into(), Value::Bool(true));
-            }
-            Value::object(fields)
-        })
-        .collect();
-    let owners = kernel.outcome_owners(outcomes);
-    let moved: Vec<Value> = outcomes
-        .iter()
-        .zip(owners.iter())
-        .map(|((trait_name, result), step)| {
-            let mut fields = ValueMap::from_iter([
-                ("trait".into(), Value::string(trait_name.clone())),
-                (
-                    "event".into(),
-                    result
-                        .event
-                        .clone()
-                        .map(Value::string)
-                        .unwrap_or(Value::Null),
-                ),
-                ("from".into(), Value::string(result.previous_state.clone())),
-                ("to".into(), Value::string(result.new_state.clone())),
-                ("fired".into(), Value::Bool(result.executed)),
-                ("owner".into(), Value::string(step.owner.as_str())),
-                ("crossing".into(), Value::Bool(step.crossing)),
-            ]);
-            if let Some(cost) = result.cost {
-                fields.insert("cost".into(), cost_record(&cost, &result.notices));
-            }
-            Value::object(fields)
-        })
-        .collect();
+    let host_asks = host_ask_rows(&response);
+    let emitted = emitted_rows(&response);
+    let moved = outcome_rows(kernel, outcomes);
     let mut states = ValueMap::default();
     for (name, state) in &response.states {
         states.insert(name.as_str().into(), Value::string(state.clone()));
@@ -2007,6 +1945,80 @@ fn guest_answer_unchecked(
         answer.insert("access".into(), serialized("the page's access verdict", access)?);
     }
     Ok(Value::object(answer))
+}
+
+fn host_ask_rows(response: &EventResponse) -> Vec<Value> {
+    response
+        .client_effects_by_trait
+        .iter()
+        .flatten()
+        .filter_map(|step| match &step.effect {
+            ClientEffect::HostAsk {
+                op,
+                args,
+                completion,
+            } => Some(Value::record([
+                ("trait", Value::string(step.trait_name.clone())),
+                ("op", Value::string(op.clone())),
+                (
+                    "ask",
+                    Value::string(orbital_core_base::host_ask::write(
+                        op,
+                        args,
+                        completion.as_ref(),
+                    )),
+                ),
+            ])),
+            _ => None,
+        })
+        .collect()
+}
+
+fn emitted_rows(response: &EventResponse) -> Vec<Value> {
+    response
+        .emitted_events
+        .iter()
+        .map(|e| {
+            let mut fields = ValueMap::from_iter([
+                ("event".into(), Value::string(e.event.clone())),
+                ("payload".into(), e.payload.clone().unwrap_or(Value::Null)),
+            ]);
+            if e.external == Some(true) {
+                fields.insert("external".into(), Value::Bool(true));
+            }
+            Value::object(fields)
+        })
+        .collect()
+}
+
+fn outcome_rows(kernel: &RuntimeKernel, outcomes: &[(String, ProcessEventResult)]) -> Vec<Value> {
+    let owners = kernel.outcome_owners(outcomes);
+    outcomes
+        .iter()
+        .zip(owners.iter())
+        .map(|((trait_name, result), step)| {
+            let mut fields = ValueMap::from_iter([
+                ("trait".into(), Value::string(trait_name.clone())),
+                (
+                    "event".into(),
+                    result
+                        .event
+                        .clone()
+                        .map(Value::string)
+                        .unwrap_or(Value::Null),
+                ),
+                ("from".into(), Value::string(result.previous_state.clone())),
+                ("to".into(), Value::string(result.new_state.clone())),
+                ("fired".into(), Value::Bool(result.executed)),
+                ("owner".into(), Value::string(step.owner.as_str())),
+                ("crossing".into(), Value::Bool(step.crossing)),
+            ]);
+            if let Some(cost) = result.cost {
+                fields.insert("cost".into(), cost_record(&cost, &result.notices));
+            }
+            Value::object(fields)
+        })
+        .collect()
 }
 
 /// The client a guest's page is mounted under in the guest's own mount ledger (EXEC-TICK-6): the opener paints that page,
@@ -2177,6 +2189,19 @@ fn mount_failure(op: &str, route: Option<&str>, error: String) -> AgentPortFailu
     failure(format!("{op}: mounting {}: {error}", route.unwrap_or_default()))
 }
 
+/// The `seeds` of an answer whose page was not mounted.
+fn seed_rows(seeds: &[MountSeed]) -> Vec<Value> {
+    seeds
+        .iter()
+        .map(|seed| {
+            Value::object(ValueMap::from_iter([
+                ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
+                ("event".to_string().into(), Value::string(seed.event.as_str())),
+            ]))
+        })
+        .collect()
+}
+
 /// What opening or navigating a guest answers once its mount has run.
 type AnswerMounted = Box<dyn FnOnce(crate::resumable::DispatchOutcomes) -> Result<Value, AgentPortFailure> + Send>;
 
@@ -2207,6 +2232,31 @@ struct Navigation {
     now: Option<f64>,
 }
 
+/// A remount enters the page afresh: each of its mounted traits starts again from its initial state with no
+/// frame, so its lifecycle event is the one it handles there.
+fn restart_mounted_traits(session: &GuestSession, route: &str) -> Result<(), AgentPortFailure> {
+    let guest = &session.kernel;
+    let traits = guest.program_turn()
+        .page_circuit(None, Some(route))
+        .map_err(|e| failure(format!("program/navigate: {e}")))?
+        .traits;
+    let held = session.route.read();
+    for name in traits.iter().filter(|name| held.mounted.contains(*name)) {
+        let state = guest
+            .get_initial_state(name)
+            .ok_or_else(|| failure(format!("program/navigate: trait {name} has no initial state")))?;
+        guest.program_turn().restore_trait(
+            name,
+            None,
+            super::TraitSnapshot {
+                state,
+                entity: Value::Null,
+            },
+        );
+    }
+    Ok(())
+}
+
 impl Navigation {
     fn start(self, mounter: Mounter, done: super::guest_hosting::GuestLegDone) {
         match self.opened(mounter) {
@@ -2225,26 +2275,7 @@ impl Navigation {
             seed_guest_rows(guest, rows, "program/navigate")?;
         }
         if remount {
-            // A remount enters the page afresh: each of its mounted traits starts again from its initial state with no
-            // frame, so its lifecycle event is the one it handles there.
-            let traits = guest.program_turn()
-                .page_circuit(None, Some(route.as_str()))
-                .map_err(|e| failure(format!("program/navigate: {e}")))?
-                .traits;
-            let held = session.route.read();
-            for name in traits.iter().filter(|name| held.mounted.contains(*name)) {
-                let state = guest
-                    .get_initial_state(name)
-                    .ok_or_else(|| failure(format!("program/navigate: trait {name} has no initial state")))?;
-                guest.program_turn().restore_trait(
-                    name,
-                    None,
-                    super::TraitSnapshot {
-                        state,
-                        entity: Value::Null,
-                    },
-                );
-            }
+            restart_mounted_traits(&session, &route)?;
         }
         let RoutedPage {
             route: resolved,
@@ -2294,15 +2325,7 @@ impl Navigation {
                 AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
             )?;
             if let (false, Value::Object(fields)) = (mount, &mut answer) {
-                let unmounted = fresh
-                    .iter()
-                    .map(|seed| {
-                        Value::object(ValueMap::from_iter([
-                            ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
-                            ("event".to_string().into(), Value::string(seed.event.as_str())),
-                        ]))
-                    })
-                    .collect::<Vec<_>>();
+                let unmounted = seed_rows(&fresh);
                 fields.insert("seeds".into(), Value::array(unmounted));
             }
             Ok(answer)
@@ -2346,6 +2369,129 @@ fn open_in_guest(guest: &Arc<RuntimeKernel>, body: OpenBody, done: super::guest_
     });
 }
 
+/// What `program/open` asked of a client-role guest.
+struct ClientOpen {
+    holds: bool,
+    route: Option<String>,
+    client_id: String,
+}
+
+impl ClientOpen {
+    fn parse(options: Option<&ValueMap>) -> Result<Self, AgentPortFailure> {
+        const TAKEN: [&str; 6] = ["role", "topology", "route", "mount", "drawSeed", "clientId"];
+        let invalid = |message: String| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, message);
+        if let Some(name) = options.into_iter().flat_map(|o| o.keys()).find(|name| !TAKEN.contains(&name.as_str())) {
+            return Err(invalid(format!(
+                "program/open: a client-role guest is the kernel a browser host embeds, so it takes no `{}`",
+                name.as_str()
+            )));
+        }
+        let option = |name: &str| options.and_then(|o| o.get(name)).filter(|v| !matches!(v, Value::Null));
+        let holds = match option("topology") {
+            None => false,
+            Some(Value::String(topology)) if topology.as_str() == "carries" => false,
+            Some(Value::String(topology)) if topology.as_str() == "holds" => true,
+            Some(_) => return Err(invalid("program/open: `topology` is \"carries\" or \"holds\"".to_string())),
+        };
+        if !matches!(option("mount"), None | Some(Value::Bool(false))) {
+            return Err(invalid(
+                "program/open: a client-role guest mounts with program/dispatch \"\" {} { guest, mount, route }; open it with mount false".to_string(),
+            ));
+        }
+        let route = route_option(option("route"), "program/open:")?;
+        let client_id = match option("clientId") {
+            None => "client".to_string(),
+            Some(Value::String(id)) if !id.is_empty() => id.to_string(),
+            Some(_) => return Err(invalid("program/open: `clientId` is non-empty text".to_string())),
+        };
+        Ok(Self { holds, route, client_id })
+    }
+}
+
+/// The program a client-role guest opens: one resolved program, given whole or as the digest of a held one.
+fn client_guest_schema(program: &Value) -> Result<OrbitalSchema, AgentPortFailure> {
+    let invalid = |message: String| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, message);
+    let held_form = match program {
+        Value::Object(fields) if fields.len() == 1 => fields.get("digest"),
+        _ => None,
+    };
+    Ok(if let Some(digest) = held_form {
+        use orbital_core_base::program_ref::{ProgramDigest, ProgramRef};
+        let digest = match digest {
+            Value::String(text) => ProgramDigest::from_hex(text.as_str()),
+            _ => None,
+        }
+        .ok_or_else(|| invalid("program/open: `digest` is the 64-digit lowercase hex hash of a program".to_string()))?;
+        let held = ProgramRef::Held(digest).resolve(held_client_programs()).map_err(|e| invalid(e.to_string()))?;
+        (*held).clone()
+    } else {
+        let (schema, carried, lazy) = parse_open_program(program)?;
+        if carried.is_some() || lazy.is_some() {
+            return Err(invalid("program/open: a client-role guest opens one resolved program, with no lazy programs".to_string()));
+        }
+        held_client_programs().hold(Arc::new(schema.clone())).map_err(|e| failure(format!("program/open: {e}")))?;
+        schema
+    })
+}
+
+fn client_guest_session(
+    embedded: Arc<crate::embed::EmbeddedKernel>,
+    kernel: &Arc<RuntimeKernel>,
+    holds: bool,
+    opener_session: Option<String>,
+    owner: super::dispatch_scope::ProcessId,
+    embeds: &std::collections::HashSet<String>,
+    seeds: &[MountSeed],
+) -> GuestSession {
+    GuestSession {
+        kernel: Arc::clone(kernel),
+        source: Some(Arc::clone(embedded.entities())),
+        host: None,
+        grants: None,
+        opener_session,
+        owner,
+        split: false,
+        own_stream_only: false,
+        lazy: Arc::new(GuestLazy {
+            from: LazyFrom::None,
+            prepare: GuestPrepare {
+                mock: false,
+                apply_grants: false,
+                keep_declared: false,
+                live: false,
+                opener_held: None,
+                opener_egress: None,
+                granted: None,
+                withhold: Vec::new(),
+            },
+            read: orbital_core_base::sync::Mutex::new(Default::default()),
+        }),
+        arenas: Vec::new(),
+        route: Arc::new(RwLock::new(GuestRoute {
+            embedded: embeds.clone(),
+            mounted: seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
+        })),
+        viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        outbox: Arc::default(),
+        painted: Arc::default(),
+        pass_queued: Arc::default(),
+        snapshots: Arc::default(),
+        log_tags: None,
+        client: Some(ClientGuest { embedded, holds }),
+        host_viewer: None,
+    }
+}
+
+fn add_client_role_fields(fields: &mut ValueMap, turn: &crate::kernel::Turn<'_>, seeds: &[MountSeed], resolved: Option<String>) -> Result<(), AgentPortFailure> {
+    let seeds = seed_rows(seeds);
+    fields.insert("role".into(), Value::string("client"));
+    fields.insert("states".into(), client_states(turn)?);
+    fields.insert("seeds".into(), Value::array(seeds));
+    fields.insert("route".into(), resolved.map_or(Value::Null, Value::string));
+    fields.insert("framesProtocol".into(), Value::Int(i64::from(crate::kernel::FRAMES_PROTOCOL_LOG)));
+    Ok(())
+}
+
 /// What `program/open` asked of a server guest, read once from its options: every option's refusal is here.
 struct GuestSpec {
     budget: Option<u64>,
@@ -2383,6 +2529,84 @@ fn invalid(message: &str) -> AgentPortFailure {
     guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, message)
 }
 
+fn serve_option(value: Option<&Value>, test_hosts: bool) -> Result<bool, AgentPortFailure> {
+    let serve = match value {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if test_hosts => true,
+        Some(Value::Bool(true)) => {
+            return Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Denied,
+                "program/open: `serve` opens a test-only served guest, which only a replay kernel (program/step, as orb goldens runs it) may open",
+            ))
+        }
+        Some(_) => return Err(failure("program/open: `serve` is true or false")),
+    };
+    Ok(serve)
+}
+
+fn log_option(value: Option<&Value>) -> Result<Option<serde_json::Map<String, serde_json::Value>>, AgentPortFailure> {
+    let log_tags = match value {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(tags)) if tags.values().all(|v| matches!(v, Value::String(_))) => Some(
+            tags.iter()
+                .filter_map(|(key, value)| match value {
+                    Value::String(text) => Some((key.to_string(), serde_json::Value::String(text.to_string()))),
+                    _ => None,
+                })
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+        ),
+        Some(_) => return Err(invalid("program/open: `log` is a record of text values")),
+    };
+    Ok(log_tags)
+}
+
+fn client_kernel_option(value: Option<&Value>, lolo: bool) -> Result<Option<(orbital_core_base::schema::DispatchKernel, Option<Value>)>, AgentPortFailure> {
+    let client_kernel = match value {
+        None | Some(Value::Null) => None,
+        Some(named) if lolo => Some((
+            orbital_core_base::json_value::from_json_value::<orbital_core_base::schema::DispatchKernel>(&orbital_core_base::json_value::value_to_json(named))
+                .map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel` is {{ trait, mount, program? }}: {e}")))?,
+            named.get("program").filter(|program| !matches!(program, Value::Null)).cloned(),
+        )),
+        Some(_) => return Err(invalid("program/open: `clientKernel` names the .lolo kernel a client program dispatches through; it needs kernel: \"lolo\"")),
+    };
+    Ok(client_kernel)
+}
+
+fn withhold_option(value: Option<&Value>) -> Result<Vec<GuestWithhold>, AgentPortFailure> {
+    let withhold_refusal = "program/open: `withhold` is a list of \"listen\" and \"self-signal\"";
+    let withhold = match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(kinds)) => kinds
+            .view()
+            .iter()
+            .map(|kind| match kind.as_ref() {
+                Value::String(word) if word.as_str() == "listen" => Ok(GuestWithhold::Listen),
+                Value::String(word) if word.as_str() == "self-signal" => Ok(GuestWithhold::SelfSignal),
+                _ => Err(invalid(withhold_refusal)),
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err(invalid(withhold_refusal)),
+    };
+    Ok(withhold)
+}
+
+fn env_option(value: Option<&Value>) -> Result<Vec<(String, Option<String>)>, AgentPortFailure> {
+    let env = match value {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(fields)) => fields
+            .iter()
+            .map(|(name, value)| match value {
+                Value::Null => Ok((name.to_string(), None)),
+                Value::String(text) => Ok((name.to_string(), Some(text.to_string()))),
+                _ => Err(failure("program/open: an `env` value is text, or null for unset")),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(failure("program/open: `env` is a record of variable names")),
+    };
+    Ok(env)
+}
+
 impl GuestSpec {
     /// `options` of `program/open program`, or the first refusal. `test_hosts` is whether this kernel may open a served guest.
     fn parse(program: &Value, options: Option<&ValueMap>, test_hosts: bool) -> Result<GuestOpen, AgentPortFailure> {
@@ -2393,17 +2617,7 @@ impl GuestSpec {
             Some(Value::Number(steps)) if *steps > 0.0 && steps.fract() == 0.0 => Some(*steps as u64),
             Some(_) => return Err(failure("program/open: `stepBudget` is a unit's step budget, a whole number above 0")),
         };
-        let serve = match get("serve") {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-            Some(Value::Bool(true)) if test_hosts => true,
-            Some(Value::Bool(true)) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Denied,
-                    "program/open: `serve` opens a test-only served guest, which only a replay kernel (program/step, as orb goldens runs it) may open",
-                ))
-            }
-            Some(_) => return Err(failure("program/open: `serve` is true or false")),
-        };
+        let serve = serve_option(get("serve"), test_hosts)?;
         match get("role") {
             None | Some(Value::Null) => {}
             Some(Value::String(role)) if role.as_str() == "server" => {}
@@ -2430,18 +2644,7 @@ impl GuestSpec {
             return Err(invalid("program/open: `client: false` withholds a split guest's client program; it needs `split: true`"));
         }
         let mount = flag("mount")?.unwrap_or(true);
-        let log_tags = match get("log") {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(tags)) if tags.values().all(|v| matches!(v, Value::String(_))) => Some(
-                tags.iter()
-                    .filter_map(|(key, value)| match value {
-                        Value::String(text) => Some((key.to_string(), serde_json::Value::String(text.to_string()))),
-                        _ => None,
-                    })
-                    .collect::<serde_json::Map<String, serde_json::Value>>(),
-            ),
-            Some(_) => return Err(invalid("program/open: `log` is a record of text values")),
-        };
+        let log_tags = log_option(get("log"))?;
         let draw_seed = draw_seed_option(get("drawSeed"))?;
         let lolo = match get("kernel") {
             None | Some(Value::Null) => false,
@@ -2449,15 +2652,7 @@ impl GuestSpec {
             Some(Value::String(kernel)) if kernel.as_str() == "lolo" => true,
             Some(_) => return Err(invalid("program/open: `kernel` is \"native\" or \"lolo\"")),
         };
-        let client_kernel = match get("clientKernel") {
-            None | Some(Value::Null) => None,
-            Some(named) if lolo => Some((
-                orbital_core_base::json_value::from_json_value::<orbital_core_base::schema::DispatchKernel>(&orbital_core_base::json_value::value_to_json(named))
-                    .map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel` is {{ trait, mount, program? }}: {e}")))?,
-                named.get("program").filter(|program| !matches!(program, Value::Null)).cloned(),
-            )),
-            Some(_) => return Err(invalid("program/open: `clientKernel` names the .lolo kernel a client program dispatches through; it needs kernel: \"lolo\"")),
-        };
+        let client_kernel = client_kernel_option(get("clientKernel"), lolo)?;
         let seed_writer = match get("seed") {
             None | Some(Value::Null) => None,
             Some(Value::String(name)) if !name.as_str().is_empty() => Some(name.to_string()),
@@ -2483,20 +2678,7 @@ impl GuestSpec {
             Some(Value::Bool(keep)) => *keep,
             Some(_) => return Err(invalid("program/open: `declared` is true or false")),
         };
-        let withhold_refusal = "program/open: `withhold` is a list of \"listen\" and \"self-signal\"";
-        let withhold = match get("withhold") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(kinds)) => kinds
-                .view()
-                .iter()
-                .map(|kind| match kind.as_ref() {
-                    Value::String(word) if word.as_str() == "listen" => Ok(GuestWithhold::Listen),
-                    Value::String(word) if word.as_str() == "self-signal" => Ok(GuestWithhold::SelfSignal),
-                    _ => Err(invalid(withhold_refusal)),
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            Some(_) => return Err(invalid(withhold_refusal)),
-        };
+        let withhold = withhold_option(get("withhold"))?;
         let integrations = match get("integrations") {
             None | Some(Value::Null) => GuestIntegrations::Live,
             Some(Value::String(word)) if word.as_str() == "live" => GuestIntegrations::Live,
@@ -2509,18 +2691,7 @@ impl GuestSpec {
             Some(Value::String(_)) => return Err(failure("program/open: `cwd` is for a live guest; a mocked guest has no files of its own")),
             Some(_) => return Err(failure("program/open: `cwd` is a directory path")),
         };
-        let env = match get("env") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Object(fields)) => fields
-                .iter()
-                .map(|(name, value)| match value {
-                    Value::Null => Ok((name.to_string(), None)),
-                    Value::String(text) => Ok((name.to_string(), Some(text.to_string()))),
-                    _ => Err(failure("program/open: an `env` value is text, or null for unset")),
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => return Err(failure("program/open: `env` is a record of variable names")),
-        };
+        let env = env_option(get("env"))?;
         let route = route_option(get("route"), "program/open:")?;
         Ok(GuestOpen::Server(Box::new(Self {
             budget,
@@ -3191,32 +3362,37 @@ impl OpenedGuest {
             Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT" },
             AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
         )?;
-        if let (Some(client), Value::Object(fields)) = (client, &mut answer) {
-            add_client_fields(fields, client, client_islands)?;
-        }
-        if let (true, Value::Object(fields)) = (split, &mut answer) {
-            let mut runs: Vec<String> = opened_kernel.browser_run_traits().into_iter().collect();
-            runs.sort();
-            fields.insert("browserRuns".into(), Value::array(runs.into_iter().map(Value::string).collect::<Vec<_>>()));
-        }
-        if let (false, Value::Object(fields)) = (mount, &mut answer) {
-            let unmounted = seeds
-                .iter()
-                .map(|seed| {
-                    Value::object(ValueMap::from_iter([
-                        ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
-                        ("event".to_string().into(), Value::string(seed.event.as_str())),
-                    ]))
-                })
-                .collect::<Vec<_>>();
-            fields.insert("seeds".into(), Value::array(unmounted));
-            fields.insert("route".into(), resolved.clone().map_or(Value::Null, Value::string));
+        if let Value::Object(fields) = &mut answer {
+            add_opened_fields(fields, &opened_kernel, client.map(|client| (client, client_islands)), split, (!mount).then_some((seeds.as_slice(), resolved)))?;
         }
         if let Some(settle) = settler {
             settle();
         }
         Ok(answer)
     }
+}
+
+/// The fields a guest's open answers beyond its step: its client program, the traits a split client runs, and unmounted seeds.
+fn add_opened_fields(
+    fields: &mut ValueMap,
+    guest: &RuntimeKernel,
+    client: Option<(Value, Option<Value>)>,
+    split: bool,
+    unmounted: Option<(&[MountSeed], Option<String>)>,
+) -> Result<(), AgentPortFailure> {
+    if let Some((client, client_islands)) = client {
+        add_client_fields(fields, client, client_islands)?;
+    }
+    if split {
+        let mut runs: Vec<String> = guest.browser_run_traits().into_iter().collect();
+        runs.sort();
+        fields.insert("browserRuns".into(), Value::array(runs.into_iter().map(Value::string).collect::<Vec<_>>()));
+    }
+    if let Some((seeds, route)) = unmounted {
+        fields.insert("seeds".into(), Value::array(seed_rows(seeds)));
+        fields.insert("route".into(), route.map_or(Value::Null, Value::string));
+    }
+    Ok(())
 }
 
 /// Links the guest to its owner, lists it under `handle` and starts a hosted guest's clock.
@@ -3431,7 +3607,23 @@ impl crate::kernel::Turn<'_> {
             lives,
             settler,
         };
-        let work: crate::resumable::GuestWorkLaterFn = match path {
+        let work = self.open_work(path, program, build)?;
+        // A host-less guest runs on this kernel's scheduler, so its open is answered within the asking dispatch.
+        if hostless {
+            return self.guest_work("program/open", args, work);
+        }
+        self.step_io()
+            .guest_work("program/open", crate::resumable::GuestWorkOnce::later(work), args.to_vec())
+            .map(|answer| answer.unwrap_or(Value::Null))
+            .map_err(|refused| AgentPortFailure {
+                error: refused.message,
+                errors: refused.errors,
+            })
+    }
+
+    /// The work that builds the guest from its program, or reads it at `path` first, and opens it.
+    fn open_work(&self, path: Option<String>, program: &Value, build: GuestBuild) -> Result<crate::resumable::GuestWorkLaterFn, AgentPortFailure> {
+        Ok(match path {
             None => {
                 let (schema, carried, lazy_behavior) = parse_open_program(program)?;
                 Box::new(move |done| match build.build(schema, carried, lazy_behavior, None) {
@@ -3455,18 +3647,7 @@ impl crate::kernel::Turn<'_> {
                     }
                 })
             }
-        };
-        // A host-less guest runs on this kernel's scheduler, so its open is answered within the asking dispatch.
-        if hostless {
-            return self.guest_work("program/open", args, work);
-        }
-        self.step_io()
-            .guest_work("program/open", crate::resumable::GuestWorkOnce::later(work), args.to_vec())
-            .map(|answer| answer.unwrap_or(Value::Null))
-            .map_err(|refused| AgentPortFailure {
-                error: refused.message,
-                errors: refused.errors,
-            })
+        })
     }
 
     /// The grants an open passes its guest and those its opener holds, once the opener's own cover what was asked.
@@ -3553,54 +3734,9 @@ impl crate::kernel::Turn<'_> {
     /// "carries"`, the default) or holds it (`"holds"`). Nothing mounts: the answer names the seeds and route a host mounts
     /// with `program/dispatch "" {} { guest, mount, route }`, and `framesProtocol`, the frame protocol its legs declare.
     fn open_client_guest(&self, args: &[Value], program: &Value, options: Option<&ValueMap>) -> Result<Value, AgentPortFailure> {
-        const TAKEN: [&str; 6] = ["role", "topology", "route", "mount", "drawSeed", "clientId"];
-        let invalid = |message: String| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, message);
-        if let Some(name) = options.into_iter().flat_map(|o| o.keys()).find(|name| !TAKEN.contains(&name.as_str())) {
-            return Err(invalid(format!(
-                "program/open: a client-role guest is the kernel a browser host embeds, so it takes no `{}`",
-                name.as_str()
-            )));
-        }
-        let option = |name: &str| options.and_then(|o| o.get(name)).filter(|v| !matches!(v, Value::Null));
-        let holds = match option("topology") {
-            None => false,
-            Some(Value::String(topology)) if topology.as_str() == "carries" => false,
-            Some(Value::String(topology)) if topology.as_str() == "holds" => true,
-            Some(_) => return Err(invalid("program/open: `topology` is \"carries\" or \"holds\"".to_string())),
-        };
-        if !matches!(option("mount"), None | Some(Value::Bool(false))) {
-            return Err(invalid(
-                "program/open: a client-role guest mounts with program/dispatch \"\" {} { guest, mount, route }; open it with mount false".to_string(),
-            ));
-        }
-        let route = route_option(option("route"), "program/open:")?;
-        let client_id = match option("clientId") {
-            None => "client".to_string(),
-            Some(Value::String(id)) if !id.is_empty() => id.to_string(),
-            Some(_) => return Err(invalid("program/open: `clientId` is non-empty text".to_string())),
-        };
-        let held_form = match program {
-            Value::Object(fields) if fields.len() == 1 => fields.get("digest"),
-            _ => None,
-        };
-        let schema = if let Some(digest) = held_form {
-            use orbital_core_base::program_ref::{ProgramDigest, ProgramRef};
-            let digest = match digest {
-                Value::String(text) => ProgramDigest::from_hex(text.as_str()),
-                _ => None,
-            }
-            .ok_or_else(|| invalid("program/open: `digest` is the 64-digit lowercase hex hash of a program".to_string()))?;
-            let held = ProgramRef::Held(digest).resolve(held_client_programs()).map_err(|e| invalid(e.to_string()))?;
-            (*held).clone()
-        } else {
-            let (schema, carried, lazy) = parse_open_program(program)?;
-            if carried.is_some() || lazy.is_some() {
-                return Err(invalid("program/open: a client-role guest opens one resolved program, with no lazy programs".to_string()));
-            }
-            held_client_programs().hold(Arc::new(schema.clone())).map_err(|e| failure(format!("program/open: {e}")))?;
-            schema
-        };
-        let draw_seed = draw_seed_option(option("drawSeed"))?;
+        let ClientOpen { holds, route, client_id } = ClientOpen::parse(options)?;
+        let schema = client_guest_schema(program)?;
+        let draw_seed = draw_seed_option(options.and_then(|o| o.get("drawSeed")).filter(|v| !matches!(v, Value::Null)))?;
         let guest_seq = Arc::clone(&self.kernel().guest_seq);
         let guests = Arc::clone(&self.kernel().guests);
         let lives = Arc::clone(&self.kernel().session_lives);
@@ -3639,43 +3775,7 @@ impl crate::kernel::Turn<'_> {
                             seeds.push(seed);
                         }
                     }
-                    let session = GuestSession {
-                        kernel: Arc::clone(&kernel),
-                        source: Some(Arc::clone(embedded.entities())),
-                        host: None,
-                        grants: None,
-                        opener_session,
-                        owner,
-                        split: false,
-                        own_stream_only: false,
-                        lazy: Arc::new(GuestLazy {
-                            from: LazyFrom::None,
-                            prepare: GuestPrepare {
-                                mock: false,
-                                apply_grants: false,
-                                keep_declared: false,
-                                live: false,
-                                opener_held: None,
-                                opener_egress: None,
-                                granted: None,
-                                withhold: Vec::new(),
-                            },
-                            read: orbital_core_base::sync::Mutex::new(Default::default()),
-                        }),
-                        arenas: Vec::new(),
-                        route: Arc::new(RwLock::new(GuestRoute {
-                            embedded: embeds.clone(),
-                            mounted: seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
-                        })),
-                        viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                        outbox: Arc::default(),
-                        painted: Arc::default(),
-                        pass_queued: Arc::default(),
-                        snapshots: Arc::default(),
-                        log_tags: None,
-                        client: Some(ClientGuest { embedded, holds }),
-                        host_viewer: None,
-                    };
+                    let session = client_guest_session(embedded, &kernel, holds, opener_session, owner, &embeds, &seeds);
                     lives.link_guest(&session.owner, &handle);
                     guests.write().insert(handle.clone(), session);
                     let mut answer = guest_answer(
@@ -3686,20 +3786,7 @@ impl crate::kernel::Turn<'_> {
                         AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
                     )?;
                     if let Value::Object(fields) = &mut answer {
-                        let seeds = seeds
-                            .iter()
-                            .map(|seed| {
-                                Value::object(ValueMap::from_iter([
-                                    ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
-                                    ("event".to_string().into(), Value::string(seed.event.as_str())),
-                                ]))
-                            })
-                            .collect::<Vec<_>>();
-                        fields.insert("role".into(), Value::string("client"));
-                        fields.insert("states".into(), client_states(turn)?);
-                        fields.insert("seeds".into(), Value::array(seeds));
-                        fields.insert("route".into(), resolved.map_or(Value::Null, Value::string));
-                        fields.insert("framesProtocol".into(), Value::Int(i64::from(crate::kernel::FRAMES_PROTOCOL_LOG)));
+                        add_client_role_fields(fields, turn, &seeds, resolved)?;
                     }
                     Ok(answer)
                 })();

@@ -1,0 +1,423 @@
+//! Turns parked on asks a host answers.
+
+use super::*;
+
+/// The later work of a parked turn: the answers so far, how many are still out (the starter counts as one until
+/// [`LaterJoin::close`]), and what takes the turn back when the last lands.
+struct LaterAnswers {
+    left: usize,
+    replies: Vec<crate::resumable::IoReply>,
+    closed: Option<(HostParked, TurnBack)>,
+    /// Kept until the last answer lands: what the later work posts for this ask is admitted while it is here.
+    answering: Option<HostAnswering>,
+    /// Dropped last: a calling-thread drain waits until the turn is back or gone.
+    landing: LandingHold,
+    /// The holder let the turn go before [`LaterJoin::close`] stored it.
+    ended: bool,
+}
+
+/// The turn of a join, held by whoever may end it while its later work runs: dropped, the turn ends unresumed
+/// ([`HostParked`]'s drop). Weak, so later work that drops its `done` uncalled still ends the turn.
+#[derive(Default)]
+pub(crate) struct LaterParked(std::sync::Weak<orbital_core_base::sync::Mutex<LaterAnswers>>);
+
+impl Drop for LaterParked {
+    fn drop(&mut self) {
+        let Some(waiting) = self.0.upgrade() else { return };
+        let (closed, landing) = {
+            let mut answers = waiting.lock();
+            answers.ended = true;
+            (answers.closed.take(), answers.landing.take())
+        };
+        drop(closed);
+        drop(landing);
+    }
+}
+
+type TurnBack = Box<dyn FnOnce(HostParked, Vec<crate::resumable::IoReply>) + Send>;
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+type LandingHold = Option<super::scheduler::here::Landing>;
+
+/// No other thread lands an answer here, so no drain waits for one.
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+type LandingHold = Option<std::convert::Infallible>;
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn landing_on(pool: &OwnerPool) -> LandingHold {
+    pool.runner().and_then(|runner| super::scheduler::here::Landing::on(runner, |runner| runner.here_queue()))
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn landing_on(_: &OwnerPool) -> LandingHold {
+    None
+}
+
+/// The one join of a parked turn's later work, held by its starter: it starts work as it walks the batch and closes once
+/// it has handed out every run, so no thread waits (G-ORBITAL-CORE-366). Dropped unclosed, the turn ends unresumed.
+pub(crate) struct LaterJoin {
+    pub(crate) parked: HostParked,
+    waiting: Arc<orbital_core_base::sync::Mutex<LaterAnswers>>,
+}
+
+impl LaterAnswers {
+    /// True when this was the last answer of a closed join, which gave the turn back.
+    fn land(waiting: &orbital_core_base::sync::Mutex<LaterAnswers>, reply: Option<crate::resumable::IoReply>) -> bool {
+        let (finished, settled) = {
+            let mut answers = waiting.lock();
+            answers.replies.extend(reply);
+            answers.left -= 1;
+            // Only the starter is left: no later work is out, so no drain waits for one.
+            let settled = if answers.left == 1 && answers.closed.is_none() { answers.landing.take() } else { None };
+            let finished = (answers.left == 0).then(|| (answers.closed.take(), std::mem::take(&mut answers.replies), answers.landing.take(), answers.answering.take()));
+            (finished, settled)
+        };
+        drop(settled);
+        let Some((Some((parked, then)), replies, landing, answering)) = finished else { return false };
+        then(parked, replies);
+        drop(answering);
+        drop(landing);
+        true
+    }
+}
+
+impl LaterJoin {
+    /// Start `later`; false when the turn holds no driver to start it on, so it can only be dropped.
+    pub(crate) fn start(&mut self, kernel: &RuntimeKernel, later: &[crate::resumable::PendingRequest]) -> bool {
+        let Some(held) = self.parked.turn.as_mut().and_then(|turn| turn.held.take()) else { return false };
+        let unawaited = {
+            let mut answers = self.waiting.lock();
+            answers.left += later.len();
+            if answers.answering.is_none() {
+                let (pool, process, ask) = (Arc::clone(&self.parked.pool), self.parked.who.clone(), self.parked.asked.ask());
+                pool.procs.with_or_new(&process, |proc| proc.answering.push(ask));
+                answers.answering = Some(HostAnswering { pool, process, ask });
+            }
+            !later.is_empty() && answers.landing.is_none()
+        };
+        // Held before the work starts, so no drain reads the pool Idle while it is out. No answer of `later` has landed yet.
+        if unawaited {
+            let landing = landing_on(&self.parked.pool);
+            self.waiting.lock().landing = landing;
+        }
+        let (waiting, lands) = (Arc::clone(&self.waiting), Arc::downgrade(&self.parked.pool));
+        let landed: Arc<dyn Fn(crate::resumable::IoReply) + Send + Sync> = Arc::new(move |reply| {
+            if !LaterAnswers::land(&waiting, Some(reply)) {
+                return;
+            }
+            // Landed from another thread, a calling-thread queue has nothing else to run the turn it resumed.
+            if let Some(pool) = lands.upgrade().filter(|pool| !pool.threads()) {
+                let _ = pool.with_here_queue(super::scheduler::here::HereQueue::settle);
+            }
+        });
+        held.start_later(kernel, later, &self.parked.asked, &landed);
+        if let Some(turn) = self.parked.turn.as_mut() {
+            turn.held = Some(held);
+        }
+        true
+    }
+
+    pub(crate) fn parked_hold(&self) -> LaterParked {
+        LaterParked(Arc::downgrade(&self.waiting))
+    }
+
+    /// Replies to asks the starter had answered itself.
+    pub(crate) fn answered(&self, replies: Vec<crate::resumable::IoReply>) {
+        self.waiting.lock().replies.extend(replies);
+    }
+
+    /// No more to start: `then` takes the turn back with every reply once the last later work has landed, at once when it has.
+    pub(crate) fn close(self, then: impl FnOnce(HostParked, Vec<crate::resumable::IoReply>) + Send + 'static) {
+        let Self { parked, waiting } = self;
+        let unheld = {
+            let mut answers = waiting.lock();
+            if answers.ended {
+                Some((parked, then))
+            } else {
+                answers.closed = Some((parked, Box::new(then) as TurnBack));
+                None
+            }
+        };
+        drop(unheld);
+        // No drain here: the starter runs or drives the queue, and concludes before later mail runs.
+        LaterAnswers::land(&waiting, None);
+    }
+}
+
+/// Walk `runs` for the parked turn on its own thread: later work is started, the rest answered in place, in ask order.
+fn join_later(kernel: &RuntimeKernel, parked: HostParked, runs: &[AskRun], answering: HostAnswering) {
+    let mut join = parked.join_with(Some(answering));
+    for run in runs {
+        match run {
+            AskRun::Later(later) => {
+                if !join.start(kernel, later) {
+                    return;
+                }
+            }
+            AskRun::Answered(now) => {
+                let HostParked { pool, turn, asked, .. } = &mut join.parked;
+                let Some(turn) = turn.as_mut() else { return };
+                let Some(held) = turn.held.as_mut() else { return };
+                match contained(|| held.answer_asks(kernel, &turn.continuation, now, asked.ask(), pool.id())) {
+                    Ok(replies) => join.answered(replies),
+                    Err(crash) => {
+                        let LaterJoin { parked, waiting } = join;
+                        let answering = waiting.lock().answering.take();
+                        drop(answering);
+                        parked.resume_with(Err(crash));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    join.close(HostParked::answer);
+}
+
+/// Which thread answers the asks of a turn [`RuntimeKernel::park_on_host_asks`] parked.
+pub(crate) enum AnswerOn {
+    /// The bounded I/O pool: a scheduler thread answers no I/O ask itself.
+    IoPool,
+    /// The turn's own thread, which a calling-thread turn answers its asks on.
+    ThisThread,
+}
+
+/// What the I/O pool brought back for a turn parked on host asks: the replies, or why answering them crashed. Its
+/// process admits nothing but this turn's rest until the rest runs (`AskingHold`).
+pub(crate) struct Asked {
+    pub(crate) replies: Result<Vec<crate::resumable::IoReply>, String>,
+    _hold: Option<AskingHold>,
+}
+
+impl Asked {
+    /// Whether this rest is the turn that holds its process while asking.
+    pub(super) fn holds(&self) -> bool {
+        self._hold.is_some()
+    }
+}
+
+/// A turn parked on asks its host answers: its process counts it as asking until [`Self::answer`] sends it its rest.
+/// Dropped unanswered, the turn is mailed back abandoned, so its process ends it as one of its own messages.
+pub(crate) struct HostParked {
+    pub(super) pool: Arc<OwnerPool>,
+    pub(super) who: ProcessId,
+    /// Taken by the answer; still here on drop, it is the abandoned turn.
+    pub(crate) turn: Option<YieldedTurn>,
+    hold: Option<AskingHold>,
+    for_ask: Option<super::process_drive::AskId>,
+    /// The parked turn's own ask identity, under which its later work runs.
+    pub(super) asked: super::process_drive::Answering,
+    asker: Option<AskerEntry>,
+}
+
+impl HostParked {
+    /// The host's `replies`: the turn goes to the front of its process's mailbox, where its rest resumes with them.
+    pub(crate) fn answer(self, replies: Vec<crate::resumable::IoReply>) {
+        self.resume_with(Ok(replies));
+    }
+
+    /// The replies, or why answering them crashed.
+    fn resume_with(mut self, replies: Result<Vec<crate::resumable::IoReply>, String>) {
+        let Some(mut turn) = self.turn.take() else { return };
+        drop(self.asker.take());
+        turn.asked = Some(Asked { replies, _hold: self.hold.take() });
+        self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front);
+    }
+
+    pub(crate) fn holds_process(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.continuation.holds_process())
+    }
+
+    pub(crate) fn join(self) -> LaterJoin {
+        self.join_with(None)
+    }
+
+    fn join_with(self, answering: Option<HostAnswering>) -> LaterJoin {
+        let waiting = Arc::new(orbital_core_base::sync::Mutex::new(LaterAnswers { left: 1, replies: Vec::new(), closed: None, answering, landing: None, ended: false }));
+        LaterJoin { parked: self, waiting }
+    }
+}
+
+impl Drop for HostParked {
+    fn drop(&mut self) {
+        let Some(mut turn) = self.turn.take() else { return };
+        // With the kernel or its runner gone nothing runs the mailbox: the turn drops here.
+        if self.pool.program.upgrade().is_none() || self.pool.runner().is_none() {
+            return;
+        }
+        turn.abandoned = true;
+        // Ahead of ordinary mail, an end of its session included; `hold` drops after this, so nothing runs in between.
+        self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front);
+    }
+}
+
+/// A process whose turn waits on host asks: its mailbox runs no other message, a call included, since that turn waits on
+/// nobody's caller and its step is not over (EXEC-CONC-1).
+pub(crate) struct AskingHold {
+    pub(super) pool: Arc<OwnerPool>,
+    pub(super) process: ProcessId,
+}
+
+impl Drop for AskingHold {
+    fn drop(&mut self) {
+        {
+            self.pool.procs.with(&self.process, |proc| proc.asking = proc.asking.saturating_sub(1));
+            self.pool.procs.retire(&self.process);
+        }
+        self.pool.wake_process(&self.process);
+        self.pool.ring_host();
+    }
+}
+
+/// A turn parked on host asks: where a tick pass one of them asks records its wait.
+pub(super) struct Asker {
+    pub(super) ask: super::process_drive::AskId,
+    pub(super) process: ProcessId,
+    /// The works of the parked turn and of its process; the ask itself is added when read ([`OwnerPool::asker_origin`]).
+    pub(super) origin: Origin,
+    pub(super) wait: Option<(u64, (String, String))>,
+}
+
+pub(super) struct AskerEntry {
+    pool: Arc<OwnerPool>,
+    ask: super::process_drive::AskId,
+}
+
+impl Drop for AskerEntry {
+    fn drop(&mut self) {
+        let gone = {
+            let mut askers = self.pool.askers.lock();
+            askers.iter().position(|asker| asker.ask == self.ask).map(|at| askers.swap_remove(at))
+        };
+        if let Some(Asker { process, wait: Some((id, _)), .. }) = gone {
+            self.pool.forget_wait(id, std::iter::once(&process));
+        }
+    }
+}
+
+/// The process whose message waits on a host's synchronous answer `ask` until the guard drops.
+pub(crate) struct HostAnswering {
+    pool: Arc<OwnerPool>,
+    process: ProcessId,
+    ask: super::process_drive::AskId,
+}
+
+impl Drop for HostAnswering {
+    fn drop(&mut self) {
+        self.pool.procs.with(&self.process, |proc| {
+            if let Some(at) = proc.answering.iter().position(|ask| *ask == self.ask) {
+                proc.answering.swap_remove(at);
+            }
+        });
+    }
+}
+
+impl OwnerPool {
+    /// What a send made for `ask` is part of: the works of the turn parked on it and the ask itself when that turn waits
+    /// for the answer in place, else what an unwaited send keeps of them (EXEC-CONC-14).
+    pub(super) fn asker_origin(&self, ask: super::process_drive::AskId) -> Option<Origin> {
+        self.askers.lock().iter().find(|asker| asker.ask == ask).map(|asker| match ask.sender() {
+            super::process::Sender::Waits => asker.origin.also(Work::Ask(ask)),
+            super::process::Sender::DoesNotWait => asker.origin.for_unwaited_send(),
+        })
+    }
+
+    pub(super) fn note_asking(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, process: ProcessId, ask: super::process_drive::AskId) -> AskerEntry {
+        let mut origin = message.origin();
+        origin.join(&self.process_origin(&process));
+        let asker = Asker { ask, process, origin, wait: None };
+        self.askers.lock().push(asker);
+        AskerEntry { pool: Arc::clone(self), ask }
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// Mark the process whose message this turn runs as waiting on the host's synchronous answer `ask`, until the guard
+    /// drops; `None` off a scheduler turn.
+    pub(crate) fn answering_host(&self, ask: super::process_drive::AskId) -> Option<HostAnswering> {
+        let pool = &self.kernel().owners;
+        let process = self.own_mailbox()?.process.clone();
+        pool.procs.with_or_new(&process, |proc| proc.answering.push(ask));
+        Some(HostAnswering { pool: Arc::clone(pool), process, ask })
+    }
+}
+
+impl RuntimeKernel {
+    /// Park `turn`, whose dispatch waits on `requests`, host asks a scheduler thread does not answer in place (S9, one way
+    /// to wait): its process keeps its turn, the asks are answered `on` its thread in the turn's own scope, and the turn
+    /// goes to the front of its mailbox with the replies.
+    pub(crate) fn park_on_host_asks(&self, message: &super::Turn<'_>, mut turn: YieldedTurn, frame: Option<String>, requests: Vec<crate::resumable::PendingRequest>, on: AnswerOn) {
+        let pool = Arc::clone(&self.owners);
+        let who = frame.map_or_else(|| message.running_process(), |frame| ProcessId::store_call(&frame));
+        let kernel = self.self_ref.read().clone().and_then(|own| own.upgrade());
+        pool.procs.with_or_new(&who, |proc| proc.asking += 1);
+        let hold = AskingHold { pool: Arc::clone(&pool), process: who.clone() };
+        turn.origin.join(&message.origin());
+        turn.parked_ns = super::scheduler::clock_ns();
+        ParkCounts::note(&pool.parks.on_host_asks);
+        // A due tick's chain goes on as this turn's rest: the tick stays open until that rest ends.
+        message.note_rest(turn.continuation.dispatch_id(), true);
+        let pool_id = pool.id();
+        let ask = super::process_drive::AskId::mint();
+        let asked = super::process_drive::Answering::of(ask, turn.continuation.dispatch_id(), Some(pool_id), true);
+        // Parked before the asks are handed to a thread: a refused hand-over drops it, which ends the turn.
+        let asker = Some(pool.note_asking(message, who.clone(), ask));
+        let mut parked = HostParked { pool, who, turn: Some(turn), hold: Some(hold), for_ask: admitted_for(message), asked, asker };
+        let answered = move || {
+            parked.pool.procs.with_or_new(&parked.who, |proc| proc.answering.push(ask));
+            let answering = HostAnswering { pool: Arc::clone(&parked.pool), process: parked.who.clone(), ask };
+            let runs = crate::resumable::ask_runs(requests);
+            if let Some(kernel) = kernel.as_deref().filter(|_| runs.iter().any(|run| matches!(run, AskRun::Later(_)))) {
+                join_later(kernel, parked, &runs, answering);
+                return;
+            }
+            let replies = contained(|| {
+                let (Some(kernel), Some(turn)) = (kernel.as_deref(), parked.turn.as_mut()) else { return Vec::new() };
+                let Some(held) = turn.held.as_mut() else { return Vec::new() };
+                runs.iter()
+                    .flat_map(|run| match run {
+                        AskRun::Answered(now) => held.answer_asks(kernel, &turn.continuation, now, ask, pool_id),
+                        AskRun::Later(_) => Vec::new(),
+                    })
+                    .collect()
+            });
+            drop(answering);
+            parked.resume_with(replies);
+        };
+        // Its asks may wait on a dispatch whose store reads need the I/O pool (G-ORBITAL-CORE-368).
+        match on {
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            AnswerOn::IoPool => {
+                if let Err(error) = crate::os_host::workers::Workers::waiting().submit(answered) {
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the dispatch lane refused a parked turn's host asks; the turn ends");
+                }
+            }
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+            AnswerOn::IoPool => {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a kernel with no I/O pool parked a turn's host asks on it; the turn ends");
+                drop(answered);
+            }
+            AnswerOn::ThisThread => answered(),
+        }
+    }
+
+    /// Park `turn`, whose dispatch waits on `requests` the host answers (its flight hands them over), as a turn parked on
+    /// the I/O pool's answers is: its process counts it as asking and admits nothing but its rest ([`AskingHold`]). The
+    /// host's replies come through [`HostParked::answer`], which puts the turn at the front of its mailbox.
+    pub(crate) fn park_for_host(&self, message: &super::Turn<'_>, mut turn: YieldedTurn, frame: Option<String>, holds: bool) -> HostParked {
+        let pool = Arc::clone(&self.owners);
+        let who = frame.map_or_else(|| message.running_process(), |frame| ProcessId::store_call(&frame));
+        // Only an unkeyed ask holds the process; a keyed one leaves it free (EXEC-CONC-1).
+        let hold = holds.then(|| {
+            pool.procs.with_or_new(&who, |proc| proc.asking += 1);
+            AskingHold { pool: Arc::clone(&pool), process: who.clone() }
+        });
+        turn.origin.join(&message.origin());
+        turn.parked_ns = super::scheduler::clock_ns();
+        ParkCounts::note(&pool.parks.on_host_asks);
+        message.note_rest(turn.continuation.dispatch_id(), true);
+        let asked = super::process_drive::Answering::of(super::process_drive::AskId::mint(), turn.continuation.dispatch_id(), Some(pool.id()), true).for_host(turn.held.as_ref().and_then(|held| held.token));
+        let asker = Some(pool.note_asking(message, who.clone(), asked.ask()));
+        HostParked { pool, who, turn: Some(turn), hold, for_ask: admitted_for(message), asked, asker }
+    }
+}

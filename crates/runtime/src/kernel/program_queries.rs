@@ -156,13 +156,7 @@ impl crate::kernel::Turn<'_> {
             if !keep(page) {
                 return;
             }
-            let listed: Vec<String> = page
-                .traits
-                .iter()
-                .flatten()
-                .filter_map(|t| t.trait_name())
-                .map(str::to_string)
-                .collect();
+            let listed: Vec<String> = page.listed_traits().map(str::to_string).collect();
             let embedded = self.kernel().trait_refs_from(&listed);
             for trait_name in listed.iter().chain(&embedded).map(String::as_str) {
                 if out.iter().any(|seed| seed.r#trait == trait_name) {

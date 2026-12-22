@@ -72,11 +72,10 @@ pub trait PersistenceHandler: Send + Sync {
     fn in_step(&self, _step: &dyn StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
         None
     }
-    /// `ctx` with `@held` bound for the access `directives` of a persist, which a failed membership read fails. A handler
-    /// that holds no store of memberships leaves the binding unresolved, so a directive naming `@held` refuses.
-    fn bind_held_read<'a>(&self, _directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
-        Ok(std::borrow::Cow::Borrowed(ctx))
-    }
+    /// `ctx` with `@held` bound for the access `directives` of a persist. A failed membership read is carried in the
+    /// context ([`crate::entity_access::bind_held_persist`]); `Err` is a read still awaited. A handler that holds no
+    /// store of memberships answers [`crate::entity_access::without_memberships`].
+    fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault>;
 }
 
 /// Why a fetch did not answer. `Denied` is a read the declared access refuses (EXEC-FETCH-3: the failure completion

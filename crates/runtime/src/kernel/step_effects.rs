@@ -12,6 +12,13 @@ thread_local! {
 /// `let` scope of each `render-ui` result by its position.
 pub(super) type StepRun = (Vec<EffectResult>, Value, Vec<EffectRun>, Option<String>, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>);
 
+/// Whether a step records how each authored effect ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunTrace {
+    Kept,
+    Dropped,
+}
+
 impl crate::kernel::Turn<'_> {
     /// `ctx` as the running step's effects read it: where the step runs, whether its trait is the guest's declared seed
     /// writer, and whether only the server's own endpoints mount it (EXEC-FIELD-2), on top of the program-step flag and run
@@ -39,8 +46,9 @@ impl crate::kernel::Turn<'_> {
         effects: &[SExpression],
         ctx: &BindingContext,
         trait_name: Option<&str>,
-        keep_runs: bool,
+        trace: RunTrace,
     ) -> Result<StepRun, KernelError> {
+        let keep_runs = trace == RunTrace::Kept;
         let stepped = self.step_effects_context(ctx);
         let ctx: &BindingContext = &stepped;
         let outer_scopes = std::mem::take(&mut *self.scratch().render_scopes.write());
@@ -1314,13 +1322,13 @@ mod nested_run_tests {
         let turn = kernel.program_turn();
         let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!(["do", ["if", true, ["set", "@entity.n", 1]], ["when", false, ["set", "@entity.n", 2]]])).expect("an effect");
         let effects = [effect];
-        let (_, _, runs, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, true).expect("runs");
+        let (_, _, runs, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Kept).expect("runs");
         let body = runs[0].nested.as_ref().expect("a compound");
         assert_eq!(body.len(), 2);
         assert_eq!(body[0].nested.as_ref().map(Vec::len), Some(1));
         assert_eq!(body[1].nested.as_ref().map(Vec::len), Some(0));
         let before = BUILT_RUNS.with(std::cell::Cell::get);
-        let (results, _, unkept, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, false).expect("runs");
+        let (results, _, unkept, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
         assert_eq!(BUILT_RUNS.with(std::cell::Cell::get), before);
         assert!(unkept.is_empty());
         assert_eq!(results.len(), 1, "control: the unkept step still runs the set");
@@ -1417,7 +1425,7 @@ mod call_key_fault_tests {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
         let turn = kernel.program_turn();
         let effects: [SExpression; 1] = [orbital_core_base::json_value::from_json_value(&effect).expect("an effect")];
-        let (results, _, _, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, false).expect("runs");
+        let (results, _, _, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
         results
     }
 
@@ -1445,7 +1453,7 @@ mod call_key_fault_tests {
             .iter()
             .map(|effect| orbital_core_base::json_value::from_json_value(effect).expect("an effect"))
             .collect();
-        let (results, _, _, failure, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, false).expect("runs");
+        let (results, _, _, failure, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
         (results, failure)
     }
 

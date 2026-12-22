@@ -277,7 +277,7 @@ fn a_drop_runs_as_the_targets_own_last_message() {
     let got = submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
     assert_eq!(got["value"]["failed"], Json::Null, "{got}");
     let recorded = kernel.recorded_schedule();
-    assert!(recorded.iter().any(|entry| entry.message == RecordedMessage::Drop && entry.process == "Line#r9"), "{recorded:?}");
+    assert!(recorded.iter().any(|entry| entry.message() == RecordedMessage::Drop && entry.process == "Line#r9"), "{recorded:?}");
 }
 
 #[test]

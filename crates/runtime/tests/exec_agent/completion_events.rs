@@ -324,9 +324,9 @@ mod agent_ports {
             let ran: Vec<String> = schedule
                 .recorded()
                 .into_iter()
-                .filter(|entry| entry.message == RecordedMessage::Dispatch && !matches!(entry.event.as_deref(), Some("GO" | "DONE" | "FAILED")))
+                .filter(|entry| entry.message() == RecordedMessage::Dispatch && !matches!(entry.event(), Some("GO" | "DONE" | "FAILED")))
                 .map(|entry| {
-                    let (trait_name, event) = (entry.trait_name.expect("a trait"), entry.event.expect("an event"));
+                    let (trait_name, event) = (entry.trait_name().expect("a trait").to_string(), entry.event().expect("an event").to_string());
                     let orbital = fixture["schema"]["orbitals"]
                         .as_array()
                         .unwrap()
