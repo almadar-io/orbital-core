@@ -1,7 +1,6 @@
 // G-CROSS-941: `locale/set` binds one of the program's declared locales to the session, `@locale` reads it ahead of the
 // request's locale, the server owns the binding and the client mirrors it from the frame that carries it.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse, LifecycleEvent, MountSeed};
@@ -510,17 +509,17 @@ mod guest_viewer_locale {
     fn seen_after_push(guest: serde_json::Value, locale: Option<&str>) -> serde_json::Value {
         let kernel = opener();
         let in_s1 = |kernel: &RuntimeKernel| serde_json::to_value(&kernel.host_turn(Some("s1")).snapshot_trait("Opener", None).entity).unwrap();
-        kernel.host_turn(Some("s1")).dispatch("Opener", None, "GO", payload(json!({ "program": guest }))).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("s1")), "Opener", None, "GO", payload(json!({ "program": guest }))).unwrap();
         let handle = in_s1(&kernel)["guest"].clone();
         assert!(handle.is_string(), "the viewer's session opened the guest: {}", in_s1(&kernel));
         {
             let viewer = kernel.host_turn(Some("s1"));
             let _locale = locale.map(|locale| viewer.enter_locale(Some(locale)).unwrap());
-            viewer.dispatch("Opener", None, "PUSH", payload(json!({ "guest": handle }))).unwrap();
+            crate::support::door::run(&viewer, "Opener", None, "PUSH", payload(json!({ "guest": handle }))).unwrap();
         }
         let pushed = in_s1(&kernel);
         assert!(pushed["refused"].is_null() && !pushed["got"].is_null(), "the push was not answered: {pushed}");
-        kernel.host_turn(Some("s1")).dispatch("Opener", None, "READ", payload(json!({ "guest": handle }))).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("s1")), "Opener", None, "READ", payload(json!({ "guest": handle }))).unwrap();
         let got = in_s1(&kernel)["got"].clone();
         let greeter = got["state"]["traits"].as_array().and_then(|all| all.iter().find(|t| t["trait"] == "Greeter").cloned()).unwrap_or_else(|| panic!("no Greeter in {got}"));
         greeter["entity"]["seen"].clone()

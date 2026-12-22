@@ -2,7 +2,6 @@
 // row's removal is taken by whichever seal of its session comes first; when another dispatch's seal takes it before the
 // dropping dispatch seals its own step, that late seal must still not leave the row's frame in the record.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -99,7 +98,7 @@ fn a_row_dropped_before_its_dispatch_seals_leaves_no_frame_in_the_program_record
         let key = format!("conn-{n}");
         send(&server, request("GO", &key, None));
         let payload: Value = from_json_value(&json!({ "key": key.as_str() })).unwrap();
-        let outcomes = server.kernel().program_turn().dispatch("Caller", None, "BACK", payload).unwrap();
+        let outcomes = crate::support::door::run(&server.kernel().program_turn(), "Caller", None, "BACK", payload).unwrap();
         assert!(server.kernel().program_turn().get_state("PerKey", Some(key.as_str())).is_none(), "control: the quiet row was dropped");
         // Another program-session dispatch seals first and takes the drop's removal.
         let _ = server.kernel().program_turn().response_for(&[], "", "");

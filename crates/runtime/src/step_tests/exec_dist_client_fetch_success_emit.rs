@@ -1,6 +1,5 @@
 // A client kernel whose seed delegated a `fetch` to the server must leave `loading` once the server's response (carrying the fetch's success emit) is applied.
-
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_base::bus_event::{BusEventSource, EmittedEvent}, orbital_core_runtime::effects::{EffectDelegate, EventResponse}};
 use {orbital_core_runtime::kernel::{already_delivered_from, RuntimeKernel}, orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig};
@@ -101,7 +100,7 @@ fn state(kernel: &RuntimeKernel, t: &str) -> String {
 
 fn server_answer(fetching: bool) -> EventResponse {
     let s = server(schema(fetching, "server"));
-    let outcomes = s.program_turn().dispatch("Browse", None, "INIT", Value::Null).unwrap();
+    let outcomes = door::run(&s.program_turn(), "Browse", None, "INIT", Value::Null).unwrap();
     let mut response = EventResponse::from_process_results(&outcomes, "Browse", "INIT");
     // A host names the steps it ran, so a browser adopts the state it ran a `[client]` trait to (EXEC-DIST-4).
     s.stamp_hops(&mut response, &outcomes);
@@ -228,8 +227,7 @@ fn reconciled_states_land_on_the_instance_a_dispatch_addresses() {
 
 #[test]
 fn a_relayed_outcome_carries_the_mapped_payload() {
-    let outcomes = server(schema(true, "server"))
-        .program_turn().dispatch("Browse", None, "INIT", Value::Null)
+    let outcomes = door::run(&server(schema(true, "server")).program_turn(), "Browse", None, "INIT", Value::Null)
         .unwrap();
     let relay = outcomes
         .iter()
@@ -242,8 +240,7 @@ fn a_relayed_outcome_carries_the_mapped_payload() {
 
 #[test]
 fn control_a_payloadless_seed_outcome_carries_null() {
-    let outcomes = server(schema(true, "server"))
-        .program_turn().dispatch("Browse", None, "INIT", Value::Null)
+    let outcomes = door::run(&server(schema(true, "server")).program_turn(), "Browse", None, "INIT", Value::Null)
         .unwrap();
     let seed = outcomes
         .iter()

@@ -1,6 +1,5 @@
 // An emit the dispatch itself consumed (its own arm for it, or a listener target) leaves marked `source.dispatched: true`, so a client fold does not run it again (G-ORB-275; twin of `TraitCascade` / `evaluateOrbitalEvent`).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_runtime::effects::response::EventResponse, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
@@ -16,7 +15,7 @@ fn emitted_dispatched(orbitals: Json) -> Option<bool> {
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    let outcomes = k.program_turn().dispatch("Source", None, "GO", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.program_turn(), "Source", None, "GO", Value::Null).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Source", "GO");
     let emitted = response
         .emitted_events
@@ -113,7 +112,7 @@ fn quoted_emit(env: RuntimeEnvironment) -> (Vec<String>, Option<Json>) {
     .unwrap();
     let k = RuntimeKernel::new(env, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let outcomes = k.program_turn().dispatch("Source", None, "GO", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.program_turn(), "Source", None, "GO", Value::Null).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Source", "GO");
     let failures = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).filter(|r| r.is_failed()).map(|r| r.error.clone().unwrap_or_default()).collect();
     let payload = response.emitted_events.iter().find(|e| e.event == "LOADED").map(|e| serde_json::to_value(&e.payload).unwrap());
@@ -141,7 +140,7 @@ fn g_orbital_core_290_an_emit_is_marked_external_only_when_its_trait_declares_it
         from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [orbital("Src", json!([src]))] })).unwrap();
     let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
     k.register_schema(schema).unwrap();
-    let outcomes = k.program_turn().dispatch("Source", None, "GO", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.program_turn(), "Source", None, "GO", Value::Null).unwrap();
     let response = EventResponse::from_process_results(&outcomes, "Source", "GO");
     let mark = |name: &str| response.emitted_events.iter().find(|e| e.event == name).expect(name).external;
     assert_eq!(mark("LOADED"), Some(true));

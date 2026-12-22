@@ -3,17 +3,15 @@
 //! the response's `dataRefs` carries it, `resolve_rows` re-resolves it against the rows as they are for the session's identity
 //! (EXEC-RENDER-3 / Q6), and a kernel write to the referenced entity type repaints the slot with reason `rows-changed`.
 //! The same fixtures run on the JS engine in `almadar-runtime/test/row-set-delivery-twin.test.ts`.
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_base::client_effect::ClientEffect, orbital_core_runtime::effects::RepaintReason};
-use orbital_core_runtime::resumable::{BlockingHost, HostAnswered, IoReply, IoRequest, Progress};
+use orbital_core_runtime::resumable::{BlockingHost, HostAnswered, IoRequest};
 use {orbital_core_runtime::row_query::{as_row_set_marker, QueryCapabilities, RowProjection}, orbital_core_base::row_set::{row_set_marker, RowPredicate, RowSetRef}};
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_runtime::effects::response::EventResponse, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
 use serde_json::{json, Value as Json};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::support::identity;
 
@@ -104,7 +102,7 @@ fn resolve_as(k: &RuntimeKernel, subject: &str, reference: &RowSetRef) -> orbita
 }
 
 fn list(k: &RuntimeKernel) -> EventResponse {
-    let out = k.program_turn().dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+    let out = crate::support::door::run(&k.program_turn(), "Tickets", None, "LIST", Value::Null).unwrap();
     EventResponse::from_process_results(&out, "Tickets", "LIST")
 }
 
@@ -150,7 +148,7 @@ fn control_the_default_delivery_still_passes_the_rows_and_no_ref() {
 fn a_deliver_ids_fetch_by_id_or_with_include_fails_instead_of_widening() {
     for extra in [json!({ "deliver": "ids", "id": "t1" }), json!({ "deliver": "ids", "include": ["owner"] })] {
         let (k, _) = seeded(RuntimeEnvironment::Server, schema(extra.clone(), "persistent"));
-        let out = k.program_turn().dispatch("Tickets", None, "LIST", Value::Null).unwrap();
+        let out = crate::support::door::run(&k.program_turn(), "Tickets", None, "LIST", Value::Null).unwrap();
         let r = EventResponse::from_process_results(&out, "Tickets", "LIST");
         assert!(r.data_refs.is_none(), "{extra}");
         assert!(r.client_effects().is_empty(), "{extra}: the failure event is not LISTED");
@@ -388,29 +386,16 @@ fn host_requests_with(
             .write("Ticket", orbital_core_runtime::row_query::row_id(&row).as_str(), &row)
             .unwrap();
     }
-    let mut log = Vec::new();
-    let mut progress = host_kernel
-        .program_turn().start_dispatch("Tickets", None, "LIST", Value::Null, None, None)
-        .unwrap();
-    let outcomes = loop {
-        match progress {
-            Progress::Done(out) => break out,
-            Progress::Await { continuation, requests } => {
-                let replies = requests
-                    .iter()
-                    .map(|p| {
-                        log.push(p.request.clone());
-                        IoReply {
-                            id: p.id,
-                            answer: BlockingHost { source: &*host_store, service: None, substrate: None }
-                                .answer(&p.request),
-                        }
-                    })
-                    .collect();
-                progress = host_kernel.resume(continuation, replies).unwrap();
-            }
-        }
-    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let _sink = crate::support::hosted(&host_kernel, {
+        let asked = Arc::clone(&asked);
+        Arc::new(move |_: &_, request: &IoRequest| {
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: &*host_store, service: None, substrate: None }.answer(request)
+        })
+    });
+    let outcomes = crate::support::door::run(&host_kernel.program_turn(), "Tickets", None, "LIST", Value::Null).unwrap();
+    let log = asked.lock().unwrap().clone();
     let listed = listed_payload(&outcomes);
     ((log, EventResponse::from_process_results(&outcomes, "Tickets", "LIST")), listed)
 }
@@ -553,23 +538,16 @@ fn unordered_queries(declares_created_at: bool) -> Vec<(Option<orbital_core_runt
     for (id, status) in [("t1", "open"), ("t2", "done"), ("t3", "open"), ("t4", "open")] {
         store.write("Ticket", id, &v(&json!({ "id": id, "status": status }))).unwrap();
     }
-    let mut log = Vec::new();
-    let mut progress = k.program_turn().start_dispatch("Tickets", None, "LIST", Value::Null, None, None).unwrap();
-    loop {
-        match progress {
-            Progress::Done(_) => break,
-            Progress::Await { continuation, requests } => {
-                let replies = requests
-                    .iter()
-                    .map(|p| {
-                        log.push(p.request.clone());
-                        IoReply { id: p.id, answer: BlockingHost { source: &*store, service: None, substrate: None }.answer(&p.request) }
-                    })
-                    .collect();
-                progress = k.resume(continuation, replies).unwrap();
-            }
-        }
-    }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let _sink = crate::support::hosted(&k, {
+        let asked = Arc::clone(&asked);
+        Arc::new(move |_: &_, request: &IoRequest| {
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: &*store, service: None, substrate: None }.answer(request)
+        })
+    });
+    crate::support::door::run(&k.program_turn(), "Tickets", None, "LIST", Value::Null).unwrap();
+    let log = asked.lock().unwrap().clone();
     log.iter()
         .filter_map(|r| match r {
             IoRequest::QueryRows { query, .. } => Some((query.order.clone(), query.limit)),

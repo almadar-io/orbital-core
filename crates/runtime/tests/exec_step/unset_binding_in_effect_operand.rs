@@ -1,8 +1,9 @@
 //! EXEC-EVAL-9a in an effect's data: a binding that holds no value is null wherever it is written. It is never left
 //! out of its record and never passed on as its own text (G-ORBITAL-CORE-207, owner ruling 2026-11-16).
 
-use orbital_core_runtime::kernel::TurnSteps;
-use crate::support::TestKernel;
+use crate::support::{door, TestKernel};
+use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::ProcessEventResult;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
@@ -37,10 +38,15 @@ fn value(json: serde_json::Value) -> Value {
     from_json_value(&json).expect("a value")
 }
 
+fn step(kernel: &RuntimeKernel, payload: serde_json::Value) -> ProcessEventResult {
+    let outcomes = door::run(&kernel.program_turn(), "Notes", Some("singleton"), "GO", value(payload)).expect("the step runs");
+    outcomes.into_iter().find(|(t, _)| t == "Notes").expect("Notes stepped").1
+}
+
 /// The effects a `GO` with `payload` ran, as the kernel reports them.
 fn ran(effects: serde_json::Value, payload: serde_json::Value) -> Vec<Effect> {
     let kernel = TestKernel::server().build(program(effects));
-    let result = kernel.program_turn().process_event("Notes", Some("singleton"), "GO", value(payload)).expect("the step runs");
+    let result = step(&kernel, payload);
     result.effect_results.into_iter().map(|r| r.effect).collect()
 }
 
@@ -77,7 +83,7 @@ fn an_emit_field_bound_to_an_unset_knob_is_null() {
 #[test]
 fn a_navigate_to_an_unset_knob_fails_and_never_goes_to_the_knobs_own_text() {
     let kernel = TestKernel::server().build(program(json!([["navigate", "@config.unset"]])));
-    let result = kernel.program_turn().process_event("Notes", Some("singleton"), "GO", value(json!({}))).expect("the step runs");
+    let result = step(&kernel, json!({}));
     let navigations: Vec<_> = result.effect_results.iter().filter(|r| matches!(r.effect, Effect::Navigate { .. })).collect();
     assert!(navigations.iter().all(|r| r.error.as_deref().is_some_and(|e| e.contains("not text"))), "{navigations:?}");
     assert!(!navigations.is_empty());
@@ -101,7 +107,7 @@ fn a_persist_writes_null_for_a_binding_the_payload_does_not_carry() {
     let kernel = TestKernel::server()
         .source(cache.clone() as Arc<dyn EntitySource>)
         .build(program_with(json!([["persist", "create", "Note", { "id": "n1", "title": "@payload.title" }]]), true));
-    kernel.program_turn().process_event("Notes", Some("singleton"), "GO", value(json!({}))).expect("the step runs");
+    step(&kernel, json!({}));
     let row = cache.read("Note", "n1").expect("the row is written");
     assert_eq!(row.get("title"), Some(&Value::Null), "{row:?}");
 }
@@ -114,7 +120,7 @@ fn a_persist_of_null_into_a_non_nullable_field_is_refused_before_the_write() {
     let kernel = TestKernel::server()
         .source(cache.clone() as Arc<dyn EntitySource>)
         .build(program(json!([["persist", "create", "Note", { "id": "n1", "title": "@payload.title" }]])));
-    let result = kernel.program_turn().process_event("Notes", Some("singleton"), "GO", value(json!({}))).expect("the step runs");
+    let result = step(&kernel, json!({}));
     let persist = result.effect_results.iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist ran");
     assert_eq!(persist.error.as_deref(), Some("store row Note \"n1\" does not fit its declaration: Note.title is null"), "{persist:?}");
     assert!(cache.find("Note", "n1").unwrap().is_none(), "nothing is written");
@@ -126,7 +132,7 @@ fn control_a_persist_writes_the_value_a_binding_carries() {
     let kernel = TestKernel::server()
         .source(cache.clone() as Arc<dyn EntitySource>)
         .build(program(json!([["persist", "create", "Note", { "id": "n1", "title": "@payload.title" }]])));
-    kernel.program_turn().process_event("Notes", Some("singleton"), "GO", value(json!({ "title": "t" }))).expect("the step runs");
+    step(&kernel, json!({ "title": "t" }));
     let row = cache.read("Note", "n1").expect("the row is written");
     assert_eq!(row.get("title"), Some(&Value::string("t")), "{row:?}");
 }
@@ -135,7 +141,7 @@ fn control_a_persist_writes_the_value_a_binding_carries() {
 #[test]
 fn a_navigate_inside_a_let_reports_its_resolved_path_as_a_client_effect() {
     let kernel = TestKernel::server().build(program(json!([["let", [["k", "x"]], ["navigate", ["str/concat", "/a/", "@k"]]]])));
-    let result = kernel.program_turn().process_event("Notes", Some("singleton"), "GO", value(json!({}))).expect("the step runs");
+    let result = step(&kernel, json!({}));
     let paths: Vec<String> = result
         .effect_results
         .iter()

@@ -3,7 +3,6 @@
 // JS twin: `PayloadValidator.validateEventPayload` + `evaluateOrbitalEvent` step 3
 // (`payload-validation-scope.test.ts`, `payload-validation-container.test.ts`).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
@@ -140,6 +139,8 @@ mod kernel_dispatch {
     use orbital_core_base::value::Value;
     use orbital_core_runtime::entity_source::InMemoryEntityCache;
     use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
+    use orbital_core_runtime::resumable::DispatchError;
+    use crate::support::door::run;
     use std::sync::Arc;
 
     fn kernel(environment: RuntimeEnvironment) -> Arc<RuntimeKernel> {
@@ -159,19 +160,20 @@ mod kernel_dispatch {
     #[test]
     fn a_server_kernel_refuses_a_missing_required_field_before_any_transition() {
         let kernel = kernel(RuntimeEnvironment::Server);
-        let refused = kernel.program_turn().dispatch("InlineRender", None, "SEND", payload(json!({})));
+        let refused = run(&kernel.program_turn(), "InlineRender", None, "SEND", payload(json!({})));
         assert!(
-            matches!(&refused, Err(KernelError::PayloadInvalid(m)) if m == "Payload validation failed for event 'SEND': value (missing, expected string)"),
+            matches!(&refused, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m == "Payload validation failed for event 'SEND': value (missing, expected string)"),
             "{refused:?}"
         );
-        let null = kernel.program_turn().dispatch(
+        let null = run(
+            &kernel.program_turn(),
             "InlineRender",
             None,
             "SEND",
             payload(json!({ "value": null })),
         );
         assert!(
-            matches!(&null, Err(KernelError::PayloadInvalid(m)) if m.contains("value (null, expected string)")),
+            matches!(&null, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m.contains("value (null, expected string)")),
             "{null:?}"
         );
     }
@@ -179,23 +181,12 @@ mod kernel_dispatch {
     #[test]
     fn control_a_present_field_and_an_optional_one_dispatch_on_both_kernels() {
         let server = kernel(RuntimeEnvironment::Server);
-        assert!(server.program_turn()
-            .dispatch(
-                "InlineRender",
-                None,
-                "SEND",
-                payload(json!({ "value": "hi" }))
-            )
-            .is_ok());
-        assert!(server.program_turn()
-            .dispatch("ChatComposer", None, "SEND", payload(json!({})))
-            .is_ok());
+        assert!(run(&server.program_turn(), "InlineRender", None, "SEND", payload(json!({ "value": "hi" }))).is_ok());
+        assert!(run(&server.program_turn(), "ChatComposer", None, "SEND", payload(json!({}))).is_ok());
         let client = kernel(RuntimeEnvironment::Client);
-        assert!(client.program_turn()
-            .dispatch("InlineRender", None, "SEND", payload(json!({ "value": "hi" })))
-            .is_ok());
+        assert!(run(&client.program_turn(), "InlineRender", None, "SEND", payload(json!({ "value": "hi" }))).is_ok());
         assert!(
-            client.program_turn().dispatch("InlineRender", None, "SEND", payload(json!({}))).is_err(),
+            run(&client.program_turn(), "InlineRender", None, "SEND", payload(json!({}))).is_err(),
             "a client kernel refuses a missing required field too (G-CROSS-335)"
         );
     }
@@ -297,6 +288,8 @@ mod native_record_event_admission {
     use orbital_core_base::value::Value;
     use orbital_core_runtime::entity_source::InMemoryEntityCache;
     use orbital_core_runtime::kernel::{EntryError, KernelError, RuntimeKernel};
+    use orbital_core_runtime::resumable::DispatchError;
+    use crate::support::door::run;
     use std::sync::Arc;
 
     fn program(version: Option<u32>, field: Json) -> Json {
@@ -326,13 +319,13 @@ mod native_record_event_admission {
 
     fn dispatch(kernel: &RuntimeKernel, payload: Json, accepted: bool) {
         let payload: Value = from_json_value(&payload).unwrap();
-        let outcome = kernel.program_turn().dispatch("ChatComposer", None, "SEND", payload);
+        let outcome = run(&kernel.program_turn(), "ChatComposer", None, "SEND", payload);
         if accepted {
             let outcome = outcome.expect("a contract-admitted payload executes");
             assert!(outcome.iter().any(|(_, result)| result.executed));
         } else {
             assert!(
-                matches!(&outcome, Err(KernelError::PayloadInvalid(_))),
+                matches!(&outcome, Err(DispatchError::Kernel(KernelError::PayloadInvalid(_)))),
                 "{outcome:?}"
             );
         }
@@ -480,6 +473,8 @@ mod declared_input_admission {
     use orbital_core_base::value::Value;
     use orbital_core_runtime::entity_source::InMemoryEntityCache;
     use orbital_core_runtime::kernel::{KernelError, RuntimeKernel};
+    use orbital_core_runtime::resumable::DispatchError;
+    use crate::support::door::run;
     use std::sync::Arc;
 
     fn kernel(environment: RuntimeEnvironment) -> Arc<RuntimeKernel> {
@@ -518,22 +513,22 @@ mod declared_input_admission {
     #[test]
     fn a_declared_input_omitting_a_required_field_or_sending_null_is_refused_on_both_kernels() {
         for environment in [RuntimeEnvironment::Server, RuntimeEnvironment::Client] {
-            let missing = kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({})));
+            let missing = run(&kernel(environment).program_turn(), "Go", None, "GO", payload(json!({})));
             assert!(
-                matches!(&missing, Err(KernelError::PayloadInvalid(m)) if m == "Payload validation failed for event 'GO': project (missing, expected string)"),
+                matches!(&missing, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m == "Payload validation failed for event 'GO': project (missing, expected string)"),
                 "{missing:?}"
             );
-            let null = kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": null })));
-            assert!(matches!(&null, Err(KernelError::PayloadInvalid(m)) if m.contains("project (null")), "{null:?}");
+            let null = run(&kernel(environment).program_turn(), "Go", None, "GO", payload(json!({ "project": null })));
+            assert!(matches!(&null, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m.contains("project (null")), "{null:?}");
         }
     }
 
     #[test]
     fn control_a_supplied_field_passes_and_an_optional_one_may_be_omitted_or_null() {
         for environment in [RuntimeEnvironment::Server, RuntimeEnvironment::Client] {
-            assert!(kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": "p" }))).is_ok());
-            assert!(kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": "p", "note": null }))).is_ok());
-            assert!(kernel(environment).program_turn().dispatch("Go", None, "GO", payload(json!({ "project": "p", "note": "n" }))).is_ok());
+            assert!(run(&kernel(environment).program_turn(), "Go", None, "GO", payload(json!({ "project": "p" }))).is_ok());
+            assert!(run(&kernel(environment).program_turn(), "Go", None, "GO", payload(json!({ "project": "p", "note": null }))).is_ok());
+            assert!(run(&kernel(environment).program_turn(), "Go", None, "GO", payload(json!({ "project": "p", "note": "n" }))).is_ok());
         }
     }
 }

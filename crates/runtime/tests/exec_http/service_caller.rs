@@ -2,7 +2,7 @@
 // runtime passes `{ principal: user.id, role: user.role }` (`effect-stage.ts`). Providers that act
 // for a person (workspace, connections, credentials) read it instead of a host-supplied guess.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use crate::support::identity;
 use orbital_core_runtime::effects::{ServiceCaller, ServiceHandler};
@@ -73,7 +73,7 @@ fn caller_of(signed_in: Option<(&str, serde_json::Value)>) -> Option<ServiceCall
         identity::enable(&k, &["role"]);
         identity::sign_in(&k.program_turn(), subject, claims);
     }
-    k.program_turn().dispatch("Runner", None, "GO", Value::Null).unwrap();
+    run(&k.program_turn(), "Runner", None, "GO", Value::Null).unwrap();
     let callers = handler.callers.lock();
     assert_eq!(callers.len(), 1);
     callers[0].clone()

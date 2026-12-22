@@ -4351,7 +4351,6 @@ fn local_answer_carries_transitions_only_when_the_host_observes() {
 }
 
 fn dispatch_of(kernel: &ClientKernel, trait_name: &str, event: &str) -> ClientDispatch {
-    use crate::kernel::TurnSteps as _;
     let orbital = kernel.embedded.owning_orbital(trait_name).unwrap();
     kernel
         .embedded

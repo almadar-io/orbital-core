@@ -1,7 +1,7 @@
 // G-STD-451 with EXEC-AGENT-1: `persist/read-named entity { guest }` reads the guest's persisted entity through the
 // guest's own `@read`, as the asking viewer (the signed-out viewer when the asker is one).
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -65,16 +65,14 @@ fn opener() -> Arc<RuntimeKernel> {
         { "entity": "Claim", "rows": [{ "id": "c1", "title": "Flood" }, { "id": "c2", "title": "Fire" }] },
         { "entity": "Secret", "rows": [{ "id": "s1", "title": "Hidden" }] }
     ]);
-    kernel
-        .program_turn()
-        .dispatch("Opener", None, "GO", from_json_value(&json!({ "program": guest(), "rows": rows })).unwrap())
+    door::run(&kernel.program_turn(), "Opener", None, "GO", from_json_value(&json!({ "program": guest(), "rows": rows })).unwrap())
         .unwrap();
     kernel
 }
 
 fn read(event: &str, entity: &str) -> serde_json::Value {
     let kernel = opener();
-    kernel.program_turn().dispatch("Opener", None, event, from_json_value(&json!({ "entity": entity })).unwrap()).unwrap();
+    door::run(&kernel.program_turn(), "Opener", None, event, from_json_value(&json!({ "entity": entity })).unwrap()).unwrap();
     serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
 }
 

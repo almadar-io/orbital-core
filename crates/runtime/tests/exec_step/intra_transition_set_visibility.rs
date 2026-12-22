@@ -11,7 +11,6 @@
 //! (`EffectExecutor.ts`); these are the missing Rust twin's regression tests
 //! (C-KERNEL-INTRA-TRANSITION-SET-INVISIBLE).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::ValueMap;
 use orbital_core_base::effect_types::{Effect, EffectOutcome};
@@ -125,14 +124,11 @@ fn persist_sees_the_row_id_set_earlier_in_the_same_transition() {
         .unwrap();
     let kernel = kernel_with(stamp_then_persist_schema(), cache.clone());
 
-    let result = kernel
-        .program_turn().process_event(
-            "PolicyManage",
-            Some("singleton"),
-            "ARCHIVE",
-            obj(&[("id", Value::string("Policy-1"))]),
-        )
-        .unwrap();
+    let (_, result) = crate::support::door::run(&kernel.program_turn(), "PolicyManage", Some("singleton"), "ARCHIVE", obj(&[("id", Value::string("Policy-1"))]))
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "PolicyManage")
+        .expect("the trait stepped");
     assert!(result.executed, "the transition must fire");
 
     let persist = result
@@ -161,28 +157,17 @@ fn a_set_value_reads_a_field_set_earlier_in_the_same_transition() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel_with(chained_set_schema(), cache);
 
-    let result = kernel
-        .program_turn().process_event(
-            "PolicyManage",
-            Some("singleton"),
-            "ARCHIVE",
-            Value::object(ValueMap::new()),
-        )
-        .unwrap();
+    let (_, result) = crate::support::door::run(&kernel.program_turn(), "PolicyManage", Some("singleton"), "ARCHIVE", Value::object(ValueMap::new()))
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "PolicyManage")
+        .expect("the trait stepped");
     assert!(result.executed);
 
-    let mirror = result
-        .effect_results
-        .iter()
-        .filter_map(|r| match &r.effect {
-            Effect::Set { path, value } if path.as_str() == "@entity.mirror" => Some(value.clone()),
-            _ => None,
-        })
-        .next()
-        .expect("the mirroring set must be reported");
+    let row = serde_json::to_value(&result.entity_data).unwrap();
     assert_eq!(
-        mirror,
-        Value::string("archived"),
+        row["mirror"],
+        "archived",
         "`@entity.status` must resolve to the value set one effect earlier"
     );
 }
@@ -223,7 +208,7 @@ fn control_flow_reads_the_transitions_earlier_sets() {
         Default::default(),
     );
     kernel.register_schema(compound_schema()).unwrap();
-    let outcomes = kernel.program_turn().dispatch("T", None, "GO", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "T", None, "GO", Value::Null).unwrap();
     let emitted: Vec<(String, Value)> = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

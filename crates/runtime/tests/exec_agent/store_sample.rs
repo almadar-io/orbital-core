@@ -1,7 +1,6 @@
 // EXEC-STORE-9: `store/sample { entity, fields, limit }` (G-CROSS-850): up to `limit` raw rows of a persisted entity as cells, read through
 // the app's store with no row-shape check. Only a program-session step may ask; a client session's step is refused.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -63,7 +62,7 @@ fn after(session: Option<&str>, event: &str) -> serde_json::Value {
         Some(session) => kernel.host_turn(Some(session)),
         None => kernel.program_turn(),
     };
-    turn.dispatch("Sampler", None, event, Value::Null).unwrap();
+    crate::support::door::run(&turn, "Sampler", None, event, Value::Null).unwrap();
     serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap()
 }
 
@@ -142,7 +141,7 @@ fn paged_sampler(boot: bool) -> Arc<RuntimeKernel> {
 
 fn sampled_from_s1(kernel: &Arc<RuntimeKernel>) -> serde_json::Value {
     let turn = kernel.host_turn(Some("s1"));
-    turn.dispatch("Sampler", None, "SAMPLE", Value::Null).unwrap();
+    crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
     let program = kernel.program_turn();
     let mut state = serde_json::to_value(&program.snapshot_trait("Sampler", None).entity).unwrap();
     let viewer = serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap();

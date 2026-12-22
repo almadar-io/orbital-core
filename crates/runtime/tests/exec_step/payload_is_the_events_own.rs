@@ -2,7 +2,8 @@
 // drift D-2): nothing a trait received earlier carries over, an empty payload reads `{}`, and a
 // tick has no payload. Twin of `@almadar/runtime` `test/payload-is-the-events-own.test.ts`.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use orbital_core_runtime::kernel::viewer_dispatch::isolated_step_start;
+use crate::support::door::{run, run_start};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
@@ -39,9 +40,7 @@ fn payload(value: serde_json::Value) -> Value {
 }
 
 fn entity_after(kernel: &RuntimeKernel, event: &str, body: serde_json::Value) -> serde_json::Value {
-    let outcomes = kernel
-        .program_turn().dispatch("Picker", None, event, payload(body))
-        .unwrap();
+    let outcomes = run(&kernel.program_turn(), "Picker", None, event, payload(body)).unwrap();
     let (_, result) = outcomes
         .iter()
         .find(|(t, r)| t == "Picker" && r.executed)
@@ -77,7 +76,9 @@ fn an_earlier_events_payload_does_not_carry_over() {
 fn a_tick_has_no_payload() {
     let kernel = kernel();
     entity_after(&kernel, "PICK", json!({ "row": "r1" }));
-    let tick = kernel.program_turn().process_tick("Picker", None, "beat").unwrap();
+    let start = isolated_step_start("Picker".to_string(), None, "beat".to_string(), Value::Null, Some("beat".to_string()), None);
+    let outcomes = run_start(&kernel.program_turn(), None, start).unwrap();
+    let (_, tick) = outcomes.iter().find(|(t, _)| t == "Picker").expect("Picker ticks");
     let row = serde_json::to_value(&tick.entity_data).unwrap();
     assert_ne!(
         row["ticked"],

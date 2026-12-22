@@ -2,7 +2,7 @@
 // whose id the expression names. The row is created from defaults on first use with INIT once, a key that is not a
 // non-empty string is refused as DELIVERY_REJECTED, and a row that is quiet is dropped.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_base::value::Value;
@@ -124,14 +124,14 @@ fn emits(
 
 fn go(k: &RuntimeKernel, key: Json, n: i64) -> Vec<(String, Json)> {
     emits(
-        &k.program_turn().dispatch("Caller", None, "GO", val(json!({ "key": key, "n": n })))
+        &run(&k.program_turn(), "Caller", None, "GO", val(json!({ "key": key, "n": n })))
             .unwrap(),
     )
 }
 
 fn back(k: &RuntimeKernel, key: Json) -> Vec<(String, Json)> {
     emits(
-        &k.program_turn().dispatch("Caller", None, "BACK", val(json!({ "key": key })))
+        &run(&k.program_turn(), "Caller", None, "BACK", val(json!({ "key": key })))
             .unwrap(),
     )
 }
@@ -249,7 +249,7 @@ fn a_key_that_is_not_a_non_empty_string_is_refused_never_the_singleton() {
 }
 
 fn host_start(k: &RuntimeKernel, row: &str, event: &str, payload: Json) -> Vec<(String, Json)> {
-    emits(&k.program_turn().dispatch("PerKey", Some(row), event, val(payload)).unwrap())
+    emits(&run(&k.program_turn(), "PerKey", Some(row), event, val(payload)).unwrap())
 }
 
 // G-ORBITAL-CORE-292: a host's entry addressed to a keyed row that is not made yet makes it as a delivery does: its id is
@@ -378,7 +378,7 @@ fn a_refused_key_with_no_declared_listener_for_the_rejection_fails_the_dispatch(
     let mut program = schema(per_payload_key(), false);
     program["orbitals"][0]["traits"][0]["listens"] = json!([]);
     let k = crate::support::TestKernel::server().build(program);
-    let refused = k.program_turn().dispatch("Caller", None, "GO", val(json!({ "key": "", "n": 1 })));
+    let refused = run(&k.program_turn(), "Caller", None, "GO", val(json!({ "key": "", "n": 1 })));
     let message = refused.unwrap_err().to_string();
     assert!(
         message.contains("key-invalid") && message.contains("DELIVERY_REJECTED"),
@@ -420,7 +420,7 @@ fn memory_kernel() -> std::sync::Arc<RuntimeKernel> {
 }
 
 fn dispatch_caller(k: &RuntimeKernel, event: &str) -> Vec<(String, Json)> {
-    emits(&k.program_turn().dispatch("Caller", None, event, val(json!({}))).unwrap())
+    emits(&run(&k.program_turn(), "Caller", None, event, val(json!({}))).unwrap())
 }
 
 #[test]
@@ -1162,7 +1162,7 @@ mod unkeyed_listener_of_a_keyed_row {
     }
 
     fn reply_on_row(k: &RuntimeKernel, row: &str) {
-        k.program_turn().dispatch("PerKey", Some(row), "REPLY", val(json!({ "key": row })))
+        run(&k.program_turn(), "PerKey", Some(row), "REPLY", val(json!({ "key": row })))
             .unwrap();
     }
 
@@ -1245,7 +1245,7 @@ mod guard_before_key {
         program["orbitals"][0]["traits"][0]["listens"] = json!([]);
         program["orbitals"][1]["traits"][0]["listens"][0]["guard"] = json!(["=", "@payload.n", 1]);
         let k = crate::support::TestKernel::server().build(program);
-        assert!(k.program_turn().dispatch("Caller", None, "GO", val(json!({ "key": "", "n": 2 }))).is_ok());
+        assert!(run(&k.program_turn(), "Caller", None, "GO", val(json!({ "key": "", "n": 2 }))).is_ok());
     }
 }
 
@@ -1265,7 +1265,7 @@ fn request(k: &RuntimeKernel, req: &orbital_core_runtime::effects::response::Eve
     let turn = k.program_turn();
     let row = turn.seed_carried_request(req);
     let target = req.target_trait.clone().unwrap_or_default();
-    let out = emits(&turn.dispatch(&target, row.as_deref(), &req.event, req.payload.clone().unwrap_or(Value::Null)).unwrap());
+    let out = emits(&run(&turn, &target, row.as_deref(), &req.event, req.payload.clone().unwrap_or(Value::Null)).unwrap());
     (row, out)
 }
 
@@ -1313,7 +1313,7 @@ fn an_addressed_dispatch_to_a_keyed_input_steps_the_row_its_per_listen_names() {
     let payload = val(json!({ "key": "A", "n": 3 }));
     let row = k.program_turn().addressed_dispatch_row("PerKey", "SEND", &payload);
     assert_eq!(row, "A");
-    let emitted = emits(&k.program_turn().dispatch("PerKey", Some(row.as_str()), "SEND", payload).unwrap());
+    let emitted = emits(&run(&k.program_turn(), "PerKey", Some(row.as_str()), "SEND", payload).unwrap());
     assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 3 })], "{emitted:?}");
 }
 
@@ -1346,7 +1346,7 @@ fn host_keyed_program(init: bool) -> Json {
 }
 
 fn run_against_a_pausing_host(init: bool) -> Result<Vec<(String, Json)>, String> {
-    use orbital_core_runtime::resumable::{drive_blocking, BlockingHost};
+    use orbital_core_runtime::resumable::{BlockingHost, IoRequest};
     let k = RuntimeKernel::new(
         orbital_core_base::effect_types::RuntimeEnvironment::Server,
         Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
@@ -1355,8 +1355,8 @@ fn run_against_a_pausing_host(init: bool) -> Result<Vec<(String, Json)>, String>
     k.register_schema(serde_json::from_value(host_keyed_program(init)).unwrap()).unwrap();
     let host_rows = InMemoryEntityCache::new();
     let row = k.program_turn().addressed_dispatch_row("PerKey", "SEND", &val(json!({ "key": "u1|call-1" })));
-    let progress = k.program_turn().start_dispatch("PerKey", Some(row.as_str()), "SEND", val(json!({ "key": "u1|call-1" })), None, None).map_err(|e| e.to_string())?;
-    let outcomes = drive_blocking(&k, progress, &|request| BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request))
+    let _sink = crate::support::hosted(&k, Arc::new(move |_: &_, request: &IoRequest| BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)));
+    let outcomes = run(&k.program_turn(), "PerKey", Some(row.as_str()), "SEND", val(json!({ "key": "u1|call-1" })))
         .map_err(|e| format!("{e:?}"))?;
     Ok(emits(&outcomes))
 }

@@ -2,7 +2,6 @@
 // answers the legs `EmbeddedKernel` plans and `HostTopology` selects (EXEC-DIST-2, -11). `kernel/step { facts: true }`
 // also answers what the leg planner decides from, as the kernel computed it (EXEC-DIST-2, -6).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -58,7 +57,7 @@ fn opener() -> Arc<RuntimeKernel> {
 }
 
 fn send(kernel: &RuntimeKernel, event: &str, payload: Json) -> Json {
-    kernel.program_turn().dispatch("Opener", None, event, from_json_value::<Value>(&payload).unwrap()).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Opener", None, event, from_json_value::<Value>(&payload).unwrap()).unwrap();
     serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
 }
 

@@ -7,7 +7,8 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::{RuntimeKernel, TurnSteps};
+use orbital_core_runtime::kernel::RuntimeKernel;
+use crate::support::door;
 use orbital_core_runtime::tick_clock::Calendar;
 use serde_json::{json, Value as Json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,12 +70,12 @@ fn held(kernel: &RuntimeKernel) -> Json {
 }
 
 fn read(kernel: &RuntimeKernel, event: &str) -> Json {
-    kernel.program_turn().dispatch("Desk", None, event, Value::Null).expect("the read runs");
+    door::run(&kernel.program_turn(), "Desk", None, event, Value::Null).expect("the read runs");
     held(kernel)
 }
 
 fn submit(kernel: &RuntimeKernel, cmds: Json) -> Json {
-    kernel.program_turn().dispatch("Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+    door::run(&kernel.program_turn(), "Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
     held(kernel)
 }
 
@@ -195,7 +196,7 @@ fn control_clock_acts_without_the_deadline_grant_are_denied_and_reads_without_th
     assert_eq!(failure_kind(&got, 0), "denied", "{got}");
     let (kernel, _) = clock_kernel(json!({ "kernel": [{ "target": "introspect", "kinds": ["read"] }] }));
     for (event, op) in [("NEXT", "clock/next"), ("TABLE", "clock/table")] {
-        let outcomes = kernel.program_turn().dispatch("Desk", None, event, Value::Null).unwrap();
+        let outcomes = door::run(&kernel.program_turn(), "Desk", None, event, Value::Null).unwrap();
         let failure = format!("{:?}", outcomes.iter().find_map(|(_, hop)| hop.failure.clone()));
         assert!(failure.contains(&format!("{op}: denied")), "{failure}");
     }
@@ -301,7 +302,7 @@ mod guest_armed {
         kernel.register_schema(program).expect("the opener registers");
         kernel.serve_here();
         let open: Value = from_json_value(&json!({ "program": guest })).unwrap();
-        kernel.program_turn().dispatch("Opener", None, "GO", open).expect("the guest opens");
+        door::run(&kernel.program_turn(), "Opener", None, "GO", open).expect("the guest opens");
         kernel
     }
 
@@ -312,12 +313,12 @@ mod guest_armed {
     fn arm_in_guest(kernel: &RuntimeKernel, at: u64) {
         let guest = entity(kernel)["guest"].clone();
         let cmds = json!([{ "arm": { "key": "nudge", "at": at, "trait": "Sink", "event": "WORK", "guest": guest } }]);
-        kernel.program_turn().dispatch("Opener", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+        door::run(&kernel.program_turn(), "Opener", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
         assert_eq!(entity(kernel)["got"]["failed"], Json::Null, "{}", entity(kernel));
     }
 
     fn tick_pass(kernel: &RuntimeKernel) -> Json {
-        kernel.program_turn().dispatch("Opener", None, "TICK", Value::Null).expect("the tick pass runs");
+        door::run(&kernel.program_turn(), "Opener", None, "TICK", Value::Null).expect("the tick pass runs");
         entity(kernel)["got"].clone()
     }
 
@@ -405,7 +406,7 @@ mod guest_armed {
     fn step_at(kernel: &RuntimeKernel, pin: &AtomicU64, fresh: &std::sync::atomic::AtomicBool, now: u64, event: &str) -> Json {
         pin.store(now, Ordering::SeqCst);
         fresh.store(true, Ordering::SeqCst);
-        kernel.program_turn().dispatch("Opener", None, event, Value::Null).unwrap_or_else(|e| panic!("{event} runs: {e}"));
+        door::run(&kernel.program_turn(), "Opener", None, event, Value::Null).unwrap_or_else(|e| panic!("{event} runs: {e}"));
         entity(kernel)["got"].clone()
     }
 
@@ -433,7 +434,7 @@ mod guest_armed {
     #[test]
     fn control_with_no_pinned_now_the_deadline_reads_the_wall_clock() {
         let (kernel, now) = opener_of(timing_guest());
-        kernel.program_turn().dispatch("Opener", None, "ENTER", Value::Null).expect("ENTER runs");
+        door::run(&kernel.program_turn(), "Opener", None, "ENTER", Value::Null).expect("ENTER runs");
         let got = tick_pass(&kernel);
         assert!(!ran_wait(&got), "not due before the bound: {got}");
         now.store(START + 600, Ordering::SeqCst);

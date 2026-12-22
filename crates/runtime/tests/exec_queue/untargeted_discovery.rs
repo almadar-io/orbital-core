@@ -1,6 +1,7 @@
 // A request that names no trait is handed to every trait whose held state has an arm for the event, not to the orbital's first trait (twin of `evaluateOrbitalEvent` discovery, `almadar-runtime/src/evaluation/evaluateOrbitalEvent.ts`).
 
-use orbital_core_runtime::kernel::TurnSteps;
+use orbital_core_runtime::kernel::viewer_dispatch::each_event_start;
+use crate::support::door::{run, run_start};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
@@ -65,7 +66,7 @@ fn discovery_lists_every_trait_whose_held_state_handles_the_event() {
 #[test]
 fn control_a_trait_moved_past_the_arm_is_not_discovered() {
     let k = kernel();
-    k.program_turn().dispatch("Second", None, "GO", Value::Null).unwrap();
+    run(&k.program_turn(), "Second", None, "GO", Value::Null).unwrap();
     assert_eq!(k.program_turn().discover_handlers(&names(), None, "GO"), ["Third"]);
 }
 
@@ -80,8 +81,8 @@ fn edge_no_trait_handling_the_event_discovers_nothing() {
 fn dispatch_each_runs_every_discovered_trait_and_only_those() {
     let k = kernel();
     let handlers = k.program_turn().discover_handlers(&names(), None, "GO");
-    let ran: Vec<String> = k
-        .program_turn().dispatch_each(&handlers, None, "GO", Value::Null)
+    let start = each_event_start(handlers, None, "GO".to_string(), Value::Null);
+    let ran: Vec<String> = run_start(&k.program_turn(), None, start)
         .unwrap()
         .into_iter()
         .filter(|(_, r)| r.executed)

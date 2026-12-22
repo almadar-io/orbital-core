@@ -1,7 +1,6 @@
 // EXEC-CONC-7 with EXEC-STEP-1a: a `program/dispatch` into a guest may name the keyed row (`entityId`) its delivery
 // steps, so an ask whose answer a keyed listen routes back to that row finds it.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -95,13 +94,13 @@ fn opener() -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&program).unwrap();
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
     kernel.register_schema(schema).unwrap();
-    kernel.program_turn().dispatch("Opener", None, "GO", from_json_value(&json!({ "program": guest() })).unwrap()).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Opener",None, "GO", from_json_value(&json!({ "program": guest() })).unwrap()).unwrap();
     kernel
 }
 
 fn run(event: &str) -> serde_json::Value {
     let kernel = opener();
-    kernel.program_turn().dispatch("Opener", None, event, Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Opener",None, event, Value::Null).unwrap();
     serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
 }
 

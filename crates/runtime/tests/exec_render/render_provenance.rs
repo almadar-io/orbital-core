@@ -1,6 +1,5 @@
 // Each client effect carries the transition that produced it: its own event key and from-state, a cascaded listener's included. Twin of `almadar-runtime/test/render-provenance.test.ts`.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_runtime::effects::response::EventResponse, orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
@@ -35,7 +34,7 @@ fn kernel() -> std::sync::Arc<RuntimeKernel> {
 
 fn response(event: &str) -> EventResponse {
     let k = kernel();
-    let outcomes = k.program_turn().dispatch("Form", None, event, Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.program_turn(), "Form", None, event, Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "Form", event)
 }
 

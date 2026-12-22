@@ -1,6 +1,5 @@
 //! EXEC-EVAL / EXEC-LANG conformance: how the kernel evaluator reads operands, nulls, types and calls.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::schema::sexpr::SExpression;
@@ -162,7 +161,7 @@ fn set_kernel(call: Json) -> std::sync::Arc<RuntimeKernel> {
 #[test]
 fn exec_eval_8_a_failing_call_in_an_effect_argument_fails_the_effect_and_the_raw_expression_never_lands() {
     let kernel = set_kernel(mistyped());
-    let outcomes = kernel.program_turn().dispatch("Maker", None, "MAKE", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Maker", None, "MAKE", Value::Null).unwrap();
     let (_, result) = outcomes.iter().find(|(t, _)| t == "Maker").expect("the trait ran");
     assert!(result.failure.as_deref().is_some_and(|e| e.contains("Type mismatch")), "the effect failed: {:?}", result.failure);
     let frame = kernel.program_turn().snapshot_trait("Maker", None).entity;
@@ -170,7 +169,7 @@ fn exec_eval_8_a_failing_call_in_an_effect_argument_fails_the_effect_and_the_raw
     assert_eq!(kernel.program_turn().snapshot_trait("Maker", None).state, "made", "the new state stands (EXEC-STEP-7)");
 
     let control = set_kernel(json!(["array/filter", ["a", "b"], ["fn", "x", true]]));
-    let outcomes = control.program_turn().dispatch("Maker", None, "MAKE", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&control.program_turn(), "Maker", None, "MAKE", Value::Null).unwrap();
     let (_, result) = outcomes.iter().find(|(t, _)| t == "Maker").expect("the trait ran");
     assert_eq!(result.failure, None, "control: a well-typed call does not fail the effect");
     assert_eq!(control.program_turn().snapshot_trait("Maker", None).entity.get_path("list").as_deref(), Some(&value(json!(["a", "b"]))), "control: the call's result lands");

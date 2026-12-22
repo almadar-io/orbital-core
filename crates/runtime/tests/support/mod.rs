@@ -1,7 +1,6 @@
 //! Builders shared by the runtime integration tests: one way to parse a test schema and one way to stand up a kernel over it.
 #![allow(dead_code)]
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -12,6 +11,8 @@ use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::ServerLegCollector;
 use serde_json::{json, Value as Json};
 use std::sync::Arc;
+
+pub mod door;
 
 pub fn schema(value: Json) -> OrbitalSchema {
     from_json_value(&value).expect("test schema parses")
@@ -143,9 +144,7 @@ pub mod identity {
     pub fn sign_in(turn: &orbital_core_runtime::kernel::Turn<'_>, subject: &str, claims: Json) {
         let payload: Value =
             from_json_value(&json!({ "token": token(subject, claims) })).expect("payload");
-        turn
-            .dispatch(SIGNER, None, "SIGN_IN", payload)
-            .expect("the sign-in dispatches");
+        super::door::run(turn, SIGNER, None, "SIGN_IN", payload).expect("the sign-in dispatches");
     }
 
     /// [`sign_in`] in the session `client`.

@@ -4,7 +4,6 @@
 // `buildSourceMatcher` (`almadar-runtime/src/events/identity/routing.ts`) and
 // `identity-rename-routing.test.ts`.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::value::Value};
@@ -46,7 +45,7 @@ fn orbital(name: &str, traits: Vec<Json>) -> Json {
 
 fn heard(orbitals: Vec<Json>, seed: &str) -> bool {
     let k = kernel(json!({ "name": "App", "typeContractVersion": 1, "orbitals": orbitals }));
-    k.program_turn().dispatch(seed, None, "UP", Value::Null)
+    crate::support::door::run(&k.program_turn(), seed, None, "UP", Value::Null)
         .unwrap()
         .iter()
         .any(|(t, r)| t == "Mechanic" && r.executed)
@@ -183,7 +182,7 @@ fn mapped_payload(signed_in: bool) -> Json {
     if signed_in {
         crate::support::identity::sign_in_as(&k, "s1", "alice", json!({}));
     }
-    let outcomes = k.host_turn(Some("s1")).dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&k.host_turn(Some("s1")), "Play", None, "UP", Value::Null).unwrap();
     let (_, heard) = outcomes.iter().find(|(t, r)| t == "Mechanic" && r.executed).expect("the listener ran");
     serde_json::to_value(&*heard.payload).unwrap()
 }

@@ -1,8 +1,6 @@
 //! The row-query contract on the Rust side: the shared push-down fixtures
 //! (`tests/baked/pushdown/*.json`, mirrored from `tests/baked/pushdown`), the sexpr
 //! compiler against the interpreter, and the kernel's tiers (pushed / compiled / interpreted) and writes.
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_eval::evaluator::BindingContext;
 use orbital_core_runtime::entity_access::apply_read_access;
@@ -1617,7 +1615,7 @@ fn a_batch_on_a_store_without_atomic_writes_restores_what_it_applied() {
         KernelConfig::default(),
     );
     k.register_schema(schema).unwrap();
-    let out = k.program_turn().dispatch("Tickets", None, "GO", Value::Null).unwrap();
+    let out = crate::support::door::run(&k.program_turn(), "Tickets", None, "GO", Value::Null).unwrap();
     assert!(out
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

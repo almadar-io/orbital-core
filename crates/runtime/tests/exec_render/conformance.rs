@@ -1,7 +1,7 @@
 //! EXEC-RENDER conformance: how a `render-ui` effect resolves where it paints.
 
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::{Effect, EffectOutcome};
 use orbital_core_base::value::Value;
@@ -21,7 +21,7 @@ fn render_outcome(config: Json, slot: &str) -> EffectOutcome {
                         "effects": [["render-ui", slot, { "type": "typography", "content": "x" }]] }] } }]
         }]
     }));
-    let outcomes = kernel.program_turn().dispatch("T", None, "INIT", Value::Null).unwrap();
+    let outcomes = run(&kernel.program_turn(), "T", None, "INIT", Value::Null).unwrap();
     outcomes
         .iter()
         .filter(|(t, _)| t == "T")
@@ -67,7 +67,7 @@ fn nav_schema(pages: Json) -> OrbitalSchema {
 
 fn layout_response(schema: OrbitalSchema) -> EventResponse {
     let kernel = TestKernel::server().register(schema);
-    let outcomes = kernel.program_turn().dispatch("Layout", None, "INIT", Value::Null).unwrap();
+    let outcomes = run(&kernel.program_turn(), "Layout", None, "INIT", Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "Layout", "INIT")
 }
 
@@ -115,7 +115,7 @@ fn render_effect_wire(extra: Json) -> Vec<Json> {
     }))
     .unwrap();
     let kernel = TestKernel::server().register(schema);
-    let outcomes = kernel.program_turn().dispatch("T", None, "INIT", Value::Null).unwrap();
+    let outcomes = run(&kernel.program_turn(), "T", None, "INIT", Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "T", "INIT")
         .client_effects()
         .iter()

@@ -1,7 +1,6 @@
 //! EXEC-DATA conformance: what writing rows does to the trait that wrote them.
 
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
 use serde_json::json;
@@ -24,8 +23,8 @@ fn exec_data_4_a_create_never_re_addresses_the_trait_that_ran_it() {
                     ] } }]
         }]
     }));
-    kernel.program_turn().dispatch("Composer", None, "DRAFT", Value::Null).unwrap();
-    let outcomes = kernel.program_turn().dispatch("Composer", None, "SAVE", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Composer",None, "DRAFT", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Composer",None, "SAVE", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Composer" && r.executed), "control: the create ran");
 
     let frame = kernel.program_turn().snapshot_trait("Composer", None).entity;
@@ -61,7 +60,7 @@ fn read_with_carried(kernel: &orbital_core_runtime::kernel::RuntimeKernel, carri
     let mut by_trait = orbital_core_base::value::ValueMap::default();
     by_trait.insert("Reader".into(), from_json_value(&carried).unwrap());
     kernel.program_turn().seed_leg(&[], Some(&by_trait), Some("a"));
-    let outcomes = kernel.program_turn().dispatch("Reader", Some("a"), "READ", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Reader",Some("a"), "READ", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Reader" && r.executed), "the read ran");
     let frame = kernel.program_turn().snapshot_trait("Reader", Some("a")).entity;
     let seen = |field: &str| frame.get_path(field).as_deref().and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
@@ -123,7 +122,7 @@ fn server_read_errors_on(effect: serde_json::Value, access: serde_json::Value, d
         program["orbitals"][0]["pages"] = pages;
     }
     let kernel = crate::support::TestKernel::server().build(program);
-    let outcomes = kernel.program_turn().dispatch("Desk", None, "LOOK", orbital_core_base::value::Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Desk",None, "LOOK", orbital_core_base::value::Value::Null).unwrap();
     outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -199,7 +198,7 @@ fn now_defaulted_kernel() -> (std::sync::Arc<orbital_core_runtime::entity_source
 fn exec_data_a_now_default_is_the_creating_steps_instant_for_any_field_name() {
     use orbital_core_runtime::entity_source::EntitySource;
     let (cache, kernel) = now_defaulted_kernel();
-    let outcomes = kernel.program_turn().dispatch("Writer", None, "SAVE", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Writer",None, "SAVE", Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Writer" && r.executed), "control: the creates ran");
     let a = cache.read("Note", "a").expect("row a created");
     let b = cache.read("Note", "b").expect("row b created");
@@ -283,7 +282,7 @@ fn pulse_kernel(persistence: &str, clock: std::sync::Arc<std::sync::atomic::Atom
 }
 
 fn pulse_step(kernel: &orbital_core_runtime::kernel::RuntimeKernel, id: &str, event: &str) -> Value {
-    let outcomes = kernel.program_turn().dispatch("Watcher", Some(id), event, Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Watcher",Some(id), event, Value::Null).unwrap();
     assert!(outcomes.iter().any(|(t, r)| t == "Watcher" && r.executed), "{event} on {id} ran");
     kernel.program_turn().snapshot_trait("Watcher", Some(id)).entity
 }
@@ -349,7 +348,7 @@ fn now_default_program(shared: bool) -> serde_json::Value {
 #[test]
 fn a_now_default_on_an_intrinsic_field_of_a_shared_runtime_entity_resolves_on_the_first_step() {
     let kernel = TestKernel::server().build(now_default_program(true));
-    kernel.program_turn().dispatch("Reader", None, "READ", Value::Null).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Reader",None, "READ", Value::Null).unwrap();
     let frame = kernel.program_turn().snapshot_trait("Reader", None).entity;
     let copy = frame.get_path("copy").map(std::borrow::Cow::into_owned).unwrap_or(Value::Null);
     assert!(matches!(&copy, Value::String(text) if !text.is_empty() && text.as_str() != "@now"), "the default is an instant, not the unresolved `@now`: {copy:?}");

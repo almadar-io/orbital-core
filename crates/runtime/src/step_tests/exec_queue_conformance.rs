@@ -1,7 +1,4 @@
 //! EXEC-QUEUE conformance: who hears an emit, and what a listener's guard reads.
-
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
 use serde_json::{json, Value as Json};
@@ -23,7 +20,7 @@ fn heard_by(traits: Vec<Json>, who: &str) -> bool {
             "traits": traits
         }]
     }));
-    let outcomes = kernel.program_turn().dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().any(|(t, r)| t == who && r.executed)
 }
 
@@ -129,7 +126,7 @@ fn diamond_with_sink(first: Json, second: Json, sink_dispatch: Option<&str>) -> 
 
 fn sink_runs_in_dispatch(first: Json, second: Json) -> usize {
     let kernel = TestKernel::server().build(diamond(first, second));
-    let outcomes = kernel.program_turn().dispatch("Play", None, "UP", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Play", None, "UP", Value::Null).unwrap();
     outcomes.iter().filter(|(t, r)| t == "Sink" && r.executed).count()
 }
 
@@ -274,6 +271,7 @@ fn exec_queue_11_a_parked_step_holds_its_entered_state_and_a_state_moved_meanwhi
 #[test]
 fn exec_event_payload_1_a_kernel_refuses_a_payload_that_breaks_the_declared_event() {
     use orbital_core_runtime::kernel::KernelError;
+    use orbital_core_runtime::resumable::DispatchError;
     let program = json!({
         "name": "Chat",
         "typeContractVersion": 1, "orbitals": [{
@@ -291,11 +289,11 @@ fn exec_event_payload_1_a_kernel_refuses_a_payload_that_breaks_the_declared_even
         }]
     });
     let send = |kernel: &orbital_core_runtime::kernel::RuntimeKernel, payload: Json| {
-        kernel.program_turn().dispatch("Composer", None, "SEND", from_json_value::<Value>(&payload).unwrap())
+        crate::support::door::run(&kernel.program_turn(), "Composer", None, "SEND", from_json_value::<Value>(&payload).unwrap())
     };
     let server = TestKernel::server().build(program.clone());
-    let refused = |r: &Result<_, KernelError>, needle: &str| {
-        matches!(r, Err(KernelError::PayloadInvalid(m)) if m.starts_with("Payload validation failed for event 'SEND': ") && m.contains(needle))
+    let refused = |r: &Result<_, DispatchError>, needle: &str| {
+        matches!(r, Err(DispatchError::Kernel(KernelError::PayloadInvalid(m))) if m.starts_with("Payload validation failed for event 'SEND': ") && m.contains(needle))
     };
     assert!(refused(&send(&server, json!({})), "value (missing, expected string)"), "server: a missing required field is refused");
     assert!(refused(&send(&server, json!({ "value": null })), "value (null, expected string)"), "server: a null required field is refused");

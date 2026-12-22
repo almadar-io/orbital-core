@@ -2,7 +2,7 @@
 //! the viewer holds and gates a persist create on the same membership. A non-member and the anonymous viewer read
 //! nothing and write nothing; a policy that names no `@held` is unchanged.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use crate::support::identity;
 use orbital_core_base::bus_event::ServerEffectCode;
 use orbital_core_base::effect_types::{Effect, EffectOutcome, EffectResult, RuntimeEnvironment};
@@ -82,7 +82,8 @@ fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
 }
 
 fn results(kernel: &RuntimeKernel, session: &str, event: &str, payload: serde_json::Value) -> Vec<EffectResult> {
-    kernel.host_turn(Some(session)).process_event("Chat", None, event, v(payload)).unwrap().effect_results
+    let outcomes = run(&kernel.host_turn(Some(session)), "Chat", None, event, v(payload)).unwrap();
+    outcomes.into_iter().find(|(t, _)| t == "Chat").expect("the step is reported").1.effect_results
 }
 
 fn fetched(kernel: &RuntimeKernel, session: &str, event: &str) -> Vec<String> {

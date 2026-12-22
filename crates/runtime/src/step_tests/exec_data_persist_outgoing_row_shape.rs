@@ -1,7 +1,9 @@
 //! A row is checked against its entity's declaration BEFORE it is written, with the checker a store's answer is read
 //! through (G-CROSS-925): a misfit row is refused, never stored for every later read of the entity to fail on.
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
+use orbital_core_runtime::kernel::Turn;
+use orbital_core_runtime::process_result::ProcessEventResult;
 use orbital_core_base::effect_types::{Effect, EffectOutcome, EffectResult, RuntimeEnvironment};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -10,7 +12,7 @@ use orbital_core_runtime::effects::response::EventRequest;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::resumable::{drive_blocking, BlockingHost, IoAnswer, IoReply, IoRequest};
+use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoReply, IoRequest};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -62,6 +64,11 @@ fn kernel(cache: &Arc<InMemoryEntityCache>) -> std::sync::Arc<RuntimeKernel> {
     kernel
 }
 
+fn step(turn: &Turn<'_>, trait_name: &str, event: &str, payload: Value) -> ProcessEventResult {
+    let outcomes = run(turn, trait_name, None, event, payload).unwrap();
+    outcomes.into_iter().find(|(t, _)| t == trait_name).expect("the step is reported").1
+}
+
 fn persist_of(results: &[EffectResult]) -> &EffectResult {
     results.iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported")
 }
@@ -79,7 +86,7 @@ fn a_create_whose_non_nullable_field_is_null_is_refused_before_the_store_is_aske
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
     let turn = kernel.host_turn(Some("s1"));
-    let result = turn.process_event("Composer", None, "SEND", data(misfit_row())).unwrap();
+    let result = step(&turn, "Composer", "SEND", data(misfit_row()));
     let persist = persist_of(&result.effect_results);
     assert!(matches!(persist.outcome, EffectOutcome::Failed), "{persist:?}");
     assert_eq!(persist.error.as_deref(), Some(MISFIT));
@@ -95,14 +102,13 @@ fn a_create_whose_non_nullable_field_is_null_is_refused_before_the_store_is_aske
 fn control_the_same_row_already_stored_fails_the_read_with_the_same_message() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
-    let progress = kernel.program_turn().start_dispatch("Composer", None, "LIST", Value::Null, None, None).unwrap();
-    let outcomes = drive_blocking(&kernel, progress, &|request| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(|_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(misfit_row()))])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    })
-    .unwrap();
+    }));
+    let outcomes = run(&kernel.program_turn(), "Composer", None, "LIST", Value::Null).unwrap();
     let fetch = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -117,7 +123,7 @@ fn an_update_that_would_leave_a_misfit_row_is_refused_and_the_stored_row_is_unch
     let kernel = kernel(&cache);
     cache.write("Message", "m1", &v(json!({ "id": "m1", "body": "hi", "senderName": "Ada", "nickname": "guest" }))).unwrap();
     let turn = kernel.host_turn(Some("s1"));
-    let result = turn.process_event("Composer", None, "EDIT", data(json!({ "id": "m1", "senderName": null }))).unwrap();
+    let result = step(&turn, "Composer", "EDIT", data(json!({ "id": "m1", "senderName": null })));
     let persist = persist_of(&result.effect_results);
     assert!(matches!(persist.outcome, EffectOutcome::Failed), "{persist:?}");
     assert_eq!(persist.error.as_deref(), Some(MISFIT));
@@ -130,11 +136,11 @@ fn control_a_valid_write_and_a_default_left_unset_are_accepted() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
     let turn = kernel.host_turn(Some("s1"));
-    let result = turn.process_event("Composer", None, "SEND", data(json!({ "id": "m1", "body": "hi", "senderName": "Ada" }))).unwrap();
+    let result = step(&turn, "Composer", "SEND", data(json!({ "id": "m1", "body": "hi", "senderName": "Ada" })));
     assert!(matches!(persist_of(&result.effect_results).outcome, EffectOutcome::Executed), "{:?}", result.effect_results);
     let stored = cache.find("Message", "m1").unwrap().expect("the row is written");
     assert_eq!(stored.get_path("nickname").as_deref(), Some(&Value::string("guest")), "the declared default fills the unset field");
-    let edited = turn.process_event("Composer", None, "EDIT", data(json!({ "id": "m1", "senderName": "Grace" }))).unwrap();
+    let edited = step(&turn, "Composer", "EDIT", data(json!({ "id": "m1", "senderName": "Grace" })));
     assert!(matches!(persist_of(&edited.effect_results).outcome, EffectOutcome::Executed), "{:?}", edited.effect_results);
     assert_eq!(cache.find("Message", "m1").unwrap().unwrap().get_path("senderName").as_deref(), Some(&Value::string("Grace")));
 }
@@ -144,7 +150,7 @@ fn control_a_field_left_out_of_a_create_is_not_a_misfit() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
     let turn = kernel.host_turn(Some("s1"));
-    let result = turn.process_event("Composer", None, "SEND", data(json!({ "id": "m1", "body": "hi" }))).unwrap();
+    let result = step(&turn, "Composer", "SEND", data(json!({ "id": "m1", "body": "hi" })));
     assert!(matches!(persist_of(&result.effect_results).outcome, EffectOutcome::Executed), "{:?}", result.effect_results);
 }
 
@@ -152,7 +158,7 @@ fn control_a_field_left_out_of_a_create_is_not_a_misfit() {
 fn a_program_session_write_is_checked_the_same() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
-    let ran = kernel.program_turn().dispatch("Writer", None, "WRITE", data(misfit_row())).unwrap();
+    let ran = run(&kernel.program_turn(), "Writer", None, "WRITE", data(misfit_row())).unwrap();
     let persist = ran
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -263,14 +269,13 @@ fn a_write_of_an_entity_with_no_checkable_shape_is_unchecked_counted_and_its_row
     let read = in_kernel.effect_results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(matches!(read.outcome, EffectOutcome::Executed), "a row the kernel's own source holds is read unchecked too: {read:?}");
     let stored = cache.find("Snapshot", "s1").unwrap().expect("the row is written");
-    let progress = kernel.program_turn().start_dispatch("Recorder", None, "LIST", Value::Null, None, None).unwrap();
-    let outcomes = drive_blocking(&kernel, progress, &|request| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![stored.clone()])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    })
-    .unwrap();
+    }));
+    let outcomes = run(&kernel.program_turn(), "Recorder", None, "LIST", Value::Null).unwrap();
     let fetch = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(fetch.error.as_deref().is_some_and(|e| e.contains("store row Snapshot cannot be checked")), "a store's answer is refused: {fetch:?}");
 }
@@ -280,7 +285,7 @@ fn control_a_write_of_an_entity_with_a_checkable_shape_is_not_counted() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
     let turn = kernel.host_turn(Some("s1"));
-    let result = turn.process_event("Composer", None, "SEND", data(json!({ "id": "m1", "body": "hi", "senderName": "Ada" }))).unwrap();
+    let result = step(&turn, "Composer", "SEND", data(json!({ "id": "m1", "body": "hi", "senderName": "Ada" })));
     assert!(matches!(persist_of(&result.effect_results).outcome, EffectOutcome::Executed), "{:?}", result.effect_results);
     assert_eq!(skipped(&kernel), 0.0);
 }
@@ -302,7 +307,7 @@ fn relation_kernel() -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
 #[test]
 fn a_to_one_relation_written_as_the_empty_text_is_refused() {
     let (cache, kernel) = relation_kernel();
-    let result = kernel.host_turn(Some("s1")).process_event("Composer", None, "SEND", data(json!({ "id": "m1", "body": "hi", "parentId": "" }))).unwrap();
+    let result = step(&kernel.host_turn(Some("s1")), "Composer", "SEND", data(json!({ "id": "m1", "body": "hi", "parentId": "" })));
     let persist = persist_of(&result.effect_results);
     assert!(matches!(persist.outcome, EffectOutcome::Failed), "{persist:?}");
     assert!(persist.error.as_deref().is_some_and(|e| e.contains("Message.parentId is an empty id")), "{persist:?}");
@@ -314,7 +319,7 @@ fn control_a_to_one_relation_written_as_an_id_or_null_is_accepted() {
     let (_, kernel) = relation_kernel();
     let turn = kernel.host_turn(Some("s1"));
     for (id, parent) in [("m1", json!("m0")), ("m2", json!(null))] {
-        let result = turn.process_event("Composer", None, "SEND", data(json!({ "id": id, "body": "hi", "parentId": parent }))).unwrap();
+        let result = step(&turn, "Composer", "SEND", data(json!({ "id": id, "body": "hi", "parentId": parent })));
         assert!(matches!(persist_of(&result.effect_results).outcome, EffectOutcome::Executed), "{:?}", result.effect_results);
     }
 }

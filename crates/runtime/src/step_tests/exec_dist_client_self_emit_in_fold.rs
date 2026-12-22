@@ -1,7 +1,5 @@
 // A `[client]` trait that hears a server trait's emit in a folded server answer and emits to itself runs that self-emit in
 // the same fold, so what it paints is never one answer behind (the launchpad's GuestStage: GUEST_PAINTS then GUEST_SHOWN).
-
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::from_json_value;

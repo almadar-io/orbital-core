@@ -1,6 +1,5 @@
 // Runtime Spec Clauses 3.3 + 5.5 on the Rust kernel. Twin of `almadar-runtime/test/dispatch-roots.test.ts`.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::effect_types::Effect;
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -99,7 +98,7 @@ fn normalize(v: Json) -> Json {
 
 /// Every payload emitted as `event`, in dispatch order, as JSON.
 fn payloads(k: &RuntimeKernel, event: &str) -> Vec<Json> {
-    k.program_turn().dispatch("Src", None, "GO", Value::Null)
+    crate::support::door::run(&k.program_turn(), "Src", None, "GO", Value::Null)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -158,15 +157,16 @@ fn prov_acks(delivery: Option<Json>, log: Option<Json>) -> Vec<Json> {
         delivery.map(|d| from_json_value(&d).unwrap());
     let log: Option<orbital_core_runtime::effects::DispatchLog> =
         log.map(|l| from_json_value(&l).unwrap());
-    kernel().program_turn()
-        .dispatch_continuing(
-            "Prov",
-            None,
-            "GOT",
-            from_json_value(&json!({ "n": 5 })).unwrap(),
-            delivery.as_ref(),
-            log.as_ref(),
-        )
+    let start = orbital_core_runtime::kernel::viewer_dispatch::event_start(
+        "Prov".to_string(),
+        None,
+        "GOT".to_string(),
+        from_json_value(&json!({ "n": 5 })).unwrap(),
+        delivery,
+        log,
+        None,
+    );
+    crate::support::door::run_start(&kernel().program_turn(), None, start)
         .unwrap()
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())

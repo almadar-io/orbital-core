@@ -1,6 +1,6 @@
 // An unset `@config` knob in a render prop is an absent prop, not `null` (twin of the JS evaluator; ui `Chat.realtime-chat` lost its Send button to `placeholder: null`).
 
-use orbital_core_runtime::kernel::TurnSteps;
+use crate::support::door::run;
 use orbital_core_base::json_value::from_json_value;
 use serde_json::{json, Value as Json};
 use std::sync::Arc;
@@ -39,7 +39,7 @@ fn response(config: Json, slot: &str, props: Json) -> EventResponse {
         Default::default(),
     );
     k.register_schema(schema).unwrap();
-    let outcomes = k.program_turn().dispatch("T", None, "INIT", Value::Null).unwrap();
+    let outcomes = run(&k.program_turn(), "T", None, "INIT", Value::Null).unwrap();
     EventResponse::from_process_results(&outcomes, "T", "INIT")
 }
 

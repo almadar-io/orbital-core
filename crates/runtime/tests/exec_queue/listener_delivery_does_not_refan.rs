@@ -3,7 +3,6 @@
 //! A listener whose `triggers` is the very event it listens to used to re-deliver to itself until
 //! the 2000-step cap (JS twin: `almadar-runtime/test/stateful-create-keeps-state-address.test.ts`).
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment};
@@ -61,9 +60,7 @@ fn answered(trigger_is_listened_name: bool) -> (Option<f64>, bool) {
     kernel
         .register_schema(schema(trigger_is_listened_name))
         .unwrap();
-    let outcomes = kernel
-        .program_turn()
-        .dispatch("Searcher", None, "SEARCH", orbital_core_base::value::Value::Null)
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Searcher", None, "SEARCH", orbital_core_base::value::Value::Null)
         .unwrap();
     let truncated = outcomes.iter().any(|(_, r)| !r.cascade_dropped.is_empty());
     let searcher = outcomes

@@ -1,10 +1,10 @@
 //! EXEC-DIST-15: `program/self { mounted: true }` answers the session's mounted orbital as a tree.
 
-use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::kernel::viewer_dispatch::{PostTo, RouteMount};
 
 fn render(children: serde_json::Value) -> serde_json::Value {
     serde_json::json!(["render-ui", "main", { "type": "stack", "children": children }])
@@ -81,7 +81,7 @@ fn seed(t: &str) -> MountSeed {
 }
 
 fn ask(kernel: &RuntimeKernel) -> Result<Value, String> {
-    let outcomes = kernel.program_turn().dispatch("Probe", None, "ASK", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Probe", None, "ASK", Value::Null).unwrap();
     let result = outcomes
         .iter()
         .flat_map(|(_, r)| r.effect_results.iter())
@@ -119,9 +119,10 @@ fn rows(tree: &Value) -> Vec<Row> {
         .collect()
 }
 
-fn mounted(kernel: &RuntimeKernel, route: &str) -> Value {
-    kernel
-        .program_turn().dispatch_route_mount(Some(route), &[seed("Frame")], None, Value::Null)
+fn mounted(kernel: &std::sync::Arc<RuntimeKernel>, route: &str) -> Value {
+    let mount = RouteMount { route: Some(route.to_string()), crumb: None, seeds: vec![seed("Frame")], entity_id: None, payload: Value::Null, locale: None };
+    RuntimeKernel::post_route_mount(kernel, &kernel.program_turn(), mount, None, None, PostTo::Viewer)
+        .wait()
         .unwrap();
     ask(kernel).expect("a mounted tree")
 }
@@ -214,7 +215,7 @@ fn a_client_kernel_answers_from_its_own_session_page_and_asks_no_server() {
     let kernel = t.build(program());
     let tree = mounted(&kernel, "/");
     assert_eq!(rows(&tree).len(), 8);
-    let outcomes = kernel.program_turn().dispatch("Probe", None, "ASK", Value::Null).unwrap();
+    let outcomes = crate::support::door::run(&kernel.program_turn(), "Probe", None, "ASK", Value::Null).unwrap();
     let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(
         &outcomes, "Probe", "ASK",
     );
