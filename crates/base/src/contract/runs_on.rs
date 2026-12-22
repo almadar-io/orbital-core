@@ -617,6 +617,7 @@ pub fn client_program(mut program: Value) -> Value {
     let mut server_listens = Vec::new();
     let mut server_inputs = Vec::new();
     let server_origin = root.get("orbitals").and_then(declared_server_origin);
+    let mut left_out: Vec<(Value, Option<Value>)> = Vec::new();
     if let Some(orbitals) = root.get_mut("orbitals").and_then(Value::as_boxed_list_mut) {
         let listed = listed_page_traits(orbitals);
         for orbital in orbitals.iter().filter(|orbital| serves_only_protocol_pages(orbital)) {
@@ -649,6 +650,15 @@ pub fn client_program(mut program: Value) -> Value {
                         }))
             })
             .collect();
+        let mut kept_before: Option<Value> = None;
+        for (orbital, keeps) in orbitals.iter().zip(&keeps_entity) {
+            let name = orbital.get("name").cloned().unwrap_or(Value::Null);
+            if !serves_only_protocol_pages(orbital) || *keeps {
+                kept_before = Some(name);
+            } else {
+                left_out.push((name, kept_before.clone()));
+            }
+        }
         let mut at = 0;
         orbitals.retain(|orbital| {
             at += 1;
@@ -697,6 +707,7 @@ pub fn client_program(mut program: Value) -> Value {
             }
         }
     }
+    lazy_pages_follow_kept_orbitals(root, &left_out);
     let mut metadata = client_program_metadata(root.get("orbitals").unwrap_or(&Value::Null));
     if !server_listens.is_empty() {
         metadata.insert("serverListens".into(), Value::array(server_listens));
@@ -712,6 +723,22 @@ pub fn client_program(mut program: Value) -> Value {
         root.insert("_metadata".into(), Value::object(metadata));
     }
     program
+}
+
+/// A lazy page placed after an orbital in `left_out` follows the nearest earlier orbital the program keeps, or is first.
+fn lazy_pages_follow_kept_orbitals(root: &mut ValueMap, left_out: &[(Value, Option<Value>)]) {
+    let kept_for = |page: &Value| left_out.iter().find(|(name, _)| page.get("after") == Some(name)).map(|(_, kept)| kept);
+    if !root.get("lazyPages").and_then(Value::as_boxed_list).is_some_and(|pages| pages.iter().any(|page| kept_for(page).is_some())) {
+        return;
+    }
+    for page in root.get_mut("lazyPages").and_then(Value::as_boxed_list_mut).into_iter().flatten() {
+        let Some(kept) = kept_for(page) else { continue };
+        let Some(fields) = page.as_object_mut() else { continue };
+        match kept {
+            Some(name) => fields.insert("after".into(), name.clone()),
+            None => fields.shift_remove("after"),
+        };
+    }
 }
 
 /// The address a browser reaches the program's server at (EXEC-ENDPOINT-5): the `origin` its `page http { …, origin }`
@@ -1088,6 +1115,33 @@ mod tests {
         assert!(orbitals[1].get("pages").is_none());
         assert_eq!(orbitals[1].get("traits").and_then(Value::as_boxed_list).map(<[Value]>::len), Some(0), "the schema requires traits, so the kept orbital carries none rather than no key");
         let _: crate::schema::Orbital = from_json_value(&serde_json::to_value(&orbitals[1]).expect("json")).expect("the kept orbital reads back as a schema orbital");
+    }
+
+    #[test]
+    fn a_lazy_page_after_an_orbital_the_client_program_leaves_out_follows_the_nearest_earlier_kept_one() {
+        use serde_json::json;
+        let served = |name: &str| json!({ "name": name, "pages": [{ "name": "Boot", "protocol": "boot" }], "traits": [{ "name": format!("{name}Runner") }] });
+        let program = json!({ "name": "App", "orbitals": [
+            served("First"),
+            { "name": "Ui", "pages": [{ "name": "Home", "path": "/" }], "traits": [{ "name": "Page" }] },
+            served("Numbering"),
+            served("Export")
+        ], "lazyPages": [
+            { "orbital": "Early", "after": "First" },
+            { "orbital": "Kept", "after": "Ui" },
+            { "orbital": "Departments", "after": "Numbering" },
+            { "orbital": "Projects", "after": "Export" },
+            { "orbital": "Leading" }
+        ] });
+        let client = client_program(v(program));
+        let after: Vec<Option<&str>> = client
+            .get("lazyPages")
+            .and_then(Value::as_boxed_list)
+            .expect("lazy pages")
+            .iter()
+            .map(|page| page.get("after").and_then(Value::as_str))
+            .collect();
+        assert_eq!(after, [None, Some("Ui"), Some("Ui"), Some("Ui"), None]);
     }
 
     #[test]

@@ -712,6 +712,19 @@ pub fn take_refusals() -> Vec<((&'static str, ShareRefusal), usize)> {
     std::mem::take(&mut *counts).into_iter().collect()
 }
 
+static MATERIALIZED: std::sync::Mutex<BTreeMap<(&'static str, u32), usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Counts a bound use a pass turned into an inline copy, by the pass's call site.
+pub fn record_materialized(caller: &'static std::panic::Location<'static>) {
+    let mut counts = MATERIALIZED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *counts.entry((caller.file(), caller.line())).or_default() += 1;
+}
+
+pub fn take_materialized() -> Vec<((&'static str, u32), usize)> {
+    let mut counts = MATERIALIZED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::mem::take(&mut *counts).into_iter().collect()
+}
+
 /// What `share_uses` did to a program's trait uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShareCount {
@@ -796,10 +809,12 @@ pub fn share_uses(schema: &mut OrbitalSchema) -> Result<ShareCount, InstantiateE
 
 /// Run `edit` on one use's linked trait. An inline trait is edited in place; a bound use stays bound unless `edit`
 /// changed what its binding makes, and then it becomes that changed trait, inline (materialize on change).
+#[track_caller]
 pub fn edit_linked(
     reference: &mut TraitReference,
     edit: impl FnOnce(&mut Arc<TraitDefinition>),
 ) -> Result<(), InstantiateError> {
+    let caller = std::panic::Location::caller();
     match reference {
         TraitReference::Inline(td) => edit(td),
         TraitReference::Bound { body, binding } => {
@@ -807,6 +822,7 @@ pub fn edit_linked(
             let mut edited = Arc::clone(&linked);
             edit(&mut edited);
             if !Arc::ptr_eq(&edited, &linked) {
+                record_materialized(caller);
                 *reference = TraitReference::Inline(edited);
             }
         }
