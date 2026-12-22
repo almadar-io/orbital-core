@@ -586,7 +586,7 @@ pub fn check_catalogs(
 
 /// Every catalog key `schema` names as written: each literal `i18n/t` key and each `MessageKey` knob literal. A key
 /// read through a binding was written as one of these where it was declared.
-pub fn used_message_keys(schema: &crate::schema::OrbitalSchema) -> std::collections::BTreeSet<String> {
+pub fn used_message_keys(schema: &crate::schema::OrbitalSchema) -> Result<std::collections::BTreeSet<String>, crate::serde_walk::WalkError> {
     let mut keys: std::collections::BTreeSet<String> = config_message_keys(schema).into_iter().collect();
     {
         use crate::serde_walk::{walk, Step};
@@ -622,9 +622,9 @@ pub fn used_message_keys(schema: &crate::schema::OrbitalSchema) -> std::collecti
                     }
                 }
             }
-        });
+        })?;
     }
-    keys
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -869,7 +869,7 @@ mod catalog_tests {
         own.state_machine = from_json_value(&json!({ "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [
             { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "typography",
               "content": ["i18n/t", "panel:hero.title"], "hint": ["i18n/t", "@config.label"] }]] }] })).expect("machine");
-        let keys: Vec<String> = used_message_keys(&schema).into_iter().collect();
+        let keys: Vec<String> = used_message_keys(&schema).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["panel:begin", "panel:hero.title", "panel:season.spring", "panel:spring", "panel:summer", "panel:title"]);
     }
 
@@ -878,7 +878,7 @@ mod catalog_tests {
         let schema: crate::schema::OrbitalSchema = from_json_value(&json!({ "name": "bare", "orbitals": [{ "name": "Bare",
             "entity": { "name": "BareView", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] }] }))
             .expect("schema");
-        assert!(used_message_keys(&schema).is_empty());
+        assert!(used_message_keys(&schema).unwrap().is_empty());
     }
 
     #[test]

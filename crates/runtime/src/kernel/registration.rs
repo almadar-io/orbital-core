@@ -1131,7 +1131,7 @@ fn register_fold_definitions(
         } = orbital;
         macro_rules! fold_in {
             ($part:expr) => {
-                orbital_core_base::serde_walk::calls($part, "tree/fold", 5, &mut collect)
+                orbital_core_base::serde_walk::calls($part, "tree/fold", 5, &mut collect)?
             };
         }
         fold_in!(uses);
@@ -1157,7 +1157,9 @@ fn register_fold_definitions(
             }
         }
     }
-    });
+    Ok::<(), orbital_core_base::serde_walk::WalkError>(())
+    })
+    .map_err(|e| KernelError::Internal(e.to_string()))?;
     for text in found {
         if table.contains_key(&text) {
             continue;

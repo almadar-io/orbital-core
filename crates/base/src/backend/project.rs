@@ -357,7 +357,8 @@ mod tests {
     }
 
     fn shell(generated_dir: &'static str) -> crate::shell::BaseShell {
-        crate::shell::BaseShell::new("t", "t", &[], PathBuf::from("/nonexistent-template"), generated_dir, "", "", "")
+        let commands = crate::shell::ShellCommands { build: "", dev: "", test: "" };
+        crate::shell::BaseShell::new("t", "t", &[], PathBuf::from("/nonexistent-template"), generated_dir, commands)
     }
 
     #[test]

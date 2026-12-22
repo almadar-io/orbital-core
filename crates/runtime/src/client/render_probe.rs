@@ -254,7 +254,7 @@ where
                         .and_then(|e| e.payload_schema.clone())
                 })
         };
-        let rows_for = |entity: &str| app.entities.get(entity).map(Vec::as_slice);
+        let rows_for = |entity: &str| app.entities.get(entity).and_then(|rows| rows.first()).map(|row| std::slice::from_ref(&**row));
         let mut payload = crate::projected_payload(
             payload_of(&path.source_trait, &path.source_event)
                 .as_deref()
@@ -293,13 +293,13 @@ where
             continue;
         }
         slots_rendered += 1;
-        let entities_cache = app.entities.clone();
+        let entities_cache = &app.entities;
         let contents = app.ui_slots.get(&path.slot).cloned().unwrap_or_default();
         for slot in &contents {
             // `path.modal_trait` was already filtered against `scope` above, so this
             // slot is owned by a selected trait — always in scope.
             let nodes =
-                facts.slot_nodes(&cx, slot, &entities_cache, true, &mut game_canvas_failures);
+                facts.slot_nodes(&cx, slot, entities_cache, true, &mut game_canvas_failures);
             judge_nodes(&nodes, &mut overlay_offenders, &mut found);
         }
     }
@@ -396,7 +396,7 @@ impl ProgramFacts {
         &self,
         cx: &FactCx<'_>,
         slot: &crate::client::helpers::SlotContent,
-        entities_cache: &HashMap<String, Vec<Value>>,
+        entities_cache: &HashMap<String, Vec<Arc<Value>>>,
         in_scope: bool,
         game_canvas_failures: &mut Vec<String>,
     ) -> Vec<RenderedNode> {
@@ -405,42 +405,44 @@ impl ProgramFacts {
             linked: &self.linked_entity,
             owner: owner_entity(&slot.props, &self.linked_entity),
         };
-        let mut nodes = Vec::new();
-        node_facts(
-            &slot.props,
-            cx,
-            entities_cache,
-            &mut HashSet::new(),
-            access,
-            in_scope,
-            &mut nodes,
-            game_canvas_failures,
-        );
-        nodes
+        let mut walk = Walk { visited_traits: HashSet::new(), nodes: Vec::new(), game_canvas_failures };
+        node_facts(&slot.props, cx, entities_cache, access, in_scope, &mut walk);
+        walk.nodes
     }
+}
+
+/// What the played step is seeded with before its event.
+#[derive(Default)]
+pub struct StepSeed<'a> {
+    pub entity: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    pub identity: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    pub rows: &'a [(String, Vec<Value>)],
+    pub locale: Option<&'a str>,
+}
+
+/// One request to play: `event` with `payload` on `trait_name`, held in `from`.
+pub struct PlayedRequest<'a> {
+    pub trait_name: &'a str,
+    pub from: &'a str,
+    pub event: &'a str,
+    pub payload: Value,
+    pub seed: StepSeed<'a>,
 }
 
 /// The render facts of one played request: the client circuit after INIT of the trait's orbital, the trait then held in
 /// `from` with `entity` written over its row (as the step seeds it), then `event` driven from `trait_name` unless it is INIT with no entity to seed, reporting each non-`system` slot that trait filled. The
 /// request's `from` state is not restored: a slot its event does not reach after INIT is simply not reported.
-#[allow(clippy::too_many_arguments)]
 pub fn played_render_facts<F>(
     schema: &OrbitalSchema,
-    trait_name: &str,
-    from: &str,
-    entity: Option<&serde_json::Map<String, serde_json::Value>>,
-    identity: Option<&serde_json::Map<String, serde_json::Value>>,
-    event: &str,
-    payload: Value,
+    request: PlayedRequest<'_>,
     target: &dyn RenderTarget,
     with_props: bool,
-    rows: &[(String, Vec<Value>)],
-    locale: Option<&str>,
     make_bridge: F,
 ) -> Result<Vec<RenderedSlot>, String>
 where
     F: Fn(&OrbitalSchema, usize) -> Result<Arc<dyn ServerBridge>, String>,
 {
+    let PlayedRequest { trait_name, from, event, payload, seed: StepSeed { entity, identity, rows, locale } } = request;
     let idx = schema
         .orbitals
         .iter()
@@ -585,36 +587,40 @@ struct FactCx<'a> {
     overlay_only: &'a HashSet<String>,
 }
 
+/// What one walk accumulates.
+struct Walk<'a> {
+    visited_traits: HashSet<String>,
+    nodes: Vec<RenderedNode>,
+    game_canvas_failures: &'a mut Vec<String>,
+}
+
 /// The facts of a rendered tree, in pre-order: each node's pattern and renderer coverage, its entity binding and
 /// its `@trait.X` references, with each embedded trait's content walked once where it is embedded. A node is
 /// reported only while `in_scope`, which is STICKY: once true (the owning trait is selected, or an ancestor embed
 /// matched), every descendant stays true. Game canvases are painted by the target as they are met.
-#[allow(clippy::too_many_arguments)]
 fn node_facts(
     content: &Value,
     cx: &FactCx<'_>,
-    entities_cache: &HashMap<String, Vec<Value>>,
-    visited_traits: &mut HashSet<String>,
+    entities_cache: &HashMap<String, Vec<Arc<Value>>>,
     access: AccessScope<'_>,
     in_scope: bool,
-    nodes: &mut Vec<RenderedNode>,
-    game_canvas_failures: &mut Vec<String>,
+    walk: &mut Walk<'_>,
 ) {
     let Some(obj) = content.as_object() else {
         return;
     };
     let pattern = obj.get("type").and_then(|v| v.as_str());
     let at = in_scope.then(|| {
-        nodes.push(node_fact(
+        walk.nodes.push(node_fact(
             pattern,
             obj,
             content,
             cx.target,
             entities_cache,
             access,
-            game_canvas_failures,
+            walk.game_canvas_failures,
         ));
-        nodes.len() - 1
+        walk.nodes.len() - 1
     });
     // A draw-host paints its authored `children` itself (routed to its `drawables` prop), so a neutral
     // drawable child is not independently rendered and is not walked; a non-drawable child is
@@ -639,39 +645,21 @@ fn node_facts(
             };
             let resolved = cx.trait_content.get(&name);
             if let Some(i) = at {
-                nodes[i].trait_refs.push(TraitRef {
+                walk.nodes[i].trait_refs.push(TraitRef {
                     name: name.clone(),
                     resolved: resolved.is_some() || cx.trait_empty.contains(&name),
                     overlay_only: cx.overlay_only.contains(&name),
                 });
             }
             if let Some(resolved) = resolved {
-                if visited_traits.insert(name.clone()) {
+                if walk.visited_traits.insert(name.clone()) {
                     let child_in_scope =
                         in_scope || cx.trait_scope.is_none_or(|s| s.contains(name.as_str()));
-                    node_facts(
-                        resolved,
-                        cx,
-                        entities_cache,
-                        visited_traits,
-                        access.descend(resolved),
-                        child_in_scope,
-                        nodes,
-                        game_canvas_failures,
-                    );
+                    node_facts(resolved, cx, entities_cache, access.descend(resolved), child_in_scope, walk);
                 }
             }
         } else {
-            node_facts(
-                child,
-                cx,
-                entities_cache,
-                visited_traits,
-                access,
-                in_scope,
-                nodes,
-                game_canvas_failures,
-            );
+            node_facts(child, cx, entities_cache, access, in_scope, walk);
         }
     }
 }
@@ -683,7 +671,7 @@ fn node_fact(
     obj: &ValueMap,
     content: &Value,
     target: &dyn RenderTarget,
-    entities_cache: &HashMap<String, Vec<Value>>,
+    entities_cache: &HashMap<String, Vec<Arc<Value>>>,
     access: AccessScope<'_>,
     game_canvas_failures: &mut Vec<String>,
 ) -> RenderedNode {
@@ -943,9 +931,9 @@ mod tests {
         let linked: HashMap<String, String> = [("NotesView".to_string(), "Note".to_string())]
             .into_iter()
             .collect();
-        let cache: HashMap<String, Vec<Value>> = entities
+        let cache: HashMap<String, Vec<Arc<Value>>> = entities
             .iter()
-            .map(|(e, n)| (e.to_string(), vec![Value::Null; *n]))
+            .map(|(e, n)| (e.to_string(), vec![Arc::new(Value::Null); *n]))
             .collect();
         let target = Target {
             supported: &[
@@ -969,19 +957,10 @@ mod tests {
             linked: &linked,
             owner: Some("Note"),
         };
-        let mut nodes = Vec::new();
         let mut canvas = Vec::new();
-        node_facts(
-            &content,
-            &cx,
-            &cache,
-            &mut HashSet::new(),
-            access,
-            true,
-            &mut nodes,
-            &mut canvas,
-        );
-        nodes
+        let mut walk = Walk { visited_traits: HashSet::new(), nodes: Vec::new(), game_canvas_failures: &mut canvas };
+        node_facts(&content, &cx, &cache, access, true, &mut walk);
+        walk.nodes
     }
 
     #[test]
@@ -1134,20 +1113,7 @@ mod tests {
             stubs: &[],
         };
         let note: Value = from_json_value(&(serde_json::json!({ "id": "n1", "title": "Note 1" }))).unwrap();
-        let slots = played_render_facts(
-            &schema,
-            "NotesView",
-            "idle",
-            None,
-            None,
-            "INIT",
-            Value::Null,
-            &target,
-            false,
-            &[("Note".to_string(), vec![note])],
-            None,
-            |s, _| probe_kernel(s),
-        )
+        let slots = played_render_facts(&schema, PlayedRequest { trait_name: "NotesView", from: "idle", event: "INIT", payload: Value::Null, seed: StepSeed { rows: &[("Note".to_string(), vec![note])], ..Default::default() } }, &target, false, |s, _| probe_kernel(s))
         .unwrap();
         assert_eq!(slots.len(), 1, "{slots:?}");
         assert_eq!(
@@ -1172,20 +1138,7 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.pattern == "radar" && !n.supported));
-        let other = played_render_facts(
-            &schema,
-            "Elsewhere",
-            "idle",
-            None,
-            None,
-            "INIT",
-            Value::Null,
-            &target,
-            false,
-            &[],
-            None,
-            |s, _| probe_kernel(s),
-        );
+        let other = played_render_facts(&schema, PlayedRequest { trait_name: "Elsewhere", from: "idle", event: "INIT", payload: Value::Null, seed: StepSeed::default() }, &target, false, |s, _| probe_kernel(s));
         assert!(
             other.unwrap_err().contains("no trait \"Elsewhere\""),
             "control: an unknown trait is refused"
@@ -1222,7 +1175,7 @@ mod tests {
     fn shown(from: &str, entity: Option<serde_json::Value>) -> Vec<RenderedSlot> {
         let target = Target { supported: &["stack"], stubs: &[] };
         let seed = entity.map(|e| e.as_object().cloned().unwrap());
-        played_render_facts(&show_program(), "NotesView", from, seed.as_ref(), None, "SHOW", Value::Null, &target, true, &[], None, |s, _| probe_kernel(s)).unwrap()
+        played_render_facts(&show_program(), PlayedRequest { trait_name: "NotesView", from, event: "SHOW", payload: Value::Null, seed: StepSeed { entity: seed.as_ref(), ..Default::default() } }, &target, true, |s, _| probe_kernel(s)).unwrap()
     }
 
     #[test]
@@ -1234,7 +1187,7 @@ mod tests {
         let target = Target { supported: &["stack"], stubs: &[] };
         let who = serde_json::json!({ "id": "u1", "role": "team_member" });
         let who = who.as_object().unwrap();
-        let play = |identity| played_render_facts(&schema, "NotesView", "armed", None, identity, "SHOW", Value::Null, &target, true, &[], None, |s, _| probe_kernel(s)).unwrap();
+        let play = |identity| played_render_facts(&schema, PlayedRequest { trait_name: "NotesView", from: "armed", event: "SHOW", payload: Value::Null, seed: StepSeed { identity, ..Default::default() } }, &target, true, |s, _| probe_kernel(s)).unwrap();
         let held = play(Some(who));
         assert_eq!(held[0].props.as_ref().unwrap()["title"], "team_member", "{held:?}");
         let anonymous = play(None);
@@ -1295,11 +1248,11 @@ mod tests {
     fn render_props_hold_the_text_the_programs_catalog_gives_in_its_first_declared_locale() {
         let target = Target { supported: &["stack"], stubs: &[] };
         let title = |with_catalog: bool| {
-            let slots = played_render_facts(&translated_program(with_catalog), "NotesView", "idle", None, None, "INIT", Value::Null, &target, true, &[], None, |s, _| probe_kernel(s)).unwrap();
+            let slots = played_render_facts(&translated_program(with_catalog), PlayedRequest { trait_name: "NotesView", from: "idle", event: "INIT", payload: Value::Null, seed: StepSeed::default() }, &target, true, |s, _| probe_kernel(s)).unwrap();
             slots[0].props.as_ref().unwrap()["title"].clone()
         };
         assert_eq!(title(true), serde_json::json!("Pozdravljeni"));
-        let named = played_render_facts(&translated_program(true), "NotesView", "idle", None, None, "INIT", Value::Null, &target, true, &[], Some("sl"), |s, _| probe_kernel(s)).unwrap();
+        let named = played_render_facts(&translated_program(true), PlayedRequest { trait_name: "NotesView", from: "idle", event: "INIT", payload: Value::Null, seed: StepSeed { locale: Some("sl"), ..Default::default() } }, &target, true, |s, _| probe_kernel(s)).unwrap();
         assert_eq!(named[0].props.as_ref().unwrap()["title"], serde_json::json!("Pozdravljeni"), "the named locale paints");
         assert_eq!(title(false), serde_json::Value::Null, "control: a key no catalog holds is null");
 
@@ -1308,7 +1261,7 @@ mod tests {
         embedded.messages = translated_program(true).messages;
         let schema = serde_json::to_string(&embedded).unwrap().replace(r#""initialData":"@entity""#, r#""title":["i18n/t","t:greeting"]"#);
         let embedded: OrbitalSchema = from_json_value(&serde_json::from_str::<serde_json::Value>(&schema).unwrap()).unwrap();
-        let slots = played_render_facts(&embedded, "NotesView", "idle", None, None, "SHOW", Value::Null, &target, true, &[], None, |s, _| probe_kernel(s)).unwrap();
+        let slots = played_render_facts(&embedded, PlayedRequest { trait_name: "NotesView", from: "idle", event: "SHOW", payload: Value::Null, seed: StepSeed::default() }, &target, true, |s, _| probe_kernel(s)).unwrap();
         assert_eq!(slots[0].props.as_ref().unwrap()["title"], serde_json::json!("Pozdravljeni"), "an embedded trait's text too: {slots:?}");
     }
 
@@ -1352,11 +1305,11 @@ mod tests {
     fn an_embedded_traits_main_render_is_reported_as_its_own_main_slot() {
         let target = Target { supported: &["stack"], stubs: &[] };
         let seed = serde_json::json!({ "title": "seeded" }).as_object().cloned().unwrap();
-        let slots = played_render_facts(&embedded_program(true), "NotesView", "idle", Some(&seed), None, "SHOW", Value::Null, &target, true, &[], None, |s, _| probe_kernel(s)).unwrap();
+        let slots = played_render_facts(&embedded_program(true), PlayedRequest { trait_name: "NotesView", from: "idle", event: "SHOW", payload: Value::Null, seed: StepSeed { entity: Some(&seed), ..Default::default() } }, &target, true, |s, _| probe_kernel(s)).unwrap();
         assert_eq!(slots.iter().map(|s| (s.slot.as_str(), s.source_trait.as_str())).collect::<Vec<_>>(), [("main", "NotesView")], "{slots:?}");
         assert_eq!(slots[0].props.as_ref().unwrap()["initialData"]["title"], "seeded");
 
-        let plain = played_render_facts(&embedded_program(false), "NotesView", "idle", Some(&seed), None, "SHOW", Value::Null, &target, true, &[], None, |s, _| probe_kernel(s)).unwrap();
+        let plain = played_render_facts(&embedded_program(false), PlayedRequest { trait_name: "NotesView", from: "idle", event: "SHOW", payload: Value::Null, seed: StepSeed { entity: Some(&seed), ..Default::default() } }, &target, true, |s, _| probe_kernel(s)).unwrap();
         assert_eq!(plain.len(), 1, "control: a trait that is not embedded writes main itself: {plain:?}");
         assert_eq!(plain[0].props.as_ref().unwrap()["initialData"]["title"], "seeded");
     }
@@ -1385,7 +1338,7 @@ mod tests {
 
     fn facts(schema: &OrbitalSchema, with_props: bool) -> Vec<RenderedSlot> {
         let target = Target { supported: &["stack"], stubs: &[] };
-        played_render_facts(schema, "NotesView", "idle", None, None, "INIT", Value::Null, &target, with_props, &[], None, |s, _| probe_kernel(s)).unwrap()
+        played_render_facts(schema, PlayedRequest { trait_name: "NotesView", from: "idle", event: "INIT", payload: Value::Null, seed: StepSeed::default() }, &target, with_props, |s, _| probe_kernel(s)).unwrap()
     }
 
     #[test]

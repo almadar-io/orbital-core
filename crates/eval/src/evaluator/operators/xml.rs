@@ -343,10 +343,10 @@ fn bake_expression(expr: &SExpression, types: &ShapeTypes) -> Option<SExpression
 }
 
 /// Whether the orbital calls `xml/parse` anywhere, read as a stream of steps with each shared expression met once.
-fn calls_xml_parse(orbital: &orbital_core_base::schema::Orbital) -> bool {
+fn calls_xml_parse(orbital: &orbital_core_base::schema::Orbital) -> Result<bool, orbital_core_base::serde_walk::WalkError> {
     let mut found = false;
-    orbital_core_base::serde_walk::once_calls(orbital, "xml/parse", 1, &mut |_| found = true);
-    found
+    orbital_core_base::serde_walk::once_calls(orbital, "xml/parse", 1, &mut |_| found = true)?;
+    Ok(found)
 }
 
 /// Rewrite every `(xml/parse s Shape)` whose `Shape` is one of its orbital's declared struct aliases and declares
@@ -357,7 +357,7 @@ pub fn bake_list_shapes(schema: &mut OrbitalSchema) -> Result<(), serde_json::Er
         let Some(types) = orbital.types.clone().filter(|t| !t.is_empty()) else {
             continue;
         };
-        if !calls_xml_parse(orbital) {
+        if !calls_xml_parse(orbital).map_err(<serde_json::Error as serde::ser::Error>::custom)? {
             continue;
         }
         rewrite_orbital_expressions(orbital, |e| bake_expression(e, &types).is_some(), &mut |e| {
@@ -685,9 +685,9 @@ mod tests {
     fn a_program_is_scanned_for_xml_parse_calls_without_writing_it_out() {
         let types = serde_json::json!({ "Feed": [{ "name": "id", "type": "string" }] });
         let calling = schema_with(serde_json::json!(["xml/parse", "@payload.body", "Feed"]), types.clone());
-        assert!(calls_xml_parse(&calling.orbitals[0]));
+        assert!(calls_xml_parse(&calling.orbitals[0]).unwrap());
         let quoting = schema_with(serde_json::json!(["set", "@entity.id", "xml/parse"]), types);
-        assert!(!calls_xml_parse(&quoting.orbitals[0]));
+        assert!(!calls_xml_parse(&quoting.orbitals[0]).unwrap());
     }
 
     #[test]

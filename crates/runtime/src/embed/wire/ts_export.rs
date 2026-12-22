@@ -148,6 +148,7 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<GuardOutcomeWire>();
     collect.visit::<EvalTracedWire>();
     collect.visit::<TraceEffectsWire>();
+    collect.visit::<crate::embed::eval_wire::row_actions::RowActionOutcomeWire>();
     collect.visit::<orbital_core_base::viewer::Viewer>();
     collect.visit::<orbital_core_base::os_grants::OsGrants>();
     collect.visit::<crate::program_machine::MachineRow>();
@@ -1094,6 +1095,7 @@ const GUARDED: &[&str] = &[
     "EvalOutcomeWire",
     "GuardOutcomeWire",
     "EvalTracedWire",
+    "RowActionOutcomeWire",
     "KvCheckWire",
     "KvEntryWire",
     "HostAskRouteWire",
@@ -1540,6 +1542,13 @@ fn every_wire_type_is_declared() {
     }
     assert!(ts.contains("export type Settled<T, E> = "));
     assert!(!ts.contains("bigint"));
+}
+
+#[test]
+fn a_row_action_outcome_has_a_generated_decoder_and_its_bindings_do_not() {
+    let ts = kernel_wire_ts();
+    assert!(ts.contains("export function decodeRowActionOutcomeWire(value: JsonValue): RowActionOutcomeWire {"));
+    assert!(!ts.contains("decodeRowActionBindings"), "control: what the host sends in is not decoded");
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Lowering navigate, render-ui, notify and log effects.
 
+use super::options::{NAVIGATE_OPTIONS_AT, NAVIGATE_PARAMS_AT};
 use super::*;
 
 impl NodeLowerer {
@@ -19,11 +20,11 @@ impl NodeLowerer {
         // (`generate_auto_init_effect`). Arg 3 is the options object;
         // `crumb` labels the nav-stack entry the client pushes for the
         // target page.
-        let params = match args.get(1) {
+        let params = match args.get(NAVIGATE_PARAMS_AT) {
             Some(SExpression::Null) | None => None,
             Some(p) => Some(self.resolve_sexpr(p)?),
         };
-        let (crumb, replace) = match args.get(2) {
+        let (crumb, replace) = match args.get(NAVIGATE_OPTIONS_AT) {
             Some(SExpression::Object(obj)) => (
                 obj.get("crumb").map(|c| self.resolve_sexpr(c)).transpose()?,
                 obj.get("replace").map(|r| self.resolve_sexpr(r)).transpose()?,

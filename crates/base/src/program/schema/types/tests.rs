@@ -1712,6 +1712,17 @@ mod sh3_refusals {
     }
 
     #[test]
+    fn a_tick_name_starting_with_a_dollar_is_refused() {
+        let message = refusal::<TickDefinition>(json!({ "name": "$armed:k", "interval": 1000, "effects": [["noop"]] }));
+        assert!(message.contains("$armed:k"), "the refusal names the tick: {message}");
+    }
+
+    #[test]
+    fn control_a_tick_name_holding_a_dollar_later_is_read() {
+        accepts::<TickDefinition>(json!({ "name": "pay$", "interval": 1000, "effects": [["noop"]] }));
+    }
+
+    #[test]
     fn an_empty_name_is_refused_on_each_named_type() {
         naming_empty::<StateDefinition>(json!({ "name": "" }));
         accepts::<StateDefinition>(json!({ "name": "idle" }));

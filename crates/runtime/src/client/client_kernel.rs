@@ -452,12 +452,12 @@ impl ClientKernel {
 
     /// The rows of `entity_type` this client's kernel holds; `None` for an entity a server holds, whose rows only reach
     /// the client in a response.
-    pub fn held_rows(&self, entity_type: &str) -> Option<Vec<Value>> {
+    pub fn held_rows(&self, entity_type: &str) -> Option<Vec<Arc<Value>>> {
         if self.server_hosted.contains(entity_type) {
             return None;
         }
         match crate::entity_source::EntitySource::list(self.embedded.entities().as_ref(), entity_type) {
-            Ok(rows) => Some(rows.into_iter().map(|row| (*row).clone()).collect()),
+            Ok(rows) => Some(rows),
             Err(error) => {
                 tracing::warn!(target: "almadar::client", entity = %entity_type, %error, "the client kernel's rows were not read");
                 None

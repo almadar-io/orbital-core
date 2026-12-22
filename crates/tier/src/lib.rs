@@ -131,7 +131,7 @@ impl WasmtimeRunner {
                             .into_func()?
                             .typed::<i32, i32>(&caller)
                             .ok()?;
-                        let value = call_value(memory.data(&caller), call, args as u32, meter.as_ref())?;
+                        let value = call_value(memory.data(&caller), call, args as u32, meter.as_ref())?.ok()?;
                         let (origin, bytes) = answer_bytes(&value, call, &mut |size| {
                             alloc.call(&mut caller, size as i32).ok().map(|at| at as u32)
                         })?;

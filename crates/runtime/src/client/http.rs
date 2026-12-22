@@ -183,12 +183,12 @@ fn refused(sent: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, 
     match sent {
         Ok(response) => Ok(response),
         Err(ureq::Error::Status(status, response)) => {
-            let body = response.into_string().unwrap_or_default();
+            let body = response.into_string().map_err(|e| BridgeError::Network(e.to_string()))?;
             if let crate::client::refusal::HostRefusal::SessionEnded { reason } = crate::client::refusal::refusal_of_answer(status, &body) {
                 return Err(BridgeError::SessionEnded(reason));
             }
             error!(status, body = %body, "Server refused the event");
-            Err(BridgeError::Refused { status, body: body.to_string() })
+            Err(BridgeError::Refused { status, body })
         }
         Err(other) => Err(BridgeError::Network(other.to_string())),
     }
@@ -329,7 +329,7 @@ impl SyncServerBridge {
         let response = refused(authorized(ureq::post(&url), &self.bearer).send_json(&request))?;
 
         if response.status() != 200 {
-            let body = response.into_string().unwrap_or_default();
+            let body = response.into_string().map_err(|e| BridgeError::Network(e.to_string()))?;
             error!(body = %body, "Server returned error");
             return Err(BridgeError::Server(body));
         }
@@ -358,7 +358,7 @@ impl SyncServerBridge {
             .send_json(&request)
             .map_err(|e| BridgeError::Network(e.to_string()))?;
         if response.status() != 200 {
-            let body = response.into_string().unwrap_or_default();
+            let body = response.into_string().map_err(|e| BridgeError::Network(e.to_string()))?;
             error!(body = %body, "Server refused to resolve a row set");
             return Err(BridgeError::Server(body));
         }
@@ -471,6 +471,11 @@ mod tests {
 
     /// A host that reads each whole request and answers it with `status` and `answer`.
     fn host_answering(status: &'static str, answer: &'static str) -> String {
+        host_declaring(status, answer, answer.len())
+    }
+
+    /// [`host_answering`] with a declared `content-length` that may exceed what it sends before closing.
+    fn host_declaring(status: &'static str, answer: &'static str, declared: usize) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -491,7 +496,7 @@ mod tests {
                 }
                 let mut body = vec![0u8; length];
                 let _ = reader.read_exact(&mut body);
-                let _ = write!(connection, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}", answer.len());
+                let _ = write!(connection, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {declared}\r\nconnection: close\r\n\r\n{answer}");
             }
         });
         url
@@ -538,6 +543,31 @@ mod tests {
         assert!(matches!(refusing.register(&program()), Err(BridgeError::Server(_))));
         let unknown = SyncServerBridge::new(answering_host(r#"{"success":true,"topology":"holds"}"#));
         assert!(matches!(unknown.register(&program()), Err(BridgeError::Parse(_))));
+    }
+
+    fn reference() -> orbital_core_base::row_set::RowSetRef {
+        orbital_core_base::json_value::from_json_value(&serde_json::json!({ "entityType": "Item", "ids": [], "total": 0, "query": {} })).unwrap()
+    }
+
+    #[test]
+    fn a_refusal_or_an_unexpected_status_whose_body_cannot_be_read_is_a_network_failure() {
+        for status in ["500 Internal Server Error", "201 Created"] {
+            let bridge = SyncServerBridge::new(host_declaring(status, "x", 100));
+            let sent = bridge.send_event("Shop", "SAVE", Value::Null);
+            assert!(matches!(sent, Err(BridgeError::Network(_))), "{status}: {sent:?}");
+        }
+        let bridge = SyncServerBridge::new(host_declaring("201 Created", "x", 100));
+        let resolved = bridge.resolve_rows(&reference());
+        assert!(matches!(resolved, Err(BridgeError::Network(_))), "{resolved:?}");
+    }
+
+    #[test]
+    fn control_a_readable_refusal_body_is_kept() {
+        let refusing = SyncServerBridge::new(host_answering("500 Internal Server Error", "boom"));
+        assert!(matches!(refusing.send_event("Shop", "SAVE", Value::Null), Err(BridgeError::Refused { status: 500, body }) if body == "boom"));
+        let odd = SyncServerBridge::new(host_answering("201 Created", "boom"));
+        assert!(matches!(odd.send_event("Shop", "SAVE", Value::Null), Err(BridgeError::Server(body)) if body == "boom"));
+        assert!(matches!(odd.resolve_rows(&reference()), Err(BridgeError::Server(body)) if body == "boom"));
     }
 
     #[test]

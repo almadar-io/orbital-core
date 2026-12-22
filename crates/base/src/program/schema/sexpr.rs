@@ -329,6 +329,7 @@ pub fn strip_literal_list_marker(arr: &[SExpression]) -> &[SExpression] {
 }
 
 /// A declared literal (a knob default, a seed) as the value it holds: lists lose their marker, nothing is evaluated.
+/// Not the IR lowering (`ExprLowerer::sexpr_to_value`), which keeps markers so `From<&OirValue>` inverts it.
 pub fn sexpr_to_value(sexpr: &SExpression) -> crate::value::Value {
     use crate::value::{Value, ValueMap};
     match sexpr {

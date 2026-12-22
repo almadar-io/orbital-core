@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use orbital_core_base::json_value::from_json_str;
 use orbital_core_base::sync::Mutex;
 
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -43,8 +44,10 @@ struct KeptFile {
 impl FileKept {
     pub fn at(path: impl Into<std::path::PathBuf>) -> Self {
         let kept = Self { path: path.into() };
-        if kept.read().identity.is_some() {
-            kept.write(|file| file.identity = None);
+        match kept.read_checked() {
+            Ok(file) if file.identity.is_some() => kept.commit(|file| file.identity = None),
+            Ok(_) => {}
+            Err(reason) => kept.report_unwritten(&reason),
         }
         kept
     }
@@ -52,26 +55,32 @@ impl FileKept {
     /// The kept file, or why it could not be read; a file never written is nothing kept.
     fn read_checked(&self) -> Result<KeptFile, String> {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|error| format!("{}: {error}", self.path.display())),
+            Ok(text) => from_json_str(&text).map_err(|error| format!("{}: {error}", self.path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(KeptFile::default()),
             Err(error) => Err(format!("{}: {error}", self.path.display())),
         }
     }
 
-    fn read(&self) -> KeptFile {
-        self.read_checked().unwrap_or_default()
+    /// Change the kept file; one that cannot be read is left as it is.
+    fn write(&self, change: impl FnOnce(&mut KeptFile)) -> Result<(), String> {
+        let mut file = self.read_checked()?;
+        change(&mut file);
+        let failed = |error: std::io::Error| format!("{}: {error}", self.path.display());
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(failed)?;
+        }
+        let text = serde_json::to_string(&file).map_err(|error| format!("{}: {error}", self.path.display()))?;
+        std::fs::write(&self.path, text).map_err(failed)
     }
 
-    fn write(&self, change: impl FnOnce(&mut KeptFile)) {
-        let mut file = self.read();
-        change(&mut file);
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    fn commit(&self, change: impl FnOnce(&mut KeptFile)) {
+        if let Err(reason) = self.write(change) {
+            self.report_unwritten(&reason);
         }
-        let written = serde_json::to_string(&file).map_err(|e| e.to_string()).and_then(|text| std::fs::write(&self.path, text).map_err(|e| e.to_string()));
-        if let Err(error) = written {
-            tracing::warn!(target: "almadar::client", path = %self.path.display(), %error, "kept file not written");
-        }
+    }
+
+    fn report_unwritten(&self, reason: &str) {
+        tracing::error!(target: "almadar::client", path = %self.path.display(), %reason, "kept file not written");
     }
 }
 
@@ -86,7 +95,7 @@ impl PortKeeper for FileKept {
     fn keep_identity(&self, _identity: Option<FrameIdentity>) {}
 
     fn keep_locale(&self, locale: Option<String>) {
-        self.write(|file| file.locale = locale);
+        self.commit(|file| file.locale = locale);
     }
 }
 
@@ -106,7 +115,15 @@ pub struct PortDriver {
     bridge: Option<Arc<dyn ServerBridge>>,
     schema: OrbitalSchema,
     keeper: Option<Arc<dyn PortKeeper>>,
-    feed: Mutex<Option<Box<dyn HostFeed>>>,
+    feed: Mutex<FeedSlot>,
+}
+
+/// The open stream. No stream is drained or dropped while the slot is locked.
+#[derive(Default)]
+struct FeedSlot {
+    open: Option<Box<dyn HostFeed>>,
+    /// Counts opens and closes, so a stream taken out to drain goes back only if neither happened meanwhile.
+    generation: u64,
 }
 
 impl PortDriver {
@@ -118,7 +135,7 @@ impl PortDriver {
         bridge: Option<Arc<dyn ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy)?, bridge, schema, keeper: None, feed: Mutex::new(None) })
+        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy)?, bridge, schema, keeper: None, feed: Mutex::default() })
     }
 
     /// Keep what the port asks to keep across a restart in `keeper`.
@@ -191,9 +208,9 @@ impl PortDriver {
                             answered = true;
                             self.port.post(ClientIn::FeedClosed { refused: true });
                         }
-                        *self.feed.lock() = opened;
+                        self.replace_feed(opened);
                     }
-                    ClientOut::CloseFeed => *self.feed.lock() = None,
+                    ClientOut::CloseFeed => self.replace_feed(None),
                     ClientOut::KeepIdentity { identity } => {
                         if let Some(keeper) = &self.keeper {
                             keeper.keep_identity(identity);
@@ -214,10 +231,35 @@ impl PortDriver {
         }
     }
 
+    fn replace_feed(&self, next: Option<Box<dyn HostFeed>>) {
+        let previous = {
+            let mut slot = self.feed.lock();
+            slot.generation += 1;
+            std::mem::replace(&mut slot.open, next)
+        };
+        drop(previous);
+    }
+
     /// Post what the open stream carried since the last run, in arrival order. A stream that closed is dropped; the
     /// kernel decides whether and when to ask for it again.
     fn post_feed(&self) {
-        let events = self.feed.lock().as_ref().map(|feed| feed.drain()).unwrap_or_default();
+        let (taken, generation) = {
+            let mut slot = self.feed.lock();
+            (slot.open.take(), slot.generation)
+        };
+        let Some(feed) = taken else { return };
+        let events = feed.drain();
+        let closed = events.iter().any(|event| matches!(event, FeedEvent::Closed { .. }));
+        let dropped = {
+            let mut slot = self.feed.lock();
+            if !closed && slot.generation == generation {
+                slot.open = Some(feed);
+                None
+            } else {
+                Some(feed)
+            }
+        };
+        drop(dropped);
         for event in events {
             match event {
                 FeedEvent::Opened => {
@@ -227,7 +269,6 @@ impl PortDriver {
                     self.port.post(ClientIn::FeedFrame { id, data });
                 }
                 FeedEvent::Closed { refused } => {
-                    *self.feed.lock() = None;
                     self.port.post(ClientIn::FeedClosed { refused });
                 }
             }
@@ -332,5 +373,98 @@ mod tests {
         let (identity, locale) = kept_parts(kept.kept());
         assert!(identity.is_none());
         assert_eq!(locale.as_deref(), Some("sl"));
+    }
+
+    #[test]
+    fn a_corrupt_kept_file_is_not_overwritten_by_keep_locale() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("kept.json");
+        std::fs::write(&path, "{not json").expect("write");
+        let kept = FileKept::at(&path);
+        kept.keep_locale(Some("sl".to_string()));
+        assert_eq!(std::fs::read_to_string(&path).expect("kept file"), "{not json");
+        let reason = kept.write(|file| file.locale = None).expect_err("an unreadable file is not written");
+        assert!(reason.contains("kept.json"), "{reason}");
+    }
+
+    #[test]
+    fn control_a_readable_kept_file_takes_the_new_locale() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("kept.json");
+        std::fs::write(&path, r#"{"locale":"ar"}"#).expect("write");
+        let kept = FileKept::at(&path);
+        assert_eq!(kept.write(|file| file.locale = Some("sl".to_string())), Ok(()));
+        assert_eq!(kept_parts(kept.kept()).1.as_deref(), Some("sl"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_whose_directory_cannot_be_made_is_a_failure_not_success() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let link = dir.path().join("gone");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).expect("a dangling link");
+        let kept = FileKept { path: link.join("kept.json") };
+        let reason = kept.write(|file| file.locale = Some("sl".to_string())).expect_err("nothing can be written");
+        assert!(reason.contains("kept.json"), "{reason}");
+    }
+
+    /// Records, for each drain and drop, whether the driver's feed slot was free.
+    struct ProbeFeed {
+        driver: std::sync::Weak<PortDriver>,
+        seen: Arc<Mutex<Vec<(&'static str, bool)>>>,
+        events: fn() -> Vec<FeedEvent>,
+    }
+
+    impl ProbeFeed {
+        fn record(&self, what: &'static str) {
+            let free = self.driver.upgrade().is_some_and(|driver| driver.feed.try_lock().is_some());
+            self.seen.lock().push((what, free));
+        }
+    }
+
+    impl HostFeed for ProbeFeed {
+        fn drain(&self) -> Vec<FeedEvent> {
+            self.record("drain");
+            (self.events)()
+        }
+    }
+
+    impl Drop for ProbeFeed {
+        fn drop(&mut self) {
+            self.record("drop");
+        }
+    }
+
+    fn probed(events: fn() -> Vec<FeedEvent>) -> (Arc<PortDriver>, Arc<Mutex<Vec<(&'static str, bool)>>>) {
+        let program = serde_json::json!({ "name": "FeedApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "PageOrbital",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Title", "dispatch": "client", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }]
+        }] });
+        let schema = orbital_core_base::json_value::from_json_value(&program).expect("a program");
+        let driver = Arc::new(PortDriver::new(schema, "c1", None, None).expect("a driver"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        driver.replace_feed(Some(Box::new(ProbeFeed { driver: Arc::downgrade(&driver), seen: seen.clone(), events })));
+        (driver, seen)
+    }
+
+    #[test]
+    fn a_feed_is_drained_and_dropped_with_its_slot_unlocked() {
+        let (driver, seen) = probed(Vec::new);
+        driver.post_feed();
+        driver.replace_feed(None);
+        assert_eq!(*seen.lock(), vec![("drain", true), ("drop", true)]);
+
+        let (driver, seen) = probed(|| vec![FeedEvent::Closed { refused: false }]);
+        driver.post_feed();
+        assert_eq!(*seen.lock(), vec![("drain", true), ("drop", true)]);
+    }
+
+    #[test]
+    fn control_an_open_feed_stays_held_after_a_drain() {
+        let (driver, seen) = probed(Vec::new);
+        driver.post_feed();
+        driver.post_feed();
+        assert_eq!(*seen.lock(), vec![("drain", true), ("drain", true)]);
     }
 }

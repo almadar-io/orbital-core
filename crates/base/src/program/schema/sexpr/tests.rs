@@ -1073,7 +1073,7 @@ fn walk_strings_and_calls_equals_the_serde_walk_with_and_without_a_once_pass() {
     };
     let by_serde = |e: &SExpression| {
         let (mut strings, mut calls) = (Vec::new(), Vec::new());
-        crate::serde_walk::strings_and_calls(e, &mut |s| strings.push(s.to_string()), "tree/fold", 5, &mut |i| calls.push(i.iter().map(|x| x.map(str::to_string)).collect::<Vec<_>>()));
+        crate::serde_walk::strings_and_calls(e, &mut |s| strings.push(s.to_string()), "tree/fold", 5, &mut |i| calls.push(i.iter().map(|x| x.map(str::to_string)).collect::<Vec<_>>())).unwrap();
         (strings, calls)
     };
     for e in [&expr, &doubled] {

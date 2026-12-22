@@ -131,7 +131,7 @@ pub struct ClientCore {
     /// Form field values for the active form.
     pub form_data: HashMap<String, String>,
     /// Entity cache populated from server responses.
-    pub entities: HashMap<String, Vec<Value>>,
+    pub entities: HashMap<String, Vec<Arc<Value>>>,
     /// Status message (text, is_error).
     pub status_message: Option<(String, bool)>,
     /// The last page mount's failure; a new mount clears it.
@@ -937,13 +937,7 @@ impl ClientCore {
         }
         let page = self.current_page.as_deref()?;
         let def = pages_of(&self.schema, self.current_orbital_idx).find(|p| p.name == page)?;
-        Some(
-            def.traits
-                .iter()
-                .flatten()
-                .filter_map(|t| t.trait_name().map(str::to_string))
-                .collect(),
-        )
+        Some(def.listed_traits().map(str::to_string).collect())
     }
 
     /// Show the current orbital's first page that holds `trait_name` (unchanged when none does).
@@ -1184,13 +1178,13 @@ impl ClientCore {
 
         let active = self.current_trait_name.clone();
 
-        for (entity_type, entities) in response.data.iter().flatten() {
-            debug!(entity_type = %entity_type, count = entities.len(), "Caching entities");
-            self.entities.insert(entity_type.clone(), entities.clone());
+        for (entity_type, rows) in response.data.into_iter().flatten() {
+            debug!(entity_type = %entity_type, count = rows.len(), "Caching entities");
+            self.entities.insert(entity_type, rows.into_iter().map(Arc::new).collect());
         }
         // Rows the client kernel holds are its own: a fold lands a server's rows there, not in the response it presents.
         if let Some(kernel) = self.driver.as_ref().map(|driver| driver.port().kernel()) {
-            let held: Vec<(String, Vec<Value>)> = self
+            let held: Vec<(String, Vec<Arc<Value>>)> = self
                 .schema
                 .orbitals
                 .iter()
@@ -1206,18 +1200,17 @@ impl ClientCore {
         // The trait that produced each client effect: `clientEffectsByTrait` is the one spelling of source attribution.
         let paired: Vec<(String, ClientEffect)> = response
             .client_effects_by_trait
-            .iter()
+            .into_iter()
             .flatten()
-            .map(|e| (e.trait_name.clone(), e.effect.clone()))
+            .map(|e| (e.trait_name, e.effect))
             .collect();
 
         // Every trait writes its own slots; an embedded trait never writes `main` (its host
         // splices it in via `@trait.X`).
-        let embedded = self.embedded.clone();
         let is_main = |slot: &str| {
             orbital_core_base::slots::slot_role(slot) == orbital_core_base::slots::SlotRole::Main
         };
-        let writes = |slot: &str, src: &str| !is_main(slot) || !embedded.contains(src);
+        let writes = |embedded: &HashSet<String>, slot: &str, src: &str| !is_main(slot) || !embedded.contains(src);
 
         // Index every render-ui's (config+props merged) content under its SOURCE trait so
         // `@trait.X` composition resolves each peer's current view — including peers that
@@ -1257,7 +1250,7 @@ impl ClientCore {
         let to_clear: std::collections::HashSet<String> = paired
             .iter()
             .filter_map(|(src, effect)| match effect {
-                ClientEffect::RenderUi { slot, .. } if writes(slot, src) && !is_main(slot) => {
+                ClientEffect::RenderUi { slot, .. } if writes(&self.embedded, slot, src) && !is_main(slot) => {
                     Some(slot.clone())
                 }
                 _ => None,
@@ -1284,7 +1277,7 @@ impl ClientCore {
             let rendered = effect.render_ui_value();
             match effect {
                 ClientEffect::RenderUi { slot, .. } => {
-                    if !writes(&slot, &src) {
+                    if !writes(&self.embedded, &slot, &src) {
                         continue; // embedded `main`: spliced by its host
                     }
                     if is_main(&slot) {

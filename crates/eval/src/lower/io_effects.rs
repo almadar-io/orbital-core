@@ -1,6 +1,6 @@
 //! Lowering effects that ask the host: services, HTTP, stores, OS, credentials and OAuth.
 
-use super::options::call_service_layout;
+use super::options::{call_service_layout, SUBJECT_OPTIONS_AT};
 use super::*;
 
 impl NodeLowerer {
@@ -116,7 +116,7 @@ impl NodeLowerer {
                 "random-bytes takes a byte count and optional options".to_string(),
             ));
         }
-        let (key, emit) = match args.get(1) {
+        let (key, emit) = match args.get(SUBJECT_OPTIONS_AT) {
             None | Some(SExpression::Null) => (None, None),
             Some(SExpression::Object(options)) => (
                 match options.get("key") {

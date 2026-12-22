@@ -1886,3 +1886,25 @@ fn control_an_answered_program_surface_posts_presence_and_reports_nothing() {
     assert_eq!(core.status_message, None);
     assert_eq!(core.on_screen_reported.len(), 2);
 }
+
+#[test]
+fn process_response_holds_the_kernels_rows_not_copies() {
+    let mut raw = serde_json::to_value(client_render_ui_schema()).unwrap();
+    raw["orbitals"][0]["entity"]["persistence"] = serde_json::json!("runtime");
+    let mut core = ClientCore::new(from_json_value(&raw).unwrap(), None);
+    let row = from_json_value(&serde_json::json!({ "id": "n1" })).unwrap();
+    core.kernel().unwrap().seed("Note", vec![row]).unwrap();
+    core.process_response("SHOW", None, EventResponse { success: true, ..Default::default() });
+    let held = core.kernel().unwrap().held_rows("Note").unwrap();
+    assert!(Arc::ptr_eq(&core.entities["Note"][0], &held[0]));
+}
+
+#[test]
+fn control_a_responses_rows_the_kernel_does_not_hold_are_cached() {
+    let mut core = ClientCore::new(client_render_ui_schema(), None);
+    let row: Value = from_json_value(&serde_json::json!({ "id": "t1" })).unwrap();
+    let data = [("Task".to_string(), vec![row.clone()])].into_iter().collect();
+    core.process_response("SHOW", None, EventResponse { success: true, data: Some(data), ..Default::default() });
+    assert_eq!(core.entities["Task"].len(), 1);
+    assert_eq!(*core.entities["Task"][0], row);
+}

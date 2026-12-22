@@ -292,14 +292,16 @@ pub fn instantiate_in(
     let fields = binding.fields.as_ref().map(plain);
     let outcome = overrides::apply_overrides_to_trait(
         &mut td,
-        binding.linked_entity.as_ref(),
-        cx.entity_ids,
-        binding.config.as_ref(),
-        binding.name.as_deref(),
-        events.as_ref(),
-        fields.as_ref(),
-        cx.defer_config_subst,
-        cx.declared_types,
+        &overrides::Overrides {
+            linked_entity: binding.linked_entity.as_ref(),
+            entity_ids: cx.entity_ids,
+            config: binding.config.as_ref(),
+            name: binding.name.as_deref(),
+            events: events.as_ref(),
+            fields: fields.as_ref(),
+            defer_config_subst: cx.defer_config_subst,
+            declared_types: cx.declared_types,
+        },
     )?;
     rename_entities_in_trait(&mut td, &live_renames(&binding.entities), cx.entity_ids);
     (cx.after_overrides)(&mut td);
@@ -1427,8 +1429,13 @@ mod link_tests {
             let linked = instantiate(&body, &bound_binding).expect("instantiates");
             let mut copy = (*body).clone();
             let events: IndexMap<String, String> = [("ACTION".to_string(), to.to_string())].into_iter().collect();
-            overrides::apply_overrides_to_trait(&mut copy, None, &entity_ids, binding.config.as_ref(), None, Some(&events), None, true, None)
-                .expect("overrides");
+            let edits = overrides::Overrides {
+                config: binding.config.as_ref(),
+                events: Some(&events),
+                defer_config_subst: true,
+                ..overrides::Overrides::new(&entity_ids)
+            };
+            overrides::apply_overrides_to_trait(&mut copy, &edits).expect("overrides");
             assert_eq!(serde_json::to_value(&*linked).unwrap(), serde_json::to_value(&copy).unwrap());
             let knob = linked.config.as_ref().and_then(|c| c.get("action")).and_then(|f| f.default.clone());
             assert_eq!(knob, Some(orbital_core_base::schema::SExpression::string(to.to_string())));
@@ -1456,8 +1463,9 @@ mod link_tests {
         assert_eq!(bound.bake, Some(true));
         let baked = instantiate(&body, &bound).expect("instantiates");
         let mut copy = (*body).clone();
-        overrides::apply_overrides_to_trait(&mut copy, None, &IndexMap::default(), bound.config.as_ref(), None, None, None, false, None)
-            .expect("overrides");
+        let no_ids = IndexMap::default();
+        let edits = overrides::Overrides { config: bound.config.as_ref(), ..overrides::Overrides::new(&no_ids) };
+        overrides::apply_overrides_to_trait(&mut copy, &edits).expect("overrides");
         let baked_json = serde_json::to_value(&*baked).expect("serializes");
         assert_eq!(baked_json, serde_json::to_value(&copy).expect("serializes"));
         let text = baked_json.to_string();

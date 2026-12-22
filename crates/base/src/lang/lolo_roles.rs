@@ -16,6 +16,35 @@ pub const NAME_MAP_HEADS: &[&str] = &["entities", "fields", "events", "roles"];
 pub const NAME_VALUE_HEADS: &[&str] = &["initial"];
 /// Words the next token names something after.
 pub const NAME_INTRODUCING: &[&str] = &["app", "orbital", "entity", "trait", "state", "page", "type", "event", "uses", "theme", "as", "extend"];
+/// Words no tick or config knob may be named: either one ends a brace-less block at them.
+pub const BLOCK_KEYWORDS: &[&str] = &[
+    "app",
+    "orbital",
+    "uses",
+    "expects",
+    "entity",
+    "type",
+    "trait",
+    "state",
+    "page",
+    "emits",
+    "listens",
+    "ticks",
+    "config",
+    "initial",
+    "from",
+    "to",
+    "for",
+    "when",
+    "with",
+    "every",
+];
+/// Heads that end a brace-less trait body.
+pub const TRAIT_END_HEADS: &[&str] = &["trait", "page", "orbital", "entity"];
+/// Heads that end a state body.
+pub const STATE_END_HEADS: &[&str] = &["state", "emits", "listens", "ticks", "config", "trait", "page", "entity", "orbital", "initial"];
+/// Heads that end a brace-less orbital body.
+pub const ORBITAL_END_HEADS: &[&str] = &["orbital", "app"];
 const NAME_PUNCT: &[&str] = &["->", "-->", "→", ".", "--"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

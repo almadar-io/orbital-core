@@ -20,15 +20,76 @@ pub struct ExprReturnCtx<'a> {
     pub schema: Option<&'a OrbitalSchema>,
 }
 
+impl ExprReturnCtx<'_> {
+    fn entity_struct(&self, with_system_fields: bool) -> orbital_core_base::ir::OirType {
+        use orbital_core_base::ir::{OirField, OirType};
+        let mut names: Vec<&String> = self.entity.keys().collect();
+        names.sort();
+        let mut fields: Vec<OirField> = names
+            .into_iter()
+            .map(|n| {
+                let meta = &self.entity[n];
+                let mut field = OirField::new(n.clone(), meta.shape.clone());
+                field.required = meta.required || meta.defaulted;
+                field
+            })
+            .collect();
+        if with_system_fields {
+            push_system_fields(&mut fields);
+        }
+        OirType::Struct {
+            additional: None,
+            fields: fields.into(),
+        }
+    }
+
+    /// Only a payload field of a primitive kind has a type here: a struct-, list- or entity-typed one is
+    /// carried as a bare kind string, which says nothing of its shape.
+    fn primitive_payload_struct(&self) -> orbital_core_base::ir::OirType {
+        use orbital_core_base::ir::{OirField, OirType};
+        let mut names: Vec<&String> = self
+            .payload
+            .iter()
+            .filter(|(_, kind)| orbital_core_base::schema::is_primitive_kind(kind))
+            .map(|(n, _)| n)
+            .collect();
+        names.sort();
+        OirType::Struct {
+            additional: None,
+            fields: names
+                .into_iter()
+                .map(|n| OirField::new(n.clone(), orbital_core_base::type_compat::compat_kind_oir(&self.payload[n])))
+                .collect(),
+        }
+    }
+}
+
+/// The fields every stored row carries beside the declared ones.
+fn push_system_fields(fields: &mut Vec<orbital_core_base::ir::OirField>) {
+    use orbital_core_base::ir::{OirField, OirType};
+    for (system, ty) in [
+        ("id", OirType::String),
+        ("createdAt", OirType::DateTime),
+        ("updatedAt", OirType::DateTime),
+    ] {
+        if !fields.iter().any(|f| f.name == system) {
+            fields.push(OirField::new(system.to_string(), ty));
+        }
+    }
+}
+
 impl TypeCtx for ExprReturnCtx<'_> {
     fn binding_type(
         &self,
         binding: &orbital_core_base::ir::OirBinding,
     ) -> Option<orbital_core_base::ir::OirType> {
-        use orbital_core_base::ir::{OirBindingRoot, OirField, OirType};
+        use orbital_core_base::ir::{OirBindingRoot, OirType};
         // The whole `@entity` / `@payload` is a record of unknown extent: besides the declared fields a row carries
         // the system fields (id, timestamps, frame fields) and a payload carries whatever its emitter sent.
-        match (&binding.root, self.types) {
+        // A consumer with the full declared types reads the whole record as what it is: the entity's declared fields
+        // and the three system fields every row carries, or the payload's declared fields. One without them only
+        // knows a record of unknown extent.
+        let root = match (&binding.root, self.types) {
             (OirBindingRoot::User, Some(types)) => {
                 return orbital_core_base::signature::type_at_path(&types.user, &binding.path)
             }
@@ -44,81 +105,16 @@ impl TypeCtx for ExprReturnCtx<'_> {
                     .get(name)
                     .and_then(|ty| orbital_core_base::signature::type_at_path(ty, &binding.path))
             }
-            _ => {}
-        }
-        let whole = match binding.root {
-            OirBindingRoot::Entity => "@entity",
-            OirBindingRoot::Payload => "@payload",
+            (OirBindingRoot::Entity, None) if binding.path.is_empty() => {
+                return Some(OirType::Row { entity: "@entity".to_string() })
+            }
+            (OirBindingRoot::Payload, None) if binding.path.is_empty() => {
+                return Some(OirType::Row { entity: "@payload".to_string() })
+            }
+            (OirBindingRoot::Entity, types) => self.entity_struct(types.is_some()),
+            (OirBindingRoot::Payload, Some(types)) => types.payload_struct(),
+            (OirBindingRoot::Payload, None) => self.primitive_payload_struct(),
             _ => return None,
-        };
-        // A consumer with the full declared types reads the whole record as what it is: the entity's declared fields
-        // and the three system fields every row carries, or the payload's declared fields. One without them only
-        // knows a record of unknown extent.
-        if binding.path.is_empty() && self.types.is_none() {
-            return Some(OirType::Row {
-                entity: whole.to_string(),
-            });
-        }
-        let root = match binding.root {
-            OirBindingRoot::Entity => {
-                let mut names: Vec<&String> = self.entity.keys().collect();
-                names.sort();
-                let mut fields: Vec<OirField> = names
-                    .into_iter()
-                    .map(|n| {
-                        let meta = &self.entity[n];
-                        let mut field = OirField::new(n.clone(), meta.shape.clone());
-                        field.required = meta.required || meta.defaulted;
-                        field
-                    })
-                    .collect();
-                if self.types.is_some() {
-                    for (system, ty) in [
-                        ("id", OirType::String),
-                        ("createdAt", OirType::DateTime),
-                        ("updatedAt", OirType::DateTime),
-                    ] {
-                        if !fields.iter().any(|f| f.name == system) {
-                            fields.push(OirField::new(system.to_string(), ty));
-                        }
-                    }
-                }
-                OirType::Struct {
-                    additional: None,
-                    fields: fields.into(),
-                }
-            }
-            _ if self.types.is_some() => {
-                self.types
-                    .map(BindingTypes::payload_struct)
-                    .unwrap_or(OirType::Struct {
-                        additional: None,
-                        fields: Default::default(),
-                    })
-            }
-            _ => {
-                // Only a payload field of a primitive kind has a type here: a struct-, list- or entity-typed one is
-                // carried as a bare kind string, which says nothing of its shape.
-                let mut names: Vec<&String> = self
-                    .payload
-                    .iter()
-                    .filter(|(_, kind)| orbital_core_base::schema::is_primitive_kind(kind))
-                    .map(|(n, _)| n)
-                    .collect();
-                names.sort();
-                OirType::Struct {
-                    additional: None,
-                    fields: names
-                        .into_iter()
-                        .map(|n| {
-                            OirField::new(
-                                n.clone(),
-                                orbital_core_base::type_compat::compat_kind_oir(&self.payload[n]),
-                            )
-                        })
-                        .collect(),
-                }
-            }
         };
         orbital_core_base::signature::type_at_path(&root, &binding.path)
     }
@@ -238,15 +234,7 @@ impl TypeCtx for ExprReturnCtx<'_> {
                 Some(field)
             })
             .collect();
-        for (system, ty) in [
-            ("id", OirType::String),
-            ("createdAt", OirType::DateTime),
-            ("updatedAt", OirType::DateTime),
-        ] {
-            if !fields.iter().any(|f| f.name == system) {
-                fields.push(OirField::new(system.to_string(), ty));
-            }
-        }
+        push_system_fields(&mut fields);
         Some(OirType::Struct {
             additional: None,
             fields: fields.into(),

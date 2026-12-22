@@ -12,6 +12,7 @@ use orbital_core_base::value::ValueMap;
 use orbital_core_eval::evaluator::{BindingContext, BindingContextBuilder, Evaluator};
 use orbital_core_eval::lower::recognized_call_head;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // Calendar derivation helpers ride the same glob import every generated renderer
 // already has (`use crate::client::helpers::*;`).
@@ -107,7 +108,7 @@ pub struct RenderContext<'a> {
     /// Name of the current state machine state.
     pub current_state: &'a str,
     /// Cached entity data returned by the server.
-    pub entities: &'a HashMap<String, Vec<Value>>,
+    pub entities: &'a HashMap<String, Vec<Arc<Value>>>,
     /// Current form field values.
     pub form_data: &'a mut HashMap<String, String>,
     /// Entity being edited, used for form pre-population.
@@ -168,7 +169,7 @@ impl<'a> RenderContext<'a> {
     }
 
     /// Return cached data for an entity type, if any.
-    pub fn entity_data(&self, entity_type: &str) -> Option<&[Value]> {
+    pub fn entity_data(&self, entity_type: &str) -> Option<&[Arc<Value>]> {
         self.entities.get(entity_type).map(|v| v.as_slice())
     }
 
@@ -393,7 +394,7 @@ fn inline_entity_rows(entity: &Value) -> Option<Vec<Value>> {
 /// holds the entity cache as a plain map (the Dioxus backend's `DioxusView`).
 /// Identical precedence: inline `entity` row or array → cache lookup by type name →
 /// explicit `rows`/`items`/`data`.
-pub fn get_entity_rows_from(props: &Value, entities: &HashMap<String, Vec<Value>>) -> Vec<Value> {
+pub fn get_entity_rows_from(props: &Value, entities: &HashMap<String, Vec<Arc<Value>>>) -> Vec<Value> {
     if let Some(obj) = props.as_object() {
         if let Some(rows) = obj.get("entity").and_then(inline_entity_rows) {
             return rows;
@@ -402,7 +403,7 @@ pub fn get_entity_rows_from(props: &Value, entities: &HashMap<String, Vec<Value>
             Some(Value::String(entity)) if !entity.is_empty() => {
                 if let Some(cached) = entities.get(entity.as_str()) {
                     if !cached.is_empty() {
-                        return cached.clone();
+                        return cached.iter().map(|row| (**row).clone()).collect();
                     }
                 }
             }
@@ -429,7 +430,7 @@ pub fn get_entity_rows(props: &Value, ctx: &RenderContext<'_>) -> Vec<Value> {
             Some(Value::String(entity)) if !entity.is_empty() => {
                 if let Some(cached) = ctx.entity_data(entity) {
                     if !cached.is_empty() {
-                        return cached.to_vec();
+                        return cached.iter().map(|row| (**row).clone()).collect();
                     }
                 }
             }

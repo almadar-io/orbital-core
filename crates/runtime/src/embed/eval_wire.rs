@@ -990,10 +990,14 @@ pub mod row_actions {
     use orbital_core_base::value::{Value, ValueMap};
     use serde::Serialize;
 
+    #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
     #[derive(Serialize)]
     #[serde(tag = "kind", rename_all = "camelCase")]
     pub enum RowActionOutcomeWire {
-        Value { value: Value },
+        Value {
+            #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonValue"))]
+            value: Value,
+        },
         Error { message: String },
     }
 

@@ -4,6 +4,19 @@ use super::*;
 
 // Where each argument of an effect sits in its source tuple: lowering and `paired_children` both read these.
 
+pub(super) const NAVIGATE_PARAMS_AT: usize = 1;
+pub(super) const NAVIGATE_OPTIONS_AT: usize = 2;
+/// The options object after the one subject of `random-bytes`, `browser/page-facts`, `browser/embed` and the tab asks.
+pub(super) const SUBJECT_OPTIONS_AT: usize = 1;
+pub(super) const PROMPT_OPTIONS_AT: usize = 2;
+
+pub(super) fn option_field<'a>(options: Option<&'a SExpression>, name: &str) -> Option<&'a SExpression> {
+    match options {
+        Some(SExpression::Object(fields)) => fields.get(name),
+        _ => None,
+    }
+}
+
 /// The data argument and the trailing `{ emit }` object of `persist`.
 pub(super) fn persist_layout(args: &[SExpression]) -> (Option<&SExpression>, Option<&SObject>) {
     let mut data_end = args.len();

@@ -35,6 +35,18 @@ where
     Ok(effects)
 }
 
+/// `$` names are the kernel's own rows in the deadline table.
+fn deserialize_tick_name<'de, D>(d: D) -> Result<NonEmptyText, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let name = NonEmptyText::deserialize(d)?;
+    if name.as_str().starts_with('$') {
+        return Err(D::Error::custom(format!("a tick name does not start with `$`, found {:?}", name.as_str())));
+    }
+    Ok(name)
+}
+
 fn deserialize_tick_interval<'de, D>(d: D) -> Result<Option<StringOrNumber>, D::Error>
 where
     D: Deserializer<'de>,
@@ -317,6 +329,7 @@ impl StringOrArray {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickDefinition {
     /// Tick name
+    #[serde(deserialize_with = "deserialize_tick_name")]
     pub name: NonEmptyText,
 
     /// Interval (milliseconds, "5s", "1m", or cron expression). Absent on a deadline tick (`at`).
