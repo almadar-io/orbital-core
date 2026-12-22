@@ -664,6 +664,56 @@ fn held_later_frame(k: &EmbeddedKernel) -> serde_json::Value {
     serde_json::to_value(k.kernel().program_turn().snapshot_trait("LaterView", None).entity).unwrap()
 }
 
+fn later_program_with_states(states: &[&str]) -> OrbitalSchema {
+    let mut program = serde_json::to_value(later_program()).unwrap();
+    program["orbitals"][0]["traits"][0]["stateMachine"]["states"] =
+        states.iter().enumerate().map(|(at, name)| json!({ "name": name, "isInitial": at == 0 })).collect();
+    from_json_value(&program).unwrap()
+}
+
+fn client_with_lazy_page() -> EmbeddedKernel {
+    EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap()
+}
+
+fn state_op(state: &str) -> FrameOp {
+    FrameOp::State { frame: "LaterView".into(), state: state.into() }
+}
+
+// G-CROSS-1294: a server-run trait's state travels with its frame, so for a page not loaded here it waits as the frame does.
+#[test]
+fn g_cross_1294_the_state_of_a_lazy_page_not_loaded_here_waits_for_the_page_and_is_then_shown() {
+    let k = client_with_lazy_page();
+    k.apply_server_response(&answer(versioned(0, 1, vec![set_on("LaterView", "v", "seen"), state_op("open")])), &HashSet::new())
+        .expect("the server ran the lazy page's trait; its state is not refused");
+    k.load_lazy_orbital("Later", later_program_with_states(&["idle", "open"])).unwrap();
+    assert_eq!(k.get_state("LaterView", None), "open", "the state waited for its page");
+    assert_eq!(held_later_frame(&k)["v"], json!("seen"));
+}
+
+#[test]
+fn g_cross_1294_a_waiting_state_the_loaded_page_does_not_declare_is_refused() {
+    let k = client_with_lazy_page();
+    k.apply_server_response(&answer(versioned(0, 1, vec![state_op("gone")])), &HashSet::new()).unwrap();
+    k.load_lazy_orbital("Later", later_program_with_states(&["idle", "open"])).unwrap();
+    assert_eq!(k.get_state("LaterView", None), "idle");
+}
+
+#[test]
+fn g_cross_1294_a_snapshot_replaces_the_states_that_waited() {
+    let k = client_with_lazy_page();
+    k.apply_server_response(&answer(versioned(0, 1, vec![state_op("open")])), &HashSet::new()).unwrap();
+    k.apply_server_response(&answer(versioned(0, 2, vec![FrameOp::Clear])), &HashSet::new()).unwrap();
+    k.load_lazy_orbital("Later", later_program_with_states(&["idle", "open"])).unwrap();
+    assert_eq!(k.get_state("LaterView", None), "idle", "the snapshot holds no state of it");
+}
+
+#[test]
+fn control_g_cross_1294_the_state_of_a_trait_no_page_holds_is_still_refused() {
+    let k = client_with_lazy_page();
+    let refused = k.apply_server_response(&answer(versioned(0, 1, vec![FrameOp::State { frame: "Nobody".into(), state: "open".into() }])), &HashSet::new());
+    assert!(refused.is_err(), "no loaded or pending page declares it");
+}
+
 #[test]
 fn g_cross_1145_a_held_frame_that_does_not_fit_the_loaded_pages_entity_is_refused_after_the_load() {
     let k = EmbeddedKernel::with_lazy_source(program_with_lazy_page(), "tab", Some(std::sync::Arc::new(orbital_core_runtime::HostReadLazy))).unwrap();

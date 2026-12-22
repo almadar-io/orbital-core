@@ -16,17 +16,21 @@ pub(super) struct MountLedger {
 }
 
 impl MountLedger {
+    /// Whether `process` holds a trait it did not hold before.
     pub(super) fn mount(
         &mut self,
         process: &SessionKey,
         orbital: &str,
         traits: impl IntoIterator<Item = String>,
-    ) {
+    ) -> bool {
         let held = &mut self.parts.entry(process.clone()).or_default().0;
+        let before = held.len();
         held.extend(traits.into_iter().map(|t| (orbital.to_string(), t)));
+        let gained = held.len() > before;
         if held.is_empty() {
             self.parts.remove(process);
         }
+        gained
     }
 
     pub(super) fn unmount(
@@ -91,14 +95,18 @@ impl MountLedger {
 }
 
 impl RuntimeKernel {
-    /// `client` has mounted `traits` of `orbital`: their mount-scoped ticks run while any client holds them.
+    /// `client` has mounted `traits` of `orbital`: their mount-scoped ticks run while any client holds them, so the next
+    /// wake may come earlier.
     pub fn mount_client<I, S>(&self, client: &str, orbital: &str, traits: I)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         if let Some(process) = table_key(Some(client)) {
-            self.mount_ledger.write().mount(&process, orbital, traits.into_iter().map(Into::into));
+            let gained = self.mount_ledger.write().mount(&process, orbital, traits.into_iter().map(Into::into));
+            if gained {
+                self.wake_moved();
+            }
         }
     }
 

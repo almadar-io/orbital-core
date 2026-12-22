@@ -777,6 +777,7 @@ fn a_cross_orbital_tick_leg_posts_to_the_owning_orbital() {
 fn a_frame_exposes_local_tick_results_before_posting_its_server_leg() {
     let bridge = Arc::new(RecordingBridge::new());
     let kernel = two_orbital_kernel(false, Arc::clone(&bridge));
+    kernel.remount(["Ticker"]);
     assert!(
         kernel.begin_frame(0).unwrap().is_none(),
         "the first interval pass arms the clock"
@@ -2647,6 +2648,7 @@ fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
     let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
     let port = ClientPort::new(schema, "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
     port.post(ClientIn::Wake);
     port.run(0);
@@ -3179,6 +3181,7 @@ fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
 fn woken_posts(effects: serde_json::Value) -> Vec<(String, crate::effects::response::EventRequest)> {
     let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
     port.post(ClientIn::Wake);
     port.run(0);
     taken(&port)

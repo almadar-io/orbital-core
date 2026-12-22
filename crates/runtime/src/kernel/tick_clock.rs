@@ -78,6 +78,17 @@ enum Schedule {
     },
 }
 
+impl Schedule {
+    fn repeats_as(&self, other: &Schedule) -> bool {
+        match (self, other) {
+            (Schedule::EveryPass, Schedule::EveryPass) => true,
+            (Schedule::Interval { interval_ms: a, .. }, Schedule::Interval { interval_ms: b, .. }) => a == b,
+            (Schedule::Cron { fields: a, .. }, Schedule::Cron { fields: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
 struct Entry {
     orbital: String,
     trait_name: Shared<String>,
@@ -102,25 +113,20 @@ impl TickClock {
     /// name declared by two orbitals is registered once (first wins), as the kernel keys
     /// trait definitions by name.
     pub fn from_schema(schema: &OrbitalSchema) -> Self {
-        Self::from_orbital_iter(schema.orbitals.iter(), false)
+        Self::from_orbital_iter(schema.orbitals.iter())
     }
 
     /// [`Self::from_schema`] over a subset of orbitals (a client scoped to its active orbital).
     pub fn from_orbitals(orbitals: &[Orbital]) -> Self {
-        Self::from_orbital_iter(orbitals.iter(), false)
+        Self::from_orbital_iter(orbitals.iter())
     }
 
     /// [`Self::from_schema`] over every program given: the booted one and the lazy ones loaded with it.
     pub fn from_programs(programs: &[Arc<OrbitalSchema>]) -> Self {
-        Self::from_orbital_iter(programs.iter().flat_map(|p| p.orbitals.iter()), false)
+        Self::from_orbital_iter(programs.iter().flat_map(|p| p.orbitals.iter()))
     }
 
-    /// A browser's clock: every tick [`TraitDefinition::browser_fires`] admits (EXEC-TICK-3, G-CROSS-979).
-    pub fn browser_from_schema(schema: &OrbitalSchema) -> Self {
-        Self::from_orbital_iter(schema.orbitals.iter(), true)
-    }
-
-    fn from_orbital_iter<'a>(orbitals: impl Iterator<Item = &'a Orbital>, browser: bool) -> Self {
+    fn from_orbital_iter<'a>(orbitals: impl Iterator<Item = &'a Orbital>) -> Self {
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         let mut entries = Vec::new();
         let mut deadlines = BTreeSet::new();
@@ -129,10 +135,10 @@ impl TickClock {
                 let Some(def) = orbital_core_eval::link::linked(reference) else {
                     continue;
                 };
-                for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline() && (!browser || def.browser_fires(tick))) {
+                for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
                     deadlines.insert((def.name.clone(), tick.name.to_string()));
                 }
-                for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline() && (!browser || def.browser_fires(tick))) {
+                for tick in def.ticks.iter().flatten().filter(|tick| !tick.is_deadline()) {
                     if !seen.insert((def.name.clone(), tick.name.to_string())) {
                         continue;
                     }
@@ -171,12 +177,19 @@ impl TickClock {
         }
     }
 
-    /// Take the ticks of a program loaded after this clock was built (a lazy page), each `(trait, tick)` once.
-    pub fn extend(&mut self, loaded: TickClock) {
-        self.deadlines.extend(loaded.deadlines);
-        for entry in loaded.entries {
-            if !self.entries.iter().any(|e| e.trait_name.as_str() == entry.trait_name.as_str() && e.tick_name.as_str() == entry.tick_name.as_str()) {
-                self.entries.push(entry);
+    /// This clock now declares the ticks of `programs`: one it already ran on the same schedule keeps its phase, and a
+    /// paused clock stays paused.
+    pub fn redeclare(&mut self, programs: &[Arc<OrbitalSchema>]) {
+        let held = std::mem::replace(self, Self::from_programs(programs));
+        self.paused = held.paused;
+        self.off_screen = held.off_screen;
+        let mut held: std::collections::BTreeMap<(String, String), Entry> =
+            held.entries.into_iter().map(|e| ((e.trait_name.to_string(), e.tick_name.to_string()), e)).collect();
+        for entry in &mut self.entries {
+            let Some(was) = held.remove(&(entry.trait_name.to_string(), entry.tick_name.to_string())) else { continue };
+            if was.schedule.repeats_as(&entry.schedule) {
+                entry.schedule = was.schedule;
+                entry.last_ms = was.last_ms;
             }
         }
     }
@@ -203,6 +216,12 @@ impl TickClock {
     /// Every tick its host must drive: the interval ticks this clock schedules and the deadline ticks the kernel arms.
     pub fn len(&self) -> usize {
         self.entries.len() + self.deadlines.len()
+    }
+
+    /// [`Self::len`] over the `(trait, tick)` pairs `counts` admits.
+    pub fn count_among(&self, counts: impl Fn(&str, &str) -> bool) -> usize {
+        self.entries.iter().filter(|e| counts(e.trait_name.as_str(), e.tick_name.as_str())).count()
+            + self.deadlines.iter().filter(|(trait_name, tick)| counts(trait_name, tick)).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -234,18 +253,18 @@ impl TickClock {
     /// been captured by a pass, the rest of its phase for an interval, the rest of its once-a-second check for a cron;
     /// `None` when paused or nothing is declared. A pass earlier than this fires nothing, so a host need not wake sooner.
     pub fn next_due_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.next_due_among(now_ms, |_| true)
+        self.next_due_among(now_ms, |_, _| true)
     }
 
-    /// [`Self::next_due_in_ms`] over the ticks of the `mounted` traits only, as [`Self::due_among`] passes them: a tick
-    /// that cannot fire never asks for a pass.
-    pub fn next_due_among(&self, now_ms: u64, mounted: impl Fn(&str) -> bool) -> Option<u64> {
+    /// [`Self::next_due_in_ms`] over the ticks that `runs` admits only, as [`Self::due_among`] passes them: a tick that
+    /// cannot fire never asks for a pass.
+    pub fn next_due_among(&self, now_ms: u64, runs: impl Fn(&str, &str) -> bool) -> Option<u64> {
         if self.paused {
             return None;
         }
         self.entries
             .iter()
-            .filter(|entry| mounted(entry.trait_name.as_str()))
+            .filter(|entry| runs(entry.trait_name.as_str(), entry.tick_name.as_str()))
             .map(|entry| {
                 let left = |period: u64, accumulated: u64| match entry.last_ms {
                     None => 0,
@@ -260,14 +279,15 @@ impl TickClock {
             .min()
     }
 
-    /// Every declared interval and cron tick with how many milliseconds after `now_ms` its next pass can fire it, as
+    /// Every interval and cron tick that `runs` admits with how many milliseconds after `now_ms` its next pass can fire it, as
     /// [`Self::next_due_among`] reads each: `(trait, tick, kind, in_ms)`, `kind` `"interval"` or `"cron"`. Empty while paused.
-    pub fn rows(&self, now_ms: u64) -> Vec<(String, String, &'static str, u64)> {
+    pub fn rows(&self, now_ms: u64, runs: impl Fn(&str, &str) -> bool) -> Vec<(String, String, &'static str, u64)> {
         if self.paused {
             return Vec::new();
         }
         self.entries
             .iter()
+            .filter(|entry| runs(entry.trait_name.as_str(), entry.tick_name.as_str()))
             .map(|entry| {
                 let left = |period: u64, accumulated: u64| match entry.last_ms {
                     None => 0,
@@ -290,24 +310,24 @@ impl TickClock {
         now_ms: u64,
         calendar: impl FnMut() -> Calendar,
     ) -> Vec<(Shared<String>, Shared<String>)> {
-        self.due_among(now_ms, calendar, |_| true)
+        self.due_among(now_ms, calendar, |_, _| true)
     }
 
-    /// [`Self::due`] over the ticks of the `mounted` traits only. An unmounted
-    /// trait's ticks neither fire nor accumulate; its timestamp is cleared, so a remount only
+    /// [`Self::due`] over the ticks that `runs` admits only. A tick it does not (its trait is
+    /// unmounted) neither fires nor accumulates; its timestamp is cleared, so a remount only
     /// captures it on the next pass.
     pub fn due_among(
         &mut self,
         now_ms: u64,
         mut calendar: impl FnMut() -> Calendar,
-        mounted: impl Fn(&str) -> bool,
+        runs: impl Fn(&str, &str) -> bool,
     ) -> Vec<(Shared<String>, Shared<String>)> {
         if self.paused {
             return Vec::new();
         }
         let mut due = Vec::new();
         for entry in &mut self.entries {
-            if !mounted(entry.trait_name.as_str()) {
+            if !runs(entry.trait_name.as_str(), entry.tick_name.as_str()) {
                 entry.last_ms = None;
                 continue;
             }

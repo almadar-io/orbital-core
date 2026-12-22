@@ -1732,6 +1732,7 @@ fn ticking_kernel(n: usize) -> orbital_core_runtime::embed::EmbeddedKernel {
     }))
     .unwrap();
     let k = orbital_core_runtime::embed::EmbeddedKernel::new(schema, "prof").unwrap();
+    k.remount((0..n).map(|i| format!("FrameTicker{i}")).collect());
     for i in 0..n {
         k.dispatch(&format!("FrameTicker{i}"), None, "INIT", Value::Null).unwrap();
     }

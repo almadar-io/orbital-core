@@ -31,7 +31,7 @@ use crate::entity_source::InMemoryEntityCache;
 use crate::kernel::{already_delivered_from, ClientDispatch, EntryError, RuntimeKernel};
 use crate::process_result::ProcessEventResult;
 use crate::server_leg::ServerLegCollector;
-use crate::tick_clock::{Calendar, TickClock};
+use crate::tick_clock::Calendar;
 use crate::trait_owners::TraitOwners;
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
@@ -169,7 +169,6 @@ pub struct EmbeddedKernel {
     entities: Arc<InMemoryEntityCache>,
     trait_owners: Mutex<Arc<TraitOwners>>,
     client_id: String,
-    ticks: Mutex<TickClock>,
     /// A frame carries its ticks' `effectResults` only for a host that asked ([`Self::set_frame_effect_results`]).
     frame_effect_results: std::sync::atomic::AtomicBool,
     /// The flights of the dispatches that owe the host a leg, and the answers waiting for their turn (EXEC-CONC-8).
@@ -222,7 +221,6 @@ impl EmbeddedKernel {
         }
         orbital_core_eval::link::link(&mut schema).map_err(|e| EntryError::Register(crate::kernel::KernelError::LinkFailed(e)))?;
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
-        let ticks = TickClock::browser_from_schema(&schema);
         let entities = Arc::new(InMemoryEntityCache::new());
         let collector = Arc::new(ServerLegCollector::new());
         let config = KernelConfig {
@@ -249,7 +247,6 @@ impl EmbeddedKernel {
             entities,
             trait_owners: Mutex::new(Arc::new(trait_owners)),
             client_id: client_id.into(),
-            ticks: Mutex::new(ticks),
             frame_effect_results: std::sync::atomic::AtomicBool::new(false),
             fold_order: fold_order::FoldOrder::default(),
             entered: Mutex::new(std::collections::BTreeMap::new()),
@@ -328,10 +325,8 @@ impl EmbeddedKernel {
         if schema.orbitals.iter().all(|o| self.kernel.get_orbital(&o.name).is_some()) {
             return Ok(());
         }
-        let ticks = TickClock::browser_from_schema(&schema);
         self.kernel.register_schema(schema).map_err(EntryError::Register)?;
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
-        self.ticks.lock().extend(ticks);
         Ok(())
     }
 
@@ -339,10 +334,8 @@ impl EmbeddedKernel {
     /// loads a program: its traits then dispatch and its ticks run.
     pub fn load_lazy_orbital(&self, orbital: &str, mut schema: OrbitalSchema) -> Result<(), String> {
         orbital_core_eval::link::link(&mut schema).map_err(|e| crate::kernel::KernelError::LinkFailed(e).to_string())?;
-        let ticks = TickClock::browser_from_schema(&schema);
         self.kernel.load_orbital_from(orbital, crate::LazyProgram { schema }).map_err(|e| e.to_string())?;
         *self.trait_owners.lock() = Arc::new(TraitOwners::from_kernel(&self.kernel));
-        self.ticks.lock().extend(ticks);
         Ok(())
     }
 
@@ -1097,9 +1090,7 @@ impl EmbeddedKernel {
     /// can fire anything, this kernel's declared ticks and its armed deadlines alike; `None` while nothing is ever due
     /// (no tick declared, or the clock paused).
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        let clock = self.ticks.lock();
-        let deadlines = if clock.is_paused() { None } else { self.kernel.next_deadline_in_ms() };
-        clock.next_due_among(now_ms, |trait_name| self.kernel.trait_mounted(trait_name)).into_iter().chain(deadlines).min()
+        self.kernel.next_tick_in_ms(now_ms)
     }
 
     /// [`Self::frame`] for the client role: the emit cascades stay [`ClientDispatch`]es, which the client kernel posts
@@ -1115,14 +1106,7 @@ impl EmbeddedKernel {
         response_of: impl Fn(&mut D) -> &mut EventResponse,
     ) -> Result<Option<FrameParts<D>>, String> {
         let turn = self.kernel.program_turn();
-        let due = {
-            let mut clock = self.ticks.lock();
-            let mut due = clock.due_among(now_ms, || Calendar::at(self.kernel.clock_now() as i64), |trait_name| self.kernel.trait_mounted(trait_name));
-            if !clock.is_paused() {
-                due.extend(self.kernel.due_deadline_ticks().into_iter().filter(|(trait_name, tick)| self.kernel.tick_runs(trait_name, tick)));
-            }
-            due
-        };
+        let due = self.kernel.ticks_due(now_ms, || Calendar::at(self.kernel.clock_now() as i64));
         if due.is_empty() {
             return Ok(None);
         }
@@ -1270,12 +1254,12 @@ impl EmbeddedKernel {
 
     /// Stop the tick clock (host backgrounded); declared ticks and their phase are kept.
     pub fn frame_pause(&self) {
-        self.ticks.lock().pause();
+        self.kernel.tick_pause();
     }
 
     /// Restart the tick clock; the paused span is never counted.
     pub fn frame_resume(&self) {
-        self.ticks.lock().resume();
+        self.kernel.tick_resume();
     }
 
     /// The kernel's dispatch mode for a registered trait (the client reads it, never derives it).
@@ -1303,7 +1287,7 @@ impl EmbeddedKernel {
 
     /// How many `(trait, tick)` pairs the schema declares.
     pub fn tick_count(&self) -> usize {
-        self.ticks.lock().len()
+        self.kernel.browser_tick_count()
     }
 
     /// The state a trait instance holds: its current one, or its initial one while nothing has touched it (as after a
@@ -1576,6 +1560,6 @@ impl EmbeddedKernel {
 
     /// The host's report of whether `trait_name`'s rendered output is on screen (its `[visible]` ticks).
     pub fn set_trait_on_screen(&self, trait_name: &str, on_screen: bool) {
-        self.ticks.lock().set_on_screen(trait_name, on_screen);
+        self.kernel.set_on_screen(trait_name, on_screen);
     }
 }

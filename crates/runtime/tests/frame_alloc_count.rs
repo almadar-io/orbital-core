@@ -77,7 +77,9 @@ fn kernel(ticking: usize) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "bench").unwrap()
+    let k = EmbeddedKernel::new(schema, "bench").unwrap();
+    k.remount((0..ticking).map(|i| format!("FrameTicker{i}")).collect());
+    k
 }
 
 /// (allocations of one steady-state frame, mean ms per frame over `frames`).

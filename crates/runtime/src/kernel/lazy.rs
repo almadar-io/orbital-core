@@ -393,6 +393,7 @@ impl RuntimeKernel {
         let observer = self.lazy.observer.read().clone();
         for lazy in loaded {
             self.refuse_held_frames_that_misfit(&lazy.traits);
+            self.show_waiting_states(&lazy.traits);
             self.store_calls.end_driven_by(&lazy.orbitals);
             if let (Some(observer), Some(schema)) = (&observer, self.registered_schema(&lazy.schema)) {
                 observer(self, &schema);

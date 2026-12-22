@@ -334,9 +334,10 @@ impl RuntimeKernel {
         self.arm_kept_clock();
     }
 
-    /// The declared ticks of every registered program, their phases started again: run when a program is registered.
+    /// The declared ticks of every registered program, the lazy ones loaded so far included: run when a program lands.
     pub(super) fn reload_tick_clock(&self) {
-        *self.deadlines.clock.lock() = crate::tick_clock::TickClock::from_programs(&self.registered_programs());
+        let programs = self.registered_programs();
+        self.deadlines.clock.lock().redeclare(&programs);
         self.wake_moved();
     }
 
@@ -345,32 +346,49 @@ impl RuntimeKernel {
     /// runs (`tick_runs`), in that order. `calendar` is read only when a cron tick reaches its check.
     pub fn due_ticks_at(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
         self.free_quiet_sessions();
-        let mut due = {
-            let mut clock = self.deadlines.clock.lock();
-            let mut due = clock.due(now_ms, calendar);
-            if !clock.is_paused() {
-                due.extend(self.due_deadline_ticks());
-            }
-            due
-        };
-        due.retain(|(trait_name, tick)| self.tick_runs(trait_name, tick));
+        self.ticks_due(now_ms, calendar)
+    }
+
+    /// [`Self::due_ticks_at`] without the quiet sessions' expiry: a browser's frame, whose one session its page ends.
+    pub(crate) fn ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
+        let mut clock = self.deadlines.clock.lock();
+        let mut due = clock.due_among(now_ms, calendar, |trait_name, tick| self.tick_runs(trait_name, tick));
+        if !clock.is_paused() {
+            due.extend(self.due_deadline_ticks().into_iter().filter(|(trait_name, tick)| self.tick_runs(trait_name, tick)));
+        }
         due
     }
 
     /// The declared interval and cron ticks due at monotonic `now_ms`, deadlines aside: for a pass that fires the deadline
     /// rows each in the session that armed them.
     pub(super) fn declared_ticks_due(&self, now_ms: u64, calendar: impl FnMut() -> crate::tick_clock::Calendar) -> DueTicks {
-        self.deadlines.clock.lock().due(now_ms, calendar)
+        self.deadlines.clock.lock().due_among(now_ms, calendar, |trait_name, tick| self.tick_runs(trait_name, tick))
     }
 
     /// The one fact a host's clock needs: how many milliseconds after monotonic `now_ms` the next [`Self::due_ticks_at`]
     /// can answer anything, the declared ticks, the armed deadlines and a quiet session's expiry alike; `None` while nothing is ever due (no tick
     /// declared, or the clock paused with no deadline armed). A host sleeps until then.
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_tick_in_ms(now_ms).into_iter().chain(self.session_lives.next_expiry_in_ms()).min()
+    }
+
+    /// [`Self::next_wake_in_ms`] without the quiet sessions' expiry, as [`Self::ticks_due`] passes them: a tick this
+    /// kernel does not run (`tick_runs`) names no wake.
+    pub(crate) fn next_tick_in_ms(&self, now_ms: u64) -> Option<u64> {
         let clock = self.deadlines.clock.lock();
-        let ticks = clock.next_due_in_ms(now_ms);
+        let ticks = clock.next_due_among(now_ms, |trait_name, tick| self.tick_runs(trait_name, tick));
         let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
-        ticks.into_iter().chain(deadline).chain(self.session_lives.next_expiry_in_ms()).min()
+        ticks.into_iter().chain(deadline).min()
+    }
+
+    /// How many declared ticks a browser's clock fires (EXEC-TICK-3).
+    pub(crate) fn browser_tick_count(&self) -> usize {
+        self.deadlines.clock.lock().count_among(|trait_name, tick| self.browser_fires_tick(trait_name, tick))
+    }
+
+    /// The host's report of whether `trait_name`'s rendered output is on screen (its `[visible]` ticks).
+    pub(crate) fn set_on_screen(&self, trait_name: &str, on_screen: bool) {
+        self.deadlines.clock.lock().set_on_screen(trait_name, on_screen);
     }
 
     /// Which of [`Self::next_wake_in_ms`]'s sources name 0 ms at monotonic `now_ms`: a declared tick due, an armed deadline
@@ -379,7 +397,7 @@ impl RuntimeKernel {
         let mut sources = Vec::new();
         let paused = {
             let clock = self.deadlines.clock.lock();
-            for (trait_name, tick, kind, in_ms) in clock.rows(now_ms) {
+            for (trait_name, tick, kind, in_ms) in clock.rows(now_ms, |trait_name, tick| self.tick_runs(trait_name, tick)) {
                 if in_ms == 0 {
                     sources.push(format!("{kind} tick {trait_name}.{tick} is due"));
                 }
@@ -402,8 +420,7 @@ impl RuntimeKernel {
         sources
     }
 
-    /// How many milliseconds until the next armed deadline tick is due; `None` with none armed. A client's embedded
-    /// clock runs its interval ticks itself and adds only this.
+    /// How many milliseconds until the next armed deadline tick is due; `None` with none armed.
     pub fn next_deadline_in_ms(&self) -> Option<u64> {
         self.next_deadline_ms().map(|due| (due - self.clock_now()).max(0.0).ceil() as u64)
     }
@@ -498,7 +515,7 @@ impl RuntimeKernel {
     pub(crate) fn clock_rows(&self) -> Result<Vec<ClockRow>, String> {
         let now = self.clock_now();
         let mut rows: Vec<ClockRow> = Vec::new();
-        for (trait_name, tick, kind, in_ms) in self.deadlines.clock.lock().rows(self.clock_monotonic_ms()) {
+        for (trait_name, tick, kind, in_ms) in self.deadlines.clock.lock().rows(self.clock_monotonic_ms(), |trait_name, tick| self.tick_runs(trait_name, tick)) {
             let listed = self.entity_source.list(&self.tick_entity_type(&trait_name)).map_err(|error| format!("clock/table: the rows of {trait_name}'s {tick} tick could not be listed: {error}"))?;
             let covered = self.tick_rows(&trait_name, super::RUNTIME_SINGLETON, &listed).into_iter().filter_map(|row| row.entity_id).collect();
             rows.push(ClockRow { key: format!("{trait_name}.{tick}"), at: now + in_ms as f64, trait_name, kind, tick, rows: covered, session: None });

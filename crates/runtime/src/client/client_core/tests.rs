@@ -900,7 +900,7 @@ fn ticking_schema(ticks: serde_json::Value) -> OrbitalSchema {
                 },
                 "ticks": ticks
             }],
-            "pages": []
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "T" }] }]
         }]
     })))
     .unwrap()
@@ -916,6 +916,7 @@ fn kernel_core(ticks: serde_json::Value) -> ClientCore {
 fn a_frame_tick_runs_through_the_kernel_frame_on_every_host_frame() {
     let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]);
     let twin = crate::embed::EmbeddedKernel::new(ticking_schema(ticks.clone()), "twin").unwrap();
+    twin.remount(vec!["T".to_string()]);
     let wire = twin
         .frame(0)
         .unwrap()

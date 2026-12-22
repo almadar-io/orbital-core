@@ -834,6 +834,9 @@ impl crate::kernel::Turn<'_> {
 #[derive(Default)]
 pub(super) struct InboundViews {
     views: Mutex<HashMap<String, Confirmed>>,
+    /// The states a host sent of server-run traits whose lazy orbital is still pending (EXEC-LOAD-2), keyed as a `state`
+    /// op is: each is shown when its page's program lands.
+    waiting_states: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl InboundViews {
@@ -945,10 +948,7 @@ impl RuntimeKernel {
         delta.ops.iter().any(|op| match op {
             FrameOp::Put { frame, .. } | FrameOp::Del { frame } => self.frame_home(frame).is_some() || self.frame_of_pending_lazy_trait(frame),
             FrameOp::Set { frames } => frames.iter().any(|(frame, _)| self.frame_home(frame).is_some() || self.frame_of_pending_lazy_trait(frame)),
-            FrameOp::State { frame, .. } => {
-                let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame.as_str(), |(t, _)| t);
-                self.trait_dispatch_mode(trait_name).is_some()
-            }
+            FrameOp::State { frame, .. } => self.host_mode_of(frame).is_some(),
             FrameOp::Clear => false,
         })
     }
@@ -994,8 +994,8 @@ impl RuntimeKernel {
                 FrameOp::Put { frame, fields } => writes.push((frame, fields)),
                 FrameOp::Set { frames } => writes.extend(frames.iter().map(|(frame, fields)| (frame, fields))),
                 FrameOp::State { frame, .. } => {
-                    let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame.as_str(), |(t, _)| t);
-                    if self.trait_dispatch_mode(trait_name).is_none() {
+                    if self.host_mode_of(frame).is_none() {
+                        let trait_name = state_instance_parts(frame).0;
                         return Err(KernelError::InvalidResponse(format!("it moves the state of trait `{trait_name}`, which this program does not declare")));
                     }
                 }
@@ -1042,7 +1042,38 @@ impl RuntimeKernel {
 
     /// Whether this client owns the state of trait instance `instance`: only a server-run trait's is the host's (EXEC-DIST-4).
     fn state_owned_here(&self, instance: &str) -> bool {
-        self.trait_dispatch_mode(state_instance_parts(instance).0) != Some(DispatchMode::PersistedAwaited)
+        self.host_mode_of(instance) != Some(DispatchMode::PersistedAwaited)
+    }
+
+    /// The dispatch mode of the trait `instance` is of: a registered trait's own, else the one its pending lazy stub names.
+    fn host_mode_of(&self, instance: &str) -> Option<DispatchMode> {
+        let trait_name = state_instance_parts(instance).0;
+        self.trait_dispatch_mode(trait_name).or_else(|| self.lazy_trait_mode(trait_name))
+    }
+
+    /// Show the states that waited for the lazy orbital holding `traits`, now that it is loaded; one its trait does not
+    /// declare is refused.
+    pub(super) fn show_waiting_states(&self, traits: &[String]) {
+        let mut landed: Vec<(String, String)> = Vec::new();
+        self.inbound_views.waiting_states.lock().retain(|instance, state| {
+            let waits = !traits.iter().any(|t| t == state_instance_parts(instance).0);
+            if !waits {
+                landed.push((instance.clone(), state.clone()));
+            }
+            waits
+        });
+        if landed.is_empty() {
+            return;
+        }
+        let program = self.program();
+        landed.retain(|(instance, state)| {
+            let declared = program.trait_definitions.get(state_instance_parts(instance).0).is_some_and(|def| def.state_machine.states.iter().any(|s| s.name == *state));
+            if !declared {
+                tracing::warn!(%instance, %state, "refused a state held for a lazy page: its trait does not declare it");
+            }
+            declared
+        });
+        self.program_turn().restate_client(&landed);
     }
 
     /// The frame key a client slot folds under: the slot's key, with its row when that is not the singleton.
@@ -1092,7 +1123,14 @@ impl crate::kernel::Turn<'_> {
         let owners = Owners { here: &here, state_here: &state_here };
         let folded = self.fold_client(&key, delta.is_some(), delta, &owners);
         let writes = self.paint_client(&folded.paint, &here);
-        let moved = self.restate_client(&folded.states);
+        if folded.applied.iter().any(FrameDelta::is_snapshot) {
+            self.inbound_views.waiting_states.lock().clear();
+        }
+        let (waiting, shown): (Vec<_>, Vec<_>) = folded.states.into_iter().partition(|(instance, _)| self.trait_dispatch_mode(state_instance_parts(instance).0).is_none());
+        if !waiting.is_empty() {
+            self.inbound_views.waiting_states.lock().extend(waiting);
+        }
+        let moved = self.restate_client(&shown);
         for applied in &folded.applied {
             if let Some(identity) = &applied.identity {
                 self.mirror_identity(identity);

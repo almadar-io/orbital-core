@@ -529,7 +529,7 @@ fn driver_score(k: &orbital_core_runtime::embed::EmbeddedKernel) -> Option<Value
 #[test]
 fn exec_tick_a_frame_seals_every_tick_s_own_writes_before_the_cascades_that_read_them() {
     let k = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(false, json!(["set", "@entity.score", ["+", "@entity.score", 100]])), "c").unwrap();
-    k.kernel().program_turn().remount_traits(["Driver", "Rival"]);
+    k.remount(vec!["Driver".to_string(), "Rival".to_string()]);
     k.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     assert!(k.frame(0).unwrap().is_none());
     let frame = k.frame(1000).unwrap().expect("both ticks fire");
@@ -545,13 +545,13 @@ fn exec_tick_a_frame_seals_every_tick_s_own_writes_before_the_cascades_that_read
 fn exec_tick_a_frame_orders_two_ticks_as_the_server_role_tick_path_does() {
     let surge = json!(["set", "@entity.score", 10]);
     let frame_kernel = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge.clone()), "c").unwrap();
-    frame_kernel.kernel().program_turn().remount_traits(["Driver", "Rival"]);
+    frame_kernel.remount(vec!["Driver".to_string(), "Rival".to_string()]);
     frame_kernel.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     frame_kernel.frame(0).unwrap();
     frame_kernel.frame(1000).unwrap().expect("both ticks fire");
 
     let server = orbital_core_runtime::embed::EmbeddedKernel::new(tick_pair(true, surge), "c").unwrap();
-    server.kernel().program_turn().remount_traits(["Driver", "Rival"]);
+    server.remount(vec!["Driver".to_string(), "Rival".to_string()]);
     server.dispatch("Driver", None, "INIT", Value::Null).unwrap();
     for (trait_name, tick) in [("Rival", "surge"), ("Driver", "beat")] {
         server.kernel().program_turn().dispatch_tick_unrepainted("M", trait_name, None, tick, Some("c")).unwrap();

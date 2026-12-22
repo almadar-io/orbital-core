@@ -23,7 +23,9 @@ fn kernel(effects: Value) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "tab-1").unwrap()
+    let k = EmbeddedKernel::new(schema, "tab-1").unwrap();
+    k.remount(vec!["Editor".to_string()]);
+    k
 }
 
 fn frame_json(k: &EmbeddedKernel) -> Value {

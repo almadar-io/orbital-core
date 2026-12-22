@@ -119,7 +119,6 @@ impl RuntimeKernel {
         self.store_calls.end_driven_by(&orbitals);
         if file.is_empty() {
             self.end_open_calls_re_registered(&schema_name);
-            self.reload_tick_clock();
         }
         Ok(())
     }
@@ -168,6 +167,7 @@ impl RuntimeKernel {
             self.first_runs_left.store(held.len(), std::sync::atomic::Ordering::Relaxed);
         }
         self.records.mark_all_frames();
+        self.reload_tick_clock();
         self.lazy_landed(landed.lazy);
         Ok(())
     }
