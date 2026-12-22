@@ -482,6 +482,8 @@ struct Pages {
     nav_labels: BTreeMap<String, String>,
     /// The session's locale when the open page was entered.
     entered_locale: Option<String>,
+    /// The open page has mounted nothing: its access is not decided yet.
+    waiting: bool,
 }
 
 impl Pages {
@@ -947,6 +949,7 @@ impl ClientPort {
     fn record_visit(&self, visit: Visit, step: HistoryStep) -> HistoryStep {
         let mut state = self.state.lock();
         let pages = &mut state.pages;
+        pages.waiting = false;
         match pages.current.replace(visit) {
             Some(left) if step != HistoryStep::Back => {
                 pages.history.push(left);
@@ -956,6 +959,20 @@ impl ClientPort {
             None if step == HistoryStep::Push => HistoryStep::Replace,
             None => step,
         }
+    }
+
+    /// Whether the credential just told changes what the open page may do: it waited for one, it is the host's sign-in
+    /// page, or it is now denied. A page already mounted stays as it was opened: entering it again mounts nothing, and
+    /// the host would paint that in its place (G-CROSS-1306).
+    fn credential_moves_page(&self) -> bool {
+        let (path, waiting) = {
+            let state = self.state.lock();
+            let Some(current) = &state.pages.current else { return false };
+            (current.path.clone(), state.pages.waiting)
+        };
+        waiting
+            || orbital_core_base::schema::types::is_host_sign_in_route(&path)
+            || !matches!(self.kernel.page_circuit(&path), Ok(circuit) if !matches!(circuit.access, crate::kernel::page_circuit::PageAccessVerdict::Denied { .. }))
     }
 
     /// Put the opened page on its orbital's trail: a page already on it cuts the trail back to it (taking the crumb when
@@ -1142,6 +1159,7 @@ impl ClientPort {
         }
         if circuit.access == crate::kernel::page_circuit::PageAccessVerdict::Pending {
             let history = self.record_visit(visit.clone(), step);
+            self.state.lock().pages.waiting = true;
             self.out(page_out(&visit.params, history, Vec::new(), Vec::new()));
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
@@ -1262,7 +1280,8 @@ impl ClientPort {
             }
             ClientIn::Credential { credential } => {
                 let held = matches!(credential, crate::kernel::page_circuit::HostCredential::Held);
-                let reopen = if self.kernel.embedded.kernel().set_host_credential(credential) { self.state.lock().pages.current.take() } else { None };
+                let changed = self.kernel.embedded.kernel().set_host_credential(credential);
+                let reopen = if changed && self.credential_moves_page() { self.state.lock().pages.current.take() } else { None };
                 let return_to = |visit: &Visit| match visit.params.get("returnTo") {
                     Some(Value::String(path)) if held && orbital_core_base::schema::types::is_host_sign_in_route(&visit.path) => Some(path.to_string()),
                     _ => None,

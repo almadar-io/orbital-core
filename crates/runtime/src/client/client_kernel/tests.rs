@@ -3758,6 +3758,60 @@ fn edge_g_cross_1302_an_unreadable_kept_store_ends_the_wait() {
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("idb: quota"))), "{outs:?}");
 }
 
+/// G-CROSS-1306: a kept identity admits a gated page before the host says it holds the credential, and the page's mount
+/// begins; the held credential then says nothing new, so the page stays as it was opened and is not opened again over
+/// its own mount. Control: with nothing kept the page waits for the credential, then opens once.
+#[test]
+fn g_cross_1306_a_page_a_kept_identity_admitted_is_not_opened_again_when_the_credential_is_held() {
+    use crate::kernel::page_circuit::HostCredential;
+    let opened = |identity: Option<serde_json::Value>| {
+        let port = gated_port();
+        port.post(ClientIn::Kept { identity: identity.map(|user| from_json_value(&serde_json::json!({ "user": user })).unwrap()), locale: None, trails: None, unread: None });
+        port.post(navigate("/vault"));
+        port.run(0);
+        let before = taken(&port);
+        port.post(ClientIn::Credential { credential: HostCredential::Held });
+        port.run(0);
+        let after = taken(&port);
+        ((verdicts(&before), seeds_mounted(&before)), (verdicts(&after), seeds_mounted(&after)))
+    };
+    let vault = |verdict| vec![(Some("Vault".to_string()), verdict)];
+    let (before, after) = opened(Some(serde_json::json!({ "id": "u1", "name": "Ada" })));
+    assert_eq!((before.0, before.1.len()), (vault("admitted"), 1), "the kept identity opens the page");
+    assert!(after.0.is_empty() && after.1.is_empty(), "the page is open already: {after:?}");
+    let (before, after) = opened(None);
+    assert_eq!((before.0, before.1.len()), (vault("pending"), 0), "control: nothing kept, so the page waits");
+    assert_eq!((after.0, after.1.len()), (vault("admitted"), 1), "control: and opens once");
+}
+
+/// Edge of G-CROSS-1306: a page that waited stays the one the credential opens although an identity arrived meanwhile,
+/// and a page opened under a held credential is still left when the host says it holds none.
+#[test]
+fn edge_g_cross_1306_a_waiting_page_opens_and_a_denied_one_is_left() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+    port.post(navigate("/vault"));
+    port.run(0);
+    assert_eq!(verdicts(&taken(&port)), [(Some("Vault".to_string()), "pending")]);
+    port.post(ClientIn::Kept { identity: Some(from_json_value(&serde_json::json!({ "user": { "id": "u1" } })).unwrap()), locale: None, trails: None, unread: None });
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!((verdicts(&outs), seeds_mounted(&outs)), (vec![(Some("Vault".to_string()), "admitted")], vec!["DetailTrait".to_string()]));
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(navigate("/vault"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+    port.run(0);
+    assert!(verdicts(&taken(&port)).is_empty(), "a sign-in being restored again leaves the open page");
+    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.run(0);
+    assert_eq!(verdicts(&taken(&port)), [(Some("Vault".to_string()), "denied"), (Some("ListPage".to_string()), "admitted")]);
+}
+
 /// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.
 #[test]
 fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {
