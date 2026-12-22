@@ -455,10 +455,46 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
         recorded_mount(Some("/home"), true),
         [
             ("session:a".to_string(), RecordedMessage::Dispatch, Some("$MOUNT".to_string()), home.clone()),
-            ("session:a".to_string(), RecordedMessage::HostRun, None, None),
             ("session:a".to_string(), RecordedMessage::Dispatch, None, home),
         ]
     );
+}
+
+fn recorded_of(schedule: &Schedule) -> Vec<(String, RecordedMessage)> {
+    schedule.recorded().into_iter().map(|entry| (entry.process, entry.message)).collect()
+}
+
+fn free_followed() -> (Served, Arc<Schedule>) {
+    let served = served(viewer_program_with(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Chain" }] }])));
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    schedule.run_free();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    (served, schedule)
+}
+
+#[test]
+fn an_answered_dispatch_records_only_its_input() {
+    let (served, schedule) = free_followed();
+    let send = || {
+        let start = orbital_core_runtime::kernel::viewer_dispatch::event_start("Chain".to_string(), None, "SECOND".to_string(), Value::Null, None, None, None);
+        served.kernel.host_turn(Some("a")).send_viewer_dispatch(ViewerDispatch::new(Some("a".to_string()), None, start).naming("Chain", "SECOND")).ok().expect("sent to a's owner")
+    };
+    let (told, heard) = std::sync::mpsc::channel();
+    send().then_posted(Arc::clone(&served.kernel), Some("a".to_string()), Box::new(move |landed| told.send(landed.is_ok()).expect("the test listens")));
+    assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(30)), Ok(true));
+    send().wait().expect("the second dispatch runs");
+    let dispatch = ("session:a".to_string(), RecordedMessage::Dispatch);
+    until("both dispatches are recorded", || recorded_of(&schedule).iter().filter(|entry| **entry == dispatch).count() == 2);
+    assert_eq!(recorded_of(&schedule), [dispatch.clone(), dispatch]);
+}
+
+#[test]
+fn control_a_host_run_still_records_host_run() {
+    let (served, schedule) = free_followed();
+    served.kernel.post_host_run(Some("a"), false, Box::new(|_| {}));
+    until("the host run is recorded", || !recorded_of(&schedule).is_empty());
+    assert_eq!(recorded_of(&schedule), [("session:a".to_string(), RecordedMessage::HostRun)]);
 }
 
 /// `a` mounts `/home` and opens its live stream; with `end`, the stream drops and its session ends. Then `a`'s dispatch is

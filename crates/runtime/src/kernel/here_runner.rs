@@ -718,7 +718,7 @@ pub(super) mod tests {
                         Ok(Value::Null)
                     }))
                 };
-                PendingRequest { id: crate::resumable::RequestId::from_raw(n), request: IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None } }
+                PendingRequest { id: crate::resumable::RequestId::from_raw(n), request: IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None, reply: None } }
             })
             .collect()
     }
@@ -849,7 +849,7 @@ pub(super) mod tests {
         let done = Done::default();
         let slot = Arc::clone(&done);
         let work = GuestWorkOnce::later(Box::new(move |land| *slot.lock() = Some(Box::new(land))));
-        let mut requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None } }];
+        let mut requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None, reply: None } }];
         if with_host_ask {
             requests.push(PendingRequest { id: crate::resumable::RequestId::from_raw(2), request: IoRequest::Clock });
         }

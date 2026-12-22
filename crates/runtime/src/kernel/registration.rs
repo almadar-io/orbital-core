@@ -117,7 +117,6 @@ impl RuntimeKernel {
         self.store_calls.end_driven_by(&orbitals);
         if file.is_empty() {
             self.end_open_calls_re_registered(&schema_name);
-            self.reload_tick_clock();
         }
         Ok(())
     }
@@ -166,6 +165,7 @@ impl RuntimeKernel {
             self.first_runs_left.store(held.len(), std::sync::atomic::Ordering::Relaxed);
         }
         self.records.mark_all_frames();
+        self.reload_tick_clock();
         self.lazy_landed(landed.lazy);
         Ok(())
     }
@@ -299,9 +299,7 @@ impl RuntimeKernel {
             let table = Arc::make_mut(&mut next.entity_policies);
 
             for orbital in &schema.orbitals {
-                for entity_ref in std::iter::once(&orbital.entity)
-                    .chain(orbital.auxiliary_entities.iter().flatten())
-                {
+                for entity_ref in orbital.entity_refs() {
                     if let EntityRef::Inline(def) = entity_ref {
                         table.insert(
                             def.name.clone(),
@@ -365,9 +363,7 @@ impl RuntimeKernel {
         {
             let defs = Arc::make_mut(&mut next.entity_definitions);
             for orbital in &schema.orbitals {
-                for entity_ref in std::iter::once(&orbital.entity)
-                    .chain(orbital.auxiliary_entities.iter().flatten())
-                {
+                for entity_ref in orbital.entity_refs() {
                     if let EntityRef::Inline(def) = entity_ref {
                         defs.insert(def.name.clone(), Arc::new(def.clone()));
                     }
@@ -388,9 +384,7 @@ impl RuntimeKernel {
             let defs = Arc::clone(&next.entity_definitions);
             let defaults = Arc::make_mut(&mut next.entity_defaults);
             for orbital in &schema.orbitals {
-                for entity_ref in std::iter::once(&orbital.entity)
-                    .chain(orbital.auxiliary_entities.iter().flatten())
-                {
+                for entity_ref in orbital.entity_refs() {
                     if let EntityRef::Inline(def) = entity_ref {
                         if let Some(registered) = defs.get(&def.name) {
                             defaults.insert(
@@ -571,9 +565,7 @@ impl RuntimeKernel {
     pub(super) fn bind_program_rows(&self, schema: &OrbitalSchema) {
         let client = self.effect_executor.environment() == RuntimeEnvironment::Client;
         for orbital in &schema.orbitals {
-            for entity_ref in
-                std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten())
-            {
+            for entity_ref in orbital.entity_refs() {
                 if let EntityRef::Inline(def) = entity_ref {
                     if let Some(collection) = &def.collection {
                         self.entity_source.bind_collection(&def.name, collection);
@@ -643,9 +635,7 @@ impl RuntimeKernel {
                     return Err(collision("trait", trait_name));
                 }
             }
-            for entity in
-                std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten())
-            {
+            for entity in orbital.entity_refs() {
                 if let EntityRef::Inline(def) = entity {
                     if definitions.contains_key(&def.name) {
                         return Err(collision("entity", &def.name));

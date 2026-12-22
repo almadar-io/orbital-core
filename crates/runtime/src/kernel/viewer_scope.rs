@@ -707,41 +707,54 @@ impl RuntimeKernel {
         crate::entity_access::bind_held(directives, &self.program().identity_fields, &*self.io, ctx)
     }
 
-    /// Narrow `rows` to the ones `user` may read, using the entity's declared `@read` policy.
-    ///
-    /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
-    pub fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) {
-        let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity_type), entity_type, crate::entity_access::ReadSite::VIEWER)
-            .policy()
-            .cloned();
-        if policy.is_none() {
-            return;
+    /// [`Self::held_ctx`] for a read, which a failed membership read fails.
+    pub(crate) fn held_read_ctx<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        match crate::entity_access::bind_held_read(directives, &self.program().identity_fields, &*self.io, ctx) {
+            (_, Some(fault)) => Err(fault),
+            (bound, None) => Ok(bound),
         }
-        let mut ctx = BindingContext::new();
-        ctx.set_user(user.clone());
-        let ctx = self.held_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx);
-        apply_read_access(rows, policy.as_ref(), None, &ctx, entity_type);
     }
 
-    /// Whether `viewer` may read the row a live item carries: the `@read` policy of the entity the emitting trait is
-    /// bound to (the JS twin: `isRowVisibleToViewer`). An item whose entity does not resolve, or whose entity declares no
-    /// policy, is visible to everyone.
+    /// Narrow `rows` to the ones the client viewing as `user` may be sent: the read gate at a client's site, so a
+    /// refused entity (and `@read server`) leaves none.
+    ///
+    /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
+    fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) -> Result<(), crate::entity_access::ReadFault> {
+        let client = crate::entity_access::ReadSite { program_step: false, client_step: true };
+        let policy = match crate::entity_access::read_gate(self.program().entity_policies.get(entity_type), entity_type, client) {
+            crate::entity_access::ReadScope::Unscoped => return Ok(()),
+            crate::entity_access::ReadScope::Scoped(policy) => policy,
+            crate::entity_access::ReadScope::Refused(_) => {
+                rows.clear();
+                return Ok(());
+            }
+        };
+        let mut ctx = BindingContext::new();
+        ctx.set_user(user.clone());
+        let ctx = self.held_read_ctx(&[policy.value()], &ctx)?;
+        apply_read_access(rows, Some(&policy), None, &ctx, entity_type)
+    }
+
+    /// Whether the client viewing as `viewer` may be sent the row a live item carries: the read gate and `@read` of the
+    /// entity the emitting trait is bound to (the JS twin: `isRowVisibleToViewer`). One readable judged row admits the
+    /// item; a row that cannot be judged is an error. An item whose trait or entity does not resolve is visible to
+    /// everyone.
     pub fn live_item_visible_to(
         &self,
         item: &crate::effects::LiveBroadcastItem,
         viewer: &Value,
-    ) -> bool {
+    ) -> Result<bool, KernelError> {
         let Some(entity) = item
             .source
             .r#trait
             .as_deref()
             .and_then(|t| self.linked_entity_of(t))
         else {
-            return true;
+            return Ok(true);
         };
         let mut rows = item.judged_rows();
-        self.retain_readable_by(&entity, &mut rows, viewer);
-        !rows.is_empty()
+        self.retain_readable_by(&entity, &mut rows, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
+        Ok(!rows.is_empty())
     }
 }
 

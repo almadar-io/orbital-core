@@ -45,7 +45,7 @@ impl RuntimeKernel {
             .as_ref()
             .map_or(crate::process_result::RUNTIME_SINGLETON, |tick| &*tick.state_entity)
             .to_string();
-        let rows = self.tick_rows(&plan.trait_name, &held, &rows);
+        let rows = self.tick_rows(&plan.trait_name, &held, &rows).map_err(KernelError::Internal)?;
         let tick_name = plan.tick.as_ref().map(|tick| tick.name.to_string()).unwrap_or_default();
         let due = plan.tick.as_ref().is_some_and(|tick| tick.due);
         let kept: std::collections::HashSet<String> = by
@@ -524,7 +524,7 @@ impl crate::kernel::Turn<'_> {
         loop {
             break match stage {
                 Stage::Released(cascade) => {
-                    if !self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope)? {
+                    if !self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope, true)? {
                         *stage = Stage::MakeRows;
                     }
                     Ok(Flow::More)
@@ -565,7 +565,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 Stage::Made(made) => {
                     let super::MadeStage { cascade, owed } = &mut **made;
-                    let more = self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope);
+                    let more = self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope, true);
                     owed.extend(cascade.drops.drain(..));
                     if !more? {
                         let owed = std::mem::take(owed);
@@ -593,12 +593,13 @@ impl crate::kernel::Turn<'_> {
                         *stage = Stage::Main(main);
                         return Ok(Flow::More);
                     };
-                    let from = self.current_state_name(scope, Some(eid));
+                    let from = self.current_state_of(scope, Some(eid));
                     let frame = self.step_frame(scope, eid);
                     if self.step_io().suspended() {
                         return Err(Fault::Suspended);
                     }
-                    let visit = visited.visit(scope, event_name, &from, payload, &VisitFrame::of(&frame));
+                    // An unregistered scope steps nothing and has no state to file a visit under (EXEC-SEED-4).
+                    let visit = from.as_deref().map(|from| visited.visit(scope, event_name, from, payload, &VisitFrame::of(&frame)));
                     let remembered = keyed_rows::memory_scope(scope, eid, self.kernel().is_keyed_row(scope, eid));
                     let view = memory.view(&remembered, seed_delivery);
                     self.note_step(scope, memory.delivered(), own.iter().chain(fanned.iter()));
@@ -635,7 +636,9 @@ impl crate::kernel::Turn<'_> {
                         return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
                     }
                     self.kernel().canonical_emits(scope, result.as_mut());
-                    visited.record(visit);
+                    if let Some(visit) = visit {
+                        visited.record(visit);
+                    }
                     if result.is_some() && !*isolated {
                         fanned.extend(self.release_mount_after(scope, eid, event_name));
                     }
@@ -684,7 +687,7 @@ impl crate::kernel::Turn<'_> {
                     Ok(Flow::More)
                 }
                 Stage::Main(cascade) => {
-                    if self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope)? {
+                    if self.cascade_unit(eid, cascade, RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope, true)? {
                         Ok(Flow::More)
                     } else {
                         Ok(Flow::Done)
@@ -711,26 +714,19 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<(), KernelError> {
         let mut cascade = Cascade::new(queue);
         let scope = UnitScope::of_turn(self);
-        loop {
-            match self.cascade_unit(
+        // A fold has no run to park: a call to another owner is refused (the `false`), so no unit of it is left pending.
+        while self
+            .cascade_unit(
                 eid,
                 &mut cascade,
                 RunState { visited: &mut *visited, memory: &mut *memory, outcomes: &mut *outcomes },
                 RunMode { parks: false },
                 &scope,
-            ) {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                // A client fold is a host's thread outside any turn: it drains the scheduler until its callee replies.
-                Err(fault) => match cascade.called.as_deref() {
-                    Some(pending) if matches!(fault, Fault::Suspended) && self.kernel().host_runner().is_none() && !crate::kernel::scheduler::here::in_turn() => {
-                        let waits = [super::owners::ChildWait::Owner(Arc::clone(pending.slot()))];
-                        self.wait_as_host(&waits)?;
-                    }
-                    _ => return Err(fault.into_kernel()),
-                },
-            }
-        }
+                false,
+            )
+            .map_err(Fault::into_kernel)?
+        {}
+        Ok(())
     }
 
     /// Re-render one embedded child under the payload its composer gave it. The child's lifecycle arm runs
@@ -756,12 +752,15 @@ impl crate::kernel::Turn<'_> {
             job.composed_with.clone()
         };
         let def = self.kernel().program().trait_definitions.get(&child).cloned();
-        let lifecycle = def.as_ref().and_then(|def| {
-            crate::callsite_capture::repaint_lifecycle_event(
-                def,
-                &self.current_state_name(&child, Some(eid)),
-            )
-        });
+        let lifecycle = match def.as_ref() {
+            Some(def) => {
+                let state = self
+                    .current_state_of(&child, Some(eid))
+                    .ok_or_else(|| KernelError::Internal(format!("registered trait {child} has no initial state")))?;
+                crate::callsite_capture::repaint_lifecycle_event(def, &state)
+            }
+            None => None,
+        };
         let result = match lifecycle {
             Some(event) => match self.process_event_composed(crate::kernel::dispatch::ComposedStep {
                 trait_name: &child,
@@ -843,6 +842,7 @@ impl crate::kernel::Turn<'_> {
         RunState { visited, memory, outcomes }: RunState<'_>,
         mode: RunMode,
         scope: &UnitScope,
+        may_call: bool,
     ) -> Result<bool, Fault> {
         if let Some(pending) = cascade.called.take() {
             if !pending.slot().ready() {
@@ -941,7 +941,9 @@ impl crate::kernel::Turn<'_> {
                                 return Err(fault);
                             }
                         };
-                        let initial = self.kernel().get_initial_state(&item.trait_name).unwrap_or_default();
+                        let Some(initial) = self.kernel().get_initial_state(&item.trait_name) else {
+                            return Err(Fault::Kernel(KernelError::Internal(format!("trait {} has no initial state", item.trait_name))));
+                        };
                         if !self.listen_guard_passes(crate::kernel::ListenGuard {
                             guard,
                             trait_name: &item.trait_name,
@@ -1019,6 +1021,13 @@ impl crate::kernel::Turn<'_> {
         let unit = UnitStep { item, row, keyed, queued_row, view, at_cap, delivered: memory.delivered(), room };
         let reply = match call {
             None => self.step_unit(unit, visited, &cascade.queue),
+            Some((_, to)) if !may_call => {
+                return Err(Fault::Kernel(KernelError::SelfWait(format!(
+                    "a client fold's delivery to {} calls {}, and the fold would wait on the reply inside its own turn (EXEC-CONC-9a)",
+                    unit.item.trait_name,
+                    to.spelled()
+                ))));
+            }
             Some((pool, to)) => {
                 cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, visited, scope)));
                 return Err(Fault::Suspended);
@@ -1183,13 +1192,16 @@ impl crate::kernel::Turn<'_> {
     fn step_unit(&self, unit: UnitStep, visited: &mut DispatchVisits, pending: &VecDeque<CascadeItem>) -> Result<UnitReply, UnitFailed> {
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room: _ } = unit;
         let eid = row.as_str();
-        let from = self.current_state_name(&item.trait_name, Some(eid));
+        // `None` is a source that only emits and is no registered trait: it steps nothing and files no visit.
+        let from = self.current_state_of(&item.trait_name, Some(eid));
         let frame = self.step_frame(&item.trait_name, eid);
         if self.step_io().suspended() {
             return Err(UnitFailed { fault: Fault::Suspended, requeue: Some(Box::new(item)) });
         }
-        let visit = (!item.completion)
-            .then(|| visited.visit_digested(&item.trait_name, &item.event, &from, item.payload_digest(), &VisitFrame::of(&frame)));
+        let visit = from
+            .as_deref()
+            .filter(|_| !item.completion)
+            .map(|from| visited.visit_digested(&item.trait_name, &item.event, from, item.payload_digest(), &VisitFrame::of(&frame)));
         // A step of a keyed row a viewer's request opened works for that viewer, whoever started it (EXEC-DIST-9).
         let works_for = if self.thread_session().is_none() {
             item.asker.clone().or_else(|| keyed.then(|| self.kernel().row_asker(&item.trait_name, eid)).flatten()).or_else(|| self.thread_asker())
@@ -1206,16 +1218,16 @@ impl crate::kernel::Turn<'_> {
             };
             let passes = {
                 let _steps = self.enter_unit_steps(&item.trait_name, &item.event, eid);
-                self.listen_guard_passes(crate::kernel::ListenGuard {
+                from.as_deref().is_some_and(|from| self.listen_guard_passes(crate::kernel::ListenGuard {
                     guard,
                     trait_name: &item.trait_name,
                     row: eid,
                     source_payload: &item.source_payload,
-                    from: &from,
+                    from,
                     now: self.stamp_now(),
                     user: &viewer,
                     view: &view,
-                })
+                }))
             };
             if !passes {
                 debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked");
@@ -1224,10 +1236,9 @@ impl crate::kernel::Turn<'_> {
             }
         }
         if let Some(cap) = at_cap {
-            let visit = match visit {
-                Some(v) => v,
-                None => visited.visit_digested(&item.trait_name, &item.event, &from, item.payload_digest(), &VisitFrame::of(&frame)),
-            };
+            let visit = visit.or_else(|| {
+                from.as_deref().map(|from| visited.visit_digested(&item.trait_name, &item.event, from, item.payload_digest(), &VisitFrame::of(&frame)))
+            });
             let cut = crate::process_result::CascadeCut {
                 cap,
                 trait_name: item.trait_name,
@@ -1419,7 +1430,9 @@ impl crate::kernel::Turn<'_> {
                 return Ok(true);
             }
             Ok(UnitReply::Cut { visit, cut }) => {
-                visited.record(visit);
+                if let Some(visit) = visit {
+                    visited.record(visit);
+                }
                 let mut dropped: Vec<String> = Vec::new();
                 for name in std::iter::once(cut.trait_name.clone()).chain(
                     std::mem::take(&mut cascade.queue)
@@ -1522,7 +1535,7 @@ enum UnitReply {
     /// The called unit created its row and stepped the row's `ROW_INIT` (`init`) ahead of the delivery (EXEC-SEED-2).
     Initialised { init: Box<Result<UnitReply, UnitFailed>>, then: InitThen },
     /// The dispatch reached its cap at this delivery.
-    Cut { visit: orbital_core_eval::util::visit_key::Visit, cut: crate::process_result::CascadeCut },
+    Cut { visit: Option<orbital_core_eval::util::visit_key::Visit>, cut: crate::process_result::CascadeCut },
     Stepped(Box<SteppedUnit>),
 }
 
@@ -1700,5 +1713,73 @@ mod awaiting_sidecar_tests {
         let kernel = kernel();
         go(&kernel, json!([])).unwrap();
         assert_eq!(state(&kernel).as_deref(), Some("seen"));
+    }
+}
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod fold_call_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    /// A served kernel where `Line` is a keyed row of its own owner, listening to `Desk`.
+    fn keyed_rows() -> Arc<RuntimeKernel> {
+        let schema = from_json_value(&json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Job",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
+                { "name": "Line", "linkedEntity": "Job",
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "WORK" }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        kernel.register_schema(schema).unwrap();
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let native = Arc::new(crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+        ));
+        let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(
+            kernel.clone(),
+            native,
+            Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
+        ));
+        handles.completions.set_sink(sink.clone());
+        std::mem::forget(sink);
+        std::mem::forget(handles);
+        kernel
+    }
+
+    fn work() -> EmittedEvent {
+        EmittedEvent {
+            external: None,
+            event: "WORK".into(),
+            payload: Some(from_json_value(&json!({ "key": "k1" })).unwrap()),
+            source: Some(BusEventSource { orbital: Some("Work".to_string()), ..BusEventSource::from_trait("Desk") }),
+        }
+    }
+
+    #[test]
+    fn a_folds_delivery_that_must_call_another_owner_is_refused() {
+        let kernel = keyed_rows();
+        let refused = kernel.program_turn().deliver_emit_to_listeners(&work());
+        assert!(matches!(&refused, Err(KernelError::SelfWait(why)) if why.contains("Line")), "{refused:?}");
+    }
+
+    #[test]
+    fn control_a_folds_delivery_nobody_waits_on_is_sent() {
+        let kernel = keyed_rows();
+        kernel.program_turn().detached().deliver_emit_to_listeners(&work()).unwrap();
     }
 }

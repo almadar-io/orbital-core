@@ -8,10 +8,6 @@ use crate::kernel::deadlines::DueTick;
 use orbital_core_base::operator_options::{ClockSubmitArm, ClockSubmitCancel, ClockSubmitTake};
 use orbital_core_base::os_grants::ClockKind;
 
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
-}
-
 /// One command of a `clock/submit` list, read and checked.
 #[derive(Debug, Clone)]
 pub(crate) enum ClockCommand {
@@ -77,11 +73,11 @@ impl RuntimeKernel {
                     return Err(ProcFailure::new("not-found", format!("arm: no trait {trait_name}")));
                 }
                 let replaced = self.arm_event(session, key, trait_name, event, *at).map_err(|message| ProcFailure::new("invalid", format!("arm: {message}")))?;
-                Ok(record([("armed", Value::string(key.as_str())), ("replaced", Value::Bool(replaced))]))
+                Ok(Value::record([("armed", Value::string(key.as_str())), ("replaced", Value::Bool(replaced))]))
             }
             ClockCommand::Cancel { key } => {
                 if self.cancel_event(key) {
-                    Ok(record([("cancelled", Value::string(key.as_str()))]))
+                    Ok(Value::record([("cancelled", Value::string(key.as_str()))]))
                 } else {
                     Err(ProcFailure::new("not-found", format!("cancel: no deadline armed under {key}")))
                 }
@@ -112,7 +108,7 @@ impl RuntimeKernel {
                         }
                     })
                     .collect::<Vec<_>>();
-                Ok(record([("ticks", Value::array(ticks))]))
+                Ok(Value::record([("ticks", Value::array(ticks))]))
             }
         }
     }

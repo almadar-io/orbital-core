@@ -7,7 +7,7 @@ use super::view_record::FrameWrite;
 use super::*;
 use crate::effects::MountSeed;
 use crate::process_result::{ProcessEventResult, RUNTIME_SINGLETON};
-use orbital_core_base::failure::SessionRefusal;
+use orbital_core_base::failure::{Refusal, SessionRefusal};
 
 /// A request the kernel refused before any dispatch: the code and status every host answers it with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +20,14 @@ pub struct RequestFailure {
 impl RequestFailure {
     fn of(code: &'static str, status: u16, message: impl Into<String>) -> Self {
         Self { code, status, message: message.into() }
+    }
+
+    fn refused(refusal: Refusal, message: impl Into<String>) -> Self {
+        Self::of(refusal.code, refusal.status, message)
+    }
+
+    fn no_orbital(named: &str) -> Self {
+        Self::of("ORBITAL_NOT_FOUND", 404, format!("program/dispatch: no orbital declares {named}"))
     }
 
     /// `(message, code, status)`, as a host that answers a failure by those three reports it.
@@ -68,8 +76,9 @@ pub enum RequestPlan {
     Input { trait_name: String },
     /// The event to the trait the request names.
     Targeted { trait_name: String, delivery: Option<DeliveryRecord>, log: Option<DispatchLog> },
-    /// A mount batch: the seeds asked for, those the session has not already seeded, and the rows it restored.
-    Mount { seeds: Vec<MountSeed>, unseeded: Vec<MountSeed>, restored_rows: ValueMap, owed: std::collections::HashSet<String> },
+    /// A mount batch: the seeds asked for, those the session has not already seeded, those of them this server answers,
+    /// and the rows it restored.
+    Mount { seeds: Vec<MountSeed>, unseeded: Vec<MountSeed>, answered: Vec<MountSeed>, restored_rows: ValueMap, owed: std::collections::HashSet<String> },
     /// The event to each trait of the orbital whose held state handles it.
     Discover { handlers: Vec<String>, held: HashMap<String, String> },
 }
@@ -110,6 +119,160 @@ impl RequestRun {
 pub enum Opened {
     Answered(EventResponse),
     Run(Box<RequestRun>),
+}
+
+/// What a `.lolo` kernel's leg is begun for.
+pub enum LegSource<'a> {
+    /// A held tick, with the rows the host answered its [`RuntimeKernel::tick_rows_ask`] with, or why it could not.
+    Tick { trait_name: &'a str, tick: &'a str, listed: Result<Vec<Arc<Value>>, String> },
+    /// A held completion.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    Completion(&'a crate::os_host::completion::ParkedCompletion),
+    /// An opened events request.
+    Request(&'a RequestRun),
+}
+
+/// The run a `.lolo` kernel steps and the held states it starts from.
+#[derive(Debug, Clone)]
+pub struct LegRecord {
+    pub run: Value,
+    pub states: Value,
+}
+
+impl LegRecord {
+    fn of<const N: usize>(run: [(&'static str, Value); N], states: BTreeMap<String, String>) -> Self {
+        let states = ValueMap::from_iter(states.into_iter().map(|(key, state)| (key.into(), Value::from(state))));
+        Self { run: Value::record(run), states: Value::object(states) }
+    }
+}
+
+impl RuntimeKernel {
+    /// The seeds of `unseeded` a server answers: a declared trait's, unless the browser keeps its mount (EXEC-ENDPOINT-3a).
+    pub(super) fn answered_mount_seeds(&self, unseeded: &[MountSeed], owed: &std::collections::HashSet<String>) -> Vec<MountSeed> {
+        let left = self.mount_seeds_left_to_browser(owed);
+        let declared = &self.program().trait_definitions;
+        unseeded.iter().filter(|seed| declared.contains_key(&seed.r#trait) && !left.contains(&seed.r#trait)).cloned().collect()
+    }
+
+    /// The `{ run, states }` of a `.lolo` kernel's leg. A tick refused here is handed back to the clock.
+    pub fn leg_record(&self, source: LegSource<'_>) -> Result<LegRecord, RequestFailure> {
+        match source {
+            LegSource::Tick { trait_name, tick, listed } => {
+                self.tick_leg(trait_name, tick, listed).inspect_err(|_| self.tick_handed_back(trait_name, tick))
+            }
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            LegSource::Completion(parked) => self.completion_leg(parked),
+            LegSource::Request(run) => self.request_leg(run),
+        }
+    }
+
+    fn leg_traits_beside(&self, trait_name: &str) -> Result<Vec<String>, RequestFailure> {
+        let orbital = self.orbital_of_trait(trait_name).ok_or_else(|| RequestFailure::no_orbital(trait_name))?;
+        self.get_orbital(&orbital).map(|detail| detail.traits).ok_or_else(|| RequestFailure::no_orbital(&orbital))
+    }
+
+    fn tick_leg(&self, trait_name: &str, tick: &str, listed: Result<Vec<Arc<Value>>, String>) -> Result<LegRecord, RequestFailure> {
+        let failed = |message: String| {
+            RequestFailure::refused(Refusal::EVENT_PROCESSING_ERROR, format!("program/dispatch: tick {tick} of {trait_name}: {message}"))
+        };
+        let rows = listed.map_err(failed)?;
+        let traits = self.leg_traits_beside(trait_name)?;
+        let turn = self.program_turn();
+        let singleton = crate::process_result::RUNTIME_SINGLETON;
+        let covered = self.tick_rows(trait_name, singleton, &rows).map_err(failed)?;
+        let mut states: BTreeMap<String, String> = turn.held_states(&traits, Some(singleton)).into_iter().collect();
+        for row in covered.iter().filter(|row| row.entity_id.as_ref() == Some(&row.state_entity)) {
+            if let Some(state) = turn.held_states(&[trait_name.to_string()], Some(&row.state_entity)).remove(trait_name) {
+                states.insert(format!("{trait_name}#{}", row.state_entity), state);
+            }
+        }
+        // EXEC-TICK-5: the one firing of a `[runtime]` singleton covers no row, which a `.lolo` kernel's item names `""`.
+        let rows: Vec<String> = covered.into_iter().map(|row| match row.entity_id {
+            Some(id) => id,
+            None => String::new(),
+        }).collect();
+        Ok(LegRecord::of(
+            [
+                ("kind", Value::from("tick")),
+                ("trait", Value::from(trait_name.to_string())),
+                ("tick", Value::from(tick.to_string())),
+                ("rows", Value::from(rows)),
+                ("entityId", Value::from(singleton)),
+            ],
+            states,
+        ))
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn completion_leg(&self, parked: &crate::os_host::completion::ParkedCompletion) -> Result<LegRecord, RequestFailure> {
+        let traits = self.leg_traits_beside(&parked.site.trait_name)?;
+        let states = self.requester_turn(&parked.requester).held_states(&traits, Some(&parked.site.entity_id));
+        Ok(LegRecord::of(
+            [
+                ("kind", Value::from("completion")),
+                ("trait", Value::from(parked.site.trait_name.clone())),
+                ("event", Value::from(parked.event.clone())),
+                ("payload", parked.payload.clone()),
+                ("entityId", Value::from(parked.site.entity_id.clone())),
+                ("failure", Value::from(parked.site.emit.failure.clone().filter(|failure| !parked.failed && *failure != parked.event))),
+                ("key", Value::from(crate::resumable::program_call_key(&parked.key))),
+            ],
+            states.into_iter().collect(),
+        ))
+    }
+
+    fn request_leg(&self, run: &RequestRun) -> Result<LegRecord, RequestFailure> {
+        if run.session().is_none() {
+            return Err(RequestFailure::refused(Refusal::INVALID_REQUEST, "program/dispatch: a .lolo leg names its client (clientId)"));
+        }
+        let request = &run.request;
+        let traits = self.get_orbital(&run.orbital).map(|detail| detail.traits).ok_or_else(|| RequestFailure::no_orbital(&run.orbital))?;
+        let states: BTreeMap<String, String> =
+            self.host_turn(run.runs_in()).held_states(&traits, Some(&run.entity_id)).into_iter().collect();
+        let entity_id = Value::from(run.entity_id.clone());
+        let payload = run.payload.clone();
+        Ok(match &run.plan {
+            RequestPlan::Targeted { delivery: Some(_), .. } | RequestPlan::Targeted { log: Some(_), .. } => {
+                return Err(RequestFailure::of("UNSUPPORTED", 400, "program/dispatch: a leg continuing a delivered dispatch does not run on the .lolo kernel yet"))
+            }
+            RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => LegRecord::of(
+                [
+                    ("kind", Value::from("targeted")),
+                    ("trait", Value::from(trait_name.clone())),
+                    ("event", Value::from(request.event.clone())),
+                    ("payload", payload),
+                    ("entityId", entity_id),
+                ],
+                states,
+            ),
+            RequestPlan::Mount { answered, .. } => {
+                let seeds: Vec<Value> = answered
+                    .iter()
+                    .map(|seed| Value::record([("trait", Value::from(seed.r#trait.clone())), ("event", Value::from(seed.event.as_str()))]))
+                    .collect();
+                LegRecord::of(
+                    [
+                        ("kind", Value::from("mount")),
+                        ("seeds", Value::from(seeds)),
+                        ("route", Value::from(request.route.clone())),
+                        ("payload", payload),
+                        ("entityId", entity_id),
+                    ],
+                    states,
+                )
+            }
+            RequestPlan::Discover { handlers, .. } => LegRecord::of(
+                [
+                    ("kind", Value::from("discover")),
+                    ("traits", Value::from(handlers.clone())),
+                    ("event", Value::from(request.event.clone())),
+                    ("payload", payload),
+                    ("entityId", entity_id),
+                ],
+                states,
+            ),
+        })
+    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -197,9 +360,10 @@ impl crate::kernel::Turn<'_> {
                 return Ok(Opened::Answered(rejected));
             }
             let plan = self.prepare_mount(&restored, seeds, request.traits.as_deref(), request.entity_by_trait.as_ref(), Some(&entity_id));
-            RequestPlan::Mount { seeds: seeds.to_vec(), unseeded: plan.unseeded, restored_rows: plan.restored_rows, owed: plan.owed }
+            let answered = self.kernel().answered_mount_seeds(&plan.unseeded, &plan.owed);
+            RequestPlan::Mount { seeds: seeds.to_vec(), unseeded: plan.unseeded, answered, restored_rows: plan.restored_rows, owed: plan.owed }
         } else if request.mount_batch().is_some() {
-            RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), restored_rows: ValueMap::new(), owed: std::collections::HashSet::new() }
+            RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), answered: Vec::new(), restored_rows: ValueMap::new(), owed: std::collections::HashSet::new() }
         } else if let Some(trait_name) = request.target_trait.clone() {
             if !self.kernel().program().trait_definitions.contains_key(&trait_name) {
                 let refusal = orbital_core_base::failure::Refusal::TRAIT_NOT_FOUND;

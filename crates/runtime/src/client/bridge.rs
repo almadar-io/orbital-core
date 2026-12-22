@@ -647,7 +647,10 @@ impl KernelBridge {
         match driven {
             Driven::Replied => reply.wait(),
             Driven::Handed(_) => Err(crate::kernel::KernelError::Internal("the host's answers reached no dispatch parked on its asks".to_string()).into()),
-            Driven::Idle => Err(crate::kernel::KernelError::SelfWait("the bridge's dispatch can never be answered: nothing is runnable on its calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
+            Driven::Idle => {
+                kernel.owner_pool().withdraw(&reply);
+                Err(crate::kernel::KernelError::SelfWait("the bridge's dispatch can never be answered: nothing is runnable on its calling-thread scheduler, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into())
+            }
         }
     }
 

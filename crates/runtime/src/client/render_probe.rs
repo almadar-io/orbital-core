@@ -158,7 +158,6 @@ where
         let mut app = ClientCore::new(schema.clone(), Some(bridge));
         app.set_orbital(idx);
         app.init_all_traits_blocking();
-        app.settle(8);
         Ok(app)
     };
     let orbital_count = schema.orbitals.len();
@@ -277,7 +276,6 @@ where
             Some(&path.source_trait),
             Value::Object(payload.into_iter().collect()),
         );
-        app.settle(8);
 
         let opened = app
             .ui_slots
@@ -463,7 +461,6 @@ where
             app.seed_rows(trait_name, entity, held.clone())?;
         }
         app.init_all_traits_blocking();
-        app.settle(8);
         Ok(app)
     };
     let facts = ProgramFacts::new(schema)?;
@@ -472,7 +469,6 @@ where
     if event != "INIT" || entity.is_some() {
         app.seed_trait(trait_name, from, entity)?;
         app.drive_blocking(event, Some(trait_name), payload);
-        app.settle(8);
     }
     let cx = FactCx {
         trait_content: &trait_union,

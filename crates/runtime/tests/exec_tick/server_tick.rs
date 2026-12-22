@@ -617,3 +617,15 @@ fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
         assert_eq!(emitted(&drive(&server, tick(used, None), &["a"])), ["BG_PULSE"], "{used}");
     }
 }
+
+// G-ORBITAL-CORE-422: a declared tick the clock names 0 ms for is named by the kernel, so a host that wakes at 0 ms again
+// and again can log which tick holds it.
+#[test]
+fn a_declared_tick_due_now_is_named_as_the_zero_wake() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    let kernel = server.kernel();
+    let sources = kernel.zero_wake_sources(1_000);
+    assert!(sources.iter().any(|s| s.contains("interval tick") && s.contains(".beat")), "the uncaptured tick is named: {sources:?}");
+    server.tick_pass(1_000);
+    assert!(kernel.zero_wake_sources(1_001).is_empty(), "control: a captured 10 ms tick 1 ms later names no zero wake");
+}

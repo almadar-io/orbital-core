@@ -2,7 +2,7 @@
 //! step would otherwise find each time it runs. It checks structure, as BEAM's loader does, not types: every effect
 //! parses, every call head exists with an operand count the operator table allows, every entity's row shape builds,
 //! every declared shape written as text reads, every field default fits its field, and every literal record handed to
-//! a closed record parameter has exactly its fields.
+//! a closed record parameter has exactly its fields, and every trait's machine marks an initial state.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -35,6 +35,8 @@ pub const DEFAULT_MISFIT: &str = "ORB_LOAD_DEFAULT_MISFIT";
 pub const OPTION_SHAPE: &str = "ORB_LOAD_OPTION_SHAPE";
 /// An orbital, trait or emit id without its kind's prefix. Refuses the program whatever `LoadCheck` says.
 pub const ID_MALFORMED: &str = "ORB_LOAD_ID_MALFORMED";
+/// A trait whose machine marks no initial state. Refuses the program whatever `LoadCheck` says.
+pub const NO_INITIAL_STATE: &str = "ORB_LOAD_NO_INITIAL_STATE";
 
 /// The findings' own namespace, off by default: a sweep turns it on with
 /// `ALMADAR_LOG_LEVELS=almadar:runtime:load-check=debug`.
@@ -63,6 +65,27 @@ fn id_findings(schema: &OrbitalSchema) -> Vec<ValidationJsonError> {
         .into_iter()
         .map(|(path, fault)| finding(ID_MALFORMED, path, fault.to_string(), None, None))
         .collect()
+}
+
+/// Linking has inlined every bound body, and a reference resolves to an inline definition of the same program, so the
+/// inline definitions are every definition registration holds.
+fn initial_state_findings(schema: &OrbitalSchema) -> Vec<ValidationJsonError> {
+    let mut findings = Vec::new();
+    for orbital in &schema.orbitals {
+        for trait_ref in &orbital.traits {
+            let TraitReference::Inline(def) = trait_ref else { continue };
+            if orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(def).is_none() {
+                findings.push(finding(
+                    NO_INITIAL_STATE,
+                    format!("{}.{}", orbital.name, def.name),
+                    format!("trait {} of orbital {} marks no initial state", def.name, orbital.name),
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    findings
 }
 
 fn finding(code: &str, path: String, message: String, entity: Option<String>, field: Option<String>) -> ValidationJsonError {
@@ -96,9 +119,10 @@ impl RuntimeKernel {
     /// The check at load of `schema`, as `KernelConfig::load_check` says: off, reported (counted, logged at debug in
     /// [`LOG_NS`], the program registers) or enforced (a program with a finding is refused and nothing of it is loaded).
     pub(super) fn check_at_load(&self, schema: &OrbitalSchema) -> Result<(), KernelError> {
-        let ids = id_findings(schema);
-        if !ids.is_empty() {
-            return Err(KernelError::LoadRefused(Box::new(LoadRefusal { program: schema.name.clone(), findings: ids })));
+        let mut refused = id_findings(schema);
+        refused.extend(initial_state_findings(schema));
+        if !refused.is_empty() {
+            return Err(KernelError::LoadRefused(Box::new(LoadRefusal { program: schema.name.clone(), findings: refused })));
         }
         let mode = self.config.load_check;
         if mode == LoadCheck::Off {
@@ -161,7 +185,7 @@ pub fn check(schema: &OrbitalSchema) -> Vec<ValidationJsonError> {
             if let Some(types) = &orbital.types {
                 walk.aliases(types);
             }
-            for entity in std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten()) {
+            for entity in orbital.entity_refs() {
                 if let EntityRef::Inline(def) = entity {
                     walk.entity(def);
                 }
@@ -179,6 +203,7 @@ pub fn check(schema: &OrbitalSchema) -> Vec<ValidationJsonError> {
         });
     }
     walk.findings.extend(id_findings(schema));
+    walk.findings.extend(initial_state_findings(schema));
     walk.findings
 }
 
@@ -699,6 +724,41 @@ mod tests {
             );
         }
         kernel.register_schema(named("orb_A", "trt_A", "evt_A")).expect("well-formed ids register");
+    }
+
+    fn registered_with_states(states: serde_json::Value) -> Result<(), KernelError> {
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "Checked", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": id_only() },
+                "traits": [{ "name": "Flow", "linkedEntity": "Note", "stateMachine": { "states": states, "transitions": [] } }]
+            }]
+        }))
+        .unwrap();
+        let config = crate::config::KernelConfig { load_check: LoadCheck::Off, ..Default::default() };
+        RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
+            config,
+        )
+        .register_schema(schema)
+    }
+
+    #[test]
+    fn a_trait_with_no_marked_initial_state_is_refused_at_load() {
+        let refused = registered_with_states(json!([{ "name": "idle" }])).expect_err("an unmarked machine is refused");
+        assert!(
+            matches!(&refused, KernelError::LoadRefused(refusal) if refusal.findings.len() == 1
+                && refusal.findings[0].code == NO_INITIAL_STATE
+                && refusal.findings[0].path == "Main.Flow"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn control_a_trait_with_a_marked_initial_state_registers() {
+        registered_with_states(json!([{ "name": "idle", "isInitial": true }])).expect("a marked machine registers");
     }
 
     #[test]

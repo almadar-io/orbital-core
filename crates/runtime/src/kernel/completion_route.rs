@@ -102,7 +102,10 @@ impl crate::kernel::Turn<'_> {
         if let Some(refused) = self.kernel().refused_route(site, key, &event) {
             return DeliveredCompletion { event, payload, failed, result: Err(refused) };
         }
-        let mut route = self.begin_route(site, event, payload, failed);
+        let mut route = match self.begin_route(site, event.clone(), payload.clone(), failed) {
+            Ok(route) => route,
+            Err(refused) => return DeliveredCompletion { event, payload, failed, result: Err(refused) },
+        };
         loop {
             let result = self.post_route(site, &route, answer);
             if let RouteEnd::Done(result) = self.finish_route(site, key, &mut route, result) {
@@ -147,28 +150,28 @@ impl crate::kernel::Turn<'_> {
         };
         match drive(kernel, token, &reply, &mut on_ask)? {
             Driven::Replied => reply.wait(),
-            Driven::Idle => Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
+            Driven::Idle => {
+                kernel.owner_pool().withdraw(&reply);
+                Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into())
+            }
             Driven::Handed(_) => Err(KernelError::Internal("a poster that answers in place was handed an ask".to_string()).into()),
         }
     }
 
     /// A completion's route about to run `event` (P-058 L3): the site instance is kept first when a failure route may undo
     /// the run.
-    pub(crate) fn begin_route(&self, site: &CallSite, event: String, payload: Value, failed: bool) -> RouteRun {
+    pub(crate) fn begin_route(&self, site: &CallSite, event: String, payload: Value, failed: bool) -> Result<RouteRun, DispatchError> {
         let undoable = site.emit.failure.as_ref().is_some_and(|failure| site.emit.success.as_deref() == Some(event.as_str()) && *failure != event);
-        let before = undoable.then(|| {
-            let mut snapshot = self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str()));
-            if snapshot.state.is_empty() {
-                snapshot.state = self.kernel().get_initial_state(&site.trait_name).unwrap_or_default();
-            }
-            snapshot
-        });
-        RouteRun { event, payload, failed, phase: RoutePhase::First {
+        let mut before = undoable.then(|| self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str())));
+        if let Some(snapshot) = before.as_mut().filter(|snapshot| snapshot.state.is_empty()) {
+            snapshot.state = self.kernel().initial_state_of(&site.trait_name).map_err(DispatchError::Kernel)?;
+        }
+        Ok(RouteRun { event, payload, failed, phase: RoutePhase::First {
             before,
             #[cfg(not(target_arch = "wasm32"))]
             left: None,
             superseded: false,
-        } }
+        } })
     }
 
     /// Start the run of `route`'s event on its site's row.
@@ -416,6 +419,44 @@ mod tests {
         assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
     }
 
+    /// `DONE` posted to the asker.
+    fn done() -> ViewerDispatch {
+        let payload = from_json_value(&serde_json::json!({ "n": 1 })).unwrap();
+        let start = crate::kernel::viewer_dispatch::event_start("Asker".to_string(), None, "DONE".to_string(), payload, None, None, None);
+        ViewerDispatch::new(None, None, start)
+    }
+
+    fn asker_state(kernel: &RuntimeKernel) -> String {
+        kernel.program_turn().snapshot_trait("Asker", Some(crate::process_result::RUNTIME_SINGLETON)).state
+    }
+
+    // EXEC-CONC-14
+    #[test]
+    fn a_posted_dispatch_refused_as_a_self_wait_is_withdrawn_and_never_runs() {
+        let kernel = asker_kernel();
+        let held = kernel.program_turn().hold_parked_owner(None).expect("the program's process is held");
+        let ran = kernel.program_turn().post_answered(done(), &row_asks).map(drop).map_err(|e| e.to_string());
+        let error = ran.expect_err("nothing can run the held program");
+        assert!(error.contains("can never be answered"), "{error}");
+        assert_eq!(kernel.waiting_messages(), 0, "the refused dispatch is still queued");
+        drop(held);
+        kernel.settle_host_work();
+        assert!(matches!(asker_state(&kernel).as_str(), "" | "idle"), "the refused dispatch ran later");
+    }
+
+    #[test]
+    fn control_a_posted_dispatch_not_yet_runnable_stays_queued_and_runs_later() {
+        let kernel = asker_kernel();
+        let held = kernel.program_turn().hold_parked_owner(None).expect("the program's process is held");
+        let reply = kernel.program_turn().post_dispatch(done(), PostTo::Viewer);
+        kernel.settle_host_work();
+        assert_eq!((kernel.waiting_messages(), reply.ready()), (1, false));
+        drop(held);
+        kernel.settle_host_work();
+        assert_eq!(asker_state(&kernel), "done");
+        reply.wait().expect("the queued dispatch ran");
+    }
+
     /// What a route's run came to, then the site's state and the turns left asking the host once everything posted ran.
     type Routed = (Result<(), String>, String, usize);
 
@@ -461,5 +502,20 @@ mod tests {
     #[test]
     fn control_a_dispatch_route_driven_by_a_host_thread_steps_its_site() {
         assert_eq!(routed(false), (Ok(()), "done".to_string(), 0));
+    }
+
+    #[test]
+    fn a_route_of_an_unknown_trait_is_refused_by_name() {
+        let kernel = asker_kernel();
+        let unknown = CallSite { trait_name: "Nope".to_string(), ..site(Some("FAILED")) };
+        let begun = kernel.program_turn().begin_route(&unknown, "DONE".to_string(), Value::Null, false);
+        assert!(matches!(begun, Err(DispatchError::Kernel(KernelError::TraitNotFound(name))) if name == "Nope"));
+    }
+
+    #[test]
+    fn control_a_route_of_a_registered_trait_begins() {
+        let kernel = asker_kernel();
+        let begun = kernel.program_turn().begin_route(&site(Some("FAILED")), "DONE".to_string(), Value::Null, false);
+        assert!(begun.is_ok());
     }
 }

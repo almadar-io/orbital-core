@@ -153,7 +153,7 @@ pub(crate) fn canonical_with_shapes(payload: &Value, schema: &[PayloadField], sh
             changed.get_or_insert_with(|| fields.clone()).insert(field.name.as_str().into(), canonical);
         }
     }
-    changed.map(|fields| Value::object(fields))
+    changed.map(Value::object)
 }
 
 /// The API response's error text for `failures` (empty for none).

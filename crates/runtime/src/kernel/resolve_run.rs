@@ -111,7 +111,7 @@ impl crate::kernel::Turn<'_> {
                     c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, round }));
                     return Ok(ResolveProgress::Await { continuation: c, requests: Vec::new() });
                 }
-                let reply = call.reply().unwrap_or_else(|| Ok(DispatchOutcomes::default()));
+                let reply = call.reply().unwrap_or_else(|| Ok(Arc::default()));
                 if let Some(error) = super::store_park::driver_failure(&reply) {
                     self.end_store_call(call.key());
                     return Err(error);
@@ -162,7 +162,7 @@ impl crate::kernel::Turn<'_> {
                 Progress::Done(outcomes) => {
                     let reply = if super::store_park::carries_reply(call.key(), &outcomes) {
                         self.kernel().store_calls.land(call.key(), &outcomes);
-                        Ok(outcomes)
+                        Ok(Arc::new(outcomes))
                     } else {
                         self.kernel().store_calls.park(&call);
                         c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, round }));

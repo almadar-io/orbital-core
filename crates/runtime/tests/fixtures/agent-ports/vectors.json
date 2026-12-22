@@ -41,6 +41,16 @@
           {
             "name": "Chat",
             "linkedEntity": "Note",
+            "emits": [
+              {
+                "event": "NOTE_ADDED",
+                "scope": "external"
+              },
+              {
+                "event": "TICK",
+                "scope": "external"
+              }
+            ],
             "stateMachine": {
               "states": [
                 {
@@ -85,12 +95,18 @@
                 {
                   "from": "idle",
                   "to": "idle",
-                  "event": "ADD_NOTE"
+                  "event": "ADD_NOTE",
+                  "effects": [
+                    ["set", "@entity.ran", "@payload"],
+                    ["emit", "NOTE_ADDED", { "id": "n9" }],
+                    ["emit", "TICK"]
+                  ]
                 },
                 {
                   "from": "idle",
                   "to": "idle",
-                  "event": "CLEAR"
+                  "event": "CLEAR",
+                  "guard": [">", ["array/len", ["object/keys", "@payload"]], 0]
                 },
                 {
                   "from": "idle",
@@ -123,6 +139,9 @@
                 {
                   "name": "idle",
                   "isInitial": true
+                },
+                {
+                  "name": "done"
                 }
               ],
               "events": [
@@ -170,8 +189,8 @@
                   "event": "INIT"
                 },
                 {
-                  "from": "idle",
-                  "to": "idle",
+                  "from": "done",
+                  "to": "done",
                   "event": "RUN"
                 }
               ]

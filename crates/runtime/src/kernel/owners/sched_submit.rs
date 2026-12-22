@@ -8,10 +8,6 @@ use super::*;
 use orbital_core_base::operator_options::{SchedSubmitPark, SchedSubmitPush, SchedSubmitRun, SchedSubmitSteal, SchedSubmitTake, SchedSubmitUnpark};
 use orbital_core_base::os_grants::SchedKind;
 
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
-}
-
 /// A run queue a command names: `here` (the calling-thread queue) or `slot:<n>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueueRef {
@@ -101,7 +97,7 @@ impl SchedCommand {
 fn queue_entry(process: &str, rank: u8, arrival: u64) -> Value {
     // `pick::arrival` counts from 0 by one per queued runnable, so 2^63 is out of reach.
     let arrival = i64::try_from(arrival).expect("an arrival number fits i64");
-    record([("process", Value::string(process)), ("rank", Value::Int(i64::from(rank))), ("arrival", Value::Int(arrival))])
+    Value::record([("process", Value::string(process)), ("rank", Value::Int(i64::from(rank))), ("arrival", Value::Int(arrival))])
 }
 
 fn rows_value(rows: Vec<(String, u8, u64)>) -> Value {
@@ -118,7 +114,7 @@ impl RuntimeKernel {
         match command {
             SchedCommand::Push { id } => {
                 self.proc_missing(id)?;
-                Ok(record([("pushed", Value::Bool(self.owners.wake_process(id)))]))
+                Ok(Value::record([("pushed", Value::Bool(self.owners.wake_process(id)))]))
             }
             SchedCommand::Take { queue, process } => {
                 self.sched_queue_exists(Some(*queue))?;
@@ -131,7 +127,7 @@ impl RuntimeKernel {
             SchedCommand::Run { process } => {
                 let end = self.owners.with_here_queue(|here| here.run_taken(self.owners.id(), process)).ok_or_else(no_here_queue)?;
                 let end = end.ok_or_else(|| ProcFailure::new("not-found", format!("run: no runnable of {process} was taken")))?;
-                Ok(record([("process", Value::string(process.as_str())), ("more", Value::Bool(end == TurnEnd::More))]))
+                Ok(Value::record([("process", Value::string(process.as_str())), ("more", Value::Bool(end == TurnEnd::More))]))
             }
             SchedCommand::Steal { from, to, process } => {
                 if from == to {
@@ -182,10 +178,10 @@ impl RuntimeKernel {
     pub(crate) fn sched_queue_rows(&self) -> Value {
         let mut queues = Vec::new();
         if let Some(rows) = self.owners.with_here_queue(|queue| queue.rows(self.owners.id())) {
-            queues.push(record([("queue", Value::string("here")), ("entries", rows_value(rows))]));
+            queues.push(Value::record([("queue", Value::string("here")), ("entries", rows_value(rows))]));
         }
         for slot in super::super::scheduler::slot_rows(self.owners.id()) {
-            queues.push(record([("queue", Value::string(format!("slot:{}", slot.slot))), ("entries", rows_value(slot.entries))]));
+            queues.push(Value::record([("queue", Value::string(format!("slot:{}", slot.slot))), ("entries", rows_value(slot.entries))]));
         }
         Value::array(queues)
     }

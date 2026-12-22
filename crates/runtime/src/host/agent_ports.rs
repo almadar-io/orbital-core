@@ -5,7 +5,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::effects::response::EventResponse;
+use crate::effects::response::{EventResponse, TransitionRejectionCode};
 use orbital_core_base::value::{Value, ValueMap};
 pub use orbital_core_base::agent_ports::{inputs_reads, plan_inputs, InputsReads};
 
@@ -19,6 +19,9 @@ fn spelled<T: serde::Serialize>(value: &T) -> String {
 /// Why a dispatch did not take effect, or `None` when it did.
 pub fn dispatch_failure(response: &EventResponse) -> Option<String> {
     if let Some(rejections) = response.rejections.as_ref().filter(|r| !r.is_empty()) {
+        if rejections.iter().all(|r| r.code == TransitionRejectionCode::NoMatchingTransition) {
+            return Some("no transition".to_string());
+        }
         return Some(
             rejections
                 .iter()

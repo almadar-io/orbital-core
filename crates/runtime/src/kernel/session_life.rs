@@ -403,11 +403,17 @@ impl SessionLives {
     /// A session past its expiry whose own work still runs names no wake: it is freed when that work ends
     /// ([`Self::expired_unfreed`]), or the clock would re-arm at 0 ms until then (G-ORBITAL-CORE-366).
     pub(super) fn next_expiry_in_ms(&self) -> Option<u64> {
-        let expiry = (*self.unconnected_expiry_ms.read())?;
+        self.expiry_waits().into_iter().map(|(_, left)| left).min()
+    }
+
+    /// Each stream-less session that names a wake, with how many milliseconds until its expiry passes (0: past it, and
+    /// freed on the clock's next pass).
+    pub(super) fn expiry_waits(&self) -> Vec<(String, u64)> {
+        let Some(expiry) = *self.unconnected_expiry_ms.read() else { return Vec::new() };
         let now = orbital_core_base::time_util::now_millis();
         let quiet = self.quiet_now();
         let mut busy = false;
-        let next = self
+        let waits = self
             .lives
             .lock()
             .iter()
@@ -416,11 +422,11 @@ impl SessionLives {
                 let left = u64::try_from(life.idle_since_ms.saturating_add(expiry).saturating_sub(now)).unwrap_or(0);
                 let names = left > 0 || quiet.as_ref().is_some_and(|quiet| quiet(session.as_str(), life));
                 busy |= !names;
-                names.then_some(left)
+                names.then(|| (session.to_string(), left))
             })
-            .min();
+            .collect();
         self.busy_expired.store(busy, std::sync::atomic::Ordering::Release);
-        next
+        waits
     }
 
     /// Whether `session` is past its expiry with no stream and no request yet not freed, its own work still running: when
@@ -625,6 +631,16 @@ impl RuntimeKernel {
     /// Whether this kernel's host reports a finite ask in flight ([`SessionPending::work_in_flight`]).
     pub fn work_in_flight(&self) -> bool {
         self.session_lives.pending.get().is_some_and(|pending| pending.work_in_flight())
+    }
+
+    /// Whether anything is in flight or owed for this kernel (EXEC-CONC-10): an owner's mail, turn, ask, dispatch or
+    /// parked turn; a due tick sent or handed out and not ended; a `[background]` tick its trait's state waits on; a
+    /// finite ask or reply gate its host reports. An open stream is not: it is the host's own open call.
+    pub fn work_owed(&self) -> bool {
+        self.owner_work_in_flight()
+            || self.due_ticks_open()
+            || !self.program_turn().pending_background_ticks().is_empty()
+            || self.work_in_flight()
     }
 
     /// Ask for `session`'s end (EXEC-DIST-9); `false` when it ended here, its host no longer serving the kernel.
@@ -1227,6 +1243,21 @@ mod tests {
         ask_in(&kernel, "ana");
         drop(stream);
         assert!(kernel.session_ended("ana"));
+    }
+
+    #[test]
+    fn a_kernel_with_an_open_due_tick_owes_work() {
+        let kernel = program();
+        assert!(kernel.hand_tick_out("Ask", "late"));
+        assert!(!kernel.owner_work_in_flight(), "only the tick's book shows it");
+        assert!(kernel.work_owed());
+        kernel.tick_handed_back("Ask", "late");
+        assert!(!kernel.work_owed());
+    }
+
+    #[test]
+    fn control_an_idle_kernel_owes_no_work() {
+        assert!(!program().work_owed());
     }
 
     /// An ended session leaves no push-order entry behind (EXEC-DIST-9).

@@ -20,10 +20,13 @@ pub struct HostRan<'a> {
 
 impl RuntimeKernel {
     /// The live items a request's `response` makes for the connection `client_id`: its persisted rows and the emits of
-    /// program-wide traits a browser listens to, each for every other connection.
+    /// program-wide traits a browser listens to, each for every other connection. Stamps (and so redacts) the emits
+    /// itself: a caller's response need not be stamped.
     pub fn live_items_of(&self, response: &EventResponse, client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
-        let mut items = LiveBroadcastItem::persisted(response, client_id);
-        items.extend(LiveBroadcastItem::program_wide(self.program_wide_emits(response), client_id));
+        let mut stamped = EventResponse { emitted_events: response.emitted_events.clone(), ..EventResponse::default() };
+        self.stamp_emitted_sources(&mut stamped);
+        let mut items = LiveBroadcastItem::persisted(&stamped, client_id);
+        items.extend(LiveBroadcastItem::program_wide(self.program_wide_emits(&stamped), client_id));
         items
     }
 
@@ -51,11 +54,21 @@ impl RuntimeKernel {
 
     /// [`Self::live_items_of`] for a deferred completion: the asking tab also hears the program-wide emits, and gets
     /// the completion as a dispatch it folds when a browser runs a trait it stepped ([`Self::completion_push`]).
-    pub fn live_items_of_completion(&self, ran: &HostRan<'_>, response: EventResponse, client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
+    pub fn live_items_of_completion(&self, ran: &HostRan<'_>, mut response: EventResponse, client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
+        self.stamp_emitted_sources(&mut response);
         let mut items = LiveBroadcastItem::persisted(&response, client_id);
         items.extend(LiveBroadcastItem::program_wide_completion(self.program_wide_emits(&response), client_id));
         items.extend(self.host_dispatch_item(ran, response, client_id));
         items
+    }
+
+    /// Everything a finished deferred call sends, from the outcomes the kernel produced: the response stamped and
+    /// sealed for `client_id`, then [`Self::live_items_of_completion`], in send order.
+    pub fn completion_publish(&self, ran: &HostRan<'_>, outcomes: &[(String, ProcessEventResult)], client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
+        let mut response = EventResponse::from_process_results(outcomes, ran.trait_name, ran.event);
+        self.stamp_emitted_sources(&mut response);
+        self.host_turn(client_id).seal_pushed(ran.trait_name, &mut response, outcomes, client_id);
+        self.live_items_of_completion(ran, response, client_id)
     }
 
     /// One live message of a running `call-service` (its site's `emit.onMessage`): `event` stamped as the calling trait
@@ -82,7 +95,8 @@ impl RuntimeKernel {
 
     /// The dispatch a completion sends the tab that asked: with no asking tab, a trait of no orbital, or a completion
     /// that stepped nothing a browser runs, none.
-    pub fn host_dispatch_item(&self, ran: &HostRan<'_>, response: EventResponse, client_id: Option<&str>) -> Option<LiveBroadcastItem> {
+    pub fn host_dispatch_item(&self, ran: &HostRan<'_>, mut response: EventResponse, client_id: Option<&str>) -> Option<LiveBroadcastItem> {
+        self.stamp_emitted_sources(&mut response);
         let orbital = ran.orbital.clone().or_else(|| self.orbital_of_trait(ran.trait_name))?;
         let client_id = client_id?;
         let response = self.completion_push(ran.trait_name, response)?;
@@ -107,6 +121,38 @@ pub struct LiveStream {
     client: Arc<str>,
     cursor: u64,
     _session: session_life::SessionStream,
+}
+
+/// The windows of the open streams that name no client; each dies with its stream.
+pub(super) type AnonymousWindows = orbital_core_base::sync::Mutex<Vec<std::sync::Weak<orbital_core_base::sync::Mutex<LiveFrames>>>>;
+
+/// A live stream naming no client: the items published for other connections that the anonymous viewer may read.
+pub struct AnonymousLiveStream {
+    window: Arc<orbital_core_base::sync::Mutex<LiveFrames>>,
+    cursor: u64,
+}
+
+impl AnonymousLiveStream {
+    /// The next `program/live` value; `None` until another is published. A viewer that cannot be read is an error.
+    pub fn next(&mut self, kernel: &RuntimeKernel) -> Result<Option<Value>, KernelError> {
+        loop {
+            let (taken, lagged) = {
+                let mut window = self.window.lock();
+                let taken = window.next_after("", self.cursor);
+                let lagged = taken.as_ref().is_some_and(|(_, _, item)| item.event == LIVE_RESYNC_EVENT && item.dispatch.is_none());
+                // A reseed replaces the backlog.
+                if lagged {
+                    window.frames.clear();
+                }
+                (taken, lagged)
+            };
+            let Some((n, _, item)) = taken else { return Ok(None) };
+            self.cursor = n;
+            if lagged || kernel.anonymous_reaches(&item)? {
+                return Ok(Some(kernel.live_stream_value(&item)));
+            }
+        }
+    }
 }
 
 /// One frame a live stream sends: its id (`<boot>-<n>`) and the item.
@@ -216,11 +262,12 @@ impl LiveStream {
         Arc::clone(&self.client)
     }
 
-    /// The client's next frame after the last this stream sent; `None` until another is published.
-    pub fn next(&mut self, kernel: &RuntimeKernel) -> Option<LiveFrame> {
-        let (n, id, item) = kernel.live_next(&self.client, self.cursor)?;
+    /// The client's next frame after the last this stream sent; `None` until another is published. A viewer that could
+    /// not be read when an item was published is an error.
+    pub fn next(&mut self, kernel: &RuntimeKernel) -> Result<Option<LiveFrame>, KernelError> {
+        let Some((n, id, item)) = kernel.live_next(&self.client, self.cursor)? else { return Ok(None) };
         self.cursor = n;
-        Some(LiveFrame { id, item })
+        Ok(Some(LiveFrame { id, item }))
     }
 }
 
@@ -241,6 +288,20 @@ impl RuntimeKernel {
         Some(LiveStream { client: client.into(), cursor, _session: session })
     }
 
+    /// Open the live stream of a connection that names no client.
+    pub fn open_anonymous_live_stream(&self) -> AnonymousLiveStream {
+        let window = Arc::new(orbital_core_base::sync::Mutex::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY)));
+        let mut open = self.live_anonymous.lock();
+        open.retain(|window| window.strong_count() > 0);
+        open.push(Arc::downgrade(&window));
+        AnonymousLiveStream { window, cursor: 0 }
+    }
+
+    fn anonymous_reaches(&self, item: &LiveBroadcastItem) -> Result<bool, KernelError> {
+        let viewer = self.program_turn().session_viewer()?;
+        item.delivered_to(None, |item| self.live_item_visible_to(item, &viewer))
+    }
+
     /// The kernel clock and the reconnect window (ms): what an ended session's kept frames are measured against.
     fn live_window_now(&self) -> (f64, f64) {
         (self.clock_now(), self.config().live_reconnect_window_ms as f64)
@@ -248,12 +309,16 @@ impl RuntimeKernel {
 
     /// Number `item` as the next frame of every client holding a window that it reaches: addressed to the client, and
     /// its entity's `@read` admits the identity bound to the client's session. A session whose end is asked holds none,
-    /// though its record is dropped only when the end runs (EXEC-DIST-9). Answers those clients.
+    /// though its record is dropped only when the end runs (EXEC-DIST-9). Answers those clients, and each whose viewer
+    /// could not be read or whose row could not be judged: its stream has the failure to report.
     pub fn live_publish(&self, item: &LiveBroadcastItem) -> Vec<String> {
         let (now, window) = self.live_window_now();
         self.records.sweep_ended_live(now, window);
         if let (crate::effects::LiveTarget::Origin, Some(client)) = (item.target, item.origin_client_id.as_deref()) {
             self.hold_live_window(client);
+        }
+        if item.target == crate::effects::LiveTarget::Peers {
+            self.live_anonymous.lock().retain(|window| window.upgrade().map(|window| window.lock().admit(item.clone())).is_some());
         }
         let mut holders = Vec::new();
         self.records.each(|key, record| {
@@ -261,8 +326,13 @@ impl RuntimeKernel {
                 holders.push(viewer.as_str().to_string());
             }
         });
-        holders.retain(|client| !self.session_lives.end_asked(client) && self.live_reaches(item, client));
-        holders.retain(|client| self.live_item_for(item, client).is_some_and(|item| self.live_admit(client, item)));
+        holders.retain(|client| {
+            !self.session_lives.end_asked(client)
+                && match self.live_reaches(item, client) {
+                    Ok(reaches) => reaches && self.live_item_for(item, client).is_some_and(|item| self.live_admit(client, item)),
+                    Err(error) => self.live_item_for(item, client).is_some() && self.live_fail(client, error),
+                }
+        });
         holders
     }
 
@@ -356,14 +426,31 @@ impl RuntimeKernel {
         self.records.open_live_window(dispatch_scope::KeyRef::of(&key), &live_boot_id(), LIVE_FRAME_CAPACITY);
     }
 
-    /// Whether `item` was published to `client`'s window.
+    /// Whether `client`'s stream has something to read for `item`: the item was published to its window, or a failure was.
     pub fn live_item_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {
-        !self.session_lives.end_asked(client) && self.live_reaches(item, client) && self.live_item_for(item, client).is_some()
+        !self.session_lives.end_asked(client)
+            && (self.live_failed(client) || (matches!(self.live_reaches(item, client), Ok(true)) && self.live_item_for(item, client).is_some()))
     }
 
-    fn live_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {
-        let turn = self.host_turn(Some(client));
-        turn.session_viewer().is_ok_and(|viewer| item.delivered_to(Some(client), |item| self.live_item_visible_to(item, &viewer)))
+    /// An unreadable viewer is an error only for an item addressed to the client.
+    fn live_reaches(&self, item: &LiveBroadcastItem, client: &str) -> Result<bool, KernelError> {
+        match self.host_turn(Some(client)).session_viewer() {
+            Ok(viewer) => item.delivered_to(Some(client), |item| self.live_item_visible_to(item, &viewer)),
+            Err(error) => match item.delivered_to(Some(client), |_| Ok::<_, KernelError>(true))? {
+                true => Err(error),
+                false => Ok(false),
+            },
+        }
+    }
+
+    fn live_fail(&self, client: &str, error: KernelError) -> bool {
+        let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
+        self.records.fail_live(dispatch_scope::KeyRef::of(&key), error)
+    }
+
+    fn live_failed(&self, client: &str) -> bool {
+        let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
+        self.records.read(&key, |record| record.live.as_deref().is_some_and(LiveFrames::failed)).unwrap_or(false)
     }
 
     fn live_admit(&self, client: &str, item: LiveBroadcastItem) -> bool {
@@ -371,8 +458,8 @@ impl RuntimeKernel {
         self.records.admit_live(dispatch_scope::KeyRef::of(&key), item)
     }
 
-    fn live_next(&self, client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
-        let key = dispatch_scope::table_key(Some(client))?;
+    fn live_next(&self, client: &str, cursor: u64) -> Result<Option<(u64, String, LiveBroadcastItem)>, KernelError> {
+        let Some(key) = dispatch_scope::table_key(Some(client)) else { return Ok(None) };
         self.records.next_live(dispatch_scope::KeyRef::of(&key), client, cursor)
     }
 
@@ -393,6 +480,8 @@ pub struct LiveFrames {
     frames: VecDeque<(u64, LiveBroadcastItem)>,
     /// An unsent frame was dropped to the capacity: the next frame sent is a resync.
     lagged: bool,
+    /// An item whose viewer could not be read: the next read is this error.
+    failed: Option<KernelError>,
 }
 
 /// The versioned frame span a dispatch push or a direct response carries: its session, epoch and `from`/`to`.
@@ -526,7 +615,7 @@ fn or_resync<T>(written: Result<T, ValueSerializeError>, id: Option<&str>, sessi
 
 impl LiveFrames {
     pub fn new(boot: &str, capacity: usize) -> Self {
-        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), lagged: false }
+        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), lagged: false, failed: None }
     }
 
     /// Number `item` as the client's next frame. Past the capacity the oldest frame goes; one never sent marks the
@@ -541,6 +630,19 @@ impl LiveFrames {
                 }
             }
         }
+    }
+
+    /// Keeps the first failure no stream has read.
+    pub(super) fn fail(&mut self, error: KernelError) {
+        self.failed.get_or_insert(error);
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    pub(super) fn take_failure(&mut self) -> Option<KernelError> {
+        self.failed.take()
     }
 
     /// The cursor of a stream `client` opens: after the frame `since` names (`<boot>-<n>`, the id of the last frame the
@@ -585,9 +687,9 @@ impl LiveFrames {
         self.frames.len()
     }
 
-    /// Whether a frame was numbered that no stream has sent.
+    /// Whether a frame or a failure is held that no stream has been given.
     pub fn has_unsent(&self) -> bool {
-        self.frames.back().is_some_and(|frame| frame.0 > self.sent)
+        self.failed.is_some() || self.frames.back().is_some_and(|frame| frame.0 > self.sent)
     }
 }
 
@@ -692,7 +794,7 @@ mod tests {
         assert!(kernel.live_publish(&item_for("TWO", "ana")).is_empty(), "an ended session's window is not made again by a publish");
         assert_eq!(kernel.live_kept("ana"), 0);
         assert_eq!(kernel.live_kept("ben"), 1, "control: another client keeps its own window");
-        assert_eq!(ben.next(&kernel).map(|frame| frame.item.event).as_deref(), Some("ONE"));
+        assert_eq!(ben.next(&kernel).unwrap().map(|frame| frame.item.event).as_deref(), Some("ONE"));
     }
 
     fn item(event: &str) -> LiveBroadcastItem {
@@ -704,7 +806,7 @@ mod tests {
     }
 
     fn sent(kernel: &RuntimeKernel, stream: &mut LiveStream) -> Option<(String, String)> {
-        stream.next(kernel).map(|frame| (frame.id, frame.item.event))
+        stream.next(kernel).unwrap().map(|frame| (frame.id, frame.item.event))
     }
 
     #[test]
@@ -798,7 +900,7 @@ mod tests {
         let kernel = kernel();
         let mut stream = kernel.open_live_stream("c1", None).unwrap();
         kernel.live_publish(&item("ONE"));
-        let frame = stream.next(&kernel).unwrap();
+        let frame = stream.next(&kernel).unwrap().unwrap();
         let Value::Object(fields) = frame.value("c1", 0.0) else { panic!("an object frame") };
         assert_eq!(fields.get("id").and_then(Value::as_str), Some(frame.id.as_str()));
         assert_eq!(fields.get("event").and_then(Value::as_str), Some("ONE"));
@@ -946,6 +1048,346 @@ mod tests {
     fn control_a_written_frame_passes_through_unchanged() {
         let written = Value::string("frame");
         assert_eq!(or_resync(Ok(written.clone()), Some("b-7"), Some("c1"), || resync_stream_value(0.0)), written);
+    }
+
+    fn publishing_kernel() -> Arc<RuntimeKernel> {
+        let kernel = kernel();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Ui",
+                "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Viewer", "linkedEntity": "View", "dispatch": "client",
+                    "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "orbital", "orbital": "Jobs", "trait": "Worker" } }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "PONG", "effects": [["render-ui", "main", { "type": "typography", "content": "pong" }]] },
+                        { "from": "idle", "to": "idle", "event": "HEARD" }] }
+                }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Viewer" }] }]
+            }, {
+                "name": "Jobs",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Worker", "linkedEntity": "Job",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", { "n": 1 }]] }] },
+                    "emits": [{ "event": "PING", "scope": "external" }]
+                }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }] }]
+            }]
+        }))
+        .expect("the program parses");
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn outcomes_of(kernel: &RuntimeKernel, trait_name: &str, event: &str) -> Vec<(String, ProcessEventResult)> {
+        kernel.program_turn().dispatch(trait_name, None, event, Value::Null).unwrap()
+    }
+
+    /// What the host composed itself before the kernel did.
+    fn composed_by_hand(kernel: &RuntimeKernel, trait_name: &str, event: &str, outcomes: &[(String, ProcessEventResult)], client: Option<&str>) -> EventResponse {
+        let mut response = EventResponse::from_process_results(outcomes, trait_name, event);
+        kernel.stamp_emitted_sources(&mut response);
+        kernel.host_turn(client).seal_pushed(trait_name, &mut response, outcomes, client);
+        response
+    }
+
+    fn written(items: &[LiveBroadcastItem]) -> serde_json::Value {
+        serde_json::to_value(items).unwrap()
+    }
+
+    #[test]
+    fn a_completion_publishes_the_items_the_host_composed() {
+        for (trait_name, event) in [("Viewer", "PONG"), ("Worker", "GO")] {
+            let (ours, theirs) = (publishing_kernel(), publishing_kernel());
+            let ran = HostRan { orbital: None, trait_name, event, payload: &Value::Null, entity_id: None };
+            let published = ours.completion_publish(&ran, &outcomes_of(&ours, trait_name, event), Some("tab-a"));
+            let outcomes = outcomes_of(&theirs, trait_name, event);
+            let response = composed_by_hand(&theirs, trait_name, event, &outcomes, Some("tab-a"));
+            assert_eq!(written(&published), written(&theirs.live_items_of_completion(&ran, response, Some("tab-a"))));
+            assert!(!published.is_empty(), "{trait_name} {event} publishes");
+        }
+    }
+
+    #[test]
+    fn control_a_completion_nobody_asked_for_publishes_no_dispatch() {
+        let kernel = publishing_kernel();
+        let ran = HostRan { orbital: None, trait_name: "Viewer", event: "PONG", payload: &Value::Null, entity_id: None };
+        assert!(kernel.completion_publish(&ran, &outcomes_of(&kernel, "Viewer", "PONG"), None).iter().all(|item| item.dispatch.is_none()));
+    }
+
+    fn assigned_notes(before: bool) -> Arc<RuntimeKernel> {
+        let kernel = kernel();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "Desk", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "collection": "notes", "persistence": "persistent",
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "assignee", "type": "string" }],
+                    "create_policy": true,
+                    "read_policy": ["=", ["object/get", "@entity", "assignee"], "@user.id"] },
+                "traits": [{
+                    "name": "Notes", "linkedEntity": "Note",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "Note", "@payload", { "emit": { "success": "NOTE_ASSIGNED_SAVED" }, "before": before }]] }] }
+                }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Notes" }] }]
+            }]
+        }))
+        .expect("the program parses");
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    /// The signed-in tabs a save of a note assigned to `bob` is published to, of `bob`'s and `carol`'s.
+    fn readers_of_assigned_note(before: bool) -> Vec<String> {
+        let kernel = assigned_notes(before);
+        let _streams: Vec<LiveStream> = ["bob", "carol"]
+            .into_iter()
+            .map(|viewer| {
+                let stream = kernel.open_live_stream(viewer, None).expect("the viewer opens its live stream");
+                kernel.host_turn(Some(viewer)).bind_test_identity(Value::object(orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::string(viewer))])));
+                stream
+            })
+            .collect();
+        let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("assignee".into(), Value::string("bob"))]));
+        let outcomes = kernel.host_turn(Some("tab-1")).dispatch("Notes", None, "ADD", payload).unwrap();
+        let mut response = EventResponse::from_process_results(&outcomes, "Notes", "ADD");
+        kernel.stamp_emitted_sources(&mut response);
+        let items: Vec<LiveBroadcastItem> = kernel.live_items_of(&response, Some("tab-1")).into_iter().filter(|item| item.event == "NOTE_ASSIGNED_SAVED").collect();
+        assert_eq!(items.len(), 1, "{items:?}");
+        kernel.live_publish(&items[0])
+    }
+
+    // P5 live updates: a before: true persist's push carries { data, before }; the row a viewer's @read judges is data.
+    #[test]
+    fn a_before_persists_push_reaches_the_viewer_who_may_read_the_written_row() {
+        assert_eq!(readers_of_assigned_note(true), ["bob"], "bob is the assignee of the written row; carol may read neither row");
+    }
+
+    #[test]
+    fn control_a_plain_persists_push_is_judged_on_its_payload_row() {
+        assert_eq!(readers_of_assigned_note(false), ["bob"]);
+    }
+
+    /// The live items of `Asker`'s two addressed dispatches, asked by `tab-a`, each emitting a sealed `title`: `Shared`
+    /// is program-wide and a browser trait listens, so peers hear it; `Target`'s answer is the asker's.
+    fn items_of_a_sealing_addressed_dispatch() -> Vec<LiveBroadcastItem> {
+        let kernel = kernel();
+        kernel.serve_here();
+        kernel.collect_published_live();
+        // Only `jws/verify` makes a `Verified`, and no row field holds one: it travels as a declared payload field.
+        let jws: serde_json::Value = orbital_core_base::json_value::from_json_str(include_str!("../../../../tests/fixtures/security/jws-verify.json")).expect("the jws fixture reads");
+        let verified = serde_json::json!(["jws/verify", jws["tokens"]["rs256_valid"], jws["keys"], { "issuer": "https://issuer.test", "audience": "app-1" }]);
+        let sealing = |name: &str, event: &str| serde_json::json!({
+            "name": name, "linkedEntity": "Note",
+            "emits": [{ "event": event, "scope": "external", "payloadSchema": [{ "name": "title", "type": "Verified" }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "HIT", "input": true, "payloadSchema": [{ "name": "title", "type": "string" }] }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "HIT", "effects": [["let", [["v", verified]], ["emit", event, { "title": "@v" }]]] }] } });
+        let ask = |target: &str| serde_json::json!(["program/dispatch", target, { "title": "the-claims" }, { "emit": { "success": "DONE", "failure": "REFUSED" } }]);
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "own", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Asker", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [ask("Desk.Shared.HIT"), ask("Desk.Target.HIT")] },
+                        { "from": "idle", "to": "idle", "event": "DONE" },
+                        { "from": "idle", "to": "idle", "event": "REFUSED" }] } },
+                    sealing("Target", "SEALED"),
+                    sealing("Shared", "NOTE_SAVED"),
+                    { "name": "Viewer", "linkedEntity": "Note", "dispatch": "client",
+                      "listens": [{ "event": "NOTE_SAVED", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Shared" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "HEARD" }] } }],
+                "pages": [
+                    { "name": "Home", "path": "/", "traits": [{ "ref": "Asker" }, { "ref": "Target" }, { "ref": "Viewer" }] },
+                    { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Shared" }] }]
+            }]
+        }))
+        .expect("the program parses");
+        kernel.register_schema(schema).unwrap();
+        kernel.host_turn(Some("tab-a")).dispatch("Asker", None, "GO", Value::Null).unwrap();
+        kernel.take_published_live()
+    }
+
+    #[test]
+    fn an_addressed_dispatch_hands_a_peer_no_sealed_field() {
+        let items = items_of_a_sealing_addressed_dispatch();
+        let peer = items.iter().find(|item| item.event == "NOTE_SAVED" && item.target == crate::effects::LiveTarget::Peers).expect("the peers' item");
+        let title = peer.payload.as_ref().and_then(|payload| payload.get("title")).expect("the saved row carries the field");
+        assert_eq!(title.get("sealed").and_then(Value::as_str), Some("Verified"), "{peer:?}");
+    }
+
+    #[test]
+    fn control_an_addressed_dispatch_hands_the_asker_no_sealed_field() {
+        let items = items_of_a_sealing_addressed_dispatch();
+        let own = items.iter().find(|item| item.dispatch.as_ref().is_some_and(|d| d.request.target_trait.as_deref() == Some("Target"))).expect("the asking tab's dispatch");
+        assert_eq!(own.origin_client_id.as_deref(), Some("tab-a"));
+        let response = &own.dispatch.as_ref().expect("the dispatch").response;
+        let heard = response.emitted_events.iter().find(|emitted| emitted.event == "SEALED").expect("the emit the asker hears");
+        let title = heard.payload.as_ref().and_then(|payload| payload.get("title")).expect("the emit carries the field");
+        assert_eq!(title.get("sealed").and_then(Value::as_str), Some("Verified"), "{heard:?}");
+    }
+
+    /// An unstamped response persisting a `Target` row whose `title` the contract declares as `title_type`.
+    fn unstamped_save(title_type: &str) -> (Arc<RuntimeKernel>, EventResponse) {
+        let kernel = kernel();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "own", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+                "traits": [{ "name": "Target", "linkedEntity": "Note",
+                    "emits": [{ "event": "NOTE_SAVED", "payloadSchema": [{ "name": "title", "type": title_type }] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "HIT" }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Target" }] }]
+            }]
+        }))
+        .expect("the program parses");
+        kernel.register_schema(schema).unwrap();
+        let mut source = orbital_core_base::bus_event::BusEventSource::from_trait("Target");
+        source.persist_success = Some(true);
+        let response = EventResponse {
+            emitted_events: vec![orbital_core_base::bus_event::EmittedEvent { external: None,
+                event: "NOTE_SAVED".to_string(),
+                payload: Some(Value::object(orbital_core_base::value::ValueMap::from_iter([("title".into(), Value::string("the-claims"))]))),
+                source: Some(source),
+            }],
+            ..EventResponse::default()
+        };
+        (kernel, response)
+    }
+
+    fn sealed_title(item: &LiveBroadcastItem) -> Option<&str> {
+        item.payload.as_ref()?.get("title")?.get("sealed")?.as_str()
+    }
+
+    #[test]
+    fn the_live_items_of_an_unstamped_response_hand_a_peer_no_sealed_field() {
+        let (kernel, response) = unstamped_save("Verified");
+        let items = kernel.live_items_of(&response, Some("tab-1"));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(sealed_title(&items[0]), Some("Verified"), "{items:?}");
+    }
+
+    #[test]
+    fn control_the_live_items_of_an_unsealed_field_carry_it_as_written() {
+        let (kernel, response) = unstamped_save("string");
+        let items = kernel.live_items_of(&response, Some("tab-1"));
+        assert_eq!(items[0].payload.as_ref().and_then(|payload| payload.get("title")).and_then(Value::as_str), Some("the-claims"), "{items:?}");
+    }
+
+    #[test]
+    fn a_completions_items_of_an_unstamped_response_hand_a_peer_no_sealed_field() {
+        let (kernel, response) = unstamped_save("Verified");
+        let ran = HostRan { orbital: None, trait_name: "Target", event: "HIT", payload: &Value::Null, entity_id: None };
+        let items = kernel.live_items_of_completion(&ran, response, None);
+        let peer = items.iter().find(|item| item.event == "NOTE_SAVED").expect("the peers' item");
+        assert_eq!(sealed_title(peer), Some("Verified"), "{items:?}");
+    }
+
+    fn peers_item(event: &str) -> LiveBroadcastItem {
+        LiveBroadcastItem { target: crate::effects::LiveTarget::Peers, ..item_for(event, "c1") }
+    }
+
+    fn event_of(value: Option<Value>) -> Option<String> {
+        value.and_then(|value| value.get("event").and_then(Value::as_str).map(str::to_string))
+    }
+
+    #[test]
+    fn an_anonymous_stream_reads_the_peers_items_and_no_origin_item() {
+        let kernel = kernel();
+        let mut stream = kernel.open_anonymous_live_stream();
+        kernel.live_publish(&item("MINE"));
+        kernel.live_publish(&peers_item("SHARED"));
+        assert_eq!(event_of(stream.next(&kernel).unwrap()).as_deref(), Some("SHARED"));
+        assert!(stream.next(&kernel).unwrap().is_none());
+    }
+
+    #[test]
+    fn edge_an_anonymous_stream_that_lagged_reads_one_resync_and_no_backlog() {
+        let kernel = kernel();
+        let mut stream = kernel.open_anonymous_live_stream();
+        for n in 0..(LIVE_FRAME_CAPACITY + 8) {
+            kernel.live_publish(&peers_item(&format!("E{n}")));
+        }
+        let first = stream.next(&kernel).unwrap().expect("a frame");
+        assert_eq!(first.get("type").and_then(Value::as_str), Some("resync"));
+        assert!(stream.next(&kernel).unwrap().is_none());
+        kernel.live_publish(&peers_item("NEXT"));
+        assert_eq!(event_of(stream.next(&kernel).unwrap()).as_deref(), Some("NEXT"));
+    }
+
+    struct UnreadableStore;
+
+    impl EntitySource for UnreadableStore {
+        fn read(&self, _: &str, _: &str) -> Result<Arc<Value>, String> {
+            Err("store down".to_string())
+        }
+        fn write(&self, _: &str, _: &str, _: &Value) -> Result<Value, String> {
+            Err("store down".to_string())
+        }
+        fn create(&self, _: &str, _: &Value) -> Result<Value, String> {
+            Err("store down".to_string())
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("store down".to_string())
+        }
+        fn clear(&self) {}
+        fn count(&self) -> Result<usize, String> {
+            Err("store down".to_string())
+        }
+        fn list(&self, _: &str) -> Result<Vec<Arc<Value>>, String> {
+            Err("store down".to_string())
+        }
+    }
+
+    /// A kernel whose identity rows cannot be read.
+    fn unreadable_identity_kernel() -> Arc<RuntimeKernel> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(UnreadableStore) as Arc<dyn EntitySource>, Default::default());
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "People",
+                "entity": { "name": "Person", "identity": true, "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [], "pages": []
+            }]
+        }))
+        .expect("the program parses");
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn a_named_stream_whose_viewer_cannot_be_read_is_an_error_not_a_dropped_item() {
+        let kernel = unreadable_identity_kernel();
+        let mut stream = kernel.open_live_stream("ben", None).expect("ben opens its live stream");
+        let ben = dispatch_scope::table_key(Some("ben")).expect("ben's session");
+        kernel.records.set_identity(&ben, identity_session::IdentityBinding::Subject { subject: "u1".into(), user: None });
+        assert_eq!(kernel.live_publish(&peers_item("SHARED")), ["ben"], "the host is told to read the stream");
+        assert!(stream.next(&kernel).is_err(), "a viewer that cannot be read is told, never a dropped item");
+        assert!(stream.next(&kernel).unwrap().is_none(), "the failure is told once");
+    }
+
+    #[test]
+    fn control_a_named_stream_whose_viewer_is_read_receives_the_item() {
+        let kernel = unreadable_identity_kernel();
+        let mut stream = kernel.open_live_stream("ben", None).expect("ben opens its live stream");
+        assert_eq!(kernel.live_publish(&peers_item("SHARED")), ["ben"]);
+        assert_eq!(stream.next(&kernel).unwrap().map(|frame| frame.item.event).as_deref(), Some("SHARED"));
+    }
+
+    #[test]
+    fn an_anonymous_stream_whose_viewer_cannot_be_read_is_an_error() {
+        let kernel = unreadable_identity_kernel();
+        let mut stream = kernel.open_anonymous_live_stream();
+        kernel.live_publish(&peers_item("SHARED"));
+        let program = dispatch_scope::table_key(None).expect("the program session");
+        kernel.records.set_identity(&program, identity_session::IdentityBinding::Subject { subject: "u1".into(), user: None });
+        assert!(stream.next(&kernel).is_err(), "a viewer that cannot be read is told, never a dropped item");
     }
 
     #[test]

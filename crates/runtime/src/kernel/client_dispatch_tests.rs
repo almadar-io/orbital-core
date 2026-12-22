@@ -2175,7 +2175,7 @@ fn live_stats_2_a_program_wide_emit_reaches_the_client_that_opened_a_stream() {
     assert_eq!(items.len(), 1, "the tick's emit is one live item");
     let reached: Vec<String> = items.iter().flat_map(|item| kernel.live_publish(item)).collect();
     assert_eq!(reached, ["tab-a"]);
-    assert_eq!(stream.next(&kernel).map(|frame| frame.item.event).as_deref(), Some("STATS_READ"));
+    assert_eq!(stream.next(&kernel).unwrap().map(|frame| frame.item.event).as_deref(), Some("STATS_READ"));
 }
 
 #[test]
@@ -2193,7 +2193,7 @@ fn control_live_stats_2_a_client_with_no_open_stream_gets_nothing() {
 fn live_stats_3_a_signed_in_viewer_with_no_role_may_read_the_emit() {
     let kernel = server_kernel_with(stats_meter_schema());
     let item = kernel.live_items_of(&meter_response(&kernel), None).remove(0);
-    assert!(kernel.live_item_visible_to(&item, &roleless_member()));
+    assert!(kernel.live_item_visible_to(&item, &roleless_member()).unwrap());
 }
 
 #[test]
@@ -2203,7 +2203,7 @@ fn live_stats_3_a_stream_bound_to_a_signed_in_member_is_reached() {
     kernel.host_turn(Some("tab-a")).bind_test_identity(roleless_member());
     let item = kernel.live_items_of(&meter_response(&kernel), None).remove(0);
     assert_eq!(kernel.live_publish(&item), ["tab-a"]);
-    assert_eq!(stream.next(&kernel).map(|frame| frame.item.event).as_deref(), Some("STATS_READ"));
+    assert_eq!(stream.next(&kernel).unwrap().map(|frame| frame.item.event).as_deref(), Some("STATS_READ"));
 }
 
 #[test]
@@ -3387,4 +3387,127 @@ fn control_a_self_step_outside_a_client_dispatch_is_refused() {
     assert!(kept.contains("runs only inside a client dispatch"), "{kept}");
     // A refused step steps nothing, so Ui's row is never created: it holds no state at all.
     assert_eq!(kernel.program_turn().get_state("Ui", None).map(|state| state.current_state), None);
+}
+
+fn guarded_kernel(access: serde_json::Value, cache: Arc<InMemoryEntityCache>) -> Arc<RuntimeKernel> {
+    let mut entity = serde_json::json!({ "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }] });
+    entity.as_object_mut().unwrap().extend(access.as_object().unwrap().clone());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    let schema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Notes",
+            "entity": entity,
+            "traits": [{ "name": "Writer", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+            "pages": []
+        }]
+    }))
+    .unwrap();
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+/// `plain` judges true; any other kind answers that text, which is no verdict.
+fn judges_plain_rows_only() -> serde_json::Value {
+    serde_json::json!({ "read_policy": ["if", ["=", "@entity.kind", "plain"], true, "@entity.kind"] })
+}
+
+fn note_of(kind: &str) -> Value {
+    Value::object(ValueMap::from_iter([("id".into(), Value::from("n1")), ("kind".into(), Value::from(kind))]))
+}
+
+fn note_item(payload: Value, persist_before: Option<bool>) -> crate::effects::LiveBroadcastItem {
+    crate::effects::LiveBroadcastItem {
+        event: "SAVED".to_string(),
+        payload: Some(payload),
+        source: orbital_core_base::bus_event::BusEventSource { persist_before, ..orbital_core_base::bus_event::BusEventSource::from_trait("Writer") },
+        origin_client_id: None,
+        target: crate::effects::LiveTarget::Peers,
+        dispatch: None,
+    }
+}
+
+fn pushed_to_a_peer(access: serde_json::Value) -> Vec<String> {
+    let kernel = guarded_kernel(access, Arc::new(InMemoryEntityCache::new()));
+    let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
+    let item = note_item(note_of("plain"), None);
+    let mut anonymous = kernel.open_anonymous_live_stream();
+    let mut reached = kernel.live_publish(&item);
+    assert_eq!(stream.next(&kernel).unwrap().is_some(), !reached.is_empty());
+    if anonymous.next(&kernel).unwrap().is_some() {
+        reached.push("anonymous".to_string());
+    }
+    reached
+}
+
+#[test]
+fn a_live_push_of_a_read_none_entity_reaches_no_peer() {
+    assert!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read": "only the program reads it" } })).is_empty());
+}
+
+#[test]
+fn a_live_push_of_an_entity_with_no_read_rule_reaches_no_peer() {
+    assert!(pushed_to_a_peer(serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn a_read_server_row_is_never_pushed_to_a_client() {
+    assert!(pushed_to_a_peer(serde_json::json!({ "access_waivers": { "read_server": "read before a viewer exists" } })).is_empty());
+}
+
+#[test]
+fn control_a_live_push_of_an_admitted_row_reaches_every_peer() {
+    assert_eq!(pushed_to_a_peer(serde_json::json!({ "read_policy": true })), ["tab-a", "anonymous"]);
+}
+
+#[test]
+fn read_rows_of_a_refused_entity_is_refused() {
+    let kernel = guarded_kernel(serde_json::json!({ "access_waivers": { "read": "only the program reads it" } }), Arc::new(InMemoryEntityCache::new()));
+    let rows: [orbital_core_base::value::Value; 1] = [from_json_value(&serde_json::json!({ "id": "n1" })).expect("a row")];
+    let refused = kernel.read_rows_as("Note", &rows, None, None, None).unwrap_err();
+    assert!(refused.contains("@read none"), "{refused}");
+}
+
+#[test]
+fn control_read_rows_of_an_admitted_entity_answers_the_rows() {
+    let kernel = guarded_kernel(serde_json::json!({ "read_policy": true }), Arc::new(InMemoryEntityCache::new()));
+    let rows: [orbital_core_base::value::Value; 1] = [from_json_value(&serde_json::json!({ "id": "n1" })).expect("a row")];
+    assert_eq!(kernel.read_rows_as("Note", &rows, None, None, None).unwrap(), serde_json::json!([{ "id": "n1" }]));
+}
+
+fn fetched_notes(kind: &str) -> Result<usize, crate::effects::executor::FetchError> {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    cache.create("Note", &note_of(kind)).unwrap();
+    let kernel = guarded_kernel(judges_plain_rows_only(), cache);
+    let query = crate::effects::executor::FetchQuery { id: None, filter: None, limit: None, offset: None, include: None };
+    crate::effects::executor::FetchHandler::fetch(&*kernel.rows, "Note", query, &BindingContext::new()).map(|page| page.rows.len())
+}
+
+#[test]
+fn a_fetch_with_a_row_the_policy_cannot_judge_fails() {
+    let fetched = fetched_notes("odd");
+    assert!(matches!(fetched, Err(crate::effects::executor::FetchError::Unevaluated(_))), "{fetched:?}");
+}
+
+#[test]
+fn control_a_fetch_of_a_judged_row_answers_it() {
+    assert_eq!(fetched_notes("plain").unwrap(), 1);
+}
+
+fn pushed_before_item(old_kind: &str) -> Result<bool, KernelError> {
+    let kernel = guarded_kernel(judges_plain_rows_only(), Arc::new(InMemoryEntityCache::new()));
+    let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
+    let envelope = Value::object(ValueMap::from_iter([("data".into(), note_of("plain")), ("before".into(), note_of(old_kind))]));
+    assert_eq!(kernel.live_publish(&note_item(envelope, Some(true))), ["tab-a"], "the host is told to read the stream");
+    stream.next(&kernel).map(|frame| frame.is_some())
+}
+
+#[test]
+fn a_before_item_whose_old_row_cannot_be_judged_is_not_delivered() {
+    assert!(pushed_before_item("odd").is_err());
+}
+
+#[test]
+fn control_a_before_item_with_a_judged_old_row_is_delivered() {
+    assert!(pushed_before_item("plain").unwrap());
 }

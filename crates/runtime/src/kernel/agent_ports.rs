@@ -8,9 +8,8 @@
 //! - `persist/read-named` reads a persisted entity of the program by a name chosen at run time, through the
 //!   ordinary `fetch` (read policy for the dispatch's viewer, default row order).
 //! - `program/dispatch` dispatches a declared input AS THE DISPATCH'S VIEWER through its ordinary input channel
-//!   (guards, grants and entity policies apply, never a bypass). Unkeyed, the kernel posts it itself
-//!   (`dispatch_own`); keyed, it asks the host, once and journaled, with the qualified address and the checked
-//!   payload only, never a principal.
+//!   (guards, grants and entity policies apply, never a bypass). The kernel posts it itself (`dispatch_own`),
+//!   keyed or not.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -585,37 +584,24 @@ impl crate::kernel::Turn<'_> {
             DispatchPlan::Refused(answer) => {
                 return EffectResult::executed_with_value(effect.clone(), answer)
             }
-            // A keyed call's completion is still the host's to run; an unkeyed one is the kernel's own message.
-            DispatchPlan::Dispatch { input, payload, reply: None } if !self.step_io().keyed_call() => {
-                return match self.dispatch_own(input, payload) {
+            DispatchPlan::Dispatch { input, payload, reply } => {
+                let reply = match reply {
+                    None => None,
+                    Some(_) if !self.step_io().keyed_call() => {
+                        return failure_result(
+                            effect,
+                            AgentPortFailure::plain("program/dispatch: a reply is waited for only on a keyed call (give the call a key and routes)"),
+                        );
+                    }
+                    Some(reply) => match super::reply_wait::dispatch_reply(&reply, &payload) {
+                        Ok(wanted) => Some(wanted),
+                        Err(message) => return failure_result(effect, AgentPortFailure::plain(message)),
+                    },
+                };
+                return match self.dispatch_own(input, payload, reply) {
                     Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
                     Err(failure) => failure_result(effect, failure),
-                }
-            }
-            DispatchPlan::Dispatch { input, payload, reply: None } => vec![
-                Value::string(format!(
-                    "{}.{}.{}",
-                    input.orbital, input.trait_name, input.event
-                )),
-                payload,
-            ],
-            DispatchPlan::Dispatch { input, payload, reply: Some(reply) } => {
-                if !self.step_io().keyed_call() {
-                    return failure_result(
-                        effect,
-                        AgentPortFailure::plain("program/dispatch: a reply is waited for only on a keyed call (give the call a key and routes)"),
-                    );
-                }
-                if let Err(message) = super::reply_wait::dispatch_reply(&reply, &payload) {
-                    return failure_result(effect, AgentPortFailure::plain(message));
-                }
-                let mut options = ValueMap::default();
-                options.insert("reply".into(), Value::object(reply));
-                vec![
-                    Value::string(format!("{}.{}.{}", input.orbital, input.trait_name, input.event)),
-                    payload,
-                    Value::object(options),
-                ]
+                };
             }
             DispatchPlan::Request { payload, options } => {
                 if let Some(Value::Object(reply)) = options.get("reply") {

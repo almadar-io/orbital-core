@@ -283,6 +283,8 @@ impl From<&IoRequest> for IoRequestWire {
                 key: key.clone(),
                 site: CallSiteWire::from(site),
             },
+            // The server runs keyed kernel work itself and takes its ask out before converting.
+            IoRequest::GuestWork { op, key: Some(_), .. } => unreachable!("keyed kernel work {op} reached the host wire"),
             IoRequest::GuestWork { op, key, site, .. } => Self::Substrate {
                 op: op.to_string(),
                 args: Vec::new(),

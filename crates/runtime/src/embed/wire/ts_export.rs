@@ -128,6 +128,8 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<crate::kernel::page_circuit::PageCircuit>();
     collect.visit::<crate::kernel::contract_query::TraitSurface>();
     collect.visit::<crate::kernel::contract_query::ProgramSurface>();
+    collect.visit::<crate::embed::wire::TraitConfigWire>();
+    collect.visit::<crate::kernel::SessionViewerWire>();
     collect.visit::<Entered>();
     collect.visit::<FrameWire>();
     collect.visit::<SnapshotWire>();
@@ -1123,6 +1125,9 @@ const GUARDED: &[&str] = &[
     "ClientOut",
     "PageCircuit",
     "TraitSurface",
+    "ProgramSurface",
+    "TraitConfigWire",
+    "SessionViewerWire",
     "DispatchMode",
     "MountSeed",
     "FrameDelta",
@@ -1422,6 +1427,27 @@ fn committed_path() -> PathBuf {
         .join("../orbital-shell-typescript/core/src/generated/kernel-wire.ts")
 }
 
+/// G-CROSS-1297: a `render-ui` draws a pattern, one embedded trait (`@trait.X`), or clears its slot; the declaration names
+/// each content the kernel serializes.
+#[test]
+fn the_hand_declared_render_ui_names_every_content_the_kernel_serializes() {
+    use crate::effects::ClientEffect;
+    use orbital_core_base::value::{Value, ValueMap};
+    let decl = <ClientEffect as TS>::decl(&Config::default());
+    let tuple = decl.split('[').find(|tuple| tuple.starts_with("\"render-ui\"")).expect("a render-ui tuple").split(']').next().unwrap();
+    let contents: Vec<&str> = tuple.split(',').nth(2).expect("a content").split('|').map(str::trim).collect();
+    for config in [None, Some(Value::string("@trait.Child".to_string())), Some(Value::object(ValueMap::default()))] {
+        let wire = serde_json::to_value(ClientEffect::RenderUi { slot: "main".into(), config }).unwrap();
+        let named = match &wire[2] {
+            serde_json::Value::Null => "null",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Object(_) => "JsonObject",
+            other => panic!("a render-ui content is never {other}"),
+        };
+        assert!(contents.contains(&named), "{named} missing from {tuple}");
+    }
+}
+
 #[test]
 fn the_hand_declared_frame_op_names_every_op_the_kernel_serializes_at_its_length() {
     use crate::effects::frame_delta::FrameOp;
@@ -1581,6 +1607,19 @@ fn a_row_action_outcome_has_a_generated_decoder_and_its_bindings_do_not() {
 }
 
 #[test]
+fn a_program_surface_has_a_generated_decoder_and_its_query_does_not() {
+    let ts = kernel_wire_ts();
+    assert!(ts.contains("export function decodeProgramSurface(value: JsonValue): ProgramSurface {"));
+    assert!(!ts.contains("decodeContractQuery"), "control: what the host sends in is not decoded");
+}
+
+#[test]
+fn a_trait_config_has_a_generated_decoder() {
+    let ts = kernel_wire_ts();
+    assert!(ts.contains("export function decodeTraitConfigWire(value: JsonValue): TraitConfigWire {"));
+}
+
+#[test]
 fn every_guarded_wire_type_has_an_exported_guard() {
     let ts = kernel_wire_ts();
     for name in GUARDED {
@@ -1711,6 +1750,6 @@ fn the_types_decoded_by_their_printed_shape_alone_are_the_ones_serde_cannot_desc
     }
     let fallbacks = strict.fallbacks.borrow();
     let names: Vec<&str> = fallbacks.keys().map(String::as_str).collect();
-    assert_eq!(names, ["Accepted", "AffineAnswer", "CanvasTheme", "ClientEffect", "DispatchMode", "FailedAssets", "FrameDispatch", "FrameOp", "GrantAnchor", "KvCheckWire", "NetPart", "OsOp", "PlayedStep", "PointAnswer", "PointerAnswer", "PointerRelease", "QueuedEvents", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "SemanticTree", "Settled", "SkinnedVertices", "TriangleAffine", "VertexBoundsAnswer", "WorldMatrices"], "{fallbacks:#?}");
+    assert_eq!(names, ["Accepted", "AffineAnswer", "CanvasTheme", "ClientEffect", "DispatchMode", "FailedAssets", "FrameDispatch", "FrameOp", "GrantAnchor", "KvCheckWire", "NetPart", "OsOp", "PlayedStep", "PointAnswer", "PointerAnswer", "PointerRelease", "QueuedEvents", "ResolvedMotion", "RowCommit", "RowCommitWrite", "RowWriteOp", "SemanticTree", "Settled", "SkinnedVertices", "TraitConfigWire", "TriangleAffine", "VertexBoundsAnswer", "WorldMatrices"], "{fallbacks:#?}");
     assert!(!fallbacks.contains_key("IoRequestWire"), "control: IoRequestWire is decoded from its serde derive");
 }

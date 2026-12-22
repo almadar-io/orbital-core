@@ -162,11 +162,6 @@ pub(crate) trait Runnable: Send + Sync {
     fn pool(&self) -> u64 {
         0
     }
-    /// The name a followed recording picks it by.
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn scheduled_name(&self) -> String {
-        self.process()
-    }
 }
 
 /// The messages the scheduler ran for one pool, in start order, kept once the pool's record is turned on.

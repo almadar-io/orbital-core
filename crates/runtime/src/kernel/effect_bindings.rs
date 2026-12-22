@@ -390,7 +390,7 @@ pub(super) fn resolve_call_key(key: &Value, ctx: &BindingContext) -> Result<Valu
         .map(|text| Value::string(text.to_string()))
 }
 
-/// An outside address (http, https, mailto) leaves the app only when the navigate says `external: true`, and an
+/// An outside address (http, https, mailto, tel, sms) leaves the app only when the navigate says `external: true`, and an
 /// external navigate names nothing else: leaving the app is always declared, and no other scheme is ever opened.
 fn check_navigate_address(effect: &Effect) -> Result<(), EvalError> {
     let Effect::Navigate { path, options, .. } = effect else {

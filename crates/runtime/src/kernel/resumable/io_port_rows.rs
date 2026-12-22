@@ -11,6 +11,14 @@ enum IdsAsk {
     Quiet,
 }
 
+/// When a row ask goes to the port's own source instead of the store's answerer.
+enum OwnSourceWhen {
+    /// No step is in flight, whether or not an answerer is installed.
+    NoStep,
+    /// No step is in flight and no answerer is installed.
+    NoStepNoAnswerer,
+}
+
 impl EntitySource for IoPort {
     fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
         match self.find(entity_type, id)? {
@@ -20,7 +28,7 @@ impl EntitySource for IoPort {
     }
 
     fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
-        if self.at_hand() {
+        if self.own_source_answers(OwnSourceWhen::NoStepNoAnswerer) {
             return self.row_at_hand(entity_type, |source| source.find(entity_type, id));
         }
         if let Some(read) = self.read_before(entity_type, id) {
@@ -58,7 +66,7 @@ impl EntitySource for IoPort {
                 other => Err(format!("the store driver answered an update with {other:?}")),
             };
         }
-        if self.at_hand() {
+        if self.own_source_answers(OwnSourceWhen::NoStepNoAnswerer) {
             return self.row_at_hand(entity_type, |source| source.write(entity_type, id, data));
         }
         match self.ask(|| IoRequest::WriteRow {
@@ -85,7 +93,7 @@ impl EntitySource for IoPort {
                 other => Err(format!("the store driver answered a create with {other:?}")),
             };
         }
-        if self.at_hand() {
+        if self.own_source_answers(OwnSourceWhen::NoStepNoAnswerer) {
             return self.row_at_hand(entity_type, |source| source.create(entity_type, data));
         }
         match self.ask(|| IoRequest::CreateRow {
@@ -110,7 +118,7 @@ impl EntitySource for IoPort {
                 other => Err(format!("the store driver answered a delete with {other:?}")),
             };
         }
-        if self.at_hand() {
+        if self.own_source_answers(OwnSourceWhen::NoStepNoAnswerer) {
             return self.row_at_hand(entity_type, |source| source.delete(entity_type, id));
         }
         match self.ask(|| IoRequest::DeleteRow {
@@ -141,7 +149,7 @@ impl EntitySource for IoPort {
     }
 
     fn list(&self, entity_type: &str) -> Result<Vec<Arc<Value>>, String> {
-        if self.at_hand() {
+        if self.own_source_answers(OwnSourceWhen::NoStepNoAnswerer) {
             return self.row_at_hand(entity_type, |source| source.list(entity_type));
         }
         match self.ask(|| IoRequest::ListRows {
@@ -155,14 +163,8 @@ impl EntitySource for IoPort {
     }
 
     fn list_limited(&self, entity_type: &str, limit: usize) -> Result<Vec<Arc<Value>>, String> {
-        if self.at_hand() {
+        if self.own_source_answers(OwnSourceWhen::NoStep) {
             return self.row_at_hand(entity_type, |source| source.list_limited(entity_type, limit));
-        }
-        if !self.in_step() {
-            if self.store_bound(entity_type) {
-                return Err(self.store_off_path(entity_type));
-            }
-            return self.source_for(entity_type).list_limited(entity_type, limit);
         }
         match self.ask(|| IoRequest::ListRows {
             entity_type: entity_type.to_string(),
@@ -182,11 +184,8 @@ impl EntitySource for IoPort {
         entity_type: &str,
         visit: &mut dyn FnMut(&Arc<Value>) -> ScanControl,
     ) -> Result<(), String> {
-        if !self.in_step() {
-            if self.store_bound(entity_type) {
-                return Err(self.store_off_path(entity_type));
-            }
-            return self.source_for(entity_type).scan(entity_type, visit);
+        if self.own_source_answers(OwnSourceWhen::NoStep) {
+            return self.row_at_hand(entity_type, |source| source.scan(entity_type, visit));
         }
         for row in self.list(entity_type)? {
             if visit(&row) == ScanControl::Stop {
@@ -197,7 +196,7 @@ impl EntitySource for IoPort {
     }
 
     fn query_page(&self, entity_type: &str, query: &RowQuery) -> QueryAnswer<RowPage> {
-        if self.at_hand() {
+        if self.own_source_answers(OwnSourceWhen::NoStepNoAnswerer) {
             if self.store_bound(entity_type) {
                 return QueryAnswer::Failed(self.store_off_path(entity_type));
             }
@@ -248,7 +247,7 @@ impl EntitySource for IoPort {
     }
 
     fn query_ids(&self, entity_type: &str, query: &RowQuery) -> QueryAnswer<RowIdPage> {
-        if !self.in_step() {
+        if self.own_source_answers(OwnSourceWhen::NoStep) {
             if self.store_bound(entity_type) {
                 return QueryAnswer::Failed(self.store_off_path(entity_type));
             }
@@ -304,7 +303,7 @@ impl EntitySource for IoPort {
                 return Some(outcome);
             }
         }
-        if !self.in_step() {
+        if self.own_source_answers(OwnSourceWhen::NoStep) {
             if self.store_bound(op.entity_type()) {
                 return Some(Err(self.store_off_path(op.entity_type())));
             }
@@ -330,7 +329,7 @@ impl EntitySource for IoPort {
         if let Some(written) = self.local_writes(batch) {
             return Some(written);
         }
-        if !self.in_step() {
+        if self.own_source_answers(OwnSourceWhen::NoStep) {
             if let Some(op) = batch
                 .ops
                 .iter()
@@ -363,8 +362,14 @@ impl EntitySource for IoPort {
 }
 
 impl IoPort {
-    /// A row operation with no step in flight and no answerer installed: the port's own source runs it, except for a
-    /// store-bound entity, whose rows only a driver answers.
+    fn own_source_answers(&self, when: OwnSourceWhen) -> bool {
+        match when {
+            OwnSourceWhen::NoStep => !self.in_step(),
+            OwnSourceWhen::NoStepNoAnswerer => self.at_hand(),
+        }
+    }
+
+    /// A row operation the port's own source runs, except for a store-bound entity, whose rows only a driver answers.
     fn row_at_hand<T>(&self, entity_type: &str, run: impl FnOnce(&dyn EntitySource) -> Result<T, String>) -> Result<T, String> {
         if self.store_bound(entity_type) {
             return Err(self.store_off_path(entity_type));

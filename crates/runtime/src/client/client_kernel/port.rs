@@ -22,7 +22,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -146,12 +146,14 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         unread: Option<String>,
     },
-    /// Whether `trait`'s rendered output is on screen, so its `[visible]` ticks run only then (EXEC-TICK-4).
+    /// Whether `trait`'s own rendered output is on screen, absent when it has none painted: the kernel decides each
+    /// frame's presence from its traits' facts, and `[visible]` ticks run only on screen (EXEC-TICK-4).
     OnScreen {
         #[serde(rename = "trait")]
         trait_name: String,
-        #[serde(rename = "onScreen")]
-        on_screen: bool,
+        #[serde(rename = "onScreen", default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        on_screen: Option<bool>,
     },
     /// The page's locale (none: the first declared): every leg of an input posted after this carries it.
     ViewerLocale {
@@ -182,7 +184,13 @@ pub enum ClientIn {
     /// trait on it runs from the top for that viewer (EXEC-SEED-8).
     ViewerChanged,
     /// Whether the host holds a credential (EXEC-IDENTITY-4): an `access: authenticated` page waiting on it opens.
-    Credential { credential: crate::kernel::page_circuit::HostCredential },
+    Credential {
+        credential: crate::kernel::page_circuit::HostCredential,
+        /// The auth provider's user id, read only with `held`: another one while held is another viewer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        subject: Option<String>,
+    },
     /// Return to the page visited before the current one, with its params (a system back).
     Back,
     /// Open the entry before the current page in its orbital's trail (`navigate-back`); nothing when there is none.
@@ -232,7 +240,8 @@ pub enum ClientOut {
     Local { input: u64, responses: Vec<EventResponse>, awaiting: Vec<AwaitingTrait> },
     /// What a mount (input `input`) painted before anything was posted: the route's own `$MOUNT` first, then each seed
     /// in order; and the traits now awaiting its legs.
-    Mounted { input: u64, seeds: Vec<MountedSeed>, awaiting: Vec<AwaitingTrait> },
+    /// `embedded` is every loaded trait of the program that some trait embeds, sorted: a host with no page open reads it.
+    Mounted { input: u64, seeds: Vec<MountedSeed>, awaiting: Vec<AwaitingTrait>, embedded: Vec<String> },
     /// What input `input`, begun before the host declared its topology, awaits beyond the traits it named: the host
     /// declared it holds the circuit state, so the input's legs are its stateful ones.
     Awaiting { input: u64, awaiting: Vec<AwaitingTrait> },
@@ -263,6 +272,13 @@ pub enum ClientOut {
         left: Vec<String>,
         /// The open page's orbital trail, root first, the open page last; empty for a page no orbital owns.
         trail: Vec<Crumb>,
+        /// The locale the page reads in: the session's, else the one the address names, else the viewer's or the first
+        /// declared; absent when the program declares none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        locale: Option<String>,
+        /// The open page's address was rewritten in place: it stays mounted, and only its path and params change.
+        rewritten: bool,
     },
     /// The settled viewer changed (EXEC-IDENTITY-4): the host starts its program afresh at `path`, or at its first page.
     ViewerChanged {
@@ -282,6 +298,15 @@ pub enum ClientOut {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         item: Option<FeedFolded>,
+        /// The outside address a [`ClientIn::Navigate`] named, for the host to open outside the app.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        external: Option<String>,
+        /// [`ClientOut::Mounted`]'s `embedded`, on the answer to a [`ClientIn::Start`] that opens no page and so
+        /// mounts nothing; absent on every other input.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
+        embedded: Option<Vec<String>>,
     },
     /// Input `input` failed; `orbital` names the orbital whose request failed, when one did; `trait` and `event` the
     /// mount seed whose own lifecycle event failed here, when one did; for a live frame, what it folded.
@@ -341,7 +366,7 @@ pub enum ClientOut {
 
 impl ClientOut {
     fn done(input: u64, responses: Vec<EventResponse>, rejections: Vec<TransitionRejection>) -> Self {
-        ClientOut::Done { input, responses, rejections, item: None }
+        ClientOut::Done { input, responses, rejections, item: None, external: None, embedded: None }
     }
 
     fn failed(input: u64, orbital: Option<String>, message: String) -> Self {
@@ -454,6 +479,8 @@ struct Pages {
     viewer_generation: u64,
     /// What the credential last settled on, held or absent; restoring settles nothing.
     settled: Option<crate::kernel::page_circuit::HostCredential>,
+    /// The held credential's user, as the host last named it.
+    subject: Option<String>,
     /// Where the host was told to start again after a viewer change; none once a page opened since.
     restart_at: Option<String>,
     mounted: Option<Mounted>,
@@ -656,6 +683,8 @@ impl Opening<'_> {
             history,
             left,
             trail,
+            locale: None,
+            rewritten: false,
         }
     }
 }
@@ -687,6 +716,9 @@ struct PortState {
     unreleased: Vec<crate::embed::wire::Left>,
     beyond: Vec<(u64, ByTopology<Vec<AwaitingTrait>>)>,
     pages: Pages,
+    /// What the host last saw of each trait's own output; a trait with none painted is absent.
+    presence: HashMap<String, bool>,
+    presence_moved: BTreeSet<String>,
 }
 
 impl PortState {
@@ -768,6 +800,7 @@ impl ClientPort {
                 }
             }
             self.feed_due(now_ms);
+            self.apply_presence();
             self.keep();
             self.reenter_on_locale();
             self.name_next_wake(now_ms);
@@ -801,7 +834,33 @@ impl ClientPort {
         self.state.lock().outbox.pop_front()
     }
 
+    /// Decide each frame whose traits' presence moved: a `[shared]` frame's traits are on screen or off together, off
+    /// only when one of them painted and none that painted is visible (EXEC-TICK-4).
+    fn apply_presence(&self) {
+        let (moved, reports) = {
+            let mut state = self.state.lock();
+            if state.presence_moved.is_empty() {
+                return;
+            }
+            (std::mem::take(&mut state.presence_moved), state.presence.clone())
+        };
+        let runtime = self.kernel.embedded.kernel();
+        let program = runtime.program();
+        let frames: BTreeSet<String> = moved.iter().map(|name| runtime.trait_frame_key(name)).collect();
+        for frame in frames {
+            let group: Vec<&str> = program.trait_definitions.keys().map(String::as_str).filter(|name| runtime.trait_frame_key(name) == frame).collect();
+            let painted = || group.iter().filter_map(|name| reports.get(*name).copied());
+            let on_screen = painted().next().is_none() || painted().any(|visible| visible);
+            for name in &group {
+                self.kernel.embedded.set_trait_on_screen(name, on_screen);
+            }
+        }
+    }
+
     fn out(&self, mut out: ClientOut) {
+        if let ClientOut::Page { path, locale, .. } = &mut out {
+            *locale = self.session_locale().or_else(|| self.kernel.route_locale(path));
+        }
         let mut state = self.state.lock();
         if let ClientOut::Done { input, item, .. } | ClientOut::Failed { input, item, .. } = &mut out {
             *item = state.folding.remove(input);
@@ -1045,7 +1104,7 @@ impl ClientPort {
                         response: seed.local.clone(),
                     })
                     .collect();
-                self.out(ClientOut::Mounted { input, seeds, awaiting: begun.awaiting().cloned().collect() });
+                self.out(ClientOut::Mounted { input, seeds, awaiting: begun.awaiting().cloned().collect(), embedded: self.embedded_traits() });
                 self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
                 self.enqueue(input, begun.flight.as_ref(), ClientKernel::mount_job(&begun));
             }
@@ -1058,6 +1117,14 @@ impl ClientPort {
                 self.out(out);
             }
         }
+    }
+
+    /// [`ClientOut::Mounted`]'s `embedded`, by the kernel's embed index.
+    fn embedded_traits(&self) -> Vec<String> {
+        let program = self.kernel.embedded.kernel().program();
+        let mut embedded: Vec<String> = program.trait_definitions.keys().filter(|name| !program.embed_index.ancestors(name).is_empty()).cloned().collect();
+        embedded.sort_unstable();
+        embedded
     }
 
     /// Open the page `path` names ([`ClientIn::Navigate`]): answer [`ClientOut::Page`], keep the page left as `step`
@@ -1171,6 +1238,8 @@ impl ClientPort {
             history,
             left: Vec::new(),
             trail: Vec::new(),
+            locale: None,
+            rewritten: false,
         });
         self.out(ClientOut::done(input, Vec::new(), Vec::new()));
     }
@@ -1221,7 +1290,11 @@ impl ClientPort {
                 state.pages.current = Some(visit.clone());
                 state.pages.crumbs()
             };
-            self.out(opening.page(&visit.params, HistoryStep::Replace, Vec::new(), trail));
+            let mut page = opening.page(&visit.params, HistoryStep::Replace, Vec::new(), trail);
+            if let ClientOut::Page { rewritten, .. } = &mut page {
+                *rewritten = true;
+            }
+            self.out(page);
             self.out(ClientOut::done(opening.input, Vec::new(), Vec::new()));
         }
         rewritten
@@ -1321,14 +1394,14 @@ impl ClientPort {
                     drop(state);
                     // The credential the host held is gone with it: gated pages close and the sign-in screen opens again.
                     if self.kernel.embedded.kernel().host_credential() == Some(crate::kernel::page_circuit::HostCredential::Held) {
-                        return self.credential_changed(input, crate::kernel::page_circuit::HostCredential::Absent);
+                        return self.credential_changed(input, crate::kernel::page_circuit::HostCredential::Absent, None);
                     }
                 }
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
             ClientIn::Start => match self.first_route() {
                 Ok(Some(route)) => self.open_page(input, &route, None, None, HistoryStep::Replace, false),
-                Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
+                Ok(None) => self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new(), item: None, external: None, embedded: Some(self.embedded_traits()) }),
                 Err(e) => self.out(ClientOut::failed(input, None, e)),
             },
             ClientIn::OpenOrbital { orbital } => {
@@ -1339,7 +1412,7 @@ impl ClientPort {
                 }
             }
             ClientIn::ViewerChanged => self.viewer_changed(input),
-            ClientIn::Credential { credential } => self.credential_changed(input, credential),
+            ClientIn::Credential { credential, subject } => self.credential_changed(input, credential, subject),
             ClientIn::NavigateBack => self.navigate_up(input),
             ClientIn::NavLabel { label } => self.label_page(input, label),
             ClientIn::NavItems { items } => self.label_nav_items(input, &items),
@@ -1363,7 +1436,14 @@ impl ClientPort {
             }
             ClientIn::Kept { identity, locale, trails, unread } => self.restore_kept(input, identity, locale, trails, unread),
             ClientIn::OnScreen { trait_name, on_screen } => {
-                self.kernel.embedded.set_trait_on_screen(&trait_name, on_screen);
+                {
+                    let mut state = self.state.lock();
+                    match on_screen {
+                        Some(visible) => state.presence.insert(trait_name.clone(), visible),
+                        None => state.presence.remove(&trait_name),
+                    };
+                    state.presence_moved.insert(trait_name);
+                }
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
             ClientIn::ViewerLocale { locale } => match self.kernel.set_viewer_locale(locale) {
@@ -1422,6 +1502,9 @@ impl ClientPort {
         } else {
             path
         };
+        if crate::host_contract::is_outside_address(&path) {
+            return self.out(ClientOut::Done { input, responses: Vec::new(), rejections: Vec::new(), item: None, external: Some(path), embedded: None });
+        }
         self.open_page(input, &path, params, crumb, step, false)
     }
 
@@ -1437,24 +1520,37 @@ impl ClientPort {
         }
     }
 
-    fn credential_changed(&self, input: u64, credential: crate::kernel::page_circuit::HostCredential) {
+    /// The subject of the last held credential: what a client started afresh on this one's credential tells.
+    pub fn settled_subject(&self) -> Option<String> {
+        self.state.lock().pages.subject.clone()
+    }
+
+    fn credential_changed(&self, input: u64, credential: crate::kernel::page_circuit::HostCredential, subject: Option<String>) {
         use crate::kernel::page_circuit::HostCredential::{Absent, Held};
-        let kernel = self.kernel.embedded.kernel();
-        if !kernel.set_host_credential(credential) {
-            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
-        }
-        let (viewer_changed, visit) = {
+        let changed = self.kernel.embedded.kernel().set_host_credential(credential);
+        let moved = {
             let mut state = self.state.lock();
-            // The first settle is no change of viewer; one after a restore is, when it settles otherwise than before.
-            let settles = matches!(credential, Held | Absent);
-            let viewer_changed = settles && state.pages.settled.is_some_and(|last| last != credential);
-            if settles {
-                state.pages.settled = Some(credential);
+            let subject = subject.filter(|_| credential == Held);
+            // Another user while a credential stayed held is another viewer.
+            let switched = state.pages.settled == Some(Held) && matches!((&subject, &state.pages.subject), (Some(now), Some(last)) if now != last);
+            if credential == Absent || subject.is_some() {
+                state.pages.subject = subject;
             }
-            if viewer_changed {
-                state.pages.viewer_generation += 1;
-            }
-            (viewer_changed, state.pages.current.take())
+            (changed || switched).then(|| {
+                // The first settle is no change of viewer; one after a restore is, when it settles otherwise than before.
+                let settles = matches!(credential, Held | Absent);
+                let viewer_changed = switched || (settles && state.pages.settled.is_some_and(|last| last != credential));
+                if settles {
+                    state.pages.settled = Some(credential);
+                }
+                if viewer_changed {
+                    state.pages.viewer_generation += 1;
+                }
+                (viewer_changed, state.pages.current.take())
+            })
+        };
+        let Some((viewer_changed, visit)) = moved else {
+            return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         };
         // The host signed in on its own screen: the viewer goes back to the page it was sent from.
         let landing = match &visit {
@@ -1567,6 +1663,7 @@ impl ClientPort {
 
     fn wake(&self, input: u64, now_ms: u64) {
         self.state.lock().wake = None;
+        self.apply_presence();
         match self.kernel.begin_frame(now_ms) {
             Ok(Some(begun)) => {
                 self.out(ClientOut::Local { input, responses: begun.local().to_vec(), awaiting: begun.awaiting() });

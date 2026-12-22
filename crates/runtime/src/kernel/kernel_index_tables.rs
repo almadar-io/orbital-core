@@ -5,10 +5,6 @@ use super::*;
 use orbital_core_base::collections::IndexMap;
 use orbital_core_base::schema::types::{ListenSource, StateMachine, StringOrArray};
 
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
-}
-
 fn texts(items: impl IntoIterator<Item = String>) -> Value {
     Value::array(items.into_iter().map(Value::string).collect::<Vec<Value>>())
 }
@@ -95,7 +91,7 @@ impl RuntimeKernel {
                     keep_distinct_targets(&mut arms);
                     let payload = payload_slots(machine, event);
                     for arm in arms {
-                        rows.push(record([
+                        rows.push(Value::record([
                             ("orbital", Value::string(orbital.as_str())),
                             ("trait", Value::string(def.name.as_str())),
                             ("from", Value::string(from)),
@@ -123,7 +119,7 @@ impl RuntimeKernel {
                         Some(ListenSource::Trait { trait_name, .. }) => ("trait", orbital.as_str(), trait_name.as_str()),
                         Some(ListenSource::Orbital { orbital: from, trait_name, .. }) => ("orbital", from.as_str(), trait_name.as_str()),
                     };
-                    routes.push(record([
+                    routes.push(Value::record([
                         ("orbital", Value::string(orbital.as_str())),
                         ("trait", Value::string(def.name.as_str())),
                         ("at", Value::Int(i64::try_from(at).unwrap_or(i64::MAX))),
@@ -149,7 +145,7 @@ impl RuntimeKernel {
             for def in traits {
                 let per = def.listens.iter().flatten().find_map(|listen| listen.key.as_ref());
                 let per_value = per.map_or(Value::Null, |expr| Value::from(expr.clone()));
-                rows.push(record([
+                rows.push(Value::record([
                     ("orbital", Value::string(orbital.as_str())),
                     ("trait", Value::string(def.name.as_str())),
                     ("stepOwner", Value::string(def.declared_step_owner().map_or("", |owner| owner.as_str()))),
@@ -173,13 +169,13 @@ impl RuntimeKernel {
                     continue;
                 }
                 for page in orbital.pages.iter().flatten().filter_map(|page| page.as_inline()) {
-                    let listed = super::program_snapshot::listed_traits(page);
+                    let listed: Vec<String> = page.listed_traits().map(str::to_string).collect();
                     let embedded: Vec<String> = program
                         .trait_refs_from(&listed)
                         .into_iter()
                         .filter(|name| program.trait_definitions.contains_key(name) && !listed.contains(name))
                         .collect();
-                    mounts.push(record([
+                    mounts.push(Value::record([
                         ("orbital", Value::string(orbital.name.as_str())),
                         ("page", Value::string(page.name.as_str())),
                         ("path", Value::string(page.path.as_str())),
@@ -204,7 +200,7 @@ impl RuntimeKernel {
                 .into_iter()
                 .filter_map(|name| {
                     let chain = program.embed_index.ancestors(name);
-                    (!chain.is_empty()).then(|| record([("trait", Value::string(name.as_str())), ("chain", texts(chain.iter().cloned()))]))
+                    (!chain.is_empty()).then(|| Value::record([("trait", Value::string(name.as_str())), ("chain", texts(chain.iter().cloned()))]))
                 })
                 .collect::<Vec<Value>>(),
         )

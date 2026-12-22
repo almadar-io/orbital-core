@@ -47,18 +47,19 @@ impl RuntimeKernel {
     /// The rows one firing of a tick of `trait_name` covers, given its entity's `rows` (EXEC-TICK-5): one per row,
     /// its state held under the row for a keyed trait and under `held` otherwise; none for a keyed trait with no
     /// rows; once on no row for a non-keyed `[runtime]` entity with none. What a tick's run fans out to, and what a
-    /// `.lolo` kernel's tick leg is handed to fan out itself.
-    pub fn tick_rows(&self, trait_name: &str, held: &str, rows: &[Arc<Value>]) -> Vec<TickRow> {
-        let ids = rows
-            .iter()
-            .filter_map(|row| row.get_path("id").as_deref().and_then(|id| id.as_str().map(str::to_string)));
+    /// `.lolo` kernel's tick leg is handed to fan out itself. A listed row with no id refuses the tick.
+    pub fn tick_rows(&self, trait_name: &str, held: &str, rows: &[Arc<Value>]) -> Result<Vec<TickRow>, String> {
         let keyed = self.program().listeners.is_keyed(trait_name);
-        let mut covered: Vec<TickRow> = ids
-            .map(|id| TickRow {
-                state_entity: if keyed { id.clone() } else { held.to_string() },
-                entity_id: Some(id),
+        let mut covered = rows
+            .iter()
+            .map(|row| match row.get_path("id").as_deref().and_then(Value::as_str) {
+                Some(id) if !id.is_empty() => Ok(TickRow {
+                    state_entity: if keyed { id.to_string() } else { held.to_string() },
+                    entity_id: Some(id.to_string()),
+                }),
+                _ => Err("a listed row has no id (no-row-key)".to_string()),
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let singleton_entity = self
             .program()
             .entity_definitions
@@ -69,7 +70,7 @@ impl RuntimeKernel {
         if covered.is_empty() && !keyed && singleton_entity {
             covered.push(TickRow { entity_id: None, state_entity: held.to_string() });
         }
-        covered
+        Ok(covered)
     }
 
     /// Whether a deadline tick's `at` names an instant at or before `now` (EXEC-TICK-9); null or a value that is no
@@ -109,6 +110,11 @@ impl RuntimeKernel {
         }
     }
 
+    /// Whether a `[background]` tick waits on a state its trait is in, read by the program's own message.
+    pub(crate) fn awaits_background_tick(&self) -> Result<bool, KernelError> {
+        let program = self.program_turn();
+        program.contain_dispatch(|| program.run_entry(|turn| Ok(!turn.pending_background_ticks().is_empty())))
+    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -927,6 +933,28 @@ mod tests {
         }
     }
 
+    fn listed_row(fields: serde_json::Value) -> Arc<Value> {
+        Arc::new(from_json_value(&fields).expect("the row reads"))
+    }
+
+    #[test]
+    fn a_tick_over_a_listed_row_with_no_id_is_refused() {
+        let served = served(3_600_000);
+        for bad in [json!({ "name": "a" }), json!({ "id": "" }), json!({ "id": 7 })] {
+            let refused = served.kernel.tick_rows("Pulse", "held", &[listed_row(json!({ "id": "r1" })), listed_row(bad.clone())]);
+            assert!(refused.as_ref().is_err_and(|message| message.contains("no-row-key")), "{bad}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn control_a_tick_covers_each_named_row_and_a_runtime_singleton_with_none_fires_once() {
+        let served = served(3_600_000);
+        let named = served.kernel.tick_rows("Pulse", "held", &[listed_row(json!({ "id": "r1" }))]);
+        assert_eq!(named, Ok(vec![super::TickRow { entity_id: Some("r1".to_string()), state_entity: "held".to_string() }]));
+        let none = served.kernel.tick_rows("Pulse", "held", &[]);
+        assert_eq!(none, Ok(vec![super::TickRow { entity_id: None, state_entity: "held".to_string() }]));
+    }
+
     fn both() -> serde_json::Value {
         json!({ "ran": [{ "trait": "Pulse", "tick": "beat" }, { "trait": "Pulse", "tick": "bell" }] })
     }
@@ -1173,9 +1201,9 @@ mod tests {
         let served = served(1);
         go(&served);
         ticks_and_resumes(&served, 3);
-        let order: Vec<_> = served.schedule.recorded().into_iter().map(|entry| entry.message).skip_while(|message| *message != RecordedMessage::DueTick).collect();
-        let second = 1 + order.iter().skip(1).position(|message| *message == RecordedMessage::DueTick).expect("bell ran");
-        assert!(order[1..second].contains(&RecordedMessage::HostRun), "{order:?}");
+        let points = served.schedule.passed();
+        let ticks: Vec<usize> = points.iter().enumerate().filter(|(_, point)| point.contains(":message:due-tick:")).map(|(at, _)| at).collect();
+        assert!(points[ticks[0]..ticks[1]].iter().any(|point| point.ends_with(":message:host-run:")), "{points:?}");
     }
 
     #[test]

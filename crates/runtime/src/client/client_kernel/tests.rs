@@ -35,7 +35,7 @@ fn remount_holds_a_seed_until_the_receivers_init() {
     })))
     .unwrap();
     let kernel = ClientKernel::new(schema, None).unwrap();
-    kernel.remount(["Seeder", "Body"]);
+    kernel.remount(["Seeder", "Body"]).unwrap();
     kernel
         .dispatch("Seeder", None, "INIT", Value::Null)
         .unwrap();
@@ -571,6 +571,40 @@ fn control_a_frame_received_for_a_client_trait_keeps_the_clients_value() {
     assert_eq!(held["title"], serde_json::json!("ping"), "a `[client]` trait's frame is the client's: {held}");
 }
 
+/// A host run queued on the program's mailbox, and the flag it raises when it runs.
+fn queued_program_work(kernel: &ClientKernel) -> Arc<std::sync::atomic::AtomicBool> {
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raise = Arc::clone(&ran);
+    kernel.embedded().kernel().post_host_run(None, false, Box::new(move |_| raise.store(true, std::sync::atomic::Ordering::SeqCst)));
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "queued, not yet run");
+    ran
+}
+
+#[test]
+fn a_server_answer_folds_as_a_message_of_the_program() {
+    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
+    let ran = queued_program_work(&kernel);
+    kernel.embedded().apply_server_response(&host_frames("Remote", "from the host"), &Default::default()).unwrap();
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "the answer's fold waited its turn behind the queued work");
+    let ran = queued_program_work(&kernel);
+    kernel
+        .embedded()
+        .apply_peer_emit(EmittedEvent { external: None, event: "PING".into(), payload: None, source: None })
+        .unwrap();
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "the emit's fold waited its turn behind the queued work");
+}
+
+#[test]
+fn control_a_folded_server_answer_holds_the_hosts_row_and_posts_nothing() {
+    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
+    let mut answer = host_frames("Remote", "from the host");
+    answer.emitted_events = vec![EmittedEvent { external: None, event: "PING".into(), payload: None, source: None }];
+    let applied = kernel.embedded().apply_server_response(&answer, &Default::default()).unwrap();
+    assert!(applied.applied.is_empty() && applied.server_legs.is_empty());
+    let held = serde_json::to_value(kernel.snapshot_trait("Remote", None).entity).unwrap();
+    assert_eq!(held["title"], serde_json::json!("from the host"), "{held}");
+}
+
 #[test]
 fn client_kernel_offline_returns_local_response() {
     let kernel = ClientKernel::new(persisted_awaited_with_watcher_schema(), None).unwrap();
@@ -777,6 +811,7 @@ fn a_cross_orbital_tick_leg_posts_to_the_owning_orbital() {
 fn a_frame_exposes_local_tick_results_before_posting_its_server_leg() {
     let bridge = Arc::new(RecordingBridge::new());
     let kernel = two_orbital_kernel(false, Arc::clone(&bridge));
+    kernel.remount(["Ticker"]).unwrap();
     assert!(
         kernel.begin_frame(0).unwrap().is_none(),
         "the first interval pass arms the clock"
@@ -1384,7 +1419,7 @@ fn mount_seeds() -> Vec<crate::effects::response::MountSeed> {
 fn g_orbital_core_146_a_native_client_mount_announces_to_its_client_listeners_and_posts_their_work_first() {
     let server = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success("")), Ok(EventResponse::success(""))]));
     let kernel = ClientKernel::new(mount_announce_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    kernel.remount(["Nav", "Data"]);
+    kernel.remount(["Nav", "Data"]).unwrap();
     let begun = kernel.begin_route_mount_crumbed(Some("/docs/7"), Some("Seven"), &mount_seeds(), Value::Null).unwrap();
     let (first, local) = begun.locals().next().unwrap();
     assert_eq!((first, local.states.get("Nav").map(String::as_str)), ("Nav", Some("seen")), "the announce paints first");
@@ -1400,7 +1435,7 @@ fn g_orbital_core_146_a_native_client_mount_announces_to_its_client_listeners_an
 fn control_a_native_client_mount_naming_no_route_announces_nothing() {
     let server = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success(""))]));
     let kernel = ClientKernel::new(mount_announce_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    kernel.remount(["Nav", "Data"]);
+    kernel.remount(["Nav", "Data"]).unwrap();
     let begun = kernel.begin_route_mount_crumbed(None, None, &mount_seeds(), Value::Null).unwrap();
     assert_eq!(begun.locals().map(|(t, _)| t).collect::<Vec<_>>(), ["Nav", "Data"], "only the seeds paint");
     kernel.settle_mount(&begun).unwrap();
@@ -1453,11 +1488,11 @@ fn library_seeds() -> Vec<crate::effects::response::MountSeed> {
 #[test]
 fn g_orbital_shell_rust_068_a_client_seeds_emit_to_a_server_trait_is_answered_at_mount() {
     let (kernel, server, schema) = library_kernel(true);
-    kernel.remount(["Library", "LibraryRows"]);
+    kernel.remount(["Library", "LibraryRows"]).unwrap();
     let begun = kernel.begin_route_mount(Some("/"), &library_seeds(), Value::Null).unwrap();
     kernel.settle_mount(&begun).unwrap();
     let web = crate::embed::EmbeddedKernel::new(schema, kernel.embedded.client_id()).unwrap();
-    web.remount(vec!["Library".into(), "LibraryRows".into()]);
+    web.remount(vec!["Library".into(), "LibraryRows".into()]).unwrap();
     let planned = web.dispatch_route_mount(Some("/"), &library_seeds(), None, Value::Null).unwrap();
     let posted: Vec<Option<Vec<crate::effects::response::MountSeed>>> = server.sent.lock().iter().map(|r| r.mount.clone()).collect();
     let web_posted: Vec<Option<Vec<crate::effects::response::MountSeed>>> =
@@ -1469,7 +1504,7 @@ fn g_orbital_shell_rust_068_a_client_seeds_emit_to_a_server_trait_is_answered_at
 #[test]
 fn control_a_client_seed_that_emits_nothing_leaves_its_page_waiting() {
     let (kernel, server, _) = library_kernel(false);
-    kernel.remount(["Library", "LibraryRows"]);
+    kernel.remount(["Library", "LibraryRows"]).unwrap();
     let begun = kernel.begin_route_mount(Some("/"), &library_seeds(), Value::Null).unwrap();
     kernel.settle_mount(&begun).unwrap();
     assert_eq!(kernel.snapshot_trait("Library", None).state, "waiting");
@@ -1760,7 +1795,7 @@ fn vault_chain_kernel() -> (ClientKernel, Arc<RecordingServer>) {
         fail: false,
     });
     let kernel = ClientKernel::new(schema, Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    kernel.remount(["Reader", "Vault"]);
+    kernel.remount(["Reader", "Vault"]).unwrap();
     let begun = kernel.begin_route_mount(Some("/live"), &[seed("Reader", "INIT"), seed("Vault", "INIT")], Value::Null).unwrap();
     kernel.settle_mount(&begun).unwrap();
     (kernel, server)
@@ -2647,6 +2682,7 @@ fn a_paused_port_names_no_tick_wake_and_a_resumed_one_does() {
     let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
     let port = ClientPort::new(schema, "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
     port.post(ClientIn::Wake);
     port.run(0);
@@ -2666,6 +2702,7 @@ fn ticking_port(tick: &str) -> ClientPort {
     let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(tick)), listener_trait()])]);
     let port = ClientPort::new(schema, "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
     port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
     port.post(ClientIn::Wake);
     port.run(0);
@@ -3241,6 +3278,7 @@ fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
 fn woken_posts(effects: serde_json::Value) -> Vec<(String, crate::effects::response::EventRequest)> {
     let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
     port.post(ClientIn::Wake);
     port.run(0);
     taken(&port)
@@ -3746,12 +3784,12 @@ fn a_ported_gated_page_waits_for_the_hosts_credential_then_opens() {
     let outs = taken(&port);
     assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "pending")]);
     assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "admitted")]);
     assert_eq!(seeds_mounted(&outs), ["DetailTrait"]);
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     assert!(verdicts(&taken(&port)).is_empty(), "control: an unchanged credential opens nothing");
 }
@@ -3761,7 +3799,7 @@ fn a_ported_gated_page_waits_for_the_hosts_credential_then_opens() {
 fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {
     use crate::kernel::page_circuit::HostCredential;
     let port = gated_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.post(navigate("/vault"));
     port.run(0);
     let outs = taken(&port);
@@ -3777,7 +3815,7 @@ fn a_ported_gated_address_is_replaced_by_the_sign_in_page_and_control_a_navigati
     use crate::kernel::page_circuit::HostCredential;
     let steps = |posted: ClientIn| {
         let port = gated_port();
-        port.post(ClientIn::Credential { credential: HostCredential::Absent });
+        port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
         port.post(posted);
         port.run(0);
         pages_opened(&taken(&port)).into_iter().map(|(page, step, _)| (page, step)).collect::<Vec<_>>()
@@ -3795,7 +3833,7 @@ fn edge_a_ported_gated_page_whose_sign_in_is_the_hosts_route_names_it_with_the_r
     program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
     let port = ClientPort::new(from_json_value(&program).unwrap(), "host-sign-in-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.post(navigate("/vault"));
     port.run(0);
     let outs = taken(&port);
@@ -3814,7 +3852,7 @@ fn edge_a_ported_gated_page_whose_sign_in_is_the_hosts_route_names_it_with_the_r
 fn a_held_credential_on_the_hosts_sign_in_screen_opens_the_return_path() {
     use crate::kernel::page_circuit::HostCredential;
     let port = signed_out_at_vault();
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(viewer_changes(&outs), [Some("/vault".to_string())], "{outs:?}");
@@ -3825,7 +3863,7 @@ fn a_held_credential_on_the_hosts_sign_in_screen_opens_the_return_path() {
     assert_eq!(steps_of(&outs), [(Some("Vault".to_string()), HistoryStep::Replace)], "{outs:?}");
     assert_eq!(seeds_mounted(&outs), ["DetailTrait"]);
     let port = signed_out_at_vault();
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert!(pages_opened(&outs).is_empty() && viewer_changes(&outs).is_empty(), "control: still signed out, the screen stays: {outs:?}");
@@ -3844,7 +3882,7 @@ fn host_sign_in_port() -> ClientPort {
 
 fn signed_out_at_vault() -> ClientPort {
     let port = host_sign_in_port();
-    port.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Absent, subject: None });
     port.post(navigate("/vault"));
     port.run(0);
     taken(&port);
@@ -3864,7 +3902,7 @@ fn g_cross_1284_a_held_credential_after_a_denied_open_lands_on_return_to() {
     use crate::kernel::page_circuit::HostCredential;
     let port = signed_out_at_vault();
     port.post(ClientIn::Location { path: "/login".into() });
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(viewer_changes(&outs), [Some("/vault".to_string())], "{outs:?}");
@@ -3875,11 +3913,11 @@ fn g_cross_1284_a_held_credential_after_a_denied_open_lands_on_return_to() {
 fn control_a_held_credential_on_a_sign_in_screen_with_no_return_to_opens_the_initial_page() {
     use crate::kernel::page_circuit::HostCredential;
     let port = host_sign_in_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+    port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
     port.post(navigate("/login"));
     port.run(0);
     taken(&port);
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(steps_of(&outs), [(Some("ListPage".to_string()), HistoryStep::Replace)], "{outs:?}");
@@ -3890,11 +3928,11 @@ fn control_a_held_credential_on_a_sign_in_screen_with_no_return_to_opens_the_ini
 fn held_then_absent_is_a_viewer_change() {
     use crate::kernel::page_circuit::HostCredential;
     let port = gated_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.post(navigate("/notes"));
     port.run(0);
     taken(&port);
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(viewer_changes(&outs), [Some("/notes".to_string())], "{outs:?}");
@@ -3905,11 +3943,11 @@ fn held_then_absent_is_a_viewer_change() {
 fn control_restoring_then_held_is_not_a_viewer_change() {
     use crate::kernel::page_circuit::HostCredential;
     let port = gated_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+    port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
     port.post(navigate("/notes"));
     port.run(0);
     taken(&port);
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert!(viewer_changes(&outs).is_empty(), "{outs:?}");
@@ -3920,7 +3958,7 @@ fn control_restoring_then_held_is_not_a_viewer_change() {
 fn navigate_to_sign_in_while_held_lands() {
     use crate::kernel::page_circuit::HostCredential;
     let port = host_sign_in_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.post(navigate("/login"));
     port.run(0);
     let outs = taken(&port);
@@ -3932,7 +3970,7 @@ fn navigate_to_sign_in_while_held_lands() {
 fn return_to_survives_a_fresh_port_via_the_query() {
     use crate::kernel::page_circuit::HostCredential;
     let first = host_sign_in_port();
-    first.post(ClientIn::Credential { credential: HostCredential::Absent });
+    first.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     first.post(navigate("/vault"));
     first.run(0);
     let address = taken(&first)
@@ -3945,7 +3983,7 @@ fn return_to_survives_a_fresh_port_via_the_query() {
     let outs = taken(&fresh);
     let return_to = Value::object([("returnTo".to_string().into(), Value::string("/vault"))].into_iter().collect::<ValueMap>());
     assert_eq!(pages_opened(&outs).first().map(|(_, _, params)| params.clone()), Some(return_to), "{outs:?}");
-    fresh.post(ClientIn::Credential { credential: HostCredential::Held });
+    fresh.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     fresh.run(0);
     let outs = taken(&fresh);
     assert_eq!(steps_of(&outs), [(Some("Vault".to_string()), HistoryStep::Replace)], "{outs:?}");
@@ -3956,11 +3994,11 @@ fn return_to_survives_a_fresh_port_via_the_query() {
 fn edge_an_absolute_return_to_is_never_the_landing_page() {
     use crate::kernel::page_circuit::HostCredential;
     let port = host_sign_in_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.post(ClientIn::Location { path: "/login?returnTo=https%3A%2F%2Fevil.example%2Fx".into() });
     port.run(0);
     taken(&port);
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     assert_eq!(viewer_changes(&taken(&port)), [Some("/notes".to_string())]);
 }
@@ -3975,7 +4013,7 @@ fn a_ported_page_with_no_access_waits_while_the_host_restores_and_control_a_publ
     let restoring = || {
         let port = ClientPort::new(from_json_value(&program).unwrap(), "restore-test").unwrap();
         port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
-        port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+        port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
         port.run(0);
         taken(&port);
         port
@@ -3986,7 +4024,7 @@ fn a_ported_page_with_no_access_waits_while_the_host_restores_and_control_a_publ
     let outs = taken(&port);
     assert_eq!(verdicts(&outs), [(Some("ListPage".to_string()), "pending")]);
     assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(verdicts(&outs), [(Some("ListPage".to_string()), "admitted")]);
@@ -4653,7 +4691,7 @@ fn control_the_same_params_open_one_mount() {
 fn a_finished_sign_out_drops_the_held_credential_and_names_where_the_program_starts_again() {
     use crate::kernel::page_circuit::HostCredential;
     let port = gated_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.post(navigate("/notes"));
     port.run(0);
     taken(&port);
@@ -4666,7 +4704,7 @@ fn a_finished_sign_out_drops_the_held_credential_and_names_where_the_program_sta
     let outs = taken(&port);
     assert_eq!(viewer_changes(&outs), [Some("/notes".to_string())], "{outs:?}");
     assert_eq!(port.kernel().embedded().kernel().host_credential(), Some(HostCredential::Absent));
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert!(viewer_changes(&outs).is_empty(), "the host's own report of the same sign-out is no second change: {outs:?}");
@@ -4676,12 +4714,12 @@ fn a_finished_sign_out_drops_the_held_credential_and_names_where_the_program_sta
 fn another_viewer_signed_in_before_the_restart_lands_on_the_page_that_was_open() {
     use crate::kernel::page_circuit::HostCredential;
     let port = gated_port();
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.post(navigate("/notes"));
     port.run(0);
     taken(&port);
-    port.post(ClientIn::Credential { credential: HostCredential::Absent });
-    port.post(ClientIn::Credential { credential: HostCredential::Held });
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     port.run(0);
     let outs = taken(&port);
     assert_eq!(viewer_changes(&outs), [Some("/notes".to_string()), Some("/notes".to_string())], "{outs:?}");
@@ -4692,15 +4730,233 @@ fn a_viewer_lost_while_the_host_restores_is_a_change_and_control_the_same_one_re
     use crate::kernel::page_circuit::HostCredential;
     let through_restoring = |last: HostCredential| {
         let port = gated_port();
-        port.post(ClientIn::Credential { credential: HostCredential::Held });
+        port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
         port.post(navigate("/notes"));
-        port.post(ClientIn::Credential { credential: HostCredential::Restoring });
+        port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
         port.run(0);
         taken(&port);
-        port.post(ClientIn::Credential { credential: last });
+        port.post(ClientIn::Credential { credential: last, subject: None });
         port.run(0);
         viewer_changes(&taken(&port))
     };
     assert_eq!(through_restoring(HostCredential::Absent), [Some("/notes".to_string())]);
     assert!(through_restoring(HostCredential::Held).is_empty(), "control");
+}
+
+fn outside_opens(outs: &[ClientOut]) -> Vec<String> {
+    outs.iter().filter_map(|out| if let ClientOut::Done { external, .. } = out { external.clone() } else { None }).collect()
+}
+
+fn page_locales(outs: &[ClientOut]) -> Vec<Option<String>> {
+    outs.iter().filter_map(|out| if let ClientOut::Page { locale, .. } = out { Some(locale.clone()) } else { None }).collect()
+}
+
+fn gated_viewer(first: &str, second: &str) -> Vec<Option<String>> {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: Some(first.into()) });
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: Some(second.into()) });
+    port.run(0);
+    viewer_changes(&taken(&port))
+}
+
+#[test]
+fn another_subject_under_a_held_credential_is_a_viewer_change() {
+    assert_eq!(gated_viewer("alice", "bob"), [Some("/notes".to_string())]);
+}
+
+#[test]
+fn control_the_same_subject_told_again_changes_no_viewer() {
+    assert!(gated_viewer("alice", "alice").is_empty());
+}
+
+/// Two traits of one `[shared]` frame, the ticker's tick `[visible]`: whether a wake is due after their reports.
+fn shared_frame_ticks(reports: [(&str, Option<bool>); 2]) -> bool {
+    let mut ticker = ticker_trait(ticks(VISIBLE_TICK));
+    ticker["linkedEntity"] = serde_json::json!("Note");
+    let mut listener = listener_trait();
+    listener["linkedEntity"] = serde_json::json!("Note");
+    let mut main = orbital("Main", "Note", vec![ticker, listener]);
+    main["entity"]["shared"] = serde_json::json!(true);
+    let port = ClientPort::new(schema_of(vec![main]), "presence-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
+    port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    for (trait_name, on_screen) in reports {
+        port.post(ClientIn::OnScreen { trait_name: trait_name.into(), on_screen });
+    }
+    port.run(10);
+    port.kernel().embedded.next_wake_in_ms(10).is_some()
+}
+
+#[test]
+fn a_shared_frame_is_on_screen_while_any_of_its_traits_is_visible() {
+    assert!(shared_frame_ticks([("Ticker", Some(false)), ("Listener", Some(true))]));
+}
+
+#[test]
+fn control_a_shared_frame_with_a_hidden_trait_and_an_absent_one_is_off_screen() {
+    assert!(!shared_frame_ticks([("Ticker", Some(false)), ("Listener", None)]));
+}
+
+#[test]
+fn a_navigate_to_an_outside_address_is_answered_for_the_host_to_open() {
+    let port = routed_port();
+    port.post(navigate("https://docs.test/a"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(outside_opens(&outs), ["https://docs.test/a".to_string()]);
+    assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+}
+
+#[test]
+fn control_a_navigate_to_another_scheme_or_a_page_opens_nothing_outside() {
+    let port = routed_port();
+    port.post(navigate("javascript:alert(1)"));
+    port.post(navigate("/notes"));
+    port.run(0);
+    assert!(outside_opens(&taken(&port)).is_empty());
+}
+
+#[test]
+fn an_opened_page_names_the_locale_of_its_address() {
+    let port = routed_port();
+    port.post(navigate("/ar/notes"));
+    port.run(0);
+    assert_eq!(page_locales(&taken(&port)), [Some("ar".to_string())]);
+}
+
+#[test]
+fn control_a_program_with_no_locales_names_none() {
+    let mut program = serde_json::to_value(routed_program()).unwrap();
+    program.as_object_mut().unwrap().remove("locales");
+    let port = ClientPort::new(from_json_value(&program).unwrap(), "locale-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.post(navigate("/notes"));
+    port.run(0);
+    assert_eq!(page_locales(&taken(&port)), [None]);
+}
+
+fn painter_trait(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name, "dispatch": "client",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "INIT",
+                "effects": [["render-ui", "main", { "type": "stat-display", "label": name, "value": 1 }]] }]
+        }
+    })
+}
+
+fn painted_by(trait_name: &str) -> Vec<String> {
+    let kernel = ClientKernel::new(schema_of(vec![orbital("Main", "Note", vec![painter_trait("Shown"), painter_trait("Gone")])]), None).unwrap();
+    kernel.remount(["Shown"]).unwrap();
+    let begun = kernel.begin(trait_name, None, "INIT", Value::Null).unwrap();
+    begun.local.client_effects_by_trait.into_iter().flatten().map(|paint| paint.trait_name).collect()
+}
+
+#[test]
+fn a_local_dispatch_hands_the_host_no_paint_of_an_unmounted_trait() {
+    assert!(painted_by("Gone").is_empty());
+}
+
+#[test]
+fn control_a_local_dispatch_keeps_a_mounted_traits_paint() {
+    assert_eq!(painted_by("Shown"), ["Shown".to_string()]);
+}
+
+#[test]
+fn a_navigate_to_a_tel_address_answers_done_external() {
+    let port = routed_port();
+    port.post(navigate("tel:+15551234567"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(outside_opens(&outs), ["tel:+15551234567".to_string()]);
+    assert!(pages_opened(&outs).is_empty(), "{outs:?}");
+}
+
+fn pages_rewritten(outs: &[ClientOut]) -> Vec<bool> {
+    outs.iter().filter_map(|out| if let ClientOut::Page { rewritten, .. } = out { Some(*rewritten) } else { None }).collect()
+}
+
+#[test]
+fn a_page_rewritten_in_place_says_so() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Navigate { path: "?tab=b".into(), params: None, crumb: None, replace: Some(true) });
+    port.run(0);
+    assert_eq!(pages_rewritten(&taken(&port)), [true]);
+}
+
+#[test]
+fn control_a_page_opened_or_replaced_by_another_is_not_rewritten() {
+    let port = routed_port();
+    port.post(navigate("/notes/42"));
+    port.run(0);
+    assert_eq!(pages_rewritten(&taken(&port)), [false]);
+    port.post(ClientIn::Navigate { path: "/notes".into(), params: None, crumb: None, replace: Some(true) });
+    port.run(0);
+    assert_eq!(pages_rewritten(&taken(&port)), [false]);
+}
+
+fn embedded_at_mount(traits: Vec<serde_json::Value>, seeded: &str) -> Vec<Vec<String>> {
+    let port = ClientPort::new(schema_of(vec![orbital("Main", "Note", traits)]), "embed-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed(seeded, "INIT")], payload: None });
+    port.run(0);
+    taken(&port).into_iter().filter_map(|out| if let ClientOut::Mounted { embedded, .. } = out { Some(embedded) } else { None }).collect()
+}
+
+#[test]
+fn a_mount_with_no_page_names_the_embedded_traits() {
+    let host = serde_json::json!({
+        "name": "Host", "dispatch": "client",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", "@trait.Child"]] }]
+        }
+    });
+    assert_eq!(embedded_at_mount(vec![host, painter_trait("Child")], "Host"), [vec!["Child".to_string()]]);
+}
+
+#[test]
+fn control_a_mount_of_a_program_that_embeds_nothing_names_none() {
+    assert_eq!(embedded_at_mount(vec![painter_trait("Shown"), painter_trait("Gone")], "Shown"), [Vec::<String>::new()]);
+}
+
+/// What each `done` of a start names as embedded.
+fn embedded_at_start(schema: OrbitalSchema) -> Vec<Option<Vec<String>>> {
+    let port = ClientPort::new(schema, "embed-start-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+    let input = port.post(ClientIn::Start);
+    port.run(0);
+    taken(&port).into_iter().filter_map(|out| match out {
+        ClientOut::Done { input: done, embedded, .. } if done == input => Some(embedded),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn a_pageless_start_names_the_embedded_traits() {
+    let host = serde_json::json!({
+        "name": "Host", "dispatch": "client",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", "@trait.Child"]] }]
+        }
+    });
+    let schema = schema_of(vec![orbital("Main", "Note", vec![host, painter_trait("Child")])]);
+    assert_eq!(embedded_at_start(schema), [Some(vec!["Child".to_string()])]);
+}
+
+#[test]
+fn control_a_start_that_opens_a_page_leaves_the_embedded_set_to_its_mount() {
+    assert_eq!(embedded_at_start(saving_schema()), [None]);
 }

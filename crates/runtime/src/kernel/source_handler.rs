@@ -30,6 +30,14 @@ impl EntitySourceHandler {
         crate::entity_access::bind_held(directives, &self.snapshot().identity_fields, &*self.source, ctx)
     }
 
+    /// [`Self::held`] for a read, which a failed membership read fails; suspended on host I/O it is only unanswered.
+    fn held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        match crate::entity_access::bind_held_read(directives, &self.snapshot().identity_fields, &*self.source, ctx) {
+            (_, Some(fault)) if !self.io.suspended() => Err(fault),
+            (bound, _) => Ok(bound),
+        }
+    }
+
     /// This handler asking the host for the step `step` names; `None` when `step` is not a step of this kernel.
     pub(super) fn stepped(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<Self>> {
         let io = Arc::new(match IoPort::run_ledger_of(step) {
@@ -109,6 +117,9 @@ impl PersistenceHandler for EntitySourceHandler {
     }
     fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
         self.held(directives, ctx)
+    }
+    fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        self.held_read(directives, ctx)
     }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
         let data = &*self.canonical(entity_type, data);
@@ -230,7 +241,8 @@ impl EntitySourceHandler {
     fn read_policy(&self, entity_type: &str, site: crate::entity_access::ReadSite) -> Result<Option<crate::entity_access::Policy>, FetchError> {
         match crate::entity_access::read_gate(self.snapshot().entity_policies.get(entity_type), entity_type, site) {
             crate::entity_access::ReadScope::Refused(message) => Err(FetchError::Denied(message)),
-            scope => Ok(scope.policy().cloned()),
+            crate::entity_access::ReadScope::Scoped(policy) => Ok(Some(policy)),
+            crate::entity_access::ReadScope::Unscoped => Ok(None),
         }
     }
 
@@ -252,7 +264,7 @@ impl EntitySourceHandler {
         let entity_type = reference.entity_type.as_str();
         // A reference is rehydrated for the viewer asking, never as the program step that made it (EXEC-FIELD-3).
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::VIEWER).map_err(|refused| refused.to_string())?;
-        let bound = self.held(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx);
+        let bound = self.held_read(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx).map_err(|fault| fault.to_string())?;
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
@@ -339,7 +351,7 @@ impl EntitySourceHandler {
             visible.push((**row).clone());
             super::row_query::ScanControl::Continue
         })?;
-        apply_read_access(&mut visible, policy, None, ctx, entity_type);
+        apply_read_access(&mut visible, policy, None, ctx, entity_type).map_err(|fault| fault.to_string())?;
         let visible: Vec<Arc<Value>> = visible.into_iter().map(Arc::new).collect();
         let mut page = resolve_row_set(&visible, reference, None);
         if reference.query.total == Some(RowTotalMode::None) {
@@ -362,7 +374,8 @@ impl EntitySourceHandler {
             )));
         }
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
-        let bound = self.held(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx);
+        let bound = self.held_read(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx)
+            .map_err(|fault| FetchError::Unevaluated(fault.to_string()))?;
         let ctx = &*bound;
         let mut tier = "interpreted";
         let mut compiled: Option<FetchPage> = None;
@@ -482,7 +495,8 @@ impl EntitySourceHandler {
                     window_offset,
                     ctx,
                     entity_type,
-                );
+                )
+                .map_err(|fault| FetchError::Unevaluated(fault.to_string()))?;
                 if let Some(order) = plain_order {
                     entities = page_ordered_rows(entities, order, offset, limit);
                 }
@@ -529,7 +543,8 @@ impl FetchHandler for EntitySourceHandler {
 
     fn fetch_row_set(&self, entity_type: &str, asked: RowSetQuery<'_>, ctx: &BindingContext) -> Result<RowSetRef, FetchError> {
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
-        let bound = self.held(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx);
+        let bound = self.held_read(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx)
+            .map_err(|fault| FetchError::Unevaluated(fault.to_string()))?;
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);

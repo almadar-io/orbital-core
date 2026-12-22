@@ -179,8 +179,10 @@ impl crate::kernel::Turn<'_> {
         let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
             return Err(format!("the `per` key's listener `{trait_name}` is not registered"));
         };
-        let initial = self.kernel().get_initial_state(trait_name).unwrap_or_default();
-        let ctx = self.step_context(self.step_facts(&trait_def, &initial, source_payload.clone(), &user, self.stamp_now()));
+        let Some(initial) = orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(&trait_def) else {
+            return Err(format!("internal: the registered trait `{trait_name}` has no initial state"));
+        };
+        let ctx = self.step_context(self.step_facts(&trait_def, initial, source_payload.clone(), &user, self.stamp_now()));
         match Evaluator::new().evaluate(&key.expr, &ctx) {
             Ok(value) => match value.as_str() {
                 Some(row) if !row.is_empty() => Ok(row.to_string()),
@@ -326,18 +328,21 @@ impl crate::kernel::Turn<'_> {
     /// Whether the row of `trait_name` named `row` is quiet (EXEC-STEP-1b): its trait is in `initial`, its fields
     /// are the declared defaults, and it has no held delivery and no deferred ask. A tick never keeps a row: ticks run over the rows that exist
     /// (EXEC-TICK-5), so dropping the row ends its ticks.
-    pub(super) fn keyed_row_is_quiet(&self, trait_name: &str, row: &str) -> bool {
+    pub(super) fn keyed_row_is_quiet(&self, trait_name: &str, row: &str) -> Result<bool, KernelError> {
         let Some(def) = self
             .kernel().program()
             .trait_definitions
             .get(trait_name)
             .cloned()
         else {
-            return false;
+            return Ok(false);
         };
         let entity_type = self.kernel().entity_type_of(trait_name);
         let entity = self.read_trait_entity(trait_name, &entity_type, row);
-        self.row_quiet(&def, &entity_type, row, &self.current_state_name(trait_name, Some(row)), &entity)
+        let state = self
+            .current_state_of(trait_name, Some(row))
+            .ok_or_else(|| KernelError::Internal(format!("registered trait {trait_name} has no initial state")))?;
+        Ok(self.row_quiet(&def, &entity_type, row, &state, &entity))
     }
 
     /// Whether keyed `row` in `state` holding `entity` is quiet (EXEC-STEP-1b): its trait in its initial state, nothing
@@ -379,7 +384,7 @@ impl crate::kernel::Turn<'_> {
         if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
-        if !quiet {
+        if !quiet? {
             return Ok(());
         }
         self.drop_keyed_row(trait_name, row)

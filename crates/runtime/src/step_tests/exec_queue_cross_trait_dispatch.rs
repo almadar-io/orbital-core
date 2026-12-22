@@ -655,46 +655,14 @@ fn a_keyed_asks_completion_runs_as_its_own_dispatch_after_the_asking_dispatch_co
     assert_eq!(told(&seen, 1), vec![serde_json::json!(1)]);
 }
 
-// A keyed `program/dispatch` (EXEC-CONC-0, R-a): the asking dispatch commits, the input runs as a dispatch of its own
-// behind it, then the completion runs as a third dispatch to the asker. An unkeyed one answered in place while the asker is
-// parked is a dispatch of its own: the asker holds only its process.
-
-/// The host half of `program/dispatch`: dispatches the address on the same kernel, a dispatch of its own whether it is
-/// answered in place or deferred.
-struct Nested {
-    kernel: Arc<RuntimeKernel>,
-}
-
-impl Nested {
-    fn dispatch(kernel: &RuntimeKernel, args: &[Value], asker: &orbital_core_runtime::resumable::Asker) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
-        let address = args[0].as_str().expect("a qualified address").to_string();
-        let event = address.rsplit('.').next().expect("an event").to_string();
-        kernel
-            .asked_turn(asker).dispatch("Target", None, &event, args[1].clone())
-            .map(|outcomes| {
-                let response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, "Target", &event);
-                from_json_value(&serde_json::to_value(&response).expect("a response serializes")).expect("a response is a value")
-            })
-            .map_err(|e| orbital_core_runtime::effects::SubstrateFailure { message: e.to_string(), errors: Vec::new() })
-    }
-}
-
-impl orbital_core_runtime::effects::SubstrateHandler for Nested {
-    fn run(&self, op: &str, args: &[Value]) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
-        self.run_as(&orbital_core_runtime::resumable::Asker::default(), op, args)
-    }
-
-    fn run_as(&self, asker: &orbital_core_runtime::resumable::Asker, op: &str, args: &[Value]) -> Result<Value, orbital_core_runtime::effects::SubstrateFailure> {
-        assert_eq!(op, "program/dispatch");
-        Self::dispatch(&self.kernel, args, asker)
-    }
-}
+// A keyed `program/dispatch` (EXEC-CONC-0, R-a): the asking dispatch commits, the kernel runs the input as a dispatch of its
+// own behind it, then the completion runs as a third dispatch to the asker. An unkeyed one parks the asker until the input
+// it dispatched has ended.
 
 type Done = std::sync::Mutex<std::sync::mpsc::Sender<(String, Vec<String>)>>;
 
 struct Asking {
     kernel: Arc<RuntimeKernel>,
-    _nested: Arc<Nested>,
     sink: Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>,
     completions: std::sync::mpsc::Receiver<(String, Vec<String>)>,
 }
@@ -740,7 +708,6 @@ fn asking_kernel(keyed: bool) -> Asking {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
-    let nested = Arc::new(Nested { kernel: kernel.clone() });
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(
         orbital_core_runtime::native_host::NativeHost::new(
@@ -748,15 +715,7 @@ fn asking_kernel(keyed: bool) -> Asking {
             Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
             orbital_core_runtime::os_host::OsGrants::default(),
             handles.clone(),
-        )
-        .with_substrate(Some(nested.clone() as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
-        .with_substrate_later(Some({
-            let kernel = kernel.clone();
-            Arc::new(move |_: &str, args: &[Value], asker: &orbital_core_runtime::resumable::Asker| {
-                let (kernel, args, asker) = (kernel.clone(), args.to_vec(), asker.clone());
-                Box::new(move || Nested::dispatch(&kernel, &args, &asker)) as orbital_core_runtime::native_host::SubstrateWork
-            }) as Arc<orbital_core_runtime::native_host::SubstrateLater>
-        })),
+        ),
     );
     let (tx, completions) = std::sync::mpsc::channel();
     let done: Done = std::sync::Mutex::new(tx);
@@ -769,7 +728,7 @@ fn asking_kernel(keyed: bool) -> Asking {
         }),
     ));
     handles.completions.set_sink(sink.clone());
-    Asking { kernel, _nested: nested, sink, completions }
+    Asking { kernel, sink, completions }
 }
 
 /// `GO` run to its end by the host, the host answering for `GO`'s turn: the traits and events it ran itself.
@@ -869,7 +828,6 @@ fn asking_service_kernel() -> (Asking, std::sync::mpsc::Receiver<()>, std::sync:
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(schema).unwrap();
-    let nested = Arc::new(Nested { kernel: kernel.clone() });
     let (entered, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release) = std::sync::mpsc::channel();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
@@ -893,7 +851,7 @@ fn asking_service_kernel() -> (Asking, std::sync::mpsc::Receiver<()>, std::sync:
         }),
     ));
     handles.completions.set_sink(sink.clone());
-    (Asking { kernel, _nested: nested, sink, completions }, entered_rx, release_tx)
+    (Asking { kernel, sink, completions }, entered_rx, release_tx)
 }
 
 #[test]
@@ -913,9 +871,8 @@ fn a_keyed_service_call_runs_after_the_asking_dispatch_commits_and_its_completio
     assert_eq!(entity["answered"], true, "the completion carries the service's own answer");
 }
 
-// EXEC-CONC-3 (amended 2026-12-05): the unkeyed ask's host answers it from the thread that holds the asker, and the input it
-// dispatches to the asker's own process is admitted beside the parked asker, as a call: it runs, the answer comes back, and
-// GO ends on its success route, never hangs.
+// EXEC-CONC-3 (amended 2026-12-05): the input an unkeyed ask dispatches to the asker's own process is admitted beside the
+// parked asker, as a call: it runs, the answer comes back, and GO ends on its success route, never hangs.
 #[test]
 fn an_unkeyed_program_dispatch_answered_for_its_parked_asker_runs_beside_it() {
     let asking = asking_kernel(false);

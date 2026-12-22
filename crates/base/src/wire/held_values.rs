@@ -17,7 +17,7 @@ use std::sync::Weak;
 /// Key of a held-value leaf (core's `HELD_MARKER`).
 pub const HELD_MARKER: &str = "$held";
 
-/// Key of a kept scene's drawables: `{ "$kept": n }` names a list the kernel holds, read in this process by [`kept`].
+/// Key of a kept scene's drawables: `{ "$kept": n }` names a list the kernel holds, read in this process by [`HeldValues::kept`].
 pub const KEPT_MARKER: &str = "$kept";
 
 /// A `render-ui` whose drawables the host's canvas reads in this process: its `type` and the string props it carries.
@@ -59,6 +59,7 @@ pub struct HeldValues {
     next: u64,
     released: Vec<u64>,
     keep: Vec<KeepScenes>,
+    kept: Kept,
     swept_live: usize,
     #[cfg(test)]
     sweeps: usize,
@@ -77,6 +78,11 @@ impl HeldValues {
     /// The `render-ui`s whose drawables this host reads as kept (EXEC-DIST-16): none until the host declares them.
     pub fn keep_scenes(&mut self, keep: Vec<KeepScenes>) {
         self.keep = keep;
+    }
+
+    /// The drawables list a `{ "$kept": n }` of this kernel names, while the kernel still holds it.
+    pub fn kept(&self, id: u64) -> Option<Value> {
+        self.kept.by_id.get(&id).and_then(KeptList::list).map(Value::Array)
     }
 
     /// How many values the host holds for this kernel.
@@ -150,11 +156,10 @@ impl Scope {
 
 crate::kernel_local! {
     static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
-    static KEPT: RefCell<Kept> = RefCell::new(Kept::default());
 }
 
-/// Every kept drawables list handed over in this process, by id and by allocation; an entry lives while the kernel
-/// holds its list.
+/// Every kept drawables list one kernel handed over, by id and by allocation; an entry lives while the kernel holds
+/// its list.
 #[derive(Default)]
 struct Kept {
     by_id: BTreeMap<u64, KeptList>,
@@ -217,11 +222,6 @@ impl Kept {
     }
 }
 
-/// The drawables list a `{ "$kept": n }` names, while the kernel that wrote it still holds it.
-pub fn kept(id: u64) -> Option<Value> {
-    KEPT.with(|k| k.borrow().by_id.get(&id).and_then(KeptList::list)).map(Value::Array)
-}
-
 /// Runs `f` (a `render-ui` config's serialization) as [`in_held_region`], with the config's drawables written as kept
 /// when the host declared its pattern.
 pub fn in_render_ui<R>(config: Option<&Value>, f: impl FnOnce() -> R) -> R {
@@ -270,12 +270,9 @@ pub fn to_js_readable_json_held<T: serde::Serialize + ?Sized>(
     if held.sweep_due() {
         held.sweep();
     }
-    KEPT.with(|k| {
-        let mut kept = k.borrow_mut();
-        if kept.sweep_due() {
-            kept.sweep();
-        }
-    });
+    if held.kept.sweep_due() {
+        held.kept.sweep();
+    }
     let next = held.next;
     let open = Scope {
         held: core::mem::take(held),
@@ -457,7 +454,7 @@ pub(crate) fn write<S: Serializer>(value: &Value, serializer: S) -> Held<S> {
             if let Value::Array(list) = value {
                 scope.keep_list = None;
                 return match scope.writing {
-                    true => Decision::Kept(KEPT.with(|k| k.borrow_mut().id_of(list))),
+                    true => Decision::Kept(scope.held.kept.id_of(list)),
                     false => Decision::Skip,
                 };
             }
@@ -603,13 +600,13 @@ mod tests {
         let id = out[2]["drawables"][KEPT_MARKER].as_u64().expect("kept marker");
         assert_eq!(out[2]["drawables"].as_object().unwrap().len(), 1, "only the marker crosses: {out}");
         assert_eq!(out[2]["painter"], json!("orbital"));
-        assert_eq!(kept(id), Some(list.clone()), "the canvas reads the kernel's own list");
+        assert_eq!(held.kept(id), Some(list.clone()), "the canvas reads the kernel's own list");
         let again = to_js_readable_json_held(&canvas_render("orbital", &list), &mut held).expect("again");
         let again: serde_json::Value = crate::json_value::from_json_str(&again).unwrap();
         assert_eq!(again[2]["drawables"][KEPT_MARKER].as_u64(), Some(id), "edge: the same list keeps its id");
         drop(list);
         let _ = to_js_readable_json_held(&Value::Null, &mut held);
-        assert_eq!(kept(id), None, "edge: a list the kernel let go of is no longer kept");
+        assert_eq!(held.kept(id), None, "edge: a list the kernel let go of is no longer kept");
     }
 
     #[test]

@@ -3,11 +3,48 @@ use super::owners::OwnerPool;
 use super::process::{AsKey, ProcessId};
 use super::RuntimeKernel;
 use crate::resumable::CallSite;
+use orbital_core_base::sync::Mutex;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-/// What the kernel counts about completions no process could take.
+/// One completion pending per host key: the lease says whose outcome is still wanted.
+#[derive(Default)]
+pub(crate) struct KeyLeases {
+    pub(crate) live: Mutex<HashMap<String, u64>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl KeyLeases {
+    /// `None` while `key` already has a completion pending.
+    pub(crate) fn begin(&self, key: &str) -> Option<u64> {
+        let mut live = self.live.lock();
+        if live.contains_key(key) {
+            return None;
+        }
+        let lease = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        live.insert(key.to_string(), lease);
+        Some(lease)
+    }
+
+    /// Take `lease`'s right to deliver: `false` when the key was cancelled or taken since.
+    pub(crate) fn claim(&self, key: &str, lease: u64) -> bool {
+        let mut live = self.live.lock();
+        if live.get(key) != Some(&lease) {
+            return false;
+        }
+        live.remove(key);
+        true
+    }
+
+    pub(crate) fn remove(&self, key: &str) -> bool {
+        self.live.lock().remove(key).is_some()
+    }
+}
+
+/// What the kernel counts about completions no process could take, and the keys the embedded server holds.
 #[derive(Default)]
 pub(crate) struct KeyedParks {
+    pub(crate) leases: KeyLeases,
     dropped: std::sync::atomic::AtomicU64,
 }
 

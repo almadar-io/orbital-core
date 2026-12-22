@@ -808,7 +808,7 @@ fn post_to_guest(
     if let Some(scope) = scope {
         dispatch = dispatch.answered_by(scope);
     }
-    turn.post_dispatch(dispatch, PostTo::Guest { calls_back: false, program_only: false })
+    turn.post_dispatch(dispatch, PostTo::Guest { calls_back: false })
 }
 
 /// A client-role guest's answer, its legs and what it awaits, before the fields every such answer carries.
@@ -918,15 +918,15 @@ fn client_dispatch_answer(
 }
 
 #[cfg(feature = "std")]
-fn client_answer(embedded: &crate::embed::EmbeddedKernel, (mut answer, legs, awaiting): ClientParts) -> Value {
+fn client_answer(embedded: &crate::embed::EmbeddedKernel, (mut answer, legs, awaiting): ClientParts) -> Result<Value, AgentPortFailure> {
     let turn = embedded.kernel().program_turn();
     if let Value::Object(fields) = &mut answer {
-        fields.insert("states".into(), client_states(&turn));
+        fields.insert("states".into(), client_states(&turn)?);
         fields.insert("legs".into(), Value::array(legs));
         fields.insert("awaiting".into(), Value::array(awaiting));
         fields.insert("awaitingInit".into(), turn.awaiting_init_value());
     }
-    answer
+    Ok(answer)
 }
 
 /// The traits a guest dispatch goes to: those its address names, or, for a bare event, every trait whose current state
@@ -994,7 +994,10 @@ impl GuestRun {
     fn enter(mut self, turn: &crate::kernel::Turn<'_>, done: super::guest_hosting::GuestLegDone) {
         let targets = match std::mem::replace(&mut self.targets, GuestTargets::Handling) {
             GuestTargets::Named(targets) => targets,
-            GuestTargets::Handling => turn.traits_handling(&self.event),
+            GuestTargets::Handling => match turn.traits_handling(&self.event) {
+                Ok(targets) => targets,
+                Err(refused) => return done(Err(guest_failed(refused))),
+            },
         };
         self.seed_trait = targets.first().cloned().unwrap_or_default();
         if let (GuestAsk::Request { route, crumb, mount }, Some(client)) = (&self.ask, self.viewer.as_deref()) {
@@ -1115,7 +1118,7 @@ impl GuestRun {
                     payload,
                     locale: request.locale.clone(),
                 };
-                self.session.kernel.post_route_mount(posting, mount, request.client_id.clone(), None, PostTo::Guest { calls_back: false, program_only: false })
+                self.session.kernel.post_route_mount(posting, mount, request.client_id.clone(), None, PostTo::Guest { calls_back: false })
             }
             (Some(_), _) | (None, None) => return self.advance(turn, done),
             (None, Some(target)) => {
@@ -1507,7 +1510,7 @@ fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects
         .admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), false)
         .map_err(|refused| AgentPortFailure {
             error: format!("program/dispatch: {}: {}", refused.code, refused.message),
-            errors: vec![record(vec![
+            errors: vec![Value::record([
                 ("code", Value::string(refused.code)),
                 ("status", Value::Int(i64::from(refused.status))),
                 ("trait", Value::string(request.target_trait.clone().unwrap_or_default())),
@@ -1521,10 +1524,11 @@ fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects
     Ok(admitted)
 }
 
-/// `program/inputs { guest, schedule: true }`: the schedule a served guest ran, as `schedule: [{ mailbox, kind, what }]`,
+/// `program/inputs { guest, schedule: true }`: the schedule a served guest ran, as `schedule: [{ mailbox, kind, what, process }]`,
 /// one entry per mailbox message started, in order: the owner kernel's mailbox (`program`, `scheduler-<n>`), the
 /// message's kind (`dispatch`, `deliver`, `tick`, `completion`, `call`, `continue`, `due-tick`, `tick-pass`,
-/// `end-session`) and what it names (`<trait>:<event>`, a completion's `<kind>:<key>`, ...).
+/// `end-session`), what it names (`<trait>:<event>`, a completion's `<kind>:<key>`, ...) and the process that ran it
+/// (`program`, `session:<id>`, `<trait>#<row>`, as the recorded schedule spells it).
 fn with_served_schedule(mut answer: Value, session: &GuestSession) -> Result<Value, AgentPortFailure> {
     let Some(passed) = session.kernel.owner_pool().record.passed() else {
         return Err(failure("program/inputs: `schedule` reads the schedule a served guest ran; this guest was not opened with program/open { serve: true }"));
@@ -1532,12 +1536,12 @@ fn with_served_schedule(mut answer: Value, session: &GuestSession) -> Result<Val
     let points = passed
         .iter()
         .filter_map(|point| match &point.step {
-            super::schedule::PointStep::Message { kind, what } => {
+            super::schedule::PointStep::Message { kind, what, process } => {
                 let what = match what {
                     Some(what) => what.as_str(),
                     None => "",
                 };
-                Some(record(vec![("mailbox", Value::string(point.mailbox.as_str())), ("kind", Value::string(*kind)), ("what", Value::string(what))]))
+                Some(Value::record([("mailbox", Value::string(point.mailbox.as_str())), ("kind", Value::string(*kind)), ("what", Value::string(what)), ("process", Value::string(process.as_str()))]))
             }
             super::schedule::PointStep::Named(_) => None,
         })
@@ -1755,18 +1759,19 @@ fn serialized<T: serde::Serialize + ?Sized>(what: &str, value: &T) -> Result<Val
 }
 
 /// Every trait of a client-role guest's kernel and the state it is in now.
-fn client_states(kernel: &crate::kernel::Turn<'_>) -> Value {
+fn client_states(kernel: &crate::kernel::Turn<'_>) -> Result<Value, AgentPortFailure> {
     let mut names: Vec<String> = kernel.kernel().program().trait_definitions.keys().cloned().collect();
     names.sort();
-    Value::object(
-        names
-            .into_iter()
-            .map(|name| {
-                let state = kernel.current_state_name(&name, Some(crate::process_result::RUNTIME_SINGLETON));
-                (name.into(), Value::string(state))
-            })
-            .collect::<ValueMap>(),
-    )
+    let states = names
+        .into_iter()
+        .map(|name| {
+            let state = kernel
+                .current_state_of(&name, Some(crate::process_result::RUNTIME_SINGLETON))
+                .ok_or_else(|| failure(format!("trait {name} has no initial state")))?;
+            Ok((name.into(), Value::string(state)))
+        })
+        .collect::<Result<ValueMap, AgentPortFailure>>()?;
+    Ok(Value::object(states))
 }
 
 /// The orbital declaring each trait that painted in `outcomes`: a paint names its orbital, so a host scopes the paint's
@@ -1796,19 +1801,12 @@ pub(super) fn paints_of(
     orbitals: &std::collections::HashMap<String, String>,
     embedded: &std::collections::HashSet<String>,
 ) -> (Vec<Value>, Vec<Value>) {
-    let record = |pairs: Vec<(&str, Value)>| {
-        let mut fields = ValueMap::default();
-        for (key, value) in pairs {
-            fields.insert(key.into(), value);
-        }
-        Value::object(fields)
-    };
     let rendered: Vec<Value> = response
         .client_effects_by_trait
         .iter()
         .flatten()
         .filter_map(|paint| match &paint.effect {
-            ClientEffect::RenderUi { slot, config } => Some(record(vec![
+            ClientEffect::RenderUi { slot, config } => Some(Value::record([
                 ("slot", Value::string(slot.to_string())),
                 ("trait", Value::string(paint.trait_name.clone())),
                 (
@@ -1831,7 +1829,7 @@ pub(super) fn paints_of(
         .iter()
         .flatten()
         .filter_map(|step| match &step.effect {
-            ClientEffect::Navigate { path, .. } => Some(record(vec![
+            ClientEffect::Navigate { path, .. } => Some(Value::record([
                 ("trait", Value::string(step.trait_name.clone())),
                 ("path", Value::string(path.clone())),
             ])),
@@ -1877,13 +1875,6 @@ fn guest_answer_unchecked(
     let mut response = EventResponse::from_process_results(outcomes, seed_trait, event);
     kernel.stamp_emitted_sources(&mut response);
     response.fold_rerenders(rerenders);
-    let record = |pairs: Vec<(&str, Value)>| {
-        let mut fields = ValueMap::default();
-        for (key, value) in pairs {
-            fields.insert(key.into(), value);
-        }
-        Value::object(fields)
-    };
     let (rendered, navigations) = paints_of(&response, orbitals, embedded);
     let host_asks: Vec<Value> = response
         .client_effects_by_trait
@@ -1894,7 +1885,7 @@ fn guest_answer_unchecked(
                 op,
                 args,
                 completion,
-            } => Some(record(vec![
+            } => Some(Value::record([
                 ("trait", Value::string(step.trait_name.clone())),
                 ("op", Value::string(op.clone())),
                 (
@@ -1913,14 +1904,14 @@ fn guest_answer_unchecked(
         .emitted_events
         .iter()
         .map(|e| {
-            let mut fields = vec![
-                ("event", Value::string(e.event.clone())),
-                ("payload", e.payload.clone().unwrap_or(Value::Null)),
-            ];
+            let mut fields = ValueMap::from_iter([
+                ("event".into(), Value::string(e.event.clone())),
+                ("payload".into(), e.payload.clone().unwrap_or(Value::Null)),
+            ]);
             if e.external == Some(true) {
-                fields.push(("external", Value::Bool(true)));
+                fields.insert("external".into(), Value::Bool(true));
             }
-            record(fields)
+            Value::object(fields)
         })
         .collect();
     let owners = kernel.outcome_owners(outcomes);
@@ -1928,68 +1919,68 @@ fn guest_answer_unchecked(
         .iter()
         .zip(owners.iter())
         .map(|((trait_name, result), step)| {
-            let mut fields = vec![
-                ("trait", Value::string(trait_name.clone())),
+            let mut fields = ValueMap::from_iter([
+                ("trait".into(), Value::string(trait_name.clone())),
                 (
-                    "event",
+                    "event".into(),
                     result
                         .event
                         .clone()
                         .map(Value::string)
                         .unwrap_or(Value::Null),
                 ),
-                ("from", Value::string(result.previous_state.clone())),
-                ("to", Value::string(result.new_state.clone())),
-                ("fired", Value::Bool(result.executed)),
-                ("owner", Value::string(step.owner.as_str())),
-                ("crossing", Value::Bool(step.crossing)),
-            ];
+                ("from".into(), Value::string(result.previous_state.clone())),
+                ("to".into(), Value::string(result.new_state.clone())),
+                ("fired".into(), Value::Bool(result.executed)),
+                ("owner".into(), Value::string(step.owner.as_str())),
+                ("crossing".into(), Value::Bool(step.crossing)),
+            ]);
             if let Some(cost) = result.cost {
-                fields.push(("cost", cost_record(&cost, &result.notices)));
+                fields.insert("cost".into(), cost_record(&cost, &result.notices));
             }
-            record(fields)
+            Value::object(fields)
         })
         .collect();
     let mut states = ValueMap::default();
     for (name, state) in &response.states {
         states.insert(name.as_str().into(), Value::string(state.clone()));
     }
-    let mut answer = vec![
-        ("states", Value::object(states)),
-        ("rendered", Value::array(rendered)),
-        ("emitted", Value::array(emitted)),
-        ("outcomes", Value::array(moved)),
-    ];
+    let mut answer = ValueMap::from_iter([
+        ("states".into(), Value::object(states)),
+        ("rendered".into(), Value::array(rendered)),
+        ("emitted".into(), Value::array(emitted)),
+        ("outcomes".into(), Value::array(moved)),
+    ]);
     if !navigations.is_empty() {
-        answer.push(("navigations", Value::array(navigations)));
+        answer.insert("navigations".into(), Value::array(navigations));
     }
     if !host_asks.is_empty() {
-        answer.push(("hostAsks", Value::array(host_asks)));
+        answer.insert("hostAsks".into(), Value::array(host_asks));
     }
     if let Some(guest) = guest {
-        answer.push(("guest", Value::string(guest.to_string())));
+        answer.insert("guest".into(), Value::string(guest.to_string()));
     }
     if let Some((page, route)) = page {
-        answer.push((
-            "page",
+        answer.insert(
+            "page".into(),
             Value::array(
                 page.iter()
                     .cloned()
                     .map(Value::string)
                     .collect::<Vec<Value>>(),
             ),
-        ));
+        );
         if let Some(route) = route {
-            answer.push(("route", Value::string(route.to_string())));
+            answer.insert("route".into(), Value::string(route.to_string()));
         }
     }
     if let Some(rejections) = response.rejections.as_ref().filter(|r| !r.is_empty()) {
-        answer.push(("rejections", serialized("the step's rejections", rejections)?));
+        answer.insert("rejections".into(), serialized("the step's rejections", rejections)?);
     }
     if let Some(access) = access {
-        answer.push(("access", serialized("the page's access verdict", access)?));
+        answer.insert("access".into(), serialized("the page's access verdict", access)?);
     }
-    Ok(record(answer))
+    Ok(Value::object(answer))
 }
 
 /// The client a guest's page is mounted under in the guest's own mount ledger (EXEC-TICK-6): the opener paints that page,
@@ -2004,9 +1995,7 @@ const GUEST_VIEWER: &str = "guest-viewer";
 fn unbind_stores(schema: &mut OrbitalSchema) {
     let mut drivers: std::collections::HashSet<String> = schema.store.take().into_iter().map(|s| s.to_string()).collect();
     for orbital in schema.orbitals.iter_mut() {
-        for entity in std::iter::once(&mut orbital.entity)
-            .chain(orbital.auxiliary_entities.iter_mut().flatten())
-        {
+        for entity in orbital.entity_refs_mut() {
             if let orbital_core_base::schema::types::EntityRef::Inline(def) = entity {
                 drivers.extend(def.store.take());
             }
@@ -2148,7 +2137,7 @@ impl Mounter {
                 let mount = super::viewer_dispatch::RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None };
                 let guest = Arc::clone(kernel);
                 kernel
-                    .post_route_mount(&kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: false, program_only: false })
+                    .post_route_mount(&kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: false })
                     .when_ready(move |mounted| in_guest(&guest, move |_| done(mounted.map_err(|e| e.to_string()))));
             }
         }
@@ -2223,28 +2212,17 @@ impl Navigation {
                 .traits;
             let held = session.route.read();
             for name in traits.iter().filter(|name| held.mounted.contains(*name)) {
-                let initial = guest
-                    .program()
-                    .trait_definitions
-                    .get(name)
-                    .and_then(|def| {
-                        let states = &def.state_machine.states;
-                        states
-                            .iter()
-                            .find(|s| s.is_initial == Some(true))
-                            .or_else(|| states.first())
-                            .map(|s| s.name.to_string())
-                    });
-                if let Some(state) = initial {
-                    guest.program_turn().restore_trait(
-                        name,
-                        None,
-                        super::TraitSnapshot {
-                            state,
-                            entity: Value::Null,
-                        },
-                    );
-                }
+                let state = guest
+                    .get_initial_state(name)
+                    .ok_or_else(|| failure(format!("program/navigate: trait {name} has no initial state")))?;
+                guest.program_turn().restore_trait(
+                    name,
+                    None,
+                    super::TraitSnapshot {
+                        state,
+                        entity: Value::Null,
+                    },
+                );
             }
         }
         let RoutedPage {
@@ -2638,7 +2616,7 @@ impl RuntimeKernel {
                             let answered = wire
                                 .map_err(|e| failure(format!("program/dispatch: {e}")))
                                 .and_then(|wire| client_mount_answer(&planning, holds, wire))
-                                .map(|parts| client_answer(&planning, parts));
+                                .and_then(|parts| client_answer(&planning, parts));
                             done(answered.map_err(guest_failed))
                         }),
                     );
@@ -2668,7 +2646,7 @@ impl RuntimeKernel {
                                 let answered = dispatch
                                     .map_err(|e| failure(format!("program/dispatch: {e}")))
                                     .and_then(|dispatch| client_dispatch_answer(&planning, holds, step, dispatch))
-                                    .map(|parts| client_answer(&planning, parts));
+                                    .and_then(|parts| client_answer(&planning, parts));
                                 done(answered.map_err(guest_failed))
                             }),
                         );
@@ -2690,6 +2668,587 @@ impl RuntimeKernel {
     }
 
 
+}
+
+type HandedArenas = Vec<(i64, Arc<super::mem_table::SharedArena>)>;
+
+/// An `env` entry needs grants of the opener that cover its name.
+fn check_open_env(env: &[(String, Option<String>)], opener_held: Option<&OsGrants>) -> Result<(), AgentPortFailure> {
+    if env.is_empty() {
+        return Ok(());
+    }
+    let held = opener_held.ok_or_else(|| {
+        failure("program/open: `env` needs the guest grant `declared` or `grants`")
+    })?;
+    if let Some((name, _)) = env.iter().find(|(name, _)| !open_refusals(held, None, &[name.as_str()]).is_empty()) {
+        return Err(failure(format!(
+            "program/open: `env` names {name}, which the opener holds no grant for"
+        )));
+    }
+    Ok(())
+}
+
+/// The options that need a guest in this kernel, or a host of its own.
+fn check_guest_hosting(hosted: bool, budgeted: bool, serve: bool, split: bool) -> Result<(), AgentPortFailure> {
+    if budgeted && hosted {
+        return Err(failure("program/open: `stepBudget` is for a guest that runs in this kernel; a hosted guest's budget is its host's"));
+    }
+    if serve && hosted {
+        return Err(failure("program/open: a served guest runs in this kernel; a hosted guest's owners are its host's"));
+    }
+    if split && !hosted {
+        return Err(guest_refusal(
+            orbital_core_base::os::OsErrorKind::Unsupported,
+            "program/open: a split guest needs a host that offers guest hosting; this one runs guests in its own kernel",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the guest gets the program port: asked outright, or declared by its program and held by its opener.
+fn gets_program_port(schema: &OrbitalSchema, give_program: bool, program_if_declared: bool, opener_held: Option<&OsGrants>) -> Result<bool, AgentPortFailure> {
+    let declares_program = schema.os_grants.as_ref().is_some_and(|grants| grants.kernel_allows(KernelKind::Program, None));
+    if program_if_declared && declares_program && !opener_held.is_some_and(|held| held.kernel_allows(KernelKind::Program, None)) {
+        return Err(guest_refusal(
+            orbital_core_base::os::OsErrorKind::Denied,
+            "program/open: the guest declares `kernel: guest [program]`, which needs the opener's grant kernel: { \"guest\": [spawn, program] }",
+        ));
+    }
+    Ok(give_program || (program_if_declared && declares_program))
+}
+
+/// Where the opened guest reads its lazy programs.
+fn lazy_from(
+    schema: &OrbitalSchema,
+    carried: Option<std::collections::HashMap<String, OrbitalSchema>>,
+    lazy_behavior: Option<(String, bool)>,
+    opened_from: Option<String>,
+    hosting: Option<&Arc<dyn super::guest_hosting::GuestHosting>>,
+) -> Result<LazyFrom, AgentPortFailure> {
+    Ok(match (carried, lazy_behavior, hosting) {
+        (Some(programs), _, _) => LazyFrom::Carried(programs),
+        (None, Some((behavior, split_pages)), Some(hosting)) => LazyFrom::Behavior(Arc::clone(hosting), behavior, split_pages),
+        (None, Some((behavior, _)), None) => {
+            return Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Unsupported,
+                format!("program/open: `lazySource` names `{behavior}`, but this host offers no guest hosting to read its lazy programs"),
+            ))
+        }
+        (None, None, Some(hosting)) if opened_from.is_some() && schema.lazy_pages.as_ref().is_some_and(|pages| !pages.is_empty()) => {
+            LazyFrom::Beside(Arc::clone(hosting), opened_from.unwrap_or_default())
+        }
+        (None, None, _) => LazyFrom::None,
+    })
+}
+
+/// The client program a split guest's viewer runs, with the `.lolo` kernel it dispatches through when one was named.
+fn split_client_program(schema: &OrbitalSchema, client_kernel: Option<&(orbital_core_base::schema::DispatchKernel, Option<Value>)>) -> Result<Value, AgentPortFailure> {
+    let mut client = client_program_of(schema)?;
+    if let Some((kernel, program)) = client_kernel {
+        if let Some(program) = program {
+            with_client_kernel(&mut client, program).map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel.program`: {e}")))?;
+        }
+        if let Value::Object(fields) = &mut client {
+            let kernel = orbital_core_base::value_serialize::to_canonical_value(kernel)
+                .map_err(|e| failure(format!("program/open: `clientKernel` does not serialize: {e}")))?;
+            fields.insert("dispatchKernel".into(), kernel);
+        }
+    }
+    Ok(client)
+}
+
+/// What `program/open` took from its options and its opener, to make the guest's kernel once the program is read.
+struct GuestBuild {
+    hosting: Option<Arc<dyn super::guest_hosting::GuestHosting>>,
+    integrations: GuestIntegrations,
+    cwd: Option<String>,
+    env: Vec<(String, Option<String>)>,
+    give_program: bool,
+    program_if_declared: bool,
+    split: bool,
+    give_client: bool,
+    lolo: bool,
+    keep_declared: bool,
+    withhold: Vec<GuestWithhold>,
+    granted: Option<OsGrants>,
+    opener_held: Option<OsGrants>,
+    opener_egress: Vec<String>,
+    guest_seq: Arc<std::sync::atomic::AtomicU64>,
+    opener: Arc<RuntimeKernel>,
+    step_budget: u64,
+    opener_clock: Option<crate::config::DispatchClock>,
+    serve: bool,
+    cost_meter: Option<Arc<dyn orbital_core_base::cost::CostMeter>>,
+    local: bool,
+    log_tags: Option<serde_json::Map<String, serde_json::Value>>,
+    draw_seed: Option<String>,
+    client_kernel: Option<(orbital_core_base::schema::DispatchKernel, Option<Value>)>,
+    seed_writer: Option<String>,
+    rows: Option<Value>,
+    handed: HandedArenas,
+    route: Option<String>,
+    mount: bool,
+    asker_now: Option<f64>,
+    opener_session: Option<String>,
+    owner: super::dispatch_scope::ProcessKey,
+    guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    lives: Arc<super::session_life::SessionLives>,
+    settler: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// A guest's kernel, with the rows it holds when the opener's kernel runs it.
+type GuestKernelRows = (Arc<RuntimeKernel>, Option<Arc<InMemoryEntityCache>>);
+
+impl GuestBuild {
+    /// The guest's kernel with `schema` registered, and the rest of the open to run as its message.
+    fn build(
+        self,
+        mut schema: OrbitalSchema,
+        carried: Option<std::collections::HashMap<String, OrbitalSchema>>,
+        lazy_behavior: Option<(String, bool)>,
+        opened_from: Option<String>,
+    ) -> Result<(Arc<RuntimeKernel>, OpenBody), AgentPortFailure> {
+        let _log_tags = self.log_tags.clone().map(orbital_core_base::logging::log_tags);
+        let give_program = gets_program_port(&schema, self.give_program, self.program_if_declared, self.opener_held.as_ref())?;
+        let host = self.open_host(give_program)?;
+        let prepare = GuestPrepare {
+            mock: self.integrations == GuestIntegrations::Mock,
+            apply_grants: self.granted.is_some() || host.is_some(),
+            keep_declared: self.keep_declared,
+            live: self.integrations == GuestIntegrations::Live,
+            opener_held: self.opener_held.clone(),
+            opener_egress: Some(self.opener_egress.clone()),
+            granted: self.granted.clone(),
+            withhold: self.withhold.clone(),
+        };
+        prepare.apply(&mut schema);
+        let from = lazy_from(&schema, carried, lazy_behavior, opened_from, self.hosting.as_ref())?;
+        let has_lazy = !matches!(from, LazyFrom::None);
+        let lazy = Arc::new(GuestLazy {
+            from,
+            prepare,
+            read: orbital_core_base::sync::Mutex::new(Default::default()),
+        });
+        let handle = format!("guest-{}", self.guest_seq.fetch_add(1, Ordering::SeqCst) + 1);
+        let (guest, source) = self.guest_kernel_for(host.as_ref(), &handle)?;
+        let client = match self.split && self.give_client {
+            false => None,
+            true => Some(split_client_program(&schema, self.client_kernel.as_ref())?),
+        };
+        let client_islands = client.as_ref().map(|client| client_islands(&schema, client)).transpose()?;
+        if has_lazy {
+            guest.set_lazy_source(Arc::new(GuestLazySource(Arc::clone(&lazy))));
+        }
+        match &host {
+            Some(host) => host
+                .register(schema)
+                .map_err(|e| failure(format!("program/open: {e}")))?,
+            None => guest
+                .register_schema(schema)
+                .map_err(|e| failure(format!("program/open: {e}")))?,
+        }
+        let opening_guest = Arc::clone(&guest);
+        let boot = GuestBoot {
+            handle,
+            guest,
+            source,
+            host,
+            lazy,
+            client,
+            client_islands,
+            granted: self.granted,
+            split: self.split,
+            own_stream_only: self.split && !self.give_client,
+            log_tags: self.log_tags,
+            seed_writer: self.seed_writer,
+            rows: self.rows,
+            handed: self.handed,
+            route: self.route,
+            mount: self.mount,
+            asker_now: self.asker_now,
+            opener_session: self.opener_session,
+            owner: self.owner,
+            guests: self.guests,
+            lives: self.lives,
+            settler: self.settler,
+        };
+        // The guest's kernel may be live already (a host's), so the rest of the open is a message of its process.
+        Ok((opening_guest, Box::new(move || boot.run())))
+    }
+
+    /// The host a hosted guest runs under, set to report its completions and to be driven as asked.
+    fn open_host(&self, give_program: bool) -> Result<Option<Arc<dyn super::guest_hosting::GuestHost>>, AgentPortFailure> {
+        let host = self
+            .hosting
+            .as_ref()
+            .map(|hosting| hosting.open(self.integrations, self.cwd.as_deref(), &self.env, give_program));
+        let own_stream_only = self.split && !self.give_client;
+        if let Some(host) = host.as_ref().filter(|_| !own_stream_only) {
+            host.report_completions();
+        }
+        if self.lolo {
+            if let Some(host) = &host {
+                host.drive_by_lolo().map_err(|refused| guest_refusal(orbital_core_base::os::OsErrorKind::Unsupported, format!("program/open: {refused}")))?;
+            }
+        }
+        Ok(host)
+    }
+
+    /// The host's kernel, or one of this kernel's own over in-memory rows, settled as `handle`'s.
+    fn guest_kernel_for(&self, host: Option<&Arc<dyn super::guest_hosting::GuestHost>>, handle: &str) -> Result<GuestKernelRows, AgentPortFailure> {
+        let (guest, source) = match host {
+            Some(host) => {
+                let guest = host.kernel();
+                serve_hosted_by_opener(&guest, &self.opener, handle).map_err(|e| failure(format!("program/open: {e}")))?;
+                (guest, None)
+            }
+            None => {
+                let source = Arc::new(InMemoryEntityCache::new());
+                let guest = RuntimeKernel::new(
+                    RuntimeEnvironment::Server,
+                    source.clone(),
+                    KernelConfig {
+                        runtime_rows_in_kernel: true,
+                        step_budget: self.step_budget,
+                        clock: self.opener_clock.clone(),
+                        ..KernelConfig::default()
+                    },
+                );
+                guest.serve_as_guest_of(&self.opener, handle).map_err(|e| failure(format!("program/open: {e}")))?;
+                if self.serve {
+                    guest.owner_pool().record.turn_on();
+                }
+                guest.set_cost_meter(self.cost_meter.clone());
+                guest.io.set_no_port_host();
+                if self.local && !self.env.is_empty() {
+                    guest.set_direct_os(Some(Arc::new(LocalGuestEnv::of(&self.env))));
+                }
+                (guest, Some(source))
+            }
+        };
+        guest.settings.ends_with_opener.store(true, std::sync::atomic::Ordering::Relaxed);
+        guest.set_runs_client_traits(!self.split);
+        if self.lolo {
+            guest.hold_mail_for_opener();
+        }
+        guest.set_log_tags(self.log_tags.clone());
+        if let Some(seed) = &self.draw_seed {
+            guest.seed_draws(seed);
+        }
+        Ok((guest, source))
+    }
+}
+
+/// A registered guest still to be seeded, mounted and listed: the part of its open that runs as its own message.
+struct GuestBoot {
+    handle: String,
+    guest: Arc<RuntimeKernel>,
+    source: Option<Arc<InMemoryEntityCache>>,
+    host: Option<Arc<dyn super::guest_hosting::GuestHost>>,
+    lazy: Arc<GuestLazy>,
+    client: Option<Value>,
+    client_islands: Option<Value>,
+    granted: Option<OsGrants>,
+    split: bool,
+    own_stream_only: bool,
+    log_tags: Option<serde_json::Map<String, serde_json::Value>>,
+    seed_writer: Option<String>,
+    rows: Option<Value>,
+    handed: HandedArenas,
+    route: Option<String>,
+    mount: bool,
+    asker_now: Option<f64>,
+    opener_session: Option<String>,
+    owner: super::dispatch_scope::ProcessKey,
+    guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    lives: Arc<super::session_life::SessionLives>,
+    settler: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Names the seed writer, stores the asked rows and takes the handed arenas, before anything mounts.
+fn seed_opened_guest(guest: &RuntimeKernel, seed_writer: Option<String>, rows: Option<&Value>, handed: HandedArenas) -> Result<Vec<(i64, Value)>, AgentPortFailure> {
+    if let Some(name) = seed_writer {
+        if !guest.program().trait_definitions.contains_key(&name) {
+            return Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Invalid,
+                format!("program/open: `seed` names `{name}`, which is not a trait of the program"),
+            ));
+        }
+        guest.set_seed_writer(Some(name));
+    }
+    if let Some(rows) = rows {
+        seed_guest_rows(guest, rows, "program/open")?;
+    }
+    let mut arenas = Vec::with_capacity(handed.len());
+    for (id, shared) in handed {
+        let handle = guest
+            .adopt_shared_arena(shared)
+            .map_err(|e| guest_refusal(e.kind, e.message))?;
+        arenas.push((id, handle));
+    }
+    Ok(arenas)
+}
+
+impl GuestBoot {
+    fn run(self) -> Result<Opened, AgentPortFailure> {
+        let Self {
+            handle,
+            guest,
+            source,
+            host,
+            lazy,
+            client,
+            client_islands,
+            granted,
+            split,
+            own_stream_only,
+            log_tags,
+            seed_writer,
+            rows,
+            handed,
+            route,
+            mount,
+            asker_now,
+            opener_session,
+            owner,
+            guests,
+            lives,
+            settler,
+        } = self;
+        let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
+        let arenas = seed_opened_guest(&guest, seed_writer, rows.as_ref(), handed)?;
+        let mut seeds = guest.program_turn().boot_mounts(ProtocolSide::Server);
+        let RoutedPage {
+            route: resolved,
+            mounts: routed,
+            embedded,
+            access,
+        } = routed_mounts(&guest.program_turn(), route.as_deref(), "program/open")?;
+        let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
+        if !split {
+            for seed in routed {
+                if !seeds.iter().any(|held| held.r#trait == seed.r#trait) {
+                    seeds.push(seed);
+                }
+            }
+        }
+        let (stamp, later) = {
+            let opening = guest.program_turn();
+            let stamp = match (host.is_none(), asker_now) {
+                (true, Some(now)) => Some(opening.hold_stamp(now)),
+                _ => None,
+            };
+            let mounter = match &host {
+                Some(host) => Mounter::Host(Arc::clone(host)),
+                None => Mounter::Kernel(Arc::clone(&guest)),
+            };
+            match mount {
+                true => (stamp, Some((mounter, mount_payload(&opening, resolved.as_deref(), &seeds)))),
+                false => (stamp, None),
+            }
+        };
+        let (later_route, later_seeds) = (resolved.clone(), seeds.clone());
+        let opened = OpenedGuest {
+            stamp,
+            handle,
+            guest,
+            source,
+            host,
+            lazy,
+            client,
+            client_islands,
+            granted,
+            split,
+            own_stream_only,
+            log_tags,
+            mount,
+            opener_session,
+            owner,
+            guests,
+            lives,
+            settler,
+            arenas,
+            seeds,
+            page,
+            resolved,
+            embedded,
+            access,
+        };
+        match later {
+            Some((mounter, payload)) => Ok(Opened::Mounting {
+                mounter,
+                route: later_route,
+                crumb: None,
+                seeds: later_seeds,
+                payload,
+                op: "program/open",
+                then: Box::new(move |outcomes| opened.answer(outcomes)),
+            }),
+            None => opened.answer(Vec::new()).map(Opened::Answer),
+        }
+    }
+}
+
+/// A guest whose mount has been planned: listed and answered once it has run.
+struct OpenedGuest {
+    stamp: Option<super::dispatch_scope::DispatchStamp>,
+    handle: String,
+    guest: Arc<RuntimeKernel>,
+    source: Option<Arc<InMemoryEntityCache>>,
+    host: Option<Arc<dyn super::guest_hosting::GuestHost>>,
+    lazy: Arc<GuestLazy>,
+    client: Option<Value>,
+    client_islands: Option<Value>,
+    granted: Option<OsGrants>,
+    split: bool,
+    own_stream_only: bool,
+    log_tags: Option<serde_json::Map<String, serde_json::Value>>,
+    mount: bool,
+    opener_session: Option<String>,
+    owner: super::dispatch_scope::ProcessKey,
+    guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    lives: Arc<super::session_life::SessionLives>,
+    settler: Option<Arc<dyn Fn() + Send + Sync>>,
+    arenas: Vec<(i64, Value)>,
+    seeds: Vec<MountSeed>,
+    page: Vec<String>,
+    resolved: Option<String>,
+    embedded: std::collections::HashSet<String>,
+    access: super::page_circuit::PageAccessVerdict,
+}
+
+impl OpenedGuest {
+    fn answer(self, outcomes: crate::resumable::DispatchOutcomes) -> Result<Value, AgentPortFailure> {
+        let Self {
+            stamp,
+            handle,
+            guest,
+            source,
+            host,
+            lazy,
+            client,
+            client_islands,
+            granted,
+            split,
+            own_stream_only,
+            log_tags,
+            mount,
+            opener_session,
+            owner,
+            guests,
+            lives,
+            settler,
+            arenas,
+            seeds,
+            page,
+            resolved,
+            embedded,
+            access,
+        } = self;
+        let _stamp = stamp;
+        if !split {
+            view_page(&guest, &page, &embedded);
+        }
+        let orbitals = painter_orbitals(&guest, &outcomes);
+        let mounted = seeds.iter().map(|s| s.r#trait.clone()).collect();
+        let opened_kernel = guest.clone();
+        let session = GuestSession {
+            kernel: guest,
+            source,
+            host,
+            grants: granted,
+            opener_session,
+            owner,
+            split,
+            own_stream_only,
+            lazy,
+            arenas,
+            route: Arc::new(RwLock::new(GuestRoute {
+                embedded: embedded.clone(),
+                mounted,
+            })),
+            viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            outbox: Arc::default(),
+            painted: Arc::default(),
+            pass_queued: Arc::default(),
+            snapshots: Arc::default(),
+            log_tags,
+            client: None,
+            host_viewer: None,
+        };
+        list_opened_guest(&guests, &lives, &handle, session, &opened_kernel);
+        let seed_trait = seeds.first().map(|s| s.r#trait.clone()).unwrap_or_default();
+        let mut answer = guest_answer(
+            &opened_kernel,
+            &orbitals,
+            Some(&handle),
+            Some((&page, resolved.as_deref())),
+            &embedded,
+            &outcomes,
+            &seed_trait,
+            "INIT",
+            Some(&access),
+            &[],
+        )?;
+        if let (Some(client), Value::Object(fields)) = (client, &mut answer) {
+            add_client_fields(fields, client, client_islands)?;
+        }
+        if let (true, Value::Object(fields)) = (split, &mut answer) {
+            let mut runs: Vec<String> = opened_kernel.browser_run_traits().into_iter().collect();
+            runs.sort();
+            fields.insert("browserRuns".into(), Value::array(runs.into_iter().map(Value::string).collect::<Vec<_>>()));
+        }
+        if let (false, Value::Object(fields)) = (mount, &mut answer) {
+            let unmounted = seeds
+                .iter()
+                .map(|seed| {
+                    Value::object(ValueMap::from_iter([
+                        ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
+                        ("event".to_string().into(), Value::string(seed.event.as_str())),
+                    ]))
+                })
+                .collect::<Vec<_>>();
+            fields.insert("seeds".into(), Value::array(unmounted));
+            fields.insert("route".into(), resolved.clone().map_or(Value::Null, Value::string));
+        }
+        if let Some(settle) = settler {
+            settle();
+        }
+        Ok(answer)
+    }
+}
+
+/// Links the guest to its owner, lists it under `handle` and starts a hosted guest's clock.
+fn list_opened_guest(
+    guests: &Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    lives: &super::session_life::SessionLives,
+    handle: &str,
+    session: GuestSession,
+    kernel: &Arc<RuntimeKernel>,
+) {
+    // Every hosted guest's kernel keeps its own clock, split or not: no viewer pass runs its ticks.
+    let ticker = match &session.host {
+        Some(host) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms), Arc::clone(&session.outbox))),
+        _ => None,
+    };
+    lives.link_guest(&session.owner, handle);
+    guests.write().insert(handle.to_string(), session);
+    if let Some((host, viewer_ticked_ms, outbox)) = ticker {
+        keep_guest_clock(kernel, Arc::downgrade(guests), handle.to_string(), &host, viewer_ticked_ms, outbox);
+    }
+}
+
+/// The client program a split guest's viewer loads, its digest and its compiled islands.
+fn add_client_fields(fields: &mut ValueMap, client: Value, client_islands: Option<Value>) -> Result<(), AgentPortFailure> {
+    let document = orbital_core_base::intern::scope(|| orbital_core_base::value_deserialize::from_value::<OrbitalSchema>(&client))
+        .map_err(|e| failure(format!("program/open: the client program: {e}")))?;
+    let digest = orbital_core_base::program_ref::ProgramDigest::of(&document).map_err(|e| failure(format!("program/open: {e}")))?;
+    fields.insert("clientDigest".into(), Value::string(digest.to_hex()));
+    if let Some(islands) = client_islands.filter(|islands| !matches!(islands, Value::Null)) {
+        fields.insert("islands".into(), islands);
+    }
+    fields.insert("client".into(), client);
+    Ok(())
 }
 
 impl crate::kernel::Turn<'_> {
@@ -2804,53 +3363,153 @@ impl crate::kernel::Turn<'_> {
             rows,
             route,
         } = spec;
-        let guest_step_budget = asked_budget.unwrap_or(self.kernel().config.step_budget);
+        let step_budget = asked_budget.unwrap_or(self.kernel().config.step_budget);
         let asker_now = *self.scratch().dispatch_now.read();
         let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
-        let mut granted: Option<OsGrants> = None;
-        let mut opener_held: Option<OsGrants> = None;
-        if asked_grants.is_some() || asked_arenas.is_some() || keep_declared || give_program {
-            let held = self.may_spawn_guest("program/open")?;
-            if give_program && !held.kernel_allows(KernelKind::Program, None) {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Denied,
-                    "program/open: `program` needs the grant kernel: { \"guest\": [spawn, program] }",
-                ));
+        let asks_grants = asked_grants.is_some() || asked_arenas.is_some() || keep_declared || give_program;
+        let (granted, mut opener_held) = match asks_grants {
+            true => self.open_grants(asked_grants.as_ref(), cwd.as_deref(), give_program)?,
+            false => (None, None),
+        };
+        if local && !env.is_empty() {
+            opener_held = Some(self.may_spawn_guest("program/open")?);
+        }
+        let handed = self.handed_arenas(asked_arenas.as_ref())?;
+        check_open_env(&env, opener_held.as_ref())?;
+        let hosting = if local { None } else { self.kernel().guest_hosting() };
+        check_guest_hosting(hosting.is_some(), asked_budget.is_some(), serve, split)?;
+        let opener_egress = self.kernel().egress();
+        let cost_meter = self.kernel().cost_meter();
+        let guest_seq = Arc::clone(&self.kernel().guest_seq);
+        let opener_session = self.thread_session().map(|session| session.to_string());
+        let owner = self.guest_owner();
+        let guests = Arc::clone(&self.kernel().guests);
+        let lives = Arc::clone(&self.kernel().session_lives);
+        let settler = self.kernel().settings.memory_settler.get();
+        let opener = self
+            .kernel().self_ref
+            .read()
+            .clone()
+            .and_then(|own| own.upgrade())
+            .ok_or_else(|| failure("program/open: this kernel has ended"))?;
+        let hostless = hosting.is_none();
+        let build = GuestBuild {
+            hosting,
+            integrations,
+            cwd,
+            env,
+            give_program,
+            program_if_declared,
+            split,
+            give_client,
+            lolo,
+            keep_declared,
+            withhold,
+            granted,
+            opener_held,
+            opener_egress,
+            guest_seq,
+            opener,
+            step_budget,
+            opener_clock,
+            serve,
+            cost_meter,
+            local,
+            log_tags,
+            draw_seed,
+            client_kernel,
+            seed_writer,
+            rows,
+            handed,
+            route,
+            mount,
+            asker_now,
+            opener_session,
+            owner,
+            guests,
+            lives,
+            settler,
+        };
+        let work: crate::resumable::GuestWorkLaterFn = match path {
+            None => {
+                let (schema, carried, lazy_behavior) = parse_open_program(program)?;
+                Box::new(move |done| match build.build(schema, carried, lazy_behavior, None) {
+                    Ok((guest, body)) => open_in_guest(&guest, body, done),
+                    Err(refused) => done(Err(guest_failed(refused))),
+                })
             }
-            let guest = passed_grants(asked_grants.as_ref())
+            Some(path) => {
+                let hosting = self.kernel().guest_hosting().ok_or_else(|| guest_refusal(
+                    orbital_core_base::os::OsErrorKind::Unsupported,
+                    "program/open: `path` needs a host that offers guest hosting to read the program",
+                ))?;
+                Box::new(move |done| {
+                    let opened = hosting.read_program(&path).and_then(|(schema, lazy)| {
+                        let carried = (!lazy.is_empty()).then_some(lazy);
+                        build.build(schema, carried, None, Some(path)).map_err(guest_failed)
+                    });
+                    match opened {
+                        Ok((guest, body)) => open_in_guest(&guest, body, done),
+                        Err(failed) => done(Err(failed)),
+                    }
+                })
+            }
+        };
+        // A host-less guest runs on this kernel's scheduler, so its open is answered within the asking dispatch.
+        if hostless {
+            return self.guest_work("program/open", args, work);
+        }
+        self.step_io()
+            .guest_work("program/open", crate::resumable::GuestWorkOnce::later(work), args.to_vec())
+            .map(|answer| answer.unwrap_or(Value::Null))
+            .map_err(|refused| AgentPortFailure {
+                error: refused.message,
+                errors: refused.errors,
+            })
+    }
+
+    /// The grants an open passes its guest and those its opener holds, once the opener's own cover what was asked.
+    fn open_grants(&self, asked: Option<&Value>, cwd: Option<&str>, give_program: bool) -> Result<(Option<OsGrants>, Option<OsGrants>), AgentPortFailure> {
+        let held = self.may_spawn_guest("program/open")?;
+        if give_program && !held.kernel_allows(KernelKind::Program, None) {
+            return Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Denied,
+                "program/open: `program` needs the grant kernel: { \"guest\": [spawn, program] }",
+            ));
+        }
+        let guest = passed_grants(asked)
             .map_err(|e| {
                 guest_refusal(
                     orbital_core_base::os::OsErrorKind::Invalid,
                     format!("program/open: the guest's grants are not os grants: {e}"),
                 )
             })?;
-            let missing = open_refusals(&held, Some(&guest), &[]);
-            if !missing.is_empty() {
-                return Err(guest_refusal(
+        let missing = open_refusals(&held, Some(&guest), &[]);
+        if !missing.is_empty() {
+            return Err(guest_refusal(
+                orbital_core_base::os::OsErrorKind::Denied,
+                format!("program/open: the guest asks for grants the opening orbital does not hold: {}", missing.join(", ")),
+            ));
+        }
+        if let Some(dir) = cwd {
+            let asked: OsGrants = from_json_value(&(serde_json::json!({
+                "fs": [{ "glob": format!("{dir}/**"), "modes": ["read", "write", "create", "remove"] }]
+            })))
+            .map_err(|e| failure(format!("program/open: `cwd` is not a grantable path: {e}")))?;
+            covers(&held, &asked).map_err(|missing| {
+                guest_refusal(
                     orbital_core_base::os::OsErrorKind::Denied,
-                    format!("program/open: the guest asks for grants the opening orbital does not hold: {}", missing.join(", ")),
-                ));
-            }
-            if let Some(dir) = &cwd {
-                let asked: OsGrants = from_json_value(&(serde_json::json!({
-                    "fs": [{ "glob": format!("{dir}/**"), "modes": ["read", "write", "create", "remove"] }]
-                })))
-                .map_err(|e| failure(format!("program/open: `cwd` is not a grantable path: {e}")))?;
-                covers(&held, &asked).map_err(|missing| {
-                    guest_refusal(
-                        orbital_core_base::os::OsErrorKind::Denied,
-                        format!("program/open: the guest's `cwd` needs grants the opening orbital does not hold: {}", missing.join(", ")),
-                    )
-                })?;
-            }
-            granted = Some(guest);
-            opener_held = Some(held);
+                    format!("program/open: the guest's `cwd` needs grants the opening orbital does not hold: {}", missing.join(", ")),
+                )
+            })?;
         }
-        if local && !env.is_empty() {
-            opener_held = Some(self.may_spawn_guest("program/open")?);
-        }
+        Ok((Some(guest), Some(held)))
+    }
+
+    /// The opener's shared arenas `program/open { arenas }` hands over, each with the opener's id for it.
+    fn handed_arenas(&self, asked: Option<&Value>) -> Result<HandedArenas, AgentPortFailure> {
         let mut handed = Vec::new();
-        match &asked_arenas {
+        match asked {
             None => {}
             Some(Value::Array(arenas)) => {
                 for arena in arenas.view().iter() {
@@ -2873,363 +3532,7 @@ impl crate::kernel::Turn<'_> {
                 ))
             }
         }
-        if !env.is_empty() {
-            let held = opener_held.as_ref().ok_or_else(|| {
-                failure("program/open: `env` needs the guest grant `declared` or `grants`")
-            })?;
-            if let Some((name, _)) = env.iter().find(|(name, _)| !open_refusals(held, None, &[name.as_str()]).is_empty()) {
-                return Err(failure(format!(
-                    "program/open: `env` names {name}, which the opener holds no grant for"
-                )));
-            }
-        }
-        let hosting = if local { None } else { self.kernel().guest_hosting() };
-        if asked_budget.is_some() && hosting.is_some() {
-            return Err(failure("program/open: `stepBudget` is for a guest that runs in this kernel; a hosted guest's budget is its host's"));
-        }
-        if serve && hosting.is_some() {
-            return Err(failure("program/open: a served guest runs in this kernel; a hosted guest's owners are its host's"));
-        }
-        if split && hosting.is_none() {
-            return Err(guest_refusal(
-                orbital_core_base::os::OsErrorKind::Unsupported,
-                "program/open: a split guest needs a host that offers guest hosting; this one runs guests in its own kernel",
-            ));
-        }
-        let opener_egress = self.kernel().egress();
-        let cost_meter = self.kernel().cost_meter();
-        let guest_seq = Arc::clone(&self.kernel().guest_seq);
-        let opener_session = self.thread_session().map(|session| session.to_string());
-        let owner = self.guest_owner();
-        let guests = Arc::clone(&self.kernel().guests);
-        let lives = Arc::clone(&self.kernel().session_lives);
-        let settler = self.kernel().settings.memory_settler.get();
-        let opener = self
-            .kernel().self_ref
-            .read()
-            .clone()
-            .and_then(|own| own.upgrade())
-            .ok_or_else(|| failure("program/open: this kernel has ended"))?;
-        let hostless = hosting.is_none();
-        let finish = move |mut schema: OrbitalSchema,
-                           carried: Option<std::collections::HashMap<String, OrbitalSchema>>,
-                           lazy_behavior: Option<(String, bool)>,
-                           opened_from: Option<String>|
-              -> Result<(Arc<RuntimeKernel>, OpenBody), AgentPortFailure> {
-            let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
-            let declares_program = schema.os_grants.as_ref().is_some_and(|grants| grants.kernel_allows(KernelKind::Program, None));
-            let give_program = give_program || (program_if_declared && declares_program);
-            if program_if_declared && declares_program && !opener_held.as_ref().is_some_and(|held| held.kernel_allows(KernelKind::Program, None)) {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Denied,
-                    "program/open: the guest declares `kernel: guest [program]`, which needs the opener's grant kernel: { \"guest\": [spawn, program] }",
-                ));
-            }
-            let host = hosting
-                .as_ref()
-                .map(|hosting| hosting.open(integrations, cwd.as_deref(), &env, give_program));
-            let own_stream_only = split && !give_client;
-            if let Some(host) = host.as_ref().filter(|_| !own_stream_only) {
-                host.report_completions();
-            }
-            if lolo {
-                if let Some(host) = &host {
-                    host.drive_by_lolo().map_err(|refused| guest_refusal(orbital_core_base::os::OsErrorKind::Unsupported, format!("program/open: {refused}")))?;
-                }
-            }
-            let prepare = GuestPrepare {
-                mock: integrations == GuestIntegrations::Mock,
-                apply_grants: granted.is_some() || host.is_some(),
-                keep_declared,
-                live: integrations == GuestIntegrations::Live,
-                opener_held: opener_held.clone(),
-                opener_egress: Some(opener_egress.clone()),
-                granted: granted.clone(),
-                withhold,
-            };
-            prepare.apply(&mut schema);
-            let from = match (carried, lazy_behavior, &hosting) {
-            (Some(programs), _, _) => LazyFrom::Carried(programs),
-            (None, Some((behavior, split_pages)), Some(hosting)) => LazyFrom::Behavior(Arc::clone(hosting), behavior, split_pages),
-            (None, Some((behavior, _)), None) => {
-                return Err(guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Unsupported,
-                    format!("program/open: `lazySource` names `{behavior}`, but this host offers no guest hosting to read its lazy programs"),
-                ))
-            }
-            (None, None, Some(hosting)) if opened_from.is_some() && schema.lazy_pages.as_ref().is_some_and(|pages| !pages.is_empty()) => {
-                LazyFrom::Beside(Arc::clone(hosting), opened_from.unwrap_or_default())
-            }
-            (None, None, _) => LazyFrom::None,
-        };
-            let has_lazy = !matches!(from, LazyFrom::None);
-            let lazy = Arc::new(GuestLazy {
-                from,
-                prepare,
-                read: orbital_core_base::sync::Mutex::new(Default::default()),
-            });
-            let handle = format!("guest-{}", guest_seq.fetch_add(1, Ordering::SeqCst) + 1);
-            let (guest, source) = match &host {
-                Some(host) => {
-                    let guest = host.kernel();
-                    serve_hosted_by_opener(&guest, &opener, &handle).map_err(|e| failure(format!("program/open: {e}")))?;
-                    (guest, None)
-                }
-                None => {
-                    let source = Arc::new(InMemoryEntityCache::new());
-                    let guest = RuntimeKernel::new(
-                        RuntimeEnvironment::Server,
-                        source.clone(),
-                        KernelConfig {
-                            runtime_rows_in_kernel: true,
-                            step_budget: guest_step_budget,
-                            clock: opener_clock.clone(),
-                            ..KernelConfig::default()
-                        },
-                    );
-                    guest.serve_as_guest_of(&opener, &handle).map_err(|e| failure(format!("program/open: {e}")))?;
-                    if serve {
-                        guest.owner_pool().record.turn_on();
-                    }
-                    guest.set_cost_meter(cost_meter);
-                    guest.io.set_no_port_host();
-                    if local && !env.is_empty() {
-                        guest.set_direct_os(Some(Arc::new(LocalGuestEnv::of(&env))));
-                    }
-                    (guest, Some(source))
-                }
-            };
-            guest.settings.ends_with_opener.store(true, std::sync::atomic::Ordering::Relaxed);
-            guest.set_runs_client_traits(!split);
-            if lolo {
-                guest.hold_mail_for_opener();
-            }
-            guest.set_log_tags(log_tags.clone());
-            if let Some(seed) = &draw_seed {
-                guest.seed_draws(seed);
-            }
-            let client = match split && give_client {
-                false => None,
-                true => {
-                    let mut client = client_program_of(&schema)?;
-                    if let Some((kernel, program)) = &client_kernel {
-                        if let Some(program) = program {
-                            with_client_kernel(&mut client, program).map_err(|e| guest_refusal(orbital_core_base::os::OsErrorKind::Invalid, format!("program/open: `clientKernel.program`: {e}")))?;
-                        }
-                        if let Value::Object(fields) = &mut client {
-                            let kernel = orbital_core_base::value_serialize::to_canonical_value(kernel)
-                                .map_err(|e| failure(format!("program/open: `clientKernel` does not serialize: {e}")))?;
-                            fields.insert("dispatchKernel".into(), kernel);
-                        }
-                    }
-                    Some(client)
-                }
-            };
-            let client_islands = client.as_ref().map(|client| client_islands(&schema, client)).transpose()?;
-            if has_lazy {
-                guest.set_lazy_source(Arc::new(GuestLazySource(Arc::clone(&lazy))));
-            }
-            match &host {
-                Some(host) => host
-                    .register(schema)
-                    .map_err(|e| failure(format!("program/open: {e}")))?,
-                None => guest
-                    .register_schema(schema)
-                    .map_err(|e| failure(format!("program/open: {e}")))?,
-            }
-            let opening_guest = Arc::clone(&guest);
-            // The guest's kernel may be live already (a host's), so the rest of the open is a message of its process.
-            let body: OpenBody = Box::new(move || {
-                let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
-                if let Some(name) = seed_writer {
-                    if !guest.program().trait_definitions.contains_key(&name) {
-                        return Err(guest_refusal(
-                        orbital_core_base::os::OsErrorKind::Invalid,
-                        format!("program/open: `seed` names `{name}`, which is not a trait of the program"),
-                    ));
-                    }
-                    guest.set_seed_writer(Some(name));
-                }
-                if let Some(rows) = &rows {
-                    seed_guest_rows(&guest, rows, "program/open")?;
-                }
-                let mut arenas = Vec::with_capacity(handed.len());
-                for (id, shared) in handed {
-                    let handle = guest
-                        .adopt_shared_arena(shared)
-                        .map_err(|e| guest_refusal(e.kind, e.message))?;
-                    arenas.push((id, handle));
-                }
-                let mut seeds = guest.program_turn().boot_mounts(ProtocolSide::Server);
-                let RoutedPage {
-                    route: resolved,
-                    mounts: routed,
-                    embedded,
-                    access,
-                } = routed_mounts(&guest.program_turn(), route.as_deref(), "program/open")?;
-                let page: Vec<String> = routed.iter().map(|seed| seed.r#trait.clone()).collect();
-                if !split {
-                    for seed in routed {
-                        if !seeds.iter().any(|held| held.r#trait == seed.r#trait) {
-                            seeds.push(seed);
-                        }
-                    }
-                }
-                let (stamp, later, outcomes) = {
-                    let opening = guest.program_turn();
-                    let stamp = match (host.is_none(), asker_now) {
-                        (true, Some(now)) => Some(opening.hold_stamp(now)),
-                        _ => None,
-                    };
-                    let mounter = match &host {
-                        Some(host) => Mounter::Host(Arc::clone(host)),
-                        None => Mounter::Kernel(Arc::clone(&guest)),
-                    };
-                    match mount {
-                        true => (stamp, Some((mounter, mount_payload(&opening, resolved.as_deref(), &seeds))), Vec::new()),
-                        false => (stamp, None, Vec::new()),
-                    }
-                };
-                let (later_route, later_seeds) = (resolved.clone(), seeds.clone());
-                let answer_mounted = move |outcomes: crate::resumable::DispatchOutcomes| -> Result<Value, AgentPortFailure> {
-                let _stamp = stamp;
-                if !split {
-                    view_page(&guest, &page, &embedded);
-                }
-                let orbitals = painter_orbitals(&guest, &outcomes);
-                let mounted = seeds.iter().map(|s| s.r#trait.clone()).collect();
-                let opened_kernel = guest.clone();
-                let session = GuestSession {
-                    kernel: guest,
-                    source,
-                    host,
-                    grants: granted,
-                    opener_session,
-                    owner: owner.clone(),
-                    split,
-                    own_stream_only,
-                    lazy,
-                    arenas,
-                    route: Arc::new(RwLock::new(GuestRoute {
-                        embedded: embedded.clone(),
-                        mounted,
-                    })),
-                    viewer_ticked_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                outbox: Arc::default(),
-                painted: Arc::default(),
-                pass_queued: Arc::default(),
-                    snapshots: Arc::default(),
-                    log_tags: log_tags.clone(),
-                    client: None,
-                    host_viewer: None,
-                };
-                // Every hosted guest's kernel keeps its own clock, split or not: no viewer pass runs its ticks.
-                let ticker = match &session.host {
-                    Some(host) => Some((Arc::clone(host), Arc::clone(&session.viewer_ticked_ms), Arc::clone(&session.outbox))),
-                    _ => None,
-                };
-                lives.link_guest(&session.owner, &handle);
-                guests.write().insert(handle.clone(), session);
-                if let Some((host, viewer_ticked_ms, outbox)) = ticker {
-                    keep_guest_clock(&opened_kernel, Arc::downgrade(&guests), handle.clone(), &host, viewer_ticked_ms, outbox);
-                }
-                let seed_trait = seeds.first().map(|s| s.r#trait.clone()).unwrap_or_default();
-                let mut answer = guest_answer(
-                    &opened_kernel,
-                    &orbitals,
-                    Some(&handle),
-                    Some((&page, resolved.as_deref())),
-                    &embedded,
-                    &outcomes,
-                    &seed_trait,
-                    "INIT",
-                    Some(&access),
-                    &[],
-                )?;
-                if let (Some(client), Value::Object(fields)) = (client, &mut answer) {
-                    let document = orbital_core_base::intern::scope(|| orbital_core_base::value_deserialize::from_value::<OrbitalSchema>(&client))
-                        .map_err(|e| failure(format!("program/open: the client program: {e}")))?;
-                    let digest = orbital_core_base::program_ref::ProgramDigest::of(&document).map_err(|e| failure(format!("program/open: {e}")))?;
-                    fields.insert("clientDigest".into(), Value::string(digest.to_hex()));
-                    if let Some(islands) = client_islands.filter(|islands| !matches!(islands, Value::Null)) {
-                        fields.insert("islands".into(), islands);
-                    }
-                    fields.insert("client".into(), client);
-                }
-                if let (true, Value::Object(fields)) = (split, &mut answer) {
-                    let mut runs: Vec<String> = opened_kernel.browser_run_traits().into_iter().collect();
-                    runs.sort();
-                    fields.insert("browserRuns".into(), Value::array(runs.into_iter().map(Value::string).collect::<Vec<_>>()));
-                }
-                if let (false, Value::Object(fields)) = (mount, &mut answer) {
-                    let unmounted = seeds
-                        .iter()
-                        .map(|seed| {
-                            Value::object(ValueMap::from_iter([
-                                ("trait".to_string().into(), Value::string(seed.r#trait.clone())),
-                                ("event".to_string().into(), Value::string(seed.event.as_str())),
-                            ]))
-                        })
-                        .collect::<Vec<_>>();
-                    fields.insert("seeds".into(), Value::array(unmounted));
-                    fields.insert("route".into(), resolved.clone().map_or(Value::Null, Value::string));
-                }
-                if let Some(settle) = settler {
-                    settle();
-                }
-                Ok(answer)
-                };
-                match later {
-                    Some((mounter, payload)) => Ok(Opened::Mounting {
-                        mounter,
-                        route: later_route,
-                        crumb: None,
-                        seeds: later_seeds,
-                        payload,
-                        op: "program/open",
-                        then: Box::new(answer_mounted),
-                    }),
-                    None => answer_mounted(outcomes).map(Opened::Answer),
-                }
-            });
-            Ok((opening_guest, body))
-        };
-        let work: crate::resumable::GuestWorkLaterFn = match path {
-            None => {
-                let (schema, carried, lazy_behavior) = parse_open_program(program)?;
-                Box::new(move |done| match finish(schema, carried, lazy_behavior, None) {
-                    Ok((guest, body)) => open_in_guest(&guest, body, done),
-                    Err(refused) => done(Err(guest_failed(refused))),
-                })
-            }
-            Some(path) => {
-                let hosting = self.kernel().guest_hosting().ok_or_else(|| guest_refusal(
-                    orbital_core_base::os::OsErrorKind::Unsupported,
-                    "program/open: `path` needs a host that offers guest hosting to read the program",
-                ))?;
-                Box::new(move |done| {
-                    let opened = hosting.read_program(&path).and_then(|(schema, lazy)| {
-                        let carried = (!lazy.is_empty()).then_some(lazy);
-                        finish(schema, carried, None, Some(path)).map_err(guest_failed)
-                    });
-                    match opened {
-                        Ok((guest, body)) => open_in_guest(&guest, body, done),
-                        Err(failed) => done(Err(failed)),
-                    }
-                })
-            }
-        };
-        // A host-less guest runs on this kernel's scheduler, so its open is answered within the asking dispatch.
-        if hostless {
-            return self.guest_work("program/open", args, work);
-        }
-        self.step_io()
-            .guest_work("program/open", crate::resumable::GuestWorkOnce::later(work), args.to_vec())
-            .map(|answer| answer.unwrap_or(Value::Null))
-            .map_err(|refused| AgentPortFailure {
-                error: refused.message,
-                errors: refused.errors,
-            })
+        Ok(handed)
     }
 
     /// Unkeyed guest work the asking turn parks on (EXEC-CONC-2): `work` only posts, and answers once what it posted
@@ -3397,7 +3700,7 @@ impl crate::kernel::Turn<'_> {
                             })
                             .collect::<Vec<_>>();
                         fields.insert("role".into(), Value::string("client"));
-                        fields.insert("states".into(), client_states(turn));
+                        fields.insert("states".into(), client_states(turn)?);
                         fields.insert("seeds".into(), Value::array(seeds));
                         fields.insert("route".into(), resolved.map_or(Value::Null, Value::string));
                         fields.insert("framesProtocol".into(), Value::Int(i64::from(crate::kernel::FRAMES_PROTOCOL_LOG)));
@@ -3699,8 +4002,10 @@ impl crate::kernel::Turn<'_> {
                     Box::new(move |done| {
                         let done = owed(done);
                         in_guest(&guest, move |turn| {
-                            let targets = named.unwrap_or_else(|| turn.traits_handling(&event));
-                            done(host.begin_plain(&targets, &event, payload, row.as_deref()));
+                            match named.map_or_else(|| turn.traits_handling(&event), Ok) {
+                                Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref())),
+                                Err(refused) => done(Err(guest_failed(refused))),
+                            }
                         });
                     }),
                 )
@@ -3921,7 +4226,10 @@ impl crate::kernel::Turn<'_> {
             args,
             Box::new(move |done| {
                 let done = owed(done);
-                in_guest(&guest, move |turn| done(Ok(Value::array(turn.traits_handling(&event).into_iter().map(Value::string).collect::<Vec<_>>()))));
+                in_guest(&guest, move |turn| {
+                    let handling = turn.traits_handling(&event);
+                    done(handling.map(|names| Value::array(names.into_iter().map(Value::string).collect::<Vec<_>>())).map_err(guest_failed))
+                });
             }),
         )?;
         let unnamed = || failure("program/dispatch: the guest answered no list of traits");
@@ -3933,7 +4241,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The registered traits whose current state handles `event`, in name order.
-    fn traits_handling(&self, event: &str) -> Vec<String> {
+    fn traits_handling(&self, event: &str) -> Result<Vec<String>, AgentPortFailure> {
         let definitions: Vec<(
             String,
             Arc<orbital_core_base::schema::types::TraitDefinition>,
@@ -3943,19 +4251,17 @@ impl crate::kernel::Turn<'_> {
             .iter()
             .map(|(name, def)| (name.clone(), Arc::clone(def)))
             .collect();
-        let mut out: Vec<String> = definitions
-            .into_iter()
-            .filter(|(name, def)| {
-                let state = self.current_state_name(name, Some(super::RUNTIME_SINGLETON));
-                def.state_machine
-                    .transitions
-                    .iter()
-                    .any(|t| t.event == event && t.from.matches(&state))
-            })
-            .map(|(name, _)| name)
-            .collect();
+        let mut out = Vec::new();
+        for (name, def) in definitions {
+            let state = self
+                .current_state_of(&name, Some(super::RUNTIME_SINGLETON))
+                .ok_or_else(|| failure(format!("trait {name} has no initial state")))?;
+            if def.state_machine.transitions.iter().any(|t| t.event == event && t.from.matches(&state)) {
+                out.push(name);
+            }
+        }
         out.sort();
-        out
+        Ok(out)
     }
 
     /// `program/self { mounted: true, guest }`: the guest's mounted orbital, answered by the guest's own kernel from the
@@ -4103,7 +4409,7 @@ impl crate::kernel::Turn<'_> {
                     .map(|name| Ok(masked_entry(name, read(name)?)))
                     .collect::<Result<Vec<Value>, AgentPortFailure>>()?,
             ),
-            Value::String(name) if declared.contains(name.as_str()) => record(vec![
+            Value::String(name) if declared.contains(name.as_str()) => Value::record([
                 ("name", Value::string(name.to_string())),
                 (
                     "value",
@@ -4156,7 +4462,7 @@ impl crate::kernel::Turn<'_> {
         let denials = merged
             .into_iter()
             .map(|(message, count)| {
-                record(vec![
+                Value::record([
                     ("message", Value::string(message)),
                     ("count", Value::Number(count as f64)),
                 ])
@@ -4187,7 +4493,7 @@ impl crate::kernel::Turn<'_> {
                         .collect::<Vec<Value>>(),
                 ),
                 Value::String(name) if declared.env.iter().any(|n| n.as_str() == name.as_str()) => {
-                    record(vec![
+                    Value::record([
                         ("name", Value::string(name.to_string())),
                         (
                             "value",
@@ -4223,14 +4529,6 @@ fn fields_of(answer: Value) -> ValueMap {
     }
 }
 
-fn record(pairs: Vec<(&str, Value)>) -> Value {
-    let mut fields = ValueMap::default();
-    for (key, value) in pairs {
-        fields.insert(key.into(), value);
-    }
-    Value::object(fields)
-}
-
 /// `{ name, set, tail }`: whether `value` is held and, past 8 characters, its last 4.
 fn masked_entry(name: &str, value: Option<String>) -> Value {
     let tail: String = match &value {
@@ -4239,7 +4537,7 @@ fn masked_entry(name: &str, value: Option<String>) -> Value {
         }
         _ => String::new(),
     };
-    record(vec![
+    Value::record([
         ("name", Value::string(name.to_string())),
         ("set", Value::Bool(value.is_some())),
         ("tail", Value::string(tail)),
@@ -4795,5 +5093,65 @@ mod awaiting_sidecar_tests {
     fn control_a_guest_dispatch_whose_awaiting_sidecar_lists_trait_names_is_taken() {
         let payload = program_payload(&args(serde_json::json!(["T"]))).expect("a client's mount");
         assert!(payload.get_path("_awaitingInit").is_some());
+    }
+}
+
+#[cfg(test)]
+mod remount_initial_state_tests {
+    use super::{GuestSession, KernelConfig, Mounter, Navigation, Opened, RuntimeEnvironment, RuntimeKernel};
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::json_value::from_json_value;
+    use std::sync::Arc;
+
+    /// A program of one page whose one mounted trait declares `state`.
+    fn program(state: serde_json::Value) -> orbital_core_base::schema::types::OrbitalSchema {
+        from_json_value(&serde_json::json!({ "name": "g", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "T", "stateMachine": { "states": [state], "transitions": [] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "T" }] }]
+        }] }))
+        .expect("schema")
+    }
+
+    /// `program/navigate { remount }` of [`program`]'s page: the failure it answers.
+    fn remounted(state: serde_json::Value) -> (Option<String>, Option<String>) {
+        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        guest.register_schema(program(state)).expect("registered");
+        let initial = guest.get_initial_state("T");
+        let session = GuestSession::fresh(Arc::clone(&guest), Arc::new(InMemoryEntityCache::new()), None);
+        session.route.write().mounted.insert("T".to_string());
+        let navigation = Navigation {
+            session,
+            handle: "guest-1".to_string(),
+            route: "/".to_string(),
+            rows: None,
+            remount: true,
+            mount: false,
+            crumb: None,
+            now: None,
+        };
+        let refused = match navigation.opened(Mounter::Kernel(guest)) {
+            Ok(Opened::Answer(_) | Opened::Mounting { .. }) => None,
+            Err(failure) => Some(failure.error),
+        };
+        (initial, refused)
+    }
+
+    #[test]
+    fn a_program_whose_trait_marks_no_initial_state_is_refused_at_load() {
+        let guest = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let refused = guest.register_schema(program(serde_json::json!({ "name": "idle" })));
+        assert!(
+            matches!(&refused, Err(crate::kernel::KernelError::LoadRefused(refusal)) if refusal.findings.iter().any(|finding| finding.code == "ORB_LOAD_NO_INITIAL_STATE")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn control_a_remount_of_a_trait_with_an_initial_state_navigates() {
+        let (initial, refused) = remounted(serde_json::json!({ "name": "idle", "isInitial": true }));
+        assert_eq!(initial.as_deref(), Some("idle"));
+        assert_eq!(refused, None);
     }
 }

@@ -8,7 +8,7 @@ use super::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
 use super::{HostRan, RuntimeKernel, Turn};
 use crate::effects::executor::SubstrateFailure;
 use crate::effects::response::EventResponse;
-use crate::resumable::{Asker, DispatchError, DispatchOutcomes, GuestWorkOnce};
+use crate::resumable::{Asker, DispatchError, DispatchOutcomes, GuestReply, GuestWorkOnce};
 use orbital_core_base::agent_ports::AgentPortFailure;
 use orbital_core_base::external_inputs::ExternalInput;
 use orbital_core_base::value::Value;
@@ -24,27 +24,30 @@ struct OwnDispatch {
 
 impl Turn<'_> {
     /// Dispatch `input` with `payload` as the asking step's viewer, answered `{ ok, emitted }` or `{ ok: false, error }`.
-    pub(super) fn dispatch_own(&self, input: ExternalInput, payload: Value) -> Result<Value, AgentPortFailure> {
+    pub(super) fn dispatch_own(&self, input: ExternalInput, payload: Value, reply: Option<GuestReply>) -> Result<Value, AgentPortFailure> {
         let kernel = self
             .kernel().owners
             .program()
             .upgrade()
             .or_else(|| self.kernel().self_ref.read().clone().and_then(|own| own.upgrade()))
             .ok_or_else(|| AgentPortFailure::plain("program/dispatch: this kernel is not shared, so it can send no dispatch".to_string()))?;
-        let asker = Asker::new(self.asking_session()).in_context(self.thread_context()).serving(None, self.thread_lineage());
+        let context = self.thread_context();
+        let tab = context.host().and_then(|host| host.client());
+        let asker = Asker::new(self.asking_session()).in_context(context).serving(tab.as_deref(), self.thread_lineage());
         let own = OwnDispatch {
             address: format!("{}.{}.{}", input.orbital, input.trait_name, input.event),
             trait_name: input.trait_name,
             event: input.event,
             payload,
         };
+        let call = vec![Value::string(own.address.clone()), own.payload.clone()];
         // The dispatch runs once, in the work; the asking step runs again once it is answered.
         let work = GuestWorkOnce::asked(Box::new(move |answering, done| {
             let done = super::guests::owed(done);
             let turn = kernel.asked_turn(&asker).answering(answering);
             let row = turn.addressed_dispatch_row(&own.trait_name, &own.event, &own.payload);
             let start = event_start(own.trait_name.clone(), Some(row.clone()), own.event.clone(), own.payload.clone(), None, None, None);
-            let dispatch = ViewerDispatch::new(asker.session().map(str::to_string), asker.lineage().cloned(), start)
+            let dispatch = ViewerDispatch::new(asker.client().or(asker.session()).map(str::to_string), asker.lineage().cloned(), start)
                 .naming(&own.trait_name, &own.event)
                 .in_locale(asker.locale());
             let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
@@ -52,7 +55,7 @@ impl Turn<'_> {
             reply.when_ready(move |result| done(own_answer(&kernel, &asker, own, &row, result)));
         }));
         self.step_io()
-            .guest_work_at("program/dispatch", work, Vec::new(), None, None)
+            .guest_work_replied("program/dispatch", work, call, reply)
             .map(|answer| answer.unwrap_or(Value::Null))
             .map_err(|refused| AgentPortFailure { error: refused.message, errors: refused.errors })
     }
@@ -62,15 +65,17 @@ impl Turn<'_> {
 fn own_answer(kernel: &Arc<RuntimeKernel>, asker: &Asker, own: OwnDispatch, row: &str, result: Result<DispatchOutcomes, DispatchError>) -> Result<Value, SubstrateFailure> {
     let refused = |message: String| SubstrateFailure { message, errors: Vec::new() };
     let outcomes = result.map_err(|error| refused(error.to_string()))?;
-    let response = EventResponse::from_process_results(&outcomes, &own.trait_name, &own.event);
+    let mut response = EventResponse::from_process_results(&outcomes, &own.trait_name, &own.event);
+    // The asker reads the same sealed stubs a host-run dispatch answers.
+    kernel.stamp_emitted_sources(&mut response);
     let turn = kernel.asked_turn(asker);
     let session = turn.thread_session();
-    let mut items = kernel.live_items_of(&response, session.as_deref());
     let mut pushed = response.clone();
-    kernel.stamp_emitted_sources(&mut pushed);
     turn.seal_pushed(&own.trait_name, &mut pushed, &outcomes, session.as_deref());
+    let tab = asker.client().or(session.as_deref());
+    let mut items = kernel.live_items_of(&pushed, tab);
     let ran = HostRan { orbital: None, trait_name: &own.trait_name, event: &own.event, payload: &own.payload, entity_id: Some(row) };
-    items.extend(kernel.host_dispatch_item(&ran, pushed, session.as_deref()));
+    items.extend(kernel.host_dispatch_item(&ran, pushed, tab));
     drop(turn);
     let runner = kernel.owner_runner.read().clone();
     if let Some(runner) = runner.and_then(|runner| runner.upgrade()) {
@@ -87,8 +92,10 @@ mod tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
     use crate::kernel::RuntimeKernel;
-    use crate::os_host::completion::{answers, KernelCompletionSink};
+    use crate::native_host::NativeHost;
+    use crate::os_host::completion::KernelCompletionSink;
     use crate::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+    use crate::effects::executor::{SubstrateFailure, SubstrateHandler};
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::{from_json_value, value_to_json};
     use orbital_core_base::sync::Mutex;
@@ -103,8 +110,17 @@ mod tests {
         live: Arc<Mutex<Vec<Vec<LiveBroadcastItem>>>>,
         /// Each substrate ask the host was given: its op and argument count.
         asked: Arc<Mutex<Vec<(String, usize)>>>,
-        _sink: Arc<KernelCompletionSink>,
+        sink: Arc<KernelCompletionSink>,
         _handles: Arc<crate::os_host::OsHandles>,
+    }
+
+    struct Recording(Arc<Mutex<Vec<(String, usize)>>>);
+
+    impl SubstrateHandler for Recording {
+        fn run(&self, op: &str, args: &[Value]) -> Result<Value, SubstrateFailure> {
+            self.0.lock().push((op.to_string(), args.len()));
+            Err(crate::resumable::GuestWorkOnce::unanswered())
+        }
     }
 
     fn routes() -> serde_json::Value {
@@ -115,49 +131,70 @@ mod tests {
         json!(["program/dispatch", "Desk.Target.HIT", { "title": "x" }, routes()])
     }
 
-    /// `Asker`'s `GO` runs `effect`; `Desk.Target.HIT` is a declared input that writes a row. The host defers every keyed
-    /// ask and fails every other.
+    /// `Asker`'s `GO` runs `effect`; `Desk.Target.HIT` is a declared input that writes a row. The native host fails every
+    /// substrate ask and records it.
     fn served(effect: serde_json::Value, calling_thread: bool) -> Served {
+        served_running(vec![effect], json!([["set", "@entity.got", "@payload.value"]]), calling_thread)
+    }
+
+    /// A keyed call, whose success route stores the whole completion payload.
+    fn served_keyed(effects: Vec<serde_json::Value>) -> Served {
+        served_running(effects, json!([["set", "@entity.got", "@payload"]]), false)
+    }
+
+    fn keyed(address: &str, key: &str) -> serde_json::Value {
+        json!(["program/dispatch", address, { "title": "x" }, { "key": key, "emit": { "success": "DONE", "failure": "REFUSED" } }])
+    }
+
+    fn replying(events: &str, timeout_ms: u64) -> serde_json::Value {
+        json!(["program/dispatch", "Desk.Target.SAY", { "title": "x" }, { "reply": { "match": "title", "events": [events], "timeoutMs": timeout_ms } }, { "key": "k1", "emit": { "success": "DONE", "failure": "REFUSED" } }])
+    }
+
+    fn served_running(effects: Vec<serde_json::Value>, done_effects: serde_json::Value, calling_thread: bool) -> Served {
         let program = json!({ "name": "own", "typeContractVersion": 1, "orbitals": [{
             "name": "Desk",
             "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "got", "type": "object", "properties": { "ok": { "type": "boolean" } } }] },
             "traits": [
                 { "name": "Asker", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "GO", "effects": [effect] },
-                    { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", "@payload.value"]] },
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": effects },
+                    { "from": "idle", "to": "idle", "event": "DONE", "effects": done_effects },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.got", "@payload"]] }] } },
                 { "name": "Target", "linkedEntity": "Note",
-                  "emits": [{ "event": "NOTE_SAVED" }],
+                  "emits": [{ "event": "NOTE_SAVED" }, { "event": "ANSWERED" }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
-                    "events": [{ "key": "HIT", "input": true, "payloadSchema": [{ "name": "title", "type": "string" }] }],
-                    "transitions": [{ "from": "idle", "to": "idle", "event": "HIT", "effects": [["persist", "create", "Note", { "title": "@payload.title" }, { "emit": { "success": "NOTE_SAVED" } }]] }] } }],
+                    "events": [{ "key": "HIT", "input": true, "payloadSchema": [{ "name": "title", "type": "string" }] }, { "key": "SAY", "input": true, "payloadSchema": [{ "name": "title", "type": "string" }] }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "HIT", "effects": [["persist", "create", "Note", { "title": "@payload.title" }, { "emit": { "success": "NOTE_SAVED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "SAY", "effects": [["emit", "ANSWERED", { "title": "@payload.title" }]] }] } }],
             "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Target" }] }] }] });
+        serve(&program, calling_thread)
+    }
+
+    fn serve(program: &serde_json::Value, calling_thread: bool) -> Served {
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
-        kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
+        kernel.register_schema(from_json_value(program).expect("the program reads")).expect("the program registers");
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let asks = Arc::clone(&asked);
-        let answerer = answers(move |_, request| match request {
-            IoRequest::Substrate { op, args, key, .. } => {
-                asks.lock().push((op.to_string(), args.len()));
-                match key {
-                    Some(_) => IoAnswer::ServiceDeferred,
-                    None => IoAnswer::Substrate(Err(crate::resumable::GuestWorkOnce::unanswered())),
-                }
-            }
-            _ => IoAnswer::Substrate(Err(crate::resumable::GuestWorkOnce::unanswered())),
-        });
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let answerer = Arc::new(
+            NativeHost::new(
+                Arc::new(InMemoryEntityCache::new()),
+                Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+                crate::os_host::OsGrants::default(),
+                Arc::clone(&handles),
+            )
+            .with_substrate(Some(Arc::new(Recording(Arc::clone(&asked))) as Arc<dyn SubstrateHandler>)),
+        );
         let done = |_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {};
         let live = Arc::new(Mutex::new(Vec::new()));
         let published = Arc::clone(&live);
         let sink = KernelCompletionSink::new(Arc::clone(&kernel), answerer, Arc::new(done)).publishing_live(move |items| published.lock().push(items));
         let sink = Arc::new(if calling_thread { sink.on_calling_thread() } else { sink });
-        let handles = Arc::new(crate::os_host::OsHandles::default());
         handles.completions.set_sink(sink.clone());
         let schedule = Schedule::new();
         schedule.run_free();
         kernel.follow_schedule(Arc::clone(&schedule), "program");
-        Served { kernel, schedule, live, asked, _sink: sink, _handles: handles }
+        Served { kernel, schedule, live, asked, sink, _handles: handles }
     }
 
     /// Dispatch `GO` in `session` and answer what `Asker` stored from its completion, within 5 s.
@@ -178,6 +215,35 @@ mod tests {
             done.send(got.unwrap_or(serde_json::Value::Null)).expect("the test listens");
         });
         answered.recv_timeout(std::time::Duration::from_secs(5)).expect("the asker is answered")
+    }
+
+    fn got_of(served: &Served, session: Option<&str>) -> serde_json::Value {
+        let turn = match session {
+            Some(session) => served.kernel.host_turn(Some(session)),
+            None => served.kernel.program_turn(),
+        };
+        value_to_json(&turn.snapshot_trait("Asker", None).entity)["got"].clone()
+    }
+
+    /// Wait up to 5 s for the completion of a keyed call of `GO` to be stored.
+    fn completed(served: &Served, session: Option<&str>) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let got = got_of(served, session);
+            if !got.is_null() {
+                return got;
+            }
+            assert!(std::time::Instant::now() < deadline, "the keyed call never completed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn start(served: &Served, session: Option<&str>) {
+        let turn = match session {
+            Some(session) => served.kernel.host_turn(Some(session)),
+            None => served.kernel.program_turn(),
+        };
+        turn.dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
     }
 
     fn target_ran(served: &Served) -> Vec<RecordedEntry> {
@@ -216,6 +282,74 @@ mod tests {
         }
     }
 
+    /// `Asker`'s `GO` asks for `Desk.Target.<event>`: `HIT` emits a sealed `title`, `SHUT` has a false guard and
+    /// `AWAY` has no arm in `Target`'s state.
+    fn served_judged(event: &str, keyed_call: bool) -> Served {
+        let address = format!("Desk.Target.{event}");
+        let (effect, got) = if keyed_call { (keyed(&address, "k1"), "@payload") } else { (json!(["program/dispatch", address, { "title": "x" }, routes()]), "@payload.value") };
+        let title = json!([{ "name": "title", "type": "string" }]);
+        // Only `jws/verify` makes a `Verified`.
+        let jws: serde_json::Value = orbital_core_base::json_value::from_json_str(include_str!("../../../../tests/fixtures/security/jws-verify.json")).expect("the jws fixture reads");
+        let verified = json!(["jws/verify", jws["tokens"]["rs256_valid"], jws["keys"], { "issuer": "https://issuer.test", "audience": "app-1" }]);
+        let program = json!({ "name": "own", "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "got", "type": "object", "properties": { "ok": { "type": "boolean" } } }] },
+            "traits": [
+                { "name": "Asker", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [effect] },
+                    { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", got]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.got", "@payload"]] }] } },
+                { "name": "Target", "linkedEntity": "Note",
+                  "emits": [{ "event": "SEALED", "payloadSchema": [{ "name": "title", "type": "Verified" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "other" }],
+                    "events": [{ "key": "HIT", "input": true, "payloadSchema": title }, { "key": "SHUT", "input": true, "payloadSchema": title }, { "key": "AWAY", "input": true, "payloadSchema": title }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "HIT", "effects": [["let", [["v", verified]], ["emit", "SEALED", { "title": "@v" }]]] },
+                        { "from": "idle", "to": "idle", "event": "SHUT", "guard": ["=", "@payload.title", "never"] },
+                        { "from": "other", "to": "other", "event": "AWAY" }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Asker" }, { "ref": "Target" }] }] }] });
+        serve(&program, false)
+    }
+
+    fn unkeyed_answer(event: &str) -> serde_json::Value {
+        go(&served_judged(event, false), None)
+    }
+
+    fn keyed_answer(event: &str) -> serde_json::Value {
+        let served = served_judged(event, true);
+        start(&served, None);
+        completed(&served, None)["value"].clone()
+    }
+
+    #[test]
+    fn a_self_dispatch_a_guard_refuses_answers_guard_rejected() {
+        let refused = json!({ "ok": false, "error": "guard-rejected" });
+        assert_eq!(unkeyed_answer("SHUT"), refused);
+        assert_eq!(keyed_answer("SHUT"), refused);
+    }
+
+    #[test]
+    fn a_self_dispatch_with_no_transition_answers_no_transition() {
+        let refused = json!({ "ok": false, "error": "no transition" });
+        assert_eq!(unkeyed_answer("AWAY"), refused);
+        assert_eq!(keyed_answer("AWAY"), refused);
+    }
+
+    #[test]
+    fn control_a_self_dispatch_that_runs_answers_its_emits() {
+        for got in [unkeyed_answer("HIT"), keyed_answer("HIT")] {
+            assert_eq!(got["ok"], json!(true), "{got}");
+            assert_eq!(got["emitted"][0]["event"], json!("SEALED"), "{got}");
+        }
+    }
+
+    #[test]
+    fn a_self_dispatch_answers_its_asker_no_sealed_field() {
+        for got in [unkeyed_answer("HIT"), keyed_answer("HIT")] {
+            assert_eq!(got["emitted"][0]["payload"]["title"], json!({ "sealed": "Verified" }), "{got}");
+        }
+    }
+
     #[test]
     fn a_programs_own_dispatch_never_reaches_the_host_as_a_substrate_ask() {
         let served = served(plain(), false);
@@ -241,10 +375,137 @@ mod tests {
         let effect = json!(["program/dispatch", "Desk.Target.HIT", { "title": "x" }, { "reply": { "match": "title", "timeoutMs": 5000 } }, options]);
         let served = served(effect, false);
         go(&served, None);
-        assert_eq!(*served.asked.lock(), [("program/dispatch".to_string(), 2)], "the host is asked for the dispatch alone");
+        assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
         let waiting = served.kernel.reply_gate_keys();
         let waiting: Vec<_> = waiting.iter().map(|key| crate::resumable::program_call_key(key)).collect();
         assert_eq!(waiting, ["k1"], "the reply wait is open under the call's scoped key");
+    }
+
+    #[test]
+    fn a_keyed_self_dispatch_never_reaches_the_host_as_a_substrate_ask() {
+        let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1")]);
+        start(&served, None);
+        completed(&served, None);
+        assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
+    }
+
+    #[test]
+    fn a_keyed_self_dispatch_runs_the_input_after_the_asker_commits_and_answers_on_the_success_route() {
+        let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1")]);
+        start(&served, None);
+        let got = completed(&served, None);
+        assert_eq!(got["key"], json!("k1"), "{got}");
+        assert_eq!(got["value"]["ok"], json!(true), "{got}");
+        assert_eq!(target_ran(&served).len(), 1);
+    }
+
+    #[test]
+    fn a_second_keyed_dispatch_under_a_pending_key_fails_already_pending() {
+        let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1"), keyed("Desk.Target.HIT", "k1")]);
+        let refused = go(&served, None);
+        assert!(refused["error"].as_str().unwrap_or_default().contains("already has a completion pending"), "{refused}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !got_of(&served, None)["value"]["ok"].as_bool().unwrap_or(false) {
+            assert!(std::time::Instant::now() < deadline, "the first call completes: {}", got_of(&served, None));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(target_ran(&served).len(), 1, "the refused call ran nothing");
+    }
+
+    #[test]
+    fn a_keyed_replying_self_dispatch_is_held_and_answered_by_the_kernel() {
+        let served = served_keyed(vec![replying("ANSWERED", 5000)]);
+        start(&served, None);
+        let got = completed(&served, None);
+        assert_eq!(got["value"]["reply"]["event"], json!("ANSWERED"), "{got}");
+        assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
+    }
+
+    #[test]
+    fn a_keyed_replying_self_dispatch_with_no_reply_fails_when_its_wait_ends() {
+        let served = served_keyed(vec![replying("NEVER", 200)]);
+        start(&served, None);
+        let got = completed(&served, None);
+        assert!(got["error"].as_str().unwrap_or_default().contains("no NEVER for"), "{got}");
+    }
+
+    #[test]
+    fn a_keyed_self_dispatch_from_a_tabs_dispatch_is_posted_for_that_tab() {
+        let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1")]);
+        let scope = served.sink.begin_dispatch_for(Some("tab-1"));
+        scope.turn(&served.kernel, Some("s1")).dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
+        completed(&served, Some("s1"));
+        let origins: Vec<_> = served.live.lock().iter().flatten().filter(|item| item.event == "NOTE_SAVED").map(|item| item.origin_client_id.clone()).collect();
+        assert_eq!(origins, [Some("tab-1".to_string())]);
+    }
+
+    #[test]
+    fn a_keyed_self_dispatch_publishes_its_live_items_once() {
+        let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1")]);
+        start(&served, None);
+        completed(&served, None);
+        let saved = served.live.lock().iter().flatten().filter(|item| item.event == "NOTE_SAVED").count();
+        assert_eq!(saved, 1);
+    }
+
+    #[test]
+    fn control_a_cancelled_key_drops_the_outcome() {
+        let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1"), json!(["cancel-call", "k1"])]);
+        start(&served, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while target_ran(&served).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the posted input still runs");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(got_of(&served, None), serde_json::Value::Null);
+    }
+
+    /// `Caller.GO` asks for `address` with `{ key, n }`; `PerKey` listens to `Caller`'s `SEND` per `@payload.key`.
+    fn served_slots(address: &str) -> Served {
+        let program = json!({ "name": "slots", "typeContractVersion": 1, "orbitals": [
+            { "name": "CallerOrbital", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Caller", "linkedEntity": "Call", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                  "events": [{ "key": "GO" }, { "key": "RELAY", "input": true, "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] }],
+                  "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/dispatch", address, { "key": "B", "n": 5 }, routes()]] },
+                      { "from": "idle", "to": "idle", "event": "RELAY", "effects": [["emit", "SEND", { "key": "@payload.key", "n": "@payload.n" }]] }] } }] },
+            { "name": "SlotOrbital", "entity": { "name": "Slot", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "val", "type": "number", "default": 0 }] },
+              "traits": [{ "name": "PerKey", "linkedEntity": "Slot",
+                  "listens": [{ "event": "SEND", "triggers": "SEND", "source": { "kind": "orbital", "orbital": "CallerOrbital", "trait": "Caller" }, "key": "@payload.key" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "events": [{ "key": "SEND", "input": true, "payloadSchema": [{ "name": "key", "type": "string" }, { "name": "n", "type": "number" }] }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["set", "@entity.val", "@payload.n"]] }] } }] }] });
+        serve(&program, false)
+    }
+
+    fn val_of(served: &Served, row: &str) -> serde_json::Value {
+        value_to_json(&served.kernel.program_turn().snapshot_trait("PerKey", Some(row)).entity)["val"].clone()
+    }
+
+    fn run_go(served: &Served) {
+        let kernel = Arc::clone(&served.kernel);
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            kernel.program_turn().dispatch("Caller", None, "GO", Value::Null).expect("GO dispatches");
+            done.send(()).expect("the test listens");
+        });
+        ended.recv_timeout(std::time::Duration::from_secs(5)).expect("GO ends");
+    }
+
+    #[test]
+    fn an_addressed_program_dispatch_to_a_keyed_input_steps_the_row_its_per_listen_names() {
+        let served = served_slots("SlotOrbital.PerKey.SEND");
+        run_go(&served);
+        assert_eq!(val_of(&served, "B"), json!(5));
+        assert_ne!(val_of(&served, crate::process_result::RUNTIME_SINGLETON), json!(5), "the default row is untouched");
+    }
+
+    #[test]
+    fn control_an_addressed_program_dispatch_to_an_input_with_no_per_listen_stays_on_the_singleton() {
+        let served = served_slots("CallerOrbital.Caller.RELAY");
+        run_go(&served);
+        assert_eq!(val_of(&served, "B"), json!(5), "RELAY's own emit still reaches the keyed row through the listen");
     }
 
     #[test]

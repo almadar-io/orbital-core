@@ -205,11 +205,12 @@ fn edge_a_substrate_op_on_a_server_with_no_host_fails_loudly() {
 }
 
 // program/inputs, program/dispatch and persist/read-named (EXEC-AGENT-1): the shared vectors
-// (`crates/runtime/tests/fixtures/agent-ports/vectors.json`) through the kernel, the same fixture and the
-// same emitted trace as the JS twin (`almadar-runtime/test/agent-ports-effects.test.ts`).
+// (`crates/runtime/tests/fixtures/agent-ports/vectors.json`) through the kernel. A dispatched vector's input is run
+// by the kernel: the fixture's own transitions produce its answer (G-ORBITAL-CORE-478).
 mod agent_ports {
     use super::*;
     use orbital_core_runtime::effects::response::EventResponse;
+    use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
     use parking_lot::Mutex;
     use serde_json::Value as Json;
 
@@ -279,6 +280,14 @@ mod agent_ports {
     }
 
     fn play_with(fixture: &Json, case: &Json, host: Option<Arc<Dispatching>>, call: Json) -> (String, Json) {
+        let (kernel, _) = play_followed(fixture, case, host, call);
+        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
+        let entity = serde_json::to_value(&snapshot.entity).unwrap();
+        (snapshot.state, norm(entity["got"].clone()))
+    }
+
+    /// `GO` run over the case's effect, on a kernel whose schedule is followed from before it.
+    fn play_followed(fixture: &Json, case: &Json, host: Option<Arc<Dispatching>>, call: Json) -> (Arc<RuntimeKernel>, Arc<Schedule>) {
         let mut effect = vec![json!(case["op"])];
         effect.extend(case["args"].as_array().unwrap().iter().cloned());
         effect.push(call);
@@ -300,10 +309,40 @@ mod agent_ports {
         kernel
             .register_schema(schema_with(fixture, Json::Array(effect)))
             .unwrap();
+        let schedule = Schedule::new();
+        kernel.follow_schedule(schedule.clone(), "program");
+        schedule.run_free();
         crate::support::door::run(&kernel.program_turn(), "Chat", None, "GO", Value::Null).unwrap();
-        let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
-        let entity = serde_json::to_value(&snapshot.entity).unwrap();
-        (snapshot.state, norm(entity["got"].clone()))
+        (kernel, schedule)
+    }
+
+    /// The addresses of the inputs the kernel ran besides `GO` and its completion. A message is recorded once its turn
+    /// ends, so an expected one is waited for.
+    fn ran_inputs(fixture: &Json, schedule: &Schedule, expected: bool) -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ran: Vec<String> = schedule
+                .recorded()
+                .into_iter()
+                .filter(|entry| entry.message == RecordedMessage::Dispatch && !matches!(entry.event.as_deref(), Some("GO" | "DONE" | "FAILED")))
+                .map(|entry| {
+                    let (trait_name, event) = (entry.trait_name.expect("a trait"), entry.event.expect("an event"));
+                    let orbital = fixture["schema"]["orbitals"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|o| o["traits"].as_array().unwrap().iter().any(|t| t["name"] == trait_name.as_str()))
+                        .and_then(|o| o["name"].as_str())
+                        .expect("the trait's orbital");
+                    format!("{orbital}.{trait_name}.{event}")
+                })
+                .collect();
+            if !expected || !ran.is_empty() {
+                return ran;
+            }
+            assert!(std::time::Instant::now() < deadline, "the input was never run");
+            std::thread::yield_now();
+        }
     }
 
     #[test]
@@ -320,10 +359,14 @@ mod agent_ports {
                 asked: Mutex::new(Vec::new()),
                 scripted: fixture["scripted"].clone(),
             });
-            // A dispatch is keyed here: the call whose dispatch the host still runs. The unkeyed one is the kernel's (below).
-            let keyed_dispatch = case["op"] == "program/dispatch";
+            let dispatched = &case["dispatched"];
+            // A dispatch that runs nothing is keyed here, so its key echo is checked too.
+            let keyed_dispatch = case["op"] == "program/dispatch" && dispatched.is_null();
             let call = if keyed_dispatch { keyed(json!("v1")) } else { options() };
-            let (state, mut got) = play_with(&fixture, case, Some(host.clone()), call);
+            let (kernel, schedule) = play_followed(&fixture, case, Some(host.clone()), call);
+            let snapshot = kernel.program_turn().snapshot_trait("Chat", None);
+            let entity = serde_json::to_value(&snapshot.entity).unwrap();
+            let (state, mut got) = (snapshot.state, norm(entity["got"].clone()));
             if keyed_dispatch {
                 let echoed = got.as_object_mut().and_then(|fields| fields.remove("key"));
                 assert_eq!(echoed, Some(json!("v1")), "{name}: a keyed completion echoes its key");
@@ -340,17 +383,12 @@ mod agent_ports {
                 failure.as_object_mut().unwrap().remove("ok");
                 assert_eq!(got, norm(failure), "{name}");
             }
-            let asked: Vec<Json> = host
-                .asked
-                .lock()
-                .iter()
-                .map(|args| norm(serde_json::to_value(args).unwrap()))
-                .collect();
-            let wanted: Vec<Json> = match &case["dispatched"] {
-                Json::Null => Vec::new(),
-                dispatched => vec![norm(json!([dispatched["address"], dispatched["payload"]]))],
-            };
-            assert_eq!(asked, wanted, "{name}: what the host was asked to dispatch");
+            let wanted: Vec<String> = dispatched["address"].as_str().map(str::to_string).into_iter().collect();
+            assert_eq!(ran_inputs(&fixture, &schedule, !wanted.is_empty()), wanted, "{name}: what the kernel ran");
+            // `ADD_NOTE` records the payload it ran with and `CLEAR` is guarded on its own; `RUN` has no arm in `idle`.
+            let added = if dispatched["address"] == "Desk.Chat.ADD_NOTE" { dispatched["payload"].clone() } else { Json::Null };
+            assert_eq!(norm(entity["ran"].clone()), norm(added), "{name}: the payload the input ran with");
+            assert!(host.asked.lock().is_empty(), "{name}: the host is never asked");
         }
     }
 
@@ -362,7 +400,7 @@ mod agent_ports {
             let host = Arc::new(Dispatching { asked: Mutex::new(Vec::new()), scripted: fixture["scripted"].clone() });
             let (state, got) = play(&fixture, case, Some(host.clone()));
             assert_eq!(state, "done", "{name}: {got}");
-            assert_eq!(got["value"], json!({ "ok": true, "emitted": [] }), "{name}: the fixture's own input ran");
+            assert_eq!(got["value"], norm(case["expect"]["result"].clone()), "{name}: the fixture's own input ran");
             assert!(host.asked.lock().is_empty(), "{name}: the host is never asked");
         }
     }
@@ -374,7 +412,10 @@ mod agent_ports {
             json!({ "op": "program/dispatch", "args": ["Desk.Chat.ADD_NOTE", { "title": "x" }] });
         let (state, got) = play(&fixture, &case, None);
         assert_eq!(state, "done", "{got}");
-        assert_eq!(got["value"], json!({ "ok": true, "emitted": [] }));
+        assert_eq!(
+            got["value"],
+            json!({ "ok": true, "emitted": [{ "event": "NOTE_ADDED", "payload": { "id": "n9" }, "external": true }, { "event": "TICK", "external": true }] })
+        );
     }
 
     #[test]
@@ -505,12 +546,16 @@ mod agent_ports {
         );
     }
 
+    /// The request form of `program/dispatch`: a dispatch the host still runs, unlike a program's own plain one.
+    fn keyed_request_dispatch() -> Json {
+        let request = json!({ "orbital": "Desk", "targetTrait": "Chat", "event": "SECRET" });
+        json!(["program/dispatch", "Desk.Chat.SECRET", { "title": "x" }, request, keyed(json!("k1"))])
+    }
+
     #[test]
     fn a_keyed_ops_completion_echoes_its_key_on_failure() {
         let fixture: Json = from_json_str(VECTORS).unwrap();
-        let effect =
-            json!(["program/dispatch", "Desk.Chat.ADD_NOTE", { "title": "x" }, keyed(json!("k1"))]);
-        let (state, got) = run_effect(&fixture, effect, json!({}));
+        let (state, got) = run_effect(&fixture, keyed_request_dispatch(), json!({}));
         assert_eq!(state, "failed");
         assert_eq!(
             got,
@@ -536,14 +581,11 @@ mod agent_ports {
         assert_eq!(got["key"], json!("from-payload"));
     }
 
-    /// `GO` runs a keyed `program/dispatch` against a host answering through `Progress::Await`; `answer` settles its ask.
+    /// `GO` runs a keyed request-form `program/dispatch` against a host answering through `Progress::Await`; `answer` settles its ask.
     fn keyed_dispatch_answered(
         answer: orbital_core_runtime::resumable::IoAnswer,
     ) -> (Option<String>, bool, String, Json) {
-        keyed_op_answered(
-            json!(["program/dispatch", "Desk.Chat.ADD_NOTE", { "title": "x" }, keyed(json!("k1"))]),
-            answer,
-        )
+        keyed_op_answered(keyed_request_dispatch(), answer)
     }
 
     /// `GO` runs `effect` against a host answering through `Progress::Await`: the key and route its substrate ask
@@ -1257,14 +1299,19 @@ fn control_a_fetch_the_read_policy_admits_is_executed() {
     assert!(matches!(fetch.outcome, EffectOutcome::Executed), "{fetch:?}");
 }
 
-// G-CROSS-935: an inbound whose handler asks a keyed `program/dispatch` is answered by the dispatch the host runs for it.
+// G-CROSS-935: an inbound whose handler asks a keyed `program/dispatch` is answered by the dispatch run for it.
 mod inbound_wait_over_a_keyed_dispatch {
     use super::*;
     use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
     use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoRequest};
     use std::sync::{mpsc, OnceLock};
 
-    fn program() -> OrbitalSchema {
+    /// The handler's keyed `program/dispatch`: the request form is run by the host, the plain form by the kernel.
+    fn asks_host() -> serde_json::Value {
+        json!(["program/dispatch", "Hooks.Hook.LATER", {}, { "orbital": "Hooks", "targetTrait": "Hook", "event": "LATER" }, { "key": "up-1", "emit": { "success": "DONE" } }])
+    }
+
+    fn program(ask: serde_json::Value) -> OrbitalSchema {
         from_json_value(&json!({
             "name": "HookApp", "inbound": ["h"], "typeContractVersion": 1,
             "orbitals": [{
@@ -1275,7 +1322,7 @@ mod inbound_wait_over_a_keyed_dispatch {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                         "events": [{ "key": "HOOK", "inbound": { "name": "h", "answers": "ANSWERED" } }, { "key": "LATER", "input": true }, { "key": "DONE" }],
                         "transitions": [
-                            { "from": "idle", "to": "idle", "event": "HOOK", "effects": [["program/dispatch", "Hooks.Hook.LATER", {}, { "key": "up-1", "emit": { "success": "DONE" } }]] },
+                            { "from": "idle", "to": "idle", "event": "HOOK", "effects": [ask] },
                             { "from": "idle", "to": "idle", "event": "DONE", "effects": [["emit", "ASKED", {}]] },
                             { "from": "idle", "to": "idle", "event": "LATER", "effects": [["emit", "ANSWERED", { "status": 200, "body": "{\"later\":true}" }]] }] } }] }]
         }))
@@ -1291,7 +1338,7 @@ mod inbound_wait_over_a_keyed_dispatch {
         };
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
-        kernel.register_schema(program()).expect("registered");
+        kernel.register_schema(program(asks_host())).expect("registered");
         let (gate, opened) = mpsc::channel::<()>();
         let opened = std::sync::Mutex::new(Some(opened));
         let sink_cell: Arc<OnceLock<Arc<KernelCompletionSink>>> = Arc::default();
@@ -1343,6 +1390,37 @@ mod inbound_wait_over_a_keyed_dispatch {
     #[test]
     fn an_inbound_whose_handler_asks_a_keyed_program_dispatch_that_answers_is_answered() {
         let answer = delivered(true);
+        assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
+    }
+
+    #[test]
+    fn an_inbound_whose_handler_asks_a_plain_keyed_self_dispatch_is_answered_by_the_kernel() {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), KernelConfig::default());
+        let plain = json!(["program/dispatch", "Hooks.Hook.LATER", {}, { "key": "up-1", "emit": { "success": "DONE" } }]);
+        kernel.register_schema(program(plain)).expect("registered");
+        let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+        let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+            store,
+            Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+            orbital_core_runtime::os_host::OsGrants::default(),
+            handles.clone(),
+        ));
+        let done: Arc<CompletionDone> = Arc::new(|_, _, _, _, _| {});
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), native, done));
+        handles.completions.set_sink(sink.clone());
+
+        let route = kernel.inbound_route("h").expect("served");
+        let wait = kernel.await_inbound(&route);
+        let start = orbital_core_runtime::kernel::inbound::inbound_start(kernel.clone(), route.clone(), Vec::new(), String::new(), None, None);
+        let delivering = orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch::new(None, Some(wait.lineage()), start);
+        let outcomes = kernel
+            .program_turn()
+            .post_dispatch(delivering, orbital_core_runtime::kernel::viewer_dispatch::PostTo::Program)
+            .wait()
+            .expect("the delivering dispatch ran");
+        assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer: {outcomes:?}");
+        let answer = wait.answer(&outcomes, || false, Some(std::time::Duration::from_secs(10)));
         assert_eq!((answer.status, answer.body.as_str()), (200, r#"{"later":true}"#));
     }
 

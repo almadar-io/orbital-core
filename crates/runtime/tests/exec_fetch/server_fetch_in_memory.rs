@@ -520,9 +520,10 @@ fn control_a_dotted_order_with_a_good_filter_fetches_in_that_order() {
 }
 
 #[test]
-fn control_a_read_policy_that_faults_hides_the_rows_and_is_not_the_fetchs_failure() {
+fn a_read_policy_that_faults_fails_the_fetch() {
     let policy = json!(["=", "@entity.id", faulting()]);
-    assert_eq!(row_count(&fetch_result(policy, json!({ "emit": { "success": "LOADED" } }))), 0);
+    let result = fetch_result(policy, json!({ "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } }));
+    assert!(result.is_failed() && result.unevaluated, "{result:?}");
 }
 
 /// EXEC-SEED-5 and G-CROSS-365: a session that bound no identity reads as the anonymous viewer, so a policy naming

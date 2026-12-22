@@ -15,8 +15,22 @@ use std::time::Duration;
 
 const SETTLE: Duration = Duration::from_secs(5);
 
+/// A keyed ask the host answers later: the request form of `program/dispatch`. The kernel runs the plain form itself.
 fn hold(name: &str, success: &str) -> serde_json::Value {
-    json!(["program/dispatch", name, {}, { "key": "@payload.key", "emit": { "success": success, "failure": "NOPE" } }])
+    hold_keyed(name, "@payload.key", success)
+}
+
+fn hold_keyed(name: &str, key: &str, success: &str) -> serde_json::Value {
+    let mut parts = name.split('.');
+    let request = json!({ "orbital": parts.next(), "targetTrait": parts.next(), "event": parts.next() });
+    json!(["program/dispatch", name, {}, request, { "key": key, "emit": { "success": success, "failure": "NOPE" } }])
+}
+
+/// A run that blocks (a park nobody wakes) fails here and never hangs the test.
+fn bounded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(run()));
+    result.recv_timeout(SETTLE * 3).expect("the run did not end")
 }
 
 /// `deferred_store`: the store driver answers a write from a reply that arrives later, as a socket driver does.
@@ -117,6 +131,11 @@ fn run(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool) -> See
 }
 
 fn run_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str) -> Seen {
+    let (viewer, ask_key) = (viewer.to_string(), ask_key.to_string());
+    bounded(move || drive_keyed(deferred_store, framed, &viewer, signed_in, &ask_key))
+}
+
+fn drive_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str) -> Seen {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()
@@ -283,6 +302,11 @@ struct Fired {
 }
 
 fn run_deadline(in_completion: bool, ask_key: &str) -> Fired {
+    let ask_key = ask_key.to_string();
+    bounded(move || drive_deadline(in_completion, &ask_key))
+}
+
+fn drive_deadline(in_completion: bool, ask_key: &str) -> Fired {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()
@@ -391,6 +415,11 @@ fn reply_program(held: bool) -> orbital_core_base::schema::types::OrbitalSchema 
 
 /// The viewer's Desk state once the boot trait's answer settled.
 fn run_reply(held: bool, viewer: &str) -> String {
+    let viewer = viewer.to_string();
+    bounded(move || drive_reply(held, &viewer))
+}
+
+fn drive_reply(held: bool, viewer: &str) -> String {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()
@@ -474,6 +503,11 @@ fn busy_program() -> orbital_core_base::schema::types::OrbitalSchema {
 
 /// The second viewer's Desk state right after its ask, while the first viewer's call is still held.
 fn run_busy(first: &str, second: &str) -> String {
+    let (first, second) = (first.to_string(), second.to_string());
+    bounded(move || drive_busy(&first, &second))
+}
+
+fn drive_busy(first: &str, second: &str) -> String {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()
@@ -551,7 +585,7 @@ fn chained_program(heard_from_idle: bool) -> orbital_core_base::schema::types::O
         "transitions": [
             { "from": "ready", "to": "ready", "event": "CALL", "effects": [hold("Llm.Answerer.HOLD", "ANSWERED")] },
             { "from": "ready", "to": "ready", "event": "ANSWERED",
-              "effects": [["program/dispatch", "Llm.Answerer.HOLD", {}, { "key": "k2", "emit": { "success": "ANSWERED2", "failure": "NOPE" } }]] },
+              "effects": [hold_keyed("Llm.Answerer.HOLD", "k2", "ANSWERED2")] },
             { "from": "ready", "to": "ready", "event": "ANSWERED2", "effects": [["emit", "BUILT", {}]] }
         ]
     });
@@ -569,6 +603,11 @@ struct Chained {
 }
 
 fn run_chained(away: Away, viewer: &str) -> Chained {
+    let viewer = viewer.to_string();
+    bounded(move || drive_chained(away, &viewer))
+}
+
+fn drive_chained(away: Away, viewer: &str) -> Chained {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()

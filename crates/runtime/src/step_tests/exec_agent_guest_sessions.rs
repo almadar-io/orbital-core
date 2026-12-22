@@ -3787,7 +3787,10 @@ mod kernel_step {
     #[test]
     fn control_sched_reads_without_options_answer_the_asking_kernel() {
         let kernel = sched_reading(json!([["sched/queues"], ["sched/queues", { "guest": "self" }]]));
-        assert_eq!(step(&kernel, 0), step(&kernel, 1));
+        let (own, named) = (step(&kernel, 0), step(&kernel, 1));
+        assert_eq!(own[0]["queue"], "here", "{own}");
+        // The slots after it are the whole process's, so another kernel's work moves them between the two reads.
+        assert_eq!(own[0], named[0]);
     }
 
     fn delivery(payload: serde_json::Value) -> serde_json::Value {
@@ -5868,6 +5871,29 @@ mod served_guest {
         runs_by_mailbox(kernel, "host-run")
     }
 
+    /// How many `kind` messages `process` has run in the guest.
+    fn runs_of(kernel: &RuntimeKernel, kind: &str, process: &str) -> usize {
+        let read = run(kernel, "SCHEDULE");
+        read["got"]["schedule"].as_array().expect("a schedule").iter().filter(|point| point["kind"] == kind && point["process"] == process).count()
+    }
+
+    #[test]
+    fn a_schedule_entry_names_the_session_process_that_ran_it() {
+        let (_, schedule) = two_sessions(json!({ "serve": true }), replay_config());
+        let opened = schedule["opened"].as_u64().unwrap_or_default() as usize;
+        let ran = schedule["got"].as_array().cloned().unwrap_or_default();
+        let sent: Vec<_> = ran.iter().filter(|point| point["kind"] == "dispatch").skip(opened).map(|point| point["process"].clone()).collect();
+        assert_eq!(sent, [json!("session:s1"), json!("session:s2")], "{schedule}");
+    }
+
+    #[test]
+    fn control_a_schedule_entry_of_the_programs_own_message_names_program() {
+        let kernel = owner_turns_opener();
+        let before = runs_of(&kernel, "dispatch", "program");
+        submitted(&kernel, "STEP");
+        assert_eq!(runs_of(&kernel, "dispatch", "program"), before + 1);
+    }
+
     /// `event` run on the opener, answered without a refusal or a failed command.
     fn submitted(kernel: &RuntimeKernel, event: &str) {
         let after = run(kernel, event);
@@ -5879,9 +5905,10 @@ mod served_guest {
     fn a_snapshot_restore_writes_each_sessions_records_in_that_sessions_turn() {
         let kernel = owner_turns_opener();
         run(&kernel, "S1");
-        let before = host_runs_by_owner(&kernel).1;
+        let owners = |kernel: &RuntimeKernel| (runs_of(kernel, "host-run", "session:s1"), runs_of(kernel, "host-run", "Keyed#ra"));
+        let before = owners(&kernel);
         submitted(&kernel, "SEAL");
-        assert_eq!(host_runs_by_owner(&kernel).1, before + 4, "s1's record and its keyed row's are each copied and put back by their own messages");
+        assert_eq!(owners(&kernel), (before.0 + 2, before.1 + 2), "s1's record and its keyed row's are each copied and put back by their own messages");
     }
 
     #[test]
@@ -5895,9 +5922,9 @@ mod served_guest {
     #[test]
     fn a_mount_naming_a_session_records_its_page_in_that_sessions_turn() {
         let kernel = owner_turns_opener();
-        let before = host_runs_by_owner(&kernel);
+        let before = runs_of(&kernel, "host-run", "session:s1");
         submitted(&kernel, "MOUNT_S1");
-        assert_eq!(host_runs_by_owner(&kernel), (before.0, before.1 + 1));
+        assert_eq!(runs_of(&kernel, "host-run", "session:s1"), before + 1);
     }
 
     #[test]
@@ -5911,9 +5938,9 @@ mod served_guest {
     #[test]
     fn a_committed_step_naming_a_session_is_that_sessions_message() {
         let kernel = owner_turns_opener();
-        let before = runs_by_mailbox(&kernel, "dispatch");
+        let before = runs_of(&kernel, "dispatch", "session:s1");
         submitted(&kernel, "STEP_S1");
-        assert_eq!(runs_by_mailbox(&kernel, "dispatch"), (before.0, before.1 + 1));
+        assert_eq!(runs_of(&kernel, "dispatch", "session:s1"), before + 1);
     }
 
     #[test]
@@ -6058,7 +6085,7 @@ mod navigate_into_a_calling_back_guest {
         fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core_runtime::effects::response::MountSeed], payload: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: self.locale.map(str::to_string) };
             self.kernel
-                .post_route_mount(&self.kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: true, program_only: false })
+                .post_route_mount(&self.kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: true })
                 .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
             // This host's kernel runs on the calling thread, so nothing runs the posted mount unless the host does.
             self.kernel.settle_host_work();

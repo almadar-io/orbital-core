@@ -1,7 +1,7 @@
 //! Which traits each client has mounted (EXEC-TICK-4): the set a server-role kernel runs mount-scoped ticks for. A
 //! client's entries leave when it unmounts them, when the host releases the client, and when its session is freed
-//! (EXEC-DIST-9). The client role's own enter/leave ledger (`EmbeddedKernel::enter`) emits the `$UNMOUNT` legs this one
-//! consumes.
+//! (EXEC-DIST-9). A browser's kernel holds its one client here too; its enter/leave record (`EmbeddedKernel::enter`) emits
+//! the `$UNMOUNT` legs the server's ledger consumes.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,17 +16,21 @@ pub(super) struct MountLedger {
 }
 
 impl MountLedger {
+    /// Whether `process` holds a trait it did not hold before.
     pub(super) fn mount(
         &mut self,
         process: &SessionKey,
         orbital: &str,
         traits: impl IntoIterator<Item = String>,
-    ) {
+    ) -> bool {
         let held = &mut self.parts.entry(process.clone()).or_default().0;
+        let before = held.len();
         held.extend(traits.into_iter().map(|t| (orbital.to_string(), t)));
+        let gained = held.len() > before;
         if held.is_empty() {
             self.parts.remove(process);
         }
+        gained
     }
 
     pub(super) fn unmount(
@@ -91,14 +95,18 @@ impl MountLedger {
 }
 
 impl RuntimeKernel {
-    /// `client` has mounted `traits` of `orbital`: their mount-scoped ticks run while any client holds them.
+    /// `client` has mounted `traits` of `orbital`: their mount-scoped ticks run while any client holds them, so the next
+    /// wake may come earlier.
     pub fn mount_client<I, S>(&self, client: &str, orbital: &str, traits: I)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         if let Some(process) = table_key(Some(client)) {
-            self.mount_ledger.write().mount(&process, orbital, traits.into_iter().map(Into::into));
+            let gained = self.mount_ledger.write().mount(&process, orbital, traits.into_iter().map(Into::into));
+            if gained {
+                self.wake_moved();
+            }
         }
     }
 
@@ -136,6 +144,7 @@ impl RuntimeKernel {
     {
         if let Some(process) = table_key(Some(client)) {
             self.mount_ledger.write().unmount(&process, orbital, traits.into_iter().map(Into::into));
+            self.forget_unrun_phases();
         }
     }
 
@@ -160,6 +169,7 @@ impl RuntimeKernel {
     pub fn release_client(&self, client: &str) {
         if let Some(process) = table_key(Some(client)) {
             self.mount_ledger.write().release(&process);
+            self.forget_unrun_phases();
         }
     }
 
@@ -185,8 +195,12 @@ impl RuntimeKernel {
     }
 
     /// Whether `tick` of `trait_name` fires on this kernel's clock (EXEC-TICK-6): a `[background]` tick always; any other
-    /// while a client holds its trait or while the trait is endpoint-mounted ([`Self::endpoint_mounted`]).
+    /// while a client holds its trait or while the trait is endpoint-mounted ([`Self::endpoint_mounted`]). A browser's
+    /// kernel runs the ticks a browser fires (EXEC-TICK-3) of the traits its page holds.
     pub fn tick_runs(&self, trait_name: &str, tick: &str) -> bool {
+        if self.effect_executor.environment().is_client() {
+            return self.trait_mounted(trait_name) && (self.is_armed_tick(tick) || self.browser_fires_tick(trait_name, tick));
+        }
         self.is_armed_tick(tick)
             || self.tick_of(trait_name, tick).is_some_and(|t| t.background)
             || self.trait_mounted(trait_name)

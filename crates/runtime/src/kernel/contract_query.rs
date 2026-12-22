@@ -389,9 +389,11 @@ impl RuntimeKernel {
             None => serde_json::json!({ "state": "idle" }),
             Some(user) => serde_json::json!({ "user": user, "state": "idle" }),
         };
-        let policy = crate::entity_access::read_gate(self.program().entity_policies.get(entity), entity, crate::entity_access::ReadSite::VIEWER)
-            .policy()
-            .cloned();
+        let policy = match crate::entity_access::read_gate(self.program().entity_policies.get(entity), entity, crate::entity_access::ReadSite::VIEWER) {
+            crate::entity_access::ReadScope::Refused(message) => return Err(message),
+            crate::entity_access::ReadScope::Scoped(policy) => Some(policy),
+            crate::entity_access::ReadScope::Unscoped => None,
+        };
         let mut ctx = crate::embed::eval_wire::context_of(&bindings.to_string())?;
         if let Some(meter) = meter {
             ctx.set_step_meter(Arc::clone(meter));
@@ -399,7 +401,7 @@ impl RuntimeKernel {
         if let Some(islands) = islands {
             ctx.set_islands(islands.clone());
         }
-        let ctx = self.held_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx);
+        let ctx = self.held_read_ctx(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &ctx).map_err(|fault| fault.to_string())?;
         let scoped = crate::embed::eval_wire::scope_rows(rows.to_vec(), policy, None, Default::default(), &ctx, entity)?;
         let scoped = orbital_core_base::js_readable::to_js_readable_json(&scoped)?;
         from_json_str(&scoped).map_err(|e| format!("parse scoped rows: {e}"))
@@ -563,8 +565,8 @@ impl RuntimeKernel {
     pub fn entity_owner_orbital(&self, entity: &str) -> Option<String> {
         self.registered_programs().iter().find_map(|schema| {
             schema.orbitals.iter().find_map(|orbital| {
-                std::iter::once(&orbital.entity)
-                    .chain(orbital.auxiliary_entities.iter().flatten())
+                orbital
+                    .entity_refs()
                     .any(|er| matches!(er, EntityRef::Inline(def) if def.name == entity))
                     .then(|| orbital.name.clone())
             })
@@ -597,7 +599,7 @@ impl<'a> SurfaceScope<'a> {
         let mut shared_entities = std::collections::BTreeSet::new();
         for orbital in programs.iter().flat_map(|schema| schema.orbitals.iter()) {
             orbitals.entry(orbital.name.as_str()).or_insert(orbital);
-            for entity in std::iter::once(&orbital.entity).chain(orbital.auxiliary_entities.iter().flatten()) {
+            for entity in orbital.entity_refs() {
                 if let EntityRef::Inline(d) = entity {
                     if d.shared {
                         shared_entities.insert(d.name.as_str());

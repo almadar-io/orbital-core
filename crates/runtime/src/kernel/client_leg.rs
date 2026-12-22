@@ -494,7 +494,7 @@ fn post_step(
     if let Some((trait_name, row)) = target {
         dispatch = dispatch.addressed_to(trait_name, row);
     }
-    turn.post_dispatch(dispatch, super::viewer_dispatch::PostTo::Guest { calls_back: false, program_only: false })
+    turn.post_dispatch(dispatch, super::viewer_dispatch::PostTo::Guest { calls_back: false })
 }
 
 impl RuntimeKernel {
@@ -1085,18 +1085,7 @@ impl crate::kernel::Turn<'_> {
     /// `pushed`: the outcomes are the listeners of an emit pushed to this client as a live message. The host did not
     /// run them in this client's session (that is why the message was pushed), so a listener of that emit posts the
     /// server work its step reaches.
-    pub fn fold_follow_on_legs(
-        &self,
-        outcomes: &[(String, ProcessEventResult)],
-        client_id: Option<&str>,
-        pushed: bool,
-        host_left: &[String],
-    ) -> Result<Vec<EventRequest>, KernelError> {
-        let (outcomes, client_id, host_left) = (outcomes.to_vec(), client_id.map(str::to_string), host_left.to_vec());
-        self.run_entry(move |kernel| kernel.fold_follow_on_legs_in_turn(&outcomes, client_id.as_deref(), pushed, &host_left))
-    }
-
-    fn fold_follow_on_legs_in_turn(
+    pub(crate) fn fold_follow_on_legs(
         &self,
         outcomes: &[(String, ProcessEventResult)],
         client_id: Option<&str>,
@@ -1274,6 +1263,27 @@ impl crate::kernel::Turn<'_> {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
+        let (response, already_delivered) = (response.clone(), already_delivered.clone());
+        self.as_message(move |turn| turn.apply_server_response_in_turn(&response, &already_delivered))?
+    }
+
+    /// `body` as one message of the program's mailbox, run to its value: a fold is a step of the traits it reaches, so it
+    /// waits its turn behind the work queued there (EXEC-CONC-2).
+    pub(crate) fn as_message<R: Send + 'static>(
+        &self,
+        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> R + Send + 'static,
+    ) -> Result<R, KernelError> {
+        self.contain_dispatch(move || self.run_entry(move |turn| Ok(body(turn))))
+    }
+
+    /// [`Self::apply_server_response_with`] inside the message that runs it.
+    pub(crate) fn apply_server_response_in_turn(
+        &self,
+        response: &EventResponse,
+        already_delivered: &HashSet<(String, String)>,
+    ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
+        self.admit_entry()?;
+        let _restore = self.restore_on_crash();
         if let Some(misfit) = self.kernel().response_rows_misfit(response) {
             return Err(KernelError::InvalidResponse(misfit));
         }
@@ -1416,12 +1426,11 @@ impl crate::kernel::Turn<'_> {
             }
             let payload = ev.payload.clone().unwrap_or(Value::Null);
             let host_ran = source.dispatched == Some(true);
+            // A source this client does not hold has no state here and handles nothing; it goes to its listeners.
             if !host_ran
-                && self.kernel().trait_handles(
-                    &source_trait,
-                    &self.current_state_name(&source_trait, Some(RUNTIME_SINGLETON)),
-                    &ev.event,
-                )
+                && self
+                    .current_state_of(&source_trait, Some(RUNTIME_SINGLETON))
+                    .is_some_and(|state| self.kernel().trait_handles(&source_trait, &state, &ev.event))
             {
                 let payload = Arc::new(payload);
                 fanned.push(CascadeItem {
@@ -1519,6 +1528,8 @@ impl crate::kernel::Turn<'_> {
         emitted: &orbital_core_base::bus_event::EmittedEvent,
         emitter_ran: bool,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+        self.admit_entry()?;
+        let _restore = self.restore_on_crash();
         let source = emitted.source.clone().unwrap_or_default();
         let source_trait = source.r#trait.clone().unwrap_or_default();
         let payload = emitted.payload.clone().unwrap_or(Value::Null);

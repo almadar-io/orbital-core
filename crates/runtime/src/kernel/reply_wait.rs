@@ -416,6 +416,13 @@ pub(crate) fn reply_ask(request: &IoRequest) -> Option<(GuestReply, Option<Arc<R
             }
             Some((wanted.clone(), kernel.0.as_ref().map(|session| Arc::clone(&session.kernel)), alone))
         }
+        IoRequest::GuestWork { reply: Some(wanted), .. } => {
+            let mut alone = request.clone();
+            if let IoRequest::GuestWork { reply, .. } = &mut alone {
+                *reply = None;
+            }
+            Some((wanted.clone(), None, alone))
+        }
         _ => None,
     }
 }

@@ -224,6 +224,25 @@ fn a_session_past_the_expiry_kept_by_a_parked_request_names_no_wake() {
     done(server.resume(flight, replies).unwrap());
 }
 
+/// G-ORBITAL-CORE-422: when the clock names 0 ms, the kernel says which source names it, so a host waking at 0 ms again
+/// and again can log what holds it.
+#[test]
+fn a_session_past_its_expiry_and_not_yet_freed_is_named_as_the_zero_wake() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    mount_session(&server, "Main", "tab-a");
+    server.kernel().set_unconnected_session_expiry(Some(SHORT_EXPIRY));
+    done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
+    let kernel = server.kernel();
+    assert!(
+        kernel.zero_wake_sources(kernel.monotonic_ms()).is_empty(),
+        "control: a session inside its expiry names no zero wake"
+    );
+    std::thread::sleep(SHORT_EXPIRY * 2);
+    assert_eq!(kernel.next_wake_in_ms(kernel.monotonic_ms()), Some(0));
+    let sources = kernel.zero_wake_sources(kernel.monotonic_ms());
+    assert!(sources.iter().any(|s| s.contains("session") && s.contains("tab-a")), "the expired session is named: {sources:?}");
+}
+
 #[test]
 fn edge_an_expired_session_is_revived_by_a_mount_carrying_its_copy() {
     let server = EmbeddedServer::new(schema()).unwrap();

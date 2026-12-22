@@ -426,6 +426,8 @@ mod guest_armed {
     fn an_interval_tick_and_a_deadline_tick_of_one_step_read_the_same_now() {
         let (kernel, pin, fresh) = pinned_opener();
         step_at(&kernel, &pin, &fresh, START, "ENTER");
+        // A guest with no host of its own starts its interval clock on its first tick pass.
+        step_at(&kernel, &pin, &fresh, START, "TICK");
         let got = step_at(&kernel, &pin, &fresh, START + 600, "TICK");
         let ran = got["ran"].as_array().cloned().unwrap_or_default();
         assert!(ran_wait(&got) && ran.iter().any(|row| row["tick"] == "pulse"), "both ticks are due at the one pinned instant: {got}");

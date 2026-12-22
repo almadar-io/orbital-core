@@ -24,7 +24,7 @@ struct Frame {
     detached: bool,
 }
 
-/// The kernel as one piece of work sees it: every kernel method, and the context that work steps in.
+/// The kernel as one piece of work sees it: the kernel ([`Turn::kernel`]) and the context that work steps in.
 pub struct Turn<'k> {
     kernel: &'k RuntimeKernel,
     /// The context the turn was born in.

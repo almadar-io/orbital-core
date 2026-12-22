@@ -107,31 +107,17 @@ impl RuntimeKernel {
 
     /// Get the initial state for a trait.
     pub fn get_initial_state(&self, trait_name: &str) -> Option<String> {
-        let schemas = self.program().schemas.clone();
+        self.program()
+            .trait_definitions
+            .get(trait_name)
+            .and_then(|def| orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(def))
+            .map(str::to_string)
+    }
 
-        for schema in schemas.values() {
-            for orbital in &schema.orbitals {
-                for trait_ref in &orbital.traits {
-                    if let Some(name) = trait_ref.trait_name() {
-                        if name == trait_name {
-                            if let TraitReference::Inline(trait_def) = trait_ref {
-                                let sm = &trait_def.state_machine;
-                                for state in &sm.states {
-                                    if state.is_initial.unwrap_or(false) {
-                                        return Some(state.name.to_string());
-                                    }
-                                }
-                                if let Some(first_state) = sm.states.first() {
-                                    return Some(first_state.name.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        None
+    /// The state `trait_name` is created in. A registered trait marks one (`ORB_LOAD_NO_INITIAL_STATE`), so only an
+    /// unknown trait has none.
+    pub(crate) fn initial_state_of(&self, trait_name: &str) -> Result<String, KernelError> {
+        self.get_initial_state(trait_name).ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))
     }
 }
 
@@ -461,9 +447,9 @@ impl crate::kernel::Turn<'_> {
         let defs: Vec<Arc<TraitDefinition>> =
             self.kernel().program().trait_definitions.values().cloned().collect();
         defs.iter()
-            .map(|def| {
-                let state = self.current_state_name(&def.name, Some(eid));
-                (def.name.clone(), (state, self.kernel().dispatch_mode_of(def)))
+            .filter_map(|def| {
+                let state = self.current_state_of(&def.name, Some(eid))?;
+                Some((def.name.clone(), (state, self.kernel().dispatch_mode_of(def))))
             })
             .collect()
     }
@@ -495,18 +481,10 @@ impl crate::kernel::Turn<'_> {
         });
     }
 
-    /// The state a trait instance is in now, or the one it will be created in; empty for an unknown trait.
-    pub(super) fn current_state_name(&self, trait_name: &str, entity_id: Option<&str>) -> String {
-        if let Some(state) = self.with_held_state(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON), |state| state.current_state.clone()) {
-            return state;
-        }
-        self.kernel().program().trait_definitions
-            .get(trait_name)
-            .and_then(|d| {
-                orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(d)
-            })
-            .map(str::to_string)
-            .unwrap_or_default()
+    /// The state a trait instance is in now, or the one it will be created in; `None` for an unknown trait.
+    pub(super) fn current_state_of(&self, trait_name: &str, entity_id: Option<&str>) -> Option<String> {
+        self.with_held_state(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON), |state| state.current_state.clone())
+            .or_else(|| self.kernel().get_initial_state(trait_name))
     }
 }
 
@@ -537,5 +515,44 @@ fn push_session_eid(eid: &mut String, entity_id: &str, session: Option<&str>) {
     if let Some(session) = session {
         eid.push(SESSION_SEPARATOR);
         push_key_part(eid, session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::types::OrbitalSchema;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Holder", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [],
+                    "transitions": []
+                } }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn the_state_of_an_unknown_trait_is_absent_not_empty() {
+        let kernel = kernel();
+        assert_eq!(kernel.program_turn().current_state_of("Nope", None), None);
+    }
+
+    #[test]
+    fn control_the_state_of_an_untouched_trait_is_its_initial_one() {
+        let kernel = kernel();
+        assert_eq!(kernel.program_turn().current_state_of("Holder", None), Some("idle".to_string()));
     }
 }

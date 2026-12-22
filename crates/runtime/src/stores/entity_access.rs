@@ -543,17 +543,17 @@ fn row_check<'a>(
 /// `filter:` accept — the policy can only narrow what the call site sees,
 /// never widen it. A no-op when neither is declared.
 ///
-/// A predicate that fails to evaluate drops its row: a filter/policy that
-/// cannot be evaluated must never widen the result set.
+/// A predicate that fails to evaluate fails the whole read and leaves no row: a row that could not be judged is
+/// never shown, and never read as "not visible".
 pub fn apply_read_access(
     rows: &mut Vec<Value>,
     policy: Option<&Policy>,
     filter: Option<&Value>,
     ctx: &BindingContext,
     entity_type: &str,
-) {
+) -> Result<(), ReadFault> {
     if policy.is_none() && filter.is_none() {
-        return;
+        return Ok(());
     }
     let evaluator = Evaluator::new();
     let before = rows.len();
@@ -566,15 +566,14 @@ pub fn apply_read_access(
     let checks = match checks {
         Ok(checks) => checks,
         Err(err) => {
-            tracing::warn!(entity_type, error = %err, "read access predicate has no expression form; every row dropped");
             rows.clear();
-            return;
+            return Err(ReadFault { entity: entity_type.to_string(), message: format!("the read predicate has no expression form: {err}") });
         }
     };
     if checks.iter().all(|check| matches!(check, RowCheck::Compiled(_))) {
         rows.retain(|row| checks.iter().all(|check| matches!(check, RowCheck::Compiled(predicate) if predicate.matches(row))));
         tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %entity_type, before, after = rows.len(), "fetch:read-access-applied");
-        return;
+        return Ok(());
     }
     let mut row_ctx = ctx.clone();
     let candidates = std::mem::take(rows);
@@ -590,12 +589,8 @@ pub fn apply_read_access(
                 Ok(true) => continue,
                 Ok(false) => keep = false,
                 Err(err) => {
-                    tracing::warn!(
-                        entity_type,
-                        error = %err,
-                        "read access predicate failed to evaluate; row dropped"
-                    );
-                    keep = false;
+                    rows.clear();
+                    return Err(ReadFault { entity: entity_type.to_string(), message: err.to_string() });
                 }
             }
             break;
@@ -612,6 +607,20 @@ pub fn apply_read_access(
         after = rows.len(),
         "fetch:read-access-applied",
     );
+    Ok(())
+}
+
+/// A read that could not be judged: a predicate that did not evaluate, or a membership read it needs that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFault {
+    pub entity: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for ReadFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "@Read failed: a read of `{}` could not be judged: {}", self.entity, self.message)
+    }
 }
 
 /// The one fetch-scoping owner every `FetchHandler` calls: `@read` ∧ `filter:`, then offset, then limit.
@@ -624,8 +633,8 @@ pub fn scope_fetched_rows(
     offset: Option<usize>,
     ctx: &BindingContext,
     entity_type: &str,
-) -> usize {
-    apply_read_access(rows, policy, filter, ctx, entity_type);
+) -> Result<usize, ReadFault> {
+    apply_read_access(rows, policy, filter, ctx, entity_type)?;
     let total = rows.len();
     if let Some(off) = offset.filter(|o| *o > 0) {
         if off >= rows.len() {
@@ -637,7 +646,7 @@ pub fn scope_fetched_rows(
     if let Some(lim) = limit {
         rows.truncate(lim);
     }
-    total
+    Ok(total)
 }
 
 /// A declared access policy refused a mutation: the typed fact a persist failure's `denied` code is set from.
@@ -1213,15 +1222,6 @@ pub enum ReadScope {
     Refused(String),
 }
 
-impl ReadScope {
-    pub fn policy(&self) -> Option<&Policy> {
-        match self {
-            Self::Scoped(policy) => Some(policy),
-            _ => None,
-        }
-    }
-}
-
 /// The one gate of a read: `@read server` refuses a client-run step; a program-session step is not scoped by `@read`
 /// (EXEC-FIELD-3); every other read is scoped by the entity's `@read`. Every door that returns rows asks here.
 pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: ReadSite) -> ReadScope {
@@ -1315,11 +1315,22 @@ pub fn resolve_held(
     source: &dyn crate::entity_source::EntitySource,
     ctx: &BindingContext,
 ) -> BindingContext {
+    resolve_memberships(policy, identity_fields, source, ctx).0
+}
+
+/// [`resolve_held`] with the first membership read that failed.
+fn resolve_memberships(
+    policy: &Value,
+    identity_fields: &HashMap<String, String>,
+    source: &dyn crate::entity_source::EntitySource,
+    ctx: &BindingContext,
+) -> (BindingContext, Option<ReadFault>) {
     let mut references = Vec::new();
     held_references(policy, &mut references);
     if references.is_empty() {
-        return ctx.clone();
+        return (ctx.clone(), None);
     }
+    let mut fault = None;
     let viewer = ctx.resolve("user.id").filter(|id| id.as_str().is_some_and(|id| !id.is_empty() && id != orbital_core_base::viewer::ANONYMOUS));
     let mut by_entity: Vec<(String, Option<Vec<Value>>)> = Vec::new();
     for (entity, _) in &references {
@@ -1336,6 +1347,7 @@ pub fn resolve_held(
                 Ok(rows) => Some(rows),
                 Err(message) => {
                     tracing::warn!(entity = %entity, error = %message, "membership read failed; policy refuses");
+                    fault.get_or_insert_with(|| ReadFault { entity: entity.clone(), message: format!("the membership read failed: {message}") });
                     None
                 }
             },
@@ -1364,7 +1376,7 @@ pub fn resolve_held(
     }
     let mut bound = ctx.clone();
     bound.set_local(HELD_ROOT, Value::object(held));
-    bound
+    (bound, fault)
 }
 
 /// Each entity's one relation field to the `[identity]` entity, entity name to field name: an entity with exactly one
@@ -1438,13 +1450,24 @@ pub fn bind_held<'a>(
     source: &dyn crate::entity_source::EntitySource,
     ctx: &'a BindingContext,
 ) -> std::borrow::Cow<'a, BindingContext> {
+    bind_held_read(directives, identity_fields, source, ctx).0
+}
+
+/// [`bind_held`] for a read, which a failed membership read fails: the context, and that fault.
+pub fn bind_held_read<'a>(
+    directives: &[&Value],
+    identity_fields: &HashMap<String, String>,
+    source: &dyn crate::entity_source::EntitySource,
+    ctx: &'a BindingContext,
+) -> (std::borrow::Cow<'a, BindingContext>, Option<ReadFault>) {
     let mut references = Vec::new();
     directives.iter().for_each(|directive| held_references(directive, &mut references));
     if references.is_empty() {
-        return std::borrow::Cow::Borrowed(ctx);
+        return (std::borrow::Cow::Borrowed(ctx), None);
     }
     let named = Value::array(directives.iter().map(|directive| (*directive).clone()).collect::<Vec<Value>>());
-    std::borrow::Cow::Owned(resolve_held(&named, identity_fields, source, ctx))
+    let (bound, fault) = resolve_memberships(&named, identity_fields, source, ctx);
+    (std::borrow::Cow::Owned(bound), fault)
 }
 
 pub use orbital_core_base::entity_vocabulary::{EQUALITY_OPS, vocabulary, identity_field, user_field_of};
@@ -1587,6 +1610,17 @@ mod tests {
             .collect()
     }
 
+    fn unjudged(rows: &[Value], predicates: &[&Value], ctx: &BindingContext) -> bool {
+        let mut row_ctx = ctx.clone();
+        rows.iter().any(|row| {
+            row_ctx.entity = SharedEntity::whole(row.clone());
+            predicates.iter().any(|p| {
+                let expression = SExpression::try_from((*p).clone()).unwrap();
+                Evaluator::new().evaluate(&expression, &row_ctx).and_then(|v| Ok(v.boolean()?)).is_err()
+            })
+        })
+    }
+
     // P-086 R5: a read-access predicate that compiles is tested by the compiled row test, and keeps exactly the rows the
     // evaluator's walk keeps: nulls, missing fields, conjunctions, and a predicate that does not compile.
     #[test]
@@ -1616,12 +1650,16 @@ mod tests {
             let ctx = BindingContextBuilder::new().user(viewer(user)).build();
             for policy in &predicates {
                 let mut kept = rows.clone();
-                apply_read_access(&mut kept, Some(&Policy::new(policy.clone())), None, &ctx, "RosterEntry");
-                assert_eq!(kept, walked(&rows, &[policy], &ctx), "policy {policy:?} as {user}");
+                match apply_read_access(&mut kept, Some(&Policy::new(policy.clone())), None, &ctx, "RosterEntry") {
+                    Ok(()) => assert_eq!(kept, walked(&rows, &[policy], &ctx), "policy {policy:?} as {user}"),
+                    Err(fault) => assert!(kept.is_empty() && unjudged(&rows, &[policy], &ctx), "policy {policy:?} as {user}: {fault}"),
+                }
                 for filter in &predicates {
                     let mut kept = rows.clone();
-                    apply_read_access(&mut kept, Some(&Policy::new(policy.clone())), Some(filter), &ctx, "RosterEntry");
-                    assert_eq!(kept, walked(&rows, &[policy, filter], &ctx), "policy {policy:?} and filter {filter:?} as {user}");
+                    match apply_read_access(&mut kept, Some(&Policy::new(policy.clone())), Some(filter), &ctx, "RosterEntry") {
+                        Ok(()) => assert_eq!(kept, walked(&rows, &[policy, filter], &ctx), "policy {policy:?} and filter {filter:?} as {user}"),
+                        Err(fault) => assert!(kept.is_empty() && unjudged(&rows, &[policy, filter], &ctx), "policy {policy:?} and filter {filter:?} as {user}: {fault}"),
+                    }
                 }
             }
         }
@@ -1647,7 +1685,7 @@ mod tests {
             None,
             &ctx,
             "RosterEntry",
-        );
+        ).expect("every row is judged");
         assert_eq!(rows.len(), 2);
     }
 
@@ -1667,7 +1705,7 @@ mod tests {
             None,
             &ctx,
             "RosterEntry",
-        );
+        ).expect("every row is judged");
         assert_eq!(rows.len(), 1);
     }
 
@@ -1681,7 +1719,7 @@ mod tests {
             None,
             &ctx,
             "RosterEntry",
-        );
+        ).expect("every row is judged");
         assert!(rows.is_empty());
     }
 
@@ -1691,7 +1729,7 @@ mod tests {
         let ctx = BindingContextBuilder::new()
             .user(viewer("member-1"))
             .build();
-        apply_read_access(&mut rows, None, None, &ctx, "RosterEntry");
+        apply_read_access(&mut rows, None, None, &ctx, "RosterEntry").expect("every row is judged");
         assert_eq!(rows.len(), 2);
     }
 
@@ -1713,7 +1751,7 @@ mod tests {
             Some(&status_open_predicate()),
             &ctx,
             "RosterEntry",
-        );
+        ).expect("every row is judged");
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get_path("id").as_deref(),

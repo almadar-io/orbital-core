@@ -840,7 +840,7 @@ mod answer_now_tests {
             counter.fetch_add(1, Ordering::SeqCst);
             done(Ok(Value::Null));
         }));
-        let (_, ended) = driven_in_a_turn(IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None });
+        let (_, ended) = driven_in_a_turn(IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None, reply: None });
         assert_eq!(starts.load(Ordering::SeqCst), 0);
         assert!(ended.contains("wait on itself"), "{ended}");
     }

@@ -18,7 +18,7 @@ use std::fmt;
 
 use crate::effect_types::{Effect, EffectOutcome, EffectResult};
 
-/// `{ crumb?: string, replace?: boolean, external?: boolean }` — the optional fourth element of a `navigate` tuple. `replace: true` rewrites the address in place and keeps the mounted page; `external: true` opens an http, https or mailto address outside the app (a new tab on the web, the system browser natively).
+/// `{ crumb?: string, replace?: boolean, external?: boolean }` — the optional fourth element of a `navigate` tuple. `replace: true` rewrites the address in place and keeps the mounted page; `external: true` opens an http, https, mailto, tel or sms address outside the app (a new tab on the web, the system browser natively).
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NavigateOptions {

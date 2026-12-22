@@ -72,10 +72,6 @@ impl Session {
                 let result = self.kernel.apply_server_response(&response, &already);
                 self.report(result)
             }
-            "tick" => {
-                let result = self.kernel.tick(&s("trait"), &s("tick"), entity.as_deref());
-                self.report(result)
-            }
             "frame" => match self.kernel.frame(step["nowMs"].as_u64().unwrap()) {
                 Ok(None) => Value::Null,
                 Ok(Some(frame)) => {
@@ -110,9 +106,9 @@ impl Session {
             "remount" | "mount" => {
                 let traits: Vec<String> = from_json_value(&step["traits"]).unwrap();
                 if step["op"] == "mount" {
-                    self.kernel.mount(traits);
+                    self.kernel.mount(traits).unwrap();
                 } else {
-                    self.kernel.remount(traits);
+                    self.kernel.remount(traits).unwrap();
                 }
                 Value::Null
             }
@@ -202,7 +198,7 @@ fn get_state_between_mount_and_dispatch_answers_the_initial_state() {
     .unwrap();
     let kernel = EmbeddedKernel::new(schema, script["clientId"].as_str().unwrap()).unwrap();
     assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "control: untouched, before any mount");
-    kernel.mount(vec!["TaskCRUD".to_string()]);
+    kernel.mount(vec!["TaskCRUD".to_string()]).unwrap();
     assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "after a mount and before a dispatch");
     assert_eq!(kernel.get_state("NoSuchTrait", None), "", "control: an undeclared trait answers empty");
 }

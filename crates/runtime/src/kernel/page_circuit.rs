@@ -84,7 +84,7 @@ pub struct PageAncestor {
     pub label: Option<String>,
 }
 
-struct RoutePage {
+pub(super) struct RoutePage {
     orbital: String,
     name: String,
     path: String,
@@ -98,7 +98,7 @@ struct RoutePage {
 impl RuntimeKernel {
     /// The path of every route page the registered programs declare.
     pub(super) fn route_patterns(&self) -> Vec<String> {
-        self.route_pages().into_iter().map(|p| p.path).collect()
+        self.route_pages().iter().map(|p| p.path.clone()).collect()
     }
 
     /// The orbital and name of the page a mount that names no page and no route opens: the `[initial]` route page, else the first.
@@ -107,40 +107,44 @@ impl RuntimeKernel {
         orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial).map(|p| (p.orbital.clone(), p.name.clone()))
     }
 
-    fn route_pages(&self) -> Vec<RoutePage> {
-        let mut pages = Vec::new();
-        self.each_inline_page_of(|orbital, page| {
-            if page.is_route() {
-                pages.push(RoutePage {
-                    orbital: orbital.to_string(),
-                    name: page.name.clone(),
-                    path: page.path.clone(),
-                    traits: page
-                        .traits
-                        .iter()
-                        .flatten()
-                        .filter_map(|t| t.trait_name())
-                        .map(str::to_string)
-                        .collect(),
-                    label: page.label.clone(),
-                    is_initial: page.is_initial == Some(true),
-                    is_not_found: page.is_not_found == Some(true),
-                    access: page.access,
-                });
-            }
+    /// The registered programs' route pages, built once per registration.
+    fn route_pages(&self) -> Arc<[RoutePage]> {
+        let program = self.program();
+        let built = program.route_pages.get_or_init(|| {
+            let mut pages = Vec::new();
+            program.each_inline_page_of(|orbital, page| {
+                if page.is_route() {
+                    pages.push(RoutePage {
+                        orbital: orbital.to_string(),
+                        name: page.name.clone(),
+                        path: page.path.clone(),
+                        traits: page
+                            .traits
+                            .iter()
+                            .flatten()
+                            .filter_map(|t| t.trait_name())
+                            .map(str::to_string)
+                            .collect(),
+                        label: page.label.clone(),
+                        is_initial: page.is_initial == Some(true),
+                        is_not_found: page.is_not_found == Some(true),
+                        access: page.access,
+                    });
+                }
+            });
+            pages.into()
         });
-        pages
+        Arc::clone(built)
     }
 
     /// Each route page's name and the traits it places: those it lists and those they embed through `@trait.X`.
     pub(super) fn placed_by_route_page(&self) -> Vec<(String, Vec<String>)> {
         self.route_pages()
-            .into_iter()
+            .iter()
             .map(|page| {
-                let embedded = self.trait_refs_from(&page.traits);
-                let mut placed = page.traits;
-                placed.extend(embedded);
-                (page.name, placed)
+                let mut placed = page.traits.clone();
+                placed.extend(self.trait_refs_from(&page.traits));
+                (page.name.clone(), placed)
             })
             .collect()
     }
@@ -215,7 +219,8 @@ impl crate::kernel::Turn<'_> {
     /// The path of `orbital`'s first page, by the rule that picks the program's: its `[initial]` route page, else its
     /// first route page; `None` when it has none.
     pub fn first_page_of_orbital(&self, orbital: &str) -> Option<String> {
-        let pages: Vec<RoutePage> = self.kernel().route_pages().into_iter().filter(|p| p.orbital == orbital).collect();
+        let all = self.kernel().route_pages();
+        let pages: Vec<&RoutePage> = all.iter().filter(|p| p.orbital == orbital).collect();
         orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial).map(|p| p.path.clone())
     }
 
@@ -309,12 +314,12 @@ impl crate::kernel::Turn<'_> {
     /// what a client may start (G-ORBITAL-CORE-351).
     pub(crate) fn viewer_mountable_traits(&self) -> BTreeSet<String> {
         let mut mountable = BTreeSet::new();
-        for page in self.kernel().route_pages() {
-            if matches!(self.page_access(&page, None), PageAccessVerdict::Denied { .. }) {
+        for page in self.kernel().route_pages().iter() {
+            if matches!(self.page_access(page, None), PageAccessVerdict::Denied { .. }) {
                 continue;
             }
             mountable.extend(self.kernel().trait_refs_from(&page.traits));
-            mountable.extend(page.traits);
+            mountable.extend(page.traits.iter().cloned());
         }
         mountable
     }

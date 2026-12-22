@@ -476,7 +476,7 @@ impl crate::kernel::Turn<'_> {
             ));
             // The receiving listener's `when` guard, judged here against the emit it heard (EXEC-QUEUE-9): a guard that
             // does not pass takes the envelope and runs nothing, as a local listen does (owner 2026-11-12, G-ORB-325).
-            if !kernel.envelope_listen_passes(envelope) {
+            if !kernel.envelope_listen_passes(envelope)? {
                 tracing::debug!(envelope = %envelope.id, event = %envelope.event, "envelope:listen-guard-blocked");
                 *judged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(EnvelopeVerdict::Accepted);
                 return Ok(Progress::Done(Vec::new()));
@@ -488,11 +488,11 @@ impl crate::kernel::Turn<'_> {
 
     /// Whether the listener `envelope` was sent to passes its `when` guard; an envelope naming no heard emit, or a
     /// listener with no guard, passes.
-    fn envelope_listen_passes(&self, envelope: &Envelope) -> bool {
+    fn envelope_listen_passes(&self, envelope: &Envelope) -> Result<bool, KernelError> {
         let (Some(listen), Some(source_trait), Some(target)) =
             (&envelope.listen, envelope.from.trait_name.as_deref(), envelope.to.trait_name.as_deref())
         else {
-            return true;
+            return Ok(true);
         };
         let source = self.kernel().emit_source(source_trait);
         let Some(guard) = self.kernel()
@@ -503,13 +503,15 @@ impl crate::kernel::Turn<'_> {
             .find(|l| l.trait_name == target && l.triggers == envelope.event)
             .and_then(|l| l.guard)
         else {
-            return true;
+            return Ok(true);
         };
         let Ok(viewer) = self.session_user() else {
-            return false;
+            return Ok(false);
         };
-        let from = self.current_state_name(target, None);
-        self.listen_guard_passes(crate::kernel::ListenGuard {
+        let from = self
+            .current_state_of(target, None)
+            .ok_or_else(|| KernelError::Internal(format!("listening trait {target} has no state")))?;
+        Ok(self.listen_guard_passes(crate::kernel::ListenGuard {
             guard: &guard,
             trait_name: target,
             row: crate::process_result::RUNTIME_SINGLETON,
@@ -518,7 +520,7 @@ impl crate::kernel::Turn<'_> {
             now: self.stamp_now(),
             user: &viewer,
             view: &crate::kernel::DispatchView::default(),
-        })
+        }))
     }
 
     #[cfg(test)]

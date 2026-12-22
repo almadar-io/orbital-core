@@ -8,6 +8,7 @@ use super::*;
 use super::call::{CallSlot, Down};
 use orbital_core_base::sealed::VERIFIED;
 use orbital_core_base::viewer::{is_identity_effect, SIGN_IN};
+use serde::Serialize;
 
 /// What a session's `@user` is once it took part in the identity effects.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +24,17 @@ pub(super) enum IdentityBinding {
 /// viewer (G-CROSS-939). It is a value of the dispatch, read from the opener's session when the dispatch is made.
 #[derive(Clone, Debug)]
 pub struct HostViewer(IdentityBinding);
+
+/// The embedded host's answer about its viewer: `user` is `@user`; `signed_in` is the kernel's fact that the session is
+/// bound to a subject, never part of `@user`.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionViewerWire {
+    #[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject"))]
+    pub user: Value,
+    pub signed_in: bool,
+}
 
 /// Holds a step's harness identity; dropping it restores the identity the session had.
 pub(crate) struct ReplayIdentity {
@@ -344,7 +356,14 @@ impl crate::kernel::Turn<'_> {
             None | Some(IdentityBinding::Anonymous) => Some(FrameIdentity::default()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Some(FrameIdentity { user: Some(user) }),
             Some(IdentityBinding::Subject { user: None, .. }) => {
-                self.session_user().ok().map(|user| FrameIdentity { user: Some(user) })
+                match self.session_user() {
+                    Ok(user) => Some(FrameIdentity { user: Some(user) }),
+                    Err(Fault::Suspended) => None,
+                    Err(fault) => {
+                        tracing::error!(session = ?self.session_key(), error = %fault.into_kernel(), "kernel: the identity row could not be read; the next frame carries it");
+                        None
+                    }
+                }
             }
         }
     }
@@ -505,22 +524,25 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    fn session_user_unstamped(&self) -> Result<Value, Fault> {
-        let asked = self.thread_asker().is_some();
-        if !asked && self.on_seam() {
-            return Ok(self.kernel().sessions.anonymous.clone());
+    /// The identity `@user` is read from here, with the session key it is held under.
+    fn session_binding(&self) -> (Option<SessionKey>, Option<IdentityBinding>) {
+        if self.thread_asker().is_none() && self.on_seam() {
+            return (None, None);
         }
-        let run = self.run_identity();
-        // A step working for a viewer (a keyed row that viewer opened, EXEC-DIST-9) reads that viewer, not the run's own.
-        let steps_for = run.as_ref().and_then(|run| self.thread_asker().and_then(|asker| table_key(Some(&asker))).or_else(|| run.viewer.clone()));
-        let binding = match &run {
-            // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
-            Some(run) => match &steps_for {
-                None => None,
-                Some(key) => run.fixed(key, || self.kernel().records.identity(key)),
-            },
-            None => self.user_key().and_then(|key| self.kernel().records.identity(&key)),
+        let Some(run) = self.run_identity() else {
+            let key = self.user_key();
+            let binding = key.as_ref().and_then(|key| self.kernel().records.identity(key));
+            return (key, binding);
         };
+        // A step working for a viewer (a keyed row that viewer opened, EXEC-DIST-9) reads that viewer, not the run's own.
+        let key = self.thread_asker().and_then(|asker| table_key(Some(&asker))).or_else(|| run.viewer.clone());
+        // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
+        let binding = key.as_ref().and_then(|key| run.fixed(key, || self.kernel().records.identity(key)));
+        (key, binding)
+    }
+
+    fn session_user_unstamped(&self) -> Result<Value, Fault> {
+        let (key, binding) = self.session_binding();
         match binding {
             None | Some(IdentityBinding::Anonymous) => Ok(self.kernel().sessions.anonymous.clone()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Ok(user),
@@ -537,10 +559,6 @@ impl crate::kernel::Turn<'_> {
                 let row = found.map_err(KernelError::Internal)?;
                 let user = subject_user(&subject, row.as_deref());
                 if row.is_some() {
-                    let key = match &run {
-                        Some(_) => steps_for.clone(),
-                        None => self.user_key(),
-                    };
                     if let Some(key) = key {
                         // A step that suspends replays reading what it read the first time: the row is held once it commits.
                         if io.in_step() {
@@ -559,6 +577,13 @@ impl crate::kernel::Turn<'_> {
     /// references); a read that cannot be answered in place is an error, never an empty viewer.
     pub fn session_viewer(&self) -> Result<Value, KernelError> {
         self.session_user().map_err(Fault::into_kernel)
+    }
+
+    /// [`Self::session_viewer`] with whether a subject is bound, both read from the one binding.
+    pub(crate) fn session_viewer_wire(&self) -> Result<SessionViewerWire, KernelError> {
+        let user = self.session_viewer()?;
+        let signed_in = matches!(self.session_binding().1, Some(IdentityBinding::Subject { .. }));
+        Ok(SessionViewerWire { user, signed_in })
     }
 
     /// The step harness's identity: `user` (its `id` the subject) is the bound identity of this thread's session until
@@ -1376,6 +1401,66 @@ mod refusal_log_tests {
     fn control_a_refusal_nothing_routes_still_logs_as_an_error() {
         let seen = refused_sign_in(None);
         assert!(seen.contains(&tracing::Level::ERROR), "{seen:?}");
+    }
+
+    struct UnreadableStore;
+
+    impl EntitySource for UnreadableStore {
+        fn read(&self, _: &str, _: &str) -> Result<Arc<Value>, String> {
+            Err("store down".to_string())
+        }
+        fn write(&self, _: &str, _: &str, _: &Value) -> Result<Value, String> {
+            Err("store down".to_string())
+        }
+        fn create(&self, _: &str, _: &Value) -> Result<Value, String> {
+            Err("store down".to_string())
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("store down".to_string())
+        }
+        fn clear(&self) {}
+        fn count(&self) -> Result<usize, String> {
+            Err("store down".to_string())
+        }
+        fn list(&self, _: &str) -> Result<Vec<Arc<Value>>, String> {
+            Err("store down".to_string())
+        }
+    }
+
+    fn mirrored(store: Arc<dyn EntitySource>) -> (Option<FrameIdentity>, Vec<tracing::Level>) {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel
+            .register_schema(
+                from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                    "name": "People",
+                    "entity": { "name": "Person", "identity": true, "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [] }] }))
+                .unwrap(),
+            )
+            .unwrap();
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        let identity = tracing::subscriber::with_default(Levels(levels.clone()), || {
+            let turn = kernel.program_turn();
+            let session = turn.session_key().expect("the program session");
+            kernel.records.set_identity(&session, IdentityBinding::Subject { subject: "u1".into(), user: None });
+            turn.mirrored_identity()
+        });
+        let seen = levels.lock().unwrap().clone();
+        (identity, seen)
+    }
+
+    #[test]
+    fn an_identity_row_that_cannot_be_read_is_logged_as_an_error() {
+        let (identity, seen) = mirrored(Arc::new(UnreadableStore));
+        assert!(identity.is_none());
+        assert!(seen.contains(&tracing::Level::ERROR), "{seen:?}");
+    }
+
+    #[test]
+    fn control_a_readable_identity_is_mirrored_and_logs_no_error() {
+        let (identity, seen) = mirrored(Arc::new(InMemoryEntityCache::new()));
+        assert!(identity.is_some_and(|identity| identity.user.is_some()));
+        assert!(!seen.contains(&tracing::Level::ERROR), "{seen:?}");
     }
 }
 

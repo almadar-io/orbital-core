@@ -171,10 +171,7 @@ impl KernelError {
             KernelError::LazyLoad { .. } => Refusal::LAZY_LOAD_FAILED,
             KernelError::LanguageData(_) => Refusal::LANGUAGE_DATA_UNAVAILABLE,
             KernelError::NestedCrossing(_) => Refusal::NESTED_CROSSING,
-            KernelError::LoadRefused(_) => Refusal::LOAD_REFUSED,
-            KernelError::LinkFailed(_) => Refusal::LOAD_REFUSED,
-            KernelError::DuplicateProgram { .. } => Refusal::LOAD_REFUSED,
-            KernelError::ConfigEnv(_) => Refusal::LOAD_REFUSED,
+            KernelError::LoadRefused(_) | KernelError::LinkFailed(_) | KernelError::DuplicateProgram { .. } | KernelError::ConfigEnv(_) => Refusal::LOAD_REFUSED,
             KernelError::InvalidResponse(_) => Refusal::INVALID_RESPONSE,
             KernelError::TickNotFound { .. } => Refusal::TICK_NOT_FOUND,
             KernelError::ProcessNotFound { .. } => Refusal::PROCESS_NOT_FOUND,
@@ -583,6 +580,8 @@ pub struct RuntimeKernel {
     session_lives: Arc<session_life::SessionLives>,
     /// Each session's push order by frame version, for the live broadcast (EXEC-DIST-9).
     live_order: Arc<orbital_core_base::sync::Mutex<std::collections::HashMap<String, live::SessionOrder>>>,
+    /// The open live streams that name no client.
+    live_anonymous: Arc<live::AnonymousWindows>,
     /// Which traits each client has mounted: the mount-scoped ticks a server-role kernel runs (EXEC-TICK-4).
     mount_ledger: Arc<RwLock<mount_ledger::MountLedger>>,
     /// Each session's client view record: the frames last sent and a version (K5).
@@ -957,6 +956,7 @@ impl RuntimeKernel {
             },
             session_lives,
             live_order: Arc::default(),
+            live_anonymous: Arc::default(),
             mount_ledger,
             view_records,
             inbound_views: Arc::default(),
@@ -1449,7 +1449,7 @@ mod host_effects;
 mod repaint;
 mod viewer_scope;
 mod live;
-pub use live::{live_boot_id, HostRan, LiveFrame, LiveFrames, LiveStream, SENT_KEPT};
+pub use live::{live_boot_id, AnonymousLiveStream, HostRan, LiveFrame, LiveFrames, LiveStream, SENT_KEPT};
 mod session_life;
 mod identity_session;
 mod theme_session;
@@ -1503,6 +1503,7 @@ use effect_bindings::*;
 use completion::*;
 pub use dispatch_scope::LocaleGuard;
 pub use identity_session::HostViewer;
+pub use identity_session::SessionViewerWire;
 pub(crate) use identity_session::ReplayIdentity;
 pub use viewer_scope::{SessionEntry, Turn, TurnFrame};
 pub use values::already_delivered_from;

@@ -47,7 +47,7 @@ fn reply_keys(outcomes: &DispatchOutcomes) -> Vec<&str> {
 /// What a call's reply slot holds: the outcomes of the dispatch that replied (none when the work settled without a
 /// reply), or why the driver ended before it could reply. [`Down::Crashed`] and [`Down::Refused`] are the driver's pass
 /// failing, which ends the asking dispatch as it would have in place ([`driver_failure`]).
-pub(crate) type CallReply = Result<DispatchOutcomes, Down>;
+pub(crate) type CallReply = Result<Arc<DispatchOutcomes>, Down>;
 
 pub(crate) use super::call::Wake;
 
@@ -103,7 +103,7 @@ impl StoreCall {
     }
 
     pub(crate) fn reply(&self) -> Option<CallReply> {
-        self.slot.reply().map(|reply| reply.map(Arc::unwrap_or_clone))
+        self.slot.reply()
     }
 
     /// Run `wake` once the reply has landed, at once when it already has; every wake registered runs.

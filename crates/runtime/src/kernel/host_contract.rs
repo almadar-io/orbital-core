@@ -24,12 +24,12 @@ pub const REPLY_EVENT: &str = "HOST_REPLY";
 /// Whether `address` leaves the app: the schemes an outside address may open with.
 pub(crate) fn is_outside_address(address: &str) -> bool {
     let lower = address.trim_start().to_ascii_lowercase();
-    ["http://", "https://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme))
+    ["http://", "https://", "mailto:", "tel:", "sms:"].iter().any(|scheme| lower.starts_with(scheme))
 }
 
 /// The refusal of any other address, at every door that opens one.
 pub(crate) fn outside_address_refusal(address: &str) -> String {
-    format!("external opens only an http, https or mailto address, not {address}")
+    format!("external opens only an http, https, mailto, tel or sms address, not {address}")
 }
 
 /// One declared contract: its name and the two typed payloads.
@@ -255,6 +255,26 @@ mod tests {
         let refused = ask("javascript:alert(1)").unwrap_err();
         assert_eq!(refused.kind(), "invalid");
         assert_eq!(refused.message(), format!("host/ask: `OpenExternalUrl`: {}", outside_address_refusal("javascript:alert(1)")));
+    }
+
+    #[test]
+    fn a_tel_address_is_outside() {
+        assert!(is_outside_address("tel:+15551234567"));
+    }
+
+    #[test]
+    fn an_sms_address_is_outside() {
+        assert!(is_outside_address("SMS:+15551234567"));
+    }
+
+    #[test]
+    fn a_data_address_is_not_outside() {
+        assert!(!is_outside_address("data:text/html,x"));
+    }
+
+    #[test]
+    fn a_blob_address_is_not_outside() {
+        assert!(!is_outside_address("blob:https://docs.test/1"));
     }
 
     #[test]

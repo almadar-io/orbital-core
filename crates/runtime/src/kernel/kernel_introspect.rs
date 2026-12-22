@@ -207,10 +207,6 @@ fn read_need() -> OsRequirement {
     OsRequirement::Kernel { kind: KernelKind::Read, operator: None }
 }
 
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
-}
-
 fn count(value: u64) -> Value {
     Value::Int(i64::try_from(value).unwrap_or(i64::MAX))
 }
@@ -227,7 +223,7 @@ impl KernelIntrospect for StepKernel {
                 .iter()
                 .flat_map(|entries| entries.iter())
                 .map(|entry| {
-                    record([
+                    Value::record([
                         ("event", Value::string(entry.event.as_str())),
                         ("trait", Value::string(entry.trait_name.as_str())),
                         ("orbital", Value::string(entry.orbital.as_str())),
@@ -240,7 +236,7 @@ impl KernelIntrospect for StepKernel {
 
     fn frame(&self) -> Value {
         self.position(|position| {
-            record([
+            Value::record([
                 ("trait", Value::string(position.trait_name.as_str())),
                 ("state", Value::string(position.state.as_str())),
                 ("event", Value::string(position.event.as_str())),
@@ -251,7 +247,7 @@ impl KernelIntrospect for StepKernel {
 
     fn stamp(&self) -> Value {
         self.position(|position| {
-            record([
+            Value::record([
                 ("now", Value::Int(position.now as i64)),
                 ("dispatch", count(position.dispatch)),
                 ("step", count(position.step)),
@@ -284,7 +280,7 @@ impl KernelIntrospect for StepKernel {
     fn sched_slots(&self, guest: Option<&str>) -> Result<Value, String> {
         let pool = self.proc_kernel_of("sched/slots", guest)?.owner_pool().id();
         let rows = super::scheduler::slot_rows(pool).into_iter().map(|slot| {
-            record([("slot", count(slot.slot as u64)), ("queued", count(slot.queued as u64)), ("sleeping", Value::Bool(slot.sleeping))])
+            Value::record([("slot", count(slot.slot as u64)), ("queued", count(slot.queued as u64)), ("sleeping", Value::Bool(slot.sleeping))])
         });
         Ok(Value::Array(rows.collect::<Vec<Value>>().into()))
     }
@@ -301,7 +297,7 @@ impl KernelIntrospect for StepKernel {
 
     fn sched_units(&self, guest: Option<&str>) -> Result<Value, String> {
         self.proc_kernel_of("sched/units", guest)?;
-        Ok(record([("perTurn", count(super::scheduler::UNITS_PER_TURN as u64)), ("left", super::scheduler::units_left().map_or(Value::Null, |left| count(left as u64)))]))
+        Ok(Value::record([("perTurn", count(super::scheduler::UNITS_PER_TURN as u64)), ("left", super::scheduler::units_left().map_or(Value::Null, |left| count(left as u64)))]))
     }
 
     fn may_clock_read(&self) -> bool {
@@ -312,8 +308,8 @@ impl KernelIntrospect for StepKernel {
     fn clock_next(&self, guest: Option<&str>) -> Result<Value, String> {
         let rows = self.proc_kernel_of("clock/next", guest)?.clock_rows()?;
         Ok(match rows.first() {
-            Some(row) => record([("at", Value::Int(row.at as i64)), ("key", Value::string(row.key.as_str()))]),
-            None => record([("at", Value::Null), ("key", Value::Null)]),
+            Some(row) => Value::record([("at", Value::Int(row.at as i64)), ("key", Value::string(row.key.as_str()))]),
+            None => Value::record([("at", Value::Null), ("key", Value::Null)]),
         })
     }
 
@@ -327,9 +323,9 @@ impl KernelIntrospect for StepKernel {
                     match &row.session {
                         Some(session) => {
                             let [a, b, c, d, e, f] = base;
-                            record([a, b, c, d, e, f, ("session", Value::string(session.as_str()))])
+                            Value::record([a, b, c, d, e, f, ("session", Value::string(session.as_str()))])
                         }
-                        None => record(base),
+                        None => Value::record(base),
                     }
                 })
                 .collect::<Vec<Value>>(),
@@ -392,7 +388,7 @@ impl ProcRow {
     }
 
     fn value(self) -> Value {
-        record([
+        Value::record([
             ("id", Value::string(self.id.as_str())),
             ("kind", Value::string(self.kind)),
             ("mailbox", count(self.mailbox as u64)),
@@ -460,29 +456,12 @@ impl RuntimeKernel {
     /// state name ("" when it declares none), and trait -> `$shared::<Entity>` key with the entity's intrinsic fields for
     /// each trait bound to a `[shared]` entity.
     pub(super) fn program_index(&self, want: &[String]) -> Value {
-        let program = self.program();
-        let mut orbitals = ValueMap::default();
-        let mut initial = ValueMap::default();
-        let mut shares = ValueMap::default();
-        for (orbital, traits) in self.orbital_trait_names() {
-            for name in traits {
-                orbitals.insert(name.as_str().into(), Value::string(orbital.as_str()));
-                let Some(def) = program.trait_definitions.get(&name) else { continue };
-                let start = def.state_machine.states.iter().find(|state| state.is_initial == Some(true)).map_or("", |state| state.name.as_ref());
-                initial.insert(name.as_str().into(), Value::string(start));
-                let shared = def.linked_entity.as_deref().and_then(|linked| program.entity_definitions.get(linked).filter(|entity| entity.shared).map(|entity| (linked, entity)));
-                if let Some((linked, entity)) = shared {
-                    let intrinsic = crate::entity_access::intrinsic_field_names(entity).into_iter().map(Value::string).collect::<Vec<Value>>();
-                    shares.insert(name.as_str().into(), record([("key", Value::string(format!("$shared::{linked}"))), ("intrinsic", Value::array(intrinsic))]));
-                }
-            }
-        }
         let mut answer = ValueMap::default();
         for name in want {
             let value = match name.as_str() {
-                "orbitals" => Value::object(orbitals.clone()),
-                "initial" => Value::object(initial.clone()),
-                "shares" => Value::object(shares.clone()),
+                "orbitals" => self.index_orbitals(),
+                "initial" => self.index_initial_states(),
+                "shares" => self.index_shares(),
                 "transitions" => self.index_transitions(),
                 "routes" => self.index_routes(),
                 "mounts" => self.index_mounts(),
@@ -494,6 +473,41 @@ impl RuntimeKernel {
             answer.insert(name.as_str().into(), value);
         }
         Value::object(answer)
+    }
+
+    fn index_orbitals(&self) -> Value {
+        let mut orbitals = ValueMap::default();
+        for (orbital, traits) in self.orbital_trait_names() {
+            for name in traits {
+                orbitals.insert(name.as_str().into(), Value::string(orbital.as_str()));
+            }
+        }
+        Value::object(orbitals)
+    }
+
+    fn index_initial_states(&self) -> Value {
+        let program = self.program();
+        let mut initial = ValueMap::default();
+        for name in self.orbital_trait_names().into_iter().flat_map(|(_, traits)| traits) {
+            let Some(def) = program.trait_definitions.get(&name) else { continue };
+            let start = def.state_machine.states.iter().find(|state| state.is_initial == Some(true)).map_or("", |state| state.name.as_ref());
+            initial.insert(name.as_str().into(), Value::string(start));
+        }
+        Value::object(initial)
+    }
+
+    fn index_shares(&self) -> Value {
+        let program = self.program();
+        let mut shares = ValueMap::default();
+        for name in self.orbital_trait_names().into_iter().flat_map(|(_, traits)| traits) {
+            let linked = program.trait_definitions.get(&name).and_then(|def| def.linked_entity.as_deref());
+            let shared = linked.and_then(|linked| program.entity_definitions.get(linked).filter(|entity| entity.shared).map(|entity| (linked, entity)));
+            if let Some((linked, entity)) = shared {
+                let intrinsic = crate::entity_access::intrinsic_field_names(entity).into_iter().map(Value::string).collect::<Vec<Value>>();
+                shares.insert(name.as_str().into(), Value::record([("key", Value::string(format!("$shared::{linked}"))), ("intrinsic", Value::array(intrinsic))]));
+            }
+        }
+        Value::object(shares)
     }
 }
 
@@ -554,7 +568,7 @@ impl StepKernel {
                 }
                 let guest = Arc::clone(&kernel);
                 Ok(GuestCommand::InGuest(guest, None, Box::new(move |_: &crate::kernel::Turn<'_>, written: Written| {
-                    kernel.seal(source.copy_rows(), Box::new(move |sealed| written(Ok(record([("snapshot", Value::string(snapshots.keep(sealed)))])))));
+                    kernel.seal(source.copy_rows(), Box::new(move |sealed| written(Ok(Value::record([("snapshot", Value::string(snapshots.keep(sealed)))])))));
                 })))
             }
             "restore" => {
@@ -778,7 +792,10 @@ impl StepKernel {
             let own: OwnStep = Box::new(move |turn: &crate::kernel::Turn<'_>| {
                 let from = match from {
                     Some(from) => from,
-                    None => turn.current_state_name(&trait_name, entity_id.as_deref()),
+                    None => match turn.current_state_of(&trait_name, entity_id.as_deref()) {
+                        Some(state) => state,
+                        None => return Isolated::Answered(Err(format!("{op}: {}", no_guest_trait(&trait_name)))),
+                    },
                 };
                 let mut suspended = None;
                 let answer = turn.step_isolated(IsolatedStep {
@@ -848,7 +865,10 @@ impl StepKernel {
                 };
                 let from = match from {
                     Some(from) => from,
-                    None => process.current_state_name(&trait_name, entity_id.as_deref()),
+                    None => match process.current_state_of(&trait_name, entity_id.as_deref()) {
+                        Some(state) => state,
+                        None => return Ok(Err(no_guest_trait(&trait_name))),
+                    },
                 };
                 let input = IsolatedStep {
                     contained: host.is_none(),
@@ -960,7 +980,7 @@ impl ClockChain {
             Ok(answer) => self.answers.push(answer),
             Err(failure) => {
                 self.failed = Some(self.answers.len());
-                self.answers.push(record([("failure", failure.value())]));
+                self.answers.push(Value::record([("failure", failure.value())]));
             }
         }
     }
@@ -982,7 +1002,7 @@ impl ClockChain {
             }
         }
         let failed = self.failed.map_or(Value::Null, |at| count(at as u64));
-        ClockAdvance::Done(record([("answers", Value::array(self.answers)), ("failed", failed)]))
+        ClockAdvance::Done(Value::record([("answers", Value::array(self.answers)), ("failed", failed)]))
     }
 
     /// The next step of the list, on a turn of the asking process.
@@ -1047,7 +1067,7 @@ impl ProcChain {
             Ok(answer) => self.answers.push(answer),
             Err(failure) => {
                 self.failed = Some(self.answers.len());
-                self.answers.push(record([("failure", failure.value())]));
+                self.answers.push(Value::record([("failure", failure.value())]));
             }
         }
     }
@@ -1075,7 +1095,7 @@ impl ProcChain {
             give_back_holds(std::mem::take(&mut self.held), &self.asker);
         }
         let failed = self.failed.map_or(Value::Null, |at| count(at as u64));
-        ProcAdvance::Done(record([("answers", Value::array(self.answers)), ("failed", failed)]))
+        ProcAdvance::Done(Value::record([("answers", Value::array(self.answers)), ("failed", failed)]))
     }
 
     /// The next step of the list, on a turn of the asking process.
@@ -1174,14 +1194,14 @@ fn failed_at(answer: &Value, total: usize) -> usize {
 
 impl SubmitChain {
     fn push_step(&mut self, step: Value) {
-        self.answers.push(record([("step", step)]));
+        self.answers.push(Value::record([("step", step)]));
     }
 
     fn fail(mut self, message: String) -> Value {
         let at = self.answers.len();
-        self.answers.push(record([("failure", Value::string(message))]));
+        self.answers.push(Value::record([("failure", Value::string(message))]));
         self.answers.extend(self.rest.iter().map(|_| Value::string("skipped")));
-        record([("answers", Value::array(self.answers)), ("failed", count(at as u64))])
+        Value::record([("answers", Value::array(self.answers)), ("failed", count(at as u64))])
     }
 
     /// Run the commands until one answers later or the list ends.
@@ -1199,7 +1219,7 @@ impl SubmitChain {
                 SubmitItem::Commit(Ok(prepared)) => return SubmitAdvance::Waiting(prepared, self),
             }
         }
-        SubmitAdvance::Done(record([("answers", Value::array(self.answers)), ("failed", Value::Null)]))
+        SubmitAdvance::Done(Value::record([("answers", Value::array(self.answers)), ("failed", Value::Null)]))
     }
 
     /// The next step of the list, on a turn of the asking process: another owner's item is a later ask of that turn.
@@ -1397,7 +1417,7 @@ impl crate::kernel::Turn<'_> {
         let held = self.snapshot_trait(trait_name, entity_id);
         let unmounted = held.state.is_empty();
         let held = if unmounted {
-            TraitSnapshot { state: self.kernel().get_initial_state(trait_name).unwrap_or_default(), entity: held.entity }
+            TraitSnapshot { state: self.kernel().initial_state_of(trait_name)?, entity: held.entity }
         } else {
             held
         };
@@ -1446,7 +1466,7 @@ impl crate::kernel::Turn<'_> {
             .trait_definitions
             .get(input.trait_name)
             .cloned()
-            .ok_or_else(|| format!("the guest has no trait \"{}\"", input.trait_name))?;
+            .ok_or_else(|| no_guest_trait(input.trait_name))?;
         // The row enters as native dispatch's intake renders it: declared instants in the `.mmmZ` form.
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(input.trait_name);
         if let Some(canonical) = input.entity.as_ref().and_then(|row| super::row_intake::RowCheck { program: &self.kernel().program() }.canonical_row(entity_type, row)) {
@@ -1508,7 +1528,7 @@ impl crate::kernel::Turn<'_> {
                         let blocked = match &listen.guard {
                             Some(guard) => {
                                 let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
-                                let initial = self.kernel().get_initial_state(input.trait_name).unwrap_or_default();
+                                let initial = self.kernel().initial_state_of(input.trait_name).map_err(|error| error.to_string())?;
                                 !self.listen_guard_passes(crate::kernel::ListenGuard {
                                     guard,
                                     trait_name: input.trait_name,
@@ -1611,7 +1631,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         if !asks.is_empty() && input.host.is_none() && !input.own && !input.guards_only {
-            return Ok(record([
+            return Ok(Value::record([
                 ("fired", Value::Bool(false)),
                 ("from", Value::string(input.from)),
                 ("to", Value::string(input.from)),
@@ -1770,12 +1790,13 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The traits of the store driver orbital `driver` as they stand, to be put back when a dry step ends.
-    pub(super) fn hold_driver_traits(&self, driver: &str) -> Vec<StepRestore> {
+    pub(super) fn hold_driver_traits(&self, driver: &str) -> Result<Vec<StepRestore>, KernelError> {
         let names: Vec<String> = {
             let program = self.kernel().program();
             program
                 .trait_homes
                 .iter()
+                .filter(|(name, _)| program.trait_definitions.contains_key(name.as_str()))
                 .filter(|(_, (schema, at))| program.schemas.get(schema).and_then(|s| s.orbitals.get(*at)).is_some_and(|o| o.name == driver))
                 .map(|(name, _)| name.clone())
                 .collect()
@@ -1785,8 +1806,8 @@ impl crate::kernel::Turn<'_> {
             .map(|trait_name| {
                 let held = self.snapshot_trait(&trait_name, None);
                 let unmounted = held.state.is_empty();
-                let held = if unmounted { TraitSnapshot { state: self.kernel().get_initial_state(&trait_name).unwrap_or_default(), entity: held.entity } } else { held };
-                StepRestore { trait_name, row: None, held, unmounted }
+                let held = if unmounted { TraitSnapshot { state: self.kernel().initial_state_of(&trait_name)?, entity: held.entity } } else { held };
+                Ok(StepRestore { trait_name, row: None, held, unmounted })
             })
             .collect()
     }
@@ -1832,7 +1853,7 @@ impl crate::kernel::Turn<'_> {
         let repainted = self.step_repaints(trait_name, row, &result, commit)?;
         if let Value::Object(fields) = &mut answer {
             let repaints = repainted.iter().map(|(child, ran)| {
-                record([
+                Value::record([
                     ("trait", Value::string(child.as_str())),
                     ("event", ran.event.as_deref().map_or(Value::Null, Value::string)),
                     ("from", Value::string(ran.previous_state.as_str())),
@@ -1861,7 +1882,7 @@ impl crate::kernel::Turn<'_> {
                 let emits = emits.view().iter().map(|emit| seen(&emit)).collect::<Vec<Value>>();
                 fields.insert("emits".into(), Value::array(emits));
             }
-            let queue = directed.into_iter().map(|(event, front)| record([("event", Value::string(event)), ("front", Value::Bool(front))]));
+            let queue = directed.into_iter().map(|(event, front)| Value::record([("event", Value::string(event)), ("front", Value::Bool(front))]));
             fields.insert("queue".into(), Value::array(queue.collect::<Vec<Value>>()));
             fields.insert("rendered".into(), Value::array(rendered));
             fields.insert("navigations".into(), Value::array(navigations));
@@ -1894,23 +1915,25 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let entity_id = (row != crate::process_result::RUNTIME_SINGLETON).then_some(row);
-        let held: Vec<(String, TraitSnapshot, Option<Value>)> = if commit {
+        let held: Vec<(String, TraitSnapshot, bool, Option<Value>)> = if commit {
             Vec::new()
         } else {
             reached
                 .iter()
                 .map(|child| {
                     let composed = self.composed_of(child);
-                    (child.clone(), self.snapshot_trait(child, entity_id), composed)
+                    let mut snapshot = self.snapshot_trait(child, entity_id);
+                    let unmounted = snapshot.state.is_empty();
+                    if unmounted {
+                        snapshot.state = self.kernel().initial_state_of(child)?;
+                    }
+                    Ok((child.clone(), snapshot, unmounted, composed))
                 })
-                .collect()
+                .collect::<Result<_, KernelError>>()
+                .map_err(|error| error.to_string())?
         };
         let walked = self.repaint_walk(row, trait_name, result).map_err(|fault| fault.into_kernel().to_string());
-        for (child, mut snapshot, composed) in held {
-            let unmounted = snapshot.state.is_empty();
-            if unmounted {
-                snapshot.state = self.kernel().get_initial_state(&child).unwrap_or_default();
-            }
+        for (child, snapshot, unmounted, composed) in held {
             self.restore_trait(&child, entity_id, snapshot);
             if unmounted {
                 self.remove_instance(&child, row);
@@ -1920,6 +1943,10 @@ impl crate::kernel::Turn<'_> {
         }
         walked
     }
+}
+
+fn no_guest_trait(trait_name: &str) -> String {
+    format!("the guest has no trait \"{trait_name}\"")
 }
 
 /// The answer of an entry whose payload does not fit its declared event: nothing ran, and `rejected` carries the
@@ -1966,7 +1993,7 @@ fn narrowed<N: AsRef<str>>(answer: Value, want: Option<&[N]>) -> Value {
 /// The answer of a `kernel/step` that could not run (G-STD-446): nothing ran, and `failure` carries the reason.
 fn refused_step(request: &Value, failure: String) -> Value {
     let from = request.get("from").and_then(Value::as_str).map_or(Value::Null, Value::string);
-    record([
+    Value::record([
         ("fired", Value::Bool(false)),
         ("delivered", Value::Bool(false)),
         ("from", from.clone()),
@@ -1999,7 +2026,7 @@ fn key_required(input: &IsolatedStep<'_>, row: &str) -> Value {
 /// The answer of a delivery its listen held back: by its `when` guard (`refused` none) or by a `per` key that did not name
 /// a row (`refused` the reason). Nothing ran.
 fn not_delivered(input: &IsolatedStep<'_>, key_refused: Option<String>) -> Value {
-    record([
+    Value::record([
         ("fired", Value::Bool(false)),
         ("delivered", Value::Bool(false)),
         ("from", Value::string(input.from)),
@@ -2031,7 +2058,7 @@ fn step_answer(
         .filter(|ran| !ran.is_failed())
         .filter_map(|ran| match &ran.effect {
             Effect::Emit { event, payload } => Some(with_outcome(
-                record([
+                Value::record([
                     ("event", Value::string(event.as_str())),
                     ("payload", payload.clone()),
                     ("completion", Value::Bool(ran.completion)),
@@ -2047,7 +2074,7 @@ fn step_answer(
         .iter()
         .filter_map(|ran| match &ran.effect {
             Effect::Emit { .. } | Effect::Set { .. } => None,
-            Effect::RenderUi { slot, content } => Some(record([
+            Effect::RenderUi { slot, content } => Some(Value::record([
                 ("type", Value::string("render-ui")),
                 ("slot", Value::string(slot.as_str())),
                 ("content", content.clone()),
@@ -2061,9 +2088,9 @@ fn step_answer(
     let guards = result
         .guards
         .iter()
-        .map(|tried| record([("arm", count(tried.arm as u64)), ("passed", Value::Bool(tried.guard.passed))]))
+        .map(|tried| Value::record([("arm", count(tried.arm as u64)), ("passed", Value::Bool(tried.guard.passed))]))
         .collect::<Vec<Value>>();
-    record([
+    Value::record([
         ("fired", Value::Bool(result.executed)),
         ("from", Value::string(result.previous_state.as_str())),
         ("to", Value::string(result.new_state.as_str())),
@@ -2174,7 +2201,7 @@ impl RuntimeKernel {
         counted.extend(super::scheduler::scheduler_tables());
         let tables: Vec<Value> = counted
         .into_iter()
-        .map(|(table, entries)| record([("table", Value::string(table)), ("entries", Value::Number(entries as f64))]))
+        .map(|(table, entries)| Value::record([("table", Value::string(table)), ("entries", Value::Number(entries as f64))]))
         .collect();
         Value::array(tables)
     }
@@ -2460,14 +2487,14 @@ impl crate::kernel::Turn<'_> {
                 Ok(answer) => answers.push(answer),
                 Err(failure) => {
                     failed = Some(at);
-                    answers.push(record([("failure", failure.value())]));
+                    answers.push(Value::record([("failure", failure.value())]));
                 }
             }
         }
         if failed.is_some() {
             give_back_holds(held, &super::process::ProcessId::Program);
         }
-        Ok(record([("answers", Value::array(answers)), ("failed", failed.map_or(Value::Null, |at| count(at as u64)))]))
+        Ok(Value::record([("answers", Value::array(answers)), ("failed", failed.map_or(Value::Null, |at| count(at as u64)))]))
     }
 
     /// `clock/submit` (EXEC-METAL-9): the commands run in list order as one ask on the asking kernel's deadline table or a
@@ -2860,7 +2887,7 @@ mod tests {
     }
 
     fn row(field: &str, value: Value) -> Value {
-        record([(field, value)])
+        Value::record([(field, value)])
     }
 
     #[test]
@@ -3011,6 +3038,43 @@ mod tests {
         stand(&turn, "A");
         let view = turn.step_kernel();
         assert_eq!(listed(&view.worklist()), 1);
-        assert_eq!(view.frame(), record([("trait", Value::string("")), ("state", Value::string("")), ("event", Value::string("A")), ("entityId", Value::string(""))]));
+        assert_eq!(view.frame(), Value::record([("trait", Value::string("")), ("state", Value::string("")), ("event", Value::string("A")), ("entityId", Value::string(""))]));
+    }
+
+    fn frame_of_step(trait_name: &str) -> Result<Option<StepRestore>, Fault> {
+        let schema: orbital_core_base::schema::types::OrbitalSchema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Holder", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [],
+                    "transitions": []
+                } }]
+            }]
+        }))
+        .unwrap();
+        let kernel = kernel();
+        kernel.register_schema(schema).unwrap();
+        let frame = super::super::guest_hosting::IsolatedFrame {
+            from: "idle".to_string(),
+            entity: None,
+            keep: false,
+            enter: false,
+            before: Default::default(),
+        };
+        let turn = kernel.program_turn();
+        turn.frame_isolated_step(trait_name, None, frame, false)
+    }
+
+    #[test]
+    fn framing_a_step_of_an_unknown_trait_is_refused_by_name() {
+        assert!(matches!(frame_of_step("Nope"), Err(Fault::Kernel(KernelError::TraitNotFound(name))) if name == "Nope"));
+    }
+
+    #[test]
+    fn control_framing_a_step_of_a_registered_trait_holds_its_initial_state() {
+        assert!(matches!(frame_of_step("Holder"), Ok(Some(restore)) if restore.held.state == "idle"));
     }
 }

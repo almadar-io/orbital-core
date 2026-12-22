@@ -78,15 +78,14 @@ pub enum RowWriteOp {
 
 impl RowWriteOp {
     /// The op keyed by `store`, the store its row lives in, for a source that keys its storage by store.
-    pub fn in_store(mut self, store: String) -> Self {
-        match &mut self {
-            Self::Create { entity_type, .. }
-            | Self::Upsert { entity_type, .. }
-            | Self::Update { entity_type, .. }
-            | Self::Delete { entity_type, .. }
-            | Self::Rekey { entity_type, .. } => *entity_type = store,
+    pub fn in_store(&self, store: String) -> Self {
+        match self {
+            Self::Create { data, .. } => Self::Create { entity_type: store, data: data.clone() },
+            Self::Upsert { data, .. } => Self::Upsert { entity_type: store, data: data.clone() },
+            Self::Update { id, data, guard, .. } => Self::Update { entity_type: store, id: id.clone(), data: data.clone(), guard: guard.clone() },
+            Self::Rekey { id, new_id, guard, .. } => Self::Rekey { entity_type: store, id: id.clone(), new_id: new_id.clone(), guard: guard.clone() },
+            Self::Delete { id, guard, .. } => Self::Delete { entity_type: store, id: id.clone(), guard: guard.clone() },
         }
-        self
     }
 
     pub fn entity_type(&self) -> &str {
@@ -440,4 +439,32 @@ pub fn apply_write_batch(
         }
     }
     outcomes
+}
+
+#[cfg(test)]
+mod in_store_tests {
+    use super::*;
+
+    #[test]
+    fn in_store_changes_only_the_store_of_every_variant() {
+        let data = || Value::String("row".into());
+        let ops = [
+            RowWriteOp::Create { entity_type: "A".into(), data: data() },
+            RowWriteOp::Upsert { entity_type: "A".into(), data: data() },
+            RowWriteOp::Update { entity_type: "A".into(), id: "1".into(), data: data(), guard: None },
+            RowWriteOp::Rekey { entity_type: "A".into(), id: "1".into(), new_id: "2".into(), guard: None },
+            RowWriteOp::Delete { entity_type: "A".into(), id: "1".into(), guard: None },
+        ];
+        for op in ops {
+            let mut expected = op.clone();
+            match &mut expected {
+                RowWriteOp::Create { entity_type, .. }
+                | RowWriteOp::Upsert { entity_type, .. }
+                | RowWriteOp::Update { entity_type, .. }
+                | RowWriteOp::Rekey { entity_type, .. }
+                | RowWriteOp::Delete { entity_type, .. } => *entity_type = "store".into(),
+            }
+            assert_eq!(op.in_store("store".into()), expected);
+        }
+    }
 }

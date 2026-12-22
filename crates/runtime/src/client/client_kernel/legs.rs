@@ -9,6 +9,7 @@ use crate::client::bridge::{plan_reseed, resync_leg, HostTopology, PlannedLeg, R
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, TransitionRejection};
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 /// A host's answer to one post: its response, or why there is none.
 pub(crate) type Answer = Result<EventResponse, BridgeError>;
@@ -79,8 +80,7 @@ impl Posting {
                     Err(e) => return Posted::done(Err(e)),
                 };
                 if answer.success || !plan.legs[at].fold_only_on_success {
-                    let none = HashSet::new();
-                    if let Err(e) = client.embedded.apply_server_response_since(&answer, &none) {
+                    if let Err(e) = client.embedded.fold_answer(Arc::new(answer), Arc::default()) {
                         return Posted::done(Err(BridgeError::Server(e)));
                     }
                 }
@@ -265,7 +265,8 @@ impl Legs {
             Ok(answer) => answer,
             Err(e) => return Some(Step::done(Err(e))),
         };
-        let already: HashSet<(String, String)> = already.into_iter().collect();
+        let already: Arc<HashSet<(String, String)>> = Arc::new(already.into_iter().collect());
+        let answer = Arc::new(answer);
         let mut folded = match client.fold(&answer, &already) {
             Ok(folded) => folded,
             Err(e) => return Some(Step::done(Err(e))),
@@ -297,7 +298,7 @@ impl Legs {
         };
         let mut addition = None;
         if answer.success {
-            match client.fold(&answer, &HashSet::new()) {
+            match client.fold(&Arc::new(answer), &Arc::default()) {
                 Ok(mut folded) => {
                     self.surfaced.append(&mut folded.surfaced);
                     addition = Some(folded.addition);

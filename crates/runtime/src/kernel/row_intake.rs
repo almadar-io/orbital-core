@@ -10,7 +10,7 @@ use orbital_core_base::ir::types::{declared_alias_shape, entity_row_type, Declar
 use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::operators::arg_types::{field_misfits_of_shape, misfit_of_declared, misfit_of_shape};
 use orbital_core_eval::evaluator::{parse_iso, IsoShape};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 fn no_shape_misfit(entity_type: &str, error: &ShapeError) -> String {
@@ -63,7 +63,7 @@ impl RowCheck<'_> {
 
     /// `row` with its declared instants in the rendered form ([`canonical_instants`]), when that changes it.
     pub(super) fn canonical_row(&self, entity_type: &str, row: &Value) -> Option<Value> {
-        if !holds_uncanonical_instant(row) {
+        if !self.whole_row(entity_type).is_some_and(|whole| whole.instants) || !holds_uncanonical_instant(row) {
             return None;
         }
         let shape = self.shape(entity_type).ok().flatten()?;
@@ -275,6 +275,8 @@ fn unset(fields: &orbital_core_base::value::ValueMap, name: &str, non_null: bool
 pub(crate) struct WholeRow {
     defaults: Vec<(String, Value, bool)>,
     required: Vec<String>,
+    /// Whether the declared shape has an instant position: only such a row can be rewritten.
+    instants: bool,
 }
 
 impl WholeRow {
@@ -353,7 +355,8 @@ impl RowCheck<'_> {
             })
             .collect();
         let required = definition.required_create_field_names();
-        (!defaults.is_empty() || !required.is_empty()).then_some(WholeRow { defaults, required })
+        let instants = self.shape(entity_type).ok().flatten().is_some_and(|shape| holds_instant_position(&shape.ty, &shape.named, &mut BTreeSet::new()));
+        (instants || !defaults.is_empty() || !required.is_empty()).then_some(WholeRow { defaults, required, instants })
     }
 }
 
@@ -373,6 +376,22 @@ pub(crate) fn holds_uncanonical_instant(value: &Value) -> bool {
         Value::String(text) => parse_iso(text).is_some_and(|(ms, shape)| shape == IsoShape::DateTime && !crate::mock_random::renders_as_iso(ms as f64, text)),
         Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().any(holds_uncanonical_instant),
         Value::Object(fields) => fields.values().any(holds_uncanonical_instant),
+        _ => false,
+    }
+}
+
+/// Whether [`canonical_instants_at`] can reach a `datetime`/`instant` position of `ty`.
+fn holds_instant_position<'a>(ty: &'a OirType, named: &'a BTreeMap<String, OirType>, seen: &mut BTreeSet<&'a str>) -> bool {
+    let mut at = |ty: &'a OirType| holds_instant_position(ty, named, seen);
+    match ty {
+        OirType::DateTime | OirType::Instant => true,
+        OirType::TypeRef { name } | OirType::Reference { entity: name } => {
+            seen.insert(name.as_str()) && named.get(name.as_str()).is_some_and(|target| holds_instant_position(target, named, seen))
+        }
+        OirType::Optional { inner } | OirType::Array { inner } | OirType::Map { value: inner, .. } => at(inner),
+        OirType::Tuple { items } => items.iter().any(at),
+        OirType::Struct { fields, additional } => fields.iter().any(|field| at(&field.field_type)) || additional.as_deref().is_some_and(at),
+        OirType::Union { variants } => variants.iter().any(|variant| at(&variant.field_type)),
         _ => false,
     }
 }
@@ -500,6 +519,23 @@ mod shape_tests {
         assert_eq!(canonical_instants(&offset, &ty, &Default::default()), Some(rendered.clone()));
         assert_eq!(canonical_instants(&rendered, &ty, &Default::default()), None, "control: already rendered");
         assert_eq!(canonical_instants(&offset, &OirType::Number, &Default::default()), None, "control: not declared an instant");
+    }
+
+    #[test]
+    fn a_shape_with_no_instant_position_is_skipped_and_the_walk_it_skips_changes_nothing() {
+        let holds = |ty: &OirType, named: &BTreeMap<String, OirType>| holds_instant_position(ty, named, &mut BTreeSet::new());
+        let row = Value::array(vec![Value::string("2026-01-01T01:00:00+01:00".to_string())]);
+        let text = OirType::Array { inner: Box::new(OirType::String) };
+        assert!(!holds(&text, &Default::default()));
+        assert_eq!(canonical_instants(&row, &text, &Default::default()), None);
+        let named = BTreeMap::from([
+            ("Node".to_string(), OirType::Array { inner: Box::new(OirType::TypeRef { name: "Node".into() }) }),
+            ("At".to_string(), OirType::DateTime),
+        ]);
+        assert!(!holds(&OirType::TypeRef { name: "Node".into() }, &named), "edge: a recursive type ends");
+        let through = OirType::Array { inner: Box::new(OirType::TypeRef { name: "At".into() }) };
+        assert!(holds(&through, &named), "control: an instant behind a named type");
+        assert!(canonical_instants(&row, &through, &named).is_some());
     }
 
     #[test]

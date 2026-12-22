@@ -3,7 +3,6 @@
 //! current snapshot and reads every table of it from the same registration.
 
 use super::*;
-use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
 use orbital_core_base::schema::types::{PageDefinition, ServerListen};
 use orbital_core_base::ir::types::DeclaredShape;
 
@@ -97,6 +96,8 @@ pub(crate) struct ProgramSnapshot {
     pub(super) server_listen_index: RwLock<Option<Arc<super::cascade::ServerListenIndex>>>,
     /// Each trait's emit envelope without an instance key, built on first use per trait.
     pub(super) emit_sources: RwLock<HashMap<String, orbital_core_base::bus_event::BusEventSource>>,
+    /// The route pages, built on first use.
+    pub(super) route_pages: std::sync::OnceLock<Arc<[super::page_circuit::RoutePage]>>,
 }
 
 /// What `program/inputs` reflects of the program, which only a registration changes.
@@ -113,16 +114,6 @@ impl Default for NavPages {
     fn default() -> Self {
         Self(Value::array(Vec::new()))
     }
-}
-
-/// Whether a page of `protocol` runs on the server: a known endpoint protocol that is not client-sided.
-pub(super) fn protocol_serves_on_server(protocol: &str) -> bool {
-    protocol_after_preflight(protocol).is_some_and(|spec| spec.side != ProtocolSide::Client)
-}
-
-/// The traits `page` lists by name, in its order.
-pub(super) fn listed_traits(page: &PageDefinition) -> Vec<String> {
-    page.traits.iter().flatten().filter_map(|t| t.trait_name()).map(str::to_string).collect()
 }
 
 impl ProgramSnapshot {
@@ -170,6 +161,7 @@ impl ProgramSnapshot {
             page_placement: Default::default(),
             server_listen_index: Default::default(),
             emit_sources: Default::default(),
+            route_pages: Default::default(),
         }
     }
 
@@ -252,7 +244,7 @@ impl ProgramSnapshot {
         let mut traits: HashSet<String> = HashSet::new();
         self.each_inline_page(|page| {
             if page.is_route() {
-                traits.extend(listed_traits(page));
+                traits.extend(page.listed_traits().map(str::to_string));
             }
         });
         traits.extend(lazy_routed);
@@ -266,7 +258,7 @@ impl ProgramSnapshot {
         let mut side = HashSet::new();
         let mut other = HashSet::new();
         self.each_inline_page(|page| {
-            let listed = listed_traits(page);
+            let listed: Vec<String> = page.listed_traits().map(str::to_string).collect();
             let embedded = self.trait_refs_from(&listed);
             let into = if on_side(page) { &mut side } else { &mut other };
             into.extend(listed.into_iter().chain(embedded));
@@ -303,8 +295,8 @@ impl ProgramSnapshot {
     pub(super) fn endpoint_mounted_set(&self) -> HashSet<String> {
         let mut mounted = HashSet::new();
         self.each_inline_page(|page| {
-            if protocol_serves_on_server(page.protocol_name()) {
-                let listed = listed_traits(page);
+            if page.serves_on_server() {
+                let listed: Vec<String> = page.listed_traits().map(str::to_string).collect();
                 mounted.extend(self.trait_refs_from(&listed));
                 mounted.extend(listed);
             }
@@ -313,7 +305,7 @@ impl ProgramSnapshot {
     }
 
     pub(super) fn server_endpoint_only_traits(&self) -> HashSet<String> {
-        self.traits_only_on(|page| protocol_serves_on_server(page.protocol_name()))
+        self.traits_only_on(PageDefinition::serves_on_server)
     }
 }
 

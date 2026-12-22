@@ -179,7 +179,7 @@ fn store_named(collections: &std::collections::BTreeMap<String, String>, entity_
 
 /// `batch` keyed by the stores the ask names, as a source that keys its storage by store answers it.
 fn stored_batch(batch: &RowWriteBatch, collections: &std::collections::BTreeMap<String, String>) -> Result<RowWriteBatch, String> {
-    let ops = batch.ops.iter().map(|op| Ok(op.clone().in_store(store_named(collections, op.entity_type())?))).collect::<Result<_, String>>()?;
+    let ops = batch.ops.iter().map(|op| Ok(op.in_store(store_named(collections, op.entity_type())?))).collect::<Result<_, String>>()?;
     Ok(RowWriteBatch { ops, on_failure: batch.on_failure })
 }
 

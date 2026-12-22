@@ -576,8 +576,8 @@ impl ClientKernel {
         if !self.online() {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the bridge it came through".into()));
         }
-        let none = std::collections::HashSet::new();
-        let folded = self.fold(&answer, &none)?;
+        let answer = Arc::new(answer);
+        let folded = self.fold(&answer, &Arc::default())?;
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(folded.addition);
         let (owed, resync) = (folded.owed, folded.resync);
@@ -599,15 +599,17 @@ impl ClientKernel {
     /// The viewer's locale follows the route, as the web's `LocaleRoot` does: the declared locale the path names, else
     /// the session's own when declared, else the first declared; a program that declares none keeps the kernel's default.
     pub fn follow_route_locale(&self, path: &str) {
-        let locales = self.embedded.kernel().program().locales.clone();
-        if locales.is_empty() {
-            return;
-        }
-        if let Some(locale) = orbital_core_base::messages::viewer_locale_of_path(&locales, path, self.effective_locale().as_deref()) {
-            if let Err(error) = self.set_viewer_locale(Some(locale.to_string())) {
+        if let Some(locale) = self.route_locale(path) {
+            if let Err(error) = self.set_viewer_locale(Some(locale)) {
                 tracing::warn!(target: "almadar::client", path = %path, "route locale refused: {error}");
             }
         }
+    }
+
+    /// The declared locale `path` renders under for this viewer; `None` when the program declares none.
+    pub(crate) fn route_locale(&self, path: &str) -> Option<String> {
+        let program = self.embedded.kernel().program();
+        orbital_core_base::messages::viewer_locale_of_path(&program.locales, path, self.effective_locale().as_deref()).map(str::to_string)
     }
 
     /// The locale the kernel resolves `@locale` to now (`RuntimeKernel::effective_locale`).
@@ -744,6 +746,7 @@ impl ClientKernel {
         }
         let browser_legs = parts.browser_legs;
         let mut frame = parts.response;
+        self.embedded.drop_unheld_paints(&mut frame);
         frame.emitted_events.clear();
         let mut local = vec![frame];
         let mut dispatches = Vec::new();
@@ -833,23 +836,26 @@ impl ClientKernel {
     /// two-mode circuit documented on this module.
     /// Declare the page's mount before its lifecycle events fire: a routed
     /// delivery reaches none of `traits` before that trait's own INIT.
-    pub fn remount<I, S>(&self, traits: I)
+    pub fn remount<I, S>(&self, traits: I) -> Result<(), BridgeError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         self.embedded
-            .remount(traits.into_iter().map(Into::into).collect());
+            .remount(traits.into_iter().map(Into::into).collect())
+            .map(|_| ())
+            .map_err(BridgeError::InvalidRequest)
     }
 
     /// Add `traits` to the current mount without dropping those already mounted (`EmbeddedKernel::mount`).
-    pub fn mount<I, S>(&self, traits: I)
+    pub fn mount<I, S>(&self, traits: I) -> Result<(), BridgeError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         self.embedded
-            .mount(traits.into_iter().map(Into::into).collect());
+            .mount(traits.into_iter().map(Into::into).collect())
+            .map_err(BridgeError::InvalidRequest)
     }
 
     /// The host's report of whether `trait_name`'s rendered output is on screen: a `[visible]` tick of an
@@ -1152,6 +1158,7 @@ impl ClientKernel {
     /// What `dispatch` painted here, without the emits its cascade already delivered, with the hops it ran.
     fn local_of(&self, dispatch: &ClientDispatch) -> EventResponse {
         let mut local = dispatch.response.clone();
+        self.embedded.drop_unheld_paints(&mut local);
         local.emitted_events.clear();
         if self.observes_transitions.load(Ordering::Acquire) {
             let hops = self.embedded.kernel().hops_of(&dispatch.outcomes, self.embedded.kernel().hop_effects());
@@ -1304,12 +1311,12 @@ impl ClientKernel {
     /// surfaced come with it.
     fn fold(
         &self,
-        answer: &EventResponse,
-        already: &std::collections::HashSet<(String, String)>,
+        answer: &Arc<EventResponse>,
+        already: &Arc<std::collections::HashSet<(String, String)>>,
     ) -> Result<Folded, BridgeError> {
         let applied = self
             .embedded
-            .apply_server_response_since(answer, already)
+            .fold_answer(Arc::clone(answer), Arc::clone(already))
             .map_err(BridgeError::Server)?;
         let mut addition = EventResponse { success: true, ..Default::default() };
         addition.append_fold(server_own(answer, already, applied.host_paints));

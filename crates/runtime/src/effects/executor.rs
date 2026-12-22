@@ -77,6 +77,11 @@ pub trait PersistenceHandler: Send + Sync {
     fn bind_held<'a>(&self, _directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
         std::borrow::Cow::Borrowed(ctx)
     }
+
+    /// [`Self::bind_held`] for a `persist read`, which a failed membership read fails.
+    fn bind_held_read<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, crate::entity_access::ReadFault> {
+        Ok(self.bind_held(directives, ctx))
+    }
 }
 
 /// Why a fetch did not answer. `Denied` is a read the declared access refuses (EXEC-FETCH-3: the failure completion

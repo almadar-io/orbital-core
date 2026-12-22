@@ -3,7 +3,7 @@
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
-use orbital_core_runtime::effects::response::EventRequest;
+use orbital_core_runtime::effects::response::{EventRequest, EventResponse, TransitionRejectionCode};
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::kernel::ClientDispatch;
@@ -97,15 +97,31 @@ fn server(tracer_dispatch: &str, page: Option<serde_json::Value>) -> EmbeddedSer
     EmbeddedServer::new(schema).unwrap()
 }
 
+/// One leg's answer as the host gives it: as text, and typed when the host is done with it.
+struct Answer {
+    text: String,
+    response: Option<EventResponse>,
+}
+
+fn answer_of(server: EmbeddedServer, leg: &EventRequest) -> Answer {
+    match server.start("Main", leg.clone()).unwrap() {
+        ServerProgress::Done(response) => Answer { text: serde_json::to_string(&response).unwrap(), response: Some(response) },
+        ServerProgress::Await { requests, .. } => Answer { text: format!("{requests:?}"), response: None },
+        ServerProgress::Queued { ticket } => panic!("the leg queued: {ticket}"),
+    }
+}
+
 /// Each leg as the host answers it, each on a host of its own (a leg carries the states it replays from): its response, or the I/O it awaits (a server trace is a stream the host holds).
-fn serve(legs: &[EventRequest], tracer_dispatch: &str) -> Vec<String> {
-    legs.iter()
-        .map(|leg| match server(tracer_dispatch, None).start("Main", leg.clone()).unwrap() {
-            ServerProgress::Done(response) => serde_json::to_string(&response).unwrap(),
-            ServerProgress::Await { requests, .. } => format!("{requests:?}"),
-            ServerProgress::Queued { ticket } => panic!("the leg queued: {ticket}"),
-        })
-        .collect()
+fn serve(legs: &[EventRequest], tracer_dispatch: &str) -> Vec<Answer> {
+    legs.iter().map(|leg| answer_of(server(tracer_dispatch, None), leg)).collect()
+}
+
+/// Whether the host emitted `MOUNTED` or ran a step on it.
+fn host_ran_mounted(answer: &Answer) -> bool {
+    answer.response.as_ref().is_some_and(|response| {
+        response.emitted_events.iter().any(|emitted| emitted.event == "MOUNTED")
+            || response.transitions.iter().flatten().any(|hop| hop.event.as_deref() == Some("MOUNTED"))
+    })
 }
 
 #[test]
@@ -119,10 +135,22 @@ fn a_client_tracer_splits_its_page_and_the_host_opens_only_the_server_half() {
         "the leg replays the client tracer's own step and carries no states"
     );
     let answers = serve(&dispatch.server_legs, "client");
-    assert!(answers.iter().all(|a| !a.contains("program/live trace:") || a.contains("runs in the browser, which answered this")), "the host refused a trace: {answers:?}");
-    assert!(answers.iter().all(|a| !a.contains("\"MOUNTED\"")), "the host answered the page reflection itself: {answers:?}");
-    let asks: Vec<&String> = answers.iter().filter(|a| a.contains("PendingRequest")).collect();
-    assert!(asks.iter().all(|a| !a.contains("Draft") && !a.contains("Board")), "the host opened a browser trait's trace: {answers:?}");
+    let texts: Vec<&str> = answers.iter().map(|a| a.text.as_str()).collect();
+    assert!(texts.iter().all(|a| !a.contains("program/live trace:") || a.contains("runs in the browser, which answered this")), "the host refused a trace: {texts:?}");
+    assert!(answers.iter().all(|a| !host_ran_mounted(a)), "the host answered the page reflection itself: {texts:?}");
+    // EXEC-DIST-17: the host's own state has no arm for the browser's step.
+    let at = dispatch.server_legs.iter().position(|leg| leg.event == "MOUNTED").expect("the MOUNTED leg");
+    let rejections: Vec<_> = answers[at]
+        .response
+        .as_ref()
+        .and_then(|response| response.rejections.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|r| (r.code, r.trait_name.as_deref(), r.event.as_deref()))
+        .collect();
+    assert_eq!(rejections, [(TransitionRejectionCode::NoMatchingTransition, Some("Tracer"), Some("MOUNTED"))], "{texts:?}");
+    let asks: Vec<&&str> = texts.iter().filter(|a| a.contains("PendingRequest")).collect();
+    assert!(asks.iter().all(|a| !a.contains("Draft") && !a.contains("Board")), "the host opened a browser trait's trace: {texts:?}");
 }
 
 #[test]
@@ -142,11 +170,7 @@ fn control_a_client_tracer_on_a_page_of_browser_traits_only_opens_no_server_trac
     assert!(errors.is_empty(), "{errors:?}");
     assert!(dispatch.server_legs.iter().all(|leg| leg.event != "MOUNTED"), "no server half to open: {:?}", dispatch.server_legs);
     for leg in &dispatch.server_legs {
-        let answer = match server("client", Some(page.clone())).start("Main", leg.clone()).unwrap() {
-            ServerProgress::Done(response) => serde_json::to_string(&response).unwrap(),
-            ServerProgress::Await { requests, .. } => format!("{requests:?}"),
-            ServerProgress::Queued { ticket } => panic!("the leg queued: {ticket}"),
-        };
-        assert!(!answer.contains("program/live") && !answer.contains("\"MOUNTED\""), "{answer}");
+        let answer = answer_of(server("client", Some(page.clone())), leg);
+        assert!(!answer.text.contains("program/live") && !host_ran_mounted(&answer), "{}", answer.text);
     }
 }

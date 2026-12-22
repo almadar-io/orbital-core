@@ -98,10 +98,16 @@ impl RuntimeKernel {
                 let site = ReadSite { program_step: false, client_step: ReadSite::of(step).client_step };
                 match read_gate(Some(&policies), entity, site) {
                     ReadScope::Refused(_) => false,
-                    scope => {
+                    ReadScope::Unscoped => true,
+                    ReadScope::Scoped(policy) => {
                         let mut rows = vec![row];
-                        let viewer_ctx = self.held_ctx(&scope.policy().into_iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), &viewer_ctx);
-                        apply_read_access(&mut rows, scope.policy(), None, &viewer_ctx, entity);
+                        let viewer_ctx = match self.held_read_ctx(&[policy.value()], &viewer_ctx) {
+                            Ok(bound) => bound,
+                            Err(fault) => return fail(fault.to_string()),
+                        };
+                        if let Err(fault) = apply_read_access(&mut rows, Some(&policy), None, &viewer_ctx, entity) {
+                            return fail(fault.to_string());
+                        }
                         !rows.is_empty()
                     }
                 }

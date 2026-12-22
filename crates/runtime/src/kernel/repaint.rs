@@ -178,8 +178,13 @@ impl crate::kernel::Turn<'_> {
         );
         stale
             .into_iter()
-            .map(|(trait_name, entity_id, repaints, faults)| Rerender {
-                state: self.current_state_name(&trait_name, Some(&entity_id)),
+            .filter_map(|(trait_name, entity_id, repaints, faults)| {
+                let Some(state) = self.current_state_of(&trait_name, Some(&entity_id)) else {
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, "repaint: a rendered trait is not registered");
+                    return None;
+                };
+                Some(Rerender {
+                state,
                 entity: self.step_entity_view(&trait_name, &entity_id),
                 rows_changed: repaints
                     .iter()
@@ -195,6 +200,7 @@ impl crate::kernel::Turn<'_> {
                     .collect(),
                 faults,
                 trait_name,
+                })
             })
             .collect()
     }

@@ -36,9 +36,9 @@ struct Points {
     /// The processes a followed recording runs next, in order: while any remain, a pick passes only the runnable of the first.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     expected: std::collections::VecDeque<String>,
-    /// A calling-thread queue picks by `expected` itself ([`HereQueue::follow`]): the one-slot gate then leaves it alone, so one pick pops one entry.
+    /// The mailboxes holding a recorded message the recording does not run yet, as `(pool, process, wake)`: each woken when it moves.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    here_picks: bool,
+    refused: Vec<(u64, String, Box<dyn FnOnce() + Send>)>,
 }
 
 pub use super::process::{RecordedEntry, RecordedMessage};
@@ -53,7 +53,7 @@ pub struct PassedPoint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointStep {
     /// A mailbox message an owner started, and what it names (`<trait>:<event>`, a completion's `<kind>:<key>`, ...).
-    Message { kind: &'static str, what: Option<String> },
+    Message { kind: &'static str, what: Option<String>, process: String },
     Named(String),
 }
 
@@ -73,8 +73,8 @@ impl std::fmt::Display for PassedPoint {
 impl std::fmt::Display for PointStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PointStep::Message { kind, what: Some(what) } => write!(f, "message:{kind}:{what}"),
-            PointStep::Message { kind, what: None } => write!(f, "message:{kind}"),
+            PointStep::Message { kind, what: Some(what), .. } => write!(f, "message:{kind}:{what}"),
+            PointStep::Message { kind, what: None, .. } => write!(f, "message:{kind}"),
             PointStep::Named(name) => f.write_str(name),
         }
     }
@@ -86,7 +86,7 @@ impl RecordedEntry {
         let text = |field: &Option<String>| field.clone().unwrap_or_default();
         let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
         let frame = self.process.strip_prefix("store-call:");
-        let message = |what: Option<String>| PointStep::Message { kind: self.message.as_str(), what };
+        let message = |what: Option<String>| PointStep::Message { kind: self.message.as_str(), what, process: self.process.clone() };
         match (self.message, frame) {
             (RecordedMessage::Completion, Some(frame)) => PointStep::Named(format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default())),
             (RecordedMessage::Completion, None) => message(Some(format!("{}:{key}", self.completion.unwrap_or_default()))),
@@ -146,10 +146,6 @@ impl Runnable for Picked {
 
     fn pool(&self) -> u64 {
         self.ready.pool()
-    }
-
-    fn scheduled_name(&self) -> String {
-        self.ready.scheduled_name()
     }
 }
 
@@ -260,7 +256,13 @@ impl Schedule {
     /// is spelled without it.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub fn allow_recorded(&self, label: &str, entries: &[RecordedEntry]) -> Vec<String> {
-        self.points.lock().unwrap_or_else(PoisonError::into_inner).expected.extend(entries.iter().map(|entry| entry.process.clone()));
+        let released = {
+            let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+            points.expected.extend(entries.iter().map(|entry| entry.process.clone()));
+            // A followed recording is gated in the mailboxes: nothing waits at a pick point meanwhile.
+            std::mem::take(&mut points.held)
+        };
+        self.requeue(released);
         entries
             .iter()
             .map(|entry| {
@@ -279,22 +281,7 @@ impl Schedule {
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
         let passes = |label: &String| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')) || (label == "program" && point == "pick:program");
         let allowed = points.allowed.iter().position(|p| *p == point);
-        if let Some(next) = points.expected.front().filter(|_| !points.here_picks) {
-            if *next == held.process() {
-                points.expected.pop_front();
-                let released = Self::next_held(&mut points);
-                points.passed.push(passed);
-                drop(points);
-                self.moved.notify_all();
-                self.requeue(released);
-                return true;
-            }
-            points.parked.push(point.clone());
-            points.held.push((point, held));
-            self.moved.notify_all();
-            return false;
-        }
-        if points.free || points.passing.iter().any(passes) || allowed.is_some() {
+        if !points.expected.is_empty() || points.free || points.passing.iter().any(passes) || allowed.is_some() {
             if let Some(at) = allowed {
                 points.allowed.remove(at);
             }
@@ -317,23 +304,29 @@ impl Schedule {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).expected.front().cloned()
     }
 
-    /// The next recorded process ran: the one after it is next.
+    /// Whether the followed recording lets `process` run a recorded message now; a refusal keeps `wake` until it moves.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub(crate) fn expected_pop(&self) {
+    pub(crate) fn admits(&self, pool: u64, process: &str, wake: impl FnOnce() + Send + 'static) -> bool {
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
-        points.expected.pop_front();
-        let released = Self::next_held(&mut points);
-        drop(points);
-        self.moved.notify_all();
-        self.requeue(released);
+        if points.expected.front().is_none_or(|next| next == process) {
+            return true;
+        }
+        if !points.refused.iter().any(|(of, name, _)| *of == pool && name == process) {
+            points.refused.push((pool, process.to_string(), Box::new(wake)));
+        }
+        false
     }
 
-    /// The held runnable of the recording's next process, taken out.
+    /// Forget `process`'s refusal: its mailbox is being looked at again.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn next_held(points: &mut Points) -> Option<(String, Ready)> {
-        let next = points.expected.front()?;
-        let at = points.held.iter().position(|(_, ready)| ready.process() == *next)?;
-        Some(points.held.remove(at))
+    pub(crate) fn unpark(&self, pool: u64, process: &str) {
+        self.points.lock().unwrap_or_else(PoisonError::into_inner).refused.retain(|(of, name, _)| *of != pool || name != process);
+    }
+
+    /// The processes of `pool` whose recorded messages wait for the recording to move.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn refused(&self, pool: u64) -> Vec<String> {
+        self.points.lock().unwrap_or_else(PoisonError::into_inner).refused.iter().filter(|(of, ..)| *of == pool).map(|(_, name, _)| name.clone()).collect()
     }
 
     /// Queue the held runnables `released` again on the schedule's scheduler.
@@ -414,7 +407,6 @@ impl RuntimeKernel {
             // A guest's queue is its opener's: following it would drive the opener's processes.
             let own = self.here_runner.get().and_then(|runner| runner.shared_queue()).filter(|_| self.owners.guest_name.read().is_none());
             if let Some(queue) = own {
-                schedule.points.lock().unwrap_or_else(PoisonError::into_inner).here_picks = true;
                 queue.follow(self.owners.id(), schedule.clone());
             }
         }
@@ -498,8 +490,25 @@ impl ScheduleTap {
         self.schedule.note(PassedPoint::named(self.label.clone(), point));
     }
 
-    pub(crate) fn record(&self, entry: RecordedEntry) {
-        self.schedule.points.lock().unwrap_or_else(PoisonError::into_inner).recorded.push(entry);
+    /// Record `entry`; when its kernel `follows` the recording and it is the one expected, the next is, and whoever was
+    /// refused looks again.
+    pub(crate) fn record(&self, entry: RecordedEntry, follows: bool) {
+        let mut points = self.schedule.points.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let woken = if follows && points.expected.front() == Some(&entry.process) {
+            points.expected.pop_front();
+            std::mem::take(&mut points.refused)
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let _ = follows;
+        points.recorded.push(entry);
+        drop(points);
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        for (.., wake) in woken {
+            wake();
+        }
     }
 }
 
@@ -614,13 +623,13 @@ mod tests {
         schedule.run_free();
         kernel.follow_schedule(schedule.clone(), "a:message:b");
         work(kernel, "row").join().unwrap();
-        assert_eq!(schedule.passed_points()[0], PassedPoint { mailbox: "a:message:b".to_string(), step: PointStep::Message { kind: "dispatch", what: None } });
+        assert_eq!(schedule.passed_points()[0], PassedPoint { mailbox: "a:message:b".to_string(), step: PointStep::Message { kind: "dispatch", what: None, process: "program".to_string() } });
     }
 
     #[test]
     fn a_completions_key_stays_whole_in_what_the_message_names() {
         let entry = RecordedEntry { completion: Some("complete"), key: Some("a:b".to_string()), ..RecordedEntry::of("program".to_string(), RecordedMessage::Completion) };
-        assert_eq!(entry.step(), PointStep::Message { kind: "completion", what: Some("complete:a:b".to_string()) });
+        assert_eq!(entry.step(), PointStep::Message { kind: "completion", what: Some("complete:a:b".to_string()), process: "program".to_string() });
         assert_eq!(PassedPoint { mailbox: "program".to_string(), step: entry.step() }.to_string(), "program:message:completion:complete:a:b");
     }
 

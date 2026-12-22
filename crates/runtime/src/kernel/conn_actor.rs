@@ -7,7 +7,7 @@ use crate::resumable::OwnerLabel;
 use crate::tls::session::{Poll, TlsClient};
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
 use orbital_core_base::sync::Mutex;
-use orbital_core_base::value::{Value, ValueMap};
+use orbital_core_base::value::Value;
 use std::collections::HashMap;
 
 const RECV_BYTES: f64 = 16384.0;
@@ -103,10 +103,6 @@ struct State {
 pub(crate) struct Conn {
     sock: i64,
     state: Mutex<State>,
-}
-
-fn record(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    Value::object(ValueMap::from_iter(entries.into_iter().map(|(k, v)| (k.into(), v))))
 }
 
 fn closed(op: OsOp) -> OsError {
@@ -268,7 +264,7 @@ impl State {
     fn deliver(&mut self, count: usize) -> Value {
         let taken = self.inbox.len().min(count);
         let data: Vec<u8> = self.inbox.drain(..taken).collect();
-        record([("data", Value::bytes(data)), ("eof", Value::Bool(false))])
+        Value::record([("data", Value::bytes(data)), ("eof", Value::Bool(false))])
     }
 
     fn raw_ask(&mut self, side: Side, raw: Raw, op: OsOp, args: Vec<Value>) -> ConnStep {
@@ -309,7 +305,7 @@ impl State {
                 (Poll::Plaintext(bytes), _) => self.inbox.extend_from_slice(&bytes),
                 (Poll::Idle, Traffic::Send { plain }) => {
                     self.send = None;
-                    return ConnStep::Done(Ok(record([("bytes", Value::Number(plain as f64))])));
+                    return ConnStep::Done(Ok(Value::record([("bytes", Value::Number(plain as f64))])));
                 }
                 (Poll::Idle | Poll::Closed, Traffic::Close) => {
                     let sock = self.sock.clone();
@@ -327,7 +323,7 @@ impl State {
                 }
                 (Poll::Closed, Traffic::Recv { .. }) => {
                     self.recv = None;
-                    return ConnStep::Done(Ok(record([("data", Value::string("")), ("eof", Value::Bool(true))])));
+                    return ConnStep::Done(Ok(Value::record([("data", Value::string("")), ("eof", Value::Bool(true))])));
                 }
                 (Poll::Closed, Traffic::Send { .. }) => {
                     return self.fail(side, "tls: the peer closed the connection".to_string(), None);
@@ -363,7 +359,7 @@ impl State {
                     }
                     None => {
                         self.ended = Some(Ended::Closed);
-                        ConnStep::Done(Ok(record([])))
+                        ConnStep::Done(Ok(Value::record([])))
                     }
                 }
             }
@@ -450,11 +446,7 @@ impl PlainHolds {
                 _ => None,
             });
             if let Some((owner, hold)) = other {
-                let refused = in_use(sock, op, owner, hold.op, hold.key.as_deref(), hold.parked, asker);
-                if held.is_empty() {
-                    self.held.remove(&sock);
-                }
-                return Err(refused);
+                return Err(in_use(sock, op, owner, hold.op, hold.key.as_deref(), hold.parked, asker));
             }
         }
         self.next += 1;

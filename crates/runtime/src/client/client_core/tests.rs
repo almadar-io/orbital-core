@@ -183,6 +183,8 @@ fn peer_main_writers_stack_in_first_write_order_and_clear_per_source() {
 fn control_an_embedded_trait_never_writes_main_but_stays_spliceable() {
     let schema = peer_main_schema();
     let mut core = ClientCore::new(schema, None);
+    core.init_all_traits_blocking();
+    assert!(core.is_embedded("Child"), "the port's mount names the embedded traits");
     core.drive_blocking("SHOW_FIRST", Some("First"), Value::Null);
     core.drive_blocking("SHOW_CHILD", Some("Child"), Value::Null);
     assert_eq!(main_titles(&core), ["first"]);
@@ -220,6 +222,7 @@ fn awaiting(trait_name: &str, event: &str, from: &str) -> crate::kernel::Awaitin
 
 fn skeleton_core() -> ClientCore {
     let mut core = ClientCore::new(peer_main_schema(), None);
+    core.init_all_traits_blocking();
     core.set_await_renders(vec![
         await_row("Second", "LOAD", "idle", "Second", "main"),
         await_row("Second", "LOAD", "idle", "Child", "main"),
@@ -321,10 +324,10 @@ fn a_viewer_change_opens_the_page_the_kernel_names() {
     program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
     program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
     let mut core = opened(from_json_value(&program).unwrap());
-    core.post(ClientIn::Credential { credential: HostCredential::Absent });
+    core.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
     go(&mut core, "/vault", None);
     assert_eq!(core.sign_in, Some(Some("/vault".to_string())), "control: signed out, the host is asked to sign in");
-    core.post(ClientIn::Credential { credential: HostCredential::Held });
+    core.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
     core.run_blocking();
     assert_eq!(core.current_page.as_deref(), Some("Vault"));
 }
@@ -335,7 +338,7 @@ fn signed_in_at_vault() -> ClientCore {
     program["site"] = serde_json::json!({ "signIn": orbital_core_base::schema::types::HOST_SIGN_IN_ROUTE });
     program["orbitals"][0]["pages"].as_array_mut().unwrap().push(serde_json::json!({ "name": "Vault", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "DetailTrait" }] }));
     let mut core = opened(from_json_value(&program).unwrap());
-    core.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Held });
+    core.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Held, subject: None });
     go(&mut core, "/vault", None);
     assert_eq!(core.current_page.as_deref(), Some("Vault"));
     core
@@ -353,7 +356,7 @@ fn a_finished_sign_out_starts_a_fresh_client_that_asks_the_host_to_sign_in_again
     assert!(core.entities.is_empty(), "the last viewer's rows stayed");
     assert!(core.page_main_contents().is_empty(), "a signed-out viewer is shown the gated page");
     assert_eq!(core.sign_in.take(), Some(Some("/vault".to_string())));
-    core.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Held });
+    core.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Held, subject: None });
     core.run_blocking();
     assert!(core.current_page.as_deref() == Some("Vault") && !core.page_main_contents().is_empty(), "signing in again leads back");
 }
@@ -574,7 +577,6 @@ fn process_response_never_replays_a_delivered_emit() {
         "queued replay: {:?}",
         core.pending_events
     );
-    core.settle(8);
     let kernel = core.kernel().unwrap();
     let listener = serde_json::to_value(kernel.snapshot_trait("Listener", None).entity).unwrap();
     let emitter = serde_json::to_value(kernel.snapshot_trait("Emitter", None).entity).unwrap();
@@ -605,7 +607,6 @@ fn an_emitter_handling_its_own_emit_runs_it_once() {
     core.drive_blocking("INIT", Some("Emitter"), Value::Null);
     core.drive_blocking("INIT", Some("Listener"), Value::Null);
     core.drive_blocking("GO", Some("Emitter"), Value::Null);
-    core.settle(8);
     let kernel = core.kernel().unwrap();
     let emitter = serde_json::to_value(kernel.snapshot_trait("Emitter", None).entity).unwrap();
     assert_eq!(
@@ -959,7 +960,7 @@ fn ticking_schema(ticks: serde_json::Value) -> OrbitalSchema {
                 },
                 "ticks": ticks
             }],
-            "pages": []
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "T" }] }]
         }]
     })))
     .unwrap()
@@ -975,6 +976,7 @@ fn kernel_core(ticks: serde_json::Value) -> ClientCore {
 fn a_frame_tick_runs_through_the_kernel_frame_on_every_host_frame() {
     let ticks = serde_json::json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]);
     let twin = crate::embed::EmbeddedKernel::new(ticking_schema(ticks.clone()), "twin").unwrap();
+    twin.remount(vec!["T".to_string()]).unwrap();
     let wire = twin
         .frame(0)
         .unwrap()
@@ -995,7 +997,7 @@ fn exec_tick_4_control_a_host_that_reports_the_trait_off_screen_pauses_its_visib
     let schema = ticking_schema(ticks);
     let name = schema.orbitals[0].traits[0].trait_name().expect("the fixture's trait").to_string();
     let mut core = kernel_core(serde_json::json!([{ "name": "f", "interval": "frame", "whileVisible": true, "effects": [["log", "tick"]] }]));
-    core.post(ClientIn::OnScreen { trait_name: name, on_screen: false });
+    core.post(ClientIn::OnScreen { trait_name: name, on_screen: Some(false) });
     core.run_blocking();
     core.take_painted();
     assert!(!core.drive_ticks_blocking(), "the kernel skips a [visible] tick of a trait reported off screen");
@@ -1398,7 +1400,7 @@ fn a_server_answers_emit_is_not_requeued_for_the_client() {
 
 /// A refused mount round trip names the entering traits and keeps the message.
 #[test]
-fn a_refused_mount_names_the_entering_traits() {
+fn a_refused_mount_names_the_trait_the_kernel_named() {
     let schema = peer_buttons_schema();
     let mut core = ClientCore::new(schema, None);
     core.begin_mount(vec!["First".to_string(), "Missing".to_string()]);
@@ -1409,8 +1411,16 @@ fn a_refused_mount_names_the_entering_traits() {
     core.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("First"), seed("Missing")], payload: None });
     core.run_blocking();
     let fault = core.mount_fault.clone().expect("kept");
-    assert_eq!(fault.trait_name, "First, Missing");
+    assert_eq!(fault.trait_name, "Missing");
     assert_eq!(core.status_message, Some((format!("Error: {}", fault.message), true)));
+}
+
+#[test]
+fn control_a_mount_failure_naming_no_trait_names_the_entering_ones() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    core.begin_mount(vec!["First".to_string(), "Second".to_string()]);
+    core.fail_mount(None, "unreachable".to_string());
+    assert_eq!(core.mount_fault.expect("kept").trait_name, "First, Second");
 }
 
 #[test]
@@ -1720,7 +1730,6 @@ fn a_settled_mount_never_queues_the_emits_its_cascade_delivered() {
     core.start(None);
     core.run_blocking();
     assert!(core.pending_events.is_empty(), "queued replay: {:?}", core.pending_events);
-    core.settle(8);
     assert_eq!(count_of(core.kernel().unwrap(), "Listener"), Some(1.0), "the listener ran once");
 }
 
@@ -1751,36 +1760,11 @@ fn a_failed_query_navigate_with_no_page_keeps_the_steps_paint_and_control_report
     .unwrap();
     let mut core = ClientCore::new(schema, None);
     core.init_all_traits_blocking();
-    core.settle(8);
     core.drive_blocking("VIEW", Some("Drawer"), Value::object(ValueMap::default()));
-    core.settle(8);
     let drawer = core.ui_slots.get("drawer").map(Vec::len).unwrap_or(0);
     assert_eq!(drawer, 1, "the drawer the step painted stays: {:?}", core.ui_slots.keys().collect::<Vec<_>>());
     assert!(core.mount_fault.is_none(), "a navigate that opened nothing is no failed mount");
     assert!(core.status_message.as_ref().is_some_and(|(m, error)| *error && m.contains("no page is open")), "control: {:?}", core.status_message);
-}
-
-fn surface(name: &str, shared: bool, key: &str) -> (String, bool, String) {
-    (name.to_string(), shared, key.to_string())
-}
-
-#[test]
-fn presence_group_is_the_trait_or_every_trait_of_its_shared_frame() {
-    let surfaces = [surface("A", true, "$shared::E"), surface("B", true, "$shared::E"), surface("C", false, "C"), surface("D", true, "$shared::F")];
-    assert_eq!(presence_group(&surfaces, "A"), vec!["A".to_string(), "B".to_string()]);
-    assert_eq!(presence_group(&surfaces, "C"), vec!["C".to_string()]);
-    assert_eq!(presence_group(&surfaces, "Unknown"), vec!["Unknown".to_string()]);
-}
-
-#[test]
-fn a_group_is_on_screen_unless_it_painted_and_none_of_it_is_visible() {
-    let group = vec!["A".to_string(), "B".to_string()];
-    let none = HashMap::new();
-    assert!(group_on_screen(&group, &none), "a trait with no elements counts as on screen");
-    let hidden = HashMap::from([("A".to_string(), false)]);
-    assert!(!group_on_screen(&group, &hidden));
-    let one_visible = HashMap::from([("A".to_string(), false), ("B".to_string(), true)]);
-    assert!(group_on_screen(&group, &one_visible), "a trait sharing the frame is on screen with its visible sibling");
 }
 
 #[test]
@@ -1857,7 +1841,7 @@ fn control_presence_folds_only_hidden_boxes_to_off_screen() {
     core.report_presence(&[("T", false), ("T", false)]);
     assert_eq!(core.on_screen_reported.get("T"), Some(&false));
     core.report_presence(&[]);
-    assert_eq!(core.on_screen_reported.get("T"), Some(&true), "a trait with no box is absent");
+    assert_eq!(core.on_screen_reported.get("T"), None, "a trait with no box is absent");
 }
 
 /// A transition's `navigate {external}` reaches the host's external-open queue and moves no page.
@@ -1893,6 +1877,7 @@ fn an_external_navigate_is_handed_to_the_host_and_moves_no_page() {
     go(&mut core, "/notes/42", None);
     let before = core.current_page.clone();
     core.execute_client_effect(external, "T");
+    assert!(core.pending_external_opens.is_empty(), "the port, not the effect's option, says what leaves the app");
     core.run_blocking();
     assert_eq!(core.pending_external_opens, vec!["https://docs.test/a".to_string()]);
     assert_eq!(core.current_page, before, "the app page is unchanged");
@@ -1903,47 +1888,6 @@ fn control_an_app_navigate_opens_nothing_outside() {
     let mut core = opened(routed_schema());
     go(&mut core, "/notes", None);
     assert!(core.pending_external_opens.is_empty());
-}
-
-/// Two orbitals, each with one trait; the same trait name in both makes the program surface ambiguous.
-fn two_trait_schema(first: &str, second: &str) -> OrbitalSchema {
-    let orbital = |name: &str, entity: &str, trait_name: &str| {
-        serde_json::json!({
-            "name": name,
-            "entity": { "name": entity, "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [{
-                "name": trait_name,
-                "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }],
-                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }]
-                }
-            }]
-        })
-    };
-    from_json_value(&serde_json::json!({
-        "name": "App",
-        "typeContractVersion": 1,
-        "orbitals": [orbital("Left", "Note", first), orbital("Right", "Card", second)]
-    }))
-    .unwrap()
-}
-
-#[test]
-fn a_refused_program_surface_is_reported_and_posts_no_presence() {
-    let mut core = ClientCore::new(two_trait_schema("Gate", "Gate"), None);
-    assert!(core.kernel().is_some(), "the kernel takes the program");
-    core.report_presence(&[]);
-    let (message, error) = core.status_message.clone().expect("a status");
-    assert!(error && message.contains("ambiguous trait Gate"), "{message}");
-    assert!(core.on_screen_reported.is_empty());
-}
-
-#[test]
-fn control_an_answered_program_surface_posts_presence_and_reports_nothing() {
-    let mut core = ClientCore::new(two_trait_schema("Gate", "Lock"), None);
-    core.report_presence(&[]);
-    assert_eq!(core.status_message, None);
-    assert_eq!(core.on_screen_reported.len(), 2);
 }
 
 #[test]
@@ -1966,4 +1910,124 @@ fn control_a_responses_rows_the_kernel_does_not_hold_are_cached() {
     core.process_response("SHOW", None, EventResponse { success: true, data: Some(data), ..Default::default() });
     assert_eq!(core.entities["Task"].len(), 1);
     assert_eq!(*core.entities["Task"][0], row);
+}
+
+#[test]
+fn a_controls_payload_id_addresses_no_row() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    core.init_all_traits_blocking();
+    let payload = from_json_str("{\"id\":\"r1\",\"row\":{\"id\":\"r1\"},\"data\":{\"id\":\"r1\"}}").unwrap();
+    core.dispatch_control("CLICK", Some("Second"), payload);
+    assert_eq!(core.kernel().unwrap().snapshot_trait("Second", None).state, "clicked");
+}
+
+#[test]
+fn control_a_controls_payload_entity_id_addresses_its_row() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    core.init_all_traits_blocking();
+    core.dispatch_control("CLICK", Some("Second"), from_json_str("{\"entityId\":\"r1\"}").unwrap());
+    let kernel = core.kernel().unwrap();
+    assert_eq!(kernel.snapshot_trait("Second", Some("r1")).state, "clicked");
+    assert_eq!(kernel.snapshot_trait("Second", None).state, "idle");
+}
+
+#[test]
+fn a_sourceless_control_with_no_active_trait_is_refused_not_sent_to_a_made_up_one() {
+    let mut value = serde_json::to_value(peer_buttons_schema()).unwrap();
+    value["orbitals"][0]["traits"] = serde_json::json!([]);
+    let mut core = ClientCore::new(from_json_value(&value).unwrap(), None);
+    assert_eq!(core.current_trait_name, "");
+    assert_eq!(core.post_control("CLICK", None, Value::Null), None);
+    assert_eq!(core.status_message, Some(("Error: CLICK: no trait is active to dispatch it to".to_string(), true)));
+}
+
+#[test]
+fn control_a_control_with_a_source_is_posted() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    assert!(core.post_control("CLICK", Some("First"), Value::Null).is_some());
+}
+
+/// Page `/host` lists `Host`, which embeds `Child`; page `/child` lists `Child` itself.
+fn embedded_elsewhere_schema() -> OrbitalSchema {
+    let shows = |name: &str, effect: serde_json::Value| {
+        serde_json::json!({ "name": name, "dispatch": "client", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [effect] }] } })
+    };
+    from_json_value(&(serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                shows("Host", serde_json::json!(["render-ui", "main", "@trait.Child"])),
+                shows("Child", serde_json::json!(["render-ui", "main", { "type": "page-header", "title": "child" }]))
+            ],
+            "pages": [
+                { "name": "HostPage", "path": "/host", "traits": [{ "ref": "Host" }] },
+                { "name": "ChildPage", "path": "/child", "traits": [{ "ref": "Child" }] }
+            ]
+        }]
+    })))
+    .unwrap()
+}
+
+#[test]
+fn a_trait_embedded_on_another_page_writes_main_on_the_page_that_lists_it() {
+    let mut core = opened(embedded_elsewhere_schema());
+    go(&mut core, "/child", None);
+    assert_eq!(main_titles(&core), ["child"]);
+}
+
+#[test]
+fn control_a_trait_the_open_page_embeds_never_writes_main() {
+    let mut core = opened(embedded_elsewhere_schema());
+    go(&mut core, "/host", None);
+    let sources: Vec<_> = core.page_main_contents().into_iter().filter_map(|c| c.source_trait).collect();
+    assert_eq!(sources, ["Host"]);
+    assert!(core.is_embedded("Child"));
+}
+
+#[test]
+fn a_failure_with_no_text_carries_the_kernels_rejection_code() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    let response = from_json_value(&serde_json::json!({ "success": false, "rejections": [{ "code": "no-dispatchable-traits" }] })).unwrap();
+    core.process_response("CLICK", None, response);
+    assert_eq!(core.status_message, Some(("no-dispatchable-traits".to_string(), true)));
+}
+
+#[test]
+fn control_a_failure_with_text_carries_the_text() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    core.process_response("CLICK", None, EventResponse::error("refused here"));
+    assert_eq!(core.status_message, Some(("refused here".to_string(), true)));
+}
+
+#[test]
+fn a_repaint_failure_with_no_text_carries_the_kernels_code() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    core.process_response("CLICK", None, init_response(serde_json::json!([{ "code": "repaint-failed", "slot": "main" }])));
+    assert_eq!(core.slot_faults.get("main").map(String::as_str), Some("repaint-failed"));
+}
+
+#[test]
+fn control_a_repaint_failure_with_text_carries_the_text() {
+    let mut core = ClientCore::new(peer_buttons_schema(), None);
+    core.process_response("CLICK", None, init_response(serde_json::json!([{ "code": "repaint-failed", "slot": "main", "error": "boom" }])));
+    assert_eq!(core.slot_faults.get("main").map(String::as_str), Some("boom"));
+}
+
+#[test]
+fn a_pageless_program_knows_its_embedded_traits_after_start() {
+    let mut core = opened(peer_main_schema());
+    assert!(core.is_embedded("Child"), "the start answer names the embedded traits");
+    core.drive_blocking("SHOW_CHILD", Some("Child"), Value::Null);
+    assert!(main_titles(&core).is_empty(), "an embedded trait does not write main");
+    assert!(core.trait_content.contains_key("Child"));
+}
+
+#[test]
+fn control_a_pageless_program_that_embeds_nothing_names_none_at_start() {
+    let core = opened(client_render_ui_schema());
+    assert!(!core.is_embedded("RenderTrait"));
 }

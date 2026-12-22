@@ -78,22 +78,22 @@ impl SharedBlock {
             return Err(refuse(OsErrorKind::Borrowed, "the block is frozen"));
         }
         match op {
-            Atomic::Load => Ok(record([("value", Value::Int(current))])),
+            Atomic::Load => Ok(Value::record([("value", Value::Int(current))])),
             Atomic::Store(value) => {
                 cell.copy_from_slice(&value.to_le_bytes());
-                Ok(record([]))
+                Ok(Value::record([]))
             }
             Atomic::Add(delta) => {
                 let next = current.checked_add(delta).ok_or_else(|| refuse(OsErrorKind::Invalid, "the sum exceeds the int range"))?;
                 cell.copy_from_slice(&next.to_le_bytes());
-                Ok(record([("value", Value::Int(next))]))
+                Ok(Value::record([("value", Value::Int(next))]))
             }
             Atomic::Cas { expected, new } => {
                 let swapped = current == expected;
                 if swapped {
                     cell.copy_from_slice(&new.to_le_bytes());
                 }
-                Ok(record([("value", Value::Int(current)), ("swapped", Value::Bool(swapped))]))
+                Ok(Value::record([("value", Value::Int(current)), ("swapped", Value::Bool(swapped))]))
             }
         }
     }
@@ -131,8 +131,8 @@ impl SharedArena {
 /// The result of an atomic op as the journal records it.
 fn encode_atomic(answer: Result<Value, OsError>) -> Value {
     match answer {
-        Ok(value) => record([("ok", value)]),
-        Err(error) => record([("error", Value::string(error.message)), ("kind", Value::string(error.kind.as_str()))]),
+        Ok(value) => Value::record([("ok", value)]),
+        Err(error) => Value::record([("error", Value::string(error.message)), ("kind", Value::string(error.kind.as_str()))]),
     }
 }
 
@@ -406,10 +406,6 @@ pub(super) fn closed(what: &str, id: i64) -> OsError {
     refuse(OsErrorKind::Closed, format!("the {what} {id} is not live"))
 }
 
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
-}
-
 pub(super) fn sealed<const N: usize>(kind: &'static str, fields: [(&str, Value); N]) -> Value {
     Value::sealed(kind, fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
 }
@@ -531,7 +527,7 @@ impl MemTable {
         let id = self.mint()?;
         let shared = (kind == ArenaKind::Shared).then(|| Arc::new(SharedArena::new(capacity)));
         self.arenas.insert(id, ArenaEntry { kind, capacity, used: 0, reserved: Arc::new(AtomicU64::new(0)), dispatch, session, shared, adopted: false });
-        Ok(record([(
+        Ok(Value::record([(
             "arena",
             sealed(
                 ARENA,
@@ -548,7 +544,7 @@ impl MemTable {
             return Err(refuse(OsErrorKind::Borrowed, format!("the arena {id} has a block with a live borrow")));
         }
         self.discard_arena(id);
-        Ok(record([]))
+        Ok(Value::record([]))
     }
 
     fn discard_arena(&mut self, id: i64) {
@@ -599,7 +595,7 @@ impl MemTable {
             None => BlockData::Local(Arc::new(vec![0; size])),
         };
         self.blocks.insert(id, BlockEntry { arena, data, frozen: false, fresh, pending: Pending::default() });
-        Ok(record([(
+        Ok(Value::record([(
             "block",
             sealed(BLOCK, [("id", Value::Int(id)), ("arena", Value::Int(arena)), ("length", Value::Int(length_int))]),
         )]))
@@ -621,7 +617,7 @@ impl MemTable {
                 bytes.get_mut(range).ok_or_else(|| refuse(OsErrorKind::Invalid, "the write is outside the block"))?.copy_from_slice(&data);
             }
         }
-        Ok(record([
+        Ok(Value::record([
             ("block", block),
             ("sampleRate", Value::Int(i64::from(pcm.sample_rate))),
             ("channels", Value::Int(i64::from(pcm.channels))),
@@ -638,7 +634,7 @@ impl MemTable {
         }
         self.blocks.remove(&id);
         self.touch(id);
-        Ok(record([]))
+        Ok(Value::record([]))
     }
 
     /// A committed, unfrozen shared block of an arena a guest has adopted.
@@ -679,7 +675,7 @@ impl MemTable {
         let id = self.mint()?;
         self.borrows.insert(id, BorrowEntry { block, exclusive });
         let mode = if exclusive { "exclusive" } else { "shared" };
-        Ok(record([(
+        Ok(Value::record([(
             "borrow",
             sealed(BORROW, [("id", Value::Int(id)), ("block", Value::Int(block)), ("mode", Value::string(mode))]),
         )]))
@@ -688,7 +684,7 @@ impl MemTable {
     fn release(&mut self, id: i64) -> Result<Value, OsError> {
         self.borrows.remove(&id).ok_or_else(|| closed("borrow", id))?;
         self.touch(id);
-        Ok(record([]))
+        Ok(Value::record([]))
     }
 
     fn write(&mut self, borrow: i64, offset: u64, data: &[u8]) -> Result<Value, OsError> {
@@ -720,7 +716,7 @@ impl MemTable {
             }
         }
         self.touch(target);
-        Ok(record([]))
+        Ok(Value::record([]))
     }
 
     fn read(&self, borrow: i64, offset: u64, length: u64) -> Result<Vec<u8>, OsError> {
@@ -779,7 +775,7 @@ impl MemTable {
             BlockData::Shared(_) => block.pending.frozen = true,
         }
         self.touch(id);
-        Ok(record([]))
+        Ok(Value::record([]))
     }
 
     /// A step committed: its new shared blocks become visible in their arenas and its writes and freezes take hold in
@@ -1234,7 +1230,7 @@ impl crate::kernel::Turn<'_> {
         for (index, command) in commands.iter().enumerate() {
             if let Some(at) = failed {
                 answers.push(None);
-                results.push(record([("skipped", Value::Int(at as i64))]));
+                results.push(Value::record([("skipped", Value::Int(at as i64))]));
                 continue;
             }
             match self.submit_command(&command, &answers, orbital) {
@@ -1249,15 +1245,15 @@ impl crate::kernel::Turn<'_> {
                         _ => {}
                     }
                     let done = if matches!(&answer, Value::Object(fields) if fields.is_empty()) { Value::Null } else { answer.clone() };
-                    results.push(record([("ok", done)]));
+                    results.push(Value::record([("ok", done)]));
                     answers.push(Some(answer));
                 }
                 Err(error) => {
                     failed = Some(index);
                     answers.push(None);
-                    results.push(record([(
+                    results.push(Value::record([(
                         "error",
-                        record([("kind", Value::string(error.kind.as_str())), ("message", Value::string(error.message))]),
+                        Value::record([("kind", Value::string(error.kind.as_str())), ("message", Value::string(error.message))]),
                     )]));
                 }
             }
@@ -1268,7 +1264,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let failed = failed.map_or(Value::Null, |at| Value::Int(at as i64));
-        Ok(record([("results", Value::array(results)), ("failed", failed)]))
+        Ok(Value::record([("results", Value::array(results)), ("failed", failed)]))
     }
 
     fn submit_command(&self, command: &Value, answers: &[Option<Value>], orbital: Option<&str>) -> Result<(MemCmd, Vec<Value>, Value), OsError> {

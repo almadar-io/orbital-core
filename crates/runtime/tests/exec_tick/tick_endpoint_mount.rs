@@ -127,3 +127,22 @@ fn control_a_paused_server_names_no_wake() {
     server.tick_pause();
     assert_eq!(server.next_wake_in_ms(0), None);
 }
+
+// G-CROSS-1294: a tick this kernel would not run names no wake (one rule for the pass and the wake), so an every-frame tick
+// of a page nobody opened never spins the host; the mount that makes it run rings the host's bell.
+#[test]
+fn a_route_traits_tick_names_no_wake_until_a_client_mounts_it_and_the_mount_rings_the_host() {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["pages"] = json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Routed" }] }]);
+    for ticker in program["orbitals"][0]["traits"].as_array_mut().unwrap() {
+        ticker["ticks"][0]["interval"] = json!("frame");
+    }
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    assert_eq!(server.next_wake_in_ms(0), None, "no client holds a ticking trait");
+    assert!(server.kernel().zero_wake_sources(0).is_empty());
+    let bell = server.kernel().host_wake();
+    let seen = bell.generation();
+    server.mount_client("tab", "Main", vec!["Routed".to_string()]);
+    assert_ne!(bell.generation(), seen, "the mount moved the next wake");
+    assert_eq!(server.next_wake_in_ms(0), Some(0), "control: a mounted every-frame tick is due on the next pass");
+}

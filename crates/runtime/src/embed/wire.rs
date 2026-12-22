@@ -227,6 +227,11 @@ pub struct AmbiguousTrait {
     pub orbitals: Vec<String>,
 }
 
+/// The knobs the kernel binds as `@config` for one trait: knob name to knob value.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, Serialize)]
+pub struct TraitConfigWire(#[cfg_attr(all(test, feature = "ts-export"), ts(type = "JsonObject"))] pub Value);
+
 /// Every trait state plus the resolved theme and what it derives.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]

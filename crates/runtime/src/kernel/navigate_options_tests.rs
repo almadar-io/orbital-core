@@ -147,7 +147,7 @@ fn an_external_navigate_to_another_scheme_or_an_app_path_is_refused() {
     for path in ["javascript:alert(1)", "file:///etc/passwd", "/notes", "ftp://x.test"] {
         assert!(
             resolved_navigate(serde_json::json!(["navigate", path, null, { "external": true }])).is_err(),
-            "{path} is not an http, https or mailto address"
+            "{path} is not an http, https, mailto, tel or sms address"
         );
     }
 }

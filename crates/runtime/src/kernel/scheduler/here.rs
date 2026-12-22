@@ -42,7 +42,7 @@ pub(crate) fn in_turn() -> bool {
     IN_TURN.with(|turns| turns.get() > 0)
 }
 
-/// How long a followed recording waits for the process it names next while other runnables of its pool are queued.
+/// How long a followed recording waits for the process it names next while it refuses other mailboxes of its pool.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 const FOLLOW_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -57,11 +57,11 @@ struct Queue {
     landing: usize,
     /// Runnables a program took off a queue (`sched/submit` `take`): on no queue until `run` runs them.
     taken: Vec<Queued<Ready>>,
-    /// The pool that follows a schedule, and the schedule: while its recording has processes left, that pool's runnables
-    /// other than the next one's are held back from the pick.
+    /// The pool that follows a schedule, and the schedule: while its recording has processes left, turns run one at a time,
+    /// and a wait whose mailboxes it refuses ends [`Drained::Diverged`].
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     following: Option<Following>,
-    /// The deadline armed while only held-back runnables are left: set once it passes, dropped when a turn runs.
+    /// The deadline armed while only refused mailboxes are left: set once it passes, dropped when a turn runs.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     stalled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -142,7 +142,7 @@ impl HereQueue {
         self.lock().ready.rows(|run| (run.pool() == pool).then(|| run.process()))
     }
 
-    /// Take `pool`'s runnables in the order `schedule`'s followed recording names their processes.
+    /// `pool`'s mailboxes follow `schedule`'s recording.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(crate) fn follow(self: &std::sync::Arc<Self>, pool: u64, schedule: std::sync::Arc<crate::kernel::schedule::Schedule>) {
         self.lock().following = Some(Following { pool, schedule, queue: std::sync::Arc::downgrade(self) });
@@ -264,19 +264,16 @@ impl HereQueue {
             if let Some(Following { pool, schedule, queue }) = state.following.clone() {
                 if let Some(next) = schedule.expected_front() {
                     if !others(&state) {
-                        if let Some(Queued { item: run, .. }) = state.ready.take_where(|run| run.pool() != pool || run.scheduled_name() == next) {
-                            if run.pool() == pool {
-                                schedule.expected_pop();
-                            }
+                        if let Some(Queued { item: run, .. }) = state.ready.take() {
                             state = self.run_locked(state, run).0;
                             continue;
                         }
-                        let held = state.ready.rows(|run| (run.pool() == pool).then(|| run.scheduled_name()));
-                        if sleeps && !held.is_empty() && awaits_landings && state.landing == 0 {
+                        let refused = schedule.refused(pool);
+                        if sleeps && !refused.is_empty() && awaits_landings && state.landing == 0 {
                             match state.stalled.as_ref().map(|expired| expired.load(std::sync::atomic::Ordering::Acquire)) {
                                 Some(true) => {
                                     state.stalled = None;
-                                    return Drained::Diverged { expected: next, queued: held.into_iter().map(|(name, _, _)| name).collect() };
+                                    return Drained::Diverged { expected: next, queued: refused };
                                 }
                                 Some(false) => {}
                                 None => state.stalled = Some(Self::arm_stall(queue)),
@@ -466,21 +463,19 @@ mod tests {
         assert_eq!(queue.drain_until(|| false), Drained::Idle);
     }
 
-    /// A process of `pool` that notes its turn and may offer `enables` from inside it.
+    /// A mailbox of one recorded message of pool 1: its turn runs it only when the recording admits it.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    struct Pooled {
+    struct Recorded {
         name: &'static str,
-        pool: u64,
+        schedule: Arc<crate::kernel::schedule::Schedule>,
         ran: Arc<Mutex<Vec<&'static str>>>,
-        enables: Option<(Arc<HereQueue>, Ready)>,
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    impl Runnable for Pooled {
+    impl Runnable for Recorded {
         fn turn(&self) -> TurnEnd {
-            self.ran.lock().unwrap().push(self.name);
-            if let Some((queue, run)) = &self.enables {
-                queue.offer(run.clone());
+            if self.schedule.admits(1, self.name, || {}) {
+                self.ran.lock().unwrap().push(self.name);
             }
             TurnEnd::Empty
         }
@@ -488,54 +483,24 @@ mod tests {
             self.name.to_string()
         }
         fn abandoned(&self) {}
-        fn process(&self) -> String {
-            self.name.to_string()
-        }
-        fn pool(&self) -> u64 {
-            self.pool
-        }
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn following(names: [&str; 2]) -> Arc<HereQueue> {
+    fn following(names: [&str; 2]) -> (Arc<HereQueue>, Arc<crate::kernel::schedule::Schedule>) {
         use crate::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
         let schedule = Schedule::new();
         schedule.allow_recorded("program", &names.map(|name| RecordedEntry::of(name.to_string(), RecordedMessage::Dispatch)));
         let queue = Arc::new(HereQueue::default());
-        queue.follow(1, schedule);
-        queue
+        queue.follow(1, schedule.clone());
+        (queue, schedule)
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     #[test]
-    fn following_a_record_keeps_the_pick_rule_for_other_pools() {
-        let queue = following(["a", "b"]);
+    fn a_replay_whose_front_can_never_run_is_diverged() {
+        let (queue, schedule) = following(["a", "b"]);
         let ran = Arc::new(Mutex::new(Vec::new()));
-        for (name, pool) in [("a", 1), ("guest", 2), ("b", 1)] {
-            queue.offer(Arc::new(Pooled { name, pool, ran: ran.clone(), enables: None }));
-        }
-        assert_eq!(queue.drain_until(|| ran.lock().unwrap().len() == 3), Drained::Ready);
-        assert_eq!(*ran.lock().unwrap(), ["a", "guest", "b"]);
-    }
-
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    #[test]
-    fn a_followed_recording_holds_back_only_its_own_pool() {
-        let queue = following(["a", "b"]);
-        let ran = Arc::new(Mutex::new(Vec::new()));
-        let guest: Ready = Arc::new(Pooled { name: "guest", pool: 2, ran: ran.clone(), enables: None });
-        queue.offer(Arc::new(Pooled { name: "b", pool: 1, ran: ran.clone(), enables: None }));
-        queue.offer(Arc::new(Pooled { name: "a", pool: 1, ran: ran.clone(), enables: Some((queue.clone(), guest)) }));
-        assert_eq!(queue.drain_until(|| ran.lock().unwrap().len() == 3), Drained::Ready);
-        assert_eq!(*ran.lock().unwrap(), ["a", "b", "guest"]);
-    }
-
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    #[test]
-    fn a_diverged_record_is_a_named_error() {
-        let queue = following(["a", "b"]);
-        let ran = Arc::new(Mutex::new(Vec::new()));
-        queue.offer(Arc::new(Pooled { name: "b", pool: 1, ran: ran.clone(), enables: None }));
+        queue.offer(Arc::new(Recorded { name: "b", schedule, ran: ran.clone() }));
         let (told, heard) = std::sync::mpsc::channel();
         let drain = queue.clone();
         std::thread::spawn(move || told.send(drain.drain_until(|| false)));
@@ -557,19 +522,11 @@ mod tests {
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     #[test]
-    fn control_a_same_pool_runnable_not_next_in_the_recording_waits() {
-        let queue = following(["a", "b"]);
+    fn control_a_replay_whose_front_is_offered_runs_it() {
+        let (queue, schedule) = following(["a", "b"]);
         let ran = Arc::new(Mutex::new(Vec::new()));
-        queue.offer(Arc::new(Pooled { name: "b", pool: 1, ran: ran.clone(), enables: None }));
-        let drain = {
-            let (queue, ran) = (queue.clone(), ran.clone());
-            std::thread::spawn(move || queue.drain_until(|| ran.lock().unwrap().len() == 2))
-        };
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(ran.lock().unwrap().is_empty(), "b ran before a");
-        queue.offer(Arc::new(Pooled { name: "a", pool: 1, ran: ran.clone(), enables: None }));
-        assert_eq!(drain.join().unwrap(), Drained::Ready);
-        assert_eq!(*ran.lock().unwrap(), ["a", "b"]);
+        queue.offer(Arc::new(Recorded { name: "a", schedule, ran: ran.clone() }));
+        assert_eq!(queue.drain_until(|| ran.lock().unwrap().len() == 1), Drained::Ready);
     }
 
     #[test]

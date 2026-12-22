@@ -7,6 +7,7 @@ use std::prelude::v1::*;
 use crate::kernel::RuntimeKernel;
 use crate::kernel::call::Down;
 use crate::kernel::handle_slot::HandleSlot;
+use crate::kernel::keyed_parks::KeyLeases;
 use crate::kernel::mount_barrier::{HeldCompletion, LineageTicket};
 pub use crate::resumable::completion_event;
 use crate::effects::executor::SubstrateFailure;
@@ -107,8 +108,7 @@ pub struct Completions {
     sink: HandleSlot<dyn OsCompletionSink>,
     #[cfg(test)]
     test_observer: HandleSlot<dyn Fn(&str, u64, CompletionTestPhase) + Send + Sync>,
-    live: Mutex<HashMap<String, u64>>,
-    next: std::sync::atomic::AtomicU64,
+    leases: KeyLeases,
     /// Claimed completions still being delivered: open until their dispatch (and any call it starts) has run.
     delivering: Mutex<HashMap<String, usize>>,
     /// Stream items being handed to the sink: a `cancel` meanwhile tells the sink once the last is handed.
@@ -147,21 +147,17 @@ impl Completions {
 
     pub(super) fn begin_lease(&self, key: &str) -> Option<u64> {
         self.cancel_dropped_asks();
-        let mut live = self.live.lock();
-        if live.contains_key(key) { return None; }
-        let lease = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        live.insert(key.to_string(), lease);
-        Some(lease)
+        self.leases.begin(key)
     }
 
     #[cfg(test)]
     pub(super) fn begin(&self, key: &str) -> bool { self.begin_lease(key).is_some() }
 
     #[cfg(test)]
-    pub(super) fn is_live(&self, key: &str) -> bool { self.live.lock().contains_key(key) }
+    pub(super) fn is_live(&self, key: &str) -> bool { self.leases.live.lock().contains_key(key) }
 
     pub(crate) fn is_current(&self, key: &str, lease: u64) -> bool {
-        self.live.lock().get(key).is_some_and(|current| *current == lease)
+        self.leases.live.lock().get(key).is_some_and(|current| *current == lease)
     }
 
     /// The source of stream `key` ended: close the key and tell the sink, unless `cancel-call` or a new ask took it first.
@@ -175,7 +171,7 @@ impl Completions {
 
     pub(crate) fn message(&self, key: &str, lease: u64, site: &CallSite, event: Value, taken: Taken) -> bool {
         {
-            let live = self.live.lock();
+            let live = self.leases.live.lock();
             if live.get(key) != Some(&lease) { return false; }
             self.handing.lock().entry(key.to_string()).or_default().count += 1;
         }
@@ -209,7 +205,7 @@ impl Completions {
     /// completions whose delivery has not finished, and stream items still being handed, open until their dispatch has
     /// run even when it closed the stream (G-ORBITAL-CORE-157).
     pub fn live_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.live.lock().keys().cloned().collect();
+        let mut keys: Vec<String> = self.leases.live.lock().keys().cloned().collect();
         keys.extend(self.delivering.lock().keys().cloned());
         keys.extend(self.handing.lock().keys().cloned());
         keys.sort();
@@ -218,7 +214,7 @@ impl Completions {
     }
 
     pub(crate) fn live_count(&self) -> usize {
-        self.live.lock().len()
+        self.leases.live.lock().len()
     }
 
     pub(crate) fn delivering_count(&self) -> usize {
@@ -233,7 +229,7 @@ impl Completions {
     /// Drop the pending completion of `key`: its outcome is never delivered. `false` when none is pending.
     pub fn cancel(&self, key: &str) -> bool {
         let (cancelled, handing) = {
-            let mut live = self.live.lock();
+            let mut live = self.leases.live.lock();
             let cancelled = live.remove(key).is_some();
             let handing = cancelled
                 && match self.handing.lock().get_mut(key) {
@@ -270,7 +266,7 @@ impl Completions {
 
     pub(super) fn cancel_current(&self, key: &str, lease: u64) -> bool {
         {
-            let mut live = self.live.lock();
+            let mut live = self.leases.live.lock();
             if live.get(key) != Some(&lease) { return false; }
             live.remove(key);
         }
@@ -279,7 +275,7 @@ impl Completions {
     }
 
     pub(super) fn clear(&self) {
-        self.live.lock().clear();
+        self.leases.live.lock().clear();
         self.delivering.lock().clear();
         self.handing.lock().clear();
         self.ring();
@@ -289,12 +285,12 @@ impl Completions {
     /// `cancel` finds nothing pending, so the host can reap its child and still deliver the outcome.
     #[cfg(test)]
     pub(super) fn claim(&self, key: &str) -> bool {
-        let lease = self.live.lock().get(key).copied();
+        let lease = self.leases.live.lock().get(key).copied();
         lease.is_some_and(|lease| self.claim_current(key, lease))
     }
 
     pub(super) fn claim_current(&self, key: &str, lease: u64) -> bool {
-        let mut live = self.live.lock();
+        let mut live = self.leases.live.lock();
         if live.get(key) != Some(&lease) {
             tracing::debug!(key, lease, current = ?live.get(key), "completion:outcome-discarded");
             return false;
@@ -931,7 +927,11 @@ struct CallerHandle {
     ended: Arc<Ended>,
 }
 
-impl crate::kernel::owners::CallerScope for CallerHandle {}
+impl crate::kernel::owners::CallerScope for CallerHandle {
+    fn client(&self) -> Option<Arc<str>> {
+        self.requester.client_id.as_deref().map(Arc::from)
+    }
+}
 
 /// A substrate ask as its host answers it: its asker serving `requester`'s tab in `requester`'s route mount (P-058 step 11
 /// W9), so work the host begins for it runs for them.
@@ -1200,14 +1200,13 @@ impl KernelCompletionSink {
     /// Every held run not yet begun, in the order it was held (EXEC-CONC-2), as `program/live` carries it. A run is
     /// offered on every call until [`Self::take_held`] takes it.
     pub fn offered_runs(&self) -> Vec<Value> {
-        let record = |fields: Vec<(&str, Value)>| Value::object(orbital_core_base::value::ValueMap::from_iter(fields.into_iter().map(|(name, value)| (name.into(), value))));
         let mut counted = Vec::new();
         let runs = {
             let mut parked = self.parked.lock();
             let Some(held) = parked.as_mut() else { return Vec::new() };
             held.iter_mut()
                 .map(|HeldRun { run, what }| match what {
-                    HeldWork::Tick { trait_name, tick } => record(vec![
+                    HeldWork::Tick { trait_name, tick } => Value::record([
                         ("run", Value::from(run.clone())),
                         ("kind", Value::from("tick")),
                         ("trait", Value::from(trait_name.clone())),
@@ -1216,7 +1215,7 @@ impl KernelCompletionSink {
                     HeldWork::Completion { parked, offered } => {
                         *offered = true;
                         counted.extend(parked.held.take());
-                        record(vec![
+                        Value::record([
                             ("run", Value::from(run.clone())),
                             ("trait", Value::from(parked.site.trait_name.clone())),
                             ("event", Value::from(parked.event.clone())),
@@ -1926,7 +1925,13 @@ impl KernelCompletionSink {
         }
         let Some(runner) = self.me.get().and_then(std::sync::Weak::upgrade) else { return };
         let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = runner;
-        let route = turn.begin_route(site, event, payload, failed);
+        let route = match turn.begin_route(site, event.clone(), payload.clone(), failed) {
+            Ok(route) => route,
+            Err(refused) => {
+                (self.done)(site, &event, &payload, requester.client_id.as_deref(), Err(refused));
+                return;
+            }
+        };
         let end = crate::kernel::process_drive::RouteReply {
             site: site.clone(),
             key: key.to_string(),

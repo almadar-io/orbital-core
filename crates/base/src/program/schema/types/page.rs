@@ -204,8 +204,13 @@ impl PageDefinition {
 
     /// Whether an endpoint protocol serves this page from a side other than the client.
     pub fn serves_on_server(&self) -> bool {
+        Self::protocol_serves_on_server(self.protocol_name())
+    }
+
+    /// [`Self::serves_on_server`] for a page known only by its protocol name.
+    pub fn protocol_serves_on_server(protocol: &str) -> bool {
         use crate::protocols::{protocol_after_preflight, ProtocolSide};
-        protocol_after_preflight(self.protocol_name()).is_some_and(|spec| spec.side != ProtocolSide::Client)
+        protocol_after_preflight(protocol).is_some_and(|spec| spec.side != ProtocolSide::Client)
     }
 
     /// The names of the traits this page lists.

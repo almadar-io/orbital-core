@@ -361,10 +361,12 @@ pub(crate) fn scope_rows(
 ) -> Result<Vec<Value>, String> {
     let policies = EntityAccessPolicies { read: policy, read_server: rule.server, ..EntityAccessPolicies::default() };
     let scope = read_gate(Some(&policies), entity_type, ReadSite { program_step: rule.program_step, client_step: rule.client_step });
-    if let ReadScope::Refused(message) = &scope {
-        return Err(message.clone());
-    }
-    apply_read_access(&mut rows, scope.policy(), filter, ctx, entity_type);
+    let policy = match scope {
+        ReadScope::Refused(message) => return Err(message),
+        ReadScope::Scoped(policy) => Some(policy),
+        ReadScope::Unscoped => None,
+    };
+    apply_read_access(&mut rows, policy.as_ref(), filter, ctx, entity_type).map_err(|fault| fault.to_string())?;
     Ok(rows)
 }
 

@@ -527,9 +527,21 @@ impl ProcessRecords {
         self.write_existing(process, |record| record.live.as_mut().map(|frames| frames.admit(item))).flatten().is_some()
     }
 
-    /// The next live frame after `cursor` for `client` in the record of `process`.
-    pub(super) fn next_live(&self, process: KeyRef<'_>, client: &str, cursor: u64) -> Option<(u64, String, crate::effects::LiveBroadcastItem)> {
-        self.write_existing(process, |record| record.live.as_mut().and_then(|frames| frames.next_after(client, cursor))).flatten()
+    /// Keeps `error` for the next read of the live window of the record of `process`; whether it had one.
+    pub(super) fn fail_live(&self, process: KeyRef<'_>, error: super::KernelError) -> bool {
+        self.write_existing(process, |record| record.live.as_mut().map(|frames| frames.fail(error))).flatten().is_some()
+    }
+
+    /// The next live frame after `cursor` for `client` in the record of `process`, or the failure its window keeps.
+    pub(super) fn next_live(&self, process: KeyRef<'_>, client: &str, cursor: u64) -> Result<Option<(u64, String, crate::effects::LiveBroadcastItem)>, super::KernelError> {
+        let read = self.write_existing(process, |record| {
+            let Some(frames) = record.live.as_mut() else { return Ok(None) };
+            match frames.take_failure() {
+                Some(error) => Err(error),
+                None => Ok(frames.next_after(client, cursor)),
+            }
+        });
+        read.unwrap_or(Ok(None))
     }
 
     pub(super) fn theme(&self, session: &SessionKey) -> Option<Arc<str>> {
@@ -1009,6 +1021,11 @@ impl ProcessRecords {
             });
         }
         taken
+    }
+
+    /// Whether any process may hold an armed deadline row.
+    pub(super) fn any_armed(&self) -> bool {
+        !self.armed_index().is_empty()
     }
 
     /// The deadline ticks some process has a row due for by `now`.

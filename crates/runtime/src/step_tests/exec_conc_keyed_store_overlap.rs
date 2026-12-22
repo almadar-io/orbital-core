@@ -21,6 +21,11 @@ fn program(keyed: bool) -> OrbitalSchema {
     program_reading(keyed, false)
 }
 
+/// The store driver's keyed host ask: the request form of `program/dispatch`, which the host answers.
+fn hold_ask(route: &serde_json::Value) -> serde_json::Value {
+    json!(["program/dispatch", "Rows.RowsDriver.HOLD", {}, { "orbital": "Rows", "targetTrait": "RowsDriver", "event": "HOLD" }, { "key": "@payload.key", "emit": route }])
+}
+
 /// Each keyed row reads the ticket named by its key, so no two rows' reads are identical (EXEC-STORE-7).
 /// `twice`: each row reads again once its first read is answered.
 fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
@@ -60,7 +65,7 @@ fn program_reading(keyed: bool, twice: bool) -> OrbitalSchema {
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "HOLD", "name": "HOLD", "input": true }],
                   "transitions": [
                       { "from": "ready", "to": "ready", "event": "ROW_READ",
-                        "effects": [["program/dispatch", "Rows.RowsDriver.HOLD", {}, { "key": "@payload.key", "emit": route }]] },
+                        "effects": [hold_ask(&route)] },
                       { "from": "ready", "to": "ready", "event": "DRV_GOT",
                         "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "used": false } }]] },
                       { "from": "ready", "to": "ready", "event": "DRV_FAILED",
@@ -383,7 +388,7 @@ fn mount_program_reading(other: &str) -> OrbitalSchema {
                   "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "HOLD", "name": "HOLD", "input": true }],
                   "transitions": [
                       { "from": "ready", "to": "ready", "event": "ROW_READ",
-                        "effects": [["program/dispatch", "Rows.RowsDriver.HOLD", {}, { "key": "@payload.key", "emit": route }]] },
+                        "effects": [hold_ask(&route)] },
                       { "from": "ready", "to": "ready", "event": "DRV_GOT",
                         "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "t1", "used": false } }]] },
                       { "from": "ready", "to": "ready", "event": "DRV_FAILED",
@@ -524,7 +529,7 @@ fn ensuring(base: OrbitalSchema) -> OrbitalSchema {
     machine["events"].as_array_mut().unwrap().extend([json!({ "key": "ROWS_ENSURE_INDEXES", "name": "ROWS_ENSURE_INDEXES" }), json!({ "key": "ENSURED", "name": "ENSURED" })]);
     machine["transitions"].as_array_mut().unwrap().extend([
         json!({ "from": "ready", "to": "ready", "event": "ROWS_ENSURE_INDEXES",
-            "effects": [["program/dispatch", "Rows.RowsDriver.HOLD", {}, { "key": "@payload.key", "emit": { "success": "ENSURED", "failure": "ENSURED" } }]] }),
+            "effects": [hold_ask(&json!({ "success": "ENSURED", "failure": "ENSURED" }))] }),
         json!({ "from": "ready", "to": "ready", "event": "ENSURED", "effects": [["emit", "ROWS_INDEXES_ENSURED", { "key": "@payload.key" }]] }),
     ]);
     from_json_value(&schema).unwrap()

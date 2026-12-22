@@ -490,12 +490,12 @@ impl crate::kernel::Turn<'_> {
         let eid = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
         candidates
             .iter()
-            .filter(|t| self.kernel().trait_handles(t, &self.current_state_name(t, Some(eid)), event_name))
+            .filter(|t| self.current_state_of(t, Some(eid)).is_some_and(|state| self.kernel().trait_handles(t, &state, event_name)))
             .cloned()
             .collect()
     }
 
-    /// The held state of each of `traits` (its initial one while untouched).
+    /// The held state of each of `traits` (its initial one while untouched); an unknown trait has no entry.
     pub fn held_states(
         &self,
         traits: &[String],
@@ -504,7 +504,7 @@ impl crate::kernel::Turn<'_> {
         let eid = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
         traits
             .iter()
-            .map(|t| (t.clone(), self.current_state_name(t, Some(eid))))
+            .filter_map(|t| Some((t.clone(), self.current_state_of(t, Some(eid))?)))
             .collect()
     }
 
@@ -1393,18 +1393,9 @@ impl crate::kernel::Turn<'_> {
         let (payload, awaiting) = take_awaiting_sidecar(payload)?;
         // EXEC-ENDPOINT-3a: a host leaves a browser-run trait's mount to the browser, as it leaves its deliveries, except a
         // seed the browser posted because its step owes this host (EXEC-DIST-2).
-        let left = self.kernel().mount_seeds_left_to_browser(owed);
         let mut first = true;
         let mut plans = Vec::new();
-        for seed in seeds {
-            if !self.kernel()
-                .program()
-                .trait_definitions
-                .contains_key(&seed.r#trait)
-                || left.contains(&seed.r#trait)
-            {
-                continue;
-            }
+        for seed in &self.kernel().answered_mount_seeds(seeds, owed) {
             // Only the first seed carries the client's mount, synced against all seeds.
             let seed_payload = match (&awaiting, first) {
                 (Some(list), true) => with_awaiting_sidecar(payload.clone(), list),
@@ -1513,10 +1504,9 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         // An unregistered trait's seed steps nothing (EXEC-SEED-4), so it has no step to replay.
-        let Some(orbital) = self.kernel().orbital_of_trait(&trait_name) else {
+        let (Some(orbital), Some(from)) = (self.kernel().orbital_of_trait(&trait_name), self.current_state_of(&trait_name, Some(&begun.eid))) else {
             return;
         };
-        let from = self.current_state_name(&trait_name, Some(&begun.eid));
         let request = crate::program_machine::PlayRequest {
             orbital,
             trait_name,
@@ -2177,6 +2167,22 @@ mod awaiting_sidecar_tests {
 
     fn refused<T: std::fmt::Debug>(result: Result<T, KernelError>) {
         assert!(matches!(&result, Err(KernelError::PayloadInvalid(message)) if message.contains("_awaitingInit")), "{result:?}");
+    }
+
+    #[test]
+    fn an_unknown_trait_has_no_held_state_and_handles_nothing() {
+        let kernel = held();
+        let names = ["Nope".to_string()];
+        assert!(kernel.program_turn().held_states(&names, None).is_empty());
+        assert!(kernel.program_turn().discover_handlers(&names, None, "INIT").is_empty());
+    }
+
+    #[test]
+    fn control_a_registered_trait_has_a_held_state_and_handles_its_event() {
+        let kernel = held();
+        let names = ["Body".to_string()];
+        assert_eq!(kernel.program_turn().held_states(&names, None).get("Body").map(String::as_str), Some("idle"));
+        assert_eq!(kernel.program_turn().discover_handlers(&names, None, "INIT"), names);
     }
 
     #[test]

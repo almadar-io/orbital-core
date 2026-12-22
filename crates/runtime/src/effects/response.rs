@@ -1011,6 +1011,7 @@ impl EventResponse {
         let mut cascade_truncated: Vec<String> = Vec::new();
 
         let mut rejections: Vec<TransitionRejection> = Vec::new();
+        let mut unfired_seed: Option<TransitionRejection> = None;
         let mut seed_seen = false;
         for (trait_name, result) in outcomes {
             let trait_name: &str = trait_name;
@@ -1058,6 +1059,19 @@ impl EventResponse {
                     merged
                         .guard_failed
                         .get_or_insert_with(|| format!("{seed_trait}.{event_name}"));
+                    if result.fired_arm.is_none() && result.failure.is_none() {
+                        unfired_seed = Some(TransitionRejection {
+                            code: if result.guards.is_empty() { TransitionRejectionCode::NoMatchingTransition } else { TransitionRejectionCode::GuardRejected },
+                            trait_name: Some(seed_trait.to_string()),
+                            from: Some(result.previous_state.clone()),
+                            event: Some(event_name.to_string()),
+                            states_declaring_event: None,
+                            transition: None,
+                            guard: None,
+                            error: None,
+                            slot: None,
+                        });
+                    }
                 }
             }
 
@@ -1154,6 +1168,12 @@ impl EventResponse {
             Some(effect_results)
         };
         merged.emitted_events = emitted_events;
+        // A seed trait with no arm for an event its listeners ran published it: that step is not a rejected one.
+        if let Some(rejection) = unfired_seed {
+            if rejection.code == TransitionRejectionCode::GuardRejected || !merged.transitioned {
+                rejections.push(rejection);
+            }
+        }
         merged.rejections = (!rejections.is_empty()).then_some(rejections);
         merged.cascade_truncated = (!cascade_truncated.is_empty()).then_some(cascade_truncated);
         merged

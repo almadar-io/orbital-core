@@ -334,7 +334,7 @@ impl crate::kernel::Turn<'_> {
             at = match next {
                 OwnNext::Run(run, tail) => OwnAt::Running(run, tail),
                 OwnNext::Wait(work, resume) => {
-                    let ask = IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None };
+                    let ask = IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None, reply: None };
                     c.pending = number_requests(&mut c.next_id, vec![ask]);
                     c.own = Some(Box::new(OwnLeg { answer_to, at: OwnAt::Waiting(resume, None) }));
                     return Ok(OwnDriven::Park(c.pending.clone()));
@@ -537,7 +537,7 @@ impl crate::kernel::Turn<'_> {
                             tracing::debug!(ask = %ask.key, replied, "store-call: driver run done");
                             if replied {
                                 self.kernel().store_calls.land(call.key(), &outcomes);
-                                Ok(outcomes)
+                                Ok(Arc::new(outcomes))
                             } else {
                                 self.kernel().store_calls.park(&call);
                                 match call.reply() {
@@ -607,7 +607,7 @@ impl crate::kernel::Turn<'_> {
                     let mut legs = std::collections::VecDeque::with_capacity(end.store_asks.len());
                     for ask in end.store_asks {
                         if let Some(held) = c.run.contained.as_ref().and_then(|step| step.held.as_ref()) {
-                            let traits = self.hold_driver_traits(&ask.driver);
+                            let traits = self.hold_driver_traits(&ask.driver).map_err(DispatchError::Kernel)?;
                             held.lock().extend(traits);
                         }
                         let call = self.kernel().store_calls.call_for(&ask);
@@ -1074,7 +1074,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The answer to `ask` from its driver's landed `reply`: the keyed reply, or the failure of a driver that ended first.
-    pub(crate) fn store_answered(&self, ask: &StoreAsk, reply: Result<DispatchOutcomes, impl std::fmt::Display>) -> IoAnswer {
+    pub(crate) fn store_answered(&self, ask: &StoreAsk, reply: Result<Arc<DispatchOutcomes>, impl std::fmt::Display>) -> IoAnswer {
         match reply {
             Ok(outcomes) => self.store_reply(ask, &outcomes),
             Err(ended) => self.store_ended(ask, ended.to_string()),

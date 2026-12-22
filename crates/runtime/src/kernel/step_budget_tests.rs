@@ -59,7 +59,7 @@ fn row(result: &ProcessEventResult) -> ValueMap {
 }
 
 fn state(kernel: &RuntimeKernel) -> String {
-    kernel.program_turn().current_state_name("Counter", Some(crate::process_result::RUNTIME_SINGLETON))
+    kernel.program_turn().current_state_of("Counter", Some(crate::process_result::RUNTIME_SINGLETON)).expect("Counter is registered")
 }
 
 fn peak(kernel: &RuntimeKernel) -> f64 {

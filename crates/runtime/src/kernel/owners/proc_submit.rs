@@ -21,12 +21,8 @@ impl ProcFailure {
 
     /// The failure as the answer of the command that met it.
     pub(crate) fn value(&self) -> Value {
-        record([("kind", Value::string(self.kind)), ("message", Value::string(self.message.as_str()))])
+        Value::record([("kind", Value::string(self.kind)), ("message", Value::string(self.message.as_str()))])
     }
-}
-
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
 }
 
 /// Whether anything but the submit holds keeps `proc` (the turn in hand is the caller's to judge).
@@ -306,7 +302,7 @@ impl RuntimeKernel {
                     return Err(ProcFailure::new("exists", format!("process {} already exists", id.spelled())));
                 }
                 pool.procs.with_or_new(&id, |proc| proc.created = true);
-                Ok(record([("id", Value::string(id.spelled().as_str()))]))
+                Ok(Value::record([("id", Value::string(id.spelled().as_str()))]))
             }
             ProcCommand::Post { id, trait_name, event, payload } => {
                 self.proc_missing(id)?;
@@ -350,7 +346,7 @@ impl RuntimeKernel {
                 self.proc_missing(id)?;
                 Ok(match pool.take_event(id, except) {
                     None => Value::Null,
-                    Some((event, payload)) => record([("event", Value::string(event.as_str())), ("payload", payload)]),
+                    Some((event, payload)) => Value::record([("event", Value::string(event.as_str())), ("payload", payload)]),
                 })
             }
             ProcCommand::Hold { id } => {

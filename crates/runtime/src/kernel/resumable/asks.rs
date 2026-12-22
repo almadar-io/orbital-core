@@ -337,6 +337,8 @@ pub enum IoRequest {
         work: GuestWorkOnce,
         key: Option<String>,
         site: Option<CallSite>,
+        /// `program/dispatch { reply }` on a kernel-run dispatch; in-process only, no wire form.
+        reply: Option<GuestReply>,
     },
     /// The page facts a `browser/page-facts` asks for, in read order.
     PageFacts {
@@ -1235,7 +1237,7 @@ mod call_completion_tests {
                 site: None,
                 reply: None,
             },
-            IoRequest::GuestWork { op: "o", work: GuestWorkOnce::default(), key: None, site: None },
+            IoRequest::GuestWork { op: "o", work: GuestWorkOnce::default(), key: None, site: None, reply: None },
             IoRequest::PageFacts { fields: Vec::new() },
             IoRequest::Prompt { text: text(), schema: text(), key: None },
             IoRequest::Embed { texts: Vec::new(), key: None },

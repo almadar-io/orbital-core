@@ -148,7 +148,7 @@ impl PortDriver {
             next = next.keeping(Arc::clone(keeper));
         }
         if let Some(credential) = self.port.kernel().embedded().kernel().host_credential() {
-            next.post(ClientIn::Credential { credential });
+            next.post(ClientIn::Credential { credential, subject: self.port.settled_subject() });
         }
         Ok(next)
     }

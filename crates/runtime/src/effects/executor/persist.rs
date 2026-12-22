@@ -662,13 +662,16 @@ impl EffectExecutor {
         ctx: &BindingContext,
         code: &mut Option<ServerEffectCode>,
     ) -> Result<Value, String> {
-        let scope = read_gate(policies, entity_type, ReadSite::of(ctx));
-        if let ReadScope::Refused(message) = &scope {
-            *code = Some(ServerEffectCode::Denied);
-            return Err(message.clone());
-        }
+        let policy = match read_gate(policies, entity_type, ReadSite::of(ctx)) {
+            ReadScope::Refused(message) => {
+                *code = Some(ServerEffectCode::Denied);
+                return Err(message);
+            }
+            ReadScope::Scoped(policy) => Some(policy),
+            ReadScope::Unscoped => None,
+        };
         let mut rows = vec![persistence.read(entity_type, entity_id)?];
-        crate::entity_access::apply_read_access(&mut rows, scope.policy(), None, ctx, entity_type);
+        crate::entity_access::apply_read_access(&mut rows, policy.as_ref(), None, ctx, entity_type).map_err(|fault| fault.to_string())?;
         rows.pop().ok_or_else(|| {
             *code = Some(ServerEffectCode::Denied);
             format!("@Read denied: the declared `@read` of `{entity_type}` hides this row")
@@ -712,7 +715,18 @@ impl EffectExecutor {
             let table = self.access_table();
             let policies = table.get(entity_type);
             let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
-            let bound = persistence.bind_held(&directives, ctx);
+            let bound = if operation == PersistOperation::Read {
+                match persistence.bind_held_read(&directives, ctx) {
+                    Ok(bound) => bound,
+                    Err(fault) => {
+                        let message = fault.to_string();
+                        self.log_store_failure("Persist", entity_type, &message);
+                        return Self::failed_write(effect, &message, None);
+                    }
+                }
+            } else {
+                persistence.bind_held(&directives, ctx)
+            };
             let ctx = &*bound;
             let planned = if operation == PersistOperation::Read {
                 Planned { data: resolved_data.clone(), derived_row: None }

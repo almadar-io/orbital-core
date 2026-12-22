@@ -4,7 +4,7 @@
 
 use crate::effects::frame_delta::{FrameDelta, FrameEpoch, FrameOp};
 use orbital_core_base::value::ValueMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 /// The most deltas a client holds ahead of a gap; past it the oldest goes, and the resync fills it.
 pub const HELD_DELTAS: usize = 32;
@@ -17,7 +17,7 @@ pub struct Confirmed {
     /// The epoch `version` counts in; `None` until a host named one.
     pub epoch: Option<FrameEpoch>,
     pub known: BTreeSet<String>,
-    pub held: Vec<FrameDelta>,
+    pub held: VecDeque<FrameDelta>,
     /// The version a resync was handed out from (EXEC-DIST-7); a newly held delta clears it, so a failed resync is asked again.
     pub asked: Option<u64>,
 }
@@ -133,9 +133,9 @@ impl Folded {
 
     fn hold(&mut self, delta: &FrameDelta) {
         if self.confirmed.held.len() >= HELD_DELTAS {
-            self.confirmed.held.remove(0);
+            self.confirmed.held.pop_front();
         }
-        self.confirmed.held.push(delta.clone());
+        self.confirmed.held.push_back(delta.clone());
         self.confirmed.asked = None;
     }
 
@@ -152,7 +152,7 @@ impl Folded {
             .held
             .iter()
             .position(|held| held.from <= version && held.epoch.as_deref().copied().is_none_or(|theirs| Some(theirs) == epoch))?;
-        Some(self.confirmed.held.remove(at))
+        self.confirmed.held.remove(at)
     }
 
     fn apply(&mut self, delta: &FrameDelta, owners: &Owners<'_>) {

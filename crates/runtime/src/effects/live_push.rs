@@ -338,12 +338,12 @@ impl LiveBroadcastItem {
 
     /// Whether the connection `client_id` receives this item: an `Origin` item only the connection that made the
     /// request; a `Peers` item every other connection whose viewer `readable` admits (the JS twin: `liveRecipients`).
-    pub fn delivered_to(&self, client_id: Option<&str>, readable: impl FnOnce(&Self) -> bool) -> bool {
+    pub fn delivered_to<E>(&self, client_id: Option<&str>, readable: impl FnOnce(&Self) -> Result<bool, E>) -> Result<bool, E> {
         match self.target {
-            LiveTarget::Origin => client_id.is_some() && self.origin_client_id.as_deref() == client_id,
+            LiveTarget::Origin => Ok(client_id.is_some() && self.origin_client_id.as_deref() == client_id),
             LiveTarget::Peers => {
                 if client_id.is_some() && self.origin_client_id.as_deref() == client_id {
-                    return false;
+                    return Ok(false);
                 }
                 readable(self)
             }
@@ -393,40 +393,40 @@ mod tests {
     #[test]
     fn a_program_wide_emit_made_in_a_completion_reaches_the_client_that_asked_and_its_peers() {
         let items = LiveBroadcastItem::program_wide_completion(vec![emitted("ANSWERED")], Some("a"));
-        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.delivered_to(Some("a"), |_| true)), "the asker hears the answer");
-        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.delivered_to(Some("b"), |_| true)), "a peer hears it too");
-        assert_eq!(items.iter().filter(|i| i.delivered_to(Some("a"), |_| true)).count(), 1, "the asker hears it once");
+        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)), "the asker hears the answer");
+        assert!(items.iter().any(|i| i.event == "ANSWERED" && i.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(true)), "a peer hears it too");
+        assert_eq!(items.iter().filter(|i| i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)).count(), 1, "the asker hears it once");
     }
 
     #[test]
     fn control_a_program_wide_emit_made_in_a_request_reaches_only_the_peers() {
         let items = LiveBroadcastItem::program_wide(vec![emitted("ANSWERED")], Some("a"));
-        assert!(!items.iter().any(|i| i.delivered_to(Some("a"), |_| true)), "the request's own answer carries it");
-        assert!(items.iter().any(|i| i.delivered_to(Some("b"), |_| true)));
+        assert!(!items.iter().any(|i| i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)), "the request's own answer carries it");
+        assert!(items.iter().any(|i| i.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(true)));
     }
 
     #[test]
     fn edge_a_program_wide_completion_no_client_asked_for_reaches_every_connection_once() {
         let items = LiveBroadcastItem::program_wide_completion(vec![emitted("TICKED")], None);
-        assert_eq!(items.iter().filter(|i| i.delivered_to(Some("a"), |_| true)).count(), 1);
+        assert_eq!(items.iter().filter(|i| i.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(true)).count(), 1);
     }
 
     #[test]
     fn an_origin_item_reaches_only_the_requesting_connection() {
         let live = item(LiveTarget::Origin, Some("a"));
-        assert!(live.delivered_to(Some("a"), |_| panic!("an origin item is not read-filtered")));
-        assert!(!live.delivered_to(Some("b"), |_| true));
-        assert!(!live.delivered_to(None, |_| true), "control: a connection with no client id is nobody's origin");
-        assert!(!item(LiveTarget::Origin, None).delivered_to(None, |_| true));
+        assert!(live.delivered_to(Some("a"), |_| -> Result<bool, ()> { panic!("an origin item is not read-filtered") }) == Ok(true));
+        assert!(live.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(false));
+        assert!(live.delivered_to(None, |_| Ok::<_, ()>(true)) == Ok(false), "control: a connection with no client id is nobody's origin");
+        assert!(item(LiveTarget::Origin, None).delivered_to(None, |_| Ok::<_, ()>(true)) == Ok(false));
     }
 
     #[test]
     fn a_peers_item_skips_its_own_connection_and_obeys_the_viewers_read_policy() {
         let shared = item(LiveTarget::Peers, Some("a"));
-        assert!(!shared.delivered_to(Some("a"), |_| true));
-        assert!(shared.delivered_to(Some("b"), |_| true));
-        assert!(shared.delivered_to(None, |_| true));
-        assert!(!shared.delivered_to(Some("b"), |_| false), "control: a viewer who may not read the row is skipped");
+        assert!(shared.delivered_to(Some("a"), |_| Ok::<_, ()>(true)) == Ok(false));
+        assert!(shared.delivered_to(Some("b"), |_| Ok::<_, ()>(true)) == Ok(true));
+        assert!(shared.delivered_to(None, |_| Ok::<_, ()>(true)) == Ok(true));
+        assert!(shared.delivered_to(Some("b"), |_| Ok::<_, ()>(false)) == Ok(false), "control: a viewer who may not read the row is skipped");
     }
 
     #[test]
@@ -435,8 +435,8 @@ mod tests {
         response.emitted_events = vec![EmittedEvent { external: None, event: "FILE_READ".to_string(), payload: None, source: Some(BusEventSource::from_trait("Reader")) }];
         let payload = Value::object(orbital_core_base::value::ValueMap::from_iter([("key".into(), Value::String(("r1".to_string()).into()))]));
         let item = LiveBroadcastItem::dispatched("Files".to_string(), "Reader", "READ_DONE", &payload, "singleton", response.clone(), "tab-1");
-        assert!(item.delivered_to(Some("tab-1"), |_| false));
-        assert!(!item.delivered_to(Some("tab-2"), |_| true), "control: another tab does not get it");
+        assert!(item.delivered_to(Some("tab-1"), |_| Ok::<_, ()>(false)) == Ok(true));
+        assert!(item.delivered_to(Some("tab-2"), |_| Ok::<_, ()>(true)) == Ok(false), "control: another tab does not get it");
         let wire = serde_json::to_value(&item).unwrap();
         assert_eq!(wire["dispatch"]["orbitalName"], "Files");
         assert_eq!(wire["dispatch"]["request"], serde_json::json!({ "event": "READ_DONE", "payload": { "key": "r1" }, "targetTrait": "Reader", "entityId": "singleton" }));

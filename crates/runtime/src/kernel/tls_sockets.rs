@@ -403,12 +403,6 @@ fn sock_id(value: Option<&Value>) -> Option<i64> {
     value.and_then(Value::as_int)
 }
 
-fn record(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    Value::object(ValueMap::from_iter(
-        entries.into_iter().map(|(k, v)| (k.into(), v)),
-    ))
-}
-
 fn parse_spec(op: OsOp, value: &Value, grants: &OsGrants) -> Result<TlsSpec, OsError> {
     let Value::Object(map) = value else {
         return Err(fail(
@@ -953,11 +947,11 @@ impl RuntimeKernel {
             return Next::Done(os_answer(Err(fail(op, OsErrorKind::Tls, "the handshake ended with no session"))));
         };
         self.tls.open(Conn::new(id, client, inbox, eof_seen));
-        let mut answer = vec![("sock", sock)];
+        let mut answer = ValueMap::from_iter([("sock".into(), sock)]);
         if let Some(name) = negotiated {
-            answer.push(("alpn", Value::string(name)));
+            answer.insert("alpn".into(), Value::string(name));
         }
-        Next::Done(os_answer(Ok(record(answer))))
+        Next::Done(os_answer(Ok(Value::object(answer))))
     }
 
     /// The send's credential segments are filled in here, each credential asked of the host by name as one of the
@@ -1208,7 +1202,7 @@ mod tests {
         let args = [
             Value::string("localhost".to_string()),
             Value::Number(443.0),
-            record([("serverName", Value::string("localhost".to_string()))]),
+            Value::record([("serverName", Value::string("localhost".to_string()))]),
         ];
         let run = server.kernel().handshake_of(OsOp::TcpConnect, &args, Some("Main")).expect("well formed");
         assert_eq!(run.connect, Some(args[..2].to_vec()));
@@ -1389,7 +1383,7 @@ mod tests {
             match op {
                 OsOp::TcpConnect => {
                     self.closed.lock().remove(&5);
-                    Ok(record([("sock", Value::Number(5.0))]))
+                    Ok(Value::record([("sock", Value::Number(5.0))]))
                 }
                 OsOp::Send | OsOp::Recv if sock_id(args.first()).is_some_and(|sock| self.closed.lock().contains(&sock)) => {
                     Err(fail(op, OsErrorKind::Closed, "not an open socket"))
@@ -1400,11 +1394,11 @@ mod tests {
                         self.server.receive(&bytes);
                     }
                     self.sent.push(bytes.clone());
-                    Ok(record([("bytes", Value::Number(bytes.len() as f64))]))
+                    Ok(Value::record([("bytes", Value::Number(bytes.len() as f64))]))
                 }
                 OsOp::Recv => {
                     let bytes = if self.plain { b"pong".to_vec() } else { self.server.take(16384) };
-                    Ok(record([
+                    Ok(Value::record([
                         ("data", Value::bytes(bytes.clone())),
                         ("eof", Value::Bool(bytes.is_empty())),
                     ]))
@@ -1413,7 +1407,7 @@ mod tests {
                     if let Some(sock) = sock_id(args.first()) {
                         self.closed.lock().insert(sock);
                     }
-                    Ok(record([]))
+                    Ok(Value::record([]))
                 }
                 other => panic!("unexpected {other:?}"),
             }
@@ -1913,7 +1907,7 @@ mod tests {
         let bytes = bytes.to_vec();
         let (head, tail) = bytes.split_at(bytes.len() - 3);
         let piece = |part: &[u8]| {
-            Ok(record([
+            Ok(Value::record([
                 ("data", Value::bytes(part.to_vec())),
                 ("eof", Value::Bool(false)),
             ]))
@@ -1955,7 +1949,7 @@ mod tests {
     }
 
     fn piece(part: &[u8]) -> Result<Value, OsError> {
-        Ok(record([
+        Ok(Value::record([
             ("data", Value::bytes(part.to_vec())),
             ("eof", Value::Bool(false)),
         ]))
@@ -2638,7 +2632,7 @@ mod tests {
     fn exec_conc_7_ending_a_program_closes_the_listener_socket_it_opened() {
         let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
         let wire = Wire::new(7);
-        let answer = Ok(record([("sock", Value::Number(6.0)), ("port", Value::Number(80.0))]));
+        let answer = Ok(Value::record([("sock", Value::Number(6.0)), ("port", Value::Number(80.0))]));
         guest.kernel().program_turn().note_socket_ownership(OsOp::TcpListen, &[], Some("listen-key"), &answer);
         assert_eq!(guest.kernel().tls.opened_count(), 1, "the listener's socket is the program's");
         let host = hosted(&guest, &wire);
@@ -2664,11 +2658,11 @@ mod tests {
     fn exec_conc_7_ending_a_program_closes_a_socket_its_listener_accepted() {
         let guest = EmbeddedServer::new(schema_chain(vec![], grants(), vec![])).expect("guest");
         let wire = Wire::new(7);
-        let listening = Ok(record([("sock", Value::Number(6.0))]));
+        let listening = Ok(Value::record([("sock", Value::Number(6.0))]));
         guest.kernel().program_turn().note_socket_ownership(OsOp::TcpListen, &[], Some("listen-key"), &listening);
-        let accepted = Ok(record([("sock", Value::Number(9.0)), ("peer", Value::string("1.2.3.4:5".to_string()))]));
+        let accepted = Ok(Value::record([("sock", Value::Number(9.0)), ("peer", Value::string("1.2.3.4:5".to_string()))]));
         guest.kernel().tls.note_stream_message("listen-key", &accepted);
-        guest.kernel().tls.note_stream_message("other-key", &Ok(record([("sock", Value::Number(11.0))])));
+        guest.kernel().tls.note_stream_message("other-key", &Ok(Value::record([("sock", Value::Number(11.0))])));
         assert_eq!(guest.kernel().tls.opened_count(), 2, "the listener and its accepted connection; a stranger's message is nobody's");
         let host = hosted(&guest, &wire);
         guest.kernel().tls.end_program(guest.kernel().tls.host_handle());

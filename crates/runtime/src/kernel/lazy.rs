@@ -205,7 +205,7 @@ impl RuntimeKernel {
         {
             return Ok(());
         }
-        let serves_endpoint = page.protocol.as_deref().is_some_and(super::program_snapshot::protocol_serves_on_server);
+        let serves_endpoint = page.protocol.as_deref().is_some_and(orbital_core_base::schema::types::PageDefinition::protocol_serves_on_server);
         // A host that reads each lazy file when its page opens (a client port) has none to boot: the server runs it.
         let host_reads = self.lazy.source.get().is_some_and(|source| !source.reads_in_place());
         if !host_reads && (serves_endpoint || page.traits.iter().any(|t| t.background_ticks)) {
@@ -389,6 +389,7 @@ impl RuntimeKernel {
         let observer = self.lazy.observer.get();
         for lazy in loaded {
             self.refuse_held_frames_that_misfit(&lazy.traits);
+            self.show_waiting_states(&lazy.traits);
             self.store_calls.end_driven_by(&lazy.orbitals);
             if let (Some(observer), Some(schema)) = (&observer, self.registered_schema(&lazy.schema)) {
                 observer(self, &schema);

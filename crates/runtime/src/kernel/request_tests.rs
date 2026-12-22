@@ -139,3 +139,70 @@ fn control_a_request_whose_awaiting_sidecar_lists_trait_names_opens() {
     assert!(matches!(kernel.program_turn().open_request("Desk", &mount_awaiting(serde_json::json!(["Notes"])), caller()), Ok(Opened::Run(_))));
     assert!(kernel.trait_mounted("Notes"));
 }
+
+fn row(value: serde_json::Value) -> Arc<Value> {
+    Arc::new(from_json_value(&value).unwrap())
+}
+
+fn tick_leg(kernel: &RuntimeKernel, listed: serde_json::Value) -> Result<super::request::LegRecord, super::request::RequestFailure> {
+    let listed = Ok(vec![row(listed)]);
+    kernel.leg_record(super::request::LegSource::Tick { trait_name: "Notes", tick: "pulse", listed })
+}
+
+#[test]
+fn a_tick_leg_over_a_listed_row_with_no_id_is_refused() {
+    for listed in [serde_json::json!({ "title": "a" }), serde_json::json!({ "id": "" }), serde_json::json!({ "id": 7 })] {
+        let failure = tick_leg(&desk(), listed).expect_err("a row with no id is no row of the tick");
+        assert!(failure.message.contains("no-row-key"), "{failure:?}");
+    }
+}
+
+#[test]
+fn control_a_tick_leg_names_its_rows_and_the_held_states() {
+    let record = tick_leg(&desk(), serde_json::json!({ "id": "n1" })).expect("a tick leg");
+    let run = orbital_core_base::json_value::value_to_json(&record.run);
+    assert_eq!(run["rows"], serde_json::json!(["n1"]), "{run}");
+    assert_eq!(orbital_core_base::json_value::value_to_json(&record.states)["Notes"], "idle");
+}
+
+fn opened(kernel: &Arc<RuntimeKernel>, request: &EventRequest) -> Box<super::request::RequestRun> {
+    let Ok(Opened::Run(run)) = kernel.program_turn().open_request("Desk", request, caller()) else { panic!("the request opens a run") };
+    run
+}
+
+#[test]
+fn a_leg_continuing_a_delivered_dispatch_is_refused_by_name() {
+    let kernel = desk();
+    let _mounted = kernel.program_turn().open_request("Desk", &mount("tab-1", 0), caller()).ok();
+    let request = EventRequest { dispatch_log: Some(crate::effects::response::DispatchLog::default()), ..add("tab-1") };
+    let run = opened(&kernel, &request);
+    let failure = kernel.leg_record(super::request::LegSource::Request(&run)).expect_err("no .lolo leg continues a log");
+    assert_eq!((failure.code, failure.status), ("UNSUPPORTED", 400), "{failure:?}");
+}
+
+#[test]
+fn control_a_targeted_leg_is_planned() {
+    let kernel = desk();
+    let _mounted = kernel.program_turn().open_request("Desk", &mount("tab-1", 0), caller()).ok();
+    let run = opened(&kernel, &add("tab-1"));
+    let record = kernel.leg_record(super::request::LegSource::Request(&run)).expect("a targeted leg");
+    assert_eq!(orbital_core_base::json_value::value_to_json(&record.run)["kind"], "targeted");
+}
+
+#[test]
+fn a_mount_plan_answers_no_seed_of_an_undeclared_trait() {
+    let kernel = desk();
+    let mut request = mount("tab-1", 0);
+    request.mount.as_mut().unwrap().push(MountSeed { r#trait: "Ghost".to_string(), event: LifecycleEvent::Init });
+    let run = opened(&kernel, &request);
+    let super::request::RequestPlan::Mount { answered, .. } = &run.plan else { panic!("a mount plan") };
+    assert!(answered.iter().all(|seed| seed.r#trait != "Ghost"), "{answered:?}");
+}
+
+#[test]
+fn control_a_mount_plan_answers_its_declared_seed() {
+    let kernel = desk();
+    let run = opened(&kernel, &mount("tab-1", 0));
+    let super::request::RequestPlan::Mount { answered, .. } = &run.plan else { panic!("a mount plan") };
+    assert_eq!(answered.iter().map(|seed| seed.r#trait.as_str()).collect::<Vec<_>>(), ["Notes"]);
+}

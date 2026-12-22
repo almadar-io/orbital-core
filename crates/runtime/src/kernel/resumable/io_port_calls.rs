@@ -507,12 +507,22 @@ impl IoPort {
 
     /// [`Self::guest_work`] keyed by `key` (an `os/*` call's own host key) at `site`; either missing, it is unkeyed.
     pub(crate) fn guest_work_at(&self, op: &'static str, work: GuestWorkOnce, call: Vec<Value>, key: Option<String>, site: Option<CallSite>) -> Result<Option<Value>, SubstrateFailure> {
+        self.guest_work_ask(op, work, call, key, site, None)
+    }
+
+    /// [`Self::guest_work`] whose answer also waits for `reply`.
+    pub(crate) fn guest_work_replied(&self, op: &'static str, work: GuestWorkOnce, call: Vec<Value>, reply: Option<GuestReply>) -> Result<Option<Value>, SubstrateFailure> {
+        let (key, site) = self.substrate_site();
+        self.guest_work_ask(op, work, call, key, site, reply)
+    }
+
+    fn guest_work_ask(&self, op: &'static str, work: GuestWorkOnce, call: Vec<Value>, key: Option<String>, site: Option<CallSite>, reply: Option<GuestReply>) -> Result<Option<Value>, SubstrateFailure> {
         let (key, site) = match (key, site) {
             (Some(key), Some(site)) => (Some(key), Some(site)),
             _ => (None, None),
         };
         let keyed = key.is_some();
-        match self.ask(|| IoRequest::GuestWork { op, work, key, site }) {
+        match self.ask(|| IoRequest::GuestWork { op, work, key, site, reply }) {
             Asked::Answer(IoAnswer::ServiceDeferred) if keyed => {
                 *self.scratch().verdict.lock() = Some(CallVerdict::Deferred);
                 *self.scratch().deferred_call.lock() = Some(DeferredCall { operator: op.to_string(), args: call });
