@@ -1891,7 +1891,7 @@ mod tests {
             state.queue(11, job(Some(2)));
             state.queue(12, job(Some(1)));
             state.queue(13, job(None));
-            let ranks: Vec<(String, u8)> = state.inputs.rows(|(input, _)| input.to_string()).into_iter().map(|(name, rank, _)| (name, rank)).collect();
+            let ranks: Vec<(String, u8)> = state.inputs.rows(|(input, _)| Some(input.to_string())).into_iter().map(|(name, rank, _)| (name, rank)).collect();
             let expected: Vec<(String, u8)> = [("13", 0), ("11", 1), ("12", 1), ("10", 2)].iter().map(|(name, rank)| (name.to_string(), *rank)).collect();
             assert_eq!(ranks, expected);
         }

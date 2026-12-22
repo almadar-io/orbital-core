@@ -212,16 +212,14 @@ fn reads_row(value: &Value) -> bool {
 /// A call that reads no row is one value for the whole read: evaluated once against the step (the evaluator's own
 /// call rule). `None` when `value` is not a call; an error when it reads the row or does not evaluate.
 fn row_free_value(value: &Value, ctx: &BindingContext) -> Option<Result<Value, Fail>> {
-    let sexpr = SExpression::try_from(value.clone()).ok()?;
-    recognized_call_head(&sexpr)?;
+    let head = value.as_boxed_list()?.first()?.as_str()?;
+    recognized_call_head(&SExpression::Array(vec![SExpression::string(head)].into()))?;
     if reads_row(value) {
         return Some(Err(shape("the expression reads the row")));
     }
-    Some(
-        Evaluator::new()
-            .evaluate(&sexpr, ctx)
-            .map_err(|_| shape("the expression does not evaluate")),
-    )
+    let unevaluated = || shape("the expression does not evaluate");
+    let Ok(sexpr) = SExpression::try_from(value.clone()) else { return Some(Err(unevaluated())) };
+    Some(Evaluator::new().evaluate(&sexpr, ctx).map_err(|_| unevaluated()))
 }
 
 /// A row-free call in a predicate position: the constant it answers.
@@ -324,35 +322,27 @@ pub(super) struct Scope {
     pub(super) text: std::collections::HashSet<String>,
 }
 
-/// The fields among the direct conjuncts that an ordering compares with a number constant.
-pub(super) fn numeric_ordered(
-    args: &[Value],
-    ctx: &BindingContext,
-) -> std::collections::HashSet<String> {
-    let mut fields = std::collections::HashSet::new();
-    for arg in args {
-        let Value::Array(items) = arg else { continue };
-        let Some(items) = items.as_boxed() else { continue };
-        let head = items.first().and_then(Value::as_str).unwrap_or("");
-        if items.len() != 3 || !matches!(head, "<" | "<=" | ">" | ">=") {
-            continue;
-        }
-        match (term(&items[1], ctx), term(&items[2], ctx)) {
-            (Ok(Term::Field(field)), Ok(Term::Const(Value::Number(_) | Value::Int(_))))
-            | (Ok(Term::Const(Value::Number(_) | Value::Int(_))), Ok(Term::Field(field))) => {
-                fields.insert(field);
-            }
-            _ => {}
-        }
-    }
-    fields
+/// The constant an ordering compares a field with; a date or an instant is written as text.
+#[derive(Clone, Copy)]
+pub(super) enum ConstKind {
+    Number,
+    Text,
 }
 
-/// The fields among the direct conjuncts that an ordering compares with a text constant (a string, or a date or an
-/// instant written as text).
-pub(super) fn text_ordered(
+impl ConstKind {
+    fn holds(self, value: &Value) -> bool {
+        match self {
+            Self::Number => matches!(value, Value::Number(_) | Value::Int(_)),
+            Self::Text => matches!(value, Value::String(_)),
+        }
+    }
+}
+
+/// The fields among the direct conjuncts that an ordering compares with a constant of `kind`.
+pub(super) fn ordered_against(
     args: &[Value],
     ctx: &BindingContext,
+    kind: ConstKind,
 ) -> std::collections::HashSet<String> {
     let mut fields = std::collections::HashSet::new();
     for arg in args {
@@ -363,8 +353,10 @@ pub(super) fn text_ordered(
             continue;
         }
         match (term(&items[1], ctx), term(&items[2], ctx)) {
-            (Ok(Term::Field(field)), Ok(Term::Const(Value::String(_))))
-            | (Ok(Term::Const(Value::String(_))), Ok(Term::Field(field))) => {
+            (Ok(Term::Field(field)), Ok(Term::Const(value)))
+            | (Ok(Term::Const(value)), Ok(Term::Field(field)))
+                if kind.holds(&value) =>
+            {
                 fields.insert(field);
             }
             _ => {}
@@ -510,9 +502,9 @@ pub(super) fn compile_expr(
                     let exact = exact && head == "and";
                     let inner = if head == "and" {
                         let mut numeric = scope.numeric.clone();
-                        numeric.extend(numeric_ordered(args, ctx));
+                        numeric.extend(ordered_against(args, ctx, ConstKind::Number));
                         let mut text = scope.text.clone();
-                        text.extend(text_ordered(args, ctx));
+                        text.extend(ordered_against(args, ctx, ConstKind::Text));
                         let mut guarded = scope.guarded.clone();
                         guarded.extend(present_fields(args, &numeric, &text));
                         Scope { guarded, numeric, text }
@@ -807,4 +799,28 @@ pub fn order_of(field: &str, descending: bool) -> Result<RowOrder, NotExpressibl
             RowDirection::Asc
         },
     })
+}
+
+#[cfg(test)]
+mod row_free_call_tests {
+    use super::*;
+
+    const BEYOND_EXACT: i64 = 9_007_199_254_740_993;
+
+    fn member_of(list: Vec<Value>) -> Result<RowPredicate, NotExpressible> {
+        let filter = Value::array(vec![Value::string("array/includes"), Value::array(list), Value::string("@entity.n")]);
+        compile_predicate(&filter, &BindingContext::new(), PredicateRole::Filter, &|_| false)
+    }
+
+    #[test]
+    fn a_call_holding_an_int_with_no_literal_is_not_read_as_a_literal_list() {
+        let compiled = member_of(vec![Value::string("str/concat"), Value::Int(BEYOND_EXACT)]);
+        assert!(matches!(compiled, Err(NotExpressible::Shape(_))), "{compiled:?}");
+    }
+
+    #[test]
+    fn control_a_literal_list_holding_that_int_is_a_member_list() {
+        let compiled = member_of(vec![Value::Int(BEYOND_EXACT), Value::Int(1)]);
+        assert!(matches!(compiled, Ok(RowPredicate::Member { .. })), "{compiled:?}");
+    }
 }

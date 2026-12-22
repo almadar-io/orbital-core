@@ -69,6 +69,21 @@ struct SessionView {
     theme: Option<Option<Arc<str>>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ViewField {
+    Locale,
+    Theme,
+}
+
+impl ViewField {
+    fn of(self, view: &mut SessionView) -> &mut Option<Option<Arc<str>>> {
+        match self {
+            ViewField::Locale => &mut view.locale,
+            ViewField::Theme => &mut view.theme,
+        }
+    }
+}
+
 /// Who one dispatch steps as (EXEC-FIELD-3): each session's `@user` binding read once, the run's own when it starts and
 /// any other on the run's first read of it, then fixed for the run, its replays, the units it calls, the runs it starts
 /// and the completions of the asks it makes. Only the run's own committed sign-in or sign-out changes it.
@@ -123,51 +138,36 @@ impl RunIdentity {
         !matches!(binding, Some((_, Some(IdentityBinding::Subject { .. }))))
     }
 
-    /// `key`'s bound locale for the run: the one it holds, else `live` read now and held from then on.
-    pub(super) fn fixed_locale(&self, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
+    /// `key`'s bound locale or theme key for the run: the one it holds, else `live` read now and held from then on.
+    pub(super) fn fixed_view(&self, field: ViewField, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
         let Some(name) = table_key(key.map(|key| &**key)) else { return live() };
         let mut held = self.views.lock();
-        if let Some(Some(locale)) = held.slot(&name).map(|view| view.locale.clone()) {
-            return locale;
+        if let Some(Some(value)) = held.slot(&name).map(|view| field.of(view).clone()) {
+            return value;
         }
-        let locale = live();
+        let value = live();
         match held.slot(&name) {
-            Some(view) => view.locale = Some(locale.clone()),
-            None => held.insert(name, SessionView { locale: Some(locale.clone()), theme: None }),
+            Some(view) => *field.of(view) = Some(value.clone()),
+            None => {
+                let mut view = SessionView::default();
+                *field.of(&mut view) = Some(value.clone());
+                held.insert(name, view);
+            }
         }
-        locale
+        value
     }
 
-    /// `key`'s bound theme key for the run: the one it holds, else `live` read now and held from then on.
-    pub(super) fn fixed_theme(&self, key: Option<&Arc<str>>, live: impl FnOnce() -> Option<Arc<str>>) -> Option<Arc<str>> {
-        let Some(name) = table_key(key.map(|key| &**key)) else { return live() };
-        let mut held = self.views.lock();
-        if let Some(Some(theme)) = held.slot(&name).map(|view| view.theme.clone()) {
-            return theme;
-        }
-        let theme = live();
-        match held.slot(&name) {
-            Some(view) => view.theme = Some(theme.clone()),
-            None => held.insert(name, SessionView { locale: None, theme: Some(theme.clone()) }),
-        }
-        theme
-    }
-
-    /// The run's own committed `locale/set` of `session`, or the server's answer to its delegated one.
-    pub(super) fn commit_locale(&self, session: &SessionKey, locale: Option<Arc<str>>) {
+    /// The run's own committed `locale/set`, `theme/set` or `theme/clear` of `session`, or the server's answer to its
+    /// delegated one.
+    pub(super) fn commit_view(&self, field: ViewField, session: &SessionKey, value: Option<Arc<str>>) {
         let mut held = self.views.lock();
         match held.slot(session) {
-            Some(view) => view.locale = Some(locale),
-            None => held.insert(session.clone(), SessionView { locale: Some(locale), theme: None }),
-        }
-    }
-
-    /// The run's own committed `theme/set` or `theme/clear` of `session`, or the server's answer to its delegated one.
-    pub(super) fn commit_theme(&self, session: &SessionKey, theme: Option<Arc<str>>) {
-        let mut held = self.views.lock();
-        match held.slot(session) {
-            Some(view) => view.theme = Some(theme),
-            None => held.insert(session.clone(), SessionView { locale: None, theme: Some(theme) }),
+            Some(view) => *field.of(view) = Some(value),
+            None => {
+                let mut view = SessionView::default();
+                *field.of(&mut view) = Some(value);
+                held.insert(session.clone(), view);
+            }
         }
     }
 
@@ -281,13 +281,6 @@ impl orbital_core_eval::evaluator::context::StepRun for RunIdentity {
     }
 }
 
-/// The program's `[identity]` entity, as the sign-in needs it.
-struct IdentityDecl {
-    name: String,
-    runtime: bool,
-    fields: Vec<String>,
-}
-
 enum Refusal {
     Suspended,
     Failed { kind: &'static str, error: String },
@@ -299,33 +292,26 @@ fn refused(kind: &'static str, error: impl Into<String>) -> Refusal {
 
 impl RuntimeKernel {
 
-    fn identity_decl(&self) -> Option<IdentityDecl> {
-        let schemas = self.program().schemas.clone();
-        schemas.values().find_map(|schema| {
-            let def = orbital_core_base::policy::identity_entity_def(schema)?;
-            Some(IdentityDecl {
-                name: def.name.clone(),
-                runtime: def.persistence == Some(Persistence::Runtime),
-                fields: def.fields.iter().filter_map(|f| f.name.clone()).collect(),
-            })
-        })
+    /// The program's `[identity]` entity, as `program` declares it.
+    fn identity_def(program: &super::program_snapshot::ProgramSnapshot) -> Option<&EntityDefinition> {
+        program.schemas.values().find_map(|schema| orbital_core_base::policy::identity_entity_def(schema))
     }
 
     /// The `@user.roster` fact [`Self::session_user`] stamps: the program keeps an `[identity]` roster.
     pub(super) fn keeps_roster(&self) -> bool {
-        self.program().schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some())
+        self.program().keeps_roster
     }
 
     /// The row of a `[runtime]` identity: its declared defaults, `id` the subject, and each declared field a verified
     /// claim of the same name carries. It lives in the session's binding.
-    fn runtime_identity_row(&self, decl: &IdentityDecl, subject: &str, verified: &Value) -> Value {
+    fn runtime_identity_row(&self, decl: &EntityDefinition, subject: &str, verified: &Value) -> Value {
         let mut row = ValueMap::default();
         if let Some(Value::Array(claims)) = verified.get("claims") {
             for claim in claims.view().iter() {
                 let (Some(Value::String(claim_name)), Some(value)) = (claim.get("name"), claim.get("value")) else {
                     continue;
                 };
-                if claim_name.as_str() != "id" && decl.fields.iter().any(|f| f == claim_name.as_str()) && !value.is_null() {
+                if claim_name.as_str() != "id" && decl.fields.iter().any(|f| f.name.as_deref() == Some(claim_name.as_str())) && !value.is_null() {
                     row.insert(claim_name.to_string().into(), value.clone());
                 }
             }
@@ -339,7 +325,7 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     /// The subject this thread's session is signed in as; `None` when it is signed out or never signed in.
     pub fn session_identity(&self) -> Option<Arc<str>> {
-        self.records
+        self.kernel().records
             .identity_with(&self.session_key()?, |binding| match binding {
                 IdentityBinding::Subject { subject, .. } => Some(Arc::clone(subject)),
                 IdentityBinding::Anonymous => None,
@@ -350,10 +336,10 @@ impl crate::kernel::Turn<'_> {
     /// The identity a response's frame delta carries to the client (EXEC-IDENTITY-4); `None` on a client kernel (it
     /// mirrors, never owns) and when a persistent identity's row could not be read now (the next delta carries it).
     pub(super) fn mirrored_identity(&self) -> Option<FrameIdentity> {
-        if self.effect_executor.environment().is_client() {
+        if self.kernel().effect_executor.environment().is_client() {
             return None;
         }
-        let binding = self.session_key().and_then(|session| self.records.identity(&session));
+        let binding = self.session_key().and_then(|session| self.kernel().records.identity(&session));
         match binding {
             None | Some(IdentityBinding::Anonymous) => Some(FrameIdentity::default()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Some(FrameIdentity { user: Some(user) }),
@@ -376,10 +362,10 @@ impl crate::kernel::Turn<'_> {
 
     /// The identity a client kernel holds, as a frame the browser can keep; `None` while pending or on a server kernel.
     pub fn session_identity_frame(&self) -> Option<FrameIdentity> {
-        if !self.effect_executor.environment().is_client() {
+        if !self.kernel().effect_executor.environment().is_client() {
             return None;
         }
-        match self.records.identity(&self.session_key()?)? {
+        match self.kernel().records.identity(&self.session_key()?)? {
             IdentityBinding::Anonymous => Some(FrameIdentity::default()),
             IdentityBinding::Subject { user, .. } => Some(FrameIdentity { user }),
         }
@@ -406,13 +392,13 @@ impl crate::kernel::Turn<'_> {
         if let Some(run) = self.run_identity() {
             run.commit(&session, binding.clone());
         }
-        self.records.set_identity(&session, binding);
+        self.kernel().records.set_identity(&session, binding);
     }
 
     /// Whether this client kernel has not yet been told its session's identity by a server frame; the browser shows
     /// `pending` until then. A server kernel owns its identity and is never pending.
     pub fn identity_pending(&self) -> bool {
-        self.effect_executor.environment().is_client() && self.session_key().is_none_or(|session| self.records.identity_with(&session, |_| ()).is_none())
+        self.kernel().effect_executor.environment().is_client() && self.session_key().is_none_or(|session| self.kernel().records.identity_with(&session, |_| ()).is_none())
     }
 
     /// The session whose identity `@user` reads for a host that reads on this thread with no run entered: who it asks
@@ -435,23 +421,23 @@ impl crate::kernel::Turn<'_> {
         let asked = context.resumed_as(context.session_held().cloned(), context.asker().cloned(), program_step, seam, self.thread_detached());
         let row = asked.asker_row().cloned().or_else(|| asked.asker().and(self.thread_asker_row()));
         let asked = Arc::new(asked.asking_from_row(row));
-        let mut held = self.session_lives.ask_identities.write();
+        let mut held = self.kernel().session_lives.ask_identities.write();
         for key in &keys {
             held.insert(key.clone(), Arc::clone(&asked));
         }
         drop(held);
-        let row_owners = keys.iter().filter_map(|key| crate::resumable::host_call_parts(key).map(|([_, trait_name, _], _)| (key.clone(), self.row_owner(trait_name)))).collect();
+        let row_owners = keys.iter().filter_map(|key| crate::resumable::host_call_parts(key).map(|([_, trait_name, _], _)| (key.clone(), self.kernel().row_owner(trait_name)))).collect();
         let asks = keys.into_iter().map(|key| { let slot = Arc::new(CallSlot::new(format!("deferred ask {key}"), None)); (key, slot) }).collect();
-        Some(AskHold { held: Arc::clone(&self.session_lives.ask_identities), asks, row_owners, deferred: Some(Arc::clone(&self.records)), calls: Arc::clone(&self.session_lives.ask_calls) })
+        Some(AskHold { held: Arc::clone(&self.kernel().session_lives.ask_identities), asks, row_owners, deferred: Some(Arc::clone(&self.kernel().records)), calls: Arc::clone(&self.kernel().session_lives.ask_calls) })
     }
 
     /// The context the keyed ask `key` was made in (EXEC-FIELD-3): the step this thread runs, else the parked dispatch
     /// that made it. Its completion resumes in it.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn ask_context(&self, key: &str) -> Arc<super::viewer_scope::RunContext> {
         let run = self.run_identity();
         if run.is_none() {
-            if let Some(held) = self.session_lives.ask_identities.read().get(key) {
+            if let Some(held) = self.kernel().session_lives.ask_identities.read().get(key) {
                 return Arc::clone(held);
             }
         }
@@ -469,7 +455,7 @@ impl crate::kernel::Turn<'_> {
         let key = table_key(viewer.map(|viewer| &**viewer));
         if let Some(key) = &key {
             if fixed.slot(key).is_none() {
-                let live = self.records.identity(key);
+                let live = self.kernel().records.identity(key);
                 fixed.insert(key.clone(), live);
             }
         }
@@ -481,7 +467,7 @@ impl crate::kernel::Turn<'_> {
     pub fn host_viewer(&self) -> Option<HostViewer> {
         let who = self.thread_asker().or_else(|| self.thread_session());
         let key = table_key(who.as_deref())?;
-        let live = || self.records.identity(&key);
+        let live = || self.kernel().records.identity(&key);
         match self.run_identity() {
             Some(run) => run.fixed(&key, live),
             None => live(),
@@ -503,15 +489,15 @@ impl crate::kernel::Turn<'_> {
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
     /// row, so a store read may suspend the run), else the anonymous viewer.
     pub(super) fn session_user(&self) -> Result<Value, Fault> {
-        let roster = self.keeps_roster();
+        let roster = self.kernel().keeps_roster();
         self.session_user_unstamped().map(|user| self.stamped_user(user, roster))
     }
 
     /// [`with_roster`] built once: the signed-out viewer's two stamped values are shared, and a bound user's is kept by
     /// the run that reads it.
     fn stamped_user(&self, user: Value, roster: bool) -> Value {
-        if same_object(&user, &self.sessions.anonymous) {
-            return self.sessions.anonymous_stamped[usize::from(roster)].clone();
+        if same_object(&user, &self.kernel().sessions.anonymous) {
+            return self.kernel().sessions.anonymous_stamped[usize::from(roster)].clone();
         }
         match self.run_identity() {
             Some(run) => run.stamped(user, roster),
@@ -522,7 +508,7 @@ impl crate::kernel::Turn<'_> {
     fn session_user_unstamped(&self) -> Result<Value, Fault> {
         let asked = self.thread_asker().is_some();
         if !asked && self.on_seam() {
-            return Ok(self.sessions.anonymous.clone());
+            return Ok(self.kernel().sessions.anonymous.clone());
         }
         let run = self.run_identity();
         // A step working for a viewer (a keyed row that viewer opened, EXEC-DIST-9) reads that viewer, not the run's own.
@@ -531,15 +517,16 @@ impl crate::kernel::Turn<'_> {
             // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
             Some(run) => match &steps_for {
                 None => None,
-                Some(key) => run.fixed(key, || self.records.identity(key)),
+                Some(key) => run.fixed(key, || self.kernel().records.identity(key)),
             },
-            None => self.user_key().and_then(|key| self.records.identity(&key)),
+            None => self.user_key().and_then(|key| self.kernel().records.identity(&key)),
         };
         match binding {
-            None | Some(IdentityBinding::Anonymous) => Ok(self.sessions.anonymous.clone()),
+            None | Some(IdentityBinding::Anonymous) => Ok(self.kernel().sessions.anonymous.clone()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Ok(user),
             Some(IdentityBinding::Subject { subject, .. }) => {
-                let Some(decl) = self.identity_decl() else {
+                let program = self.kernel().program();
+                let Some(decl) = RuntimeKernel::identity_def(&program) else {
                     return Ok(subject_user(&subject, None));
                 };
                 let io = self.step_io();
@@ -583,8 +570,8 @@ impl crate::kernel::Turn<'_> {
         };
         let session = self.session_key().ok_or_else(|| "the session this step runs in has a reserved id".to_string())?;
         let binding = IdentityBinding::Subject { subject, user: Some(user) };
-        let previous = self.records.set_identity(&session, binding);
-        Ok(ReplayIdentity { records: Arc::clone(&self.records), session, previous })
+        let previous = self.kernel().records.set_identity(&session, binding);
+        Ok(ReplayIdentity { records: Arc::clone(&self.kernel().records), session, previous })
     }
 
     /// Test only: bind `user` (its `id` the subject) as the identity of this thread's session, as a committed sign-in
@@ -595,7 +582,7 @@ impl crate::kernel::Turn<'_> {
             panic!("a test identity needs an id");
         };
         let binding = IdentityBinding::Subject { subject: Arc::from(subject.as_str()), user: Some(user) };
-        self.records.set_identity(&self.session_key().expect("a test session is not reserved"), binding);
+        self.kernel().records.set_identity(&self.session_key().expect("a test session is not reserved"), binding);
     }
 
     /// `identity/sign-in` and `identity/sign-out`: a client kernel delegates them to the server (EXEC-IDENTITY-4), a
@@ -608,8 +595,8 @@ impl crate::kernel::Turn<'_> {
         let Some(resolved) = resolved_custom_or_failed(effect, ctx, effect_results) else {
             return;
         };
-        if self.effect_executor.environment().is_client() {
-            effect_results.push(self.effect_executor.execute(&resolved, ctx));
+        if self.kernel().effect_executor.environment().is_client() {
+            effect_results.push(self.kernel().effect_executor.execute(&resolved, ctx));
             return;
         }
         let Effect::Custom { args, .. } = &resolved else {
@@ -689,7 +676,7 @@ impl crate::kernel::Turn<'_> {
             if let Some(run) = self.run_identity() {
                 run.commit(&session, binding.clone());
             }
-            self.records.set_identity(&session, binding);
+            self.kernel().records.set_identity(&session, binding);
         }
     }
 
@@ -697,7 +684,7 @@ impl crate::kernel::Turn<'_> {
     /// none held reads the row like any other (its dispatch's read cache answers it after the first ask), so a step
     /// replays the ask it recorded whatever the session has kept since.
     fn hold_identity_read(&self, key: &SessionKey, subject: &Arc<str>, user: &Value) {
-        self.records.identity_mut(key, |binding| {
+        self.kernel().records.identity_mut(key, |binding| {
             if let IdentityBinding::Subject { subject: held, user: slot } = binding {
                 if held == subject && slot.is_none() {
                     *slot = Some(user.clone());
@@ -722,11 +709,11 @@ impl crate::kernel::Turn<'_> {
             Some(Value::String(subject)) if !subject.is_empty() => subject.to_string(),
             _ => return Err(refused("unsealed", "the Verified names no subject")),
         };
-        let decl = self
-            .identity_decl()
+        let program = self.kernel().program();
+        let decl = RuntimeKernel::identity_def(&program)
             .ok_or_else(|| refused("no-identity", "the program declares no [identity] entity"))?;
-        let user = if decl.runtime {
-            let row = self.runtime_identity_row(&decl, &subject, verified);
+        let user = if decl.persistence == Some(Persistence::Runtime) {
+            let row = self.kernel().runtime_identity_row(&decl, &subject, verified);
             Some(subject_user(&subject, Some(&row)))
         } else {
             let io = self.step_io();
@@ -752,7 +739,7 @@ impl crate::kernel::Turn<'_> {
             [session] => self.bound_session(Some(session))?,
             _ => return Err(refused("invalid", "identity/sign-out takes at most the session it signs out")),
         };
-        let previous = self
+        let previous = self.kernel()
             .records
             .identity_with(&session, |binding| match binding {
                 IdentityBinding::Subject { subject, .. } => Some(Arc::clone(subject)),
@@ -809,7 +796,8 @@ fn same_object(a: &Value, b: &Value) -> bool {
 mod run_identity_tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::RuntimeKernel;
-    use crate::kernel::viewer_dispatch::{DispatchStart, HostWait, PostTo, ViewerDispatch, ViewerReply};
+    use crate::kernel::scheduler::{drive, Driven, OnAsk};
+    use crate::kernel::viewer_dispatch::{DispatchStart, PostTo, ViewerDispatch, ViewerReply};
     use crate::kernel::Turn;
     use crate::resumable::{DispatchOutcomes, HostAnswered, IoAnswer, IoReply, IoRequest, PendingRequest};
     use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -878,10 +866,10 @@ mod run_identity_tests {
     }
 
     fn parked_or_replied(kernel: &RuntimeKernel, token: u64, reply: ViewerReply) -> Result<Parked, ViewerReply> {
-        match kernel.wait_posted(token, &reply, &[]) {
-            HostWait::Asking(asked) => Ok(Parked { requests: kernel.posted_requests(asked), reply, token, asked }),
-            HostWait::Replied => Err(reply),
-            HostWait::Idle => panic!("the posted dispatch neither ended nor asked the host"),
+        match drive(kernel, token, &reply, &mut |_| OnAsk::Handed).expect("a host drive outside any turn") {
+            Driven::Handed(asked) => Ok(Parked { requests: kernel.posted_requests(asked), reply, token, asked }),
+            Driven::Replied => Err(reply),
+            Driven::Idle => panic!("the posted dispatch neither ended nor asked the host"),
         }
     }
 
@@ -1043,9 +1031,9 @@ mod run_identity_tests {
                 handles.clone(),
             ));
             let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-            let answer: Arc<CompletionAnswerer> = {
+            let answer: Arc<dyn CompletionAnswerer> = {
                 let asked = Arc::clone(&asked);
-                Arc::new(move |ask: &_, request: &IoRequest| match request {
+                crate::os_host::completion::answers(move |ask: &_, request: &IoRequest| match request {
                     IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                         asked.lock().unwrap().push((key.clone(), site.clone()));
                         IoAnswer::ServiceDeferred
@@ -1387,5 +1375,37 @@ mod refusal_log_tests {
     fn control_a_refusal_nothing_routes_still_logs_as_an_error() {
         let seen = refused_sign_in(None);
         assert!(seen.contains(&tracing::Level::ERROR), "{seen:?}");
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn a_locale_and_a_theme_are_each_read_once_and_changed_only_by_their_own_commit() {
+        let run = RunIdentity::default();
+        let key: Arc<str> = "s".into();
+        let session = table_key(Some("s")).expect("a plain session id");
+        let read = |field, live: &str| run.fixed_view(field, Some(&key), || Some(live.into()));
+
+        assert_eq!(read(ViewField::Locale, "en").as_deref(), Some("en"));
+        assert_eq!(read(ViewField::Theme, "dark").as_deref(), Some("dark"));
+        assert_eq!(read(ViewField::Locale, "fr").as_deref(), Some("en"));
+
+        run.commit_view(ViewField::Theme, &session, None);
+        assert_eq!(read(ViewField::Theme, "light"), None);
+        assert_eq!(read(ViewField::Locale, "fr").as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn a_commit_before_any_read_leaves_the_other_field_unread() {
+        let run = RunIdentity::default();
+        let key: Arc<str> = "s".into();
+        let session = table_key(Some("s")).expect("a plain session id");
+        run.commit_view(ViewField::Locale, &session, Some("ar".into()));
+
+        assert_eq!(run.fixed_view(ViewField::Locale, Some(&key), || None).as_deref(), Some("ar"));
+        assert_eq!(run.fixed_view(ViewField::Theme, Some(&key), || Some("dark".into())).as_deref(), Some("dark"));
     }
 }

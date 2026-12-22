@@ -46,10 +46,10 @@ fn until(what: &str, ready: impl Fn() -> bool) {
 #[test]
 fn a_due_tick_is_recorded_as_the_programs_message_and_runs_on_a_scheduler_thread() {
     let kernel = served_with(program());
-    let schedule = Schedule::new();
-    schedule.run_free();
-    kernel.follow_schedule(schedule.clone(), "program");
+    let schedule = picks_held(&kernel);
     assert_eq!(kernel.send_due_tick("Desk", "t"), DueTickSent::Sent);
+    assert!(!schedule.passed().iter().any(|point| point == "program:message:due-tick:Desk:t"), "the tick ran inside the sender's call");
+    schedule.run_free();
     until("the tick's message ran", || schedule.passed().iter().any(|point| point == "program:message:due-tick:Desk:t") && !kernel.owner_work_in_flight());
 }
 
@@ -180,9 +180,9 @@ fn served_program(schema: OrbitalSchema, clock: Option<orbital_core_runtime::con
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -255,7 +255,12 @@ fn complete_asks_until(served: &Served, what: &str, done: impl Fn() -> bool) {
         let fresh: Vec<(String, CallSite)> = served.asked.lock().unwrap()[completed..].to_vec();
         for (key, site) in fresh {
             let sink = Arc::clone(&served.sink);
-            std::thread::spawn(move || sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))))).join().unwrap();
+            let (completed_tx, landed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                sink.complete(&site, &key, Ok(payload(json!({ "code": 0 }))));
+                let _ = completed_tx.send(());
+            });
+            landed.recv_timeout(Duration::from_secs(5)).expect("the completion was handed to the kernel");
             completed += 1;
         }
         if done() {
@@ -456,14 +461,17 @@ mod guest_ticker {
     }
 
     impl GuestHost for Host {
+        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+            done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")))
+        }
         fn kernel(&self) -> Arc<RuntimeKernel> {
             Arc::clone(&self.kernel)
         }
         fn environment_of(&self, _: &str) -> Option<String> {
             None
         }
-        fn credential_of(&self, _: &str) -> Option<String> {
-            None
+        fn credential_of(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
         }
         fn deferred_denials(&self) -> Vec<(String, u64)> {
             Vec::new()
@@ -471,14 +479,14 @@ mod guest_ticker {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value) -> Result<DispatchOutcomes, String> {
-            Ok(Default::default())
+        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+            done(Ok(Default::default()))
         }
-        fn dispatch(&self, _: &str, _: Option<&str>, _: &str, _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, _: bool) -> Result<DispatchOutcomes, String> {
-            Ok(Default::default())
+        fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
+            (ask.done)(Ok(Default::default()))
         }
-        fn request(&self, _: &Value, _: &orbital_core_base::value::ValueMap) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
-            Ok(Value::Null)
+        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+            done(Ok(Value::Null))
         }
         fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
             Ok(Default::default())
@@ -493,6 +501,15 @@ mod guest_ticker {
                     armed.store(false, Ordering::SeqCst);
                 }
             }
+        }
+        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+            done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
+        }
+        fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
+            done(Err("this guest's host opens no .lolo leg".to_string()))
+        }
+        fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
+            (ask.done)(Err("this guest's host runs no single step".to_string()))
         }
     }
 
@@ -628,13 +645,19 @@ mod guest_ticker {
             painted.set(painted.get() + emitted(&opener, &handle));
             field(&guest.kernel, "Beat", "count").as_f64().is_some_and(|count| count >= 5.0)
         });
-        let mut painted = painted.get();
         guest.kernel.stop_clock();
         std::thread::sleep(Duration::from_millis(50));
         until("the ticks sent ended", || settled(&guest.kernel));
-        painted += emitted(&opener, &handle);
         let ran = field(&guest.kernel, "Beat", "count").as_f64().unwrap() as usize;
+        // A pass paints in the guest's own turn: a later poll takes what it painted.
+        until("every tick that ran was painted", || {
+            painted.set(painted.get() + emitted(&opener, &handle));
+            painted.get() >= ran
+        });
+        until("the passes sent ended", || settled(&guest.kernel));
+        let painted = painted.get() + emitted(&opener, &handle);
         assert_eq!(painted, ran, "each tick that ran is painted once");
+        assert_eq!(field(&guest.kernel, "Beat", "count").as_f64(), Some(ran as f64), "a viewer's pass ran a tick of its own");
     }
 
     // Control: with no viewer polling, what a tick moved is dropped, not kept for a viewer that comes later.
@@ -646,6 +669,8 @@ mod guest_ticker {
         guest.kernel.stop_clock();
         std::thread::sleep(Duration::from_millis(50));
         until("the ticks sent ended", || settled(&guest.kernel));
+        assert_eq!(emitted(&opener, &handle), 0, "the first poll only sends a pass");
+        until("the pass the first poll sent ended", || settled(&guest.kernel));
         assert_eq!(emitted(&opener, &handle), 0, "a viewer that comes late painted what ran unwatched");
     }
 

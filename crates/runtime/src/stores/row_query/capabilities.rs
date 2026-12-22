@@ -139,7 +139,7 @@ fn positive_whole_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Re
     let Some(n) = Option::<f64>::deserialize(deserializer)? else {
         return Ok(None);
     };
-    if n.fract() == 0.0 && n >= 1.0 && n <= u32::MAX as f64 {
+    if n.fract() == 0.0 && (1.0..=u32::MAX as f64).contains(&n) {
         Ok(Some(n as usize))
     } else {
         Err(serde::de::Error::custom(format!("a count must be a whole number of at least 1, not {n}")))

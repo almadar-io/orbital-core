@@ -57,14 +57,14 @@ fn schema() -> OrbitalSchema {
 fn answered(rows: serde_json::Value) -> Vec<String> {
     let kernel = kernel();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
-    let _sink = crate::support::hosted(&kernel, Arc::new(move |_: &_, request: &IoRequest| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => {
             IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect()))
         }
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    }));
+    })));
     let outcomes = run(&kernel.program_turn(), "Browse", None, "LOAD", Value::Null).unwrap();
     outcomes
         .iter()
@@ -91,12 +91,12 @@ fn answered_by_page(effect: serde_json::Value, rows: serde_json::Value) -> Vec<S
     );
     kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
     let rows: Vec<Value> = from_json_value(&rows).unwrap();
-    let _sink = crate::support::hosted(&kernel, Arc::new(move |_: &_, request: &IoRequest| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::QueryRows { .. } => IoAnswer::Page(Ok(orbital_core_runtime::row_query::RowPage { rows: rows.clone(), total: rows.len() })),
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect())),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(rows.first().cloned().unwrap_or(Value::Null))),
         other => panic!("unexpected ask {other:?}"),
-    }));
+    })));
     let outcomes = run(&kernel.program_turn(), "Browse", None, "LOAD", Value::Null).unwrap();
     outcomes.iter().filter_map(|(_, result)| result.event.clone()).collect()
 }

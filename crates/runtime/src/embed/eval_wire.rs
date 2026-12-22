@@ -8,7 +8,7 @@ use std::prelude::v1::*;
 
 use crate::entity_access::{apply_read_access, read_gate, EntityAccessPolicies, Policy, ReadScope, ReadSite};
 #[cfg(test)]
-use crate::entity_access::{names_held, plan_write, Existing, WriteActor, WriteMode};
+use crate::entity_access::{names_held, plan_write, Existing, WriteActor, WriteMode, WritePlan};
 use crate::kernel::envelope::mapped_listen_payload;
 #[cfg(test)]
 use orbital_core_base::effect_types::PersistOperation;
@@ -414,7 +414,8 @@ fn check_mutation_json(
         }
     };
     let actor = WriteActor { unbound, roster: rule.roster, ..WriteActor::default() };
-    let verdict = match plan_write(Some(&policies), entity_type, operation, &data, existing, actor, WriteMode::Ask, &ctx) {
+    let write = WritePlan { policies: Some(&policies), entity: entity_type, op: operation, data: &data, existing, actor, mode: WriteMode::Ask };
+    let verdict = match plan_write(write, &ctx) {
         Ok(_) => MutationVerdictWire {
             allowed: true,
             message: None,
@@ -456,16 +457,16 @@ fn check_field_updates_json(
         ..EntityAccessPolicies::default()
     };
     let actor = WriteActor { program_step, ..WriteActor::default() };
-    let verdict = match plan_write(
-        Some(&policies),
-        entity_type,
-        PersistOperation::Update,
-        &patch,
-        Existing::Check(&row),
+    let write = WritePlan {
+        policies: Some(&policies),
+        entity: entity_type,
+        op: PersistOperation::Update,
+        data: &patch,
+        existing: Existing::Check(&row),
         actor,
-        WriteMode::Apply,
-        &ctx,
-    ) {
+        mode: WriteMode::Apply,
+    };
+    let verdict = match plan_write(write, &ctx) {
         Ok(_) => MutationVerdictWire { allowed: true, message: None },
         Err(denied) => MutationVerdictWire { allowed: false, message: Some(denied.into_message()) },
     };

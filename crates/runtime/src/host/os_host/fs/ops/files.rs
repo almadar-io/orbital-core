@@ -112,15 +112,14 @@ impl<'a> Cx<'a> {
 
     pub(super) fn read(&self, args: &[Value]) -> Result<Value, OsError> {
         let fd = self.fd_arg(args, 0)?;
-        let (count, pipe, buf) = self.read_source(args)?;
+        let (count, source) = self.read_source(args)?;
         let turn = self.fs.reads.ticket(fd);
         turn.wait();
-        finish_read(self.fs, fd, self.op, count, pipe, buf).0
+        finish_read(self.fs, fd, self.op, count, source).0
     }
 
-    /// The count, and what is left to read: a file is read now (it does not block), a pipe end is handed back
-    /// for the blocking read.
-    pub(super) fn read_source(&self, args: &[Value]) -> Result<(u64, Option<PipeEnd>, Vec<u8>), OsError> {
+    /// The count, and what to read it from; nothing is read here.
+    pub(super) fn read_source(&self, args: &[Value]) -> Result<(u64, ReadSource), OsError> {
         let fd = self.fd_arg(args, 0)?;
         let count = arg_i64(args, 1, self.op)?;
         let count = u64::try_from(count)
@@ -132,20 +131,15 @@ impl<'a> Cx<'a> {
                     format!("count must be within 0..={MAX_BYTES} (64 MiB per-call cap)"),
                 )
             })?;
-        let mut buf = Vec::new();
-        let pipe = self.with_fd(fd, |entry| match entry {
-            FdEntry::File(file) => file
-                .take(count)
-                .read_to_end(&mut buf)
-                .map(|_| None)
-                .map_err(|e| self.fd_io(&e)),
-            FdEntry::ChildStdout(pipe) => Ok(Some(PipeEnd::Stdout(Arc::clone(pipe)))),
-            FdEntry::ChildStderr(pipe) => Ok(Some(PipeEnd::Stderr(Arc::clone(pipe)))),
+        let source = self.with_fd(fd, |entry| match entry {
+            FdEntry::File(file) => file.try_clone().map(ReadSource::File).map_err(|e| self.fd_io(&e)),
+            FdEntry::ChildStdout(pipe) => Ok(ReadSource::Pipe(PipeEnd::Stdout(Arc::clone(pipe)))),
+            FdEntry::ChildStderr(pipe) => Ok(ReadSource::Pipe(PipeEnd::Stderr(Arc::clone(pipe)))),
             FdEntry::ChildStdin(_) => {
                 Err(self.err(OsErrorKind::Invalid, format!("fd {fd} is write-only")))
             }
         })?;
-        Ok((count, pipe, buf))
+        Ok((count, source))
     }
 
     pub(super) fn write(&self, args: &[Value]) -> Result<Value, OsError> {

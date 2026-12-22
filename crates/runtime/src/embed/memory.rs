@@ -61,7 +61,13 @@ impl MemoryStoreApi {
         json(&self.source.find(entity_type, id)?.as_deref())
     }
     pub fn list(&self, entity_type: &str) -> Result<String, String> {
-        let rows = self.source.list(entity_type)?;
+        self.list_limited(entity_type, None)
+    }
+    pub fn list_limited(&self, entity_type: &str, limit: Option<usize>) -> Result<String, String> {
+        let rows = match limit {
+            Some(limit) => self.source.list_limited(entity_type, limit),
+            None => self.source.list(entity_type),
+        }?;
         json(&rows.iter().map(|row| row.as_ref()).collect::<Vec<_>>())
     }
     pub fn create(&self, entity_type: &str, data_json: &str) -> Result<String, String> {
@@ -197,6 +203,28 @@ mod tests {
         store.delete("SharedNote", "notes-1").unwrap();
         assert_eq!(decoded(store.get_by_id("Note", "notes-1")), Json::Null);
         store.delete("Note", "absent").unwrap();
+    }
+
+    fn three_notes() -> MemoryStoreApi {
+        let store = MemoryStoreApi::new();
+        for id in ["a", "b", "c"] {
+            store.create("Note", &json!({ "id": id }).to_string()).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn a_list_with_a_limit_reads_no_more_than_the_limit() {
+        let store = three_notes();
+        let all = decoded(store.list("Note"));
+        assert_eq!(decoded(store.list_limited("Note", Some(2))), json!([all[0], all[1]]));
+    }
+
+    #[test]
+    fn control_a_list_with_no_limit_reads_all() {
+        let store = three_notes();
+        assert_eq!(decoded(store.list_limited("Note", None)), decoded(store.list("Note")));
+        assert_eq!(decoded(store.list("Note")).as_array().unwrap().len(), 3);
     }
 
     #[test]

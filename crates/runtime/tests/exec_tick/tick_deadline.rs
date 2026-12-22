@@ -121,6 +121,7 @@ fn a_step_that_clears_the_instant_disarms_the_row() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
     arm(&kernel, None, 500);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: the row was armed");
     kernel.program_turn().dispatch("Timer", None, "DISARM", Value::Null).unwrap();
     clock.store(1_800_000_009_000, Ordering::SeqCst);
     assert!(due(&kernel).is_empty());
@@ -144,6 +145,7 @@ fn a_tick_that_ran_on_its_row_rearms_from_what_the_row_reads_after_it() {
     let kernel = kernel(Arc::clone(&clock));
     arm(&kernel, None, 500);
     clock.store(1_800_000_000_500, Ordering::SeqCst);
+    assert_eq!(due(&kernel), vec![pair("Timer", "fire")], "control: the row is due before its tick runs");
     run_tick(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), None, "the tick cleared its instant");
     assert!(due(&kernel).is_empty());
@@ -155,6 +157,7 @@ fn a_row_fires_once_at_its_instant_even_when_its_tick_leaves_the_instant_unchang
     let kernel = kernel(Arc::clone(&clock));
     kernel.program_turn().dispatch("Timer", None, "ASK", Value::Null).unwrap();
     clock.store(1_800_000_001_000, Ordering::SeqCst);
+    assert_eq!(due(&kernel), vec![pair("Timer", "askingStateTimeout")], "control: the row is due before its tick runs");
     run_tick(&kernel, "askingStateTimeout");
     clock.store(1_800_000_001_016, Ordering::SeqCst);
     assert!(due(&kernel).is_empty(), "the bounded tick ran and its row is still asking: it does not fire again");
@@ -181,6 +184,17 @@ fn control_outside_its_states_a_deadline_tick_is_not_armed() {
     kernel.program_turn().dispatch("Timer", None, "ASK", Value::Null).unwrap();
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     assert!(!due(&kernel).iter().any(|(_, tick)| tick == "fire"), "the row is asking, not armed");
+
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"][0]["to"] = json!("idle");
+    let now = Arc::clone(&clock);
+    let held_instant = crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(from_json_value(&program).unwrap());
+    arm(&held_instant, None, 500);
+    clock.store(1_800_000_001_500, Ordering::SeqCst);
+    assert!(!due(&held_instant).iter().any(|(_, tick)| tick == "fire"), "a row holding a passed instant outside `armed` is not due");
+    assert!(!fire(&held_instant));
 }
 
 #[test]
@@ -239,6 +253,8 @@ fn a_deadline_armed_in_a_viewers_session_is_held_for_that_sessions_row() {
         arm(&kernel, Some("ana"), 500);
     }
     assert!(kernel.next_deadline_ms().is_some(), "the row a viewer's session armed holds no deadline");
+    kernel.free_session("ana");
+    assert_eq!(kernel.next_deadline_ms(), None, "the deadline was held for a row other than that session's");
 }
 
 #[test]
@@ -316,6 +332,11 @@ fn control_two_sessions_at_one_instant_hold_two_rows() {
     let kernel = kernel(Arc::clone(&clock));
     arm_in(&kernel, "ana", 500);
     arm_in(&kernel, "ben", 500);
+    let apart = self::kernel(Arc::clone(&clock));
+    arm_in(&apart, "ana", 500);
+    arm_in(&apart, "ben", 500);
+    apart.free_session("ana");
+    assert_eq!(apart.next_deadline_ms(), Some(1_800_000_000_500.0), "ben holds a row of his own");
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     send_due(&kernel, "fire");
     assert_eq!(kernel.next_deadline_ms(), None, "both rows fired, each clearing its instant");
@@ -348,6 +369,7 @@ fn a_freed_sessions_deadline_is_dropped() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = kernel(Arc::clone(&clock));
     arm_in(&kernel, "ana", 500);
+    assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "control: the row was armed");
     kernel.free_session("ana");
     assert_eq!(kernel.next_deadline_ms(), None);
     clock.store(1_800_000_000_500, Ordering::SeqCst);

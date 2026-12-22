@@ -3,6 +3,27 @@
 use super::*;
 use orbital_core_base::identity::{EventId, OrbitalId, TraitId};
 
+/// One event `trait_name` sends from `source`; `facts` are the step's when a step emitted it.
+#[derive(Clone, Copy)]
+pub(super) struct Emitted<'a> {
+    pub(super) trait_name: &'a str,
+    pub(super) source: &'a BusEventSource,
+    pub(super) event: &'a str,
+    pub(super) payload: &'a Value,
+    pub(super) facts: Option<&'a envelope::ListenFacts<'a>>,
+}
+
+/// One processed step, as [`RuntimeKernel::step_followups`] reads it.
+pub(super) struct SteppedEvent<'a> {
+    pub(super) trait_name: &'a str,
+    pub(super) event: &'a str,
+    pub(super) payload: &'a Value,
+    pub(super) result: Option<&'a ProcessEventResult>,
+    pub(super) direct_scopes: &'a [String],
+    pub(super) fans_out: bool,
+    pub(super) viewer: Option<&'a Value>,
+}
+
 impl RuntimeKernel {
 
     /// The embedded children `result`, a step of `def`, composes.
@@ -196,7 +217,7 @@ impl RuntimeKernel {
                 continue;
             };
             if let Some(trait_name) = emitted.source.as_ref().and_then(|source| source.r#trait.clone()) {
-                self.redact_sealed_payload(&trait_name, &emitted.event.clone(), &mut emitted.payload);
+                self.redact_sealed_payload(&trait_name, &emitted.event, &mut emitted.payload);
             }
         }
     }
@@ -358,7 +379,7 @@ impl crate::kernel::Turn<'_> {
         let Some(page) = self.session_page() else {
             return listeners;
         };
-        let placement = self.page_placement();
+        let placement = self.kernel().page_placement();
         let Some(open) = placement.by_page.get(&*page) else {
             return listeners;
         };
@@ -371,30 +392,18 @@ impl crate::kernel::Turn<'_> {
     /// What a processed step queues next: the trait's own emits it handles from its new
     /// state (the same-trait cascade, Runtime Spec 5.3, which runs before any fan-out)
     /// and every listener target of the dispatched event and of each emit.
-    pub(super) fn step_followups(
-        &self,
-        trait_name: &str,
-        event: &str,
-        payload: &Value,
-        result: Option<&ProcessEventResult>,
-        direct_scopes: &[String],
-        fans_out: bool,
-        viewer: Option<&Value>,
-    ) -> StepFollowups {
+    pub(super) fn step_followups(&self, step: SteppedEvent<'_>) -> StepFollowups {
+        let SteppedEvent { trait_name, event, payload, result, direct_scopes, fans_out, viewer } = step;
         let facts = result.zip(viewer).map(|(emitted_by, user)| envelope::ListenFacts { user, emitted_by });
-        let source = self.emit_source_on(trait_name, result.map_or(RUNTIME_SINGLETON, |r| r.entity_id.as_str()));
+        let source = self.kernel().emit_source_on(trait_name, result.map_or(RUNTIME_SINGLETON, |r| r.entity_id.as_str()));
         let mut own: Vec<CascadeItem> = Vec::new();
         let mut fanned = Vec::new();
         let mut consumed_emits = Vec::new();
         if fans_out {
             self.collect_listener_targets_in(
-                &source,
-                trait_name,
-                event,
-                payload,
+                Emitted { trait_name, source: &source, event, payload, facts: facts.as_ref() },
                 direct_scopes,
                 &mut fanned,
-                facts.as_ref(),
             );
         }
         for (index, er) in result
@@ -411,24 +420,20 @@ impl crate::kernel::Turn<'_> {
             } = &er.effect
             {
                 let handled = result.is_some_and(|r| {
-                    r.executed && self.trait_handles(trait_name, &r.new_state, emitted)
+                    r.executed && self.kernel().trait_handles(trait_name, &r.new_state, emitted)
                 });
-                if result.is_some_and(|r| r.executed) && self.heard_off_client(emitted, &source) {
-                    if let Some(collector) = self.server_leg_collector() {
+                if result.is_some_and(|r| r.executed) && self.kernel().heard_off_client(emitted, &source) {
+                    if let Some(collector) = self.kernel().server_leg_collector() {
                         collector.delegate_as(trait_name, &er.effect);
                     }
                 }
                 let (own_before, fanned_before) = (own.len(), fanned.len());
-                self.emit_followup_in(
-                    trait_name,
-                    &source,
+                self.emit_followup(
+                    Emitted { trait_name, source: &source, event: emitted, payload: ep, facts: facts.as_ref() },
                     handled,
                     er.completion,
-                    emitted,
-                    ep,
                     &mut own,
                     &mut fanned,
-                    facts.as_ref(),
                 );
                 if own.len() > own_before || fanned.len() > fanned_before {
                     consumed_emits.push(index);
@@ -447,7 +452,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         if let Some(result) = result.filter(|r| r.executed) {
-            let mut repaints = self.first_repaints(trait_name, result, Arc::default());
+            let mut repaints = self.kernel().first_repaints(trait_name, result, Arc::default());
             repaints.append(&mut own);
             own = repaints;
         }
@@ -458,37 +463,17 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// What one `emit` queues: the emitter's own arm for it (when `handled`, the same-trait
-    /// cascade) and every listener target.
-    #[allow(clippy::too_many_arguments)]
+    /// What one `emit` queues: the emitter's own arm for it (when `handled`) and every listener target; a step's
+    /// `facts` feed its listeners' `with` mappings.
     pub(super) fn emit_followup(
         &self,
-        trait_name: &str,
-        source: &BusEventSource,
+        emit: Emitted<'_>,
         handled: bool,
         completion: bool,
-        emitted: &str,
-        payload: &Value,
         own: &mut Vec<CascadeItem>,
         fanned: &mut Vec<CascadeItem>,
     ) {
-        self.emit_followup_in(trait_name, source, handled, completion, emitted, payload, own, fanned, None);
-    }
-
-    /// [`Self::emit_followup`] for an `emit` a step made: its listeners' `with` mappings read that step's facts.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_followup_in(
-        &self,
-        trait_name: &str,
-        source: &BusEventSource,
-        handled: bool,
-        completion: bool,
-        emitted: &str,
-        payload: &Value,
-        own: &mut Vec<CascadeItem>,
-        fanned: &mut Vec<CascadeItem>,
-        facts: Option<&envelope::ListenFacts<'_>>,
-    ) {
+        let Emitted { trait_name, source, event: emitted, payload, .. } = emit;
         if handled {
             let shared = Arc::new(payload.clone());
             own.push(CascadeItem {
@@ -510,7 +495,7 @@ impl crate::kernel::Turn<'_> {
             });
         }
         let fanned_before = fanned.len();
-        self.collect_listener_targets_in(source, trait_name, emitted, payload, &[], fanned, facts);
+        self.collect_listener_targets_in(emit, &[], fanned);
         for item in &mut fanned[fanned_before..] {
             item.completion = completion;
         }
@@ -525,31 +510,28 @@ impl crate::kernel::Turn<'_> {
         direct_scopes: &[String],
         out: &mut Vec<CascadeItem>,
     ) {
-        self.collect_listener_targets_in(source, source_trait, event, source_payload, direct_scopes, out, None);
+        let emit = Emitted { trait_name: source_trait, source, event, payload: source_payload, facts: None };
+        self.collect_listener_targets_in(emit, direct_scopes, out);
     }
 
     /// [`Self::collect_listener_targets`] for an event a step emitted: a `with` mapping reads that step's `@user` and `@entity`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn collect_listener_targets_in(
         &self,
-        source: &BusEventSource,
-        source_trait: &str,
-        event: &str,
-        source_payload: &Value,
+        emit: Emitted<'_>,
         direct_scopes: &[String],
         out: &mut Vec<CascadeItem>,
-        facts: Option<&envelope::ListenFacts<'_>>,
     ) {
-        let listeners = self.local_only(self.program().listeners.matching(event, source));
-        let listeners = self.without_browser_listeners(listeners);
+        let Emitted { trait_name: source_trait, source, event, payload: source_payload, facts } = emit;
+        let listeners = self.kernel().local_only(self.kernel().program().listeners.matching(event, source));
+        let listeners = self.kernel().without_browser_listeners(listeners);
         let listeners = self.on_open_page(event, listeners);
         let islands = self.islands();
         let listeners: Vec<_> = listeners
             .into_iter()
-            .filter(|listener| self.pending_listener_guard_admits(listener, source_payload, &self.steps(), islands.as_ref()))
-            .filter(|listener| match self.ensure_trait_loaded(&listener.trait_name) {
+            .filter(|listener| self.kernel().pending_listener_guard_admits(listener, source_payload, &self.steps(), islands.as_ref()))
+            .filter(|listener| match self.kernel().ensure_trait_loaded(&listener.trait_name) {
                 Ok(()) => true,
-                Err(_) if self.host_reads_lazy_files() => {
+                Err(_) if self.kernel().host_reads_lazy_files() => {
                     tracing::debug!(trait_name = %listener.trait_name, "lazy listener skipped: its host reads the page's file when it opens, and none opened");
                     false
                 }

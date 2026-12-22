@@ -7,7 +7,17 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+/// Called once: `None` runs the job, `Some` says why no thread could run it.
+pub(crate) type Job = Box<dyn FnOnce(Option<std::io::Error>) + Send + 'static>;
+
+/// A job with nobody to tell: one that cannot run is dropped.
+pub(crate) fn job(run: impl FnOnce() + Send + 'static) -> Job {
+    Box::new(move |refused| {
+        if refused.is_none() {
+            run();
+        }
+    })
+}
 
 #[derive(Default)]
 struct State {
@@ -32,16 +42,18 @@ impl State {
         self.queued += 1;
     }
 
-    fn unpush(&mut self, owner: usize) {
-        if let Some(queue) = self.queues.get_mut(&owner) {
-            if queue.pop_back().is_some() {
-                self.queued -= 1;
-            }
-            if queue.is_empty() {
-                self.queues.remove(&owner);
-                self.ring.retain(|o| *o != owner);
-            }
+    /// The owner's last queued job, handed back so its drop runs outside the state lock (EXEC-CONC-15).
+    fn unpush(&mut self, owner: usize) -> Option<Job> {
+        let queue = self.queues.get_mut(&owner)?;
+        let job = queue.pop_back();
+        if job.is_some() {
+            self.queued -= 1;
         }
+        if queue.is_empty() {
+            self.queues.remove(&owner);
+            self.ring.retain(|o| *o != owner);
+        }
+        job
     }
 
     /// The next job round-robin across owners, skipping an owner already running `share` jobs; jobs no program owns are
@@ -122,9 +134,14 @@ impl Workers {
     }
 
     /// Run `job` on a waiting worker, or on a new one when none is waiting, within the owner's share (a program instance, named by the address of its completions) of the pool.
-    pub(crate) fn submit_for(self: &Arc<Self>, owner: usize, job: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    pub(crate) fn submit_for(self: &Arc<Self>, owner: usize, run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        self.submit_job(owner, job(run))
+    }
+
+    /// [`Self::submit_for`] for a job told why when no thread can run it.
+    pub(crate) fn submit_job(self: &Arc<Self>, owner: usize, job: Job) -> std::io::Result<()> {
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.push(owner, Box::new(job));
+        state.push(owner, job);
         if let Some(waiting) = state.idle.pop() {
             waiting.notify_one();
             return Ok(());
@@ -145,7 +162,11 @@ impl Workers {
             let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             state.threads -= 1;
             if state.threads == 0 {
-                state.unpush(owner);
+                let unstarted = state.unpush(owner);
+                drop(state);
+                if let Some(unstarted) = unstarted {
+                    unstarted(Some(std::io::Error::new(error.kind(), error.to_string())));
+                }
                 return Err(error);
             }
         }
@@ -157,7 +178,7 @@ impl Workers {
         loop {
             if let Some((owner, job)) = state.take(self.share) {
                 drop(state);
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || job(None))).is_err() {
                     tracing::error!("a deferred ask panicked on its worker");
                 }
                 state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -187,6 +208,37 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+
+    struct SubmitsOnDrop(Arc<Workers>, mpsc::Sender<bool>);
+
+    impl Drop for SubmitsOnDrop {
+        fn drop(&mut self) {
+            let unlocked = self.0.state.try_lock().is_ok();
+            let done = self.1.clone();
+            if unlocked {
+                self.0.submit(move || done.send(true).unwrap()).unwrap();
+            } else {
+                done.send(false).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_unpushed_on_a_failed_spawn_is_dropped_outside_the_lock() {
+        let workers = Workers::new(Duration::from_secs(5));
+        let (tx, rx) = mpsc::channel();
+        let held = SubmitsOnDrop(Arc::clone(&workers), tx);
+        let unstarted = {
+            let mut state = workers.state.lock().unwrap();
+            state.push(1, job(move || drop(held)));
+            let unstarted = state.unpush(1);
+            assert!(rx.try_recv().is_err(), "the job outlives the guard");
+            assert_eq!(state.queued, 0, "control: the job left the queue");
+            unstarted
+        };
+        drop(unstarted);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "its drop submits another job, which runs");
+    }
 
     #[test]
     fn a_job_runs_on_a_worker() {

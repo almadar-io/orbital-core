@@ -139,7 +139,7 @@ impl crate::kernel::Turn<'_> {
     /// `f` over this thread's session's frame table: an empty one when the session holds none.
     pub(super) fn with_frames<R>(&self, f: impl FnOnce(&frame_table::FrameTable) -> R) -> R {
         match self.session_key() {
-            Some(session) => self.records.read_or_empty(&session, |record| f(&record.frames)),
+            Some(session) => self.kernel().records.read_or_empty(&session, |record| f(&record.frames)),
             None => f(&frame_table::FrameTable::default()),
         }
     }
@@ -147,7 +147,7 @@ impl crate::kernel::Turn<'_> {
     /// `f` over this thread's session's frame table, which it holds the record to write.
     pub(super) fn with_frames_mut<R>(&self, f: impl FnOnce(&mut frame_table::FrameTable) -> R) -> R {
         match self.session_key() {
-            Some(session) => self.records.write_frames_with(&session, f),
+            Some(session) => self.kernel().records.write_frames_with(&session, f),
             None => f(&mut frame_table::FrameTable::default()),
         }
     }
@@ -155,32 +155,32 @@ impl crate::kernel::Turn<'_> {
     /// The row id a carried row named for the frame at `(key, row)` in this thread's session, if one did.
     pub(super) fn carried_row(&self, key: &str, row: &str) -> Option<String> {
         let session = self.session_key()?;
-        self.records.read_or_empty(&session, |record| frame_table::slot_get(&record.carried_rows, key, row).cloned())
+        self.kernel().records.read_or_empty(&session, |record| frame_table::slot_get(&record.carried_rows, key, row).cloned())
     }
 
     /// Note that the frame at `slot` reads the row `id` named, or that it reads its own.
     pub(super) fn set_carried_row(&self, slot: (String, String), id: Option<String>) {
         if let Some(session) = self.session_key() {
-            self.records.set_carried_row(&session, slot, id);
+            self.kernel().records.set_carried_row(&session, slot, id);
         }
     }
 
     /// `trait_name`'s instance `row`, copied. It lives in the record of the process that owns the row, keyed by trait and
     /// row alone (see [`Self::row_process`]).
     pub(super) fn held_state(&self, trait_name: &str, row: &str) -> Option<TraitState> {
-        self.with_row_process(trait_name, row, |process| self.records.state_in(process, trait_name, row)).flatten()
+        self.with_row_process(trait_name, row, |process| self.kernel().records.state_in(process, trait_name, row)).flatten()
     }
 
     /// `f` over `trait_name`'s instance `row` when it is held.
     pub(super) fn with_held_state<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&TraitState) -> R) -> Option<R> {
-        self.with_row_process(trait_name, row, |process| self.records.read_at(process, |record| record.states.get_state(trait_name, Some(row)).map(f)))
+        self.with_row_process(trait_name, row, |process| self.kernel().records.read_at(process, |record| record.states.get_state(trait_name, Some(row)).map(f)))
             .flatten()
             .flatten()
     }
 
     /// `trait_name`'s instance `row` goes from the record that holds it.
     pub(super) fn remove_instance(&self, trait_name: &str, row: &str) {
-        self.with_row_process(trait_name, row, |process| self.records.remove_state(process, trait_name, row));
+        self.with_row_process(trait_name, row, |process| self.kernel().records.remove_state(process, trait_name, row));
     }
 
     /// The instance's own entity id when it belongs to the current session, else `None`.
@@ -215,7 +215,7 @@ impl crate::kernel::Turn<'_> {
         entity_type: &str,
         entity_id: &str,
     ) -> SharedEntity {
-        self.read_entity_under(&self.frame_key_for(trait_name, entity_type), trait_name, entity_type, entity_id)
+        self.read_entity_under(&self.kernel().frame_key_for(trait_name, entity_type), trait_name, entity_type, entity_id)
     }
 
     /// [`Self::read_trait_entity`] for the frame slot already found.
@@ -234,7 +234,7 @@ impl crate::kernel::Turn<'_> {
         self.stamp_new_instance(key, trait_name, entity_type, entity_id);
         let frame = self.with_frames(|frames| frames.get_at(key, entity_id).cloned()).unwrap_or_default();
         let entity = self.unframed_entity_under(key, entity_type, entity_id).merged(&frame);
-        if self.shared_intrinsic_fields(entity_type).is_some() {
+        if self.kernel().shared_intrinsic_fields(entity_type).is_some() {
             let own = self.with_frames(|frames| frames.get_at(trait_name, entity_id).cloned()).unwrap_or_default();
             return entity.merged(&own);
         }
@@ -243,7 +243,7 @@ impl crate::kernel::Turn<'_> {
 
     /// A trait's `@entity` before any frame: declared field defaults, then its row.
     pub(super) fn unframed_trait_entity(&self, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
-        self.unframed_entity_under(&self.frame_key_for(trait_name, entity_type), entity_type, entity_id)
+        self.unframed_entity_under(&self.kernel().frame_key_for(trait_name, entity_type), entity_type, entity_id)
     }
 
     /// The store row the instance at frame `slot` reads under its frame, as the store holds it.
@@ -256,7 +256,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::unframed_trait_entity`] for the frame found under `key`.
     fn unframed_entity_under(&self, key: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
         let defaults = self
-            .program().entity_defaults
+            .kernel().program().entity_defaults
             .get(entity_type)
             .cloned()
             .unwrap_or_default();
@@ -282,17 +282,17 @@ impl crate::kernel::Turn<'_> {
     /// first exists and kept in that frame, so a read before the first write and every later read show one instant. An
     /// `@intrinsic` field of a `[shared]` entity is the trait's own: its default is kept in the trait's own frame.
     fn stamp_new_instance(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) {
-        let Some(def) = self.program().entity_definitions.get(entity_type).cloned() else {
+        let Some(def) = self.kernel().program().entity_definitions.get(entity_type).cloned() else {
             return;
         };
         if def.persistence != Some(orbital_core_base::schema::Persistence::Runtime) {
             return;
         }
         if crate::entity_access::has_runtime_now_defaults(&def) {
-            self.stamp_frame(key, entity_type, entity_id, crate::entity_access::now_defaults(&def));
+            self.stamp_frame(key, entity_type, entity_id, crate::entity_access::now_defaults(&def.fields, false));
         }
         if def.shared && crate::entity_access::has_intrinsic_now_defaults(&def) {
-            self.stamp_frame(trait_name, entity_type, entity_id, crate::entity_access::intrinsic_now_defaults(&def));
+            self.stamp_frame(trait_name, entity_type, entity_id, crate::entity_access::now_defaults(&def.fields, true));
         }
     }
 
@@ -302,7 +302,7 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         let unframed = self.unframed_entity_under(key, entity_type, entity_id);
-        let now = self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now());
+        let now = self.scratch().dispatch_now.read().unwrap_or_else(|| self.kernel().clock_now());
         let mut stamp = SharedEntity::empty_object();
         for (name, shape) in stamps {
             if unframed.get(&name).is_none_or(|held| held.is_null()) {
@@ -327,7 +327,7 @@ impl crate::kernel::Turn<'_> {
     /// The trait's `@entity` as the step about to run reads it, as the kernel holds it.
     pub(super) fn step_frame(&self, trait_name: &str, entity_id: &str) -> SharedEntity {
         let entity_type = self
-            .program().trait_definitions
+            .kernel().program().trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
@@ -342,12 +342,12 @@ impl crate::kernel::Turn<'_> {
         entity_id: &str,
         writes: &SharedEntity,
     ) {
-        let split = self.split_intrinsic(entity_type, writes);
+        let split = self.kernel().split_intrinsic(entity_type, writes);
         let (shared_writes, own_writes) = match &split {
             Some((shared, own)) => (shared, Some(own)),
             None => (writes, None),
         };
-        let key = self.frame_key_for(trait_name, entity_type);
+        let key = self.kernel().frame_key_for(trait_name, entity_type);
         self.stamp_new_instance(&key, trait_name, entity_type, entity_id);
         self.with_frames_mut(|frames| {
             if shared_writes.fields().is_some_and(|f| !f.is_empty()) || own_writes.is_none() {
@@ -384,12 +384,12 @@ impl crate::kernel::Turn<'_> {
     /// The entity `trait_name`'s frames hold for `eid`, shared and uncopied; null when no frame holds it.
     pub(super) fn held_frame_entity(&self, trait_name: &str, eid: &str) -> SharedEntity {
         let entity_type = self
-            .program().trait_definitions
+            .kernel().program().trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
-        let key = self.frame_key_for(trait_name, &entity_type);
-        let intrinsic = self.shared_intrinsic_fields(&entity_type).is_some();
+        let key = self.kernel().frame_key_for(trait_name, &entity_type);
+        let intrinsic = self.kernel().shared_intrinsic_fields(&entity_type).is_some();
         self.with_frames(|frames| {
             let shared = frames.get_at(&key, eid);
             let own = intrinsic.then(|| frames.get_at(trait_name, eid)).flatten();
@@ -424,15 +424,15 @@ impl crate::kernel::Turn<'_> {
             let _ = self.create_instance_then(trait_name, eid, now_ms, |state| state.transition_to(&snapshot.state, now_ms));
         }
         let entity_type = self
-            .program().trait_definitions
+            .kernel().program().trait_definitions
             .get(trait_name)
             .and_then(|d| d.linked_entity.clone())
             .unwrap_or_else(|| trait_name.to_string());
         // REPLACE the frame, never merge: a later commit may have added fields a merge would keep. A `Null` snapshot means there was no frame.
-        let key = self.frame_key_for(trait_name, &entity_type);
+        let key = self.kernel().frame_key_for(trait_name, &entity_type);
         let restored = SharedEntity::from_value(snapshot.entity);
-        let split = self.split_intrinsic(&entity_type, &restored).or_else(|| {
-            (restored.is_null() && self.shared_intrinsic_fields(&entity_type).is_some())
+        let split = self.kernel().split_intrinsic(&entity_type, &restored).or_else(|| {
+            (restored.is_null() && self.kernel().shared_intrinsic_fields(&entity_type).is_some())
                 .then(|| (SharedEntity::empty_object(), SharedEntity::empty_object()))
         });
         self.with_frames_mut(|frames| {
@@ -459,11 +459,11 @@ impl crate::kernel::Turn<'_> {
     ) -> BTreeMap<String, (String, DispatchMode)> {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let defs: Vec<Arc<TraitDefinition>> =
-            self.program().trait_definitions.values().cloned().collect();
+            self.kernel().program().trait_definitions.values().cloned().collect();
         defs.iter()
             .map(|def| {
                 let state = self.current_state_name(&def.name, Some(eid));
-                (def.name.clone(), (state, self.dispatch_mode_of(def)))
+                (def.name.clone(), (state, self.kernel().dispatch_mode_of(def)))
             })
             .collect()
     }
@@ -480,18 +480,18 @@ impl crate::kernel::Turn<'_> {
 
     /// The in-flight dispatch's `now` stamp, else the kernel clock.
     pub(super) fn stamp_now(&self) -> f64 {
-        self.scratch().dispatch_now.read().unwrap_or_else(|| self.clock_now())
+        self.scratch().dispatch_now.read().unwrap_or_else(|| self.kernel().clock_now())
     }
 
     /// Reset a trait instance to its initial state.
     pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {
         let row = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let now_ms = self.entry_ms();
-        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
+        let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
             return;
         };
         let _ = self.with_row_process(trait_name, row, |process| {
-            self.records.reset_trait_in(process, &trait_def, row, now_ms)
+            self.kernel().records.reset_trait_in(process, &trait_def, row, now_ms)
         });
     }
 
@@ -500,7 +500,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(state) = self.with_held_state(trait_name, entity_id.unwrap_or(RUNTIME_SINGLETON), |state| state.current_state.clone()) {
             return state;
         }
-        self.program().trait_definitions
+        self.kernel().program().trait_definitions
             .get(trait_name)
             .and_then(|d| {
                 orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(d)

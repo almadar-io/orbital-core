@@ -87,7 +87,7 @@ impl RuntimeKernel {
                 }
             }
             ClockCommand::Take { now, session } => {
-                let due = self.take_due_ticks(*now as u64, *now as i64, session.as_deref()).map_err(|message| ProcFailure::new("invalid", format!("take: {message}")))?;
+                let due = self.take_due_ticks(*now as u64, *now as i64, session.as_deref());
                 let ticks = due
                     .into_iter()
                     .flat_map(|tick| match tick {
@@ -105,6 +105,10 @@ impl RuntimeKernel {
                         DueTick::Rows { trait_name, tick, session, rows } => {
                             let rows = rows.into_iter().map(|(_, row)| if row == RUNTIME_SINGLETON { String::new() } else { row }).collect();
                             vec![tick_answer(trait_name, tick, rows, session.as_deref())]
+                        }
+                        DueTick::Failed { trait_name, tick, message } => {
+                            self.note_take_failed(&trait_name, &tick, &message);
+                            Vec::new()
                         }
                     })
                     .collect::<Vec<_>>();

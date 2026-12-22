@@ -444,7 +444,7 @@ fn completion_sink(
     let seen: Seen = Arc::default();
     let sink = orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |_: &_, request: &orbital_core_runtime::resumable::IoRequest| {
+        crate::support::answers(move |_: &_, request: &orbital_core_runtime::resumable::IoRequest| {
             orbital_core_runtime::resumable::BlockingHost { source: store.as_ref(), service: Some(gate_host.clone()), substrate: None }
                 .answer(request)
         }),
@@ -476,11 +476,24 @@ fn parked_n(sink: &orbital_core_runtime::os_host::completion::KernelCompletionSi
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut held = Vec::new();
     while held.len() < count {
-        held.extend(sink.take_parked());
+        held.extend(take_offered(sink));
         assert!(std::time::Instant::now() < deadline, "the completion was never parked");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     held
+}
+
+/// Every held completion, offered and then taken as a `.lolo` kernel begins it, in arrival order.
+fn take_offered(sink: &orbital_core_runtime::os_host::completion::KernelCompletionSink) -> Vec<orbital_core_runtime::os_host::completion::ParkedCompletion> {
+    use orbital_core_runtime::os_host::completion::TakenRun;
+    sink.offered_runs()
+        .iter()
+        .filter_map(|offered| offered.get("run").and_then(|run| run.as_str()))
+        .filter_map(|run| match sink.take_held(run)? {
+            TakenRun::Completion(parked) => Some(parked),
+            TakenRun::Tick { .. } => None,
+        })
+        .collect()
 }
 
 /// Resume a parked dispatch to its end: its service ask answered `service`, its row asks by `store`.
@@ -753,7 +766,7 @@ fn asking_kernel(keyed: bool) -> Asking {
     let done: Done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let ran = result.unwrap().iter().filter(|(_, r)| r.executed).map(|(t, _)| t.clone()).collect();
             done.lock().unwrap().send((event.to_string(), ran)).unwrap();
@@ -877,7 +890,7 @@ fn asking_service_kernel() -> (Asking, std::sync::mpsc::Receiver<()>, std::sync:
     let done: Done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let ran = result.unwrap().iter().filter(|(_, r)| r.executed).map(|(t, _)| t.clone()).collect();
             done.lock().unwrap().send((event.to_string(), ran)).unwrap();
@@ -1006,7 +1019,7 @@ fn live_kernel_over(
     let done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             let payload = result.unwrap().first().map(|(_, r)| serde_json::to_value(&*r.payload).unwrap()).unwrap_or_default();
             std::thread::sleep(reading);
@@ -1210,7 +1223,7 @@ fn reading_kernel() -> Reading {
     let done = std::sync::Mutex::new(tx);
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(move |_: &orbital_core_runtime::resumable::CallSite, event: &str, _: &orbital_core_base::value::Value, _: Option<&str>, result: Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError>| {
             result.unwrap();
             done.lock().unwrap().send(event.to_string()).unwrap();
@@ -1338,7 +1351,7 @@ fn a_sink_parking_completions_holds_each_for_a_lolo_kernel_and_runs_nothing() {
     assert_eq!(tally_n(&kernel), serde_json::Value::Null, "a parked completion ran natively: the trait was touched");
     assert_eq!(parked.len(), 1);
     assert_eq!((parked[0].event.as_str(), parked[0].key.as_str(), parked[0].site.trait_name.as_str()), ("BUMP", "k9", "Counter"));
-    assert!(sink.take_parked().is_empty(), "a parked completion is handed over once");
+    assert!(take_offered(&sink).is_empty(), "a parked completion is handed over once");
 }
 
 #[test]
@@ -1350,7 +1363,7 @@ fn control_a_sink_not_parking_runs_the_completion_natively() {
     booked(&sink, "k9", &bump_site());
     sink.complete(&bump_site(), "k9", Ok(Value::Null));
     assert_eq!(told(&seen, 1), vec![serde_json::json!(1)]);
-    assert!(sink.take_parked().is_empty());
+    assert!(take_offered(&sink).is_empty());
 }
 
 #[test]

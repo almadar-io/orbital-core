@@ -251,11 +251,22 @@ pub(crate) struct DispatchRun {
     /// One step and no cascade (`kernel/step` on a hosted guest, EXEC-METAL-7): the seed steps on its trait alone, its asks
     /// parking and resuming as any run's, and nothing it emits, releases or drops is queued.
     isolated: bool,
+    /// Set on the isolated run of a guest with no host. Boxed: the layout pins hold the run's size.
+    pub(in crate::kernel) contained: Option<Box<Contained>>,
     /// Open from the run's start to its end, across every ask it parks on.
     span: tracing::Span,
     /// Who the run steps for, fixed when it starts (the thread that drives it later decides nothing). Boxed: the layout
     /// pins hold the run's size.
     context: Box<viewer_scope::RunContext>,
+}
+
+/// The `kernel/step` of a guest with no host: one seed stepped as `process_event` steps it, answered unreleased.
+pub(crate) struct Contained {
+    /// A delivery step's `@event`; a step that is no delivery reads none.
+    pub(crate) view: Option<crate::kernel::DispatchView>,
+    pub(crate) guards_only: bool,
+    /// A dry step: the traits of each store driver it asks, as they stood.
+    pub(in crate::kernel) held: Option<Arc<orbital_core_base::sync::Mutex<Vec<crate::kernel::kernel_introspect::StepRestore>>>>,
 }
 
 impl DispatchRun {
@@ -426,8 +437,9 @@ impl crate::kernel::Turn<'_> {
         let admission = Admission::default();
         let landing = match self.post_entry(Self::envelope_start(Arc::clone(&judged), Arc::clone(&admission), envelope)) {
             drive::Entry::Sent { reply, program, here } => {
-                if let Some(runner) = here.then(|| program.here_runner.read().clone()).flatten() {
-                    let _drained = super::scheduler::serve::serve_queue_until(Some(runner.queue()), &|| reply.ready(), super::scheduler::serve::OnIdle::Return);
+                if let Some(runner) = here.then(|| program.here_runner.get()).flatten() {
+                    (reply.landing())(super::scheduler::host_wait::queue_wake(program.owner_pool()));
+                    let _drained = super::scheduler::serve::serve_queue_until(runner.queue(), &|| reply.ready(), super::scheduler::serve::OnIdle::Return);
                 }
                 Landing::Sent(reply)
             }
@@ -454,7 +466,7 @@ impl crate::kernel::Turn<'_> {
                 }
             };
             *admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(super::envelope::AdmittedId::new(
-                Arc::clone(&kernel.deliveries),
+                Arc::clone(&kernel.kernel().deliveries),
                 &envelope.from.instance,
                 envelope.seq,
                 &envelope.id,
@@ -479,8 +491,8 @@ impl crate::kernel::Turn<'_> {
         else {
             return true;
         };
-        let source = self.emit_source(source_trait);
-        let Some(guard) = self
+        let source = self.kernel().emit_source(source_trait);
+        let Some(guard) = self.kernel()
             .program()
             .listeners
             .matching(&listen.event, &source)
@@ -494,14 +506,23 @@ impl crate::kernel::Turn<'_> {
             return false;
         };
         let from = self.current_state_name(target, None);
-        self.listen_guard_passes(&guard, target, crate::process_result::RUNTIME_SINGLETON, &listen.payload, &from, self.stamp_now(), &viewer, &crate::kernel::DispatchView::default())
+        self.listen_guard_passes(crate::kernel::ListenGuard {
+            guard: &guard,
+            trait_name: target,
+            row: crate::process_result::RUNTIME_SINGLETON,
+            source_payload: &listen.payload,
+            from: &from,
+            now: self.stamp_now(),
+            user: &viewer,
+            view: &crate::kernel::DispatchView::default(),
+        })
     }
 
     #[cfg(any(test, feature = "test-support"))]
     /// [`Self::dispatch_envelope`] as a resumable dispatch: the host answers the dispatch's asks, and `Accepted`
     /// is its `Progress::Done`.
     pub(crate) fn start_dispatch_envelope(&self, envelope: Envelope) -> InboundStart {
-        if let Err(error) = self.program_turn().admit_entry() {
+        if let Err(error) = self.kernel().program_turn().admit_entry() {
             return InboundStart::Admitted(Box::new(Err(error.into())));
         }
         let admitted = match self.admit_envelope(&envelope) {
@@ -534,3 +555,33 @@ pub(crate) use units::{CalledReply, CalledUnit};
 mod keyed_asker_tests;
 #[cfg(test)]
 mod resumed_identity_tests;
+
+/// Work the asking process runs on its own turns, in steps: a self step is a run of its own, anything another owner does
+/// is a later ask, and each answer resumes the next step through the asker's mailbox (EXEC-CONC-9a).
+pub(crate) enum OwnNext {
+    Run(Box<crate::resumable::DispatchContinuation>, SelfTail),
+    Wait(crate::resumable::GuestWorkOnce, OwnResume),
+    Done(Result<orbital_core_base::value::Value, crate::effects::executor::SubstrateFailure>),
+}
+
+pub(crate) type OwnStart = Box<dyn FnOnce(&crate::kernel::Turn<'_>) -> OwnNext + Send>;
+pub(crate) type SelfTail = Box<dyn FnOnce(&crate::kernel::Turn<'_>, Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>) -> OwnNext + Send>;
+pub(crate) type OwnResume = Box<dyn FnOnce(&crate::kernel::Turn<'_>, Result<orbital_core_base::value::Value, crate::effects::executor::SubstrateFailure>) -> OwnNext + Send>;
+
+pub(crate) struct OwnLeg {
+    pub(crate) answer_to: OwnAnswer,
+    pub(crate) at: OwnAt,
+}
+
+pub(crate) enum OwnAnswer {
+    /// The ask of this dispatch's step that the work answers.
+    Ask(crate::resumable::IoRequest),
+    /// Work posted as an entry of its own.
+    Posted(crate::kernel::guest_hosting::GuestLegDone),
+}
+
+pub(crate) enum OwnAt {
+    Start(OwnStart),
+    Running(Box<crate::resumable::DispatchContinuation>, SelfTail),
+    Waiting(OwnResume, Option<Result<orbital_core_base::value::Value, crate::effects::executor::SubstrateFailure>>),
+}

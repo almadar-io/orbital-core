@@ -47,12 +47,12 @@ fn list_one(row: serde_json::Value) -> (Option<String>, Option<Value>) {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, Default::default());
     kernel.register_schema(schema()).unwrap();
-    let _sink = crate::support::hosted(&kernel, Arc::new(move |_: &_, request: &IoRequest| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(row.clone()))])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    }));
+    })));
     let outcomes = door::run(&kernel.program_turn(), "TaskList", None, "LIST", Value::Null).unwrap();
     let results: Vec<_> = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).collect();
     let error = results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).and_then(|r| r.error.clone());

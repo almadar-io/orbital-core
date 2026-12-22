@@ -10,7 +10,7 @@ use crate::config::DispatchClock;
 use crate::kernel::{RuntimeKernel, TraitSnapshot};
 use crate::process_result::{EffectRun, EffectRunStatus, ProcessEventResult};
 use crate::program_machine::{
-    played_effect, played_ensures, GuardVerdict, PlayRequest, PlayedEffect, PlayedEmit,
+    played_effect, played_ensures, GuardVerdict, Play, PlayRequest, PlayedEffect, PlayedEmit,
     PlayedEnsures, PlayedGuard, PlayedOutcome, PlayedResult, PlayedState, PlayedStep,
 };
 use crate::resumable::{
@@ -464,10 +464,9 @@ pub fn played_steps(
                     StepRefusal::new(format!("trait \"{}\" did not run", request.trait_name))
                 })?;
             let timestamp = i as u64;
-            let event = match (&request.event, &request.tick) {
-                (Some(event), None) => event.clone(),
-                (None, Some(tick)) => orbital_core_base::bus_event::tick_event_key(tick),
-                _ => return Err(StepRefusal::new(format!("request {i} names an `event` or a `tick`, exactly one"))),
+            let (event, tick) = match &request.play {
+                Play::Event { event } => (event.clone(), None),
+                Play::Tick { tick } => (orbital_core_base::bus_event::tick_event_key(tick), Some(tick.clone())),
             };
             let guards = outcome
                 .guards
@@ -501,7 +500,7 @@ pub fn played_steps(
                 trait_name: request.trait_name.clone(),
                 from: request.from.clone(),
                 event: event.clone(),
-                tick: request.tick.clone(),
+                tick,
                 payload: request.payload.clone(),
                 seeds: request.seeds.clone(),
                 result: PlayedResult {
@@ -611,8 +610,10 @@ pub fn step_answer(
         }
     }
     if let IoRequest::GuestWork { work, key: Some(key), site: Some(site), .. } = request {
-        let outcome = work.run().map_err(|failure| crate::agent_ports::failure_payload(&failure));
-        answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Settle(outcome)));
+        for answered in crate::resumable::GuestWorkOnce::start_and_serve(kernel, std::slice::from_ref(work), |work, done| work.start(done), |diverged| Err(diverged.map_or_else(crate::resumable::GuestWorkOnce::unanswered, |e| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, e.to_string())))) {
+            let outcome = answered.map_err(|failure| crate::agent_ports::failure_payload(&failure));
+            answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Settle(outcome)));
+        }
         return IoAnswer::ServiceDeferred;
     }
     match request {
@@ -646,22 +647,6 @@ pub fn step_answer(
     }
 }
 
-/// A replayed dispatch posted as its process's message (EXEC-CONC-1), the scripted asks answered as each parks.
-fn post_start(
-    turn: &crate::kernel::Turn<'_>,
-    session: Option<&str>,
-    trait_name: &str,
-    entity_id: Option<&str>,
-    event: &str,
-    payload: Value,
-    answer: &dyn Fn(&IoRequest) -> IoAnswer,
-) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
-    let (start_trait, row, start_event) = (trait_name.to_string(), entity_id.map(str::to_string), event.to_string());
-    let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None));
-    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, event);
-    turn.post_answered(dispatch, answer)
-}
-
 /// What a step fires: a dispatched event, or a trait's tick as the tick driver runs it.
 #[derive(Clone, Copy)]
 pub enum StepFire<'a> {
@@ -669,25 +654,30 @@ pub enum StepFire<'a> {
     Tick(&'a str),
 }
 
-/// The step's firing posted as its process's message: an event as [`post_start`] posts it, a tick over the trait's rows as
-/// the tick driver's [`RuntimeKernel`] entry runs it.
+/// The step's firing posted as its process's message (EXEC-CONC-1), the scripted asks answered as each parks: an event on
+/// `entity_id`, a tick over the trait's rows as the tick driver's [`RuntimeKernel`] entry runs it (no row, no payload).
 fn post_fire(
     turn: &crate::kernel::Turn<'_>,
     session: Option<&str>,
     trait_name: &str,
+    entity_id: Option<&str>,
     fire: StepFire<'_>,
     payload: Value,
     answer: &dyn Fn(&IoRequest) -> IoAnswer,
 ) -> Result<DispatchOutcomes, crate::resumable::DispatchError> {
-    match fire {
-        StepFire::Event(event) => post_start(turn, session, trait_name, None, event, payload, answer),
-        StepFire::Tick(tick) => {
-            let (start_trait, start_tick) = (trait_name.to_string(), tick.to_string());
-            let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick));
-            let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, &orbital_core_base::bus_event::tick_event_key(tick));
-            turn.post_answered(dispatch, answer)
+    let start_trait = trait_name.to_string();
+    let (named, start): (std::borrow::Cow<'_, str>, crate::kernel::viewer_dispatch::DispatchStart) = match fire {
+        StepFire::Event(event) => {
+            let (row, start_event) = (entity_id.map(str::to_string), event.to_string());
+            (event.into(), Box::new(move |turn| turn.start_dispatch(&start_trait, row.as_deref(), &start_event, payload, None, None)))
         }
-    }
+        StepFire::Tick(tick) => {
+            let start_tick = tick.to_string();
+            (orbital_core_base::bus_event::tick_event_key(tick).into(), Box::new(move |turn| turn.start_dispatch_tick(&start_trait, None, &start_tick)))
+        }
+    };
+    let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start).naming(trait_name, &named);
+    turn.post_answered(dispatch, answer)
 }
 
 /// The dispatch of a replay with no live host: asks answered by [`step_answer`], then each scripted deferring answer and
@@ -708,7 +698,7 @@ pub fn replay_dispatch(
     };
     let turn = if cost { turn.measured() } else { turn };
     let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
-    let dispatched = post_fire(&turn, session, trait_name, fire, payload, &answer).map_err(|e| e.to_string())?;
+    let dispatched = post_fire(&turn, session, trait_name, None, fire, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
     let mut asks = host_asks(&dispatched);
     let mut left_open = Vec::new();
@@ -746,7 +736,7 @@ pub fn replay_dispatch(
         }
         for (ask, outcome) in answered {
             let (Some((event, payload)), Some(completion)) = (route(&ask, &outcome), ask.completion.as_ref()) else { continue };
-            let hops = post_start(&turn, session, &completion.trait_name, completion.entity_id.as_deref(), &event, payload.clone(), &answer);
+            let hops = post_fire(&turn, session, &completion.trait_name, completion.entity_id.as_deref(), StepFire::Event(&event), payload.clone(), &answer);
             if let Ok(hops) = &hops {
                 asks.extend(host_asks(hops));
             }
@@ -874,7 +864,6 @@ fn seed_held_rows(kernel: &RuntimeKernel, i: usize, held: &serde_json::Value) ->
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 /// A step played as a client (`client: true`) and refused as the client channel refuses it: `<code>: <message>`.
 fn client_refusal_text(refused: crate::effects::response::EventResponse) -> String {
     let code = refused
@@ -888,20 +877,26 @@ fn client_refusal_text(refused: crate::effects::response::EventResponse) -> Stri
     format!("{code}: {}", refused.error.unwrap_or_default())
 }
 
-fn play_step(
-    kernel: &RuntimeKernel,
-    clock: &StepClock,
-    credentials: &StepCredentials,
-    answers: &StepAnswers,
-    trait_defs: &BTreeMap<String, Arc<TraitDefinition>>,
-    known: &BTreeMap<String, (String, DispatchMode)>,
-    i: usize,
-    step: &serde_json::Value,
+/// What every step of one [`play_steps`] call is played with.
+struct Playing<'a> {
+    kernel: &'a RuntimeKernel,
+    clock: &'a StepClock,
+    credentials: &'a StepCredentials,
+    answers: &'a StepAnswers,
+    trait_defs: &'a BTreeMap<String, Arc<TraitDefinition>>,
+    known: &'a BTreeMap<String, (String, DispatchMode)>,
     live: bool,
     keep_states: bool,
+}
+
+fn play_step(
+    playing: &Playing<'_>,
+    i: usize,
+    step: &serde_json::Value,
     dispatch: &mut dyn FnMut(&str, StepFire<'_>, Value, Option<f64>, Option<&str>) -> Result<DispatchOutcomes, String>,
     partial: &mut Vec<StepOutcome>,
 ) -> Result<StepResult, String> {
+    let &Playing { kernel, clock, credentials, answers, trait_defs, known, live, keep_states } = playing;
     let field = |key: &str| {
         step[key]
             .as_str()
@@ -1161,23 +1156,11 @@ pub fn play_steps(
 ) -> Result<StepReport, StepRefusal> {
     kernel.set_record_entity_after(record_entity_after);
     let known = kernel.program_turn().trait_snapshot(None);
+    let playing = Playing { kernel, clock, credentials, answers, trait_defs, known: &known, live, keep_states };
     let mut reports = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let mut partial: Vec<StepOutcome> = Vec::new();
-        let played = play_step(
-            kernel,
-            clock,
-            credentials,
-            answers,
-            trait_defs,
-            &known,
-            i,
-            step,
-            live,
-            keep_states,
-            dispatch,
-            &mut partial,
-        );
+        let played = play_step(&playing, i, step, dispatch, &mut partial);
         match played {
             Ok(result) => reports.push(result),
             Err(error) => {

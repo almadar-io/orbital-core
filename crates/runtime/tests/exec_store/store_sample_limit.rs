@@ -54,14 +54,14 @@ fn sampled() -> (Vec<Option<usize>>, serde_json::Value) {
     .unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&asked);
-    let _sink = crate::support::hosted(&kernel, Arc::new(move |_: &_, request: &IoRequest| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { limit, .. } => {
             seen.lock().unwrap().push(*limit);
             IoAnswer::Rows(Ok(rows.iter().cloned().map(Arc::new).collect()))
         }
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    }));
+    })));
     crate::support::door::run(&kernel.program_turn(), "Sampler", None, "SAMPLE", Value::Null).unwrap();
     let state = serde_json::to_value(&kernel.program_turn().snapshot_trait("Sampler", None).entity).unwrap();
     let asked = asked.lock().unwrap().clone();

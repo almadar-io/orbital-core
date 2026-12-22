@@ -2,7 +2,7 @@
 //! EXEC-CONC-9). Each acts through the scheduler's own functions and never keeps a queue of its own: a push is the wake a
 //! finished hold or ask gives a mailbox, so the process joins the run queue its place names and the pick rule orders it.
 
-use super::proc_submit::{ProcCommand, ProcFailure};
+use super::proc_submit::{self, ProcCommand, ProcFailure};
 use crate::kernel::scheduler::{self, pick::Queued, Ready, TurnEnd};
 use super::*;
 use orbital_core_base::operator_options::{SchedSubmitPark, SchedSubmitPush, SchedSubmitRun, SchedSubmitSteal, SchedSubmitTake, SchedSubmitUnpark};
@@ -71,8 +71,7 @@ impl SchedCommand {
         Ok(match name.as_str() {
             "push" => {
                 let read = SchedSubmitPush::read(body).map_err(refused)?;
-                let id = ProcessId::parse(&read.id).ok_or_else(|| format!("`{}` names no process; write program, session:<viewer>, <trait>#<row> or store-call:<key>", read.id))?;
-                (SchedCommand::Push { id }, read.guest)
+                (SchedCommand::Push { id: proc_submit::process(&read.id)? }, read.guest)
             }
             "take" => {
                 let read = SchedSubmitTake::read(body).map_err(refused)?;
@@ -88,31 +87,25 @@ impl SchedCommand {
             }
             "park" => {
                 let read = SchedSubmitPark::read(body).map_err(refused)?;
-                (SchedCommand::Park { id: process_id(&read.process)? }, read.guest)
+                (SchedCommand::Park { id: proc_submit::process(&read.process)? }, read.guest)
             }
             "unpark" => {
                 let read = SchedSubmitUnpark::read(body).map_err(refused)?;
-                (SchedCommand::Unpark { id: process_id(&read.process)? }, read.guest)
+                (SchedCommand::Unpark { id: proc_submit::process(&read.process)? }, read.guest)
             }
             other => return Err(format!("`{other}` is not a command; push, take, run, steal, park and unpark are")),
         })
     }
 }
 
-fn process_id(spelled: &str) -> Result<ProcessId, String> {
-    ProcessId::parse(spelled).ok_or_else(|| format!("`{spelled}` names no process; write program, session:<viewer>, <trait>#<row> or store-call:<key>"))
-}
-
-fn taken_value(process: &str, entry: &Queued<Ready>) -> Value {
-    record([("process", Value::string(process)), ("rank", Value::Int(i64::from(entry.rank))), ("arrival", Value::Int(i64::try_from(entry.arrival).unwrap_or(i64::MAX)))])
+fn queue_entry(process: &str, rank: u8, arrival: u64) -> Value {
+    // `pick::arrival` counts from 0 by one per queued runnable, so 2^63 is out of reach.
+    let arrival = i64::try_from(arrival).expect("an arrival number fits i64");
+    record([("process", Value::string(process)), ("rank", Value::Int(i64::from(rank))), ("arrival", Value::Int(arrival))])
 }
 
 fn rows_value(rows: Vec<(String, u8, u64)>) -> Value {
-    Value::array(
-        rows.into_iter()
-            .map(|(process, rank, arrival)| record([("process", Value::string(process.as_str())), ("rank", Value::Int(i64::from(rank))), ("arrival", Value::Int(i64::try_from(arrival).unwrap_or(i64::MAX)))]))
-            .collect::<Vec<Value>>(),
-    )
+    Value::array(rows.into_iter().map(|(process, rank, arrival)| queue_entry(&process, rank, arrival)).collect::<Vec<Value>>())
 }
 
 fn no_here_queue() -> ProcFailure {
@@ -131,12 +124,12 @@ impl RuntimeKernel {
                 self.sched_queue_exists(Some(*queue))?;
                 self.sched_queue_exists(None)?;
                 let entry = self.sched_remove(*queue, process)?;
-                let answer = taken_value(process, &entry);
+                let answer = queue_entry(process, entry.rank, entry.arrival);
                 self.owners.with_here_queue(|here| here.keep(entry));
                 Ok(answer)
             }
             SchedCommand::Run { process } => {
-                let end = self.owners.with_here_queue(|here| here.run_taken(process)).ok_or_else(no_here_queue)?;
+                let end = self.owners.with_here_queue(|here| here.run_taken(self.owners.id(), process)).ok_or_else(no_here_queue)?;
                 let end = end.ok_or_else(|| ProcFailure::new("not-found", format!("run: no runnable of {process} was taken")))?;
                 Ok(record([("process", Value::string(process.as_str())), ("more", Value::Bool(end == TurnEnd::More))]))
             }
@@ -147,7 +140,7 @@ impl RuntimeKernel {
                 self.sched_queue_exists(Some(*from))?;
                 self.sched_queue_exists(Some(*to))?;
                 let entry = self.sched_remove(*from, process)?;
-                let answer = taken_value(process, &entry);
+                let answer = queue_entry(process, entry.rank, entry.arrival);
                 match to {
                     QueueRef::Here => {
                         self.owners.with_here_queue(|here| here.place(entry));
@@ -170,7 +163,7 @@ impl RuntimeKernel {
         let missing = |name: String| ProcFailure::new("not-found", format!("no queue {name}"));
         match queue {
             None | Some(QueueRef::Here) => self.owners.with_here_queue(|_| ()).ok_or_else(no_here_queue),
-            Some(QueueRef::Slot(at)) if at < scheduler::slot_rows().len() => Ok(()),
+            Some(QueueRef::Slot(at)) if at < scheduler::slot_rows(self.owners.id()).len() => Ok(()),
             Some(slot) => Err(missing(slot.name())),
         }
     }
@@ -178,8 +171,8 @@ impl RuntimeKernel {
     /// The runnable of `process` the pick rule takes first from `queue`, removed without running it.
     fn sched_remove(&self, queue: QueueRef, process: &str) -> Result<Queued<Ready>, ProcFailure> {
         let found = match queue {
-            QueueRef::Here => self.owners.with_here_queue(|here| here.remove_process(process)).flatten(),
-            QueueRef::Slot(at) => scheduler::remove_from_slot(at, process),
+            QueueRef::Here => self.owners.with_here_queue(|here| here.remove_process(self.owners.id(), process)).flatten(),
+            QueueRef::Slot(at) => scheduler::remove_from_slot(at, self.owners.id(), process),
         };
         found.ok_or_else(|| ProcFailure::new("not-found", format!("no runnable of {process} on queue {}", queue.name())))
     }
@@ -188,12 +181,37 @@ impl RuntimeKernel {
     /// scheduler slot of the process.
     pub(crate) fn sched_queue_rows(&self) -> Value {
         let mut queues = Vec::new();
-        if let Some(rows) = self.owners.with_here_queue(|queue| queue.rows()) {
+        if let Some(rows) = self.owners.with_here_queue(|queue| queue.rows(self.owners.id())) {
             queues.push(record([("queue", Value::string("here")), ("entries", rows_value(rows))]));
         }
-        for slot in super::super::scheduler::slot_rows() {
+        for slot in super::super::scheduler::slot_rows(self.owners.id()) {
             queues.push(record([("queue", Value::string(format!("slot:{}", slot.slot))), ("entries", rows_value(slot.entries))]));
         }
         Value::array(queues)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orbital_core_base::json_value::from_json_value;
+
+    fn command(json: serde_json::Value) -> Value {
+        from_json_value(&json).unwrap()
+    }
+
+    #[test]
+    fn sched_commands_refuse_an_unnamed_process_as_proc_commands_do() {
+        let refused = ProcCommand::read(&command(serde_json::json!({ "hold": { "id": "nope" } }))).unwrap_err();
+        for (name, field) in [("push", "id"), ("park", "process"), ("unpark", "process")] {
+            let entry = command(serde_json::json!({ name: { field: "nope" } }));
+            assert_eq!(SchedCommand::read(&entry).unwrap_err(), refused, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_queue_row_is_its_process_rank_and_arrival() {
+        let expected = command(serde_json::json!([{ "process": "program", "rank": 2, "arrival": 7 }]));
+        assert_eq!(rows_value(vec![("program".to_string(), 2, 7)]), expected);
     }
 }

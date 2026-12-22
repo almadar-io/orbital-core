@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::effects::{EventResponse, LiveBroadcastItem};
+use orbital_core_base::value_serialize::ValueSerializeError;
 use std::collections::VecDeque;
 
 /// Frames a connection was already sent that stay for a reopen naming an earlier one: what a dying socket swallowed.
@@ -39,7 +40,7 @@ impl RuntimeKernel {
 
     /// The stream value that tells a client that fell behind to reseed (`{ type: resync }`), stamped by the dispatch clock.
     pub fn live_resync_value(&self) -> Value {
-        resync_item().stream_value(self.clock_now())
+        resync_stream_value(self.clock_now())
     }
 
     /// [`Self::live_stream_value`] across the JSON boundary: the `program/live` value of one item, with its feed text.
@@ -103,7 +104,7 @@ pub fn live_boot_id() -> String {
 /// One open live stream of a client (EXEC-DIST-9): while it is open the client's session lives, and it reads the
 /// client's numbered frames from after the one it resumed at.
 pub struct LiveStream {
-    client: String,
+    client: Arc<str>,
     cursor: u64,
     _session: session_life::SessionStream,
 }
@@ -115,10 +116,11 @@ pub struct LiveFrame {
 }
 
 impl LiveFrame {
-    /// The `program/live` frame the client receives at `now_ms`: the item's [`LiveBroadcastItem::stream_value`] with
+    /// The `program/live` frame `client` receives at `now_ms`: the item's [`LiveBroadcastItem::stream_value`] with
     /// its `id`.
-    pub fn value(&self, now_ms: f64) -> Value {
-        let frame = self.item.stream_value(now_ms);
+    pub fn value(&self, client: &str, now_ms: f64) -> Value {
+        let written = self.item.written_stream_value(now_ms);
+        let frame = or_resync(written, Some(&self.id), Some(client), || resync_stream_value(now_ms));
         let Value::Object(fields) = frame else { return frame };
         let mut fields = orbital_core_base::value::ValueMap::clone(&fields);
         fields.insert("id".to_string().into(), Value::string(self.id.clone()));
@@ -132,12 +134,28 @@ impl LiveBroadcastItem {
     /// `now_ms`, written by the kernel's one codec, so a list or record it holds more than once is written once
     /// (`$def`, G-CROSS-1204) and the client's feed reader reads it back.
     pub fn stream_value(&self, now_ms: f64) -> Value {
-        let resync = self.event == LIVE_RESYNC_EVENT && self.dispatch.is_none();
-        let frame = if resync {
-            Value::object(orbital_core_base::value::ValueMap::from_iter([("type".into(), Value::string("resync"))]))
-        } else {
-            self.frame_value()
-        };
+        or_resync(self.written_stream_value(now_ms), None, None, || resync_stream_value(now_ms))
+    }
+
+    /// The item as a guest-host wire item ([`Self::written_host_item`]); `{ kind: resync, type: resync }` in its place
+    /// when it cannot be written.
+    pub fn host_item_value(&self) -> Option<Value> {
+        or_resync(self.written_host_item(), None, self.origin_client_id.as_deref(), || Some(Self::host_resync()))
+    }
+
+    /// The guest-host wire item that tells the host's reader to reseed: `{ kind: resync, type: resync }`.
+    pub fn host_resync() -> Value {
+        Value::object(orbital_core_base::value::ValueMap::from_iter([("kind".into(), Value::string("resync")), ("type".into(), Value::string("resync"))]))
+    }
+
+    fn written_stream_value(&self, now_ms: f64) -> Result<Value, ValueSerializeError> {
+        if self.event == LIVE_RESYNC_EVENT && self.dispatch.is_none() {
+            return Ok(resync_stream_value(now_ms));
+        }
+        Ok(self.with_feed_text(self.frame_value()?, false, now_ms))
+    }
+
+    fn with_feed_text(&self, frame: Value, resync: bool, now_ms: f64) -> Value {
         let Value::Object(fields) = frame else { return frame };
         let mut fields = orbital_core_base::value::ValueMap::clone(&fields);
         fields.insert("text".to_string().into(), Value::string(self.feed_text(resync, &crate::mock_random::iso_from_ms(now_ms))));
@@ -193,6 +211,11 @@ impl LiveStream {
         &self.client
     }
 
+    /// [`Self::client`] for a reader that outlives the stream's borrow.
+    pub(crate) fn client_held(&self) -> Arc<str> {
+        Arc::clone(&self.client)
+    }
+
     /// The client's next frame after the last this stream sent; `None` until another is published.
     pub fn next(&mut self, kernel: &RuntimeKernel) -> Option<LiveFrame> {
         let (n, id, item) = kernel.live_next(&self.client, self.cursor)?;
@@ -205,17 +228,17 @@ impl RuntimeKernel {
     /// Open a live stream of `client`, resumed after the frame `since` names (the last the client applied). The client's
     /// window is made by its first stream or by the first frame addressed to it, and kept with its session record, so frames published while it has no stream
     /// open are sent on the next one; the session's end drops it, and a stream does not overtake an end already asked
-    /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id.
+    /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id, or when an asked end could not run.
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
         let key = dispatch_scope::table_key(Some(client))?;
-        if self.session_lives.end_asked(client) {
-            self.program_turn().end_session_by_message(client);
+        if self.session_lives.end_asked(client) && !self.program_turn().await_session_end(client) {
+            return None;
         }
         let session = self.open_session_stream(client);
         let (now, window) = self.live_window_now();
         let kept = if self.session_ended(client) { None } else { self.records.take_ended_live(client, now, window) };
         let cursor = self.records.resume_live(&key, kept, &live_boot_id(), LIVE_FRAME_CAPACITY, client, since);
-        Some(LiveStream { client: client.to_string(), cursor, _session: session })
+        Some(LiveStream { client: client.into(), cursor, _session: session })
     }
 
     /// The kernel clock and the reconnect window (ms): what an ended session's kept frames are measured against.
@@ -488,6 +511,19 @@ fn resync_item() -> LiveBroadcastItem {
     }
 }
 
+fn resync_stream_value(now_ms: f64) -> Value {
+    let frame = Value::object(orbital_core_base::value::ValueMap::from_iter([("type".into(), Value::string("resync"))]));
+    resync_item().with_feed_text(frame, true, now_ms)
+}
+
+/// What a host receives: what was written, or the kernel's resync in its place, so no host chooses the recovery.
+fn or_resync<T>(written: Result<T, ValueSerializeError>, id: Option<&str>, session: Option<&str>, resync: impl FnOnce() -> T) -> T {
+    written.unwrap_or_else(|error| {
+        tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, frame = ?id, session = ?session, %error, "live item not written; the reader reseeds");
+        resync()
+    })
+}
+
 impl LiveFrames {
     pub fn new(boot: &str, capacity: usize) -> Self {
         Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), lagged: false }
@@ -625,7 +661,7 @@ mod tests {
     fn control_a_dispatch_item_that_repeats_nothing_is_the_text_json_stringify_wrote() {
         let response = EventResponse { success: true, ..EventResponse::default() };
         let item = LiveBroadcastItem::dispatched("Desk".to_string(), "Desk", "DONE", &Value::from(1.5), "d1", response, "tab-1");
-        let Value::Object(frame) = item.frame_value() else { panic!("an object frame") };
+        let Ok(Value::Object(frame)) = item.frame_value() else { panic!("an object frame") };
         let mut old = orbital_core_base::value::ValueMap::default();
         for key in ["type", "orbitalName", "request", "response"] {
             old.insert(key.into(), frame.get(key).cloned().unwrap_or(Value::Null));
@@ -763,7 +799,7 @@ mod tests {
         let mut stream = kernel.open_live_stream("c1", None).unwrap();
         kernel.live_publish(&item("ONE"));
         let frame = stream.next(&kernel).unwrap();
-        let Value::Object(fields) = frame.value(0.0) else { panic!("an object frame") };
+        let Value::Object(fields) = frame.value("c1", 0.0) else { panic!("an object frame") };
         assert_eq!(fields.get("id").and_then(Value::as_str), Some(frame.id.as_str()));
         assert_eq!(fields.get("event").and_then(Value::as_str), Some("ONE"));
     }
@@ -893,9 +929,23 @@ mod tests {
             frames.admit(item(&format!("E{n}")));
         }
         let (_, id, resync) = frames.next_after("c1", 0).expect("the resync");
-        let Value::Object(fields) = (LiveFrame { id: id.clone(), item: resync }).value(0.0) else { panic!("an object frame") };
+        let Value::Object(fields) = (LiveFrame { id: id.clone(), item: resync }).value("c1", 0.0) else { panic!("an object frame") };
         assert_eq!(fields.get("type").and_then(Value::as_str), Some("resync"));
         assert_eq!(fields.get("id").and_then(Value::as_str), Some(id.as_str()));
+    }
+
+    #[test]
+    fn an_unwritable_frame_becomes_the_kernels_resync_with_its_id() {
+        let unwritable = Err(<ValueSerializeError as serde::ser::Error>::custom("unwritable"));
+        let value = or_resync(unwritable, Some("b-7"), Some("c1"), || resync_stream_value(0.0));
+        assert_eq!(value, resync_item().stream_value(0.0));
+        assert_eq!(value.get("type").and_then(Value::as_str), Some("resync"));
+    }
+
+    #[test]
+    fn control_a_written_frame_passes_through_unchanged() {
+        let written = Value::string("frame");
+        assert_eq!(or_resync(Ok(written.clone()), Some("b-7"), Some("c1"), || resync_stream_value(0.0)), written);
     }
 
     #[test]

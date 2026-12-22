@@ -634,11 +634,11 @@ fn served_host(
     store: &Arc<dyn EntitySource>,
     log: impl Fn(&IoRequest) + Send + Sync + 'static,
     wrong: Option<Arc<Mutex<(WrongAnswer, usize)>>>,
-) -> Arc<orbital_core_runtime::os_host::completion::CompletionAnswerer> {
+) -> Arc<dyn orbital_core_runtime::os_host::completion::CompletionAnswerer> {
     let store = store.clone();
     let service = setup.service.clone();
     let substrate = setup.substrate.clone();
-    Arc::new(move |_: &_, request: &IoRequest| {
+    crate::support::answers(move |_: &_, request: &IoRequest| {
         log(request);
         if let Some(slot) = &wrong {
             let (wrong, at) = *slot.lock().unwrap();

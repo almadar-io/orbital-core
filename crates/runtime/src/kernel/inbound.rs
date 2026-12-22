@@ -253,26 +253,41 @@ impl InboundWait {
     /// nothing it caused can answer any more, and `ticks_wanted` is the one reason left to keep waiting (a `[background]`
     /// tick may answer; whoever runs ticks calls `lineage().notify()` after each pass): the answer is
     /// `inbound-unanswered`, naming the handler and what the other dispatches failed with. When `timeout` elapses first it
-    /// is [`RuntimeKernel::inbound_answer`] of `outcomes`.
+    /// is the `inbound-timeout` answer.
     pub fn answer(&self, outcomes: &DispatchOutcomes, ticks_wanted: impl Fn() -> bool + Send + Sync + 'static, timeout: Option<std::time::Duration>) -> InboundAnswer {
         let (slot, route) = (&self.waiter.slot, &self.waiter.route);
-        let deadline = timeout.map(|limit| orbital_core_base::time_util::instant_now() + limit);
         self.settle_without_reply(Arc::new(ticks_wanted));
         let pool = self.pool.upgrade();
-        let watched: Arc<dyn super::call::Poke + Send + Sync> = Arc::clone(slot) as Arc<dyn super::call::Poke + Send + Sync>;
+        let watched: Arc<dyn super::call::Poke + Send + Sync> = Arc::clone(&self.lineage) as Arc<dyn super::call::Poke + Send + Sync>;
         self.wake.watch(&watched);
         // A ring before the watch began is not lost: the settle check runs once more now.
         self.lineage.notify();
-        super::owners::OwnerPool::wait_on_host(pool.as_deref(), || slot.ready(), || {
-            while let super::call::Woke::Poked = slot.wait_landed_or_poked_before(deadline) {
-                self.lineage.notify();
-            }
-        });
+        if let Err(diverged) = super::scheduler::host_wait::wait_for_answer(pool.as_ref(), slot, timeout) {
+            return inbound_down_answer(&super::call::Down::Crashed(diverged.to_string()), route, &self.waiter.failures.lock());
+        }
         match slot.reply() {
             Some(Ok(answer)) => answer,
             Some(Err(down)) => inbound_down_answer(&down, route, &self.waiter.failures.lock()),
             None => RuntimeKernel::inbound_answer(route, outcomes),
         }
+    }
+
+    /// [`Self::answer`] with no deadline, handed to `done` once it is decided; no thread waits.
+    pub fn answer_then(self, outcomes: DispatchOutcomes, ticks_wanted: impl Fn() -> bool + Send + Sync + 'static, done: Box<dyn FnOnce(InboundAnswer) + Send>) {
+        self.settle_without_reply(Arc::new(ticks_wanted));
+        let watched: Arc<dyn super::call::Poke + Send + Sync> = Arc::clone(&self.lineage) as Arc<dyn super::call::Poke + Send + Sync>;
+        self.wake.watch(&watched);
+        self.lineage.notify();
+        let slot = Arc::clone(&self.waiter.slot);
+        slot.when_ready(Box::new(move || {
+            let _watched = watched;
+            let route = &self.waiter.route;
+            done(match self.waiter.slot.reply() {
+                Some(Ok(answer)) => answer,
+                Some(Err(down)) => inbound_down_answer(&down, route, &self.waiter.failures.lock()),
+                None => RuntimeKernel::inbound_answer(route, &outcomes),
+            });
+        }));
     }
 
     /// Register the decision that nothing can answer any more: each time the lineage changes, the wake that runs it fills
@@ -603,6 +618,22 @@ mod tests {
         assert_eq!(answer.status, 200, "{answer:?}");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_inbound_wait_times_out_while_later_work_is_outstanding() {
+        let kernel = late_kernel();
+        kernel.serve_here();
+        let (route, outcomes) = delivered_unanswered(&kernel);
+        let wait = kernel.await_inbound(&route);
+        let _ticket = wait.lineage().ticket();
+        let queue = kernel.here_runner.get().and_then(|runner| runner.shared_queue()).expect("a calling-thread kernel");
+        let _landing = crate::kernel::scheduler::here::Landing::on(queue, |queue| Some(&**queue)).expect("counted");
+        let (told, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || told.send(wait.answer(&outcomes, || false, Some(std::time::Duration::from_millis(100)))));
+        let answer = heard.recv_timeout(std::time::Duration::from_secs(5)).expect("the timeout was not honoured");
+        assert!(answer.body.contains("inbound-timeout"), "{}", answer.body);
+    }
+
     #[test]
     fn the_handlers_own_emit_is_the_answer() {
         let k = kernel(json!(["google-calendar"]));
@@ -882,6 +913,34 @@ mod tests {
             let answer = rx.recv_timeout(WAIT_BOUND).expect("answered");
             assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));
         });
+    }
+
+    // The host's bell reaches the lineage itself: the ringing thread decides, and the answering thread only takes the slot.
+    #[test]
+    fn a_bell_ring_decides_no_reply_on_the_ringing_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (kernel, _route, wait, outcomes) = unanswered_delivery();
+        let wanted = Arc::new(AtomicBool::new(true));
+        let asked: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>> = Arc::default();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let (seen, ticks) = (Arc::clone(&asked), Arc::clone(&wanted));
+        std::thread::spawn(move || {
+            let ticks_wanted = move || {
+                seen.lock().unwrap().push(std::thread::current().id());
+                ticks.load(Ordering::SeqCst)
+            };
+            let _ = answered.send(wait.answer(&outcomes, ticks_wanted, Some(WAIT_BOUND)));
+        });
+        // Two looks as the settle check registers, two once the bell is watched.
+        let started = std::time::Instant::now();
+        while asked.lock().unwrap().len() < 4 {
+            assert!(started.elapsed() < WAIT_BOUND, "the wait never began");
+            std::thread::yield_now();
+        }
+        wanted.store(false, Ordering::SeqCst);
+        kernel.host_wake().ring();
+        assert_eq!(answer.recv_timeout(WAIT_BOUND).expect("answered").status, 500);
+        assert_eq!(asked.lock().unwrap().last(), Some(&std::thread::current().id()));
     }
 
     // S9a: the host waits on its one reply slot; the lineage settling fills it with `NoReply`.

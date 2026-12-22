@@ -1,7 +1,7 @@
 //! Effects the host answers: access checks, random bytes, http, redis, os, beacons, on-device models, tabs and page facts.
 
 use super::*;
-use crate::entity_access::{plan_write, read_gate, Existing, ReadScope, ReadSite, WriteActor, WriteMode};
+use crate::entity_access::{plan_write, read_gate, Existing, ReadScope, ReadSite, WriteActor, WriteMode, WritePlan};
 
 impl RuntimeKernel {
     /// The rows a host seeds into `entity_type`, made as a persist create makes them (EXEC-DATA-1): intrinsic fields
@@ -122,7 +122,8 @@ impl RuntimeKernel {
                     _ => (Value::Null, Existing::Check(&row)),
                 };
                 let viewer_ctx = self.held_ctx(&crate::entity_access::directives_of(&policies, write), &viewer_ctx);
-                plan_write(Some(&policies), entity, write, &data, existing, actor, WriteMode::Ask, &viewer_ctx).is_ok()
+                let asked = WritePlan { policies: Some(&policies), entity, op: write, data: &data, existing, actor, mode: WriteMode::Ask };
+                plan_write(asked, &viewer_ctx).is_ok()
             }
         };
         EffectResult::executed_with_value(
@@ -137,18 +138,15 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// `random-bytes`: `count` bytes of host CSPRNG output as base64url, or the failure.
-    pub(super) fn run_random_bytes(&self, effect: &Effect, bytes: &Value) -> EffectResult {
+    /// `random-bytes`: `count` bytes of host CSPRNG output as base64url, or why none were drawn.
+    fn draw_random_bytes(&self, bytes: &Value) -> Result<String, String> {
         let count = match bytes.as_int() {
             Some(n) if (1.0..=RANDOM_BYTES_MAX).contains(&(n as f64)) => n as u32,
             _ => {
-                return EffectResult::failed(
-                    effect.clone(),
-                    &format!(
-                        "random-bytes: the byte count must be an integer from 1 to {RANDOM_BYTES_MAX}, got {}",
-                        bytes.to_string_value()
-                    ),
-                )
+                return Err(format!(
+                    "random-bytes: the byte count must be an integer from 1 to {RANDOM_BYTES_MAX}, got {}",
+                    bytes.to_string_value()
+                ))
             }
         };
         let io = self.step_io();
@@ -166,16 +164,7 @@ impl crate::kernel::Turn<'_> {
         } else {
             io.random(count)
         };
-        match drawn {
-            Ok(raw) => EffectResult::executed_with_value(
-                effect.clone(),
-                Value::object(ValueMap::from_iter([(
-                    "value".into(),
-                    Value::String(codec::base64url_encode(&raw).into()),
-                )])),
-            ),
-            Err(message) => EffectResult::failed(effect.clone(), &message),
-        }
+        drawn.map(|raw| codec::base64url_encode(&raw))
     }
 
     /// Run `random-bytes`, `credential-status`, `credential-forget` or `credential-connect` through one journaled ask.
@@ -183,24 +172,23 @@ impl crate::kernel::Turn<'_> {
         let principal = ServiceCaller::of_user(&ctx.user).map(|caller| caller.principal);
         match effect {
             Effect::RandomBytes { bytes, key, .. } => {
-                let mut result = self.run_random_bytes(effect, bytes);
+                let drawn = self.draw_random_bytes(bytes);
+                let (field, text) = match &drawn {
+                    Ok(value) => ("value", value),
+                    Err(message) => ("error", message),
+                };
+                let mut payload = ValueMap::from_iter([(field.into(), Value::String(text.clone().into()))]);
                 if let Some(key) = key {
-                    let payload = match result.return_value.take() {
-                        Some(Value::Object(mut fields)) => {
-                            fields.insert("key".into(), key.clone());
-                            Value::Object(fields)
-                        }
-                        _ => Value::object(ValueMap::from_iter([
-                            (
-                                "error".into(),
-                                Value::String(result.error.clone().unwrap_or_default().into()),
-                            ),
-                            ("key".into(), key.clone()),
-                        ])),
-                    };
-                    result.return_value = Some(payload);
+                    payload.insert("key".into(), key.clone());
                 }
-                result
+                match drawn {
+                    Ok(_) => EffectResult::executed_with_value(effect.clone(), Value::object(payload)),
+                    Err(message) => {
+                        let mut result = EffectResult::failed(effect.clone(), &message);
+                        result.return_value = key.is_some().then(|| Value::object(payload));
+                        result
+                    }
+                }
             }
             Effect::CredentialStatus { credential, .. }
             | Effect::CredentialForget { credential, .. } => {
@@ -266,13 +254,7 @@ impl crate::kernel::Turn<'_> {
             }
             Effect::CredentialConnect { request, .. } => {
                 let failure = |failure: crate::credential_admin::ConnectFailure| {
-                    http_failure(
-                        effect,
-                        Value::object(ValueMap::from_iter([
-                            ("error".into(), Value::String(failure.message.into())),
-                            ("kind".into(), Value::String(failure.kind.as_str().to_string().into())),
-                        ])),
-                    )
+                    http_failure(effect, &failure.message, Some(failure.kind.as_str()))
                 };
                 match crate::credential_admin::CredentialGrant::from_request(request, principal.as_deref())
                     .and_then(|grant| self.step_io().credential_connect(grant))
@@ -287,7 +269,7 @@ impl crate::kernel::Turn<'_> {
                     Err(error) => failure(error),
                 }
             }
-            Effect::CredentialAdmin { op, request, .. } => match (if self.os_grants_of(self.caller_position().0.as_deref()).credentials_allow(orbital_core_base::os_grants::CredentialKind::Admin) {
+            Effect::CredentialAdmin { op, request, .. } => match (if self.kernel().os_grants_of(self.caller_position().0.as_deref()).credentials_allow(orbital_core_base::os_grants::CredentialKind::Admin) {
                 Ok(())
             } else {
                 Err(format!(
@@ -299,10 +281,7 @@ impl crate::kernel::Turn<'_> {
             .and_then(|reply| self.with_declared(*op, reply))
             {
                 Ok(reply) => EffectResult::executed_with_value(effect.clone(), reply),
-                Err(message) => http_failure(
-                    effect,
-                    Value::object(ValueMap::from_iter([("error".into(), Value::String(message.into()))])),
-                ),
+                Err(message) => http_failure(effect, &message, None),
             },
             other => EffectResult::noop(other.clone(), "not a host effect"),
         }
@@ -339,7 +318,7 @@ impl crate::kernel::Turn<'_> {
         let caller = ServiceCaller::of_user(&ctx.user);
         let principal = caller.as_ref().map(|caller| caller.principal.as_str());
         let (orbital, _) = self.caller_position();
-        let host_key = key.map(|key| self.io.host_key_in(self.naming_session().as_deref(), &self.scratch(), key));
+        let host_key = key.map(|key| self.kernel().io.host_key_in(self.naming_session().as_deref(), &self.scratch(), key));
         let host_key = host_key.as_deref();
         #[cfg(feature = "wire-drivers")]
         let outcome = self
@@ -368,7 +347,7 @@ impl crate::kernel::Turn<'_> {
         match outcome {
             Ok(payload) => EffectResult::executed_with_value(effect.clone(), shaped(false, payload)),
             Err(error) => {
-                self.grants.denials.note(&error);
+                self.kernel().grants.denials.note(&error);
                 let mut result = os_failure(effect, &error);
                 result.return_value = result.return_value.take().map(|failure| shaped(true, failure));
                 result
@@ -465,7 +444,7 @@ impl crate::kernel::Turn<'_> {
             Err(error) => return EffectResult::failed(effect.clone(), &error.to_string()),
         };
         let (caller_orbital, caller_trait) = self.caller_position();
-        let inputs = self.external_inputs();
+        let inputs = self.kernel().external_inputs();
         let scope = WatchScope {
             caller_orbital: caller_orbital.as_deref(),
             caller_trait: &caller_trait,

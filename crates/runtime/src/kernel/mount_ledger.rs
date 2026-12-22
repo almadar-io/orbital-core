@@ -187,7 +187,7 @@ impl RuntimeKernel {
     /// Whether `tick` of `trait_name` fires on this kernel's clock (EXEC-TICK-6): a `[background]` tick always; any other
     /// while a client holds its trait or while the trait is endpoint-mounted ([`Self::endpoint_mounted`]).
     pub fn tick_runs(&self, trait_name: &str, tick: &str) -> bool {
-        super::deadlines::armed_key(tick).is_some()
+        self.is_armed_tick(tick)
             || self.tick_of(trait_name, tick).is_some_and(|t| t.background)
             || self.trait_mounted(trait_name)
             || self.endpoint_mounted(trait_name)

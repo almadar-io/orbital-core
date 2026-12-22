@@ -21,11 +21,79 @@ pub(super) struct PreparedWrite {
     pub(super) guard: Option<RowPredicate>,
 }
 
+/// What one write left in the store, answered by the write itself so an undo never recomputes the key.
+pub(super) enum Written {
+    Nothing,
+    /// The row at this key was written.
+    Row(String),
+    /// A write at this key answered an error: only a re-read says whether it applied. `sent` is the data it gave the store.
+    Unknown { key: String, sent: Value },
+    /// A row was written and the store answered it without a usable id.
+    Unaddressed,
+    /// A replace deleted the row and could put neither the new nor the old one back.
+    Lost(String),
+}
+
 /// How one evaluated persist reaches the store.
 pub(super) enum PersistPrep {
     Push(Box<PreparedWrite>),
     Refused(Box<EffectResult>),
     Legacy,
+}
+
+/// A `persist` effect's operands as `do_persist` takes them.
+pub(super) struct PersistArgs<'a> {
+    pub(super) operation: PersistOperation,
+    pub(super) entity_type: &'a str,
+    pub(super) data: &'a Value,
+    pub(super) id: Option<&'a str>,
+    pub(super) guard: Option<&'a Value>,
+    pub(super) before: bool,
+}
+
+/// The write `plan_run_write` plans, and the store and rules it is planned against.
+pub(super) struct PlanArgs<'a> {
+    pub(super) persistence: &'a dyn PersistenceHandler,
+    pub(super) policies: Option<&'a crate::entity_access::EntityAccessPolicies>,
+    pub(super) operation: PersistOperation,
+    pub(super) entity_type: &'a str,
+    pub(super) data: &'a Value,
+    pub(super) id: Option<&'a str>,
+}
+
+/// The `update`/`delete` `pushed_write` offers the store as one conditional write.
+pub(super) struct PushedArgs<'a> {
+    pub(super) persistence: &'a dyn PersistenceHandler,
+    pub(super) operation: PersistOperation,
+    pub(super) entity_type: &'a str,
+    pub(super) entity_id: &'a str,
+    pub(super) data: &'a Value,
+    pub(super) policy: Option<&'a crate::entity_access::Policy>,
+    pub(super) declared_required: &'a [String],
+    pub(super) row_where: Option<&'a RowPredicate>,
+}
+
+/// One evaluated persist as `prepare_push` and `persist_written` take it.
+pub(super) struct PushArgs<'a> {
+    pub(super) operation: PersistOperation,
+    pub(super) entity_type: &'a str,
+    pub(super) resolved_data: &'a Value,
+    pub(super) id: Option<&'a str>,
+    pub(super) effect: Effect,
+}
+
+/// A `fetch` effect's operands as `do_fetch` takes them.
+pub(super) struct FetchArgs<'a> {
+    pub(super) entity_type: &'a str,
+    pub(super) id: Option<&'a Value>,
+    pub(super) filter: Option<&'a Value>,
+    pub(super) limit: Option<&'a Value>,
+    pub(super) offset: Option<&'a Value>,
+    pub(super) order_by: Option<&'a Value>,
+    pub(super) include: Option<&'a Vec<String>>,
+    pub(super) deliver: FetchDeliver,
+    pub(super) total_mode: RowTotalMode,
+    pub(super) nearest: Option<&'a Value>,
 }
 
 /// One parsed `persist batch` op tuple.

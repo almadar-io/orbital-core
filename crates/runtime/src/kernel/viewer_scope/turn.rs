@@ -3,7 +3,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::{Carried, RunContext};
+use super::{Carried, RunContext, SelfSteps};
 use crate::kernel::viewer_dispatch::ViewerThread;
 use crate::kernel::resumable::StepHandle;
 use crate::kernel::run_scratch::RunScratch;
@@ -44,19 +44,11 @@ pub struct Turn<'k> {
     crashed: Cell<Option<u64>>,
     /// How many units this turn has entered and not yet left.
     units_entered: Cell<usize>,
-    /// The turn runs its own process's work in place ([`Turn::run_own`]): an entry it starts is admitted.
+    /// The turn starts a self step of its own process: an entry it starts is admitted.
     own_run: Cell<bool>,
     /// The dispatch whose rest the runner sent on from the mailbox message this turn runs (P-058 L4), and whether the
     /// message ended parked on a reply.
     rest: Cell<(Option<u64>, bool)>,
-}
-
-impl std::ops::Deref for Turn<'_> {
-    type Target = RuntimeKernel;
-
-    fn deref(&self) -> &RuntimeKernel {
-        self.kernel
-    }
 }
 
 /// A context entered on a turn until it drops.
@@ -105,6 +97,7 @@ impl RuntimeKernel {
 
     /// The turn of `process`'s mailbox message, as a message of no particular kind: it names its process by value and
     /// enters nothing on the thread.
+    #[cfg(test)]
     pub(crate) fn message_turn(&self, process: ProcessId) -> Turn<'_> {
         self.mailbox_turn(self.owners.plain_message(process))
     }
@@ -116,14 +109,6 @@ impl RuntimeKernel {
         turn.mailbox = Some(mailbox);
         turn.message_born = true;
         turn
-    }
-
-    /// The turn of a message, started from the context it was born with: a dispatch it starts steps at that instant and in
-    /// that locale, in a scratch the message's own.
-    pub(crate) fn message_context_turn(&self, context: &Arc<RunContext>) -> Turn<'_> {
-        *context.run_scratch().dispatch_now.write() = Some(context.now);
-        *context.run_scratch().dispatch_locale.write() = context.locale.clone();
-        self.turn(Arc::clone(context))
     }
 
     /// A turn stepping in a copy of `context`.
@@ -383,7 +368,7 @@ impl<'k> Turn<'k> {
     /// The context of a unit this turn is about to enter ([`RunContext::unit`]), holding the scratch of the run it steps in.
     pub(crate) fn unit_context(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<RunIdentity>>, program_step: bool, seam: bool) -> RunContext {
         let (now, locale) = self.stamp();
-        RunContext { session, asker, identity, program_step, seam, now, locale, route: self.thread_route(), dispatch: self.thread_dispatch(), ..RunContext::with_scratch(self.scratch()) }
+        RunContext { session, asker, identity, program_step, seam, now, locale, dispatch: self.thread_dispatch(), self_steps: self.thread_self_steps(), ..RunContext::with_scratch(self.scratch()) }
     }
 
     /// The context this turn steps in now.
@@ -402,11 +387,6 @@ impl<'k> Turn<'k> {
         self.innermost(|frame| frame.context.naming_session())
     }
 
-    /// The page route the work this turn steps runs for, when a dispatch opened one.
-    pub(crate) fn thread_route(&self) -> Option<Arc<super::RouteFacts>> {
-        self.innermost(|frame| frame.context.route.clone())
-    }
-
     /// The dispatch the work this turn steps belongs to.
     pub(crate) fn thread_dispatch(&self) -> Option<super::DispatchRef> {
         self.innermost(|frame| frame.context.dispatch)
@@ -415,6 +395,11 @@ impl<'k> Turn<'k> {
     /// The delivery chain the work this turn steps belongs to (EXEC-INBOUND-1).
     pub(crate) fn thread_lineage(&self) -> Option<Arc<crate::kernel::mount_barrier::MountLineage>> {
         self.innermost(|frame| frame.context.lineage.clone())
+    }
+
+    /// Where the client dispatch this turn works for collects its self steps.
+    pub(crate) fn thread_self_steps(&self) -> Option<SelfSteps> {
+        self.innermost(|frame| frame.context.self_steps.clone())
     }
 
     /// The viewer the program-session step this turn runs works for, when one asked for it.
@@ -510,9 +495,9 @@ impl<'k> Turn<'k> {
         self.enter_changed(false, |context| context.program_step = program_step)
     }
 
-    /// Step the work of the page route `route` opened until the guard drops.
-    pub(crate) fn enter_route(&self, route: Option<Arc<super::RouteFacts>>) -> TurnFrame<'_> {
-        self.enter_changed(false, |context| context.route = route)
+    /// Collect the self steps of runs started until the guard drops into `steps`.
+    pub(crate) fn enter_collecting(&self, steps: SelfSteps) -> TurnFrame<'_> {
+        self.enter_changed(false, |context| context.self_steps = Some(steps))
     }
 
     /// Step as a tick's run until the guard drops.

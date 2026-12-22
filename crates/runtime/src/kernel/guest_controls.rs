@@ -6,7 +6,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::{RuntimeKernel, RUNTIME_SINGLETON};
+use super::RUNTIME_SINGLETON;
 use orbital_core_base::value::{Value, ValueMap};
 
 const GUEST_VIEW: &str = "guest-view";
@@ -35,9 +35,6 @@ fn guest_view_painting(value: &Value, painter: &str) -> Option<(String, String)>
     }
 }
 
-impl RuntimeKernel {
-}
-
 impl crate::kernel::Turn<'_> {
     /// The `deliver` event and payload a guest click `<Painter>.<EVENT>` becomes on `trait_name`, when a `guest-view`
     /// the trait shows holds a paint of `Painter`. An event naming no painter is the trait's own.
@@ -49,11 +46,11 @@ impl crate::kernel::Turn<'_> {
         payload: &Value,
     ) -> Option<(String, Value)> {
         let (painter, control) = event.split_once('.')?;
-        if !self.renders.shows_guest_view(self.thread_session().as_deref(), trait_name) {
+        if !self.kernel().renders.shows_guest_view(self.thread_session().as_deref(), trait_name) {
             return None;
         }
         let held = self
-            .renders
+            .kernel().renders
             .shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON)));
         let (guest, deliver) = held
             .iter()

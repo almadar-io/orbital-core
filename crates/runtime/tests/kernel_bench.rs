@@ -242,7 +242,7 @@ fn served_keyed_kernel() -> Arc<RuntimeKernel> {
     ));
     let sink = Arc::new(orbital_core_runtime::os_host::completion::KernelCompletionSink::new(
         kernel.clone(),
-        Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request)),
+        native,
         Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {}),
     ));
     handles.completions.set_sink(sink.clone());

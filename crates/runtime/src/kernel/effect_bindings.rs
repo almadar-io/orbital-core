@@ -204,7 +204,13 @@ pub(super) fn resolve_effect_bindings(effect: Effect, ctx: &BindingContext) -> R
             request: ctx.resolve_data_checked(&request)?.into_owned(),
             emit,
         },
-        other => other,
+        effect @ (Effect::Set { .. }
+        | Effect::Persist { .. }
+        | Effect::PersistBatch { .. }
+        | Effect::Fetch { .. }
+        | Effect::NavigateBack
+        | Effect::Spawn { .. }
+        | Effect::Custom { .. }) => effect,
     })
 }
 
@@ -225,26 +231,18 @@ pub(super) fn resolved_custom_or_failed(
     else {
         return Some(effect.clone());
     };
-    let mut resolved = Vec::with_capacity(args.len() + 1);
-    for arg in args.iter().chain(key) {
-        match ctx.resolve_data_checked(arg) {
-            Ok(value) => resolved.push(value.into_owned()),
-            Err(fault) => {
-                effect_results.push(EffectResult::failed(
-                    effect.clone(),
-                    &OrbitalError::Eval(fault).to_string(),
-                ));
-                return None;
-            }
+    let resolved = args
+        .iter()
+        .map(|arg| ctx.resolve_data_checked(arg).map(std::borrow::Cow::into_owned))
+        .collect::<Result<Vec<Value>, EvalError>>()
+        .and_then(|args| Ok((args, key.as_ref().map(|key| resolve_call_key(key, ctx)).transpose()?)));
+    match resolved {
+        Ok((args, key)) => Some(Effect::Custom { name: name.clone(), args, key, emit: emit.clone() }),
+        Err(fault) => {
+            fail_arguments(effect, fault, ctx, effect_results, None);
+            None
         }
     }
-    let key = key.as_ref().and_then(|_| resolved.pop());
-    Some(Effect::Custom {
-        name: name.clone(),
-        args: resolved,
-        key,
-        emit: emit.clone(),
-    })
 }
 
 /// `effect` with its bindings resolved, or `None` after recording the typed argument mismatch as the effect's failure.
@@ -257,14 +255,21 @@ pub(super) fn resolved_or_failed(
     match resolve_effect_bindings(effect.clone(), ctx) {
         Ok(resolved) => Some(resolved),
         Err(fault) => {
-            tracing::error!(site = %site(), from = ctx.from_state.as_deref().unwrap_or_default(), to = ctx.to_state.as_deref().unwrap_or_default(), effect = %effect.operator(), error = %fault, "kernel: effect arguments failed to evaluate");
-            effect_results.push(EffectResult::failed(
-                effect.clone(),
-                &OrbitalError::Eval(fault).to_string(),
-            ));
+            fail_arguments(effect, fault, ctx, effect_results, Some(site()));
             None
         }
     }
+}
+
+fn fail_arguments(
+    effect: &Effect,
+    fault: EvalError,
+    ctx: &BindingContext,
+    effect_results: &mut Vec<EffectResult>,
+    site: Option<super::step_effects::EffectSite>,
+) {
+    tracing::error!(site = site.map(tracing::field::display), from = ctx.from_state.as_deref().unwrap_or_default(), to = ctx.to_state.as_deref().unwrap_or_default(), effect = %effect.operator(), error = %fault, "kernel: effect arguments failed to evaluate");
+    super::step_effects::push_eval_failure(effect, fault, ctx, effect_results);
 }
 
 /// The effect with its bindings resolved; a typed argument mismatch in an embedded operator call is the
@@ -287,50 +292,52 @@ pub(super) fn resolve_effect_result(result: EffectResult, ctx: &BindingContext) 
     }
 }
 
-/// An effect already resolved when it ran — every `emit` (its payload at emit time; a completion's is data) and
-/// each kind `exec_leaf_effect` passes through `resolved_or_failed`. Resolving it again would evaluate its data
-/// as code: a `(quote x)` payload's operator-headed lists, a row that holds an expression.
+/// Whether an effect's operands were settled as it ran, so its result is never resolved again: resolving it twice
+/// would evaluate its data as code (a `(quote x)` payload's operator-headed lists, a row that holds an expression).
+/// Only a `render-ui` runs unresolved and is resolved at the step's end.
 pub(super) fn resolved_when_run(effect: &Effect) -> bool {
-    matches!(
-        effect,
+    match effect {
+        Effect::RenderUi { .. } => false,
         Effect::Emit { .. }
-            | Effect::Navigate { .. }
-            | Effect::Despawn { .. }
-            | Effect::Log { .. }
-            | Effect::CallService { .. }
-            | Effect::Os { .. }
-            | Effect::BrowserPrompt { .. }
-            | Effect::BrowserTab { .. }
-            | Effect::BrowserPageFacts { .. }
-            | Effect::CancelCall { .. }
-            | Effect::CredentialAdmin { .. }
-            | Effect::AccessCheck { .. }
-    )
+        | Effect::Set { .. }
+        | Effect::Persist { .. }
+        | Effect::PersistBatch { .. }
+        | Effect::CallService { .. }
+        | Effect::CancelCall { .. }
+        | Effect::RandomBytes { .. }
+        | Effect::Os { .. }
+        | Effect::CredentialStatus { .. }
+        | Effect::CredentialForget { .. }
+        | Effect::CredentialConnect { .. }
+        | Effect::CredentialAdmin { .. }
+        | Effect::AccessCheck { .. }
+        | Effect::Navigate { .. }
+        | Effect::NavigateBack
+        | Effect::Spawn { .. }
+        | Effect::Despawn { .. }
+        | Effect::Log { .. }
+        | Effect::Fetch { .. }
+        | Effect::BrowserPageFacts { .. }
+        | Effect::BrowserPrompt { .. }
+        | Effect::BrowserEmbed { .. }
+        | Effect::BrowserTab { .. }
+        | Effect::Custom { .. } => true,
+    }
 }
 
 /// A failed `os/` effect: its failure payload (`{ error, kind }`) rides the result's value.
 pub(super) fn os_failure(effect: &Effect, error: &OsError) -> EffectResult {
-    http_failure(
-        effect,
-        Value::object(ValueMap::from_iter([
-            ("error".into(), Value::String(error.message.clone().into())),
-            (
-                "kind".into(),
-                Value::String(error.kind.as_str().to_string().into()),
-            ),
-        ])),
-    )
+    http_failure(effect, &error.message, Some(error.kind.as_str()))
 }
 
 /// A failed `http` whose failure payload (`{ error, kind }`) rides the result's value.
-pub(super) fn http_failure(effect: &Effect, payload: Value) -> EffectResult {
-    let message = payload
-        .get_path("error")
-        .as_deref()
-        .map(Value::to_string_value)
-        .unwrap_or_default();
-    let mut result = EffectResult::failed(effect.clone(), &message);
-    result.return_value = Some(payload);
+pub(super) fn http_failure(effect: &Effect, message: &str, kind: Option<&str>) -> EffectResult {
+    let mut payload = ValueMap::from_iter([("error".into(), Value::String(message.to_string().into()))]);
+    if let Some(kind) = kind {
+        payload.insert("kind".into(), Value::String(kind.to_string().into()));
+    }
+    let mut result = EffectResult::failed(effect.clone(), message);
+    result.return_value = Some(Value::object(payload));
     result
 }
 

@@ -82,7 +82,10 @@ impl EffectExecutor {
                 emit: _,
                 guard,
                 before,
-            } => self.do_persist(*operation, entity_type, data, id.as_deref(), guard.as_ref(), *before, ctx),
+            } => self.do_persist(
+                PersistArgs { operation: *operation, entity_type, data, id: id.as_deref(), guard: guard.as_ref(), before: *before },
+                ctx,
+            ),
             Effect::PersistBatch { ops, emit: _, targets } => self.do_persist_batch(ops, targets.as_deref(), ctx),
             Effect::Fetch {
                 entity_type,
@@ -99,16 +102,18 @@ impl EffectExecutor {
                 key: _,
                 emit: _,
             } => self.do_fetch(
-                entity_type,
-                id.as_ref(),
-                filter.as_ref(),
-                limit.as_ref(),
-                offset.as_ref(),
-                order_by.as_ref(),
-                include.as_ref(),
-                *deliver,
-                total.unwrap_or(RowTotalMode::Exact),
-                nearest.as_ref(),
+                FetchArgs {
+                    entity_type,
+                    id: id.as_ref(),
+                    filter: filter.as_ref(),
+                    limit: limit.as_ref(),
+                    offset: offset.as_ref(),
+                    order_by: order_by.as_ref(),
+                    include: include.as_ref(),
+                    deliver: *deliver,
+                    total_mode: total.unwrap_or(RowTotalMode::Exact),
+                    nearest: nearest.as_ref(),
+                },
                 ctx,
             ),
             Effect::CallService {
@@ -245,22 +250,22 @@ impl EffectExecutor {
     }
 
     /// A generic `host/ask` checked against its declared contract (EXEC-DIST-13b) and carrying the contract's reply shape
-    /// as a third argument, which its completion hands the host's route; any other effect unchanged.
-    fn with_declared_reply(&self, effect: Effect) -> Result<Effect, EffectResult> {
-        let Effect::Custom { name, args, key, emit } = &effect else { return Ok(effect) };
+    /// as a third argument, which its completion hands the host's route; `Ok(None)`: any other effect, unchanged. `Err` is the refusal.
+    fn with_declared_reply(&self, effect: &Effect) -> Result<Option<Effect>, String> {
+        let Effect::Custom { name, args, key, emit } = effect else { return Ok(None) };
         if name != crate::host_contract::HOST_ASK_OPERATOR {
-            return Ok(effect);
+            return Ok(None);
         }
         let Some(check) = &self.host_contracts else {
-            return Err(EffectResult::failed(effect.clone(), "host/ask: this kernel holds no host contracts"));
+            return Err("host/ask: this kernel holds no host contracts".to_string());
         };
         match check(args) {
             Ok(reply) => {
                 let mut carried = args.iter().take(2).cloned().collect::<Vec<_>>();
                 carried.push(orbital_core_base::value::Value::string(reply));
-                Ok(Effect::Custom { name: name.clone(), args: carried, key: key.clone(), emit: emit.clone() })
+                Ok(Some(Effect::Custom { name: name.clone(), args: carried, key: key.clone(), emit: emit.clone() }))
             }
-            Err(reason) => Err(EffectResult::failed(effect.clone(), &reason)),
+            Err(reason) => Err(reason),
         }
     }
 
@@ -268,9 +273,9 @@ impl EffectExecutor {
     /// client effect, which answers it. The host's answer is no part of this dispatch, so an effect that routes a
     /// completion (`emit`, a key) has nowhere to deliver it and fails by name.
     pub(super) fn ask_client_host(&self, effect: Effect) -> EffectResult {
-        let effect = match self.with_declared_reply(effect) {
-            Ok(effect) => effect,
-            Err(refused) => return refused,
+        let effect = match self.with_declared_reply(&effect) {
+            Ok(carried) => carried.unwrap_or(effect),
+            Err(reason) => return EffectResult::failed(effect, &reason),
         };
         if let Effect::Custom { name, args, .. } = &effect {
             if name == "program/host-ask" {

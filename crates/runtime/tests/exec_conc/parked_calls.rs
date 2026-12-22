@@ -10,7 +10,7 @@ use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::schedule::Schedule;
+use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
@@ -36,7 +36,7 @@ fn until(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
-fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
+pub(crate) fn table(kernel: &RuntimeKernel, name: &str) -> u64 {
     let tables = value_to_json(&kernel.tables_fact());
     tables.as_array().unwrap().iter().find(|t| t["table"] == name).unwrap_or_else(|| panic!("no table {name}: {tables}"))["entries"].as_f64().unwrap() as u64
 }
@@ -148,7 +148,7 @@ impl Gate {
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     crash: Arc<AtomicBool>,
     crash_gate: Arc<Gate>,
@@ -189,9 +189,9 @@ fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Ser
     ));
     let (asked, nested): (Arc<Mutex<Vec<(String, CallSite)>>>, Arc<Mutex<Vec<Looked>>>) = Default::default();
     let (crash, crash_gate) = (Arc::new(AtomicBool::new(false)), Arc::new(Gate::default()));
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let (asked, nested, crash, crash_gate, program) = (Arc::clone(&asked), Arc::clone(&nested), Arc::clone(&crash), Arc::clone(&crash_gate), Arc::downgrade(&kernel));
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => {
                 if let Some(kernel) = program.upgrade() {
                     let inner = |inner: &IoRequest| native.answer(ask, inner);
@@ -228,7 +228,7 @@ fn served_with(program: OrbitalSchema, also: impl FnOnce(&RuntimeKernel)) -> Ser
 }
 
 /// What a begun dispatch came to: whether it was sent to its owner, and its outcomes or failure.
-type Begun = (bool, Result<DispatchOutcomes, String>);
+pub(crate) type Begun = (bool, Result<DispatchOutcomes, String>);
 
 /// `event` to `trait_name` for `viewer`, begun as a host's request thread begins it (a message to the viewer's session
 /// kernel), on a thread of its own.
@@ -247,7 +247,7 @@ fn begin(kernel: &Arc<RuntimeKernel>, viewer: &str, trait_name: &'static str, ev
     rx
 }
 
-fn ended(begun: &Receiver<Begun>, what: &str) -> DispatchOutcomes {
+pub(crate) fn ended(begun: &Receiver<Begun>, what: &str) -> DispatchOutcomes {
     let (sent, result) = begun.recv_timeout(BOUND).unwrap_or_else(|_| panic!("{what} did not end within {BOUND:?}"));
     assert!(sent, "{what} was not sent to its owner");
     result.unwrap_or_else(|error| panic!("{what} failed: {error}"))
@@ -261,7 +261,7 @@ fn look_in_place(served: &Served, session: Option<&str>) -> Receiver<Result<Disp
     std::thread::spawn(move || {
         let turn = kernel.host_turn(session.as_deref());
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn
             .start_dispatch("Desk", None, "LOOK", Value::Null, None, None)
             .and_then(|progress| drive_blocking(&kernel, progress, &ask));
@@ -504,10 +504,10 @@ fn call_program() -> OrbitalSchema {
 
 /// [`call_program`] on a kernel whose host runs its owners. `gate/wait` waits for `hold` to open (counted in `held`);
 /// `gate/boom` panics.
-struct CallServed {
-    kernel: Arc<RuntimeKernel>,
+pub(crate) struct CallServed {
+    pub(crate) kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     hold: Arc<Gate>,
     held: Arc<std::sync::atomic::AtomicUsize>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
@@ -520,7 +520,7 @@ fn held_one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn call_served() -> CallServed {
+pub(crate) fn call_served() -> CallServed {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let config = orbital_core_runtime::config::KernelConfig {
         service_handler: Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
@@ -536,9 +536,9 @@ fn call_served() -> CallServed {
         handles.clone(),
     ));
     let (hold, held) = (Arc::new(Gate::default()), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let (hold, held) = (Arc::clone(&hold), Arc::clone(&held));
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, method, .. } if method == "boom" => panic!("an injected callee crash"),
             IoRequest::CallService { key: None, .. } => {
                 held.fetch_add(1, Ordering::SeqCst);
@@ -555,7 +555,7 @@ fn call_served() -> CallServed {
 }
 
 /// `event` with `body` to `View` for `viewer`, begun as a host's request thread begins it, on a thread of its own.
-fn begin_call(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: serde_json::Value) -> Receiver<Begun> {
+pub(crate) fn begin_call(kernel: &Arc<RuntimeKernel>, viewer: &str, event: &'static str, body: serde_json::Value) -> Receiver<Begun> {
     let (tx, rx) = std::sync::mpsc::channel();
     let (kernel, viewer) = (Arc::clone(kernel), viewer.to_string());
     std::thread::spawn(move || {
@@ -577,7 +577,7 @@ fn call_in_place(served: &CallServed, event: &'static str, body: serde_json::Val
     std::thread::spawn(move || {
         let turn = kernel.program_turn();
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -788,6 +788,53 @@ fn control_a_dispatch_a_hosts_thread_drives_waits_on_its_owner_call_in_place() {
     no_call_left(&served.kernel, "the call waited out in place");
 }
 
+// EXEC-CONC-9a: the caller of a held row ends its turn: the callee's `call` runs, another viewer's dispatch runs, and
+// only then the caller's `continue` on its own process.
+#[test]
+fn a_unit_calling_another_unit_parks_and_resumes_through_its_mailbox() {
+    let _one_held = held_one_at_a_time();
+    let served = call_served();
+    ended(&begin_call(&served.kernel, "unit-warm", "READ", json!({})), "the warm-up read");
+    let schedule = Schedule::new();
+    schedule.run_free();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let call = begin_call(&served.kernel, "caller", "GATE", json!({ "key": "kp" }));
+    until("the caller is parked and its callee is held", || table(&served.kernel, "parkedOwnerCalls") == 1 && served.held.load(Ordering::SeqCst) == 1);
+    let (sent, other) = begin_call(&served.kernel, "other", "READ", json!({})).recv_timeout(BOUND).expect("another viewer was not answered while the caller was parked");
+    assert!(sent);
+    other.expect("the other viewer's dispatch succeeded");
+    served.hold.open();
+    let (sent, result) = call.recv_timeout(BOUND).expect("the caller resumed");
+    assert!(sent);
+    let outcomes = result.expect("the call succeeded");
+    assert!(call_steps(&outcomes).iter().any(|(t, event, ..)| t == "Line" && event == "HOLDW"), "{:?}", call_steps(&outcomes));
+    until("the caller's resume is recorded", || schedule.recorded().iter().any(|e| e.message == RecordedMessage::Continue));
+    let ran = schedule.recorded();
+    let asked = ran.iter().position(|e| e.message == RecordedMessage::Dispatch).unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
+    let called = ran.iter().position(|e| e.message == RecordedMessage::Call).unwrap_or_else(|| panic!("the callee's turn: {ran:?}"));
+    let between = ran.iter().rposition(|e| e.message == RecordedMessage::Dispatch && e.process != ran[asked].process).unwrap_or_else(|| panic!("the other turn: {ran:?}"));
+    let resumed = ran.iter().position(|e| e.message == RecordedMessage::Continue && e.process == ran[asked].process).unwrap_or_else(|| panic!("the resume: {ran:?}"));
+    assert!(asked < called && called < resumed && between < resumed, "{ran:?}");
+    no_call_left(&served.kernel, "the parked caller resumed");
+}
+
+// Control: a unit that calls nobody never parks and leaves no resume.
+#[test]
+fn control_a_unit_with_no_call_never_parks() {
+    let served = call_served();
+    ended(&begin_call(&served.kernel, "unit-warm", "READ", json!({})), "the warm-up read");
+    let schedule = Schedule::new();
+    schedule.run_free();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    let parks = table(&served.kernel, "parksOnOwnerCalls");
+    let (sent, result) = begin_call(&served.kernel, "alone", "READ", json!({})).recv_timeout(BOUND).expect("the dispatch ended");
+    assert!(sent);
+    result.expect("the dispatch succeeded");
+    assert_eq!(table(&served.kernel, "parksOnOwnerCalls"), parks);
+    assert!(!schedule.recorded().iter().any(|e| e.message == RecordedMessage::Continue), "{:?}", schedule.recorded());
+    no_call_left(&served.kernel, "a dispatch with no call");
+}
+
 // P-058 L1: any mailbox turn parks. A delivery, a tick or the rest of one, on a session, row or program kernel, that must
 // wait on a store call parks as a viewer's dispatch does: its thread goes back and it holds its owner, whose other
 // messages but calls wait until its rest runs.
@@ -936,7 +983,7 @@ fn a_program_mailbox_delivery_that_reads_a_store_parks_and_a_viewers_call_to_the
         let (kernel, sink, answer) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer));
         std::thread::spawn(move || {
             let scope = sink.begin_dispatch();
-            let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+            let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let result = kernel.program_turn().start_dispatch("Reader", None, "BACK", Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
             drop(scope);
             let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -1157,7 +1204,7 @@ fn call_in_place_on(served: &Served, event: &'static str) -> DispatchOutcomes {
     std::thread::spawn(move || {
         let turn = kernel.program_turn();
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn.start_dispatch("View", None, event, Value::Null, None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -1581,7 +1628,7 @@ fn routes(hopping: bool) -> OrbitalSchema {
 fn kick_and_answer(served: &Served) {
     {
         let scope = served.sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&|r| (served.answer)(&orbital_core_runtime::kernel::Answering::outside(), r), request);
+        let ask = |request: &IoRequest| scope.answer(&|r| served.answer.answer(&orbital_core_runtime::kernel::Answering::outside(), r), request);
         let started = served.kernel.program_turn().start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
         drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
     }
@@ -1749,7 +1796,7 @@ fn a_store_call_that_reaches_the_instance_its_parked_route_holds_is_refused_nami
     schedule.run_free();
     {
         let scope = served.sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&|r| (served.answer)(&orbital_core_runtime::kernel::Answering::outside(), r), request);
+        let ask = |request: &IoRequest| scope.answer(&|r| served.answer.answer(&orbital_core_runtime::kernel::Answering::outside(), r), request);
         let started = served.kernel.program_turn().start_dispatch("Keeper", None, "KICK", Value::Null, None, None).expect("KICK started");
         drive_blocking(&served.kernel, started, &ask).expect("KICK ran to its end");
     }
@@ -1997,7 +2044,7 @@ fn row_in_place(served: &Served, row: &str, event: &'static str) -> DispatchOutc
     let (kernel, sink, answer, row) = (Arc::clone(&served.kernel), Arc::clone(&served.sink), Arc::clone(&served.answer), row.to_string());
     std::thread::spawn(move || {
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = kernel.program_turn().start_dispatch("Line", Some(&row), event, payload(json!({ "key": row })), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         let _ = tx.send(result.map_err(|e| e.to_string()));
@@ -2072,9 +2119,9 @@ fn a_hosts_answerer_that_dispatches_to_the_trait_waiting_on_its_unkeyed_ask_befo
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let program = Arc::downgrade(&kernel);
     let dispatched: Arc<Mutex<Vec<Result<(), String>>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let dispatched = Arc::clone(&dispatched);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => {
                 if let Some(kernel) = program.upgrade() {
                     let turn = kernel.host_turn(Some("dl")).answering(ask);
@@ -2116,9 +2163,9 @@ fn a_request_from_another_thread_during_an_unkeyed_ask_queues_and_runs_after_it(
     let program = Arc::downgrade(&kernel);
     let queued: Arc<Mutex<Option<Receiver<Begun>>>> = Arc::default();
     let order: Arc<Mutex<Vec<&'static str>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let (queued, order) = (Arc::clone(&queued), Arc::clone(&order));
-        Arc::new(move |_: &_, request: &IoRequest| match request {
+        crate::support::answers(move |_: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => {
                 if let Some(kernel) = program.upgrade() {
                     *queued.lock().unwrap() = Some(begin(&kernel, "dl", "Outer", "TOUCH"));
@@ -2140,4 +2187,216 @@ fn a_request_from_another_thread_during_an_unkeyed_ask_queues_and_runs_after_it(
     let (sent, result) = touch.recv_timeout(DEADLINE).expect("the queued request never ran");
     assert!(sent && result.is_ok(), "the queued request was refused or answered back (sent: {sent})");
     assert_eq!(*order.lock().unwrap(), vec!["answered", "ask ended"]);
+}
+
+// EXEC-CONC-9a: a viewer's turn that calls a row's owner parks on the reply; no scheduler thread blocks for it.
+#[test]
+fn a_call_to_another_owner_parks_the_calling_turn() {
+    let _one_held = held_one_at_a_time();
+    let served = call_served();
+    let (parks, blocked) = (table(&served.kernel, "parksOnOwnerCalls"), table(&served.kernel, "blockedInPlaceWaits"));
+    let call = begin_call(&served.kernel, "parking-call", "GATE", json!({ "key": "kp" }));
+    until("the caller parked while its callee is held", || table(&served.kernel, "parkedOwnerCalls") == 1 && served.held.load(Ordering::SeqCst) == 1);
+    assert_eq!(table(&served.kernel, "parksOnOwnerCalls"), parks + 1);
+    served.hold.open();
+    ended(&call, "the parked call");
+    assert_eq!(table(&served.kernel, "blockedInPlaceWaits"), blocked, "a scheduler thread blocked for the call's reply");
+    no_call_left(&served.kernel, "the parked call ended");
+}
+
+#[test]
+fn control_a_dispatch_that_calls_no_owner_parks_on_none() {
+    let served = call_served();
+    let parks = table(&served.kernel, "parksOnOwnerCalls");
+    ended(&begin_call(&served.kernel, "no-call", "READ", json!({})), "the read");
+    assert_eq!(table(&served.kernel, "parksOnOwnerCalls"), parks);
+}
+
+// EXEC-CONC-9a, pillar 1: a list that mixes another owner's commands with the asker's own parks the asker, and each own
+// command runs on a turn of the asker.
+mod own_legs {
+    use super::*;
+    use orbital_core_runtime::client::ClientKernel;
+    use orbital_core_runtime::kernel::viewer_dispatch::{DispatchStart, PostTo};
+
+    /// A deadline no run of these tests reaches.
+    const FAR: f64 = 4_000_000_000_000.0;
+
+    fn walking_guest() -> serde_json::Value {
+        json!({ "name": "walking", "typeContractVersion": 1, "orbitals": [{ "name": "Back",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Walker", "linkedEntity": "Job",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "WALK" }] } }],
+            "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }] }] }] })
+    }
+
+    struct Opened {
+        kernel: Arc<RuntimeKernel>,
+        guest: Arc<RuntimeKernel>,
+        handle: String,
+        _sink: Arc<KernelCompletionSink>,
+        _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+    }
+
+    fn entity(kernel: &RuntimeKernel) -> serde_json::Value {
+        serde_json::to_value(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap()
+    }
+
+    /// A served opener with a host-less guest open; its `SUBMIT` runs `@payload.cmds` as one `clock/submit`.
+    fn opened() -> Opened {
+        let program: OrbitalSchema = from_json_value(&json!({
+            "name": "Opener", "typeContractVersion": 1,
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }], "clock": [{ "target": "deadline", "kinds": ["arm"] }] },
+            "orbitals": [{ "name": "Main",
+                "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                        { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["clock/submit", "@payload.cmds", { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },
+                        { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                        { "from": "idle", "to": "idle", "event": "NOOP" }] } }] }]
+        }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        kernel.register_schema(program).unwrap();
+        let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+        let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+            store,
+            Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+            orbital_core_runtime::os_host::OsGrants::default(),
+            handles.clone(),
+        ));
+        let answer: Arc<dyn CompletionAnswerer> = native;
+        let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+        handles.completions.set_sink(sink.clone());
+        let _ = kernel.start_owners();
+        let open: Value = from_json_value(&json!({ "program": walking_guest() })).unwrap();
+        kernel.program_turn().dispatch("Opener", None, "OPEN", open).unwrap();
+        let handle = entity(&kernel)["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {}", entity(&kernel))).to_string();
+        let guest = kernel.guest_kernel(&handle).expect("the guest is open");
+        Opened { kernel, guest, handle, _sink: sink, _handles: handles }
+    }
+
+    fn arm(key: &str, trait_name: &str, event: &str, guest: Option<&str>) -> serde_json::Value {
+        let mut arm = json!({ "key": key, "at": FAR, "trait": trait_name, "event": event });
+        if let Some(guest) = guest {
+            arm["guest"] = json!(guest);
+        }
+        json!({ "arm": arm })
+    }
+
+    /// `SUBMIT` of `cmds` as a message of the opener's program mailbox; the receiver hears how it ended.
+    fn submitted(kernel: &Arc<RuntimeKernel>, cmds: serde_json::Value) -> Receiver<Result<(), String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let kernel = Arc::clone(kernel);
+        let payload: Value = from_json_value(&json!({ "cmds": cmds })).unwrap();
+        std::thread::spawn(move || {
+            let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Opener", None, "SUBMIT", payload, None, None));
+            let _ = tx.send(kernel.host_turn(None).post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program).wait().map(|_| ()).map_err(|e| e.to_string()));
+        });
+        rx
+    }
+
+    fn follow(kernel: &RuntimeKernel) -> Arc<Schedule> {
+        let schedule = Schedule::new();
+        schedule.run_free();
+        kernel.follow_schedule(schedule.clone(), "opener");
+        schedule
+    }
+
+    fn parks(kernel: &RuntimeKernel) -> u64 {
+        let tables = value_to_json(&kernel.tables_fact());
+        tables.as_array().unwrap().iter().find(|t| t["table"] == "parksOnHostAsks").map_or(0, |t| t["entries"].as_f64().unwrap() as u64)
+    }
+
+    fn answered_both(kernel: &RuntimeKernel) {
+        let entity = entity(kernel);
+        assert!(entity["refused"].is_null(), "{entity}");
+        assert!(entity["got"]["failed"].is_null(), "{entity}");
+        assert_eq!(entity["got"]["answers"].as_array().map(Vec::len), Some(2), "{entity}");
+    }
+
+    #[test]
+    fn an_own_clock_command_after_a_guest_one_runs_on_the_askers_turn() {
+        let opened = opened();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        opened.guest.post_host_run(None, false, Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = released.recv_timeout(BOUND);
+        }));
+        entered.recv_timeout(BOUND).expect("the holding message never ran");
+        let schedule = follow(&opened.kernel);
+        let queued = opened.guest.queued_program_messages();
+        let ended = submitted(&opened.kernel, json!([arm("theirs", "Walker", "WALK", Some(&opened.handle)), arm("own", "Opener", "NOOP", None)]));
+        until("the guest's command waits in the guest's mailbox", || opened.guest.queued_program_messages() > queued);
+        assert!(opened.kernel.next_deadline_in_ms().is_none(), "the asker's arm ran before the guest answered");
+        assert!(ended.try_recv().is_err(), "the list ended while the guest was held");
+        release.send(()).expect("the guest is still held");
+        ended.recv_timeout(BOUND).expect("the parked asker resumed").expect("the submit ended");
+        answered_both(&opened.kernel);
+        assert!(opened.kernel.next_deadline_in_ms().is_some(), "the asker's arm never ran");
+        until("the asker's resume is recorded", || schedule.recorded().iter().any(|e| e.message == RecordedMessage::Continue));
+        let ran = schedule.recorded();
+        let asked = ran.iter().position(|e| e.message == RecordedMessage::Dispatch).unwrap_or_else(|| panic!("the asking turn: {ran:?}"));
+        let resumed = ran.iter().position(|e| e.message == RecordedMessage::Continue).unwrap_or_else(|| panic!("the resume: {ran:?}"));
+        assert!(asked < resumed, "{ran:?}");
+        assert_eq!(ran[resumed].process, ran[asked].process, "the asker resumes on its own process: {ran:?}");
+    }
+
+    #[test]
+    fn control_a_list_of_only_own_commands_answers_in_place() {
+        let opened = opened();
+        let schedule = follow(&opened.kernel);
+        let resumes = || schedule.recorded().iter().filter(|e| e.message == RecordedMessage::Continue).count();
+        let submit = |cmds: serde_json::Value| {
+            let (parked, resumed) = (parks(&opened.kernel), resumes());
+            submitted(&opened.kernel, cmds).recv_timeout(BOUND).expect("the submit ended").expect("the submit succeeded");
+            (parks(&opened.kernel) - parked, resumes() - resumed)
+        };
+        // The dispatch parks on the asker's own row write, which an empty list does too.
+        let empty = submit(json!([]));
+        let own = submit(json!([arm("first", "Opener", "NOOP", None), arm("second", "Opener", "NOOP", None)]));
+        answered_both(&opened.kernel);
+        assert_eq!(own, empty, "a list of own commands parked its asker (parks, resumes)");
+    }
+
+    #[test]
+    fn two_self_steps_in_one_list_each_run_and_answer_in_order() {
+        let program: OrbitalSchema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "dispatchKernel": { "trait": "K", "mount": ["K"] },
+            "orbitals": [{ "name": "Main",
+                "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "last", "type": "string" }] },
+                "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
+                "traits": [
+                    { "name": "Ui", "linkedEntity": "Cell", "dispatch": "client", "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "bumped" }],
+                        "events": [{ "key": "BUMP", "name": "Bump" }, { "key": "RESET", "name": "Reset" }],
+                        "transitions": [{ "from": "idle", "to": "bumped", "event": "BUMP" }, { "from": "bumped", "to": "idle", "event": "RESET" }] } },
+                    { "name": "K", "linkedEntity": "Cell", "dispatch": "client", "stateMachine": {
+                        "states": [{ "name": "ready", "isInitial": true }],
+                        "events": [{ "key": "INIT", "name": "Init" }, { "key": "KERNEL_DISPATCH", "name": "Kernel dispatch", "payloadSchema": [{ "name": "trait", "type": "string", "required": true }, { "name": "event", "type": "string", "required": true }, { "name": "payload", "type": "object" }] }, { "key": "KEPT", "name": "Kept" }],
+                        "transitions": [
+                            { "from": "ready", "to": "ready", "event": "INIT" },
+                            { "from": "ready", "to": "ready", "event": "KERNEL_DISPATCH", "effects": [["kernel/submit", "self", [
+                                { "commit": { "trait": "Ui", "event": "BUMP", "payload": {} } },
+                                { "commit": { "trait": "Ui", "event": "RESET", "payload": {} } }], { "emit": { "success": "KEPT" } }]] },
+                            { "from": "ready", "to": "ready", "event": "KEPT", "effects": [["set", "@entity.last", ["json/stringify", "@payload.value"]]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Ui" }] }] }]
+        }))
+        .unwrap();
+        let client = ClientKernel::new(program, None).unwrap();
+        client.dispatch("Ui", None, "BUMP", Value::Null).unwrap();
+        let last = serde_json::to_value(&client.snapshot_trait("K", None).entity).unwrap()["last"].clone();
+        let kept: serde_json::Value = serde_json::from_str(last.as_str().expect("K kept the list's answer")).unwrap();
+        assert!(kept["failed"].is_null(), "{kept}");
+        let stepped: Vec<_> = kept["answers"].as_array().unwrap_or_else(|| panic!("{kept}")).iter().map(|answer| answer["step"]["to"].clone()).collect();
+        assert_eq!(stepped, vec![json!("bumped"), json!("idle")], "{kept}");
+        assert_eq!(client.snapshot_trait("Ui", None).state, "idle");
+    }
 }

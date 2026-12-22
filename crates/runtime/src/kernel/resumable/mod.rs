@@ -44,14 +44,16 @@ mod answer;
 use ledger::*;
 use io_port_calls::*;
 use answer::*;
-pub(crate) use answer::{accept_replies, os_completion_cancelled};
-pub(crate) use answer::{drive_turn, drive_turn_asking, Asking, Turn};
+pub(crate) use answer::{accept_replies, ask_runs, os_completion_cancelled, AskRun};
+pub(crate) use answer::{drive_turn_asking, drive_turn_parking_later, Asking, Turn};
 pub use answer::{answer_batch, answer_ports, drive_asked, drive_blocking, drive_concurrent};
 pub use asks::{
     call_completion_event, call_key_session, call_key_trait, completion_event, host_call_key, CallOutcome, program_call_key, substrate_answer_event, substrate_completion_event, CallRoutes, CallSite,
     Asker, CallVerdict, CompletionKind, CompletionOutcome, CompletionPayload, GuestKernel, GuestWorkFn, GuestWorkOnce, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
 };
 pub(crate) use asks::host_call_parts;
+pub use asks::LaterDone;
+pub(crate) use asks::GuestWorkLaterFn;
 #[cfg(feature = "wire-drivers")]
 pub(crate) use asks::OwnerLabel;
 #[cfg(feature = "wire-drivers")]

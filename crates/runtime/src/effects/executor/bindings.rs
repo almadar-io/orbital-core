@@ -22,19 +22,9 @@ impl EffectExecutor {
             let Some(v) = ctx.resolve_binding(raw) else {
                 return Err(format!("unresolved binding '{raw}' used as an entity id"));
             };
-            if let Some(s) = v.as_str() {
-                return Ok(s.to_string());
-            }
-            if let Some(n) = v.as_number() {
-                return Ok(if n.fract() == 0.0 {
-                    (n as i64).to_string()
-                } else {
-                    n.to_string()
-                });
-            }
-            return Err(format!(
-                "binding '{raw}' used as an entity id resolved to {v:?}, which is not a string or number"
-            ));
+            return Self::id_text(&v).ok_or_else(|| {
+                format!("binding '{raw}' used as an entity id resolved to {v:?}, which is not a string or number")
+            });
         }
         Ok(raw.to_string())
     }
@@ -50,14 +40,12 @@ impl EffectExecutor {
             Some(Value::String(raw)) => self.resolve_id(Some(raw), ctx).map(Some),
             Some(expr) => {
                 let sexpr = SExpression::try_from(expr.clone()).map_err(|e| e.to_string())?;
-                match Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| e.to_string())? {
-                    Value::String(s) => Ok(Some(s.into_inner())),
-                    Value::Int(i) => Ok(Some(i.to_string())),
-                    Value::Number(n) if n.fract() == 0.0 => Ok(Some((n as i64).to_string())),
-                    other => Err(format!(
-                        "fetch id expression resolved to {other:?}, which is not a string or integer"
-                    )),
-                }
+                let value = Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| e.to_string())?;
+                // A fetch id is stricter than a write's: a fraction names no row.
+                let fraction = matches!(value, Value::Number(n) if n.fract() != 0.0);
+                Self::id_text(&value).filter(|_| !fraction).map(Some).ok_or_else(|| {
+                    format!("fetch id expression resolved to {value:?}, which is not a string or integer")
+                })
             }
         }
     }
@@ -214,15 +202,7 @@ impl EffectExecutor {
         ctx: &BindingContext,
     ) -> Result<String, String> {
         let from_id_arg = self.resolve_id(id, ctx)?;
-        if !from_id_arg.is_empty() {
-            return Ok(from_id_arg);
-        }
-        let from_data = resolved_data
-            .as_object()
-            .and_then(|o| o.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if from_data.is_empty() {
+        let Some(key) = Self::row_key(PersistOperation::Update, Some(&from_id_arg), resolved_data) else {
             // FATAL. Re-measured and gated clean — a persist update/delete with
             // no resolvable row key now fails the write instead of silently
             // no-opping it.
@@ -243,7 +223,7 @@ impl EffectExecutor {
             // silent. `ORB_BINDING_PERSIST_ROW_ID_NEVER_SET` is the compile-time
             // half of this; this is the runtime half.
             return Err(NO_ROW_KEY.to_string());
-        }
-        Ok(from_data.to_string())
+        };
+        Ok(key)
     }
 }

@@ -185,7 +185,12 @@ fn stored_batch(batch: &RowWriteBatch, collections: &std::collections::BTreeMap<
 
 /// [`stored_batch`] for a commit's rows.
 fn stored_rows(rows: &[RowCommit], collections: &std::collections::BTreeMap<String, String>) -> Result<Vec<RowCommit>, String> {
-    rows.iter().map(|row| Ok(RowCommit { entity_type: store_named(collections, &row.entity_type)?, ..row.clone() })).collect()
+    rows.iter()
+        .map(|row| {
+            let entity_type = store_named(collections, &row.entity_type)?;
+            Ok(RowCommit { entity_type, id: row.id.clone(), expected: row.expected.clone(), write: row.write.clone() })
+        })
+        .collect()
 }
 
 impl BlockingHost<'_> {
@@ -345,6 +350,15 @@ mod unprovided_tests {
         let IoAnswer::Substrate(Err(failure)) = accepted(sign_out.clone()) else { panic!("a substrate refusal") };
         assert_eq!(failure.message, "no host sign-out is configured for auth/sign-out");
         assert_eq!(accepted(sign_out.clone()), unprovided_answer(&sign_out));
+    }
+
+    #[test]
+    fn a_commit_row_is_renamed_to_its_named_store_and_keeps_the_rest() {
+        let row = RowCommit { entity_type: "E".into(), id: "1".into(), expected: Some(Value::Int(1)), write: RowCommitWrite::Delete };
+        let collections = std::collections::BTreeMap::from([("E".to_string(), "es".to_string())]);
+        let stored = stored_rows(std::slice::from_ref(&row), &collections).expect("a named store");
+        assert_eq!(stored, vec![RowCommit { entity_type: "es".into(), ..row.clone() }]);
+        assert!(stored_rows(&[row], &Default::default()).is_err(), "control: no store is named");
     }
 
     #[test]

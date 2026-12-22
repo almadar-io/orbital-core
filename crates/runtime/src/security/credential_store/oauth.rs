@@ -323,9 +323,7 @@ impl EncryptedCredentialStore {
                     )
                 })?;
                 self.client_mint_pending(
-                    &grant.name,
-                    grant.principal.as_deref(),
-                    &grant.token_endpoint,
+                    ConnectAt { name: &grant.name, principal: grant.principal.as_deref(), token_endpoint: &grant.token_endpoint },
                     spec,
                     &grant.scopes,
                     (&grant.client_id, secret_ref),
@@ -466,17 +464,15 @@ impl EncryptedCredentialStore {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn client_mint_pending(
         &self,
-        name: &str,
-        principal: Option<&str>,
-        token_endpoint: &str,
+        at: ConnectAt<'_>,
         spec: &ClientCredentialsSpec,
         scopes: &[String],
         refs: (&str, &str),
         client_auth: ClientAuth,
     ) -> Result<PendingExchange, ConnectFailure> {
+        let ConnectAt { name, principal, token_endpoint } = at;
         let (client_id, client_secret) = self.resolve_client(refs.0, Some(refs.1), client_auth)?;
         let made = client_credentials_request(spec, scopes, &client_id, client_secret.as_deref(), client_auth)
             .map_err(from_grant_error)?;
@@ -957,9 +953,7 @@ impl EncryptedCredentialStore {
             };
             return self
                 .client_mint_pending(
-                    name,
-                    principal,
-                    &record.token_endpoint,
+                    ConnectAt { name, principal, token_endpoint: &record.token_endpoint },
                     spec,
                     &record.scopes,
                     (&record.client_id_ref, secret_ref),
@@ -993,8 +987,8 @@ impl EncryptedCredentialStore {
             client_secret: record.client_secret_ref.as_deref(),
             client_auth: record.client_auth,
         };
-        let source = record.refresh_source.clone();
-        self.refresh_pending(RefreshGrant { name, principal, token_endpoint: &record.token_endpoint, refresh, refs, label, source })
+        let at = ConnectAt { name, principal, token_endpoint: &record.token_endpoint };
+        self.refresh_pending(at, refresh, refs, label, record.refresh_source.clone())
             .map(RefreshStart::exchange)
     }
 
@@ -1020,15 +1014,13 @@ impl EncryptedCredentialStore {
                 client_secret: grant.client_secret.as_deref(),
                 client_auth: grant.client_auth,
             };
-            return self.refresh_pending(RefreshGrant {
-                name: &grant.name,
-                principal: grant.principal.as_deref(),
-                token_endpoint: &grant.token_endpoint,
+            return self.refresh_pending(
+                ConnectAt { name: &grant.name, principal: grant.principal.as_deref(), token_endpoint: &grant.token_endpoint },
                 refresh,
                 refs,
-                label: None,
-                source: Some(source.to_string()),
-            });
+                None,
+                Some(source.to_string()),
+            );
         }
         let held = self.held_record(&grant.name, grant.principal.as_deref());
         let Some((record, label)) = held else {
@@ -1060,19 +1052,24 @@ impl EncryptedCredentialStore {
             client_secret: grant.client_secret.as_deref(),
             client_auth: grant.client_auth,
         };
-        self.refresh_pending(RefreshGrant {
-            name: &grant.name,
-            principal: grant.principal.as_deref(),
-            token_endpoint: &record.token_endpoint,
+        self.refresh_pending(
+            ConnectAt { name: &grant.name, principal: grant.principal.as_deref(), token_endpoint: &record.token_endpoint },
             refresh,
             refs,
             label,
-            source: record.refresh_source.clone(),
-        })
+            record.refresh_source.clone(),
+        )
     }
 
-    fn refresh_pending(&self, grant: RefreshGrant<'_>) -> Result<PendingExchange, ConnectFailure> {
-        let RefreshGrant { name, principal, token_endpoint, refresh, refs, label, source } = grant;
+    fn refresh_pending(
+        &self,
+        at: ConnectAt<'_>,
+        refresh: String,
+        refs: ClientRefs<'_>,
+        label: Option<String>,
+        source: Option<String>,
+    ) -> Result<PendingExchange, ConnectFailure> {
+        let ConnectAt { name, principal, token_endpoint } = at;
         let (client_id, client_secret) = self.resolve_client(refs.client_id, refs.client_secret, refs.client_auth)?;
         let request = refresh_token_request(&RefreshExchange {
             refresh_token: &refresh,
@@ -1103,16 +1100,11 @@ impl EncryptedCredentialStore {
     }
 }
 
-/// One refresh-token grant to send.
-struct RefreshGrant<'a> {
+/// The credential row an exchange connects and where it is granted.
+struct ConnectAt<'a> {
     name: &'a str,
     principal: Option<&'a str>,
     token_endpoint: &'a str,
-    refresh: String,
-    refs: ClientRefs<'a>,
-    label: Option<String>,
-    /// The credential the refresh token was read from, when it is not this one.
-    source: Option<String>,
 }
 
 struct ClientRefs<'a> {

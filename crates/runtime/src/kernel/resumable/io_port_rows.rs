@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// How an ids-only query is answered inside a step.
+enum IdsAsk {
+    Send,
+    /// The store declared capabilities that cannot run it: scan, and notice why.
+    Fallback(&'static str),
+    /// Nothing declared to push down to: scan without a notice.
+    Quiet,
+}
+
 impl EntitySource for IoPort {
     fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
         match self.find(entity_type, id)? {
@@ -246,16 +255,17 @@ impl EntitySource for IoPort {
             return self.source_for(entity_type).query_ids(entity_type, query);
         }
         let capabilities = self.query_capabilities.read().get(entity_type).cloned();
-        let reason = match &capabilities {
-            Some(capabilities) if capabilities.ids_only == Some(true) => query_unsupported_reason(capabilities, query).map(|r| r.as_str()),
-            Some(_) => Some("ids-only"),
-            None if self.kernel_answers() => None,
-            None => Some(""),
+        let how = match &capabilities {
+            Some(capabilities) if capabilities.ids_only == Some(true) => query_unsupported_reason(capabilities, query)
+                .map_or(IdsAsk::Send, |r| IdsAsk::Fallback(r.as_str())),
+            Some(_) => IdsAsk::Fallback("ids-only"),
+            None if self.kernel_answers() => IdsAsk::Send,
+            None => IdsAsk::Quiet,
         };
-        match reason {
-            Some("") => {}
-            Some(reason) => self.notice("kernel.fetch.pushdown-fallback", entity_type, reason, &refused_query(query)),
-            None => match self.ask(|| IoRequest::QueryRows {
+        match how {
+            IdsAsk::Quiet => {}
+            IdsAsk::Fallback(reason) => self.notice("kernel.fetch.pushdown-fallback", entity_type, reason, &refused_query(query)),
+            IdsAsk::Send => match self.ask(|| IoRequest::QueryRows {
                 entity_type: entity_type.to_string(),
                 collection: self.store_of(entity_type),
                 query: query.clone(),
@@ -421,4 +431,45 @@ impl IoPort {
 /// The query a capability check refused, as the notice's detail: which leaf or combinator the store lacks.
 fn refused_query(query: &RowQuery) -> String {
     serde_json::to_string(query).unwrap_or_else(|e| format!("the query does not serialise: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids_notices(capabilities: Option<QueryCapabilities>) -> Vec<String> {
+        let port = IoPort::new(Arc::new(HostAnswered), None, None);
+        if let Some(capabilities) = capabilities {
+            port.set_query_capabilities("Task", capabilities);
+        }
+        let view = port.view(Some(StepHandle::mint(Vec::new(), Reads::default(), Asker::default())));
+        let _ = view.query_ids("Task", &RowQuery::default());
+        let noticed = port.noticed.lock().iter().cloned().collect();
+        noticed
+    }
+
+    #[test]
+    fn an_undeclared_store_scans_ids_without_a_notice() {
+        assert!(ids_notices(None).is_empty());
+    }
+
+    #[test]
+    fn a_store_declaring_no_ids_only_is_noticed() {
+        let capabilities = QueryCapabilities {
+            leaves: Vec::new(),
+            combinators: Vec::new(),
+            compare_ops: Vec::new(),
+            operator_value_kinds: None,
+            orderable_fields: crate::row_query::RowOrderableFields::EveryField,
+            window: true,
+            exact_total: true,
+            ids_only: None,
+            nearest: None,
+            indexes: None,
+            schema: None,
+            member_limit: None,
+            disjunction_limit: None,
+        };
+        assert_eq!(ids_notices(Some(capabilities)), ["kernel.fetch.pushdown-fallback\u{1f}Task\u{1f}ids-only"]);
+    }
 }

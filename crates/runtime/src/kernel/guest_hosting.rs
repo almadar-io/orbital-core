@@ -63,93 +63,106 @@ pub struct IsolatedFrame {
     pub(crate) before: Arc<Mutex<Option<Value>>>,
 }
 
-/// How a split guest's server leg answers once its dispatch lands ([`GuestHost::request_later`]).
 /// Where a hosted guest's mount is answered.
 pub type MountDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + 'static>;
 
+/// Where a split guest's server leg ([`GuestHost::request_later`]) or an inbound delivery ([`GuestHost::inbound_later`])
+/// is answered.
 pub type GuestLegDone = Box<dyn FnOnce(Result<Value, crate::effects::executor::SubstrateFailure>) + Send + 'static>;
 
 /// Where a hosted guest's single step is answered ([`GuestHost::step_later`]).
 pub type StepDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + 'static>;
 
-/// One guest's host over its own kernel.
+/// Where a hosted guest's dispatch is answered ([`GuestHost::dispatch_later`]).
+pub type DispatchDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + 'static>;
+
+/// Where a leg's settled completions are answered ([`GuestHost::settle_leg_later`]).
+pub type SettleDone = Box<dyn FnOnce(Result<Value, String>) + Send + 'static>;
+
+/// What [`GuestHost::dispatch_later`] is asked.
+pub struct GuestDispatch<'a> {
+    pub trait_name: &'a str,
+    pub row: Option<&'a str>,
+    pub event: &'a str,
+    pub payload: Value,
+    pub viewer: Option<&'a super::HostViewer>,
+    pub cost: bool,
+    pub done: DispatchDone,
+}
+
+/// What [`GuestHost::step`] is asked.
+pub struct GuestStep<'a> {
+    pub trait_name: &'a str,
+    pub row: Option<&'a str>,
+    pub event: &'a str,
+    pub payload: Value,
+    pub tick: Option<&'a str>,
+    pub leg: Option<&'a str>,
+    pub held: Option<&'a str>,
+    pub frame: Option<IsolatedFrame>,
+}
+
+/// What [`GuestHost::step_later`] is asked.
+pub struct GuestStepLater<'a> {
+    pub trait_name: &'a str,
+    pub row: Option<&'a str>,
+    pub event: &'a str,
+    pub payload: Value,
+    pub tick: Option<&'a str>,
+    pub frame: Option<IsolatedFrame>,
+    pub done: StepDone,
+}
+
+/// One guest's host over its own kernel. A method answered through `done` never waits where it is called.
 pub trait GuestHost: Send + Sync {
     fn kernel(&self) -> Arc<RuntimeKernel>;
     /// The value of the environment variable `name` on the host that runs this guest, if it is set.
     fn environment_of(&self, name: &str) -> Option<String>;
     /// The value of the credential `name` as this guest's host resolves it, if it holds one.
-    fn credential_of(&self, name: &str) -> Option<String>;
+    fn credential_of(&self, name: &str) -> Result<Option<String>, String>;
     /// The `denied` answers the host delivered for this guest's deferred work: message and count.
     fn deferred_denials(&self) -> Vec<(String, u64)>;
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
-    /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`.
-    fn mount(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value) -> Result<DispatchOutcomes, String>;
-    /// [`Self::mount`] answered through `done` once the mount lands, holding no thread while it runs (G-ORBITAL-CORE-366); a
-    /// host with no later form answers in place.
-    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, done: MountDone) {
-        done(self.mount(route, crumb, seeds, payload))
-    }
-    /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row). With `viewer`, the run steps as
-    /// the host's viewer that made the dispatch ([`super::Turn::enter_host_viewer`]); its binding lives in that run only.
-    fn dispatch(
-        &self,
-        trait_name: &str,
-        row: Option<&str>,
-        event: &str,
-        payload: Value,
-        viewer: Option<&super::HostViewer>,
-        cost: bool,
-    ) -> Result<DispatchOutcomes, String>;
+    /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`, answered through `done` once
+    /// the mount lands (G-ORBITAL-CORE-366).
+    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, done: MountDone);
+    /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row), answered through `done` once it
+    /// lands. With `viewer`, the run steps as the host's viewer that made the dispatch ([`super::Turn::enter_host_viewer`]);
+    /// its binding lives in that run only.
+    fn dispatch_later(&self, ask: GuestDispatch<'_>);
     /// A split guest's server leg: `payload` with the request `options` a viewer kernel posts, answered as this host
-    /// answers a served program's events request (the `EventResponse` wire for `wire: true`).
-    fn request(&self, payload: &Value, options: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure>;
-    /// [`Self::request`] answered through `done` once its dispatch lands, holding no thread while it runs (EXEC-CONC-3);
-    /// a host that cannot post without waiting answers in place.
-    fn request_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, done: GuestLegDone) {
-        done(self.request(payload, options));
-    }
+    /// answers a served program's events request (the `EventResponse` wire for `wire: true`), once its dispatch lands
+    /// (EXEC-CONC-3).
+    fn request_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, done: GuestLegDone);
     /// One inbound delivery `{ inbound, body, headers }` to this guest, answered as this host answers its own
     /// `/api/hooks/<name>`: the handler's `{ status, body }` (EXEC-INBOUND-1).
-    fn inbound(&self, ask: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {
-        let _ = ask;
-        Err(crate::agent_ports::guest_failure(
-            orbital_core_base::os::OsErrorKind::Unsupported,
-            "program/dispatch: this guest's host delivers no inbound hook",
-        ))
-    }
+    fn inbound_later(&self, ask: &orbital_core_base::value::ValueMap, done: GuestLegDone);
     /// One step of `trait_name` on `row` and no cascade (`event` with `payload`, or the tick `tick`), run by this host
     /// with its I/O answered as this host answers a dispatch's, under the guest's grants: what `kernel/step` hands a
     /// hosted guest's step to (EXEC-METAL-7). A host that runs no single step refuses.
     ///
-    /// With `leg` (a leg `begin_leg` opened), the step runs in that leg's session and commits: its outcome joins the
+    /// With `leg` (a leg `begin_leg_later` opened), the step runs in that leg's session and commits: its outcome joins the
     /// leg's, for `finish_leg` to answer. With `held` too, it runs as that held completion of the leg (its tab), which
-    /// [`Self::settle_leg`] handed out; without, as the leg's own request or completion (P-058 step 11 W9).
+    /// [`Self::settle_leg_later`] handed out; without, as the leg's own request or completion (P-058 step 11 W9).
     ///
     /// A host passes `frame` to [`super::Turn::start_isolated_step`] inside the guest message that runs the step.
-    #[allow(clippy::too_many_arguments)]
-    fn step(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, leg: Option<&str>, held: Option<&str>, frame: Option<IsolatedFrame>) -> Result<DispatchOutcomes, String> {
-        let _ = (trait_name, row, event, payload, tick, leg, held, frame);
+    fn step(&self, ask: GuestStep<'_>) -> Result<DispatchOutcomes, String> {
+        let _ = ask;
         Err("this guest's host runs no single step".to_string())
     }
-    /// [`Self::step`] answered through `done` once the step's message lands, holding no thread while it runs
-    /// (G-ORBITAL-CORE-366); a host with no later form answers in place.
-    #[allow(clippy::too_many_arguments)]
-    fn step_later(&self, trait_name: &str, row: Option<&str>, event: &str, payload: Value, tick: Option<&str>, frame: Option<IsolatedFrame>, done: StepDone) {
-        done(self.step(trait_name, row, event, payload, tick, None, None, frame))
-    }
+    /// [`Self::step`] outside a leg, answered through `done` once the step's message lands (G-ORBITAL-CORE-366).
+    fn step_later(&self, ask: GuestStepLater<'_>);
     /// A split guest's server leg up to its dispatch, for a `.lolo` kernel to run the dispatch (`program/dispatch
     /// { lolo: "begin" }`): answered `{ answered }` when the request is answered before any dispatch, else
-    /// `{ leg, run, states }`, the leg left open in its session.
-    fn begin_leg(&self, payload: &Value, options: &orbital_core_base::value::ValueMap) -> Result<Value, crate::effects::executor::SubstrateFailure> {
-        let _ = (payload, options);
-        Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg"))
-    }
+    /// `{ leg, run, states }`, the leg left open in its session. A request that mounts into a session with an end pending
+    /// is admitted once that end has run.
+    fn begin_leg_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, done: GuestLegDone);
     /// A plain guest dispatch of `event` to each of `targets` (`program/dispatch ADDRESS payload { guest, lolo:
     /// "begin", plain: true }`) opened as a leg for a `.lolo` kernel to run: `{ leg, run, states }`, the run being
     /// `{ kind: "discover", traits, event, payload, entityId }`, each target its own seed in the guest's program session.
-    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>) -> Result<Value, String> {
+    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>) -> Result<Value, crate::effects::executor::SubstrateFailure> {
         let _ = (targets, event, payload, row);
-        Err("this guest's host opens no .lolo leg".to_string())
+        Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg"))
     }
     /// A plain leg's outcomes, its first target and its event, for the guest's answer; the leg closes.
     fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, String, String), String> {
@@ -161,20 +174,17 @@ pub trait GuestHost: Send + Sync {
         let _ = (leg, run);
         Err("this guest's host opens no .lolo leg".to_string())
     }
-    /// Run `step` inside the open leg as the held completion `run` that [`Self::settle_leg`] handed it: in that
+    /// Run `step` inside the open leg as the held completion `run` that [`Self::settle_leg_later`] handed it: in that
     /// completion's session and asker.
     fn in_leg_run(&self, leg: &str, run: &str, step: Box<dyn FnOnce() -> Result<Value, String> + '_>) -> Result<Value, String> {
         let _ = (leg, run, step);
         Err("this guest's host opens no .lolo leg".to_string())
     }
-    /// The open leg's `$MOUNT` work settled (EXEC-SEED-7, `program/dispatch { lolo: "settle", leg }`): wait until every
-    /// ask the leg's steps deferred has completed and is held, then hand those completions to the leg as
+    /// The open leg's `$MOUNT` work settled (EXEC-SEED-7, `program/dispatch { lolo: "settle", leg }`): once every ask the
+    /// leg's steps deferred has completed and is held, hand those completions to the leg and answer `done` with
     /// `{ runs: [{ run, trait, event, payload, entityId }] }` for its kernel to step with [`Self::in_leg_run`]; `runs`
     /// is empty once nothing the leg asked is still out.
-    fn settle_leg(&self, leg: &str) -> Result<Value, String> {
-        let _ = leg;
-        Err("this guest's host opens no .lolo leg".to_string())
-    }
+    fn settle_leg_later(&self, leg: &str, done: SettleDone);
     /// The open leg's answer from the outcomes its steps made, as the host answers a leg it ran itself
     /// (`program/dispatch { lolo: "finish", leg }`); the leg closes.
     fn finish_leg(&self, leg: &str) -> Result<Value, crate::effects::executor::SubstrateFailure> {
@@ -240,17 +250,17 @@ impl RuntimeKernel {
 
     /// Host the guests this kernel opens with `hosting` from now on.
     pub fn set_guest_hosting(&self, hosting: Arc<dyn GuestHosting>) {
-        *self.settings.guest_hosting.write() = Some(hosting);
+        self.settings.guest_hosting.set(Some(hosting));
     }
 
     pub(super) fn guest_hosting(&self) -> Option<Arc<dyn GuestHosting>> {
-        self.settings.guest_hosting.read().clone()
+        self.settings.guest_hosting.get()
     }
 
     /// Run `settle` after each guest open and close: the open builds the program in transient forms and the close drops a
     /// whole kernel, and a host whose allocator keeps freed pages gives them back here.
     pub fn set_memory_settler(&self, settle: Arc<dyn Fn() + Send + Sync>) {
-        *self.settings.memory_settler.write() = Some(settle);
+        self.settings.memory_settler.set(Some(settle));
     }
 
     /// Settle memory (the settler of [`Self::set_memory_settler`]) after every step whose event payload held at least
@@ -296,7 +306,7 @@ impl RuntimeKernel {
     }
 
     pub(super) fn settle_memory(&self) {
-        let settle = self.settings.memory_settler.read().clone();
+        let settle = self.settings.memory_settler.get();
         if let Some(settle) = settle {
             settle();
         }

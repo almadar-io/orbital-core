@@ -67,13 +67,54 @@ impl ProcessId {
     }
 }
 
+/// The kind of an owner's message, as a record names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordedMessage {
+    Deliver,
+    Tick,
+    Completion,
+    Call,
+    DueTick,
+    Continue,
+    EndSession,
+    Dispatch,
+    Pass,
+    HostRun,
+    Drop,
+}
+
+impl RecordedMessage {
+    const ALL: [RecordedMessage; 11] = [Self::Deliver, Self::Tick, Self::Completion, Self::Call, Self::DueTick, Self::Continue, Self::EndSession, Self::Dispatch, Self::Pass, Self::HostRun, Self::Drop];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Deliver => "deliver",
+            Self::Tick => "tick",
+            Self::Completion => "completion",
+            Self::Call => "call",
+            Self::DueTick => "due-tick",
+            Self::Continue => "continue",
+            Self::EndSession => "end-session",
+            Self::Dispatch => "dispatch",
+            Self::Pass => "pass",
+            Self::HostRun => "host-run",
+            Self::Drop => "drop",
+        }
+    }
+
+    pub(crate) fn parse(spelled: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == spelled)
+    }
+}
+
 /// One message a process started, as the `.lolo` kernel replays it (G-CROSS-993): the recorded-schedule format of the
 /// host twins (`twin.schema.json`, `recordedEntry`). The message's schedule point is spelled from it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordedEntry {
     pub process: String,
-    pub message: &'static str,
+    pub message: RecordedMessage,
     #[serde(rename = "trait", skip_serializing_if = "Option::is_none")]
     pub trait_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,12 +136,9 @@ pub struct RecordedEntry {
 }
 
 impl RecordedEntry {
-    pub(crate) fn of(process: String, message: &'static str) -> Self {
+    pub(crate) fn of(process: String, message: RecordedMessage) -> Self {
         RecordedEntry { process, message, trait_name: None, event: None, tick: None, key: None, route: None, completion: None, units: None, parked: None }
     }
-
-    /// The message kinds a record names.
-    const MESSAGES: [&'static str; 10] = ["deliver", "tick", "completion", "call", "due-tick", "continue", "end-session", "dispatch", "pass", "host-run"];
 
     /// A record of the recorded-schedule format (`sched/recorded`, `twin.schema.json`'s `recordedEntry`) as an entry: the
     /// reverse of its serialization, refusing a field the format does not name. A completion's kind is not in the format.
@@ -118,7 +156,7 @@ impl RecordedEntry {
         };
         let process = text("process")?.ok_or_else(|| "`process` is missing".to_string())?;
         let message = text("message")?.ok_or_else(|| "`message` is missing".to_string())?;
-        let message = Self::MESSAGES.iter().copied().find(|known| *known == message).ok_or_else(|| format!("`{message}` is not a message kind"))?;
+        let message = RecordedMessage::parse(&message).ok_or_else(|| format!("`{message}` is not a message kind"))?;
         let units = match fields.get("units") {
             None | Some(Value::Null) => None,
             Some(Value::Int(units)) => Some(usize::try_from(*units).map_err(|_| "`units` is a count".to_string())?),
@@ -135,19 +173,7 @@ impl RecordedEntry {
 
     /// The schedule point that records this message's start on its process.
     pub(crate) fn point(&self) -> String {
-        let text = |field: &Option<String>| field.clone().unwrap_or_default();
-        let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
-        let frame = self.process.strip_prefix("store-call:");
-        match (self.message, frame) {
-            ("completion", Some(frame)) => format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default()),
-            ("completion", None) => format!("message:completion:{}:{key}", self.completion.unwrap_or_default()),
-            ("continue", Some(frame)) => format!("store-call:{frame}:continue:{key}"),
-            ("pass", _) => format!("store-call:{key}:pass"),
-            ("dispatch", _) => "message:dispatch".to_string(),
-            ("tick" | "due-tick", _) => format!("message:{}:{trait_name}:{tick}", self.message),
-            ("deliver" | "call", _) => format!("message:{}:{trait_name}:{event}", self.message),
-            (message, _) => format!("message:{message}:{key}"),
-        }
+        self.step().to_string()
     }
 }
 
@@ -279,5 +305,46 @@ impl ProcessKey {
             ProcessKey::Session(id) => Some(SessionKey::Viewer(id.clone())),
             ProcessKey::Row(..) | ProcessKey::Frame(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RecordedEntry, RecordedMessage};
+    use orbital_core_base::json_value::from_json_str;
+    use orbital_core_base::value::Value;
+
+    fn read(text: &str) -> Result<RecordedEntry, String> {
+        RecordedEntry::read(&from_json_str::<Value>(text).unwrap())
+    }
+
+    #[test]
+    fn every_recorded_message_kind_round_trips_byte_identically() {
+        let spelled = RecordedMessage::ALL.map(RecordedMessage::as_str);
+        assert_eq!(spelled, ["deliver", "tick", "completion", "call", "due-tick", "continue", "end-session", "dispatch", "pass", "host-run", "drop"]);
+        for kind in RecordedMessage::ALL {
+            let base = RecordedEntry::of("program".to_string(), kind);
+            let text = |value: &str| Some(value.to_string());
+            let entry = match kind {
+                RecordedMessage::Deliver | RecordedMessage::Call => RecordedEntry { trait_name: text("T"), event: text("E"), units: Some(2), parked: Some(false), ..base },
+                RecordedMessage::Tick | RecordedMessage::DueTick => RecordedEntry { trait_name: text("T"), tick: text("beat"), ..base },
+                RecordedMessage::Completion | RecordedMessage::Continue | RecordedMessage::EndSession | RecordedMessage::Pass | RecordedMessage::Drop => RecordedEntry { key: text("k"), ..base },
+                RecordedMessage::Dispatch => RecordedEntry { route: text("/a"), event: text("$MOUNT"), ..base },
+                RecordedMessage::HostRun => base,
+            };
+            let written = serde_json::to_string(&entry).unwrap();
+            let again = read(&written).unwrap();
+            assert_eq!(serde_json::to_string(&again).unwrap(), written, "{}", kind.as_str());
+        }
+    }
+
+    #[test]
+    fn an_unknown_message_kind_is_refused() {
+        assert_eq!(read(r#"{"process":"program","message":"guest-tick-pass"}"#), Err("`guest-tick-pass` is not a message kind".to_string()));
+    }
+
+    #[test]
+    fn control_a_known_message_kind_is_read() {
+        assert_eq!(read(r#"{"process":"program","message":"host-run"}"#), Ok(RecordedEntry::of("program".to_string(), RecordedMessage::HostRun)));
     }
 }

@@ -76,9 +76,7 @@ pub fn row_sets_in(value: &Value) -> Vec<RowSetRef> {
     }
 }
 
-#[allow(unused_imports)]
-use orbital_core_base::row_set::{nearest_rows, row_field, is_missing, same_value, order_values, compare_leaf, fold_case};
-#[allow(unused_imports)]
+use orbital_core_base::row_set::{nearest_rows, row_field, is_missing, same_value, order_values};
 pub use orbital_core_base::row_set::{row_id, RowNearest, RowCompareOp, RowPredicate, RowDirection, RowOrder, RowTotalMode, RowQuery, RowSetRef, ROW_SET_MARKER, row_set_marker};
 
 mod capabilities;

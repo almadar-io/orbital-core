@@ -11,7 +11,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::owners::UNITS_PER_TURN;
-use orbital_core_runtime::kernel::schedule::{RecordedEntry, Schedule};
+use orbital_core_runtime::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
@@ -142,9 +142,9 @@ fn served(program: OrbitalSchema) -> Served {
         handles.clone(),
     ));
     let (probed, nested, asked): (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<&'static str>>>, Arc<Mutex<Vec<(String, CallSite)>>>) = Default::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let (probed, nested, asked, program) = (Arc::clone(&probed), Arc::clone(&nested), Arc::clone(&asked), Arc::downgrade(&kernel));
-        Arc::new(move |ask: &_, request: &IoRequest| {
+        crate::support::answers(move |ask: &_, request: &IoRequest| {
             if format!("{request:?}").contains("PROBE") {
                 if let Some(program) = program.upgrade() {
                     let dispatch = ViewerDispatch::new(None, None, Box::new(|_: &orbital_core_runtime::kernel::Turn<'_>| Ok(Progress::Done(Default::default()))));
@@ -341,7 +341,7 @@ fn recorded_dispatches(viewers: &[&str]) -> Vec<RecordedEntry> {
 fn dispatch_of(process: &str) -> RecordedEntry {
     RecordedEntry {
         process: process.to_string(),
-        message: "dispatch",
+        message: RecordedMessage::Dispatch,
         trait_name: Some("Chain".to_string()),
         event: Some("SECOND".to_string()),
         tick: None,
@@ -401,7 +401,7 @@ fn a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_ke
     until("the viewer tables are empty", || viewer_tables_are_empty(&served.kernel));
 }
 
-type Recorded = Vec<(String, &'static str, Option<String>, Option<String>)>;
+type Recorded = Vec<(String, RecordedMessage, Option<String>, Option<String>)>;
 
 fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
     let mut program = viewer_program_json(json!([{ "name": "Home", "path": "/home", "traits": [{ "ref": "Chain" }] }]));
@@ -439,13 +439,13 @@ fn recorded_mount(route: Option<&str>, listening: bool) -> Recorded {
 // G-CROSS-993 (Track D's ask): a mount's dispatch records the route it opens, so the .lolo kernel replays it as a mount.
 #[test]
 fn a_route_mounts_dispatch_records_its_route() {
-    assert_eq!(recorded_mount(Some("/home"), false), [("session:a".to_string(), "dispatch", None, Some("/home".to_string()))]);
+    assert_eq!(recorded_mount(Some("/home"), false), [("session:a".to_string(), RecordedMessage::Dispatch, None, Some("/home".to_string()))]);
 }
 
 // Control: a mount that names no route records none.
 #[test]
 fn control_a_mount_with_no_route_records_none() {
-    assert_eq!(recorded_mount(None, false), [("session:a".to_string(), "dispatch", None, None)]);
+    assert_eq!(recorded_mount(None, false), [("session:a".to_string(), RecordedMessage::Dispatch, None, None)]);
 }
 
 // G-CROSS-993 (Track D's ask): a route a trait listens on records its announce as `$MOUNT`, then its seeds.
@@ -455,8 +455,9 @@ fn a_route_with_a_mount_listener_records_its_announce_then_its_seeds() {
     assert_eq!(
         recorded_mount(Some("/home"), true),
         [
-            ("session:a".to_string(), "dispatch", Some("$MOUNT".to_string()), home.clone()),
-            ("session:a".to_string(), "dispatch", None, home),
+            ("session:a".to_string(), RecordedMessage::Dispatch, Some("$MOUNT".to_string()), home.clone()),
+            ("session:a".to_string(), RecordedMessage::HostRun, None, None),
+            ("session:a".to_string(), RecordedMessage::Dispatch, None, home),
         ]
     );
 }

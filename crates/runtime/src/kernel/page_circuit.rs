@@ -215,7 +215,7 @@ impl crate::kernel::Turn<'_> {
     /// The path of `orbital`'s first page, by the rule that picks the program's: its `[initial]` route page, else its
     /// first route page; `None` when it has none.
     pub fn first_page_of_orbital(&self, orbital: &str) -> Option<String> {
-        let pages: Vec<RoutePage> = self.route_pages().into_iter().filter(|p| p.orbital == orbital).collect();
+        let pages: Vec<RoutePage> = self.kernel().route_pages().into_iter().filter(|p| p.orbital == orbital).collect();
         orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial).map(|p| p.path.clone())
     }
 
@@ -226,7 +226,7 @@ impl crate::kernel::Turn<'_> {
         page: Option<&str>,
         route: Option<&str>,
     ) -> Result<PageCircuit, String> {
-        let pages = self.route_pages();
+        let pages = self.kernel().route_pages();
         let mut not_found = false;
         let resolved = match (page, route) {
             (Some(name), _) => Some(
@@ -258,12 +258,12 @@ impl crate::kernel::Turn<'_> {
                 linked_entity_by_trait: BTreeMap::new(),
                 traits: Vec::new(),
                 entities: Vec::new(),
-                ancestors: self.route_ancestors(route, &pages),
+                ancestors: self.kernel().route_ancestors(route, &pages),
                 access: PageAccessVerdict::Admitted { viewer: None },
             });
         };
         let owners = TraitOwners::from_kernel(self.kernel());
-        let embedded_by = self.trait_refs_from(&resolved.traits);
+        let embedded_by = self.kernel().trait_refs_from(&resolved.traits);
         let embedded: Vec<String> = embedded_by
             .iter()
             .filter(|t| !resolved.traits.contains(t))
@@ -280,10 +280,10 @@ impl crate::kernel::Turn<'_> {
             .collect::<Result<BTreeMap<_, _>, String>>()?;
         let linked_entity_by_trait = bound
             .iter()
-            .filter_map(|t| self.linked_entity_of(t).map(|e| ((*t).clone(), e)))
+            .filter_map(|t| self.kernel().linked_entity_of(t).map(|e| ((*t).clone(), e)))
             .collect();
         let traits: Vec<String> = bound.iter().map(|t| (*t).clone()).collect();
-        let entities = self.entities_of(&traits);
+        let entities = self.kernel().entities_of(&traits);
         let access = self.page_access(resolved, route);
         let mounts = if matches!(access, PageAccessVerdict::Denied { .. }) { Vec::new() } else { self.mounts_of_pattern(&resolved.path) };
         Ok(PageCircuit {
@@ -300,7 +300,7 @@ impl crate::kernel::Turn<'_> {
             linked_entity_by_trait,
             traits,
             entities,
-            ancestors: self.route_ancestors(route, &pages),
+            ancestors: self.kernel().route_ancestors(route, &pages),
             access,
         })
     }
@@ -309,11 +309,11 @@ impl crate::kernel::Turn<'_> {
     /// what a client may start (G-ORBITAL-CORE-351).
     pub(crate) fn viewer_mountable_traits(&self) -> BTreeSet<String> {
         let mut mountable = BTreeSet::new();
-        for page in self.route_pages() {
+        for page in self.kernel().route_pages() {
             if matches!(self.page_access(&page, None), PageAccessVerdict::Denied { .. }) {
                 continue;
             }
-            mountable.extend(self.trait_refs_from(&page.traits));
+            mountable.extend(self.kernel().trait_refs_from(&page.traits));
             mountable.extend(page.traits);
         }
         mountable
@@ -325,9 +325,9 @@ impl crate::kernel::Turn<'_> {
             return PageAccessVerdict::Admitted { viewer };
         }
         let gated = page.access == Some(PageAccess::Authenticated);
-        if self.effect_executor.environment().is_client() {
+        if self.kernel().effect_executor.environment().is_client() {
             // A stored sign-in still restoring holds every page that is not public, so none mounts as anonymous first.
-            match *self.settings.host_credential.read() {
+            match *self.kernel().settings.host_credential.read() {
                 Some(HostCredential::Restoring) => return PageAccessVerdict::Pending,
                 Some(HostCredential::Held) => return PageAccessVerdict::Admitted { viewer: None },
                 None if gated => return PageAccessVerdict::Pending,
@@ -337,7 +337,7 @@ impl crate::kernel::Turn<'_> {
         if !gated {
             return PageAccessVerdict::Admitted { viewer };
         }
-        let sign_in = self.program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
+        let sign_in = self.kernel().program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
         PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }
     }
 }

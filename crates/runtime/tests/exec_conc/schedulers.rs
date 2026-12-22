@@ -3,6 +3,7 @@
 
 use orbital_core_runtime::kernel::TurnSteps;
 use super::owner_kernels::served_with;
+use super::parked_calls::{begin_call, call_served, ended};
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::os::{OsError, OsErrorKind};
 use orbital_core_base::schema::types::OrbitalSchema;
@@ -123,7 +124,7 @@ fn served_parts_with(gate: Option<ProbeGate>) -> (Arc<RuntimeKernel>, Probed, Ar
     let probed: Probed = Arc::default();
     let answer = {
         let probed = Arc::clone(&probed);
-        Arc::new(move |ask: &_, request: &IoRequest| probe_answer(&probed, gate.as_ref(), request).unwrap_or_else(|| native.answer(ask, request)))
+        crate::support::answers(move |ask: &_, request: &IoRequest| probe_answer(&probed, gate.as_ref(), request).unwrap_or_else(|| native.answer(ask, request)))
     };
     let done = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
     let sink = Arc::new(orbital_core_runtime::os_host::completion::KernelCompletionSink::new(kernel.clone(), answer, done));
@@ -235,8 +236,10 @@ fn probe_messages(schedule: &Arc<Schedule>) -> Vec<String> {
 fn a_message_parked_on_the_io_pools_answer_is_work_in_flight() {
     let gate: ProbeGate = Arc::default();
     let (kernel, probed, sink, handles) = served_parts_with(Some(Arc::clone(&gate)));
+    let parked = table(&kernel, "parksOnHostAsks");
     detached(&kernel, "SEND_PROBE", "y");
     until("the row asked its probe", || !probed.lock().unwrap().is_empty());
+    until("the row's message parked on its ask", || table(&kernel, "parksOnHostAsks") > parked);
     assert!(kernel.owner_work_in_flight(), "the kernel read idle while a row's message waited on its ask");
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
@@ -270,7 +273,10 @@ fn control_a_picking_schedules_messages_run_on_its_own_scheduler_and_their_asks_
     until("the row's message asked its probe", || !probed.lock().unwrap().is_empty());
     let thread = probed.lock().unwrap()[0].clone();
     assert_eq!(thread, "dispatch-worker", "the row's probe ask was answered on `{thread}`");
-    assert!(schedule.passed().iter().any(|point| point.contains(":message:deliver:Line:PROBE")), "the picker never passed the row's delivery: {:?}", schedule.passed());
+    let passed = schedule.passed();
+    let delivery = passed.iter().find(|point| point.contains(":message:deliver:Line:PROBE")).unwrap_or_else(|| panic!("the picker never passed the row's delivery: {passed:?}"));
+    let picked = format!("pick:{}", label_of(delivery));
+    assert!(passed.contains(&picked), "the row's delivery ran without the schedule's picker ({picked}): {passed:?}");
     assert!(table(&kernel, "parksOnHostAsks") > parked, "no scheduler thread parked the row's message on its ask");
 }
 
@@ -290,6 +296,7 @@ fn more_owners_held_at_their_pick_than_the_picking_slot_all_wait_at_once() {
     let kernels: Vec<_> = (0..3).map(|_| start(&schedule)).collect();
     let parked = schedule.await_parked(3);
     assert!(parked.iter().all(|point| point.starts_with("pick:")), "{parked:?}");
+    assert!(message_owners(&schedule).is_empty(), "a row ran before its pick was let go: {:?}", schedule.passed());
     schedule.run_free();
     until("every owner ran its message", || kernels.iter().all(|kernel| !kernel.owner_work_in_flight()));
 }
@@ -339,11 +346,30 @@ fn no_in_kernel_wait_blocks_a_scheduler_thread() {
         eprintln!("skipped: one row kernel cannot hold two rows apart");
         return;
     };
+    let blocked = table(&kernel, "blockedInPlaceWaits");
     for (event, row) in [("SEND_ONE", &a), ("SEND_TWO", &a), ("SEND_TWO", &b), ("SEND_ONE", &b), ("SEND_TICK", &a), ("SEND_PROBE", &b)] {
         detached(&kernel, event, row);
     }
     until("every owner ran its messages", || !kernel.owner_work_in_flight());
     assert_eq!(table(&kernel, "schedulerThreads"), table(&kernel, "schedulerSlots"), "a scheduler thread was started beside the slots' own");
+    assert_eq!(table(&kernel, "blockedInPlaceWaits"), blocked, "a scheduler thread blocked in a wait");
+}
+
+// Calls made at once on a one-thread scheduler all answer: a caller holding the thread for its reply would starve the
+// callee's message.
+#[test]
+fn concurrent_calls_on_a_one_thread_scheduler_all_answer() {
+    let served = call_served();
+    let schedule = Schedule::new();
+    schedule.pick_runnables();
+    served.kernel.follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    let blocked = table(&served.kernel, "blockedInPlaceWaits");
+    let calls: Vec<_> = (0..4).map(|i| begin_call(&served.kernel, &format!("one-thread-{i}"), "HIT", json!({ "key": format!("ot{i}"), "n": i }))).collect();
+    for call in &calls {
+        ended(call, "a concurrent call");
+    }
+    assert_eq!(table(&served.kernel, "blockedInPlaceWaits"), blocked, "a scheduler thread blocked for a reply");
 }
 
 /// Records the thread each job runs on; its compile is held until the gate opens.

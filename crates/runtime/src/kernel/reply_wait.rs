@@ -48,7 +48,6 @@ pub(crate) enum GateSide {
     Holds,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl CallGate {
     fn finished(&self) -> bool {
         self.state.lock().finished
@@ -65,6 +64,7 @@ impl CallGate {
 
     /// The host's answer to the dispatch: handed back when the route can be taken now, else kept with `resume` until the
     /// reply comes. A failed dispatch waits for nothing.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn answered(self: &Arc<Self>, outcome: Result<Value, Value>, resume: Resume) -> Option<Result<Value, Value>> {
         self.answer_until(outcome, None, resume)
     }
@@ -205,7 +205,6 @@ impl InboundWaiter {
 /// What the kernel's table of waiting calls holds: held in the guest kernel's table, so the guest ending (closed, its
 /// kernel dropped) ends its calls.
 pub(crate) enum ReplyWaiter {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Call(Arc<CallGate>, GateSide),
     Inbound(Arc<InboundWaiter>),
 }
@@ -231,7 +230,6 @@ impl RuntimeKernel {
 
     /// Hold the keyed call `key`, made on this kernel, until `offering` emits its reply. Registered before the host runs
     /// the dispatch, so a reply the dispatch's own cascade emits is not missed.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn hold_reply(&self, offering: &RuntimeKernel, key: &str, wanted: GuestReply) -> Arc<CallGate> {
         tracing::debug!(target: "almadar:runtime:reply-wait", key, field = %wanted.field, value = ?wanted.value, "reply:await");
         let gate = Arc::new(CallGate { key: key.to_string(), wanted, state: Mutex::new(GateState::default()) });
@@ -259,7 +257,6 @@ impl RuntimeKernel {
     }
 
     /// The wait still open for this kernel's call `key`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn reply_gate(&self, key: &str) -> Option<Arc<CallGate>> {
         self.call_gates(&[GateSide::Own, GateSide::Holds]).into_iter().find(|gate| gate.key == key && !gate.finished())
     }
@@ -292,7 +289,6 @@ impl RuntimeKernel {
     }
 
     /// The call `key` was cancelled or never deferred: its wait goes, routing nothing.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drop_reply_gate(&self, key: &str) -> bool {
         let gate = self.reply_gate(key);
         if let Some(gate) = &gate {
@@ -302,7 +298,7 @@ impl RuntimeKernel {
     }
 
     /// The keys of this kernel's calls still waiting, a route being taken included.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reply_gate_keys(&self) -> Vec<String> {
         self.call_gates(&[GateSide::Own, GateSide::Holds]).iter().map(|gate| gate.key.clone()).collect()
     }

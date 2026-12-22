@@ -37,20 +37,8 @@ impl EffectExecutor {
         }
     }
 
-    pub(super) fn do_fetch(
-        &self,
-        entity_type: &str,
-        id: Option<&Value>,
-        filter: Option<&Value>,
-        limit: Option<&Value>,
-        offset: Option<&Value>,
-        order_by: Option<&Value>,
-        include: Option<&Vec<String>>,
-        deliver: FetchDeliver,
-        total_mode: RowTotalMode,
-        nearest: Option<&Value>,
-        ctx: &BindingContext,
-    ) -> EffectResult {
+    pub(super) fn do_fetch(&self, args: FetchArgs<'_>, ctx: &BindingContext) -> EffectResult {
+        let FetchArgs { entity_type, id, filter, limit, offset, order_by, include, deliver, total_mode, nearest } = args;
         let effect = Effect::Fetch {
             entity_type: entity_type.to_string(),
             entity_name: None,
@@ -106,16 +94,15 @@ impl EffectExecutor {
                     error!(entity_type = entity_type, error = %e, "Fetch effect failed");
                     return Self::fetch_failed(effect, &e);
                 }
-                return match fetch_handler.fetch_row_set(
-                    entity_type,
-                    interpolated_filter.as_ref(),
-                    order.as_ref(),
+                let query = RowSetQuery {
+                    filter: interpolated_filter.as_ref(),
+                    order: order.as_ref(),
                     limit,
                     offset,
-                    total_mode,
-                    nearest.as_deref(),
-                    ctx,
-                ) {
+                    total: total_mode,
+                    nearest: nearest.as_deref(),
+                };
+                return match fetch_handler.fetch_row_set(entity_type, query, ctx) {
                     Ok(reference) => {
                         info!(
                             entity_type = entity_type,
@@ -131,18 +118,17 @@ impl EffectExecutor {
                     Err(e) => self.fetch_refused(effect, entity_type, &e),
                 };
             }
-            let fetched = fetch_handler.fetch_ordered(
-                entity_type,
-                resolved_id.as_deref(),
-                interpolated_filter.as_ref(),
-                order.as_ref(),
+            let query = OrderedFetchQuery {
+                id: resolved_id.as_deref(),
+                filter: interpolated_filter.as_ref(),
+                order: order.as_ref(),
                 limit,
                 offset,
                 include,
-                total_mode,
-                nearest.as_deref(),
-                ctx,
-            );
+                total: total_mode,
+                nearest: nearest.as_deref(),
+            };
+            let fetched = fetch_handler.fetch_ordered(entity_type, query, ctx);
             match fetched {
                 // A by-id miss (absent or `@read`-refused alike) is a failure, as `EffectExecutor.ts`.
                 Ok(page) if page.rows.is_empty() && resolved_id.is_some() => {
@@ -204,16 +190,7 @@ mod tests {
     struct Refusing(FetchError);
 
     impl FetchHandler for Refusing {
-        fn fetch(
-            &self,
-            _entity_type: &str,
-            _id: Option<&str>,
-            _filter: Option<&Value>,
-            _limit: Option<usize>,
-            _offset: Option<usize>,
-            _include: Option<&Vec<String>>,
-            _ctx: &BindingContext,
-        ) -> Result<FetchPage, FetchError> {
+        fn fetch(&self, _entity_type: &str, _query: FetchQuery<'_>, _ctx: &BindingContext) -> Result<FetchPage, FetchError> {
             Err(self.0.clone())
         }
     }

@@ -97,6 +97,41 @@ impl std::fmt::Display for FetchError {
     }
 }
 
+/// The query of a plain `fetch`: an optional row id, the filter expression (S-expression format), the page
+/// window and the relation fields to include.
+#[derive(Debug, Clone, Copy)]
+pub struct FetchQuery<'a> {
+    pub id: Option<&'a str>,
+    pub filter: Option<&'a Value>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub include: Option<&'a Vec<String>>,
+}
+
+/// A `fetch` with its ordering, count mode and nearest ranking.
+#[derive(Debug, Clone, Copy)]
+pub struct OrderedFetchQuery<'a> {
+    pub id: Option<&'a str>,
+    pub filter: Option<&'a Value>,
+    pub order: Option<&'a RowOrder>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub include: Option<&'a Vec<String>>,
+    pub total: RowTotalMode,
+    pub nearest: Option<&'a RowNearest>,
+}
+
+/// A collection query delivered by reference: no `id` and no `include`.
+#[derive(Debug, Clone, Copy)]
+pub struct RowSetQuery<'a> {
+    pub filter: Option<&'a Value>,
+    pub order: Option<&'a RowOrder>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub total: RowTotalMode,
+    pub nearest: Option<&'a RowNearest>,
+}
+
 /// Handler for fetch operations (server-only)
 ///
 /// This trait handles the `fetch` effect which queries entities from persistence.
@@ -110,56 +145,30 @@ pub trait FetchHandler: Send + Sync {
     ///
     /// # Arguments
     /// * `entity_type` - The entity type to fetch (e.g., "User", "Connection")
-    /// * `id` - Optional specific entity ID
-    /// * `filter` - Optional filter expression (S-expression format)
-    /// * `limit` - Optional limit for pagination
-    /// * `offset` - Optional offset for pagination
-    /// * `include` - Optional list of relation fields to include
+    /// * `query` - The id, filter, page window and includes
     /// * `ctx` - Binding context for resolving @-references in filter
     ///
     /// # Returns
     /// The page of rows plus the count before offset/limit, or error
-    #[allow(clippy::too_many_arguments)] // fetch query params (filter/limit/offset/include)
-    fn fetch(
-        &self,
-        entity_type: &str,
-        id: Option<&str>,
-        filter: Option<&Value>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        include: Option<&Vec<String>>,
-        ctx: &BindingContext,
-    ) -> Result<FetchPage, FetchError>;
+    fn fetch(&self, entity_type: &str, query: FetchQuery<'_>, ctx: &BindingContext) -> Result<FetchPage, FetchError>;
 
     /// `fetch` with an `orderBy`: the page is the window of the matches ordered by `order` (ties by `id`
     /// ascending; with no `order`, by `createdAt` then `id`, EXEC-FETCH-1). The default fetches every match and orders them here; a handler that can order where the
     /// data lives overrides it.
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_ordered(
-        &self,
-        entity_type: &str,
-        id: Option<&str>,
-        filter: Option<&Value>,
-        order: Option<&RowOrder>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        include: Option<&Vec<String>>,
-        total: RowTotalMode,
-        nearest: Option<&RowNearest>,
-        ctx: &BindingContext,
-    ) -> Result<FetchPage, FetchError> {
-        let _ = total;
+    fn fetch_ordered(&self, entity_type: &str, query: OrderedFetchQuery<'_>, ctx: &BindingContext) -> Result<FetchPage, FetchError> {
+        let OrderedFetchQuery { id, filter, order, limit, offset, include, total: _, nearest } = query;
+        let unwindowed = FetchQuery { id, filter, limit: None, offset: None, include };
         if let Some(nearest) = nearest {
-            let page = self.fetch(entity_type, id, filter, None, None, include, ctx)?;
+            let page = self.fetch(entity_type, unwindowed, ctx)?;
             let rows = nearest_rows(page.rows.into_iter().map(Arc::new).collect(), nearest).map_err(FetchError::Failed)?;
             let rows: Vec<Value> = rows.iter().map(|row| (**row).clone()).collect();
             return Ok(FetchPage { total: rows.len(), rows });
         }
         let default_order = default_row_order();
         match (order, id) {
-            (None, Some(_)) => self.fetch(entity_type, id, filter, limit, offset, include, ctx),
+            (None, Some(_)) => self.fetch(entity_type, FetchQuery { id, filter, limit, offset, include }, ctx),
             (order, _) => self
-                .fetch(entity_type, id, filter, None, None, include, ctx)
+                .fetch(entity_type, unwindowed, ctx)
                 .map(|page| FetchPage {
                     total: page.total,
                     rows: page_ordered_rows(
@@ -175,18 +184,7 @@ pub trait FetchHandler: Send + Sync {
     /// A collection fetch delivered by reference (`deliver: ids`): the window's ids, the count of every match,
     /// and the query that re-counts it at resolve time. A handler that cannot express the fetch as a row query
     /// refuses, since a reference without its query could not re-count `total` (Q6).
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_row_set(
-        &self,
-        entity_type: &str,
-        _filter: Option<&Value>,
-        _order: Option<&RowOrder>,
-        _limit: Option<usize>,
-        _offset: Option<usize>,
-        _total: RowTotalMode,
-        _nearest: Option<&RowNearest>,
-        _ctx: &BindingContext,
-    ) -> Result<RowSetRef, FetchError> {
+    fn fetch_row_set(&self, entity_type: &str, _query: RowSetQuery<'_>, _ctx: &BindingContext) -> Result<RowSetRef, FetchError> {
         Err(FetchError::Failed(format!(
             "{entity_type}: this fetch handler cannot deliver rows by reference"
         )))
@@ -342,8 +340,6 @@ pub struct EffectExecutor {
     /// call under the key (EXEC-QUEUE-10/13).
     call_canceller: Option<Arc<dyn ServiceHandler>>,
     substrate_handler: Option<Arc<dyn SubstrateHandler>>,
-
-    /// Streaming fetch handler (server-only)
 
     /// Delegate for cross-environment effects
     delegate: Option<Arc<dyn EffectDelegate>>,

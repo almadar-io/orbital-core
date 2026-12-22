@@ -19,11 +19,11 @@ fn program_context_and_its_session_fork_exclude_app_credential_catalog_and_schem
     );
     parent.register_schema(schema("App")).unwrap();
     parent.set_managed_program(&serde_json::to_value(schema("Managed")).unwrap());
-    assert_eq!(parent.program_credentials().unwrap().len(), 2);
+    assert_eq!(parent.program_credentials().len(), 2);
     let child = parent
         .program_context(source(), KernelConfig::default(), schema("Control"))
         .unwrap();
-    let credentials = child.program_credentials().unwrap();
+    let credentials = child.program_credentials();
     assert_eq!(credentials.len(), 1);
     assert_eq!(credentials[0].env_var, "Control_CREDENTIAL");
     assert!(!child.program().schemas.contains_key("App"));
@@ -32,10 +32,10 @@ fn program_context_and_its_session_fork_exclude_app_credential_catalog_and_schem
     let fork = child
         .fork_session(source(), KernelConfig::default())
         .unwrap();
-    let credentials = fork.program_credentials().unwrap();
+    let credentials = fork.program_credentials();
     assert_eq!(credentials.len(), 1);
     assert_eq!(credentials[0].env_var, "Control_CREDENTIAL");
     assert!(fork.program().entity_policies.contains_key("App"));
     assert!(!fork.program().schemas.contains_key("App"));
-    assert_eq!(parent.program_credentials().unwrap().len(), 2);
+    assert_eq!(parent.program_credentials().len(), 2);
 }

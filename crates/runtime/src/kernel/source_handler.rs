@@ -1,6 +1,7 @@
 //! `EntitySourceHandler`: the bridge from persist and fetch effects to the kernel's entity source.
 
 use super::*;
+use crate::effects::executor::{FetchQuery, OrderedFetchQuery, RowSetQuery};
 
 /// Bridges the executor's Fetch and Persist effects to the kernel's entity
 /// source so list views resolve real data and mutations actually land.
@@ -186,18 +187,13 @@ impl PersistenceHandler for EntitySourceHandler {
 
 impl EntitySourceHandler {
     /// The collection fetch as a [`RowQuery`], or why it is not expressible (the interpreter runs it).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile_fetch(
         policy: Option<&crate::entity_access::Policy>,
-        filter: Option<&Value>,
-        order: Option<&RowOrder>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        total: RowTotalMode,
-        nearest: Option<&RowNearest>,
+        query: RowSetQuery<'_>,
         ctx: &BindingContext,
         required: &dyn Fn(&str) -> bool,
     ) -> Result<RowQuery, NotExpressible> {
+        let RowSetQuery { filter, order, limit, offset, total, nearest } = query;
         if let Some(order) = order {
             if order.field.contains('.') || order.field.contains('[') {
                 return Err(NotExpressible::Shape(
@@ -342,20 +338,13 @@ impl EntitySourceHandler {
         Ok(page)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn fetch_rows(
         &self,
         entity_type: &str,
-        id: Option<&str>,
-        filter: Option<&Value>,
-        order: Option<&RowOrder>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        include: Option<&Vec<String>>,
-        total_mode: RowTotalMode,
-        nearest: Option<&RowNearest>,
+        query: OrderedFetchQuery<'_>,
         ctx: &BindingContext,
     ) -> Result<FetchPage, FetchError> {
+        let OrderedFetchQuery { id, filter, order, limit, offset, include, total: total_mode, nearest } = query;
         if let Some(include) = include.filter(|i| !i.is_empty()) {
             return Err(FetchError::Failed(format!(
                 "fetch {entity_type}: `include: [{}]` is retired (P-074): the kernel no longer hydrates relations; compose std-relation-include and read the related rows from it",
@@ -392,17 +381,8 @@ impl EntitySourceHandler {
                 .unwrap_or_default();
             let required_fields: HashSet<String> = required_fields.into_iter().collect();
             let required = |field: &str| field == "id" || required_fields.contains(field);
-            match Self::compile_fetch(
-                policy.as_ref(),
-                filter,
-                order,
-                limit,
-                offset,
-                total_mode,
-                nearest,
-                ctx,
-                &required,
-            ) {
+            let asked = RowSetQuery { filter, order, limit, offset, total: total_mode, nearest };
+            match Self::compile_fetch(policy.as_ref(), asked, ctx, &required) {
                 Ok(query) => {
                     tier = match self.io.query_capabilities_of(entity_type) {
                         Some(caps) if query_unsupported_reason(&caps, &query).is_none() => "pushed",
@@ -523,86 +503,23 @@ impl FetchHandler for EntitySourceHandler {
     fn in_step(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<dyn FetchHandler>> {
         self.stepped(step).map(|handler| handler as Arc<dyn FetchHandler>)
     }
-    #[allow(clippy::too_many_arguments)]
-    fn fetch(
-        &self,
-        entity_type: &str,
-        id: Option<&str>,
-        filter: Option<&Value>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        include: Option<&Vec<String>>,
-        ctx: &BindingContext,
-    ) -> Result<FetchPage, FetchError> {
-        self.fetch_rows(
-            entity_type,
-            id,
-            filter,
-            None,
-            limit,
-            offset,
-            include,
-            RowTotalMode::Exact,
-            None,
-            ctx,
-        )
+    fn fetch(&self, entity_type: &str, query: FetchQuery<'_>, ctx: &BindingContext) -> Result<FetchPage, FetchError> {
+        let FetchQuery { id, filter, limit, offset, include } = query;
+        let query = OrderedFetchQuery { id, filter, order: None, limit, offset, include, total: RowTotalMode::Exact, nearest: None };
+        self.fetch_rows(entity_type, query, ctx)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fetch_ordered(
-        &self,
-        entity_type: &str,
-        id: Option<&str>,
-        filter: Option<&Value>,
-        order: Option<&RowOrder>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        include: Option<&Vec<String>>,
-        total: RowTotalMode,
-        nearest: Option<&RowNearest>,
-        ctx: &BindingContext,
-    ) -> Result<FetchPage, FetchError> {
-        self.fetch_rows(
-            entity_type,
-            id,
-            filter,
-            order,
-            limit,
-            offset,
-            include,
-            total,
-            nearest,
-            ctx,
-        )
+    fn fetch_ordered(&self, entity_type: &str, query: OrderedFetchQuery<'_>, ctx: &BindingContext) -> Result<FetchPage, FetchError> {
+        self.fetch_rows(entity_type, query, ctx)
     }
 
-    fn fetch_row_set(
-        &self,
-        entity_type: &str,
-        filter: Option<&Value>,
-        order: Option<&RowOrder>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        total: RowTotalMode,
-        nearest: Option<&RowNearest>,
-        ctx: &BindingContext,
-    ) -> Result<RowSetRef, FetchError> {
+    fn fetch_row_set(&self, entity_type: &str, asked: RowSetQuery<'_>, ctx: &BindingContext) -> Result<RowSetRef, FetchError> {
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
         let bound = self.held(&policy.iter().map(crate::entity_access::Policy::value).collect::<Vec<_>>(), ctx);
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
-        let query = Self::compile_fetch(
-            policy.as_ref(),
-            filter,
-            order,
-            limit,
-            offset,
-            total,
-            nearest,
-            ctx,
-            &required,
-        )
+        let query = Self::compile_fetch(policy.as_ref(), asked, ctx, &required)
         .map_err(|why| {
             FetchError::Failed(format!(
                 "{entity_type}: `deliver: ids` needs a fetch expressible as a row query ({why})"

@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// What a descriptor id names: a file, or the end of a pipe to a spawned child (registered by `process`).
-#[allow(dead_code)]
 pub(super) enum FdEntry {
     File(std::fs::File),
     ChildStdin(Arc<Mutex<std::process::ChildStdin>>),
@@ -82,12 +81,10 @@ enum PipeEnd {
 /// so an id names one handle.
 #[derive(Clone)]
 pub struct FsTable {
-    #[allow(dead_code)]
     pub(super) fds: Arc<HandleSlab<FdEntry>>,
-    #[allow(dead_code)]
     cwd: Arc<Mutex<Option<PathBuf>>>,
     /// Bytes a cancelled keyed pipe read had already consumed, in stream order, handed to the descriptor's next read.
-    pub(super) kept: Arc<Mutex<std::collections::HashMap<i64, Vec<u8>>>>,
+    pub(super) kept: super::read_gate::KeptBytes,
     /// Each descriptor's reads in the order they were asked: a read starts only once the earlier ones have kept their bytes.
     pub(super) reads: super::read_gate::ReadGate,
 }
@@ -97,7 +94,7 @@ impl FsTable {
         Self {
             fds: Arc::new(HandleSlab::new(ids)),
             cwd: Arc::new(Mutex::new(None)),
-            kept: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            kept: super::read_gate::KeptBytes::default(),
             reads: super::read_gate::ReadGate::default(),
         }
     }
@@ -107,25 +104,14 @@ impl FsTable {
             entry.cancel_reads();
         }
         *self.cwd.lock() = None;
-        self.kept.lock().clear();
+        self.kept.clear();
     }
 
     pub(super) fn keep(&self, fd: i64, bytes: Vec<u8>) {
-        if bytes.is_empty() || !self.fds.contains(fd) {
+        if !self.fds.contains(fd) {
             return;
         }
-        self.kept.lock().entry(fd).or_default().splice(0..0, bytes);
-    }
-
-    pub(super) fn take_kept(&self, fd: i64, want: u64) -> Option<Vec<u8>> {
-        let mut kept = self.kept.lock();
-        let held = kept.get_mut(&fd)?;
-        let take = usize::try_from(want).map_or(held.len(), |want| want.min(held.len()));
-        let taken: Vec<u8> = held.drain(..take).collect();
-        if held.is_empty() {
-            kept.remove(&fd);
-        }
-        Some(taken)
+        self.kept.keep(fd, bytes);
     }
 }
 
@@ -171,6 +157,22 @@ pub(super) fn later(op: OsOp, args: &[Value], key: &str, site: &CallSite, host: 
             };
             super::finish_answer(op, answered)
         }).map_err(|error| super::net::later_error(op, error, key))
+    }
+}
+
+/// [`read_later`] for any target of the read's outcome.
+pub(super) fn read_to<R: super::AnswerTarget>(args: &[Value], target: R, host: &OsHost<'_>) -> R::Started {
+    #[cfg(any(unix, windows))]
+    {
+        ops::read_to(args, target, host)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (args, host);
+        target.refused(OsError::new(
+            orbital_core_base::os::OsErrorKind::Unsupported,
+            "os/read: files are not supported on this platform",
+        ))
     }
 }
 

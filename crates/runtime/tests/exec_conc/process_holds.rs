@@ -95,7 +95,7 @@ fn served() -> Served {
     ));
     let gate = Arc::new(Gate::default());
     let probe = Arc::clone(&gate);
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| {
+    let answer: Arc<dyn CompletionAnswerer> = crate::support::answers(move |ask: &_, request: &IoRequest| {
         if format!("{request:?}").contains("PROBE") {
             probe.hold();
             return IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "held")));

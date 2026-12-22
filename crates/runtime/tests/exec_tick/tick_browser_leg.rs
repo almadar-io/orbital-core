@@ -5,6 +5,7 @@
 
 use orbital_core_runtime::kernel::TurnSteps;
 use orbital_core_base::json_value::from_json_value;
+use orbital_core_base::value::Value;
 use orbital_core_runtime::effects::RunTick;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::{RuntimeKernel, TickDispatch}};
 use orbital_core_runtime::ServerLegCollector;
@@ -36,7 +37,8 @@ fn kernel_of(effects: Json) -> Arc<RuntimeKernel> {
             ],
             "traits": [{
                 "name": "Editor", "linkedEntity": "Draft", "dispatch": "client",
-                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [] },
+                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [
+                    { "from": "editing", "to": "editing", "event": "INIT", "effects": [["set", "@entity.saved", 0]] }] },
                 "ticks": [{ "name": "autosave", "interval": 1000, "effects": effects }]
             }]
         }]
@@ -77,10 +79,14 @@ fn a_tick_writing_browser_stored_data_sends_one_run_tick_leg() {
 
 #[test]
 fn the_leg_carries_the_pre_tick_row_so_the_store_replays_the_tick_once() {
-    let out = tick_of(json!([
+    let kernel = kernel_of(json!([
         ["set", "@entity.saved", 1],
         ["persist", "create", "Notes", { "text": "x" }]
     ]));
+    kernel
+        .program_turn().dispatch_with_server_leg("Main", "Editor", None, "INIT", Value::Null, None)
+        .unwrap();
+    let out = tick_once(&kernel);
     let leg = out.browser_leg.expect("a runTick leg");
     let row: Json = serde_json::to_value(
         leg.entity_by_trait
@@ -95,10 +101,11 @@ fn the_leg_carries_the_pre_tick_row_so_the_store_replays_the_tick_once() {
         Some(&json!(1)),
         "the tick wrote: {after}"
     );
-    assert_ne!(
-        row.get("saved"),
-        Some(&json!(1)),
-        "the leg must not carry the tick's own write: {row}"
+    assert!(row.is_object(), "control: the leg carries a row: {row}");
+    assert_eq!(
+        row.get("saved").and_then(Json::as_f64),
+        Some(0.0),
+        "the leg must carry the pre-tick row, not the tick's own write: {row}"
     );
 }
 

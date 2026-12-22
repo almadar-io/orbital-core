@@ -27,7 +27,7 @@ impl crate::kernel::Turn<'_> {
             }
             _ => return Err(("invalid", "locale/set takes one locale code string".to_string())),
         };
-        if code.is_empty() || !self.program().locales.iter().any(|declared| *declared == code) {
+        if code.is_empty() || !self.kernel().program().locales.iter().any(|declared| *declared == code) {
             return Err(("undeclared-locale", format!("locale/set: `{code}` is not one of the program's `locales`")));
         }
         // `ifUnbound`: a restore (the viewer's kept language on a page's open) never undoes the session's own pick.
@@ -41,13 +41,13 @@ impl crate::kernel::Turn<'_> {
 
     /// The locale this thread's session is bound to; `None` when none is bound and the request's locale applies.
     pub fn session_locale(&self) -> Option<Arc<str>> {
-        self.records.locale(&self.session_key()?)
+        self.kernel().records.locale(&self.session_key()?)
     }
 
     /// The locale this thread's session's last request entered, for work the session starts with no request in hand.
     pub(super) fn session_request_locale(&self) -> Option<String> {
         let session = self.thread_session()?;
-        self.session_lives.request_locale(&session).map(|locale| locale.to_string())
+        self.kernel().session_lives.request_locale(&session).map(|locale| locale.to_string())
     }
 
     /// The locale the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when no
@@ -55,12 +55,12 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn run_locale(&self) -> Option<Arc<str>> {
         let Some(run) = self.run_identity() else { return self.session_locale() };
         let session = self.thread_session();
-        run.fixed_locale(session.as_ref(), || self.live_locale(session.as_ref()))
+        run.fixed_view(super::identity_session::ViewField::Locale, session.as_ref(), || self.kernel().live_locale(session.as_ref()))
     }
 
     /// The locale a response's frame delta carries to the client; `None` on a client kernel (it mirrors, never owns).
     pub(super) fn mirrored_locale(&self) -> Option<FrameLocale> {
-        if self.effect_executor.environment().is_client() {
+        if self.kernel().effect_executor.environment().is_client() {
             return None;
         }
         Some(FrameLocale { code: self.session_locale().map(|code| code.to_string()) })
@@ -72,9 +72,9 @@ impl crate::kernel::Turn<'_> {
             return;
         };
         if let Some(run) = self.run_identity() {
-            run.commit_locale(&session, locale.code.as_deref().map(Arc::from));
+            run.commit_view(super::identity_session::ViewField::Locale, &session, locale.code.as_deref().map(Arc::from));
         }
-        self.records.set_locale(&session, locale.code.as_deref().map(Arc::from));
+        self.kernel().records.set_locale(&session, locale.code.as_deref().map(Arc::from));
     }
 
     /// `locale/set code { emit, ifUnbound }`: a code the program declares in `locales` is bound to the session when the
@@ -112,10 +112,10 @@ impl crate::kernel::Turn<'_> {
     /// page is not painted in another language until the server's first frame (G-CROSS-941). A display value only: the
     /// server's frames replace it, and a code the program does not declare is refused.
     pub fn seed_cached_locale(&self, code: &str) -> bool {
-        if !self.effect_executor.environment().is_client() || self.session_locale().is_some() {
+        if !self.kernel().effect_executor.environment().is_client() || self.session_locale().is_some() {
             return false;
         }
-        if !self.program().locales.iter().any(|declared| declared == code) {
+        if !self.kernel().program().locales.iter().any(|declared| declared == code) {
             return false;
         }
         self.mirror_locale(&FrameLocale { code: Some(code.to_string()) });
@@ -130,9 +130,9 @@ impl crate::kernel::Turn<'_> {
                 return;
             };
             if let Some(run) = self.run_identity() {
-                run.commit_locale(&session, Some(Arc::clone(&code)));
+                run.commit_view(super::identity_session::ViewField::Locale, &session, Some(Arc::clone(&code)));
             }
-            self.records.set_locale(&session, Some(code));
+            self.kernel().records.set_locale(&session, Some(code));
         }
     }
 }

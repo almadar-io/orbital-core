@@ -25,7 +25,7 @@ struct Points {
     /// Labels whose kernels never stop: every point `<label>:…` passes; `program` also lets the host entries' messages to the program mailbox (`pick:program`) pass.
     passing: Vec<String>,
     free: bool,
-    passed: Vec<String>,
+    passed: Vec<PassedPoint>,
     recorded: Vec<RecordedEntry>,
     /// The mailboxes of the kernels following this schedule run on its one-slot scheduler, each turn picked at `pick:<label>`.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -41,7 +41,64 @@ struct Points {
     here_picks: bool,
 }
 
-pub use super::process::RecordedEntry;
+pub use super::process::{RecordedEntry, RecordedMessage};
+
+/// One point a kernel passed: the mailbox it was passed on (`pick` for a pick point) and what was passed there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassedPoint {
+    pub mailbox: String,
+    pub step: PointStep,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointStep {
+    /// A mailbox message an owner started, and what it names (`<trait>:<event>`, a completion's `<kind>:<key>`, ...).
+    Message { kind: &'static str, what: Option<String> },
+    Named(String),
+}
+
+impl PassedPoint {
+    fn named(mailbox: impl Into<String>, name: impl Into<String>) -> Self {
+        PassedPoint { mailbox: mailbox.into(), step: PointStep::Named(name.into()) }
+    }
+}
+
+/// The text a test allows, awaits and reads a point by.
+impl std::fmt::Display for PassedPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.mailbox, self.step)
+    }
+}
+
+impl std::fmt::Display for PointStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PointStep::Message { kind, what: Some(what) } => write!(f, "message:{kind}:{what}"),
+            PointStep::Message { kind, what: None } => write!(f, "message:{kind}"),
+            PointStep::Named(name) => f.write_str(name),
+        }
+    }
+}
+
+impl RecordedEntry {
+    /// What the start of this message passes on its process.
+    pub(crate) fn step(&self) -> PointStep {
+        let text = |field: &Option<String>| field.clone().unwrap_or_default();
+        let (trait_name, event, tick, key) = (text(&self.trait_name), text(&self.event), text(&self.tick), text(&self.key));
+        let frame = self.process.strip_prefix("store-call:");
+        let message = |what: Option<String>| PointStep::Message { kind: self.message.as_str(), what };
+        match (self.message, frame) {
+            (RecordedMessage::Completion, Some(frame)) => PointStep::Named(format!("store-call:{frame}:completion:{}:{key}", self.completion.unwrap_or_default())),
+            (RecordedMessage::Completion, None) => message(Some(format!("{}:{key}", self.completion.unwrap_or_default()))),
+            (RecordedMessage::Continue, Some(frame)) => PointStep::Named(format!("store-call:{frame}:continue:{key}")),
+            (RecordedMessage::Pass, _) => PointStep::Named(format!("store-call:{key}:pass")),
+            (RecordedMessage::Dispatch, _) => message(None),
+            (RecordedMessage::Tick | RecordedMessage::DueTick, _) => message(Some(format!("{trait_name}:{tick}"))),
+            (RecordedMessage::Deliver | RecordedMessage::Call, _) => message(Some(format!("{trait_name}:{event}"))),
+            (RecordedMessage::Continue, None) | (RecordedMessage::EndSession | RecordedMessage::HostRun | RecordedMessage::Drop, _) => message(Some(key)),
+        }
+    }
+}
 
 /// The points kernels wait at and the ones a test has let pass.
 #[derive(Default)]
@@ -64,7 +121,7 @@ struct Picked {
 impl Runnable for Picked {
     fn turn(&self) -> TurnEnd {
         let held = Arc::new(Picked { schedule: Arc::clone(&self.schedule), ready: Arc::clone(&self.ready) });
-        if self.schedule.offer(format!("pick:{}", self.ready.label()), held) {
+        if self.schedule.offer(self.ready.label(), held) {
             self.ready.turn()
         } else {
             TurnEnd::Empty
@@ -86,6 +143,14 @@ impl Runnable for Picked {
     fn process(&self) -> String {
         self.ready.process()
     }
+
+    fn pool(&self) -> u64 {
+        self.ready.pool()
+    }
+
+    fn scheduled_name(&self) -> String {
+        self.ready.scheduled_name()
+    }
 }
 
 impl Schedule {
@@ -94,24 +159,26 @@ impl Schedule {
     }
 
     /// Stop here until `point` is allowed or the schedule runs free.
-    fn at(&self, point: String) {
+    fn at(&self, mailbox: String, name: &str) {
+        let passed = PassedPoint::named(mailbox, name);
+        let point = passed.to_string();
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
         let passes = |label: &String| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')) || (label == "program" && point == "pick:program");
         if points.free || points.passing.iter().any(passes) {
-            points.passed.push(point);
+            points.passed.push(passed);
             return;
         }
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         {
-            points.passed.push(point);
+            points.passed.push(passed);
         }
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        self.park(points, point);
+        self.park(points, point, passed);
     }
 
     /// Park `point` until it is allowed or the schedule runs free.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn park(&self, mut points: std::sync::MutexGuard<'_, Points>, point: String) {
+    fn park(&self, mut points: std::sync::MutexGuard<'_, Points>, point: String, passed: PassedPoint) {
         points.parked.push(point.clone());
         self.moved.notify_all();
         loop {
@@ -123,7 +190,7 @@ impl Schedule {
                 if let Some(at) = points.parked.iter().position(|p| *p == point) {
                     points.parked.remove(at);
                 }
-                points.passed.push(point);
+                points.passed.push(passed);
                 self.moved.notify_all();
                 return;
             }
@@ -134,7 +201,7 @@ impl Schedule {
     }
 
     /// Record `point` as passed without stopping: a mailbox message an owner started.
-    fn note(&self, point: String) {
+    fn note(&self, point: PassedPoint) {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).passed.push(point);
         self.moved.notify_all();
     }
@@ -206,7 +273,9 @@ impl Schedule {
 
     /// Offer `held` at the pick `point`: `true` when it passes now; else the schedule holds it until `point` is allowed.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn offer(&self, point: String, held: Ready) -> bool {
+    fn offer(&self, label: String, held: Ready) -> bool {
+        let passed = PassedPoint::named("pick", label);
+        let point = passed.to_string();
         let mut points = self.points.lock().unwrap_or_else(PoisonError::into_inner);
         let passes = |label: &String| point.strip_prefix(label.as_str()).is_some_and(|rest| rest.starts_with(':')) || (label == "program" && point == "pick:program");
         let allowed = points.allowed.iter().position(|p| *p == point);
@@ -214,7 +283,7 @@ impl Schedule {
             if *next == held.process() {
                 points.expected.pop_front();
                 let released = Self::next_held(&mut points);
-                points.passed.push(point);
+                points.passed.push(passed);
                 drop(points);
                 self.moved.notify_all();
                 self.requeue(released);
@@ -232,7 +301,7 @@ impl Schedule {
             if let Some(at) = points.parked.iter().position(|p| *p == point) {
                 points.parked.remove(at);
             }
-            points.passed.push(point);
+            points.passed.push(passed);
             self.moved.notify_all();
             return true;
         }
@@ -295,8 +364,13 @@ impl Schedule {
     }
 
     /// The points passed so far, in the order they were passed.
-    pub fn passed(&self) -> Vec<String> {
+    pub fn passed_points(&self) -> Vec<PassedPoint> {
         self.points.lock().unwrap_or_else(PoisonError::into_inner).passed.clone()
+    }
+
+    /// [`Self::passed_points`] as text.
+    pub fn passed(&self) -> Vec<String> {
+        self.passed_points().iter().map(ToString::to_string).collect()
     }
 
     /// The messages processes started and ended so far, in the order their turns ended.
@@ -336,9 +410,13 @@ impl RuntimeKernel {
     /// program runs its owners on follow it too, as `scheduler-<n>`.
     pub fn follow_schedule(&self, schedule: Arc<Schedule>, label: &str) {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        if let Some(runner) = self.here_runner.read().as_ref() {
-            schedule.points.lock().unwrap_or_else(PoisonError::into_inner).here_picks = true;
-            runner.queue().follow(schedule.clone());
+        {
+            // A guest's queue is its opener's: following it would drive the opener's processes.
+            let own = self.here_runner.get().and_then(|runner| runner.shared_queue()).filter(|_| self.owners.guest_name.read().is_none());
+            if let Some(queue) = own {
+                schedule.points.lock().unwrap_or_else(PoisonError::into_inner).here_picks = true;
+                queue.follow(self.owners.id(), schedule.clone());
+            }
         }
         *self.schedule.write() = Some((schedule, label.to_string()));
         self.store_calls.follow(self.schedule_tap_at(None));
@@ -363,7 +441,7 @@ impl RuntimeKernel {
     pub(crate) fn schedule_point_at(&self, place: Option<usize>, point: &str) {
         let followed = self.schedule.read().clone();
         if let Some((schedule, label)) = followed {
-            schedule.at(format!("{}:{point}", self.schedule_label(&label, place)));
+            schedule.at(self.schedule_label(&label, place), point);
         }
     }
 
@@ -371,7 +449,15 @@ impl RuntimeKernel {
     pub(crate) fn schedule_note_as(&self, place: Option<usize>, point: &str) {
         let followed = self.schedule.read().clone();
         if let Some((schedule, label)) = followed {
-            schedule.note(format!("{}:{point}", self.schedule_label(&label, place)));
+            schedule.note(PassedPoint::named(self.schedule_label(&label, place), point));
+        }
+    }
+
+    /// Record the start of the mailbox message `entry` at the place `place`.
+    pub(crate) fn schedule_message_as(&self, place: Option<usize>, entry: &RecordedEntry) {
+        let followed = self.schedule.read().clone();
+        if let Some((schedule, label)) = followed {
+            schedule.note(PassedPoint { mailbox: self.schedule_label(&label, place), step: entry.step() });
         }
     }
 
@@ -385,7 +471,7 @@ impl RuntimeKernel {
 
 impl crate::kernel::Turn<'_> {
     pub(crate) fn schedule_point(&self, point: &str) {
-        self.schedule_point_at(self.owner_index(), point);
+        self.kernel().schedule_point_at(self.owner_index(), point);
     }
 
     /// Record `<label>:<point>` in the schedule this kernel follows, without stopping there.
@@ -396,7 +482,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     pub(crate) fn schedule_tap(&self) -> Option<ScheduleTap> {
-        self.schedule_tap_at(self.owner_index())
+        self.kernel().schedule_tap_at(self.owner_index())
     }
 }
 
@@ -409,7 +495,7 @@ pub(crate) struct ScheduleTap {
 
 impl ScheduleTap {
     pub(crate) fn note(&self, point: &str) {
-        self.schedule.note(format!("{}:{point}", self.label));
+        self.schedule.note(PassedPoint::named(self.label.clone(), point));
     }
 
     pub(crate) fn record(&self, entry: RecordedEntry) {
@@ -519,6 +605,29 @@ mod tests {
         std::thread::spawn(move || {
             kernel.program_turn().dispatch("Line", Some(row), "WORK", from_json_value(&json!({})).unwrap()).unwrap();
         })
+    }
+
+    #[test]
+    fn a_passed_message_keeps_its_mailbox_kind_and_what_apart_whatever_the_label_holds() {
+        let kernel = program();
+        let schedule = Schedule::new();
+        schedule.run_free();
+        kernel.follow_schedule(schedule.clone(), "a:message:b");
+        work(kernel, "row").join().unwrap();
+        assert_eq!(schedule.passed_points()[0], PassedPoint { mailbox: "a:message:b".to_string(), step: PointStep::Message { kind: "dispatch", what: None } });
+    }
+
+    #[test]
+    fn a_completions_key_stays_whole_in_what_the_message_names() {
+        let entry = RecordedEntry { completion: Some("complete"), key: Some("a:b".to_string()), ..RecordedEntry::of("program".to_string(), RecordedMessage::Completion) };
+        assert_eq!(entry.step(), PointStep::Message { kind: "completion", what: Some("complete:a:b".to_string()) });
+        assert_eq!(PassedPoint { mailbox: "program".to_string(), step: entry.step() }.to_string(), "program:message:completion:complete:a:b");
+    }
+
+    #[test]
+    fn control_a_frames_completion_is_a_named_point_not_a_message() {
+        let entry = RecordedEntry { completion: Some("complete"), key: Some("k".to_string()), ..RecordedEntry::of("store-call:f".to_string(), RecordedMessage::Completion) };
+        assert_eq!(entry.step(), PointStep::Named("store-call:f:completion:complete:k".to_string()));
     }
 
     #[test]

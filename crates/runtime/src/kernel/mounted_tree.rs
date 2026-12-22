@@ -86,7 +86,6 @@ fn machine_entry(def: &TraitDefinition) -> (Value, Value) {
 }
 
 impl RuntimeKernel {
-
     fn boot_traits(&self) -> Vec<String> {
         use orbital_core_base::protocols::{protocol_after_preflight, ProtocolSide};
         let mut out: Vec<String> = Vec::new();
@@ -156,7 +155,6 @@ impl RuntimeKernel {
         }
         linked
     }
-
 }
 
 impl crate::kernel::Turn<'_> {
@@ -165,8 +163,8 @@ impl crate::kernel::Turn<'_> {
         let Some(session) = self.session_key() else {
             return;
         };
-        let opened = super::dispatch_scope::SessionPage { page: Arc::from(page), route: Arc::from(route), params: self.route_mount_payload(route) };
-        self.records.set_page(&session, opened);
+        let opened = super::dispatch_scope::SessionPage { page: Arc::from(page), route: Arc::from(route), params: self.kernel().route_mount_payload(route) };
+        self.kernel().records.set_page(&session, opened);
     }
 
     /// This thread's session opened `route` by a route mount: record the page it resolves to. A browser kernel calls it
@@ -180,12 +178,12 @@ impl crate::kernel::Turn<'_> {
 
     /// The page this thread's session last opened by a route mount.
     pub fn session_page(&self) -> Option<Arc<str>> {
-        self.records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.page))).flatten()
+        self.kernel().records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.page))).flatten()
     }
 
     /// The route this thread's session last opened a page by.
     pub fn session_route(&self) -> Option<Arc<str>> {
-        self.records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.route))).flatten()
+        self.kernel().records.read(&self.session_key()?, |record| record.page.as_ref().map(|opened| Arc::clone(&opened.route))).flatten()
     }
 
     /// The payload a mount or lifecycle request runs with and is checked against (EXEC-SEED-7, EXEC-DIST-15): the params
@@ -196,20 +194,20 @@ impl crate::kernel::Turn<'_> {
         if !mounting && crate::effects::response::LifecycleEvent::parse(&request.event).is_none() {
             return payload;
         }
-        let params = match request.route.as_deref() {
-            Some(route) => self.route_mount_payload(route),
-            None => self.opened_page_params(Self::request_targets(request)),
-        };
-        RuntimeKernel::merge_route_params(params, payload)
+        self.route_params(request.route.as_deref(), Self::request_targets(request), payload)
     }
 
-    /// A route mount's payload for `seeds`, for every entry that runs one (EXEC-SEED-7, EXEC-DIST-15): the params of the
-    /// route it names; for one naming no route, the params this session opened its page with, when a seed is a trait of
-    /// that page. A key the payload carries wins.
+    /// A route mount's payload for `seeds`, for every entry that runs one (EXEC-SEED-7, EXEC-DIST-15).
     pub(crate) fn mount_payload(&self, route: Option<&str>, seeds: &[crate::effects::response::MountSeed], payload: Value) -> Value {
+        self.route_params(route, seeds.iter().map(|seed| seed.r#trait.as_str()), payload)
+    }
+
+    /// `payload` over the params of `route`; with no route, over the params this session opened its page with, when one of
+    /// `targets` is a trait of that page. A key the payload carries wins.
+    fn route_params<'t>(&self, route: Option<&str>, targets: impl Iterator<Item = &'t str>, payload: Value) -> Value {
         let params = match route {
-            Some(route) => self.route_mount_payload(route),
-            None => self.opened_page_params(seeds.iter().map(|seed| seed.r#trait.as_str())),
+            Some(route) => self.kernel().route_mount_payload(route),
+            None => self.opened_page_params(targets),
         };
         RuntimeKernel::merge_route_params(params, payload)
     }
@@ -226,7 +224,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The params this session opened its page with, when one of `targets` is a trait of that page.
     fn opened_page_params<'t>(&self, targets: impl Iterator<Item = &'t str>) -> Value {
-        let Some(opened) = self.session_key().and_then(|session| self.records.page(&session)) else {
+        let Some(opened) = self.session_key().and_then(|session| self.kernel().records.page(&session)) else {
             return Value::Null;
         };
         let Ok(circuit) = self.page_circuit(Some(&*opened.page), None) else {
@@ -242,7 +240,7 @@ impl crate::kernel::Turn<'_> {
 
     /// Each running instance of `trait_name` in this thread's session: `{ entityId, state }`.
     pub(super) fn session_instances(&self, trait_name: &str) -> Value {
-        let held: Vec<(String, String)> = self.session_key().map(|session| self.records.instances_of(&session, trait_name)).unwrap_or_default();
+        let held: Vec<(String, String)> = self.session_key().map(|session| self.kernel().records.instances_of(&session, trait_name)).unwrap_or_default();
         Value::array(
             held.into_iter()
                 .map(|(entity_id, state)| {
@@ -262,8 +260,8 @@ impl crate::kernel::Turn<'_> {
             "program/self mounted: this session has opened no page; a route mount opens one",
         )?;
         let circuit = self.page_circuit(Some(&page), None)?;
-        let boot = self.boot_traits();
-        let boot_embeds = self.trait_refs_from(&boot);
+        let boot = self.kernel().boot_traits();
+        let boot_embeds = self.kernel().trait_refs_from(&boot);
         let mut mounted: Vec<String> = Vec::new();
         for name in boot.iter().chain(&boot_embeds).chain(&circuit.traits) {
             if !mounted.contains(name) {
@@ -271,12 +269,12 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let owners = TraitOwners::from_kernel(self.kernel());
-        let registered = self.program();
+        let registered = self.kernel().program();
         let mut wires: Vec<EventWire> = Vec::new();
         for schema in registered.schemas.values() {
             wires.extend(orbital_core_base::event_wires::event_wires(schema).map_err(|e| e.to_string())?);
         }
-        let linked = self.linked_traits(&mounted, &owners, &wires);
+        let linked = self.kernel().linked_traits(&mounted, &owners, &wires);
         let defs = &registered.trait_definitions;
         let refs = &registered.embedded_trait_refs;
         let children = |name: &str| -> Vec<String> {

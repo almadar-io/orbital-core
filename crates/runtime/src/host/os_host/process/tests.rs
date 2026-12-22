@@ -856,7 +856,7 @@ fn control_an_uncancelled_keyed_stdin_read_keeps_nothing() {
     site.emit.on_message = None;
     route_stdin(std::io::Cursor::new(b"hello".to_vec()), 16, "input", &site, &h.completions, &h.process).unwrap();
     assert_eq!(next(&events).0, "EOF");
-    assert!(h.process.stdin_kept.lock().is_empty());
+    assert!(!h.process.stdin_kept.holds(STDIN_LINE));
 }
 
 #[test]

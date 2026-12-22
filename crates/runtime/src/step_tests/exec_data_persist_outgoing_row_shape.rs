@@ -102,12 +102,12 @@ fn a_create_whose_non_nullable_field_is_null_is_refused_before_the_store_is_aske
 fn control_the_same_row_already_stored_fails_the_read_with_the_same_message() {
     let cache = Arc::new(InMemoryEntityCache::new());
     let kernel = kernel(&cache);
-    let _sink = crate::support::hosted(&kernel, Arc::new(|_: &_, request: &IoRequest| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(|_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(v(misfit_row()))])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    }));
+    })));
     let outcomes = run(&kernel.program_turn(), "Composer", None, "LIST", Value::Null).unwrap();
     let fetch = outcomes
         .iter()
@@ -269,12 +269,12 @@ fn a_write_of_an_entity_with_no_checkable_shape_is_unchecked_counted_and_its_row
     let read = in_kernel.effect_results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(matches!(read.outcome, EffectOutcome::Executed), "a row the kernel's own source holds is read unchecked too: {read:?}");
     let stored = cache.find("Snapshot", "s1").unwrap().expect("the row is written");
-    let _sink = crate::support::hosted(&kernel, Arc::new(move |_: &_, request: &IoRequest| match request {
+    let _sink = crate::support::hosted(&kernel, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| match request {
         IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![stored.clone()])),
         IoRequest::QueryRows { .. } => IoAnswer::QueryUnsupported("listed".into()),
         IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
         other => panic!("unexpected ask {other:?}"),
-    }));
+    })));
     let outcomes = run(&kernel.program_turn(), "Recorder", None, "LIST", Value::Null).unwrap();
     let fetch = outcomes.iter().flat_map(|(_, r)| r.effect_results.iter()).find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
     assert!(fetch.error.as_deref().is_some_and(|e| e.contains("store row Snapshot cannot be checked")), "a store's answer is refused: {fetch:?}");

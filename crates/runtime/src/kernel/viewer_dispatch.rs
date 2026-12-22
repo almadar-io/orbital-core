@@ -60,9 +60,7 @@ pub fn isolated_step_start(
 
 /// A dispatch a host begins for a viewer, as a message carries it.
 pub struct ViewerDispatch {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) client_id: Option<String>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) lineage: Option<Arc<super::mount_barrier::MountLineage>>,
     pub(crate) start: DispatchStart,
     /// The keyed row `(trait, row)` the dispatch is addressed to, when it names one.
@@ -79,6 +77,8 @@ pub struct ViewerDispatch {
     /// The token a host-answered kernel's host answers this dispatch's asks under: its turn parks on host asks with it
     /// ([`super::here_runner::HereRunner::park_asked`]) instead of answering them in a scope.
     pub(crate) asked_by_host: Option<u64>,
+    /// The scope its asks are answered in instead of its runner's.
+    pub(crate) scope: Option<Arc<dyn super::process_drive::AskScope>>,
     /// The viewer's locale the request carried: the message's turn enters it where it enters the viewer thread.
     pub(crate) locale: Option<String>,
     /// Held from the send until the run ends, so the lineage counts a queued dispatch as work still to come.
@@ -89,7 +89,7 @@ impl ViewerDispatch {
     /// `start`, for the tab `client_id` in the route mount `lineage` (EXEC-SEED-7).
     pub fn new(client_id: Option<String>, lineage: Option<Arc<super::mount_barrier::MountLineage>>, start: DispatchStart) -> Self {
         let _ticket = lineage.as_ref().map(|l| l.ticket());
-        ViewerDispatch { client_id, lineage, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, locale: None, _ticket }
+        ViewerDispatch { client_id, lineage, start, target: None, named: None, route: None, announces: false, for_ask: None, asked_by_host: None, scope: None, locale: None, _ticket }
     }
 
     /// This dispatch as one that starts with `trait_name`'s `event`.
@@ -108,6 +108,12 @@ impl ViewerDispatch {
     /// This dispatch with its host asks answered under `token` (a host-answered kernel's embedded server).
     pub fn asked_by_host(mut self, token: u64) -> Self {
         self.asked_by_host = Some(token);
+        self
+    }
+
+    /// This dispatch with its asks answered in `scope`, for as long as it lives.
+    pub(crate) fn answered_by(mut self, scope: Arc<dyn super::process_drive::AskScope>) -> Self {
+        self.scope = Some(scope);
         self
     }
 
@@ -143,17 +149,44 @@ pub struct ViewerThread {
 }
 
 impl ViewerThread {
-    /// What `turn` steps in now, as a turn of a dispatch it began enters it; `route` is the page route that dispatch opens,
-    /// when it opens one.
-    pub(crate) fn of_turn(turn: &super::Turn<'_>, route: Option<Arc<super::viewer_scope::RouteFacts>>) -> Self {
+    /// What `turn` steps in now, as a turn of a dispatch it began enters it.
+    pub(crate) fn of_turn(turn: &super::Turn<'_>) -> Self {
         let context = turn.thread_context().viewer_entry(turn.thread_detached());
         let locale = turn.stamp_locale().or_else(|| context.locale().cloned());
         let context = context.in_locale(locale);
-        ViewerThread { context: Arc::new(match route { Some(route) => context.on_route(Some(route)), None => context }) }
+        ViewerThread { context: Arc::new(context) }
     }
 }
 
 type Reply = Result<DispatchOutcomes, DispatchError>;
+
+/// What a host does with a posted dispatch's answer: the turn that brings it and the answer, or, for a continuation
+/// dropped unrun, only why, with no turn to read state on.
+pub type AnswerThen = Box<dyn for<'a, 'k> FnOnce(Result<(&'a super::Turn<'k>, Reply), Down>) + Send>;
+
+/// A landed answer and what is left to do with it: run once by its message, or answered ended when dropped unrun.
+pub(crate) struct AnswerContinuation {
+    rest: Option<(AnswerThen, Reply)>,
+    /// The ask of the dispatch it finishes, when that was sent by the thread answering one: admitted as it was.
+    pub(crate) for_ask: Option<super::process_drive::AskId>,
+}
+
+impl AnswerContinuation {
+    pub(crate) fn run(mut self, turn: &super::Turn<'_>) {
+        if let Some((then, reply)) = self.rest.take() {
+            then(Ok((turn, reply)));
+        }
+    }
+}
+
+impl Drop for AnswerContinuation {
+    fn drop(&mut self) {
+        if let Some((then, _)) = self.rest.take() {
+            let why = "the dispatch's answer was dropped before its continuation ran: its owner's mailbox or its kernel ended";
+            then(Err(Down::Ended(why.to_string())));
+        }
+    }
+}
 
 /// A result and when it was sent, by the kernel's monotonic clock.
 type Sent = (u64, Reply);
@@ -216,6 +249,8 @@ pub struct ViewerReply {
     pub(crate) resend: Option<Resend>,
     /// The calling-thread pool it was sent to, whose queued turns its waiter runs until it lands.
     pub(crate) here: Option<std::sync::Weak<super::owners::OwnerPool>>,
+    /// The sent dispatch's `for_ask` ([`ViewerDispatch`]).
+    pub(crate) for_ask: Option<super::process_drive::AskId>,
 }
 
 /// The mailbox a viewer's dispatch was sent to and the context it runs in, taken by value when it was sent.
@@ -256,7 +291,7 @@ impl ViewerReply {
         let slot = Arc::new(CallSlot::new("a dispatch run where it was posted".to_string(), None));
         let now = super::scheduler::clock_ns();
         slot.fill(Ok((now, result)));
-        ViewerReply { slot, sent_ns: now, times: Arc::default(), resend: None, here: None }
+        ViewerReply { slot, sent_ns: now, times: Arc::default(), resend: None, here: None, for_ask: None }
     }
 
     /// Run `then` with the result once it lands, on the thread that lands it, at once when it has.
@@ -266,6 +301,12 @@ impl ViewerReply {
             let landed = self.slot.take().unwrap_or(Err(Down::NoReply));
             then(self.landed(landed));
         }));
+    }
+
+    /// Runs the wake it is given once the result lands, at once when it has, leaving the result here.
+    pub(crate) fn landing(&self) -> Box<dyn FnOnce(Box<dyn FnOnce() + Send>)> {
+        let slot = Arc::clone(&self.slot);
+        Box::new(move |wake| slot.when_ready(wake))
     }
 
     fn landed(&self, landed: Result<Sent, Down>) -> Reply {
@@ -282,32 +323,16 @@ impl ViewerReply {
         }
     }
 
-    /// Run `then` with the result on an I/O worker once it lands, holding no thread meanwhile (EXEC-CONC-3): `then` must
-    /// not wait on another dispatch. On the calling-thread scheduler the dispatch runs only while its poster drains, so
-    /// there it is waited for here and `then` runs in place.
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub fn then_off_turn(self, then: impl FnOnce(Reply) + Send + 'static) {
-        if self.here.is_some() {
-            then(self.wait());
-            return;
-        }
+    /// Once the result lands, post `then` with it to `session`'s process of `on`: it runs as that process's message,
+    /// never where the result landed, and hears `Down::Ended` if it is dropped unrun.
+    pub fn then_posted(self, on: Arc<RuntimeKernel>, session: Option<String>, then: AnswerThen) {
+        let poster = Arc::clone(&on);
+        let for_ask = self.for_ask;
         self.when_ready(move |reply| {
-            let (job, ran) = {
-                let slot = Arc::new(std::sync::Mutex::new(Some((then, reply))));
-                (Arc::clone(&slot), slot)
-            };
-            let run = move || {
-                if let Some((then, reply)) = job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-                    then(reply);
-                }
-            };
-            if let Err(error) = crate::os_host::workers::Workers::shared().submit(run) {
-                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the I/O pool refused a landed dispatch's answer; it runs where it landed");
-                if let Some((then, reply)) = ran.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-                    then(reply);
-                }
-            }
+            let answer = AnswerContinuation { rest: Some((then, reply)), for_ask };
+            poster.post_answer(session.as_deref(), answer);
         });
+        on.settle_host_work();
     }
 
     /// Whether the dispatch's result has landed.
@@ -318,15 +343,18 @@ impl ViewerReply {
     /// Wait for the dispatch's result.
     #[track_caller]
     pub fn wait(self) -> Reply {
-        if let Some(pool) = self.here.as_ref().and_then(std::sync::Weak::upgrade) {
-            pool.drain_here_until(|| self.slot.ready());
-        }
-        if !self.slot.ready() {
-            super::scheduler::never_blocks_a_scheduler("a dispatch's reply");
-        }
-        let landed = self.slot.wait();
+        let pool = self.here.as_ref().and_then(std::sync::Weak::upgrade);
+        let landed = super::scheduler::host_wait::wait_for_reply(pool.as_ref(), &self.slot)?;
         self.landed(landed)
     }
+}
+
+/// What the poster of a dispatch is told, once: it replied, or a turn it reached parked on host asks under the token
+/// named (its own, or a unit it called).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    Replied,
+    Asking(u64),
 }
 
 /// Where a dispatch posted for a host-answered kernel stands after its poster drained the calling-thread queue.
@@ -386,7 +414,7 @@ impl ViewerBook {
             "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended",
             "a turn of the viewer's dispatch panicked; the message was dropped",
         );
-        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None })
+        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None, for_ask: None })
     }
 
     /// End every dispatch sent and not answered with `down`.
@@ -406,4 +434,84 @@ pub(crate) struct ViewerMessage {
     /// The session, else the asker, whose dispatches run on the mailbox's kernel.
     pub(crate) viewer: String,
     pub(crate) reply: ViewerReplyTo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity_source::InMemoryEntityCache;
+    use crate::kernel::owners::{OwnerRunner, YieldedTurn};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use std::sync::Mutex;
+
+    type Heard = Arc<Mutex<Option<(bool, Result<(), Down>)>>>;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), crate::config::KernelConfig::default())
+    }
+
+    /// Records whether the continuation ran on a mailbox message, and how it was answered.
+    fn hearing() -> (Heard, AnswerThen) {
+        let heard = Heard::default();
+        let into = Arc::clone(&heard);
+        let then: AnswerThen = Box::new(move |landed| {
+            let heard = match landed {
+                Ok((turn, reply)) => {
+                    let reply = match reply {
+                        Ok(_) => Ok(()),
+                        Err(DispatchError::Down(down)) => Err(down),
+                        Err(other) => Err(Down::Crashed(other.to_string())),
+                    };
+                    (turn.own_mailbox().is_some(), reply)
+                }
+                Err(down) => (false, Err(down)),
+            };
+            *into.lock().unwrap() = Some(heard);
+        });
+        (heard, then)
+    }
+
+    fn landed() -> ViewerReply {
+        ViewerReply::answered(Ok(DispatchOutcomes::default()))
+    }
+
+    #[test]
+    fn a_landed_dispatch_answer_runs_as_a_message_of_its_owner_never_in_place() {
+        let kernel = kernel();
+        let (heard, then) = hearing();
+        let ran_at_once = Arc::new(Mutex::new(None));
+        let (on, seen, at_once) = (Arc::clone(&kernel), Arc::clone(&heard), Arc::clone(&ran_at_once));
+        kernel.post_host_run(None, false, Box::new(move |_| {
+            landed().then_posted(on, None, then);
+            *at_once.lock().unwrap() = Some(seen.lock().unwrap().is_some());
+        }));
+        kernel.settle_host_work();
+        assert_eq!(*ran_at_once.lock().unwrap(), Some(false), "it ran in place");
+        assert_eq!(*heard.lock().unwrap(), Some((true, Ok(()))));
+    }
+
+    #[test]
+    fn an_answer_continuation_waits_for_its_processs_parked_turn() {
+        let kernel = kernel();
+        let held = kernel.program_turn().hold_parked_owner(None);
+        let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asking".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None };
+        let asking = kernel.park_for_host(&kernel.program_turn(), turn, None, true);
+        let (heard, then) = hearing();
+        landed().then_posted(Arc::clone(&kernel), None, then);
+        assert_eq!(*heard.lock().unwrap(), None, "it ran beside the parked turn");
+        drop((held, asking));
+        kernel.settle_host_work();
+        assert_eq!(*heard.lock().unwrap(), Some((true, Ok(()))), "control: it runs once the turn has ended");
+    }
+
+    #[test]
+    fn a_dropped_continuation_is_told_ended_without_a_turn() {
+        let kernel = kernel();
+        let runner: Arc<dyn OwnerRunner> = Arc::new(crate::kernel::here_runner::HereRunner::on(Some(Default::default())));
+        kernel.serve_owners(Arc::downgrade(&runner));
+        drop(runner);
+        let (heard, then) = hearing();
+        landed().then_posted(Arc::clone(&kernel), None, then);
+        assert!(matches!(*heard.lock().unwrap(), Some((false, Err(Down::Ended(_))))));
+    }
 }

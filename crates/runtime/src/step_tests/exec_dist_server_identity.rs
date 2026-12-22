@@ -570,12 +570,12 @@ impl Counted {
         let sink = crate::support::hosted(&kernel, {
             let rows = std::sync::Arc::clone(&rows);
             let reads = std::sync::Arc::clone(&reads);
-            std::sync::Arc::new(move |_: &_, request: &IoRequest| {
+            std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| {
                 if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Person") {
                     reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
                 orbital_core_runtime::resumable::BlockingHost { source: &*rows, service: None, substrate: None }.answer(request)
-            })
+            }))
         });
         Counted { kernel, rows, reads, _sink: sink }
     }
@@ -1033,7 +1033,7 @@ fn control_a_viewers_step_cannot_stamp_the_server_field() {
     let (kernel, rows) = sweep_kernel();
     let _sink = crate::support::hosted(&kernel, {
         let rows = std::sync::Arc::clone(&rows);
-        std::sync::Arc::new(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request))
+        std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)))
     });
     crate::support::door::run(&kernel.host_turn(Some("tab-a")), "Sweep", None, "STAMP", Value::Null).unwrap();
     assert_eq!(marked(&rows), Value::string(""), "a viewer's write of a server field is refused");
@@ -1074,7 +1074,7 @@ fn control_a_viewers_server_stamp_stays_refused_when_a_derived_field_is_recomput
     let (kernel, rows) = derived_sweep_kernel();
     let _sink = crate::support::hosted(&kernel, {
         let rows = std::sync::Arc::clone(&rows);
-        std::sync::Arc::new(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request))
+        std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)))
     });
     crate::support::door::run(&kernel.host_turn(Some("tab-a")), "Sweep", None, "STAMP", Value::Null).unwrap();
     assert_eq!(marked(&rows), Value::string(""), "a viewer still may not write a server field");

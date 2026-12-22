@@ -4,10 +4,11 @@
 //! ON-DISK LAYOUT, identical to `renderers/node/src/kv-node.ts` (a state directory is portable between the two):
 //! `<stateDir>/kv/<app>/<locale>/<store>.json` is ONE JSON object, keys sorted by UTF-8 byte order, no whitespace,
 //! JSON escaping the only escaping. A write whose line is as long as the store file or longer serializes the whole store
-//! to `<store>.json.tmp-<random>`, fsyncs it, renames it over `<store>.json` and removes `<store>.log`. A smaller write
+//! to `<store>.json.tmp-<random>`, fsyncs it, renames it over `<store>.json` and empties `<store>.log`. A smaller write
 //! appends one line (a JSON list of `["p", key, value]` and `["d", key]` ops, the whole `kv/batch`) to `<store>.log` and
 //! fsyncs it, so a write costs its own size and the log never outgrows the store; a line that is torn is no commit and is
 //! ignored. A reader replays the log over the file. Without a state directory the store is a memory map.
+//! A store's files have one writer, the kernel that opened them: they are read at the first ask and not again.
 use orbital_core_base::json_value::from_json_str;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
@@ -25,24 +26,10 @@ use std::path::{Path, PathBuf};
 /// One store's content; `String`'s order is UTF-8 byte order.
 pub type KvTable = BTreeMap<String, Value>;
 
-/// What a store's files held when this host last read or wrote them: a change by anyone else shows in a stamp.
-#[derive(Clone, PartialEq)]
-struct FileStamp(Option<(std::time::SystemTime, u64)>);
-
-impl FileStamp {
-    fn of(file: &Path) -> Self {
-        Self(std::fs::metadata(file).ok().and_then(|meta| Some((meta.modified().ok()?, meta.len()))))
-    }
-
-    fn len(&self) -> u64 {
-        self.0.map_or(0, |(_, len)| len)
-    }
-}
-
 struct KvCached {
     table: KvTable,
-    json: FileStamp,
-    log: FileStamp,
+    json_len: u64,
+    log_len: u64,
 }
 
 enum KvMedium {
@@ -254,19 +241,19 @@ fn replay_log(table: &mut KvTable, text: &str) -> Result<(), String> {
 }
 
 fn load_store(op: OsOp, file: &Path, log: &Path) -> Result<(KvCached, bool), OsError> {
-    let json = FileStamp::of(file);
-    let log_stamp = FileStamp::of(log);
-    let mut table = load_file(op, file)?;
+    let (mut table, json_len) = load_file(op, file)?;
+    let mut log_len = 0;
     let mut torn = false;
     match std::fs::read_to_string(log) {
         Ok(text) => {
+            log_len = text.len() as u64;
             torn = !text.is_empty() && !text.ends_with('\n');
             replay_log(&mut table, &text).map_err(|e| fail(op, OsErrorKind::Io, format!("kv log is corrupt: {e}")))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(fail(op, OsErrorKind::Io, format!("kv log read failed: {e}"))),
     }
-    Ok((KvCached { table, json, log: log_stamp }, torn))
+    Ok((KvCached { table, json_len, log_len }, torn))
 }
 
 fn append_log(op: OsOp, dir: &Path, log: &Path, line: &str) -> Result<(), OsError> {
@@ -279,10 +266,10 @@ fn append_log(op: OsOp, dir: &Path, log: &Path, line: &str) -> Result<(), OsErro
     appended.map_err(|e| fail(op, OsErrorKind::Io, format!("kv write failed: {e}")))
 }
 
-fn load_file(op: OsOp, file: &Path) -> Result<KvTable, OsError> {
+fn load_file(op: OsOp, file: &Path) -> Result<(KvTable, u64), OsError> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(KvTable::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((KvTable::new(), 0)),
         Err(e) => return Err(fail(op, OsErrorKind::Io, format!("kv read failed: {e}"))),
     };
     let parsed: Value = from_json_str(&text).map_err(|e| {
@@ -299,10 +286,10 @@ fn load_file(op: OsOp, file: &Path) -> Result<KvTable, OsError> {
             "kv store file is not a JSON object",
         ));
     };
-    Ok(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    Ok((fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), text.len() as u64))
 }
 
-fn commit_file(op: OsOp, dir: &Path, file: &Path, table: &KvTable) -> Result<(), OsError> {
+fn commit_file(op: OsOp, dir: &Path, file: &Path, table: &KvTable) -> Result<u64, OsError> {
     let mut suffix = [0u8; 6];
     getrandom::getrandom(&mut suffix)
         .map_err(|e| fail(op, OsErrorKind::Io, format!("kv write failed: {e}")))?;
@@ -310,18 +297,28 @@ fn commit_file(op: OsOp, dir: &Path, file: &Path, table: &KvTable) -> Result<(),
     let mut tmp = file.as_os_str().to_owned();
     tmp.push(format!(".tmp-{hex}"));
     let tmp = PathBuf::from(tmp);
+    let text = serialize_table(table);
     let written = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let mut handle = std::fs::File::create(&tmp)?;
-        handle.write_all(serialize_table(table).as_bytes())?;
+        handle.write_all(text.as_bytes())?;
         handle.sync_all()?;
         drop(handle);
         std::fs::rename(&tmp, file)
     })();
-    written.map_err(|e| {
+    written.map(|()| text.len() as u64).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         fail(op, OsErrorKind::Io, format!("kv write failed: {e}"))
     })
+}
+
+/// The one place a folded log is emptied; if that fails, a reload replays it over the newer file (G-ORBITAL-CORE-470).
+fn retire_log(op: OsOp, log: &Path) -> Result<(), OsError> {
+    match std::fs::OpenOptions::new().write(true).truncate(true).open(log).and_then(|handle| handle.sync_all()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(fail(op, OsErrorKind::Io, format!("kv log could not be emptied: {e}"))),
+    }
 }
 
 impl KvStores {
@@ -351,15 +348,12 @@ impl KvStores {
             }
             KvMedium::Directory(state_dir, cache) => {
                 let (dir, file, log) = store_file(state_dir, app, locale, store);
-                let (json_now, log_now) = (FileStamp::of(&file), FileStamp::of(&log));
-                let fresh = cache.get(&file).is_some_and(|held| held.json == json_now && held.log == log_now);
-                if !fresh {
+                if !cache.contains_key(&file) {
                     let (mut loaded, torn) = load_store(op, &file, &log)?;
                     if torn {
-                        commit_file(op, &dir, &file, &loaded.table)?;
-                        let _ = std::fs::remove_file(&log);
-                        loaded.json = FileStamp::of(&file);
-                        loaded.log = FileStamp::of(&log);
+                        loaded.json_len = commit_file(op, &dir, &file, &loaded.table)?;
+                        retire_log(op, &log)?;
+                        loaded.log_len = 0;
                     }
                     cache.insert(file.clone(), loaded);
                 }
@@ -378,19 +372,18 @@ impl KvStores {
                     return Ok(out);
                 }
                 let line = log_line(&ops);
-                let committed = if held.log.len() + line.len() as u64 > held.json.len() {
-                    commit_file(op, &dir, &file, &held.table).map(|()| {
-                        let _ = std::fs::remove_file(&log);
+                let committed = if held.log_len + line.len() as u64 > held.json_len {
+                    commit_file(op, &dir, &file, &held.table).and_then(|written| {
+                        retire_log(op, &log)?;
+                        held.json_len = written;
+                        held.log_len = 0;
+                        Ok(())
                     })
                 } else {
-                    append_log(op, &dir, &log, &line)
+                    append_log(op, &dir, &log, &line).map(|()| held.log_len += line.len() as u64)
                 };
                 match committed {
-                    Ok(()) => {
-                        held.json = FileStamp::of(&file);
-                        held.log = FileStamp::of(&log);
-                        Ok(out)
-                    }
+                    Ok(()) => Ok(out),
                     Err(error) => {
                         cache.remove(&file);
                         Err(error)
@@ -488,5 +481,79 @@ mod tests {
         let error = replay_log(&mut table, "[[\"p\",\"a\",1]]\n[[\"p\",\n[[\"p\",\"c\",3]]\n").unwrap_err();
         assert_eq!(error, "line 2 is not a list of ops");
         assert!(replay_log(&mut KvTable::new(), "[[\"x\",\"a\"]]\n").is_err());
+    }
+
+    fn op(name: &str) -> OsOp {
+        OsOp::from_name(name).expect("a kv op")
+    }
+
+    fn put_a(stores: &KvStores, value: &str) {
+        stores
+            .with_table(op("kv/put"), "rows", |table| {
+                table.put("a".to_string(), Value::string(value.to_string()));
+                Ok(())
+            })
+            .expect("put");
+    }
+
+    fn read_a(stores: &KvStores) -> Option<Value> {
+        stores.with_table(op("kv/get"), "rows", |table| Ok(table.get("a").cloned())).expect("get")
+    }
+
+    #[test]
+    fn the_kv_file_is_read_once_at_open_and_never_reread() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores = KvStores::directory(dir.path(), "shop", "en");
+        put_a(&stores, "mine");
+        std::fs::write(dir.path().join("kv/shop/en/rows.json"), r#"{"a":"changed behind its back"}"#).expect("write");
+        assert_eq!(read_a(&stores), Some(Value::string("mine".to_string())));
+    }
+
+    #[test]
+    fn control_a_reopened_store_reads_what_was_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        put_a(&KvStores::directory(dir.path(), "shop", "en"), "mine");
+        let reopened = KvStores::directory(dir.path(), "shop", "en");
+        assert_eq!(read_a(&reopened), Some(Value::string("mine".to_string())));
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_retired_fails_the_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores = KvStores::directory(dir.path(), "shop", "en");
+        put_a(&stores, "old");
+        let log = dir.path().join("kv/shop/en/rows.log");
+        std::fs::create_dir(&log).expect("mkdir");
+        std::fs::write(log.join("held"), "x").expect("write");
+        let newer = "n".repeat(100);
+        let outcome = stores.with_table(op("kv/put"), "rows", |table| {
+            table.put("a".to_string(), Value::string(newer.clone()));
+            Ok(())
+        });
+        assert!(outcome.is_err());
+        std::fs::remove_dir_all(&log).expect("rmdir");
+        let reopened = KvStores::directory(dir.path(), "shop", "en");
+        assert_eq!(read_a(&reopened), Some(Value::string(newer)));
+    }
+
+    #[test]
+    fn control_retiring_a_missing_log_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(retire_log(op("kv/put"), &dir.path().join("rows.log")).is_ok());
+    }
+
+    #[test]
+    fn a_retired_log_is_empty_and_replays_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stores = KvStores::directory(dir.path(), "shop", "en");
+        let log = dir.path().join("kv/shop/en/rows.log");
+        put_a(&stores, &"o".repeat(100));
+        put_a(&stores, "logged");
+        assert!(std::fs::metadata(&log).expect("log").len() > 0);
+        let newer = "n".repeat(200);
+        put_a(&stores, &newer);
+        assert_eq!(std::fs::metadata(&log).expect("log").len(), 0);
+        let reopened = KvStores::directory(dir.path(), "shop", "en");
+        assert_eq!(read_a(&reopened), Some(Value::string(newer)));
     }
 }

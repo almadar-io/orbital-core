@@ -17,6 +17,17 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
+const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn joined<T>(what: &str, handle: std::thread::JoinHandle<T>) -> T {
+    let deadline = std::time::Instant::now() + BOUND;
+    while !handle.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "never reached: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    handle.join().unwrap()
+}
+
 /// `Outer`'s `ASK` makes an unkeyed `call-service` the host answers in place; `Desk`'s `GO` sends `WORK` to the keyed row
 /// `Line` its payload names. All three are the program's (`boot`).
 fn program() -> OrbitalSchema {
@@ -48,7 +59,7 @@ fn config() -> orbital_core_runtime::config::KernelConfig {
 }
 
 /// The program on a kernel whose host serves its owners, and the host's answerer.
-fn served() -> (Arc<RuntimeKernel>, Arc<CompletionAnswerer>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
+fn served() -> (Arc<RuntimeKernel>, Arc<dyn CompletionAnswerer>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config());
     kernel.register_schema(program()).unwrap();
@@ -59,7 +70,7 @@ fn served() -> (Arc<RuntimeKernel>, Arc<CompletionAnswerer>, Arc<KernelCompletio
         orbital_core_runtime::os_host::OsGrants::default(),
         handles.clone(),
     ));
-    let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| native.answer(ask, request));
+    let answer: Arc<dyn CompletionAnswerer> = native;
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         Arc::clone(&answer),
@@ -109,7 +120,7 @@ fn a_dispatch_started_into_the_program_process_while_its_parked_dispatch_is_answ
     let _ = kernel.start_owners();
     let (outer, nested) = {
         let scope = sink.begin_dispatch();
-        let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+        let other = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         nested_go(&kernel, &other)
     };
     assert_eq!(outer, Ok(()), "the outer dispatch did not end (nested: {nested:?})");
@@ -127,7 +138,7 @@ fn control_an_outermost_program_dispatch_reaching_the_row_is_not_refused() {
     let (kernel, answer, sink, _handles) = served();
     let _ = kernel.start_owners();
     let scope = sink.begin_dispatch();
-    let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+    let other = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
     let go = kernel.program_turn()
         .start_dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap(), None, None)
         .and_then(|progress| drive_blocking(&kernel, progress, &other));
@@ -196,9 +207,9 @@ fn asking(calling_thread: bool) -> Asking {
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { method, args, .. } if method == "ask" => {
                 let who = serde_json::to_value(args).ok().and_then(|args| args["who"].as_str().map(str::to_string)).unwrap_or_default();
                 asked.lock().unwrap().push(who.clone());
@@ -300,16 +311,17 @@ fn a_host_run_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
     let _ = kernel.start_owners();
     let (holding_tx, holding_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<bool>();
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let holder = {
         let (kernel, sink, answer) = (Arc::clone(&kernel), Arc::clone(&sink), Arc::clone(&answer));
         std::thread::spawn(move || {
             let scope = sink.begin_dispatch();
-            let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+            let other = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let answered = |request: &IoRequest| match request {
                 IoRequest::CallService { key: None, .. } => {
                     holding_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
+                    release_rx.recv_timeout(BOUND).expect("the test releases the holder");
                     IoAnswer::Service(Ok(Value::Null))
                 }
                 request => other(request),
@@ -319,13 +331,16 @@ fn a_host_run_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
             run.map(|_| ()).map_err(|e| e.to_string())
         })
     };
-    holding_rx.recv().unwrap();
+    holding_rx.recv_timeout(BOUND).expect("the holder reached its host ask");
     assert!(kernel.host_run_waits(None), "control: the holder's run holds the program's process");
-    kernel.post_host_run(None, false, Box::new(move |_| ran_tx.send(()).unwrap()));
+    let seen = Arc::clone(&released);
+    kernel.post_host_run(None, false, Box::new(move |_| ran_tx.send(seen.load(std::sync::atomic::Ordering::SeqCst)).unwrap()));
+    assert_eq!(kernel.queued_program_messages(), 1, "the posted run does not wait in the program's mailbox");
     assert!(matches!(ran_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the posted run ran beside the holder");
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
     release_tx.send(()).unwrap();
-    assert_eq!(holder.join().unwrap(), Ok(()), "the holding dispatch ended whole");
-    ran_rx.recv().expect("the posted run ran once the holder released");
+    assert_eq!(joined("the holder ended", holder), Ok(()), "the holding dispatch ended whole");
+    assert!(ran_rx.recv_timeout(BOUND).expect("the posted run ran once the holder released"), "the posted run ran before the holder was released");
 }
 
 // G-ORBITAL-CORE-323 (b): a dispatch posted into a process a host run holds is a message in that process's mailbox, never
@@ -340,11 +355,11 @@ fn a_dispatch_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
         let (kernel, sink, answer) = (Arc::clone(&kernel), Arc::clone(&sink), Arc::clone(&answer));
         std::thread::spawn(move || {
             let scope = sink.begin_dispatch();
-            let other = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+            let other = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
             let answered = |request: &IoRequest| match request {
                 IoRequest::CallService { key: None, .. } => {
                     holding_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
+                    release_rx.recv_timeout(BOUND).expect("the test releases the holder");
                     IoAnswer::Service(Ok(Value::Null))
                 }
                 request => other(request),
@@ -354,14 +369,16 @@ fn a_dispatch_posted_to_a_process_a_host_run_holds_runs_after_the_holder_release
             run.map(|_| ()).map_err(|e| e.to_string())
         })
     };
-    holding_rx.recv().unwrap();
+    holding_rx.recv_timeout(BOUND).expect("the holder reached its host ask");
     let payload = from_json_value(&json!({ "key": "k1" })).unwrap();
     let start: DispatchStart = Box::new(move |turn| turn.start_dispatch("Desk", None, "GO", payload, None, None));
     let reply = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Program);
     assert_eq!(kernel.queued_program_messages(), 1, "the posted dispatch waits in the program's mailbox");
     assert_eq!(line_state(&kernel), None, "the posted dispatch ran beside the holder");
     release_tx.send(()).unwrap();
-    assert_eq!(holder.join().unwrap(), Ok(()), "the holding dispatch ended whole");
-    reply.wait().map_err(|e| e.to_string()).expect("the posted dispatch ran once the holder released");
+    assert_eq!(joined("the holder ended", holder), Ok(()), "the holding dispatch ended whole");
+    let (replied_tx, replied_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || replied_tx.send(reply.wait().map(|_| ()).map_err(|e| e.to_string())));
+    replied_rx.recv_timeout(BOUND).expect("the posted dispatch was never answered").expect("the posted dispatch ran once the holder released");
     assert_eq!(line_state(&kernel).as_deref(), Some("worked"));
 }

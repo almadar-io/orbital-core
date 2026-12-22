@@ -1,6 +1,7 @@
 //! What a dispatch asks the host and how the host answers: requests, routes, call sites and answers.
 
 use super::*;
+use crate::kernel::process_drive::OsReads;
 use orbital_core_base::os_grants::OsGrants;
 
 /// The guest session kernel a guest ask runs in. It is live state in the asking process, so it rides beside the ask and
@@ -30,9 +31,14 @@ pub type GuestWorkFn = Box<dyn FnOnce() -> Result<Value, crate::effects::executo
 /// (G-ORBITAL-CORE-366).
 pub type GuestWorkLaterFn = Box<dyn FnOnce(crate::kernel::guest_hosting::GuestLegDone) + Send>;
 
+/// [`GuestWorkLaterFn`] told the answer it runs under, so what it posts is admitted beside the turn that waits on it.
+pub type GuestWorkAskedFn = Box<dyn FnOnce(&crate::kernel::Answering, crate::kernel::guest_hosting::GuestLegDone) + Send>;
+
 enum GuestWorkForm {
     Now(GuestWorkFn),
     Later(GuestWorkLaterFn),
+    Asked(GuestWorkAskedFn),
+    Own(crate::kernel::dispatch_run::OwnStart),
 }
 
 #[derive(Clone, Default)]
@@ -47,37 +53,103 @@ impl GuestWorkOnce {
         Self(Arc::new(orbital_core_base::sync::Mutex::new(Some(GuestWorkForm::Later(work)))))
     }
 
+    pub fn asked(work: GuestWorkAskedFn) -> Self {
+        Self(Arc::new(orbital_core_base::sync::Mutex::new(Some(GuestWorkForm::Asked(work)))))
+    }
+
+    /// Work the asking process runs on its own turns; only the dispatch drive starts it.
+    pub(crate) fn own(start: crate::kernel::dispatch_run::OwnStart) -> Self {
+        Self(Arc::new(orbital_core_base::sync::Mutex::new(Some(GuestWorkForm::Own(start)))))
+    }
+
+    /// The start of asker-turn work, taken once; `None` for any other form.
+    pub(crate) fn take_own(&self) -> Option<crate::kernel::dispatch_run::OwnStart> {
+        let mut held = self.0.lock();
+        match held.take() {
+            Some(GuestWorkForm::Own(start)) => Some(start),
+            other => {
+                *held = other;
+                None
+            }
+        }
+    }
+
     /// Whether the work answers through a callback: a parked turn's answerer starts it and does not wait.
     pub fn answers_later(&self) -> bool {
-        matches!(*self.0.lock(), Some(GuestWorkForm::Later(_)))
+        matches!(*self.0.lock(), Some(GuestWorkForm::Later(_) | GuestWorkForm::Asked(_)))
     }
 
     /// Start the work, answering through `done`; a second start (a replayed ask) is refused, never repeated.
     pub fn start(&self, done: crate::kernel::guest_hosting::GuestLegDone) {
+        self.start_asked(&crate::kernel::Answering::outside(), done)
+    }
+
+    /// [`Self::start`] under the answer `asked`.
+    pub(crate) fn start_asked(&self, asked: &crate::kernel::Answering, done: crate::kernel::guest_hosting::GuestLegDone) {
         let taken = self.0.lock().take();
         match taken {
             Some(GuestWorkForm::Now(work)) => done(work()),
             Some(GuestWorkForm::Later(work)) => work(done),
+            Some(GuestWorkForm::Asked(work)) => work(asked, done),
+            Some(GuestWorkForm::Own(_)) => done(Err(Self::asker_only())),
             None => done(Err(Self::ran())),
         }
     }
 
-    /// Run the work and wait for its answer: a host that answers the ask in place.
+    /// Run work that answers when called: a host that answers the ask in place. Work that answers later is refused.
     pub fn run(&self) -> Result<Value, crate::effects::executor::SubstrateFailure> {
         let taken = self.0.lock().take();
         match taken {
             Some(GuestWorkForm::Now(work)) => work(),
-            Some(GuestWorkForm::Later(work)) => {
-                let (sent, answer) = std::sync::mpsc::channel();
-                work(Box::new(move |answered| {
-                    let _ = sent.send(answered);
-                }));
-                answer.recv().unwrap_or_else(|_| {
-                    Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, "the guest work ended without an answer"))
-                })
-            }
+            Some(GuestWorkForm::Later(_) | GuestWorkForm::Asked(_)) => Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, "this guest work answers later; a sync answerer cannot run it")),
+            Some(GuestWorkForm::Own(_)) => Err(Self::asker_only()),
             None => Err(Self::ran()),
         }
+    }
+
+    /// Start each work and serve `kernel`'s schedulers from a host's thread until all have answered, in order.
+    pub(crate) fn start_and_serve<W, T: Send + 'static>(kernel: &crate::kernel::RuntimeKernel, works: &[W], start: impl Fn(&W, Box<dyn FnOnce(T) + Send>), unanswered: impl Fn(Option<&crate::kernel::KernelError>) -> T) -> Vec<T> {
+        if works.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(feature = "std")]
+        let lineage = Arc::new(crate::kernel::mount_barrier::MountLineage::default());
+        let answers: Vec<_> = works
+            .iter()
+            .map(|work| {
+                let answer = Arc::new(orbital_core_base::sync::Mutex::new(None));
+                let landed = Arc::clone(&answer);
+                #[cfg(feature = "std")]
+                let ticket = lineage.ticket();
+                start(work, Box::new(move |answered| {
+                    *landed.lock() = Some(answered);
+                    #[cfg(feature = "std")]
+                    drop(ticket);
+                }));
+                answer
+            })
+            .collect();
+        #[cfg(feature = "std")]
+        let diverged = kernel.await_lineage(&lineage, crate::kernel::mount_barrier::Until::Settled).err();
+        #[cfg(not(feature = "std"))]
+        let diverged: Option<crate::kernel::KernelError> = {
+            let _ = kernel;
+            None
+        };
+        answers
+            .iter()
+            .map(|answer| {
+                answer.lock().take().unwrap_or_else(|| unanswered(diverged.as_ref()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn unanswered() -> crate::effects::executor::SubstrateFailure {
+        crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, "the guest work ended without an answer")
+    }
+
+    fn asker_only() -> crate::effects::executor::SubstrateFailure {
+        crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, "this work runs on the asking process's turns; only the dispatch drive starts it")
     }
 
     fn ran() -> crate::effects::executor::SubstrateFailure {
@@ -94,6 +166,31 @@ impl std::fmt::Debug for GuestWorkOnce {
 impl PartialEq for GuestWorkOnce {
     fn eq(&self, _: &Self) -> bool {
         true
+    }
+}
+
+/// Where an ask that is later work lands its answer.
+pub type LaterDone = Box<dyn FnOnce(IoAnswer) + Send>;
+
+/// Whether an unkeyed `os/` call of `op` may wait on I/O for as long as its peer likes. Whether an fd is a file or a
+/// pipe lives only in the host's table, so the op alone decides.
+fn reads_later(op: OsOp) -> bool {
+    use OsOp::*;
+    match op {
+        Read | Recv | Recvfrom | StdinRead | Send | Wait => true,
+        ReadFile | WriteFile | AppendFile | Open | Close | Write | Seek | Truncate | Fsync | Copy | Rename | Remove
+        | Link | Symlink | Readlink | WatchFiles | Mkdir | Rmdir | ListDir | Glob | Mktemp | Realpath | Cwd | Chdir
+        | Stat | Lstat | Access | Exists | Chmod | Chown | Utimes | Spawn | Kill | Pid | Ppid | CurrentExe
+        | WatchProcess | WatchSignal | Getenv | Setenv | Unsetenv | Environ | WatchEnv | StdoutWrite | StderrWrite
+        | Isatty | TtySize | TcpConnect | TcpListen | TlsUpgrade | UdpBind | Sendto | DnsResolve | Shutdown
+        | WatchPort | Fetch | ClockMonotonic | Uid | Gid | Username | GroupOf | WatchCron | CpuUsage | MemoryInfo
+        | ProcessList | Uptime | LoadAvg | Hostname | Uname | DiskUsage | Mounts | DiskIo | NetworkInterfaces
+        | NetworkStats | NetworkConnected | DefaultGateway | BatteryStatus | AcPower | ThermalZones | Notify | Speak
+        | BrightnessGet | BrightnessSet | VolumeGet | VolumeSet | VolumeMute | Suspend | Hibernate | MmioRead
+        | MmioWrite | IrqWait | IrqAck | KvGet | KvPut | KvDelete | KvScan | KvBatch | MemSubmit | AudioDecode
+        | KernelSubmit | ProcSubmit | SchedSubmit | ClockSubmit | FfiCall | GpuDeviceOpen | GpuDeviceClose
+        | GpuBufferCreate | GpuTextureCreate | GpuSamplerCreate | GpuQueryCreate | GpuShaderCreate
+        | GpuPipelineCreate | GpuBindGroupCreate | GpuSubmit | GpuRelease => false,
     }
 }
 
@@ -377,6 +474,48 @@ impl IoRequest {
 }
 
 impl IoRequest {
+    /// Whether this ask reads or writes stored rows.
+    pub(super) fn is_row_ask(&self) -> bool {
+        match self {
+            IoRequest::ReadRow { .. }
+            | IoRequest::ListRows { .. }
+            | IoRequest::QueryRows { .. }
+            | IoRequest::WriteRows { .. }
+            | IoRequest::CommitRows { .. }
+            | IoRequest::CreateRow { .. }
+            | IoRequest::WriteRow { .. }
+            | IoRequest::DeleteRow { .. } => true,
+            IoRequest::CallService { .. }
+            | IoRequest::CancelCall { .. }
+            | IoRequest::Substrate { .. }
+            | IoRequest::Guest { .. }
+            | IoRequest::GuestWork { .. }
+            | IoRequest::PageFacts { .. }
+            | IoRequest::Prompt { .. }
+            | IoRequest::Embed { .. }
+            | IoRequest::Tab { .. }
+            | IoRequest::Secret { .. }
+            | IoRequest::SecretSet { .. }
+            | IoRequest::SecretRotate { .. }
+            | IoRequest::Random { .. }
+            | IoRequest::Clock
+            | IoRequest::Sealed { .. }
+            | IoRequest::Os { .. }
+            | IoRequest::CredentialStatus { .. }
+            | IoRequest::CredentialForget { .. }
+            | IoRequest::CredentialConnect { .. }
+            | IoRequest::CredentialStoreList
+            | IoRequest::CredentialEnvTails { .. }
+            | IoRequest::CredentialStoreRead { .. }
+            | IoRequest::CredentialStoreWrite { .. }
+            | IoRequest::CredentialStoreRemove { .. }
+            | IoRequest::CredentialStoreRotate
+            | IoRequest::CredentialModeRead
+            | IoRequest::CredentialModeWrite { .. }
+            | IoRequest::Deliver { .. } => false,
+        }
+    }
+
     /// Whether answering this ask never waits on I/O: a keyed ask at a call site completes later (the host books it and
     /// answers deferred), a cancel withdraws one, and a draw or the clock reads no device. An `os` op completes later only
     /// when its port declares it does ([`OsOp::defers_completion`]) or it is a stream; a keyed call of any other op (a
@@ -388,6 +527,42 @@ impl IoRequest {
         match self {
             IoRequest::GuestWork { work, key: None, .. } if work.answers_later() => Some(work),
             _ => None,
+        }
+    }
+
+    /// Whether this ask is work a parked turn starts and waits on no thread for, rather than one its host answers.
+    pub(crate) fn is_later_work(&self) -> bool {
+        match self {
+            IoRequest::Guest { key: None, .. } => true,
+            IoRequest::Os { op, key: None, .. } => reads_later(*op),
+            _ => self.later_guest_work().is_some(),
+        }
+    }
+
+    /// Whether a driver starts this ask itself, as later work, rather than handing it to its answerer.
+    pub(crate) fn is_started_as_later(&self, os: OsReads) -> bool {
+        self.is_later_work() && !(os == OsReads::AnswererReads && matches!(self, IoRequest::Os { .. }))
+    }
+
+    /// Start a later ask under `asked`, answering through `done`: an `os/` read through `os`, the asking scope's own
+    /// starter, anything else as guest work.
+    pub fn start_later_work(&self, asked: &crate::kernel::Answering, done: LaterDone, os: impl FnOnce(&IoRequest, LaterDone)) {
+        match self {
+            IoRequest::Os { .. } => os(self, done),
+            _ => self.start_guest_work(asked, done),
+        }
+    }
+
+    /// Start this ask's later guest work (see [`Self::is_later_work`]).
+    pub(crate) fn start_guest_work(&self, asked: &crate::kernel::Answering, done: LaterDone) {
+        let done: crate::kernel::guest_hosting::GuestLegDone = Box::new(move |answered| done(IoAnswer::Substrate(answered)));
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let IoRequest::Guest { key: None, .. } = self {
+            return crate::native_host::run_guest_later(asked, self, done);
+        }
+        match self.later_guest_work() {
+            Some(work) => work.start_asked(asked, done),
+            None => done(Err(super::hosts::unprovided(self).substrate_failure())),
         }
     }
 
@@ -1016,6 +1191,89 @@ mod call_completion_tests {
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Cancelled).is_none());
     }
 
+    #[test]
+    fn exactly_the_eight_stored_row_asks_are_row_asks() {
+        let text = || "x".to_string();
+        let secret = || Secret::new(text());
+        let grant = crate::credential_admin::CredentialGrant {
+            name: text(),
+            principal: None,
+            token_endpoint: text(),
+            grant: text(),
+            code: secret(),
+            redirect_uri: text(),
+            verifier: None,
+            client_id: text(),
+            client_secret: None,
+            client_auth: crate::credential_admin::ClientAuth::None,
+            scopes: Vec::new(),
+            refresh_credential: None,
+            assertion: None,
+            json_token: None,
+            client_credentials: None,
+        };
+        let instance = || orbital_core_base::envelope::InstanceRef { instance: text(), orbital: text(), trait_name: None };
+        let envelope = Envelope { id: text(), from: instance(), to: instance(), event: text(), payload: Value::from(0.0), causal_id: text(), hop: 0, seq: 0, listen: None };
+        let rows = [
+            IoRequest::ReadRow { entity_type: text(), collection: text(), id: text() },
+            IoRequest::ListRows { entity_type: text(), collection: text(), limit: None },
+            IoRequest::QueryRows { entity_type: text(), collection: text(), query: RowQuery::default(), project: RowProjection::Rows },
+            IoRequest::WriteRows { batch: RowWriteBatch { ops: Vec::new(), on_failure: RowWriteFailureMode::Atomic }, collections: Default::default() },
+            IoRequest::CommitRows { rows: Vec::new(), collections: Default::default() },
+            IoRequest::CreateRow { entity_type: text(), collection: text(), data: Value::from(0.0) },
+            IoRequest::WriteRow { entity_type: text(), collection: text(), id: text(), data: Value::from(0.0) },
+            IoRequest::DeleteRow { entity_type: text(), collection: text(), id: text() },
+        ];
+        let others = [
+            IoRequest::CallService { service: text(), method: text(), args: Value::from(0.0), key: None, caller: None, site: None },
+            IoRequest::CancelCall { key: text() },
+            IoRequest::Substrate { op: text(), args: Vec::new(), key: None, site: None, asker: Asker::default() },
+            IoRequest::Guest {
+                guest: text(),
+                kernel: Box::default(),
+                targets: Vec::new(),
+                event: text(),
+                payload: Value::from(0.0),
+                row: None,
+                grants: Box::default(),
+                leg: None,
+                key: None,
+                site: None,
+                reply: None,
+            },
+            IoRequest::GuestWork { op: "o", work: GuestWorkOnce::default(), key: None, site: None },
+            IoRequest::PageFacts { fields: Vec::new() },
+            IoRequest::Prompt { text: text(), schema: text(), key: None },
+            IoRequest::Embed { texts: Vec::new(), key: None },
+            IoRequest::Tab { ask: TabAsk::List, key: None },
+            IoRequest::Secret { name: text(), principal: None },
+            IoRequest::SecretSet { name: text(), value: secret(), ttl_ms: 0, principal: None },
+            IoRequest::SecretRotate { name: text(), value: secret(), principal: None },
+            IoRequest::Random { bytes: 16 },
+            IoRequest::Clock,
+            IoRequest::Sealed { op: text(), args: Vec::new() },
+            IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: None, site: None, principal: None, orbital: None },
+            IoRequest::CredentialStatus { name: text(), principal: None },
+            IoRequest::CredentialForget { name: text(), principal: None },
+            IoRequest::CredentialConnect { grant: Box::new(grant) },
+            IoRequest::CredentialStoreList,
+            IoRequest::CredentialEnvTails { names: Vec::new() },
+            IoRequest::CredentialStoreRead { name: text() },
+            IoRequest::CredentialStoreWrite { service: text(), name: text(), value: secret() },
+            IoRequest::CredentialStoreRemove { name: text() },
+            IoRequest::CredentialStoreRotate,
+            IoRequest::CredentialModeRead,
+            IoRequest::CredentialModeWrite { mode: text() },
+            IoRequest::Deliver { envelope, key: None, site: site(None, None, None) },
+        ];
+        for request in &rows {
+            assert!(request.is_row_ask(), "{request:?}");
+        }
+        for request in &others {
+            assert!(!request.is_row_ask(), "control: {request:?}");
+        }
+    }
+
     fn keyed_os(op: OsOp) -> IoRequest {
         IoRequest::Os { op, args: Vec::new(), key: Some("k".into()), site: Some(site(Some("DONE"), None, None)), principal: None, orbital: None }
     }
@@ -1039,6 +1297,88 @@ mod call_completion_tests {
         assert!(!unkeyed.answers_without_io());
         let unrouted = IoRequest::Os { op: OsOp::Wait, args: Vec::new(), key: Some("k".into()), site: None, principal: None, orbital: None };
         assert!(!unrouted.answers_without_io());
+    }
+
+    fn unkeyed_os(op: OsOp) -> IoRequest {
+        IoRequest::Os { op, args: Vec::new(), key: None, site: None, principal: None, orbital: None }
+    }
+
+    #[test]
+    fn an_unkeyed_os_read_is_later_work() {
+        for op in [OsOp::Read, OsOp::Recv, OsOp::Recvfrom, OsOp::StdinRead, OsOp::Send, OsOp::Wait] {
+            assert!(unkeyed_os(op).is_later_work(), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn control_a_keyed_read_and_a_write_are_not() {
+        assert!(!keyed_os(OsOp::Read).is_later_work());
+        assert!(!unkeyed_os(OsOp::Write).is_later_work());
+    }
+
+    fn guest_work() -> IoRequest {
+        IoRequest::Guest {
+            guest: "g".into(),
+            kernel: Box::default(),
+            targets: Vec::new(),
+            event: "E".into(),
+            payload: Value::Null,
+            row: None,
+            grants: Box::default(),
+            leg: None,
+            key: None,
+            site: None,
+            reply: None,
+        }
+    }
+
+    fn started_under(work: GuestWorkOnce, asked: &crate::kernel::Answering) {
+        let (sent, landed) = std::sync::mpsc::channel();
+        work.start_asked(asked, Box::new(move |answered| sent.send(answered).expect("the test waits")));
+        let answered = landed.recv_timeout(std::time::Duration::from_secs(5)).expect("answered");
+        assert!(matches!(answered, Ok(Value::Null)), "{answered:?}");
+    }
+
+    #[test]
+    fn asked_guest_work_is_started_with_the_answer_it_runs_under() {
+        let asked = crate::kernel::Answering::outside();
+        let (told, heard) = std::sync::mpsc::channel();
+        let work = GuestWorkOnce::asked(Box::new(move |asked, done| {
+            told.send(asked.ask()).expect("the test waits");
+            done(Ok(Value::Null));
+        }));
+        assert!(work.answers_later());
+        started_under(work, &asked);
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(5)), Ok(asked.ask()));
+    }
+
+    #[test]
+    fn control_later_guest_work_starts_as_before() {
+        let work = GuestWorkOnce::later(Box::new(|done| done(Ok(Value::Null))));
+        assert!(work.answers_later());
+        started_under(work, &crate::kernel::Answering::outside());
+    }
+
+    fn batch(requests: Vec<IoRequest>) -> Vec<super::super::PendingRequest> {
+        requests.into_iter().zip(1..).map(|(request, id)| super::super::PendingRequest { id: RequestId::from_raw(id), request }).collect()
+    }
+
+    fn later_ids(requests: Vec<IoRequest>, os: OsReads) -> Vec<u64> {
+        batch(requests).iter().filter(|p| p.request.is_started_as_later(os)).map(|p| p.id.raw()).collect()
+    }
+
+    #[test]
+    fn os_reads_are_later_work_only_for_a_scope_that_starts_them() {
+        let asks = || vec![guest_work(), IoRequest::Clock, unkeyed_os(OsOp::Read), unkeyed_os(OsOp::Write)];
+        assert_eq!(later_ids(asks(), OsReads::ScopeStarts), [1, 3]);
+        assert_eq!(later_ids(asks(), OsReads::AnswererReads), [1]);
+    }
+
+    #[test]
+    fn a_keyed_ask_is_never_started_as_later_work() {
+        for os in [OsReads::ScopeStarts, OsReads::AnswererReads] {
+            assert_eq!(later_ids(vec![keyed_os(OsOp::Read), keyed_os(OsOp::Wait)], os), Vec::<u64>::new(), "{os:?}");
+        }
     }
 
     #[test]

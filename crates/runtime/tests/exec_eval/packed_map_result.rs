@@ -149,7 +149,7 @@ fn a_packed_list_persists_and_reads_back_equal() {
     }))).unwrap();
     let _sink = crate::support::hosted(&kernel, {
         let host = Arc::clone(&host);
-        Arc::new(move |_: &_, request: &IoRequest| BlockingHost { source: &*host, service: None, substrate: None }.answer(request))
+        Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| BlockingHost { source: &*host, service: None, substrate: None }.answer(request)))
     });
     let outcomes = crate::support::door::run(&kernel.program_turn(), "Saver", None, "SAVE", Value::Null);
     assert!(outcomes.is_ok(), "{outcomes:?}");

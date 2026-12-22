@@ -118,16 +118,8 @@ impl PersistenceHandler for InMemoryPersistence {
 }
 
 impl FetchHandler for InMemoryPersistence {
-    fn fetch(
-        &self,
-        entity_type: &str,
-        id: Option<&str>,
-        filter: Option<&Value>,
-        limit: Option<usize>,
-        offset: Option<usize>,
-        _include: Option<&Vec<String>>,
-        ctx: &BindingContext,
-    ) -> Result<FetchPage, FetchError> {
+    fn fetch(&self, entity_type: &str, query: FetchQuery<'_>, ctx: &BindingContext) -> Result<FetchPage, FetchError> {
+        let FetchQuery { id, filter, limit, offset, include: _ } = query;
         let mut entities: Vec<Value> = {
             let collection = self.table(entity_type);
             match id {

@@ -933,7 +933,7 @@ impl KernelMem for StepMem {
 impl crate::kernel::Turn<'_> {
     /// The memory this turn's pure `mem/*` reads see: its own scratch's staged table over the committed one.
     pub(super) fn kernel_mem(&self) -> Arc<dyn KernelMem> {
-        Arc::new(StepMem::new(Arc::clone(&self.mem), self.scratch()))
+        Arc::new(StepMem::new(Arc::clone(&self.kernel().mem), self.scratch()))
     }
 }
 
@@ -982,7 +982,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     fn mem_seen<R>(&self, f: impl FnOnce(&MemTable) -> R) -> R {
-        StepMem::new(Arc::clone(&self.mem), self.scratch()).seen(f)
+        StepMem::new(Arc::clone(&self.kernel().mem), self.scratch()).seen(f)
     }
 
     /// The storage of the `shared` arena a live Arena handle names, as the running step sees it: the one `Arc` a kernel
@@ -1005,7 +1005,7 @@ impl crate::kernel::Turn<'_> {
             MemCmd::AtomicCas => Atomic::Cas { expected: int(args.get(2), "expected")?, new: int(args.get(3), "new")? },
             _ => return Err(refuse(OsErrorKind::Unsupported, "not an atomic op")),
         };
-        self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
+        self.kernel().mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Atomic, capacity: None })?;
         let shared = self.mem_seen(|table| table.shared_block(block))?;
         let recorded = self
             .step_io()
@@ -1030,7 +1030,7 @@ impl crate::kernel::Turn<'_> {
         let scratch = self.scratch();
         let mut staged = scratch.mem_change.write();
         f(staged.get_or_insert_with(|| {
-            let mut table = self.mem.read().clone();
+            let mut table = self.kernel().mem.read().clone();
             table.staging = Some(Staging { spare: self.take_mem_spare(), ..Staging::default() });
             table
         }))
@@ -1039,15 +1039,15 @@ impl crate::kernel::Turn<'_> {
     /// The ids an uncommitted step of this thread's process minted, which its replay mints again.
     fn take_mem_spare(&self) -> VecDeque<i64> {
         let Some(session) = self.session_key() else { return VecDeque::new() };
-        self.records.take_mem_spare(KeyRef::of(&session))
+        self.kernel().records.take_mem_spare(KeyRef::of(&session))
     }
 
     fn keep_mem_spare(&self, spare: VecDeque<i64>) {
         let Some(session) = self.session_key() else { return };
         if spare.is_empty() {
-            self.records.clear_mem_spare(KeyRef::of(&session));
+            self.kernel().records.clear_mem_spare(KeyRef::of(&session));
         } else {
-            self.records.set_mem_spare(&session, spare);
+            self.kernel().records.set_mem_spare(&session, spare);
         }
     }
 
@@ -1062,7 +1062,7 @@ impl crate::kernel::Turn<'_> {
         }
         self.keep_mem_spare(std::mem::take(&mut staging.spare));
         table.publish(&staging.touched);
-        self.mem.write().apply(table, &staging);
+        self.kernel().mem.write().apply(table, &staging);
     }
 
     /// Answer a `mem/*` op (EXEC-METAL-1): the kernel's own table answers it in every build, never a host. `None` for an
@@ -1086,8 +1086,8 @@ impl crate::kernel::Turn<'_> {
                 };
                 let capacity = non_negative(args.get(1), "the capacity")?;
                 match kind {
-                    ArenaKind::Shared => self.mem_granted(orbital, &OsRequirement::MemShared { capacity: Some(capacity) })?,
-                    _ => self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Create, capacity: Some(capacity) })?,
+                    ArenaKind::Shared => self.kernel().mem_granted(orbital, &OsRequirement::MemShared { capacity: Some(capacity) })?,
+                    _ => self.kernel().mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Create, capacity: Some(capacity) })?,
                 }
                 let dispatch = match kind {
                     ArenaKind::Stack => Some(
@@ -1101,7 +1101,7 @@ impl crate::kernel::Turn<'_> {
             }
             MemCmd::ArenaDrop => {
                 let arena = handle(args.first(), ARENA)?;
-                self.mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Free, capacity: None })?;
+                self.kernel().mem_granted(orbital, &OsRequirement::Mem { kind: MemKind::Free, capacity: None })?;
                 self.with_staged_mem(|table| table.arena_drop(arena))
             }
             MemCmd::Alloc => {

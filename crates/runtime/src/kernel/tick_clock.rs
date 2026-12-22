@@ -65,6 +65,28 @@ impl Calendar {
     }
 }
 
+/// What a row of the kernel's clock table is (`clock/table` `kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockKind {
+    Interval,
+    Cron,
+    /// An armed row of a declared deadline tick.
+    Tick,
+    /// An armed event.
+    Deadline,
+}
+
+impl ClockKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interval => "interval",
+            Self::Cron => "cron",
+            Self::Tick => "tick",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
 enum Schedule {
     EveryPass,
     Interval {
@@ -85,6 +107,51 @@ struct Entry {
     schedule: Schedule,
     last_ms: Option<u64>,
     while_visible: bool,
+    /// Went off screen and has not been observed running since: the grid instants up to that observation are dropped.
+    hidden: bool,
+}
+
+impl Entry {
+    /// Whether a pass may run this tick: its trait is mounted and, if `[visible]`, on screen (EXEC-TICK-4). The due pass
+    /// and the next wake both read it, so no wake is named for a tick the pass would skip.
+    fn runs(&self, mounted: Option<&BTreeSet<String>>, away: bool, off_screen: &BTreeSet<String>) -> bool {
+        mounted.is_none_or(|m| m.contains(self.trait_name.as_str()))
+            && !(self.while_visible && (away || off_screen.contains(self.trait_name.as_str())))
+    }
+
+    fn hide(&mut self) {
+        self.hidden |= self.while_visible;
+    }
+
+    /// Back on screen at `now_ms`: keep the phase and drop every grid instant up to now, so the next one is strictly
+    /// later (EXEC-TICK-4).
+    fn rejoin(&mut self, now_ms: u64) {
+        if !std::mem::take(&mut self.hidden) {
+            return;
+        }
+        let (period, accumulated) = match &mut self.schedule {
+            Schedule::EveryPass => return,
+            Schedule::Interval { interval_ms, accumulated_ms } => (*interval_ms, accumulated_ms),
+            Schedule::Cron { accumulated_ms, .. } => (CRON_CHECK_INTERVAL_MS, accumulated_ms),
+        };
+        if let Some(last) = self.last_ms.as_mut() {
+            *accumulated = (*accumulated + now_ms.saturating_sub(*last)) % period;
+            *last = now_ms;
+        }
+    }
+
+    /// The kind of its schedule and how many milliseconds after `now_ms` the next pass can fire it.
+    fn due_in(&self, now_ms: u64) -> (ClockKind, u64) {
+        let left = |period: u64, accumulated: u64| match self.last_ms {
+            None => 0,
+            Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
+        };
+        match &self.schedule {
+            Schedule::EveryPass => (ClockKind::Interval, 0),
+            Schedule::Interval { interval_ms, accumulated_ms } => (ClockKind::Interval, left(*interval_ms, *accumulated_ms)),
+            Schedule::Cron { accumulated_ms, .. } => (ClockKind::Cron, left(CRON_CHECK_INTERVAL_MS, *accumulated_ms)),
+        }
+    }
 }
 
 /// Every declared tick of a schema plus the phase bookkeeping of its interval.
@@ -93,6 +160,8 @@ pub struct TickClock {
     /// The deadline ticks (EXEC-TICK-9) its host drives too: the kernel's armed rows say when each is due, never this clock.
     deadlines: BTreeSet<(String, String)>,
     paused: bool,
+    /// The client is away (its tab is hidden): `[visible]` ticks are off screen (EXEC-TICK-4).
+    away: bool,
     /// Traits the host reports off screen; a trait it never reported counts as on screen.
     off_screen: BTreeSet<String>,
 }
@@ -137,8 +206,10 @@ impl TickClock {
                         continue;
                     }
                     let cron = match &tick.interval {
-                        Some(StringOrNumber::String(s)) => parse_cron(s).ok(),
-                        Some(StringOrNumber::Number(_)) | None => None,
+                        Some(StringOrNumber::String(s)) if s != "frame" && tick.duration_ms().is_none() => {
+                            Some(parse_cron(s).expect("a tick's text interval is checked at the parse (`check_tick_interval_text`)"))
+                        }
+                        Some(StringOrNumber::String(_) | StringOrNumber::Number(_)) | None => None,
                     };
                     let schedule = match (cron, tick.interval_ms()) {
                         (Some(fields), _) => Schedule::Cron {
@@ -159,6 +230,7 @@ impl TickClock {
                         schedule,
                         last_ms: None,
                         while_visible: tick.while_visible,
+                        hidden: false,
                     });
                 }
             }
@@ -167,6 +239,7 @@ impl TickClock {
             entries,
             deadlines,
             paused: false,
+            away: false,
             off_screen: BTreeSet::new(),
         }
     }
@@ -182,14 +255,26 @@ impl TickClock {
     }
 
     /// The host's report of whether `trait_name`'s rendered output is on screen. A `[visible]`
-    /// tick of an off-screen trait keeps its schedule but its fires are dropped (LOLO §11, the
-    /// web's `useClientTicks` `offScreen`).
+    /// tick of an off-screen trait does not run and keeps its grid; the firings that fall meanwhile are dropped (EXEC-TICK-4).
     pub fn set_on_screen(&mut self, trait_name: &str, on_screen: bool) {
         if on_screen {
             self.off_screen.remove(trait_name);
         } else {
             self.off_screen.insert(trait_name.to_string());
+            self.entries.iter_mut().filter(|entry| entry.trait_name.as_str() == trait_name).for_each(Entry::hide);
         }
+    }
+
+    /// Whether the client is away. A `[visible]` tick does not run while it is, every other tick goes on.
+    pub fn set_away(&mut self, away: bool) {
+        if away {
+            self.entries.iter_mut().for_each(Entry::hide);
+        }
+        self.away = away;
+    }
+
+    pub fn away(&self) -> bool {
+        self.away
     }
 
     /// The orbital that declares the tick `tick_name` of `trait_name` (the first, for a trait two orbitals declare).
@@ -233,51 +318,37 @@ impl TickClock {
     /// How many milliseconds after `now_ms` the next pass can fire a tick: 0 when one fires on every pass or has not yet
     /// been captured by a pass, the rest of its phase for an interval, the rest of its once-a-second check for a cron;
     /// `None` when paused or nothing is declared. A pass earlier than this fires nothing, so a host need not wake sooner.
-    pub fn next_due_in_ms(&self, now_ms: u64) -> Option<u64> {
+    pub fn next_due_in_ms(&mut self, now_ms: u64) -> Option<u64> {
         self.next_due_among(now_ms, None)
     }
 
-    /// [`Self::next_due_in_ms`] over the ticks of the traits in `mounted` only, as [`Self::due_among`] passes them: a tick
-    /// that cannot fire never asks for a pass.
-    pub fn next_due_among(&self, now_ms: u64, mounted: Option<&BTreeSet<String>>) -> Option<u64> {
+    /// [`Self::next_due_in_ms`] over the ticks [`Self::due_among`] would run with the same `mounted`: a tick that cannot
+    /// fire never asks for a pass.
+    pub fn next_due_among(&mut self, now_ms: u64, mounted: Option<&BTreeSet<String>>) -> Option<u64> {
         if self.paused {
             return None;
         }
+        let (away, off_screen) = (self.away, &self.off_screen);
         self.entries
-            .iter()
-            .filter(|entry| mounted.is_none_or(|m| m.contains(entry.trait_name.as_str())))
+            .iter_mut()
+            .filter(|entry| entry.runs(mounted, away, off_screen))
             .map(|entry| {
-                let left = |period: u64, accumulated: u64| match entry.last_ms {
-                    None => 0,
-                    Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
-                };
-                match &entry.schedule {
-                    Schedule::EveryPass => 0,
-                    Schedule::Interval { interval_ms, accumulated_ms } => left(*interval_ms, *accumulated_ms),
-                    Schedule::Cron { accumulated_ms, .. } => left(CRON_CHECK_INTERVAL_MS, *accumulated_ms),
-                }
+                entry.rejoin(now_ms);
+                entry.due_in(now_ms).1
             })
             .min()
     }
 
     /// Every declared interval and cron tick with how many milliseconds after `now_ms` its next pass can fire it, as
-    /// [`Self::next_due_among`] reads each: `(trait, tick, kind, in_ms)`, `kind` `"interval"` or `"cron"`. Empty while paused.
-    pub fn rows(&self, now_ms: u64) -> Vec<(String, String, &'static str, u64)> {
+    /// [`Self::next_due_among`] reads each: `(trait, tick, kind, in_ms)`, `kind` `Interval` or `Cron`. Empty while paused.
+    pub fn rows(&self, now_ms: u64) -> Vec<(String, String, ClockKind, u64)> {
         if self.paused {
             return Vec::new();
         }
         self.entries
             .iter()
             .map(|entry| {
-                let left = |period: u64, accumulated: u64| match entry.last_ms {
-                    None => 0,
-                    Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
-                };
-                let (kind, in_ms) = match &entry.schedule {
-                    Schedule::EveryPass => ("interval", 0),
-                    Schedule::Interval { interval_ms, accumulated_ms } => ("interval", left(*interval_ms, *accumulated_ms)),
-                    Schedule::Cron { accumulated_ms, .. } => ("cron", left(CRON_CHECK_INTERVAL_MS, *accumulated_ms)),
-                };
+                let (kind, in_ms) = entry.due_in(now_ms);
                 (entry.trait_name.to_string(), entry.tick_name.to_string(), kind, in_ms)
             })
             .collect()
@@ -293,9 +364,9 @@ impl TickClock {
         self.due_among(now_ms, calendar, None)
     }
 
-    /// [`Self::due`] over the ticks of `mounted` traits only (`None`: every trait). An unmounted
-    /// trait's ticks neither fire nor accumulate; its timestamp is cleared, so a remount only
-    /// captures it on the next pass.
+    /// [`Self::due`] over the ticks of `mounted` traits only (`None`: every trait). An unmounted trait's ticks neither fire
+    /// nor accumulate; its timestamp is cleared, so a remount only captures it on the next pass. A `[visible]` tick off
+    /// screen does not fire and keeps its grid.
     pub fn due_among(
         &mut self,
         now_ms: u64,
@@ -307,10 +378,13 @@ impl TickClock {
         }
         let mut due = Vec::new();
         for entry in &mut self.entries {
-            if mounted.is_some_and(|m| !m.contains(entry.trait_name.as_str())) {
-                entry.last_ms = None;
+            if !entry.runs(mounted, self.away, &self.off_screen) {
+                if mounted.is_some_and(|m| !m.contains(entry.trait_name.as_str())) {
+                    entry.last_ms = None;
+                }
                 continue;
             }
+            entry.rejoin(now_ms);
             let fire = match &mut entry.schedule {
                 Schedule::EveryPass => true,
                 Schedule::Interval {
@@ -355,7 +429,7 @@ impl TickClock {
                     }
                 },
             };
-            if fire && !(entry.while_visible && self.off_screen.contains(entry.trait_name.as_str())) {
+            if fire {
                 due.push((Shared::clone(&entry.trait_name), Shared::clone(&entry.tick_name)));
             }
         }
@@ -402,6 +476,14 @@ mod tests {
             weekday: 1,
             minute_key,
         }
+    }
+
+    #[test]
+    fn the_listed_rows_and_the_next_wake_read_one_phase() {
+        let mut c = clock(json!([{ "name": "slow", "interval": 100, "effects": [["log", "tick"]] }, { "name": "fast", "interval": 30, "effects": [["log", "tick"]] }]));
+        c.due(1000, || cal(1, 0));
+        assert_eq!(c.rows(1010).iter().map(|row| row.3).collect::<Vec<_>>(), [90, 20]);
+        assert_eq!(c.next_due_in_ms(1010), Some(20));
     }
 
     #[test]
@@ -458,7 +540,7 @@ mod tests {
         let mut c = clock(json!([{ "name": "beat", "interval": 100, "effects": [["log", "tick"]] }]));
         c.pause();
         assert_eq!(c.next_due_in_ms(0), None);
-        let frame = clock(json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]));
+        let mut frame = clock(json!([{ "name": "f", "interval": "frame", "effects": [["log", "tick"]] }]));
         assert_eq!(frame.next_due_in_ms(5), Some(0));
         assert_eq!(clock(json!([])).next_due_in_ms(5), None);
     }
@@ -644,6 +726,23 @@ mod tests {
         let mut c = clock(json!([]));
         assert!(c.is_empty());
         assert!(c.due(0, || cal(1, 0)).is_empty());
+    }
+
+    #[test]
+    fn a_tick_with_an_invalid_cron_is_refused_at_load() {
+        let refused = from_json_value::<orbital_core_base::schema::types::TickDefinition>(
+            &json!({ "name": "beat", "interval": "61 * * * *", "effects": [["log", "tick"]] }),
+        )
+        .expect_err("minute 61 is no cron")
+        .to_string();
+        assert!(refused.contains("\"61 * * * *\""), "{refused}");
+    }
+
+    #[test]
+    fn control_a_valid_cron_loads_as_a_cron_schedule() {
+        let mut c = clock(json!([{ "name": "beat", "interval": "0 9 * * *", "effects": [["log", "tick"]] }]));
+        c.due(0, || cal(7, 0));
+        assert_eq!(names(c.due(10, || cal(7, 0))), ["beat"]);
     }
 
     #[test]

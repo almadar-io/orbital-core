@@ -114,7 +114,7 @@ pub fn ensure_sidecar(
     };
     let outcome = fetcher
         .fetch(&sidecar.url, &mut sink)
-        .map_err(&fetch_failed)
+        .map_err(fetch_failed)
         .and_then(|()| {
             sink.flush()
                 .map_err(|e| fetch_failed(format!("cannot write cache: {e}")))

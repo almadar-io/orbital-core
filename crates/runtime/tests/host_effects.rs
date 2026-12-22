@@ -1688,9 +1688,9 @@ mod os_completion {
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         let grants = Arc::new(grants);
-        let answer: Arc<CompletionAnswerer> = {
+        let answer: Arc<dyn CompletionAnswerer> = {
             let (handles, grants) = (handles.clone(), grants.clone());
-            Arc::new(move |_: &_, request: &IoRequest| match request {
+            crate::support::answers(move |_: &_, request: &IoRequest| match request {
                 IoRequest::Os { .. } => {
                     answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
                 }
@@ -1736,7 +1736,7 @@ mod os_completion {
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(OsHandles::default());
         let grants = Arc::new(OsGrants { env: vec!["HOME".to_string()], ..OsGrants::default() });
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |_: &_, request: &IoRequest| match request {
+        let answer: Arc<dyn CompletionAnswerer> = crate::support::answers(move |_: &_, request: &IoRequest| match request {
             IoRequest::Os { .. } => {
                 answer_os(Some(&OsHost { grants: &grants, handles: &handles, secrets: None }), request)
             }
@@ -2609,7 +2609,7 @@ mod kv_asks {
         assert_eq!(json_text(&torn), r#"{"found":false}"#, "a line that never finished is no commit");
         let batch = v(json!([{ "kind": "put", "key": "big2", "value": big }, { "kind": "put", "key": "c", "value": 3 }]));
         ask(&after_crash, &grants, "kv/batch", vec![rows(), batch]).unwrap();
-        assert!(!at.join("rows.log").exists(), "a write as large as the store folds the log into the file");
+        assert_eq!(std::fs::metadata(at.join("rows.log")).unwrap().len(), 0, "a write as large as the store folds the log into the file and empties it");
         let folded = std::fs::read_to_string(at.join("rows.json")).unwrap();
         assert!(folded.contains(r#""a":1"#) && folded.contains(r#""c":3"#) && !folded.contains("torn"));
     }
@@ -2891,7 +2891,7 @@ mod os_grants_per_orbital {
             kernel.os_grant_table(),
             Arc::new(OsHandles::default()),
         );
-        let answer: Arc<CompletionAnswerer> = Arc::new(move |ask: &_, request: &IoRequest| host.answer(ask, request));
+        let answer: Arc<dyn CompletionAnswerer> = Arc::new(host);
         let on_done: Arc<CompletionDone> =
             Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
         let sink = KernelCompletionSink::new(kernel.clone(), answer, on_done);
@@ -3637,10 +3637,9 @@ mod kernel_effects {
         use orbital_core_runtime::resumable::{substrate_completion_event, CallSite};
         use orbital_core_runtime::secret_source::SecretSource;
         use std::sync::{mpsc, Arc, Mutex};
-        use std::thread::ThreadId;
         use std::time::Duration;
 
-        type Settle = (CallSite, String, Result<Value, Value>, ThreadId);
+        type Settle = (CallSite, String, Result<Value, Value>);
 
         struct Settled(Mutex<mpsc::Sender<Settle>>);
 
@@ -3648,7 +3647,7 @@ mod kernel_effects {
             fn complete(&self, _: &CallSite, _: &str, _: Result<Value, OsError>) {}
 
             fn settle(&self, site: &CallSite, key: &str, outcome: Result<Value, Value>) {
-                self.0.lock().unwrap().send((site.clone(), key.to_string(), outcome, std::thread::current().id())).unwrap();
+                self.0.lock().unwrap().send((site.clone(), key.to_string(), outcome)).unwrap();
             }
         }
 
@@ -3758,9 +3757,9 @@ mod kernel_effects {
             format!("{} {}", bad.get("kind").and_then(Value::as_str).unwrap_or_default(), bad.get("error").and_then(Value::as_str).unwrap_or_default())
         }
 
-        /// EXEC-CONC-0a primitive 3: a keyed guest dispatch runs on the guest's own lane and answers as a completion.
+        /// EXEC-CONC-0a primitive 3, EXEC-CONC-7: a keyed guest dispatch runs on its opener's scheduler and answers as a completion.
         #[test]
-        fn a_keyed_dispatch_runs_the_guest_on_its_own_thread_and_its_atomic_add_on_a_shared_block_is_seen_by_the_parent() {
+        fn a_keyed_dispatch_answers_as_a_completion_and_its_atomic_add_on_a_shared_block_is_seen_by_the_parent() {
             let mut session = opened(parent_grants(), atomic_grants());
             let (host, settled) = native();
             let (response, seen) = drive(&session.server, spawn_at(&session, "SPAWN", "G.Work.BUMP", arena_data(&session)), |request| match request {
@@ -3774,8 +3773,8 @@ mod kernel_effects {
                 matches!(pending.as_slice(), [ask] if ask.operator == "program/dispatch" && ask.key == "k1"),
                 "the running guest is a pending ask of its key: {pending:?}"
             );
-            let (site, key, outcome, thread) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles later");
-            assert_ne!(thread, std::thread::current().id(), "the guest ran on a thread of its own");
+            assert!(!response.emitted_events.iter().any(|e| e.event == "DONE"), "the asking dispatch does not carry the answer: {:?}", response.emitted_events);
+            let (site, key, outcome) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles later");
             let (event, payload) = substrate_completion_event(&site, &key, outcome).expect("the call site routes the outcome");
             assert_eq!(event, "DONE");
             assert_eq!(payload.get("key"), Some(&Value::string("k1")));
@@ -3789,28 +3788,28 @@ mod kernel_effects {
         }
 
         #[test]
-        fn an_unkeyed_dispatch_into_a_granted_guest_runs_in_place_through_the_host() {
+        fn an_unkeyed_dispatch_into_a_granted_guest_answers_the_asking_dispatch_without_the_host() {
             let mut session = opened(parent_grants(), atomic_grants());
             let (host, settled) = native();
             let (response, seen) = drive(&session.server, spawn_at(&session, "SPAWN_UNKEYED", "G.Work.BUMP", arena_data(&session)), |request| match request {
                 IoRequest::Guest { .. } => host.answer(&orbital_core_runtime::kernel::Answering::outside(), request),
                 other => panic!("the fixture asks for {other:?}"),
             });
-            assert!(matches!(seen.as_slice(), [IoRequest::Guest { key: None, .. }]), "{seen:?}");
+            assert!(seen.is_empty(), "later work is the kernel's to start, never the host's: {seen:?}");
             let done = emitted_payload(&response, "DONE");
-            assert!(done.get("value").and_then(|value| value.get("outcomes")).is_some(), "answered in place: {done:?}");
+            assert!(done.get("value").and_then(|value| value.get("outcomes")).is_some(), "the asking dispatch carries the answer: {done:?}");
             assert!(settled.try_recv().is_err(), "control: nothing settles later");
             assert_eq!(value_of(&session.ok("LOAD")), 5, "the add happened before the dispatch answered");
         }
 
-        /// The events the guest emitted at `address`, run to completion on its own thread.
+        /// The events the guest emitted at `address` in a keyed dispatch run to completion.
         fn guest_emitted(session: &Session, address: &str) -> Vec<Value> {
             let (host, settled) = native();
             drive(&session.server, spawn_at(session, "SPAWN", address, arena_data(session)), |request| match request {
                 IoRequest::Guest { .. } => host.answer(&orbital_core_runtime::kernel::Answering::outside(), request),
                 other => panic!("the fixture asks for {other:?}"),
             });
-            let (_, _, outcome, _) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles");
+            let (_, _, outcome) = settled.recv_timeout(Duration::from_secs(10)).expect("the guest settles");
             let payload = outcome.expect("the guest dispatch ran");
             match payload.get("emitted") {
                 Some(Value::Array(emitted)) => emitted.view().to_vec(),

@@ -163,7 +163,7 @@ fn program_of(line_states: serde_json::Value, line_transitions: serde_json::Valu
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     rows: Arc<Turnstile>,
     rows_asked: Arc<AtomicUsize>,
     inits: Arc<Turnstile>,
@@ -203,10 +203,10 @@ fn served_with(schema: OrbitalSchema) -> Served {
     let (rows, rows_asked, probes) = (Arc::new(Turnstile::default()), Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
     let (inits, inits_asked) = (Arc::new(Turnstile::default()), Arc::new(AtomicUsize::new(0)));
     inits.let_through(usize::MAX);
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let (rows, rows_asked, probes) = (Arc::clone(&rows), Arc::clone(&rows_asked), Arc::clone(&probes));
         let (inits, inits_asked) = (Arc::clone(&inits), Arc::clone(&inits_asked));
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, method, .. } => {
                 if method == "row" {
                     let n = rows_asked.fetch_add(1, Ordering::SeqCst) + 1;
@@ -262,7 +262,7 @@ fn in_place_result(served: &Served, session: &str, event: &'static str, body: se
     std::thread::spawn(move || {
         let turn = kernel.host_turn(Some(&session));
         let scope = sink.begin_dispatch();
-        let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+        let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
         let result = turn.start_dispatch("View", None, event, payload(body), None, None).and_then(|progress| drive_blocking(&kernel, progress, &ask));
         drop(scope);
         result.map_err(|e| e.to_string())
@@ -306,7 +306,7 @@ fn alone(schema: OrbitalSchema, session: &str, event: &str, body: serde_json::Va
     );
     let sink = crate::support::hosted(
         &kernel,
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::CallService { key: None, .. } => IoAnswer::Service(Ok(Value::Null)),
             other => native.answer(ask, other),
         }),

@@ -99,7 +99,7 @@ fn each_outcome_reports_its_owner_and_whether_it_crossed() {
         .iter()
         .zip(owners.iter())
         .filter(|((_, r), _)| r.executed)
-        .map(|((t, r), (class, crossing))| (t.clone(), r.event.clone().unwrap_or_default(), *class, *crossing))
+        .map(|((t, r), step)| (t.clone(), r.event.clone().unwrap_or_default(), step.owner.as_str(), step.crossing))
         .collect();
     let of = |t: &str, e: &str| seen.iter().find(|(tt, ee, _, _)| tt == t && ee == e).map(|(_, _, c, x)| (*c, *x)).unwrap_or_else(|| panic!("no {t}.{e} in {seen:?}"));
     assert_eq!(of("View", "GO"), ("session", false), "the first step is the dispatch's own owner");
@@ -163,7 +163,7 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
         "deadlinesFired", "deadlineInstantsFailed", "keyedParks", "sharedReads", "deliveriesSeen", "storeAskFrames", "retiredStoreAsks", "storeSeeds",
         "carriedRows", "composedCallsite", "composedCallsiteBytes", "repaintSeen", "removedRows", "captureChildren", "guests",
         "replyWaiters", "renderSlots", "renderHostPaints", "renderRowsWritten", "memEntries", "gpuEntries", "lazyPending",
-        "rows", "mountHeld", "mountAwaiting", "programInbox", "askerInbox", "settledRows", "renderScopes", "clientRun",
+        "rows", "mountHeld", "mountAwaiting", "programInbox", "askerInbox", "settledRows", "renderScopes",
         "stepCosts", "dispatchPeaks", "storeCallsOldestMs",
     ] {
         table_entries(&tables, table);
@@ -180,7 +180,8 @@ fn a_painted_page_shows_in_the_render_and_frame_tables() {
 #[test]
 fn a_dispatch_on_a_thread_that_never_entered_a_session_leaves_no_thread_table() {
     let kernel = crate::support::TestKernel::server().register(painting_program());
-    kernel.program_turn().dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    let outcomes = kernel.program_turn().dispatch("Page", None, "INIT", from_json_value(&json!({})).unwrap()).unwrap();
+    assert!(outcomes.iter().any(|(t, r)| t == "Page" && r.executed), "control: the dispatch ran its step");
     let tables = value_to_json(&kernel.tables_fact());
     for gone in ["sessionThreads", "askerThreads", "seamThreads", "runIdentities"] {
         assert!(tables.as_array().unwrap().iter().all(|t| t["table"] != gone), "{gone} is still a table: {tables}");

@@ -389,10 +389,10 @@ fn host_requests_with(
     let asked = Arc::new(Mutex::new(Vec::new()));
     let _sink = crate::support::hosted(&host_kernel, {
         let asked = Arc::clone(&asked);
-        Arc::new(move |_: &_, request: &IoRequest| {
+        Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| {
             asked.lock().unwrap().push(request.clone());
             BlockingHost { source: &*host_store, service: None, substrate: None }.answer(request)
-        })
+        }))
     });
     let outcomes = crate::support::door::run(&host_kernel.program_turn(), "Tickets", None, "LIST", Value::Null).unwrap();
     let log = asked.lock().unwrap().clone();
@@ -541,10 +541,10 @@ fn unordered_queries(declares_created_at: bool) -> Vec<(Option<orbital_core_runt
     let asked = Arc::new(Mutex::new(Vec::new()));
     let _sink = crate::support::hosted(&k, {
         let asked = Arc::clone(&asked);
-        Arc::new(move |_: &_, request: &IoRequest| {
+        Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| {
             asked.lock().unwrap().push(request.clone());
             BlockingHost { source: &*store, service: None, substrate: None }.answer(request)
-        })
+        }))
     });
     crate::support::door::run(&k.program_turn(), "Tickets", None, "LIST", Value::Null).unwrap();
     let log = asked.lock().unwrap().clone();

@@ -138,7 +138,7 @@ fn program() -> OrbitalSchema {
 struct Served {
     kernel: Arc<RuntimeKernel>,
     sink: Arc<KernelCompletionSink>,
-    answer: Arc<CompletionAnswerer>,
+    answer: Arc<dyn CompletionAnswerer>,
     asked: Arc<Mutex<Vec<(String, CallSite)>>>,
     _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
 }
@@ -157,9 +157,9 @@ fn served() -> Served {
         handles.clone(),
     ));
     let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
-    let answer: Arc<CompletionAnswerer> = {
+    let answer: Arc<dyn CompletionAnswerer> = {
         let asked = Arc::clone(&asked);
-        Arc::new(move |ask: &_, request: &IoRequest| match request {
+        crate::support::answers(move |ask: &_, request: &IoRequest| match request {
             IoRequest::Os { key: Some(key), site: Some(site), .. } => {
                 asked.lock().unwrap().push((key.clone(), site.clone()));
                 IoAnswer::ServiceDeferred
@@ -252,7 +252,7 @@ fn dispatch_desk(served: &Served, session: Option<&str>, event: &str) -> Result<
     }
     let scope = served.sink.begin_dispatch();
     let answer = Arc::clone(&served.answer);
-    let ask = |request: &IoRequest| scope.answer(&|inner| answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
+    let ask = |request: &IoRequest| scope.answer(&|inner| answer.answer(&orbital_core_runtime::kernel::Answering::outside(), inner), request);
     turn
         .start_dispatch("Desk", None, event, Value::Null, None, None)
         .and_then(|progress| drive_blocking(&served.kernel, progress, &ask))

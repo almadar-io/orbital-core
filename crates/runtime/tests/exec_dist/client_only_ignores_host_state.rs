@@ -164,7 +164,7 @@ fn confirm_kernel_as(delete: &str) -> Arc<RuntimeKernel> {
 
 fn persistor_hop() -> orbital_core_runtime::effects::response::TransitionHop {
     orbital_core_runtime::effects::response::TransitionHop {
-        owner: "session".into(),
+        owner: orbital_core_runtime::kernel::owners::OwnerClass::Session,
         crossing: false,
         trait_name: "Persistor".to_string(),
         from: "idle".to_string(),
@@ -225,7 +225,7 @@ fn the_hosts_echo_of_the_emitter_leg_does_not_revert_the_emitter() {
     let k = confirm_kernel();
     let d = confirmed(&k);
     let host_ran_delete = orbital_core_runtime::effects::response::TransitionHop {
-        owner: "session".into(),
+        owner: orbital_core_runtime::kernel::owners::OwnerClass::Session,
         crossing: false,
         trait_name: "Delete".to_string(),
         from: "confirming".to_string(),
@@ -252,7 +252,7 @@ fn control_a_host_state_for_a_delivered_trait_the_host_ran_is_folded() {
     let k = confirm_kernel();
     let d = confirmed(&k);
     let host_ran_delete = orbital_core_runtime::effects::response::TransitionHop {
-        owner: "session".into(),
+        owner: orbital_core_runtime::kernel::owners::OwnerClass::Session,
         crossing: false,
         trait_name: "Delete".to_string(),
         from: "idle".to_string(),
@@ -680,7 +680,7 @@ fn front_client() -> Arc<RuntimeKernel> {
 
 fn front_hop(from: &str, to: &str, event: &str) -> orbital_core_runtime::effects::response::TransitionHop {
     orbital_core_runtime::effects::response::TransitionHop {
-        owner: "session".into(),
+        owner: orbital_core_runtime::kernel::owners::OwnerClass::Session,
         crossing: false,
         trait_name: "Front".to_string(), from: from.to_string(), to: to.to_string(), event: Some(event.to_string()),
         fired_arm: None, guard_result: None, effects: Vec::new(), observed: None,
@@ -801,7 +801,7 @@ fn control_a_host_state_for_an_awaited_trait_the_host_ran_from_the_clients_state
     let payload: Value = from_json_value(&json!({ "id": "c1" })).unwrap();
     k.program_turn().dispatch_with_server_leg("crm", "Delete", None, "REQUEST", payload, None).unwrap();
     let host_ran_delete = orbital_core_runtime::effects::response::TransitionHop {
-        owner: "session".into(),
+        owner: orbital_core_runtime::kernel::owners::OwnerClass::Session,
         crossing: false,
         trait_name: "Delete".to_string(),
         from: "confirming".to_string(),

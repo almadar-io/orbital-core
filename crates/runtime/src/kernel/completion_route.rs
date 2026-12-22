@@ -6,7 +6,8 @@ use crate::resumable::{
     completion_event, program_call_key, CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoReply,
     IoRequest, Progress,
 };
-use super::viewer_dispatch::{HostWait, PostTo, ViewerDispatch};
+use super::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
+use super::viewer_dispatch::{PostTo, ViewerDispatch};
 use orbital_core_base::failure::FailureKind;
 use orbital_core_base::os::OsError;
 
@@ -95,7 +96,10 @@ impl crate::kernel::Turn<'_> {
         failed: bool,
         answer: &dyn Fn(&IoRequest) -> IoAnswer,
     ) -> DeliveredCompletion {
-        if let Some(refused) = self.refused_route(site, key, &event) {
+        if let Err(refused) = refuse_in_turn() {
+            return DeliveredCompletion { event, payload, failed, result: Err(refused.into()) };
+        }
+        if let Some(refused) = self.kernel().refused_route(site, key, &event) {
             return DeliveredCompletion { event, payload, failed, result: Err(refused) };
         }
         let mut route = self.begin_route(site, event, payload, failed);
@@ -129,21 +133,22 @@ impl crate::kernel::Turn<'_> {
     /// wait on itself, refused.
     pub(crate) fn post_answered(&self, dispatch: ViewerDispatch, answer: &dyn Fn(&IoRequest) -> IoAnswer) -> Result<DispatchOutcomes, DispatchError> {
         let kernel = self.kernel();
+        refuse_in_turn()?;
         kernel.answer_calls_by_host();
         let Some(token) = kernel.host_token() else {
             return Err(KernelError::Internal("a dispatch was posted to a kernel with no host runner to park its host asks under".to_string()).into());
         };
         let reply = self.post_dispatch(dispatch.asked_by_host(token), PostTo::Viewer);
-        loop {
-            match kernel.wait_posted(token, &reply, &[]) {
-                HostWait::Replied => return reply.wait(),
-                HostWait::Idle => return Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
-                HostWait::Asking(asked) => {
-                    let _off = crate::kernel::scheduler::TurnBudget::off();
-                    let replies = kernel.posted_requests(asked).iter().map(|pending| IoReply { id: pending.id, answer: answer(&pending.request) }).collect();
-                    kernel.answer_posted(asked, replies);
-                }
-            }
+        let mut on_ask = |asked| {
+            let _off = crate::kernel::scheduler::host_answer_scope();
+            let replies = kernel.posted_requests(asked).iter().map(|pending| IoReply { id: pending.id, answer: answer(&pending.request) }).collect();
+            kernel.answer_posted(asked, replies);
+            OnAsk::Answered
+        };
+        match drive(kernel, token, &reply, &mut on_ask)? {
+            Driven::Replied => reply.wait(),
+            Driven::Idle => Err(KernelError::SelfWait("the dispatch can never be answered: nothing is runnable on the calling-thread scheduler and it did not ask the host, so its caller would wait on itself (EXEC-CONC-2)".to_string()).into()),
+            Driven::Handed(_) => Err(KernelError::Internal("a poster that answers in place was handed an ask".to_string()).into()),
         }
     }
 
@@ -154,11 +159,16 @@ impl crate::kernel::Turn<'_> {
         let before = undoable.then(|| {
             let mut snapshot = self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str()));
             if snapshot.state.is_empty() {
-                snapshot.state = self.get_initial_state(&site.trait_name).unwrap_or_default();
+                snapshot.state = self.kernel().get_initial_state(&site.trait_name).unwrap_or_default();
             }
             snapshot
         });
-        RouteRun { event, payload, failed, phase: RoutePhase::First { before, left: None, superseded: false } }
+        RouteRun { event, payload, failed, phase: RoutePhase::First {
+            before,
+            #[cfg(not(target_arch = "wasm32"))]
+            left: None,
+            superseded: false,
+        } }
     }
 
     /// Start the run of `route`'s event on its site's row.
@@ -170,23 +180,26 @@ impl crate::kernel::Turn<'_> {
     // EXEC-DIST-9 (G-ORBITAL-CORE-236): the completion of a viewer's own step on that trait stays that viewer's step, on the
     // instance the step wrote, so only a completion in the program session is the program's.
     fn route_program_step(&self, site: &CallSite) -> bool {
-        self.program_step() || (self.thread_session().is_none() && !self.effect_executor.environment().is_client() && self.program_wide(&site.trait_name))
+        self.program_step() || (self.thread_session().is_none() && !self.kernel().effect_executor.environment().is_client() && self.kernel().program_wide(&site.trait_name))
     }
 
     fn start_route_as(&self, site: &CallSite, event: &str, payload: Value, program_step: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        if let Some(refusal) = crate::kernel::awaiting_sidecar_refusal(&payload) {
+            return Err(DispatchError::Kernel(KernelError::PayloadInvalid(refusal.to_string())));
+        }
         self.start_dispatch_as(&site.trait_name, Some(site.entity_id.as_str()), event, payload, None, None, program_step)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// The route's run parked or yielded: the site instance as the run left it is kept, when it may be undone.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn route_parked(&self, site: &CallSite, route: &mut RouteRun) {
         if let RoutePhase::First { before: Some(_), left, .. } = &mut route.phase {
             *left = Some(self.snapshot_trait(&site.trait_name, Some(site.entity_id.as_str())));
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// The route's run goes on: a site instance another step moved since its park is no longer the run's to undo.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn route_resumed(&self, site: &CallSite, route: &mut RouteRun) {
         let RoutePhase::First { left, superseded, .. } = &mut route.phase else { return };
         let Some(left) = left.take() else { return };
@@ -285,7 +298,12 @@ impl crate::kernel::Turn<'_> {
 enum RoutePhase {
     /// The success route's run, which a failure route may undo: the site instance before it, the instance as the run left
     /// it at its latest park or yield, and whether another step moved the instance while the run was parked.
-    First { before: Option<TraitSnapshot>, #[cfg_attr(target_arch = "wasm32", allow(dead_code))] left: Option<TraitSnapshot>, superseded: bool },
+    First {
+        before: Option<TraitSnapshot>,
+        #[cfg(not(target_arch = "wasm32"))]
+        left: Option<TraitSnapshot>,
+        superseded: bool,
+    },
     Failure,
 }
 
@@ -376,5 +394,72 @@ mod tests {
         assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
         assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
         assert_eq!(delivered.payload.get_path("kind").as_deref().and_then(Value::as_str), Some("invalid"));
+    }
+
+    fn completed_with_sidecar(sidecar: serde_json::Value) -> DeliveredCompletion {
+        let payload = from_json_value(&serde_json::json!({ "n": 1, "_awaitingInit": sidecar })).unwrap();
+        asker_kernel().program_turn().dispatch_route(&site(Some("FAILED")), "k1", "DONE".to_string(), payload, false, &row_asks)
+    }
+
+    #[test]
+    fn a_completion_whose_awaiting_sidecar_is_malformed_takes_the_failure_route() {
+        let delivered = completed_with_sidecar(serde_json::json!("Asker"));
+        assert_eq!((delivered.event.as_str(), delivered.failed), ("FAILED", true));
+        assert_eq!(delivered.payload.get_path("kind").as_deref().and_then(Value::as_str), Some("invalid"));
+        assert_eq!(delivered.payload.get_path("error").as_deref().and_then(Value::as_str), Some("DONE was refused: `_awaitingInit` is a list of trait names"));
+    }
+
+    #[test]
+    fn control_a_completion_whose_awaiting_sidecar_lists_trait_names_runs_its_route() {
+        let delivered = completed_with_sidecar(serde_json::json!(["Asker"]));
+        assert_eq!((delivered.event.as_str(), delivered.failed), ("DONE", false));
+        assert!(delivered.result.is_ok(), "{:?}", delivered.result.as_ref().err());
+    }
+
+    /// What a route's run came to, then the site's state and the turns left asking the host once everything posted ran.
+    type Routed = (Result<(), String>, String, usize);
+
+    /// A route with a declared failure route, driven from the test's thread or from inside a turn.
+    fn routed(from_a_turn: bool) -> Routed {
+        let (told, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = asker_kernel();
+            kernel.serve_here();
+            kernel.answer_calls_by_host();
+            let run = |turn: &crate::kernel::Turn<'_>| {
+                let payload = from_json_value(&serde_json::json!({ "n": 1 })).unwrap();
+                turn.dispatch_route(&site(Some("FAILED")), "k1", "DONE".to_string(), payload, false, &row_asks).result.map(drop).map_err(|e| e.to_string())
+            };
+            let result = if from_a_turn {
+                let (inner, ran) = std::sync::mpsc::channel();
+                let start: crate::kernel::viewer_dispatch::DispatchStart = Box::new(move |turn| {
+                    inner.send(run(turn)).unwrap();
+                    Err(DispatchError::Down(crate::kernel::call::Down::NoReply))
+                });
+                let _outer = kernel.program_turn().post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait();
+                ran.recv().unwrap()
+            } else {
+                run(&kernel.program_turn())
+            };
+            kernel.settle_host_work();
+            let state = kernel.program_turn().snapshot_trait("Asker", Some(crate::process_result::RUNTIME_SINGLETON)).state;
+            let asking = kernel.host_runner().expect("a host-answered kernel has a runner").asking_tokens().len();
+            told.send((result, state, asking)).unwrap();
+        });
+        heard.recv_timeout(std::time::Duration::from_secs(5)).expect("the drive hung or its thread died")
+    }
+
+    #[test]
+    fn a_dispatch_route_driven_inside_a_turn_is_refused_and_posts_nothing() {
+        let (result, state, asking) = routed(true);
+        let error = result.expect_err("a drive entered inside a turn");
+        assert!(error.contains("a host drive was entered from inside a turn"), "{error}");
+        assert!(matches!(state.as_str(), "" | "idle"), "the site instance moved to {state}");
+        assert_eq!(asking, 0, "a route was posted");
+    }
+
+    #[test]
+    fn control_a_dispatch_route_driven_by_a_host_thread_steps_its_site() {
+        assert_eq!(routed(false), (Ok(()), "done".to_string(), 0));
     }
 }

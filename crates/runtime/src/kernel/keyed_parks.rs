@@ -13,7 +13,7 @@ pub(crate) struct KeyedParks {
 
 impl KeyedParks {
     /// Count a completion dropped because nothing could take it (its owner ended, its mail was refused).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn completion_dropped(&self) {
         self.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

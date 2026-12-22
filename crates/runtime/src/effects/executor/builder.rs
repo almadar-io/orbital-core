@@ -24,17 +24,41 @@ impl EffectExecutor {
 
     /// This executor as the step `step` names it sees the host: every handler that asks the host asks it for that step.
     pub(super) fn in_step(&self, step: &dyn StepLedgerRef) -> Self {
+        fn stepped<T: ?Sized>(slot: &Option<Arc<T>>, ask: impl FnOnce(&T) -> Option<Arc<T>>) -> Option<Arc<T>> {
+            slot.as_ref().map(|handler| ask(handler).unwrap_or_else(|| Arc::clone(handler)))
+        }
+        let Self {
+            environment,
+            persistence,
+            fetch_handler,
+            service_handler,
+            call_canceller,
+            substrate_handler,
+            delegate,
+            entity_policies,
+            operator_sites,
+            trait_modes,
+            host_streams,
+            asks_viewer,
+            host_contracts,
+        } = self;
         Self {
-            persistence: self.persistence.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
-            fetch_handler: self.fetch_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
-            service_handler: self.service_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
-            call_canceller: self.call_canceller.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
-            substrate_handler: self.substrate_handler.as_ref().map(|handler| handler.in_step(step).unwrap_or_else(|| Arc::clone(handler))),
-            ..self.clone()
+            environment: *environment,
+            persistence: stepped(persistence, |handler| handler.in_step(step)),
+            fetch_handler: stepped(fetch_handler, |handler| handler.in_step(step)),
+            service_handler: stepped(service_handler, |handler| handler.in_step(step)),
+            call_canceller: stepped(call_canceller, |handler| handler.in_step(step)),
+            substrate_handler: stepped(substrate_handler, |handler| handler.in_step(step)),
+            delegate: delegate.clone(),
+            entity_policies: entity_policies.clone(),
+            operator_sites: operator_sites.clone(),
+            trait_modes: trait_modes.clone(),
+            host_streams: Arc::clone(host_streams),
+            asks_viewer: Arc::clone(asks_viewer),
+            host_contracts: host_contracts.clone(),
         }
     }
 
-    /// Set where a trait name's dispatch mode is read, which places a trace subscription (EXEC-DIST-14).
     /// List this kernel's client host asks for the opener's viewer instead of running them as substrate asks (a guest).
     pub fn set_asks_viewer(&self, asks: bool) {
         self.asks_viewer.store(asks, std::sync::atomic::Ordering::SeqCst);
@@ -53,6 +77,7 @@ impl EffectExecutor {
         self
     }
 
+    /// Set where a trait name's dispatch mode is read, which places a trace subscription (EXEC-DIST-14).
     pub fn with_trait_modes(mut self, modes: Arc<TraitModes>) -> Self {
         self.trait_modes = Some(modes);
         self
@@ -96,12 +121,12 @@ impl EffectExecutor {
         self
     }
 
-    /// Set the service handler
     pub fn with_substrate_handler(mut self, handler: Arc<dyn SubstrateHandler>) -> Self {
         self.substrate_handler = Some(handler);
         self
     }
 
+    /// Set the service handler
     pub fn with_service_handler(mut self, handler: Arc<dyn ServiceHandler>) -> Self {
         self.service_handler = Some(handler);
         self

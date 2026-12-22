@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::resumable::{CompletionKind, CompletionOutcome, CompletionPayload};
+use orbital_core_base::ir::expr::{OirBinding, OirBindingRootRef};
 
 /// The consecutive top-level plain `persist` effects of `effects` from `start`: a write run. Effects nested in
 /// `let`/`do`/`if`/`when` are not top-level, and a `persist batch` is its own request, so neither joins a run.
@@ -46,13 +47,19 @@ fn fetch_entity(fetch: &SExpression) -> Option<&str> {
     fetch.as_array()?.get(1)?.as_str()
 }
 
-/// Whether `expr` reads a binding whose root `set` names, in a bare binding or inside a template string.
+/// Whether `expr` reads a binding whose root `set` names, in a bare binding or inside a template string. The tokens are
+/// the ones the evaluator interpolates.
 fn reads_root(expr: &SExpression, set: &dyn Fn(&str) -> bool) -> bool {
     match expr {
         SExpression::String(text) => text.match_indices('@').any(|(at, _)| {
-            let rest = &text[at + 1..];
-            let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len());
-            end > 0 && set(&rest[..end])
+            BindingContext::binding_token_end(text, at)
+                .and_then(|end| OirBinding::root_of(&text[at..end]))
+                .is_some_and(|root| match root {
+                    OirBindingRootRef::Entity => set("entity"),
+                    // A root may carry an index (`@Task[0]`).
+                    OirBindingRootRef::Local(name) => set(name.split_once('[').map_or(name, |(name, _)| name)),
+                    _ => false,
+                })
         }),
         SExpression::Array(items) => items.iter().any(|item| reads_root(item, set)),
         SExpression::Object(fields) => fields.values().any(|value| reads_root(value, set)),
@@ -186,8 +193,17 @@ pub(super) fn substrate_completion_emit(
 fn substrate_failure_payload(result: &EffectResult) -> Value {
     let mut payload = error_payload(result, result.return_value.clone());
     if let (Value::Object(fields), Some(Value::Array(issues))) = (&mut payload, &result.return_value) {
-        if let Some(kind) = crate::agent_ports::guest_failure_kind(issues.as_boxed().unwrap_or_default()) {
-            fields.insert("kind".into(), kind);
+        match issues.as_boxed_or_empty() {
+            Some(issues) => {
+                if let Some(kind) = crate::agent_ports::guest_failure_kind(issues) {
+                    fields.insert("kind".into(), kind);
+                }
+            }
+            None => tracing::error!(
+                target: orbital_core_base::logging::ns::RUNTIME_KERNEL,
+                error = ?result.error,
+                "a substrate failure's issues are not records, so no failure kind is read from them",
+            ),
         }
     }
     payload
@@ -417,6 +433,34 @@ mod absent_not_null_tests {
             let fields = payload.as_object().expect("an object payload");
             assert_eq!(fields.get("error"), Some(&Value::string(String::new())));
             assert!(fields.get("code").is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod fetch_group_tests {
+    use super::*;
+    use orbital_core_base::json_value::from_json_value;
+
+    fn second_fetch_group(filter: &str) -> Option<usize> {
+        let effects: Vec<SExpression> =
+            from_json_value(&serde_json::json!([["fetch", "Task"], ["fetch", "Note", { "title": filter }]])).unwrap();
+        fetch_group(&effects, 1)
+    }
+
+    #[test]
+    fn a_read_ends_where_the_evaluators_binding_token_ends() {
+        assert_eq!(second_fetch_group("Total @entityé"), Some(1));
+        assert_eq!(second_fetch_group("Total @Taské"), Some(1));
+    }
+
+    #[test]
+    fn control_reads_of_earlier_roots_split_and_others_join() {
+        for read in ["@entity.id", "@Task.id", "@Task[0].id", "for @Task today"] {
+            assert_eq!(second_fetch_group(read), Some(1), "{read}");
+        }
+        for other in ["@payload.id", "@Note.id", "@", "Task"] {
+            assert_eq!(second_fetch_group(other), Some(0), "{other}");
         }
     }
 }

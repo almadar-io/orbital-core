@@ -481,7 +481,7 @@ fn a_cancelled_keyed_pipe_read_keeps_the_bytes_it_consumed_for_the_next_read() {
     let rest = fx.ok(OsOp::Read, vec![n(fd), n(16)]);
     assert_eq!(data_of(&rest), b"lo", "and nothing was lost after them");
     fx.ok(OsOp::Close, vec![n(fd)]);
-    assert!(fx.handles.fs.kept.lock().is_empty(), "closing clears what was kept");
+    assert!(!fx.handles.fs.kept.holds(fd), "closing clears what was kept");
     child.wait().expect("wait");
 }
 
@@ -495,7 +495,7 @@ fn control_an_uncancelled_keyed_pipe_read_keeps_nothing() {
     read_later(&[n(fd), n(16)], "r1", &pipe_read_site(), &host).expect("read starts");
     let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("delivered");
     assert_eq!(data_of(&outcome.expect("bytes")), b"hello");
-    assert!(fx.handles.fs.kept.lock().is_empty());
+    assert!(!fx.handles.fs.kept.holds(fd));
     child.wait().expect("wait");
 }
 
@@ -1252,7 +1252,9 @@ use orbital_core_base::secret::Secret;
         Paused { entered, release, terminal }
     }
 
-    fn native(fx: &Fx, handles: Arc<OsHandles>) -> (NativeHost, mpsc::Receiver<(String, Result<Value, OsError>)>) {
+    type Outcome = (String, Result<Value, OsError>);
+
+fn native(fx: &Fx, handles: Arc<OsHandles>) -> (NativeHost, mpsc::Receiver<Outcome>) {
         let (tx, rx) = mpsc::channel();
         handles.completions.set_sink(Arc::new(Sink(tx)));
         (native_context(fx, handles), rx)
@@ -1507,4 +1509,43 @@ fn a_read_started_after_a_cancelled_pipe_read_waits_for_it_and_sees_the_bytes_in
     let outcome = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the new read delivers");
     assert_eq!(data_of(&outcome.expect("bytes")), b"abc", "the new read sees the bytes the cancelled one consumed, in order");
     child.wait().expect("wait");
+}
+
+#[test]
+fn an_unkeyed_file_read_answers_the_same_bytes_through_its_done() {
+    let fx = Fx::new();
+    fs::write(fx.p("f"), b"hello").expect("write");
+    let (in_place, later) = (fx.open("f", "r"), fx.open("f", "r"));
+    let want = fx.ok(OsOp::Read, vec![n(in_place), n(16)]);
+    let read = |fd: i64| {
+        let request = crate::resumable::IoRequest::Os { op: OsOp::Read, args: vec![n(fd), n(16)], key: None, site: None, principal: None, orbital: None };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host = OsHost { grants: &fx.grants, handles: &fx.handles, secrets: None };
+        crate::os_host::answer_os_later(Some(&host), &request, Box::new(move |answer| {
+            let _ = tx.send(answer);
+        }));
+        match rx.recv_timeout(std::time::Duration::from_secs(5)).expect("done is called") {
+            crate::resumable::IoAnswer::Os(answer) => answer.map(orbital_core_base::secret::Secret::into_inner),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(read(later).expect("read"), want);
+    fx.ok(OsOp::Close, vec![n(later)]);
+    assert_eq!(read(later).expect_err("control: a closed fd is refused through done").kind, OsErrorKind::Closed);
+}
+
+#[test]
+fn a_keyed_file_read_takes_its_bytes_at_ask_time() {
+    let fx = Fx::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    fx.handles.completions.set_sink(Arc::new(PipeSink(tx)));
+    fs::write(fx.p("f"), b"old").expect("write");
+    let fd = fx.open("f", "r");
+    let held = fx.handles.fs.reads.ticket(fd);
+    let host = OsHost { grants: &fx.grants, handles: &fx.handles, secrets: None };
+    read_later(&[n(fd), n(16)], "r1", &pipe_read_site(), &host).expect("read starts");
+    fs::write(fx.p("f"), b"new").expect("write after the ask");
+    drop(held);
+    let answered = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("delivered").expect("read");
+    assert_eq!(data_of(&answered), b"old");
 }

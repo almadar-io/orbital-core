@@ -112,10 +112,6 @@ pub enum Opened {
     Run(Box<RequestRun>),
 }
 
-impl RuntimeKernel {
-
-}
-
 impl crate::kernel::Turn<'_> {
     /// Admit `request` into its session (EXEC-DIST-19), refused as every host names it.
     pub fn admit_or_refuse(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, RequestFailure> {
@@ -143,26 +139,29 @@ impl crate::kernel::Turn<'_> {
     /// orbital is known leaves no session and no mount behind.
     pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
         let route = || {
-            self.ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
-            self.get_orbital(orbital).ok_or_else(|| RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")))
+            self.kernel().ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
+            self.kernel().get_orbital(orbital).ok_or_else(|| RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")))
         };
         let routed = if caller.input { None } else { Some(route()?) };
-        if let Some(refused) = self.refusal(orbital, request, caller.channel()) {
+        if let Some(refused) = self.kernel().refusal(orbital, request, caller.channel()) {
             let locale = refused.rejections.as_ref().and_then(|r| r.first()).is_some_and(|r| r.code == TransitionRejectionCode::LocaleNotDeclared);
             return match locale {
                 true => Err(RequestFailure::of("LOCALE_NOT_DECLARED", 400, refused.error.unwrap_or_default())),
                 false => Ok(Opened::Answered(refused)),
             };
         }
-        if let Some(released) = self.release_request(orbital, request) {
+        if let Some(released) = self.kernel().release_request(orbital, request) {
             return Ok(Opened::Answered(released));
         }
         let detail = match routed {
             Some(detail) => detail,
             None => route()?,
         };
+        if let Some(refusal) = request.payload.as_ref().and_then(super::awaiting_sidecar_refusal) {
+            return Ok(Opened::Answered(EventResponse::error(refusal)));
+        }
         let admitted = self.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), caller.wire)?;
-        self.record_request_mount(orbital, request);
+        self.kernel().record_request_mount(orbital, request);
         let (restored, session) = match &admitted {
             RequestSession::Client { restored, active } => (restored.clone(), Some(active.session().to_string())),
             _ => (Default::default(), None),
@@ -182,8 +181,8 @@ impl crate::kernel::Turn<'_> {
         let payload = self.request_payload(request, request.payload.clone().unwrap_or(Value::Null));
         let entity_id = self.seed_carried_request(request).unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
         let rejected = |targets: &[(&str, &str)]| {
-            let refusal = self.payload_rejection(targets.iter().copied(), &payload)?;
-            self.refusals.note(super::refusals::RefusalKind::EntryPayload);
+            let refusal = self.kernel().payload_rejection(targets.iter().copied(), &payload)?;
+            self.kernel().refusals.note(super::refusals::RefusalKind::EntryPayload);
             Some(EventResponse::error(refusal))
         };
         let plan = if caller.input {
@@ -202,7 +201,7 @@ impl crate::kernel::Turn<'_> {
         } else if request.mount_batch().is_some() {
             RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), restored_rows: ValueMap::new(), owed: std::collections::HashSet::new() }
         } else if let Some(trait_name) = request.target_trait.clone() {
-            if !self.program().trait_definitions.contains_key(&trait_name) {
+            if !self.kernel().program().trait_definitions.contains_key(&trait_name) {
                 let refusal = orbital_core_base::failure::Refusal::TRAIT_NOT_FOUND;
                 return Err(RequestFailure::of(refusal.code, refusal.status, format!("Trait not found: {trait_name}")));
             }
@@ -241,7 +240,7 @@ impl crate::kernel::Turn<'_> {
                 let mut response = EventResponse::from_process_results(outcomes, seed_trait, seed_event);
                 let mut writes = self.frame_writes(outcomes, entity, true);
                 writes.extend(restored_rows.iter().filter_map(|(trait_name, row)| {
-                    Some((self.trait_frame_key(trait_name), FrameWrite::Fields(row.as_object()?.clone())))
+                    Some((self.kernel().trait_frame_key(trait_name), FrameWrite::Fields(row.as_object()?.clone())))
                 }));
                 self.seal_frames(&mut response, writes);
                 (response, Some(seed_trait).filter(|trait_name| !trait_name.is_empty()))
@@ -256,7 +255,7 @@ impl crate::kernel::Turn<'_> {
             self.echo_held_states(&mut response, seed_trait, entity);
         }
         self.kernel().stamp_hops(&mut response, outcomes);
-        self.stamp_emitted_sources(&mut response);
+        self.kernel().stamp_emitted_sources(&mut response);
         response
     }
 
@@ -264,7 +263,7 @@ impl crate::kernel::Turn<'_> {
     /// of the orbital `seed_trait` belongs to, at its current state or its initial one while nothing has touched it; the
     /// states the dispatch produced stay as they are.
     pub fn echo_held_states(&self, response: &mut EventResponse, seed_trait: &str, entity_id: Option<&str>) {
-        let Some(detail) = self.orbital_of_trait(seed_trait).and_then(|orbital| self.get_orbital(&orbital)) else {
+        let Some(detail) = self.kernel().orbital_of_trait(seed_trait).and_then(|orbital| self.kernel().get_orbital(&orbital)) else {
             return;
         };
         for (name, state) in self.held_states(&detail.traits, entity_id) {

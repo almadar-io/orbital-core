@@ -14,7 +14,7 @@ pub(super) struct KernelI18n {
 }
 
 /// A `prob/*` seed source asking the kernel's host for four journaled random bytes.
-pub(super) fn entropy_from(io: Arc<IoPort>) -> EntropySource {
+pub(super) fn entropy_from(io: IoPort) -> EntropySource {
     EntropySource::new(move || {
         let raw = io.random(4)?;
         let bytes: [u8; 4] = raw.as_slice().try_into().map_err(|_| {
@@ -29,7 +29,7 @@ pub(super) fn entropy_from(io: Arc<IoPort>) -> EntropySource {
 
 /// The sealed-output boundary of a dispatch: an operator that draws entropy runs on entropy the kernel draws fresh and
 /// never journals, and the port journals only its output.
-pub(super) fn sealed_from(io: Arc<IoPort>) -> SealedOutputs {
+pub(super) fn sealed_from(io: IoPort) -> SealedOutputs {
     SealedOutputs::new(move |op, args, compute| io.sealed(op, args, compute))
 }
 
@@ -47,10 +47,6 @@ pub(super) fn table_key(session: Option<&str>) -> Option<SessionKey> {
     }
 }
 
-impl RuntimeKernel {
-
-}
-
 impl crate::kernel::Turn<'_> {
     /// This thread's session as the tables key it.
     pub(super) fn session_key(&self) -> Option<SessionKey> {
@@ -59,16 +55,16 @@ impl crate::kernel::Turn<'_> {
 
     /// The payload `trait_name` was last composed with in this thread's session.
     pub(super) fn composed_of(&self, trait_name: &str) -> Option<Value> {
-        self.records.composed(&self.session_key()?, trait_name)
+        self.kernel().records.composed(&self.session_key()?, trait_name)
     }
 
     pub(super) fn has_composed(&self, trait_name: &str) -> bool {
-        self.session_key().is_some_and(|key| self.records.has_composed(&key, trait_name))
+        self.session_key().is_some_and(|key| self.kernel().records.has_composed(&key, trait_name))
     }
 
     pub(super) fn set_composed(&self, trait_name: &str, payload: Option<Value>) {
         if let Some(key) = self.session_key() {
-            self.records.set_composed(&key, trait_name, payload);
+            self.kernel().records.set_composed(&key, trait_name, payload);
         }
     }
 }

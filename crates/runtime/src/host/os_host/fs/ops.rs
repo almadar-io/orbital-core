@@ -1,8 +1,7 @@
 use super::super::args::{arg_bool, arg_bytes, arg_i64, arg_opt, arg_str, bytes_value};
 use super::super::completion::Completions;
 use crate::resumable::CallSite;
-use super::super::{OsHost, FIRST_HANDLE_ID};
-use super::super::read_gate::ReadTicket;
+use super::super::{AnswerTarget, Keyed, OsHost, FIRST_HANDLE_ID};
 use super::{FdEntry, FsTable, PipeEnd};
 use orbital_core_base::os::{OsError, OsErrorKind, OsOp};
 use orbital_core_base::os_grants::{AnchoredPath, FsMode, GrantAnchor, OsAnchors, OsGrants};
@@ -45,7 +44,7 @@ fn answer_context(cx: &Cx<'_>, args: &[Value]) -> Option<Result<Value, OsError>>
         if fd < FIRST_HANDLE_ID || !cx.fs.fds.contains(fd) {
             return None;
         }
-        cx.fs.kept.lock().remove(&fd);
+        cx.fs.kept.remove(fd);
         if let Some(entry) = cx.fs.fds.remove(fd) {
             entry.cancel_reads();
         }
@@ -267,12 +266,23 @@ fn invalid_os_code(code: Option<i32>) -> bool {
     matches!(code, Some(6 | 206 | 1921))
 }
 
-/// The blocking half of `os/read`: the pipe read (a file's bytes are already in `buf`), the bytes read.
-fn read_bytes(op: OsOp, count: u64, pipe: Option<PipeEnd>, mut buf: Vec<u8>) -> Result<Vec<u8>, OsError> {
-    match pipe {
-        Some(PipeEnd::Stdout(pipe)) => pipe_read(&pipe, count, &mut buf),
-        Some(PipeEnd::Stderr(pipe)) => pipe_read(&pipe, count, &mut buf),
-        _ => Ok(()),
+/// What `os/read` reads: a duplicate of an open file, which outlives a close of its fd, a file's bytes already taken,
+/// or a child's pipe.
+enum ReadSource {
+    File(fs::File),
+    Taken(Vec<u8>),
+    Pipe(PipeEnd),
+}
+
+/// The blocking half of `os/read`: the bytes read.
+fn read_bytes(op: OsOp, count: u64, source: ReadSource) -> Result<Vec<u8>, OsError> {
+    let mut buf = Vec::new();
+    match source {
+        ReadSource::File(file) => file.take(count).read_to_end(&mut buf).map(|_| ()),
+        ReadSource::Taken(taken) => return Ok(taken),
+        ReadSource::Pipe(PipeEnd::Stdout(pipe)) => pipe_read(&pipe, count, &mut buf),
+        ReadSource::Pipe(PipeEnd::Stderr(pipe)) => pipe_read(&pipe, count, &mut buf),
+        ReadSource::Pipe(PipeEnd::Stdin(_)) => Ok(()),
     }
     .map_err(|e| match e.kind() {
         io::ErrorKind::ConnectionAborted => OsError::new(OsErrorKind::Closed, format!("{}: fd closed during read", op.name())),
@@ -286,43 +296,51 @@ fn read_reply(count: u64, buf: &[u8]) -> Value {
 }
 
 /// `os/read`'s answer: the bytes a cancelled read left with the descriptor come first; a pipe is read only when none are kept.
-fn finish_read(fs: &FsTable, fd: i64, op: OsOp, count: u64, pipe: Option<PipeEnd>, buf: Vec<u8>) -> (Result<Value, OsError>, Vec<u8>) {
-    if pipe.is_some() {
-        if let Some(bytes) = fs.take_kept(fd, count) {
+fn finish_read(fs: &FsTable, fd: i64, op: OsOp, count: u64, source: ReadSource) -> (Result<Value, OsError>, Vec<u8>) {
+    if matches!(source, ReadSource::Pipe(_)) {
+        if let Some(bytes) = fs.kept.take(fd, usize::try_from(count).unwrap_or(usize::MAX)) {
             return (Ok(read_reply(count, &bytes)), bytes);
         }
     }
-    match read_bytes(op, count, pipe, buf) {
+    match read_bytes(op, count, source) {
         Ok(bytes) => (Ok(read_reply(count, &bytes)), bytes),
         Err(e) => (Err(e), Vec::new()),
     }
 }
 
-pub(super) fn read_later(
-    args: &[Value],
-    key: &str,
-    site: &CallSite,
-    host: &OsHost<'_>,
-) -> Result<(), OsError> {
+pub(super) fn read_later(args: &[Value], key: &str, site: &CallSite, host: &OsHost<'_>) -> Result<(), OsError> {
+    read_to(args, Keyed { key, site }, host)
+}
+
+pub(super) fn read_to<R: AnswerTarget>(args: &[Value], target: R, host: &OsHost<'_>) -> R::Started {
     let cx = Cx::new(OsOp::Read, host);
-    let fd = cx.fd_arg(args, 0)?;
-    let (count, pipe, buf) = cx.read_source(args)?;
+    let asked = || -> Result<_, OsError> {
+        let fd = cx.fd_arg(args, 0)?;
+        let (count, source) = cx.read_source(args)?;
+        // A keyed read parks no turn: a later write, seek or truncate of its dispatch must not reach its bytes.
+        let source = match source {
+            file @ ReadSource::File(_) if R::KEYED => ReadSource::Taken(read_bytes(OsOp::Read, count, file)?),
+            source => source,
+        };
+        Ok((fd, count, source))
+    };
+    let (fd, count, source) = match asked() {
+        Ok(asked) => asked,
+        Err(error) => return target.refused(error),
+    };
     let (fs, kept_fs) = (host.handles.fs.clone(), host.handles.fs.clone());
     let turn = fs.reads.ticket(fd);
     let start = turn.start();
-    Completions::spawn_later_keeping(
+    target.run(
+        OsOp::Read,
         &host.handles.completions,
-        key,
-        site,
         move |job| start.submit(job),
-        move |_| {
-            let (outcome, bytes) = finish_read(&fs, fd, OsOp::Read, count, pipe, buf);
-            (outcome, bytes, turn)
+        move || {
+            let (outcome, bytes) = finish_read(&fs, fd, OsOp::Read, count, source);
+            (outcome, (bytes, turn))
         },
-        |completions, key, site, (outcome, _, _): (Result<Value, OsError>, Vec<u8>, ReadTicket)| completions.deliver(key, site, outcome),
-        move |(_, bytes, _turn)| kept_fs.keep(fd, bytes),
+        move |(bytes, _turn)| kept_fs.keep(fd, bytes),
     )
-    .map_err(|e| super::super::net::later_error(OsOp::Read, e, key))
 }
 
 struct OpenedFile {

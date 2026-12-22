@@ -202,11 +202,7 @@ fn harness(schema: OrbitalSchema, gate: Arc<Gate>) -> (Arc<RuntimeKernel>, Arc<K
         Arc::new(
             KernelCompletionSink::new(
                 kernel.clone(),
-                Arc::new(
-                    move |ask: &_, request: &orbital_core_runtime::resumable::IoRequest| {
-                        native.answer(ask, request)
-                    },
-                ),
+                native,
                 Arc::new(
                     |_: &orbital_core_runtime::resumable::CallSite,
                      _: &str,
@@ -457,7 +453,7 @@ fn driver_answered_in_place(mounted: bool) -> DispatchOutcomes {
     let rows = Arc::new(InMemoryEntityCache::new());
     let sink = crate::support::hosted(&kernel, {
         let rows = Arc::clone(&rows);
-        Arc::new(move |_: &_, request: &orbital_core_runtime::resumable::IoRequest| match request {
+        crate::support::answers(move |_: &_, request: &orbital_core_runtime::resumable::IoRequest| match request {
             orbital_core_runtime::resumable::IoRequest::Substrate { .. } => {
                 orbital_core_runtime::resumable::IoAnswer::Substrate(Ok(from_json_value(&json!({ "ok": true })).unwrap()))
             }

@@ -1355,7 +1355,7 @@ fn run_against_a_pausing_host(init: bool) -> Result<Vec<(String, Json)>, String>
     k.register_schema(serde_json::from_value(host_keyed_program(init)).unwrap()).unwrap();
     let host_rows = InMemoryEntityCache::new();
     let row = k.program_turn().addressed_dispatch_row("PerKey", "SEND", &val(json!({ "key": "u1|call-1" })));
-    let _sink = crate::support::hosted(&k, Arc::new(move |_: &_, request: &IoRequest| BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request)));
+    let _sink = crate::support::hosted(&k, Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| BlockingHost { source: &host_rows, service: None, substrate: None }.answer(request))));
     let outcomes = run(&k.program_turn(), "PerKey", Some(row.as_str()), "SEND", val(json!({ "key": "u1|call-1" })))
         .map_err(|e| format!("{e:?}"))?;
     Ok(emits(&outcomes))

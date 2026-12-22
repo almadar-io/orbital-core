@@ -10,10 +10,6 @@ use crate::resumable::{
     ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
 };
 
-impl RuntimeKernel {
-
-}
-
 impl crate::kernel::Turn<'_> {
     /// [`Self::resolve_rows`] with the reads it makes asked for the step `io` views: the store's handler asks through `io`.
     fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
@@ -21,19 +17,19 @@ impl crate::kernel::Turn<'_> {
         let mut ctx = BindingContext::new();
         self.meter(&mut ctx);
         ctx.set_user(viewer);
-        match io.step_handle().and_then(|step| self.rows.stepped(step)) {
+        match io.step_handle().and_then(|step| self.kernel().rows.stepped(step)) {
             Some(rows) => rows.resolve_rows(reference, &ctx),
-            None => self.rows.resolve_rows(reference, &ctx),
+            None => self.kernel().rows.resolve_rows(reference, &ctx),
         }
     }
 
     /// A service read's rows: listed through the step `io` (the ask names the entity's store) and narrowed by the one `@read` fold.
     fn read_service_rows_in(&self, read: &ServiceRead, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
-        let listed = match io.step_handle().and_then(|step| self.rows.stepped(step)) {
+        let listed = match io.step_handle().and_then(|step| self.kernel().rows.stepped(step)) {
             Some(rows) => crate::effects::executor::PersistenceHandler::list(&*rows, &read.entity),
-            None => crate::effects::executor::PersistenceHandler::list(&*self.rows, &read.entity),
+            None => crate::effects::executor::PersistenceHandler::list(&*self.kernel().rows, &read.entity),
         }?;
-        let scoped = self.read_rows_as(&read.entity, &listed, &read.viewer, Some(&self.steps()), self.islands().as_ref())?;
+        let scoped = self.kernel().read_rows_as(&read.entity, &listed, read.viewer.as_ref(), Some(&self.steps()), self.islands().as_ref())?;
         let rows: Vec<Value> = orbital_core_base::json_value::from_json_value(&scoped).map_err(|e| format!("parse scoped rows: {e}"))?;
         Ok(RowPage { total: rows.len(), rows })
     }
@@ -72,7 +68,7 @@ impl crate::kernel::Turn<'_> {
             next_id: 0,
             store: None,
             seeds: None,
-            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned().unwrap_or(serde_json::Value::Null) })),
+            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned() })),
         })
     }
 
@@ -82,7 +78,7 @@ impl crate::kernel::Turn<'_> {
         mut continuation: ResolveContinuation,
         replies: Vec<IoReply>,
     ) -> Result<ResolveProgress, DispatchError> {
-        let check = |request: &IoRequest, answer: IoAnswer| self.checked_answer(request, answer);
+        let check = |request: &IoRequest, answer: IoAnswer| self.kernel().checked_answer(request, answer);
         match continuation.store.as_mut() {
             Some(leg) => {
                 if let Some(driver) = leg.driver.as_mut() {
@@ -100,7 +96,7 @@ impl crate::kernel::Turn<'_> {
     fn drive_resolve(&self, mut c: ResolveContinuation) -> Result<ResolveProgress, DispatchError> {
         let _in_session = c.session.as_deref().map(|session| self.enter_session(session));
         loop {
-            let seeds = c.seeds.get_or_insert_with(|| self.pending_store_seeds());
+            let seeds = c.seeds.get_or_insert_with(|| self.kernel().pending_store_seeds());
             if c.store.is_none() {
                 if let Some((origin, ask)) = seeds.pop_front() {
                     c.store = self.seed_leg_for(origin, ask);
@@ -126,12 +122,26 @@ impl crate::kernel::Turn<'_> {
             let driven = match self.contain_dispatch(|| self.drive_resumable(driver)) {
                 Ok(driven) => driven,
                 Err(error) => {
-                    self.store_calls.land(call.key(), &DispatchOutcomes::default());
+                    self.kernel().store_calls.land(call.key(), &DispatchOutcomes::default());
                     self.end_store_call(call.key());
                     return Err(error);
                 }
             };
             match driven {
+                // No ask to hand out: a host thread waits for the driver's reply, else the caller would resume with nothing for ever.
+                Progress::Await { continuation, requests } if requests.is_empty() && !super::scheduler::here::in_turn() => {
+                    let mut waits = RuntimeKernel::child_waits(&continuation);
+                    if let Some(call) = continuation.parked_on_call() {
+                        waits.push(super::owners::ChildWait::Store(call.clone()));
+                    }
+                    if let Some(slot) = continuation.parked_on_owner_call() {
+                        waits.push(super::owners::ChildWait::Owner(Arc::clone(slot)));
+                    }
+                    c.store = Some(Box::new(StoreLeg { ask, driver: Some(continuation), seed, call, round }));
+                    if !waits.is_empty() {
+                        self.wait_as_host(&waits)?;
+                    }
+                }
                 Progress::Await {
                     continuation,
                     requests,
@@ -151,10 +161,10 @@ impl crate::kernel::Turn<'_> {
                 }
                 Progress::Done(outcomes) => {
                     let reply = if super::store_park::carries_reply(call.key(), &outcomes) {
-                        self.store_calls.land(call.key(), &outcomes);
+                        self.kernel().store_calls.land(call.key(), &outcomes);
                         Ok(outcomes)
                     } else {
-                        self.store_calls.park(&call);
+                        self.kernel().store_calls.park(&call);
                         c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, round }));
                         continue;
                     };
@@ -163,7 +173,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let journal = std::mem::take(&mut c.journal);
-        let (result, end) = self.io.run_step(journal, |io| match &c.service_read {
+        let (result, end) = self.kernel().io.run_step(journal, |io| match &c.service_read {
             Some(read) => self.read_service_rows_in(read, io),
             None => self.resolve_rows_in(&c.reference, io),
         });
@@ -179,8 +189,8 @@ impl crate::kernel::Turn<'_> {
             c.journal = end.journal;
             c.store = match self.store_driver_run(&ask) {
                 Ok(driver) => {
-                    let call = self.store_calls.own(&ask);
-                    Some(Box::new(self.store_leg(ask, driver, None, call, self.envelope())))
+                    let call = self.kernel().store_calls.own(&ask);
+                    Some(Box::new(self.kernel().store_leg(ask, driver, None, call, self.envelope())))
                 }
                 Err(message) => {
                     let answer = RuntimeKernel::store_failed(&ask, message);
@@ -216,7 +226,7 @@ impl crate::kernel::Turn<'_> {
             Err(ended) => self.store_ended(&ask, ended.to_string()),
         };
         match seed {
-            Some(origin) => self.seed_landed(&ask, &answer, &origin),
+            Some(origin) => self.kernel().seed_landed(&ask, &answer, &origin),
             None => c.journal.push(Exchange::new(ask.request, answer)),
         }
     }

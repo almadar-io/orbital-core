@@ -394,7 +394,7 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     fn view_cursor(&self) -> Cursor {
         if self
-            .view_records
+            .kernel().view_records
             .unversioned
             .load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -403,7 +403,7 @@ impl crate::kernel::Turn<'_> {
         let Some(key) = self.session_key() else {
             return Cursor::None;
         };
-        if self.view_records.is_scratch(&key) {
+        if self.kernel().view_records.is_scratch(&key) {
             return Cursor::None;
         }
         Cursor::Session(key)
@@ -468,15 +468,15 @@ impl crate::kernel::Turn<'_> {
                 // The server's own endpoint orbitals are not in the client's program (EXEC-ENDPOINT-5): their frames
                 // never enter the client's record, so they neither advance its versions nor reach its snapshots.
                 let writes: Vec<(String, FrameWrite)> = {
-                    let endpoint = self.program().endpoint_traits.clone();
+                    let endpoint = self.kernel().program().endpoint_traits.clone();
                     writes.into_iter().filter(|(frame, _)| !endpoint.contains(frame)).collect()
                 };
-                let mut parts = self.view_records.parts.lock();
+                let mut parts = self.kernel().view_records.parts.lock();
                 let record = parts
                     .entry(session.clone())
                     .or_default()
                     .record
-                    .get_or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
+                    .get_or_insert_with(|| ViewRecord::new(self.kernel().view_records.epochs.next(|| self.kernel().clock_now())));
                 let mut ops = record.diff(writes);
                 let sent = record.identity.clone().or_else(|| ops.is_empty().then(FrameIdentity::default));
                 let changed = identity.filter(|current| sent.as_ref() != Some(current));
@@ -531,10 +531,10 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn hold_client_copy(&self, slot: &(String, String), copy: &Value) {
         let Cursor::Session(session) = self.view_cursor() else { return };
         let Some(fields) = copy.as_object() else { return };
-        let frame = self.client_frame_key(slot);
-        let facts = self.browser_facts();
+        let frame = self.kernel().client_frame_key(slot);
+        let facts = self.kernel().browser_facts();
         let narrowed = facts.reads.get(slot.0.as_str());
-        let mut parts = self.view_records.parts.lock();
+        let mut parts = self.kernel().view_records.parts.lock();
         let Some(record) = parts.get_mut(&session).and_then(|view| view.record.as_mut()) else { return };
         let logs = record.logs();
         let Some(held) = record.frames.get_mut(&frame) else { return };
@@ -599,12 +599,12 @@ impl crate::kernel::Turn<'_> {
         let Cursor::Session(session) = self.view_cursor() else {
             return None;
         };
-        let mut parts = self.view_records.parts.lock();
+        let mut parts = self.kernel().view_records.parts.lock();
         let record = parts
             .entry(session.clone())
             .or_default()
             .record
-            .get_or_insert_with(|| ViewRecord::new(self.view_records.epochs.next(|| self.clock_now())));
+            .get_or_insert_with(|| ViewRecord::new(self.kernel().view_records.epochs.next(|| self.kernel().clock_now())));
         Some(f(session.wire(), record))
     }
 
@@ -625,10 +625,10 @@ impl crate::kernel::Turn<'_> {
                     .fields()
                     .filter(|fields| !fields.is_empty())
                 {
-                    let intrinsic = self.trait_shared_intrinsic(trait_name);
+                    let intrinsic = self.kernel().trait_shared_intrinsic(trait_name);
                     for (k, v) in fields.iter() {
                         let own = intrinsic.as_ref().is_some_and(|names| names.iter().any(|n| n == k.as_str()));
-                        let key = if own { trait_name.clone() } else { self.trait_frame_key(trait_name) };
+                        let key = if own { trait_name.clone() } else { self.kernel().trait_frame_key(trait_name) };
                         whole.entry(key).or_default().insert(k.clone(), (**v).clone());
                     }
                 }
@@ -656,21 +656,21 @@ impl crate::kernel::Turn<'_> {
                 .into_iter()
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
                 .collect();
-            self.push_state_writes(outcomes, &|t: &str| self.program_wide(t), &mut writes);
+            self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), &mut writes);
             return writes;
         }
         let mut written: IndexMap<String, ValueMap> = IndexMap::default();
         let mut gone: Vec<String> = Vec::new();
         for (trait_name, outcome) in outcomes {
             // A boot trait's row lives in the program session (EXEC-FIELD-3), never in the viewer's record.
-            if !outcome.executed || self.program_wide(trait_name) {
+            if !outcome.executed || self.kernel().program_wide(trait_name) {
                 continue;
             }
-            let intrinsic = self.trait_shared_intrinsic(trait_name);
-            let shared_key = self.row_frame_key(trait_name, &outcome.entity_id);
+            let intrinsic = self.kernel().trait_shared_intrinsic(trait_name);
+            let shared_key = self.kernel().row_frame_key(trait_name, &outcome.entity_id);
             // Each written field is sealed as its frame holds it now: a dispatch that parked after writing must not send
             // a value a later dispatch of the session has since replaced (EXEC-DIST-7).
-            let shared_slot = self.entity_is_shared(&outcome.linked_entity);
+            let shared_slot = self.kernel().entity_is_shared(&outcome.linked_entity);
             {
                 let look = |own: bool, field: &str, wrote: &Value| -> Value {
                     RuntimeKernel::with_frame_key(trait_name, &outcome.linked_entity, shared_slot && !own, |frame_key| {
@@ -680,7 +680,7 @@ impl crate::kernel::Turn<'_> {
                 let fields = written.entry(shared_key.clone()).or_default();
                 match &intrinsic {
                     Some(names) => {
-                        let own_key = self.own_row_frame_key(trait_name, &outcome.entity_id);
+                        let own_key = self.kernel().own_row_frame_key(trait_name, &outcome.entity_id);
                         for (k, v) in outcome.written_values() {
                             let own = names.iter().any(|n| n == k.as_str());
                             let key = if own { own_key.clone() } else { shared_key.clone() };
@@ -692,7 +692,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             let id = outcome.entity_data.get("id").filter(|id| !id.is_null());
-            let own_key = intrinsic.as_ref().map(|_| self.own_row_frame_key(trait_name, &outcome.entity_id));
+            let own_key = intrinsic.as_ref().map(|_| self.kernel().own_row_frame_key(trait_name, &outcome.entity_id));
             for key in std::iter::once(&shared_key).chain(own_key.as_ref()) {
                 if let (Some(fields), Some(id)) = (written.get_mut(key), id) {
                     fields.insert(orbital_core_base::static_key!("id"), id.clone());
@@ -708,7 +708,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         for (writer, outcome) in outcomes {
-            if !outcome.executed || self.program_wide(writer) {
+            if !outcome.executed || self.kernel().program_wide(writer) {
                 continue;
             }
             for result in &outcome.effect_results {
@@ -718,16 +718,16 @@ impl crate::kernel::Turn<'_> {
                 }
                 let Some(row) = result.return_value.as_ref().and_then(Value::as_object) else { continue };
                 let Some(id): Option<Value> = row.get("id").filter(|id| !id.is_null()).cloned() else { continue };
-                let defs = self.program().trait_definitions.clone();
+                let defs = self.kernel().program().trait_definitions.clone();
                 for (sibling, def) in defs.iter() {
-                    if def.linked_entity.as_deref() != Some(entity_type.as_str()) || self.program_wide(sibling) {
+                    if def.linked_entity.as_deref() != Some(entity_type.as_str()) || self.kernel().program_wide(sibling) {
                         continue;
                     }
-                    let in_session = self.session_key().is_some_and(|session| self.records.holds_state(KeyRef::of(&session), sibling, &outcome.entity_id));
+                    let in_session = self.session_key().is_some_and(|session| self.kernel().records.holds_state(KeyRef::of(&session), sibling, &outcome.entity_id));
                     if !in_session {
                         continue;
                     }
-                    let shared = self.entity_is_shared(entity_type);
+                    let shared = self.kernel().entity_is_shared(entity_type);
                     let holds = {
                         let mut slot: (String, String) = (String::new(), String::new());
                         super::frames::frame_slot_into(&mut slot, sibling, entity_type, &outcome.entity_id, shared);
@@ -748,7 +748,7 @@ impl crate::kernel::Turn<'_> {
                     if !holds {
                         continue;
                     }
-                    let key = self.row_frame_key(sibling, &outcome.entity_id);
+                    let key = self.kernel().row_frame_key(sibling, &outcome.entity_id);
                     let fields = written.entry(key).or_default();
                     for (k, v) in row.iter() {
                         fields.insert(k.clone(), v.clone());
@@ -767,7 +767,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         writes.extend(removed.into_iter().map(|frame| (frame, FrameWrite::Removed)));
-        self.push_state_writes(outcomes, &|t: &str| self.program_wide(t), &mut writes);
+        self.push_state_writes(outcomes, &|t: &str| self.kernel().program_wide(t), &mut writes);
         writes
     }
 
@@ -777,26 +777,26 @@ impl crate::kernel::Turn<'_> {
         let Some(session) = self.session_key() else {
             return;
         };
-        let logs = self.view_records.parts.lock().get(&session).and_then(|view| view.record.as_ref()).is_some_and(ViewRecord::logs);
+        let logs = self.kernel().view_records.parts.lock().get(&session).and_then(|view| view.record.as_ref()).is_some_and(ViewRecord::logs);
         if !logs {
             return;
         }
-        let defs = self.program().trait_definitions.clone();
+        let defs = self.kernel().program().trait_definitions.clone();
         for (trait_name, outcome) in outcomes {
-            let server_run = defs.get(trait_name).is_some_and(|def| self.dispatch_mode_of(def) == DispatchMode::PersistedAwaited);
+            let server_run = defs.get(trait_name).is_some_and(|def| self.kernel().dispatch_mode_of(def) == DispatchMode::PersistedAwaited);
             if outcome.executed && server_run && !boot(trait_name) {
-                writes.push((self.own_row_frame_key(trait_name, &outcome.entity_id), FrameWrite::State(outcome.new_state.clone())));
+                writes.push((self.kernel().own_row_frame_key(trait_name, &outcome.entity_id), FrameWrite::State(outcome.new_state.clone())));
             }
         }
     }
 
     /// Whether keyed `row` of `trait_name` no longer exists: no instance in this session's record or the keyed row's own.
     pub(super) fn keyed_row_gone(&self, trait_name: &str, row: &str) -> bool {
-        if !self.is_keyed_row(trait_name, row) {
+        if !self.kernel().is_keyed_row(trait_name, row) {
             return false;
         }
-        let in_session = self.session_key().is_some_and(|session| self.records.holds_state(KeyRef::of(&session), trait_name, row));
-        let in_row = self.records.holds_state(KeyRef::Row(&self.row_owner(trait_name), row), trait_name, row);
+        let in_session = self.session_key().is_some_and(|session| self.kernel().records.holds_state(KeyRef::of(&session), trait_name, row));
+        let in_row = self.kernel().records.holds_state(KeyRef::Row(&self.kernel().row_owner(trait_name), row), trait_name, row);
         !in_session && !in_row
     }
 
@@ -1115,15 +1115,15 @@ impl crate::kernel::Turn<'_> {
     /// A frame only `[client]` traits read, and a field only `[client]` traits set, keep the client's value (EXEC-DIST-4);
     /// every other frame is painted as the host sent it.
     pub fn apply_server_frames(&self, delta: Option<&FrameDelta>) -> Result<FramesApplied, KernelError> {
-        let client_only = |t: &str| self.trait_dispatch_mode(t) == Some(DispatchMode::HybridClientOnly);
+        let client_only = |t: &str| self.kernel().trait_dispatch_mode(t) == Some(DispatchMode::HybridClientOnly);
         if let Some(delta) = delta {
-            self.check_server_delta(delta, &client_only)?;
+            self.kernel().check_server_delta(delta, &client_only)?;
         }
         let key = delta.and_then(|delta| delta.session.as_deref());
-        let here = |frame: &str, field: &str| self.frame_is_kept_here(frame, &client_only) || self.field_owned_here(frame, field);
-        let state_here = |instance: &str| self.state_owned_here(instance);
+        let here = |frame: &str, field: &str| self.kernel().frame_is_kept_here(frame, &client_only) || self.kernel().field_owned_here(frame, field);
+        let state_here = |instance: &str| self.kernel().state_owned_here(instance);
         let owners = Owners { here: &here, state_here: &state_here };
-        let folded = self.fold_client(key, delta.is_some(), delta, &owners)?;
+        let folded = self.kernel().fold_client(key, delta.is_some(), delta, &owners)?;
         let writes = self.paint_client(&folded.paint, &here);
         let moved = self.restate_client(&folded.states);
         for applied in &folded.applied {

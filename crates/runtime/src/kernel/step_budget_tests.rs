@@ -414,11 +414,11 @@ fn a_client_program_is_served_the_compiled_islands_of_its_traits_once_and_none_w
         .unwrap()
     };
     let client: Value = from_json_value(&json!({ "orbitals": [{ "traits": [{ "name": "Stepper" }, { "name": "Other" }] }] })).unwrap();
-    let served = super::guests::client_islands(&program("IslandsServed"), &client);
+    let served = super::guests::client_islands(&program("IslandsServed"), &client).expect("islands serialize");
     let listed = served.as_boxed_list().expect("a list of islands");
     assert_eq!(listed.len(), 1, "one island, however many carried traits hold it");
     assert_eq!(listed[0].get("key").and_then(Value::as_str), Some("served"));
-    assert_eq!(super::guests::client_islands(&program("Uncompiled"), &client), Value::Null);
+    assert_eq!(super::guests::client_islands(&program("Uncompiled"), &client).expect("islands serialize"), Value::Null);
 }
 
 #[test]

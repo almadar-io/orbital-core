@@ -7,7 +7,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
-use orbital_core_runtime::kernel::schedule::{RecordedEntry, Schedule};
+use orbital_core_runtime::kernel::schedule::{RecordedEntry, RecordedMessage, Schedule};
 use orbital_core_runtime::kernel::{RuntimeKernel, TurnSteps};
 use serde_json::{json, Value as Json};
 use std::sync::Arc;
@@ -218,7 +218,7 @@ fn arrive(kernel: &Arc<RuntimeKernel>, arrival: &[&str], together: bool) {
     }
 }
 
-fn session_order(entries: &[RecordedEntry]) -> Vec<(String, &'static str, Option<String>, Option<String>)> {
+fn session_order(entries: &[RecordedEntry]) -> Vec<(String, RecordedMessage, Option<String>, Option<String>)> {
     entries.iter().filter(|e| e.process.starts_with("session:")).map(|e| (e.process.clone(), e.message, e.trait_name.clone(), e.event.clone())).collect()
 }
 
