@@ -70,8 +70,8 @@ pub trait PersistenceHandler: Send + Sync {
     }
     /// `ctx` with `@held` bound for the access `directives` of a write (`entity_access::bind_held`). A handler that holds
     /// no store of memberships leaves the binding unresolved, so a directive naming `@held` refuses.
-    fn bind_held<'a>(&self, _directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
-        std::borrow::Cow::Borrowed(ctx)
+    fn bind_held<'a>(&self, _directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
+        Ok(std::borrow::Cow::Borrowed(ctx))
     }
 }
 

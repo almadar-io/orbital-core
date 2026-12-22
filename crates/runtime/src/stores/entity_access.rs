@@ -1298,17 +1298,18 @@ fn memberships_of(source: &dyn crate::entity_source::EntitySource, entity: &str,
 ///
 /// A policy that names no `@held` binding gets `ctx` back and the store is not asked. Anonymous (`@user.id` absent,
 /// empty or `anonymous`) holds nothing and the store is not asked. A membership read that fails, or an entity with no
-/// declared identity field, leaves its binding unresolved: the policy then refuses (fail closed).
+/// declared identity field, leaves its binding unresolved: the policy then refuses (fail closed). A membership read
+/// still waiting on the host is neither: it is the `Err`, and the step asks nothing that depends on it.
 pub fn resolve_held(
     policy: &Value,
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &BindingContext,
-) -> BindingContext {
+) -> Result<BindingContext, String> {
     let mut references = Vec::new();
     held_references(policy, &mut references);
     if references.is_empty() {
-        return ctx.clone();
+        return Ok(ctx.clone());
     }
     let viewer = ctx.resolve("user.id").filter(|id| id.as_str().is_some_and(|id| !id.is_empty() && id != orbital_core_base::viewer::ANONYMOUS));
     let mut by_entity: Vec<(String, Option<Vec<Value>>)> = Vec::new();
@@ -1324,6 +1325,7 @@ pub fn resolve_held(
             }
             (Some(viewer), Some(field)) => match memberships_of(source, entity, field, viewer) {
                 Ok(rows) => Some(rows),
+                Err(message) if source.awaiting() => return Err(message),
                 Err(message) => {
                     tracing::warn!(entity = %entity, error = %message, "membership read failed; policy refuses");
                     None
@@ -1354,7 +1356,7 @@ pub fn resolve_held(
     }
     let mut bound = ctx.clone();
     bound.set_local(HELD_ROOT, Value::object(held));
-    bound
+    Ok(bound)
 }
 
 /// Each entity's one relation field to the `[identity]` entity, entity name to field name, over `defs`: an entity with
@@ -1439,20 +1441,21 @@ pub fn directives_of(policies: &EntityAccessPolicies, operation: PersistOperatio
 }
 
 /// `ctx` with `@held` bound for `directives` ([`resolve_held`]): the one door every site that evaluates or compiles an
-/// access policy passes its context through. `ctx` itself, no store read, when no directive names `@held`.
+/// access policy passes its context through. `ctx` itself, no store read, when no directive names `@held`; an `Err` when
+/// the memberships are still awaited.
 pub fn bind_held<'a>(
     directives: &[&Value],
     identity_fields: &HashMap<String, String>,
     source: &dyn crate::entity_source::EntitySource,
     ctx: &'a BindingContext,
-) -> std::borrow::Cow<'a, BindingContext> {
+) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
     let mut references = Vec::new();
     directives.iter().for_each(|directive| held_references(directive, &mut references));
     if references.is_empty() {
-        return std::borrow::Cow::Borrowed(ctx);
+        return Ok(std::borrow::Cow::Borrowed(ctx));
     }
     let named = Value::array(directives.iter().map(|directive| (*directive).clone()).collect::<Vec<Value>>());
-    std::borrow::Cow::Owned(resolve_held(&named, identity_fields, source, ctx))
+    resolve_held(&named, identity_fields, source, ctx).map(std::borrow::Cow::Owned)
 }
 
 #[cfg(test)]

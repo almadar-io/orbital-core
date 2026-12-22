@@ -556,7 +556,10 @@ impl EffectExecutor {
             let table = self.access_table();
             let policies = table.get(entity_type);
             let directives = policies.map_or_else(Vec::new, |policies| crate::entity_access::directives_of(policies, operation));
-            let bound = persistence.bind_held(&directives, ctx);
+            let bound = match persistence.bind_held(&directives, ctx) {
+                Ok(bound) => bound,
+                Err(message) => return EffectResult::failed(effect, &message),
+            };
             let ctx = &*bound;
             let planned = if operation == PersistOperation::Read {
                 Planned { data: resolved_data.clone(), derived_row: None }

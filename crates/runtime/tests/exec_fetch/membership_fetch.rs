@@ -11,6 +11,8 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
+use orbital_core_runtime::resumable::{BlockingHost, HostAnswered, IoAnswer, IoReply, IoRequest, Progress};
+use orbital_core_runtime::row_query::QueryCapabilities;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -51,6 +53,7 @@ fn schema() -> OrbitalSchema {
             "traits": [{ "name": "Chat", "linkedEntity": "ChatMessage",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "LIST", "effects": [["fetch", "ChatMessage", route.clone()]] },
+                    { "from": "idle", "to": "idle", "event": "LIST_BOTH", "effects": [["fetch", "Note", route.clone()], ["fetch", "ChatMessage", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "LIST_NOTES", "effects": [["fetch", "Note", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "LIST_NAMED", "effects": [["fetch", "ChatMessage", { "entityName": "@payload.entity", "emit": { "success": "DONE", "failure": "FAILED" } }]] },
                     { "from": "idle", "to": "idle", "event": "ADD", "effects": [["persist", "create", "ChatMessage", "@payload.data", route]] }
@@ -63,12 +66,22 @@ fn schema() -> OrbitalSchema {
 
 fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     let cache = Arc::new(InMemoryEntityCache::new());
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    let kernel = kernel_over(cache.clone() as Arc<dyn EntitySource>);
+    seed(&cache);
+    (kernel, cache)
+}
+
+fn kernel_over(source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, source, Default::default());
     kernel.register_schema(schema()).unwrap();
     identity::enable(&kernel, &[]);
     for session in ["ann", "bob", "cy"] {
         identity::sign_in_as(&kernel, session, session, json!({}));
     }
+    kernel
+}
+
+fn seed(cache: &InMemoryEntityCache) {
     for (id, channel, member) in [("m1", "c1", "ann"), ("m2", "c2", "ann"), ("m3", "c2", "bob")] {
         cache.write("ChannelMember", id, &v(json!({ "id": id, "channel": channel, "member": member }))).unwrap();
     }
@@ -78,7 +91,6 @@ fn kernel() -> (Arc<RuntimeKernel>, Arc<InMemoryEntityCache>) {
     for (id, owner) in [("n1", "ann"), ("n2", "bob")] {
         cache.write("Note", id, &v(json!({ "id": id, "owner": owner }))).unwrap();
     }
-    (kernel, cache)
 }
 
 fn results(kernel: &RuntimeKernel, session: &str, event: &str, payload: serde_json::Value) -> Vec<EffectResult> {
@@ -195,4 +207,95 @@ fn exec_fetch_7_a_name_that_is_not_a_string_fails_the_fetch() {
     let fetch = fetched_named(&kernel, "ann", json!(7));
     assert!(matches!(fetch.outcome, EffectOutcome::Failed), "{fetch:?}");
     assert!(fetch.error.as_deref().unwrap_or_default().contains("not a string"), "{fetch:?}");
+}
+
+/// One request of `session` on a kernel whose rows a host holds, every row ask waiting for the host's answer: the entity
+/// each round asked for, and the effects' results. `ChannelMember` reads fail when `memberships_fail`.
+fn over_a_waiting_host(pushed_down: bool, memberships_fail: bool, session: &str, event: &str, payload: serde_json::Value) -> (Vec<String>, Vec<EffectResult>, Arc<InMemoryEntityCache>) {
+    // A host answers by store name.
+    let (host, rows) = (Arc::new(InMemoryEntityCache::new()), InMemoryEntityCache::new());
+    seed(&rows);
+    for (entity, store) in [("ChannelMember", "channelmembers"), ("ChatMessage", "chatmessages"), ("Note", "notes")] {
+        for row in rows.list(entity).unwrap() {
+            host.create(store, &row).unwrap();
+        }
+    }
+    let kernel = kernel_over(Arc::new(HostAnswered));
+    if pushed_down {
+        for entity in ["ChatMessage", "ChannelMember", "Note"] {
+            kernel.set_query_capabilities(entity, QueryCapabilities::full());
+        }
+    }
+    let mut asked = Vec::new();
+    let mut progress = kernel.host_turn(Some(session)).start_dispatch("Chat", None, event, v(payload), None, None).unwrap();
+    loop {
+        match progress {
+            Progress::Done(out) => return (asked, out.into_iter().flat_map(|(_, r)| r.effect_results).collect(), host),
+            Progress::Await { continuation, requests } => {
+                assert!(asked.len() < 20, "the request does not settle: {asked:?}");
+                let replies = requests
+                    .iter()
+                    .map(|p| {
+                        let entity = match &p.request {
+                            IoRequest::QueryRows { entity_type, .. } | IoRequest::ListRows { entity_type, .. } => entity_type.clone(),
+                            _ => String::new(),
+                        };
+                        let answer = match &p.request {
+                            IoRequest::QueryRows { .. } if memberships_fail && entity == "ChannelMember" => IoAnswer::Page(Err("the store is down".to_string())),
+                            request => BlockingHost { source: &*host, service: None, substrate: None }.answer(request),
+                        };
+                        if !entity.is_empty() {
+                            asked.push(entity);
+                        }
+                        IoReply { id: p.id, answer }
+                    })
+                    .collect();
+                progress = kernel.resume(continuation, replies).expect("the answers resume the request");
+            }
+        }
+    }
+}
+
+fn fetch_of(results: &[EffectResult], entity: &str) -> Vec<String> {
+    let fetch = results.iter().find(|r| matches!(&r.effect, Effect::Fetch { entity_type, .. } if entity_type == entity)).expect("the fetch is reported");
+    assert!(matches!(fetch.outcome, EffectOutcome::Executed), "{fetch:?}");
+    row_ids(fetch)
+}
+
+#[test]
+fn g_cross_1300_a_fetch_waits_for_the_memberships_its_policy_reads() {
+    for pushed_down in [true, false] {
+        let (asked, results, _) = over_a_waiting_host(pushed_down, false, "ann", "LIST", json!({}));
+        assert_eq!(asked, vec!["ChannelMember", "ChatMessage"], "pushed down {pushed_down}");
+        assert_eq!(fetch_of(&results, "ChatMessage"), vec!["a", "b"], "pushed down {pushed_down}");
+        let (_, results, _) = over_a_waiting_host(pushed_down, false, "cy", "LIST", json!({}));
+        assert!(fetch_of(&results, "ChatMessage").is_empty(), "pushed down {pushed_down}");
+    }
+}
+
+#[test]
+fn g_cross_1300_a_fetch_beside_it_in_one_step_still_answers() {
+    let (_, results, _) = over_a_waiting_host(true, false, "bob", "LIST_BOTH", json!({}));
+    assert_eq!(fetch_of(&results, "ChatMessage"), vec!["b"]);
+    assert_eq!(fetch_of(&results, "Note"), vec!["n2"]);
+}
+
+#[test]
+fn g_cross_1300_a_create_waits_for_the_memberships_its_policy_reads() {
+    let add = |session: &str, channel: &str| {
+        let data = json!({ "data": { "id": "n1", "channel": channel, "sender": session, "body": "new" } });
+        let (_, results, host) = over_a_waiting_host(true, false, session, "ADD", data);
+        let persist = results.into_iter().find(|r| matches!(r.effect, Effect::Persist { .. })).expect("the persist is reported");
+        (persist, host.find("chatmessages", "n1").unwrap().is_some())
+    };
+    let (created, landed) = add("ann", "c1");
+    assert!(matches!(created.outcome, EffectOutcome::Executed) && landed, "{created:?}");
+    let (refused, landed) = add("bob", "c1");
+    assert!(refused.code == Some(ServerEffectCode::Denied) && !landed, "{refused:?}");
+}
+
+#[test]
+fn control_g_cross_1300_a_membership_read_that_fails_still_refuses() {
+    let (_, results, _) = over_a_waiting_host(true, true, "ann", "LIST", json!({}));
+    assert!(fetch_of(&results, "ChatMessage").is_empty(), "{results:?}");
 }

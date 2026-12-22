@@ -87,6 +87,12 @@ pub trait EntitySource: Send + Sync {
         true
     }
 
+    /// Whether an `Err` this source just gave is "no answer yet": the step asking is waiting on the host. `false` for a
+    /// source that answers in place.
+    fn awaiting(&self) -> bool {
+        false
+    }
+
     /// Read an entity by type and ID.
     fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String>;
 

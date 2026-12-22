@@ -25,7 +25,7 @@ impl EntitySourceHandler {
     }
 
     /// `ctx` with `@held` bound for `directives`, the memberships read through this handler's own source.
-    fn held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+    fn held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
         crate::entity_access::bind_held(directives, &self.snapshot().identity_fields, &*self.source, ctx)
     }
 
@@ -103,7 +103,7 @@ impl PersistenceHandler for EntitySourceHandler {
     fn in_step(&self, step: &dyn orbital_core_eval::evaluator::context::StepLedgerRef) -> Option<Arc<dyn PersistenceHandler>> {
         self.stepped(step).map(|handler| handler as Arc<dyn PersistenceHandler>)
     }
-    fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
+    fn bind_held<'a>(&self, directives: &[&Value], ctx: &'a BindingContext) -> Result<std::borrow::Cow<'a, BindingContext>, String> {
         self.held(directives, ctx)
     }
     fn create(&self, entity_type: &str, data: &Value) -> Result<Value, String> {
@@ -246,7 +246,7 @@ impl EntitySourceHandler {
         let entity_type = reference.entity_type.as_str();
         // A reference is rehydrated for the viewer asking, never as the program step that made it (EXEC-FIELD-3).
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::VIEWER).map_err(|refused| refused.to_string())?;
-        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx)?;
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);
@@ -363,7 +363,7 @@ impl EntitySourceHandler {
             )));
         }
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
-        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx).map_err(FetchError::Failed)?;
         let ctx = &*bound;
         let mut tier = "interpreted";
         let mut compiled: Option<FetchPage> = None;
@@ -588,7 +588,7 @@ impl FetchHandler for EntitySourceHandler {
         ctx: &BindingContext,
     ) -> Result<RowSetRef, FetchError> {
         let policy = self.read_policy(entity_type, crate::entity_access::ReadSite::of(ctx))?;
-        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx);
+        let bound = self.held(&policy.iter().collect::<Vec<_>>(), ctx).map_err(FetchError::Failed)?;
         let ctx = &*bound;
         let required_fields = self.required_fields_of(entity_type);
         let required = |field: &str| field == "id" || required_fields.contains(field);

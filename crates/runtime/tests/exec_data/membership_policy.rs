@@ -69,7 +69,7 @@ fn ids(rows: &[Value]) -> Vec<String> {
 }
 
 fn read_as(source: &dyn EntitySource, ctx: &BindingContext, policy: &Value) -> Vec<String> {
-    let bound = resolve_held(policy, &identity_fields(), source, ctx);
+    let bound = resolve_held(policy, &identity_fields(), source, ctx).unwrap();
     let mut rows = messages();
     apply_read_access(&mut rows, Some(policy), None, &bound, "ChatMessage");
     ids(&rows)
@@ -77,7 +77,7 @@ fn read_as(source: &dyn EntitySource, ctx: &BindingContext, policy: &Value) -> V
 
 fn create_as(source: &dyn EntitySource, ctx: &BindingContext, row: &Value) -> Result<(), String> {
     let policy = member_create();
-    let bound = resolve_held(&policy, &identity_fields(), source, ctx);
+    let bound = resolve_held(&policy, &identity_fields(), source, ctx).unwrap();
     check_mutation_access(PersistOperation::Create, row, Some(&policy), &bound, "ChatMessage").map_err(|denied| denied.into_message())
 }
 
@@ -119,7 +119,7 @@ fn a_member_reads_the_rows_of_the_channels_they_hold() {
 fn the_membership_policy_compiles_to_one_pushed_member_predicate_without_repeats() {
     let cache = memberships();
     let policy = member_read();
-    let bound = resolve_held(&policy, &identity_fields(), &*cache, &viewer("ann"));
+    let bound = resolve_held(&policy, &identity_fields(), &*cache, &viewer("ann")).unwrap();
     let compiled = compile_predicate(&policy, &bound, PredicateRole::Policy, &|_| true).unwrap();
     assert_eq!(compiled, RowPredicate::Member { field: "channel".into(), values: vec![v(json!("c1")), v(json!("c2"))] });
 }
@@ -140,7 +140,7 @@ fn the_anonymous_viewer_holds_nothing_even_where_a_membership_row_names_anonymou
 #[test]
 fn the_anonymous_viewer_reads_without_asking_the_store() {
     let policy = member_read();
-    let bound = resolve_held(&policy, &identity_fields(), &Failing, &anonymous());
+    let bound = resolve_held(&policy, &identity_fields(), &Failing, &anonymous()).unwrap();
     let compiled = compile_predicate(&policy, &bound, PredicateRole::Policy, &|_| true).unwrap();
     assert_eq!(compiled, RowPredicate::Const { value: false });
 }
@@ -148,7 +148,7 @@ fn the_anonymous_viewer_reads_without_asking_the_store() {
 #[test]
 fn a_failed_membership_read_denies_the_read_and_the_write() {
     let policy = member_read();
-    let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann"));
+    let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann")).unwrap();
     let mut rows = messages();
     apply_read_access(&mut rows, Some(&policy), None, &bound, "ChatMessage");
     assert!(rows.is_empty());
@@ -160,7 +160,7 @@ fn a_failed_membership_read_denies_the_read_and_the_write() {
 fn an_entity_with_no_identity_relation_field_leaves_the_policy_refusing() {
     let cache = memberships();
     let policy = v(json!(["array/includes", "@held.Unrelated.channel", ["object/get", "@entity", "channel"]]));
-    let bound = resolve_held(&policy, &identity_fields(), &*cache, &viewer("ann"));
+    let bound = resolve_held(&policy, &identity_fields(), &*cache, &viewer("ann")).unwrap();
     let mut rows = messages();
     apply_read_access(&mut rows, Some(&policy), None, &bound, "ChatMessage");
     assert!(rows.is_empty());
@@ -185,7 +185,7 @@ fn a_membership_written_earlier_in_the_step_counts_for_the_next_write() {
 #[test]
 fn control_a_policy_without_held_is_unchanged_and_never_asks_the_store() {
     let policy = owner_only();
-    let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann"));
+    let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann")).unwrap();
     assert!(bound.resolve("held").is_none());
     let mut rows = messages();
     apply_read_access(&mut rows, Some(&policy), None, &bound, "ChatMessage");
