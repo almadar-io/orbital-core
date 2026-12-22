@@ -2913,6 +2913,67 @@ fn edge_g_cross_1306_a_waiting_page_opens_and_a_denied_one_is_left() {
     assert_eq!(viewer_changes(&taken(&port)), [Some("/vault".to_string())]);
 }
 
+/// Every order in which `later` can fall among `first`, each list keeping its own order.
+fn interleaved<T: Clone>(first: &[T], later: &[T]) -> Vec<Vec<T>> {
+    let (Some(a), Some(b)) = (first.first(), later.first()) else { return vec![[first, later].concat()] };
+    let led_by = |lead: &T, rest: Vec<Vec<T>>| rest.into_iter().map(|tail| [vec![lead.clone()], tail].concat()).collect::<Vec<_>>();
+    [led_by(a, interleaved(&first[1..], later)), led_by(b, interleaved(first, &later[1..]))].concat()
+}
+
+/// EXEC-ENDPOINT-3 (the class of G-CROSS-1306): however a visit starts, a page opens once and mounts its content once.
+/// Every order of the visit, the kept store's answer and the host's credential is played, for a gated and an open page,
+/// with and without a kept identity, told a subject or none, run after each message or only at the end.
+#[test]
+fn exec_endpoint_3_a_page_opens_once_with_its_content_however_the_visit_starts() {
+    use crate::kernel::page_circuit::HostCredential;
+    #[derive(Clone, Copy, Debug)]
+    enum Told {
+        Visit,
+        Kept,
+        Credential(HostCredential),
+    }
+    let credentials = [vec![Told::Credential(HostCredential::Held)], vec![Told::Credential(HostCredential::Restoring), Told::Credential(HostCredential::Held)]];
+    let mut wrong = Vec::new();
+    let mut played = 0;
+    for (path, page) in [("/vault", "Vault"), ("/notes/42", "DetailPage")] {
+        for identity in [None, Some("u1")] {
+            for subject in [None, Some("u1")] {
+                for each in [true, false] {
+                    for credential in &credentials {
+                        for order in [[Told::Visit, Told::Kept], [Told::Kept, Told::Visit]].iter().flat_map(|visit| interleaved(visit, credential)) {
+                            let port = gated_port();
+                            port.post(ClientIn::KeptPending);
+                            for told in &order {
+                                port.post(match *told {
+                                    Told::Visit => navigate(path),
+                                    Told::Kept => ClientIn::Kept {
+                                        identity: identity.map(|id| from_json_value(&serde_json::json!({ "user": { "id": id } })).unwrap()),
+                                        locale: None,
+                                        trails: None,
+                                        unread: None,
+                                    },
+                                    Told::Credential(credential) => ClientIn::Credential { credential, subject: subject.filter(|_| credential == HostCredential::Held).map(Into::into) },
+                                });
+                                if each {
+                                    port.run(0);
+                                }
+                            }
+                            port.run(0);
+                            let outs = taken(&port);
+                            let opened: Vec<_> = verdicts(&outs).into_iter().filter(|(_, verdict)| *verdict != "pending").collect();
+                            played += 1;
+                            if opened != [(Some(page.to_string()), "admitted")] || seeds_mounted(&outs) != ["DetailTrait"] || !viewer_changes(&outs).is_empty() {
+                                wrong.push(format!("{path} kept={identity:?} subject={subject:?} run_each={each} {order:?}: opened {:?}, mounted {:?}, viewer {:?}", verdicts(&outs), seeds_mounted(&outs), viewer_changes(&outs)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {played} visits went wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.
 #[test]
 fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {

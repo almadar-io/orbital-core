@@ -1484,7 +1484,7 @@ impl Proc {
 
     /// Put `message` in the mailbox where `how` says.
     fn put(&mut self, message: OwnerMessage, how: Deposit) {
-        if matches!(message, OwnerMessage::Call(..)) || YieldedTurn::resumes(&message) {
+        if Self::ranks_first(&message) {
             self.rank.store(RANK_FIRST, std::sync::atomic::Ordering::Release);
         }
         let at = match how {
@@ -1551,12 +1551,19 @@ impl Proc {
         if message.is_some() && at < self.ahead {
             self.ahead -= 1;
         }
-        self.refresh_rank();
+        // The rank can only fall when a first-rank message leaves.
+        if message.as_ref().is_some_and(Self::ranks_first) {
+            self.refresh_rank();
+        }
         message
     }
 
+    fn ranks_first(message: &OwnerMessage) -> bool {
+        matches!(message, OwnerMessage::Call(..)) || YieldedTurn::resumes(message)
+    }
+
     fn refresh_rank(&self) {
-        let first = self.queue.iter().any(|message| matches!(message, OwnerMessage::Call(..)) || YieldedTurn::resumes(message));
+        let first = self.queue.iter().any(Self::ranks_first);
         self.rank.store(if first { RANK_FIRST } else { RANK_LAST }, std::sync::atomic::Ordering::Release);
     }
 

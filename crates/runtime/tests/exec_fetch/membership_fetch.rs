@@ -3,7 +3,7 @@
 //! nothing and write nothing; a policy that names no `@held` is unchanged.
 
 use crate::support::door::run;
-use crate::support::identity;
+use crate::support::{answers, hosted, identity};
 use orbital_core_base::bus_event::ServerEffectCode;
 use orbital_core_base::effect_types::{Effect, EffectOutcome, EffectResult, RuntimeEnvironment};
 use orbital_core_base::json_value::from_json_value;
@@ -11,10 +11,10 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
-use orbital_core_runtime::resumable::{BlockingHost, HostAnswered, IoAnswer, IoReply, IoRequest, Progress};
+use orbital_core_runtime::resumable::{BlockingHost, HostAnswered, IoAnswer, IoRequest};
 use orbital_core_runtime::row_query::QueryCapabilities;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn v(value: serde_json::Value) -> Value {
     from_json_value(&value).unwrap()
@@ -227,34 +227,27 @@ fn over_a_waiting_host(pushed_down: bool, memberships_fail: bool, session: &str,
             kernel.set_query_capabilities(entity, QueryCapabilities::full());
         }
     }
-    let mut asked = Vec::new();
-    let mut progress = kernel.host_turn(Some(session)).start_dispatch("Chat", None, event, v(payload), None, None).unwrap();
-    loop {
-        match progress {
-            Progress::Done(out) => return (asked, out.into_iter().flat_map(|(_, r)| r.effect_results).collect(), host),
-            Progress::Await { continuation, requests } => {
-                assert!(asked.len() < 20, "the request does not settle: {asked:?}");
-                let replies = requests
-                    .iter()
-                    .map(|p| {
-                        let entity = match &p.request {
-                            IoRequest::QueryRows { entity_type, .. } | IoRequest::ListRows { entity_type, .. } => entity_type.clone(),
-                            _ => String::new(),
-                        };
-                        let answer = match &p.request {
-                            IoRequest::QueryRows { .. } if memberships_fail && entity == "ChannelMember" => IoAnswer::Page(Err("the store is down".to_string())),
-                            request => BlockingHost { source: &*host, service: None, substrate: None }.answer(request),
-                        };
-                        if !entity.is_empty() {
-                            asked.push(entity);
-                        }
-                        IoReply { id: p.id, answer }
-                    })
-                    .collect();
-                progress = kernel.resume(continuation, replies).expect("the answers resume the request");
-            }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (answering, recorded) = (host.clone(), asked.clone());
+    let _sink = hosted(&kernel, answers(move |_: &_, request: &IoRequest| {
+        let entity = match request {
+            IoRequest::QueryRows { entity_type, .. } | IoRequest::ListRows { entity_type, .. } => entity_type.clone(),
+            _ => String::new(),
+        };
+        let answer = match request {
+            IoRequest::QueryRows { .. } if memberships_fail && entity == "ChannelMember" => IoAnswer::Page(Err("the store is down".to_string())),
+            request => BlockingHost { source: &*answering, service: None, substrate: None }.answer(request),
+        };
+        if !entity.is_empty() {
+            let mut asked = recorded.lock().unwrap();
+            assert!(asked.len() < 20, "the request does not settle: {asked:?}");
+            asked.push(entity);
         }
-    }
+        answer
+    }));
+    let outcomes = run(&kernel.host_turn(Some(session)), "Chat", None, event, v(payload)).unwrap();
+    let asked = asked.lock().unwrap().clone();
+    (asked, outcomes.into_iter().flat_map(|(_, r)| r.effect_results).collect(), host)
 }
 
 fn fetch_of(results: &[EffectResult], entity: &str) -> Vec<String> {
@@ -298,5 +291,7 @@ fn g_cross_1300_a_create_waits_for_the_memberships_its_policy_reads() {
 #[test]
 fn control_g_cross_1300_a_membership_read_that_fails_still_refuses() {
     let (_, results, _) = over_a_waiting_host(true, true, "ann", "LIST", json!({}));
-    assert!(fetch_of(&results, "ChatMessage").is_empty(), "{results:?}");
+    // A membership read that fails is a read that cannot be judged: the fetch fails, it never answers an empty list.
+    let fetch = results.iter().find(|r| matches!(r.effect, Effect::Fetch { .. })).expect("the fetch is reported");
+    assert!(matches!(fetch.outcome, EffectOutcome::Failed) && fetch.unevaluated && fetch.return_value.is_none(), "{fetch:?}");
 }

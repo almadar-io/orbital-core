@@ -3444,6 +3444,14 @@
           {
             "emittedEvents": [],
             "guardFailed": "Fit.MEASURE",
+            "rejections": [
+              {
+                "code": "no-matching-transition",
+                "event": "MEASURE",
+                "from": "measuring",
+                "trait": "Fit"
+              }
+            ],
             "states": {
               "Fit": "measuring",
               "Page": "resting"
@@ -3771,6 +3779,14 @@
           {
             "emittedEvents": [],
             "guardFailed": "Fit.MEASURE",
+            "rejections": [
+              {
+                "code": "no-matching-transition",
+                "event": "MEASURE",
+                "from": "measuring",
+                "trait": "Fit"
+              }
+            ],
             "states": {
               "Fit": "measuring",
               "Page": "resting"
