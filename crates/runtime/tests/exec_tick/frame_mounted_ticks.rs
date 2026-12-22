@@ -1,4 +1,4 @@
-// The tick clock runs the ticks of the MOUNTED traits only (twin of `useClientTicks` over the page's `traitBindings`); a kernel with no mount declared covers the whole schema.
+// The tick clock runs the ticks of the MOUNTED traits only (twin of `useClientTicks` over the page's `traitBindings`); one with no mount yet runs none (EXEC-TICK-6).
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_runtime::embed::EmbeddedKernel;
@@ -49,9 +49,15 @@ fn mount_adds_to_the_mounted_traits_and_unmount_removes() {
     assert_eq!(fired(&k, 16), ["B"]);
 }
 
+// G-CROSS-1294: a browser runs no page's ticks before a page is mounted (EXEC-TICK-6).
 #[test]
-fn control_a_kernel_with_no_mount_declared_ticks_every_trait() {
-    assert_eq!(fired(&kernel(), 0), ["A", "B"]);
+fn a_kernel_with_no_mount_yet_ticks_nothing_and_asks_for_no_wake() {
+    let k = kernel();
+    assert_eq!(k.next_wake_in_ms(0), None);
+    assert_eq!(fired(&k, 0), Vec::<String>::new());
+    k.mount(vec!["B".to_string()]);
+    assert_eq!(k.next_wake_in_ms(16), Some(0), "control: a mounted trait's frame tick asks for a pass");
+    assert_eq!(fired(&k, 16), ["B"]);
 }
 
 #[test]
@@ -59,6 +65,12 @@ fn edge_an_empty_mount_ticks_nothing() {
     let k = kernel();
     k.remount(Vec::new());
     assert_eq!(fired(&k, 0), Vec::<String>::new());
+}
+
+/// `k` with `traits` as its page's mount.
+fn mounted(k: EmbeddedKernel, traits: &[&str]) -> EmbeddedKernel {
+    k.remount(traits.iter().map(|t| t.to_string()).collect());
+    k
 }
 
 fn paged() -> EmbeddedKernel {
@@ -259,7 +271,7 @@ fn placed() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["Awaited", "Server", "Background", "Browser", "ServerBackground", "AwaitedBackground"])
 }
 
 #[test]
@@ -301,7 +313,7 @@ fn deadline(dispatch: &str) -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    let k = EmbeddedKernel::new(schema, "c").unwrap();
+    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["Delay"]);
     k.dispatch("Delay", None, "START", orbital_core_base::value::Value::Null).unwrap();
     k
 }
@@ -336,7 +348,7 @@ fn deadline_only() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"])
 }
 
 #[test]
@@ -355,6 +367,48 @@ fn an_armed_deadline_fires_on_the_clients_next_frame() {
     assert_eq!(fired(&k, 0), Vec::<String>::new(), "control: nothing armed, nothing fires");
     k.dispatch("W", None, "ARM", orbital_core_base::value::Value::Null).unwrap();
     assert_eq!(fired(&k, 16), ["W"]);
+}
+
+/// `W`'s mount-scoped deadline (no `[background]`), armed `after_ms` from now.
+fn page_deadline(after_ms: u64) -> EmbeddedKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
+            "traits": [{
+                "name": "W", "linkedEntity": "E", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                    "transitions": [{ "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", after_ms, "ms"]]] }]
+                },
+                "ticks": [{ "name": "due", "at": "@entity.dueAt", "appliesTo": ["armed"], "effects": [["set", "@entity.dueAt", null]] }]
+            }]
+        }]
+    }))
+    .unwrap();
+    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"]);
+    k.dispatch("W", None, "ARM", orbital_core_base::value::Value::Null).unwrap();
+    k
+}
+
+// The wake and the pass read one rule: a deadline the page holds names the instant it fires, and one it left names none.
+#[test]
+fn a_mounted_traits_deadline_wakes_the_browser_that_fires_it() {
+    let k = page_deadline(60_000);
+    let wait = k.next_wake_in_ms(0).expect("the armed deadline names its instant");
+    assert!((50_000..=60_000).contains(&wait), "{wait}");
+    let due = page_deadline(0);
+    assert_eq!(due.next_wake_in_ms(0), Some(0));
+    assert_eq!(fired(&due, 0), ["W"], "control: the pass it woke for fires it");
+}
+
+#[test]
+fn a_deadline_that_cannot_fire_in_the_browser_names_no_wake() {
+    let left = page_deadline(0);
+    left.unmount(vec!["W".to_string()]);
+    assert_eq!(left.next_wake_in_ms(0), None, "the page that held it is gone");
+    assert_eq!(deadline("server").next_wake_in_ms(0), None, "the server's background deadline is not the browser's");
 }
 
 // A client delay armed by a server trait's emit (std-db-board's DBB_WAIT → DbbDelay.START): the fold arms its deadline.
@@ -380,7 +434,7 @@ fn server_armed() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"])
 }
 
 fn wait_from_server() -> orbital_core_runtime::effects::response::EventResponse {
@@ -432,7 +486,7 @@ fn clock_armed() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["W"])
 }
 
 fn arm_work(k: &EmbeddedKernel, at: f64) {
@@ -474,12 +528,12 @@ fn bound_twin() -> EmbeddedKernel {
         }]
     }))
     .unwrap();
-    EmbeddedKernel::new(schema, "c").unwrap()
+    mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["A", "B"])
 }
 
 #[test]
 fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
-    assert_eq!(fired(&bound_twin(), 0), fired(&kernel(), 0));
+    assert_eq!(fired(&bound_twin(), 0), fired(&mounted(kernel(), &["A", "B"]), 0));
 }
 
 #[test]

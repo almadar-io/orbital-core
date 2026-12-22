@@ -40,7 +40,7 @@ use orbital_core_base::theme::ThemeMode;
 use orbital_core_base::value::Value;
 use orbital_core_base::value::ValueMap;
 use orbital_core_base::sync::Mutex;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Joins a page's mount key and the locale it was entered under (EXEC-SEED-9).
@@ -170,8 +170,6 @@ pub struct EmbeddedKernel {
     trait_owners: Mutex<Arc<TraitOwners>>,
     client_id: String,
     ticks: Mutex<TickClock>,
-    /// The mounted traits whose ticks run; `None` until a host declares a mount (the whole schema).
-    mounted: Mutex<Option<BTreeSet<String>>>,
     /// A frame carries its ticks' `effectResults` only for a host that asked ([`Self::set_frame_effect_results`]).
     frame_effect_results: std::sync::atomic::AtomicBool,
     /// The flights of the dispatches that owe the host a leg, and the answers waiting for their turn (EXEC-CONC-8).
@@ -252,7 +250,6 @@ impl EmbeddedKernel {
             trait_owners: Mutex::new(Arc::new(trait_owners)),
             client_id: client_id.into(),
             ticks: Mutex::new(ticks),
-            mounted: Mutex::new(None),
             frame_effect_results: std::sync::atomic::AtomicBool::new(false),
             fold_order: fold_order::FoldOrder::default(),
             entered: Mutex::new(std::collections::BTreeMap::new()),
@@ -273,6 +270,7 @@ impl EmbeddedKernel {
             .map(|name| MountSeed { r#trait: name, event: crate::effects::response::LifecycleEvent::Init })
             .collect();
         if !seeds.is_empty() {
+            self.record_page_mount(&self.kernel.dispatch_kernel_mounts());
             self.dispatch_mount(&seeds, None, Value::Null).map_err(EntryError::Mount)?;
         }
         Ok(self)
@@ -1099,10 +1097,9 @@ impl EmbeddedKernel {
     /// can fire anything, this kernel's declared ticks and its armed deadlines alike; `None` while nothing is ever due
     /// (no tick declared, or the clock paused).
     pub fn next_wake_in_ms(&self, now_ms: u64) -> Option<u64> {
-        let mounted = self.mounted.lock();
         let clock = self.ticks.lock();
         let deadlines = if clock.is_paused() { None } else { self.kernel.next_deadline_in_ms() };
-        clock.next_due_among(now_ms, mounted.as_ref()).into_iter().chain(deadlines).min()
+        clock.next_due_among(now_ms, |trait_name| self.kernel.trait_mounted(trait_name)).into_iter().chain(deadlines).min()
     }
 
     /// [`Self::frame`] for the client role: the emit cascades stay [`ClientDispatch`]es, which the client kernel posts
@@ -1119,16 +1116,10 @@ impl EmbeddedKernel {
     ) -> Result<Option<FrameParts<D>>, String> {
         let turn = self.kernel.program_turn();
         let due = {
-            let mounted = self.mounted.lock();
             let mut clock = self.ticks.lock();
-            let mut due = clock.due_among(now_ms, || Calendar::at(self.kernel.clock_now() as i64), mounted.as_ref());
+            let mut due = clock.due_among(now_ms, || Calendar::at(self.kernel.clock_now() as i64), |trait_name| self.kernel.trait_mounted(trait_name));
             if !clock.is_paused() {
-                due.extend(
-                    self.kernel
-                        .due_deadline_ticks()
-                        .into_iter()
-                        .filter(|(trait_name, tick)| mounted.as_ref().is_none_or(|m| m.contains(trait_name.as_str())) && (self.kernel.is_armed_tick(tick) || self.kernel.browser_fires_tick(trait_name, tick))),
-                );
+                due.extend(self.kernel.due_deadline_ticks().into_iter().filter(|(trait_name, tick)| self.kernel.tick_runs(trait_name, tick)));
             }
             due
         };
@@ -1412,7 +1403,9 @@ impl EmbeddedKernel {
     /// legs that release them on their hosts. The new mount has entered none yet ([`Self::enter`]).
     pub fn remount(&self, traits: Vec<String>) -> Vec<Left> {
         let turn = self.kernel.program_turn();
-        *self.mounted.lock() = Some(traits.iter().cloned().collect());
+        self.kernel.release_client(&self.client_id);
+        self.record_page_mount(&self.kernel.dispatch_kernel_mounts());
+        self.record_page_mount(&traits);
         turn.remount_traits(traits.clone());
         let mut entered = self.entered.lock();
         let gone = std::mem::take(&mut *entered);
@@ -1548,14 +1541,19 @@ impl EmbeddedKernel {
         Left { orbital, traits, leg }
     }
 
-    /// Add traits to the current mount without dropping those already mounted. The first mount a
-    /// host declares scopes the tick clock to it.
+    /// The kernel's mount ledger holds `traits` for this client: the one record its ticks and its wake read (EXEC-TICK-6).
+    fn record_page_mount(&self, traits: &[String]) {
+        for name in traits {
+            if let Ok(orbital) = self.owning_orbital(name) {
+                self.kernel.mount_client(&self.client_id, &orbital, [name.as_str()]);
+            }
+        }
+    }
+
+    /// Add traits to the current mount without dropping those already mounted.
     pub fn mount(&self, traits: Vec<String>) {
         let turn = self.kernel.program_turn();
-        self.mounted
-            .lock()
-            .get_or_insert_with(BTreeSet::new)
-            .extend(traits.iter().cloned());
+        self.record_page_mount(&traits);
         turn.mount_traits(traits);
     }
 
@@ -1563,9 +1561,9 @@ impl EmbeddedKernel {
     /// the traits the page had entered on their hosts.
     pub fn unmount(&self, traits: Vec<String>) -> Vec<Left> {
         let turn = self.kernel.program_turn();
-        if let Some(mounted) = self.mounted.lock().as_mut() {
-            for t in &traits {
-                mounted.remove(t);
+        for name in &traits {
+            if let Ok(orbital) = self.owning_orbital(name) {
+                self.kernel.unmount_client(&self.client_id, &orbital, [name.as_str()]);
             }
         }
         let left = {

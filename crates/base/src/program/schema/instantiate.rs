@@ -287,12 +287,13 @@ pub fn map_config_event_addresses(td: &mut TraitDefinition, f: &mut AddressMap<'
 }
 
 /// [`map_config_event_addresses`] over a bare knob map: an import's folded
-/// orbital-level config, before its values are substituted into effects.
+/// orbital-level config, before its values are substituted into effects. Answers whether any value's text changed.
 pub fn map_config_fields_event_addresses(
     cfg: &mut crate::collections::IndexMap<String, crate::schema::ConfigField>,
     f: &mut AddressMap<'_>,
-) {
+) -> bool {
     use crate::schema::{join_event_address, split_event_address};
+    let mut changed = false;
     let mut on_value = |current: &str| -> Option<String> {
         let (event, Some(source)) = split_event_address(current) else {
             return None;
@@ -301,9 +302,12 @@ pub fn map_config_fields_event_addresses(
             return None;
         }
         let (event, source) = f(&event, &source)?;
-        Some(join_event_address(&event, Some(&source)))
+        let mapped = join_event_address(&event, Some(&source));
+        changed |= mapped != current;
+        Some(mapped)
     };
     map_fields_event_values(cfg, &mut on_value);
+    changed
 }
 
 pub fn map_fields_event_values(

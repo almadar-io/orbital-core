@@ -1,7 +1,7 @@
 //! Which traits each client has mounted (EXEC-TICK-4): the set a server-role kernel runs mount-scoped ticks for. A
 //! client's entries leave when it unmounts them, when the host releases the client, and when its session is freed
-//! (EXEC-DIST-9). The client role's own enter/leave ledger (`EmbeddedKernel::enter`) emits the `$UNMOUNT` legs this one
-//! consumes.
+//! (EXEC-DIST-9). A browser's kernel holds its one client here too; its enter/leave record (`EmbeddedKernel::enter`) emits
+//! the `$UNMOUNT` legs the server's ledger consumes.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -185,8 +185,12 @@ impl RuntimeKernel {
     }
 
     /// Whether `tick` of `trait_name` fires on this kernel's clock (EXEC-TICK-6): a `[background]` tick always; any other
-    /// while a client holds its trait or while the trait is endpoint-mounted ([`Self::endpoint_mounted`]).
+    /// while a client holds its trait or while the trait is endpoint-mounted ([`Self::endpoint_mounted`]). A browser's
+    /// kernel runs the ticks a browser fires (EXEC-TICK-3) of the traits its page holds.
     pub fn tick_runs(&self, trait_name: &str, tick: &str) -> bool {
+        if self.effect_executor.environment().is_client() {
+            return self.trait_mounted(trait_name) && (super::deadlines::armed_key(tick).is_some() || self.browser_fires_tick(trait_name, tick));
+        }
         super::deadlines::armed_key(tick).is_some()
             || self.tick_of(trait_name, tick).is_some_and(|t| t.background)
             || self.trait_mounted(trait_name)

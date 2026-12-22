@@ -17,8 +17,28 @@ pub fn rename_types_in_payload_fields(fields: &mut [PayloadField], renames: &Ind
     used.into_iter().collect()
 }
 
-/// Retype the payload schemas of a trait's events and emits by `renames`.
+/// True when `renames` would change a payload schema of the trait's events or emits.
+pub fn trait_types_change(td: &TraitDefinition, renames: &IndexMap<String, String>) -> bool {
+    td.state_machine.events.iter().flatten().any(|event| event.payload_schema.as_ref().is_some_and(|fields| tokens_change(fields, renames)))
+        || td.emits.iter().flat_map(|emits| emits.iter()).any(|emit| emit.payload_schema.as_ref().is_some_and(|fields| tokens_change(fields, renames)))
+}
+
+fn tokens_change(fields: &[PayloadField], subs: &IndexMap<String, String>) -> bool {
+    fields.iter().any(|f| {
+        rename_type_token(&f.field_type, subs).is_some_and(|(renamed, _)| renamed != f.field_type)
+            || f.entity.as_deref().and_then(|e| subs.get(e).map(|to| to != e)).unwrap_or(false)
+            || f.projected_from.as_ref().is_some_and(|p| subs.get(&p.type_name).is_some_and(|to| *to != p.type_name))
+            || f.items.as_ref().is_some_and(|item| tokens_change(std::slice::from_ref(&**item), subs))
+            || f.properties.as_ref().is_some_and(|nested| tokens_change(nested, subs))
+            || f.additional_properties.as_ref().is_some_and(|item| tokens_change(std::slice::from_ref(&**item), subs))
+    })
+}
+
+/// Retype the payload schemas of a trait's events and emits by `renames`; a trait they do not change is left untouched.
 pub fn rename_types_in_trait(td: &mut TraitDefinition, renames: &IndexMap<String, String>) {
+    if !trait_types_change(td, renames) {
+        return;
+    }
     td.state_machine.edit(|machine| {
         for event in machine.events.iter_mut().flatten() {
             if let Some(payload) = event.payload_schema.as_mut() {
@@ -103,6 +123,32 @@ mod tests {
         assert_eq!(rename_type_token("[Task?]", &subs), Some(("[Job?]".into(), "Job".into())));
         assert_eq!(rename_type_token("Task?", &subs), Some(("Job?".into(), "Job".into())));
         assert_eq!(rename_type_token("Other", &subs), None);
+    }
+
+    fn trait_with(payload_type: &str) -> TraitDefinition {
+        crate::json_value::from_json_value(&serde_json::json!({
+            "name": "T", "linkedEntity": "Row",
+            "stateMachine": {
+                "states": [{"name": "idle", "isInitial": true}],
+                "events": [{"key": "GO", "payloadSchema": [{"name": "v", "type": "object", "properties": [{"name": "w", "type": payload_type}]}]}],
+                "transitions": [{"from": "idle", "to": "idle", "event": "GO"}]
+            }
+        }))
+        .expect("trait")
+    }
+
+    #[test]
+    fn a_trait_naming_a_renamed_type_changes() {
+        let mut td = trait_with("[Task]");
+        assert!(trait_types_change(&td, &renames()));
+        rename_types_in_trait(&mut td, &renames());
+        assert!(!trait_types_change(&td, &renames()));
+        assert!(serde_json::to_string(&td).expect("serializes").contains("[Job]"));
+    }
+
+    #[test]
+    fn control_a_trait_naming_no_renamed_type_does_not_change() {
+        assert!(!trait_types_change(&trait_with("string"), &renames()));
     }
 
     #[test]

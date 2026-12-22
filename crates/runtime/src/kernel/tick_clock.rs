@@ -234,18 +234,18 @@ impl TickClock {
     /// been captured by a pass, the rest of its phase for an interval, the rest of its once-a-second check for a cron;
     /// `None` when paused or nothing is declared. A pass earlier than this fires nothing, so a host need not wake sooner.
     pub fn next_due_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.next_due_among(now_ms, None)
+        self.next_due_among(now_ms, |_| true)
     }
 
-    /// [`Self::next_due_in_ms`] over the ticks of the traits in `mounted` only, as [`Self::due_among`] passes them: a tick
+    /// [`Self::next_due_in_ms`] over the ticks of the `mounted` traits only, as [`Self::due_among`] passes them: a tick
     /// that cannot fire never asks for a pass.
-    pub fn next_due_among(&self, now_ms: u64, mounted: Option<&BTreeSet<String>>) -> Option<u64> {
+    pub fn next_due_among(&self, now_ms: u64, mounted: impl Fn(&str) -> bool) -> Option<u64> {
         if self.paused {
             return None;
         }
         self.entries
             .iter()
-            .filter(|entry| mounted.is_none_or(|m| m.contains(entry.trait_name.as_str())))
+            .filter(|entry| mounted(entry.trait_name.as_str()))
             .map(|entry| {
                 let left = |period: u64, accumulated: u64| match entry.last_ms {
                     None => 0,
@@ -290,24 +290,24 @@ impl TickClock {
         now_ms: u64,
         calendar: impl FnMut() -> Calendar,
     ) -> Vec<(Shared<String>, Shared<String>)> {
-        self.due_among(now_ms, calendar, None)
+        self.due_among(now_ms, calendar, |_| true)
     }
 
-    /// [`Self::due`] over the ticks of `mounted` traits only (`None`: every trait). An unmounted
+    /// [`Self::due`] over the ticks of the `mounted` traits only. An unmounted
     /// trait's ticks neither fire nor accumulate; its timestamp is cleared, so a remount only
     /// captures it on the next pass.
     pub fn due_among(
         &mut self,
         now_ms: u64,
         mut calendar: impl FnMut() -> Calendar,
-        mounted: Option<&BTreeSet<String>>,
+        mounted: impl Fn(&str) -> bool,
     ) -> Vec<(Shared<String>, Shared<String>)> {
         if self.paused {
             return Vec::new();
         }
         let mut due = Vec::new();
         for entry in &mut self.entries {
-            if mounted.is_some_and(|m| !m.contains(entry.trait_name.as_str())) {
+            if !mounted(entry.trait_name.as_str()) {
                 entry.last_ms = None;
                 continue;
             }
