@@ -79,6 +79,7 @@ fn schema_with(create_policy: serde_json::Value, edit: impl FnOnce(&mut serde_js
                     { "from": "idle", "to": "idle", "event": "CHECK", "effects": [["access-check", { "entity": "ChatMessage", "action": "create", "row": "@payload.data", "identity": { "id": "ann" } }, route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "EDIT", "effects": [["persist", "update", "ChatMessage", "@payload.data", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "DROP", "effects": [["persist", "delete", "ChatMessage", "@payload.id", { "where": ["fn", "row", ["array/includes", "@held.ChannelMember.channel", "@row.channel"]] }]] },
+                    { "from": "idle", "to": "idle", "event": "PURGE", "effects": [["persist", "delete", "ChatMessage", "@payload.id", route.clone()]] },
                     { "from": "idle", "to": "idle", "event": "ADD","effects": [["persist", "create", "ChatMessage", "@payload.data", route]] }
                 ] } }],
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Chat" }] }]
@@ -522,4 +523,95 @@ fn control_an_entity_with_no_field_rules_reads_no_membership_for_an_update() {
     };
     assert_eq!(asked(None), 0);
     assert!(asked(Some(held())) > 0);
+}
+
+const STORE_TEXT: &str = "relation \"chatmessages_v2\" does not exist";
+
+/// The persist result of `event` by `ann`, and the host's rows, on a host that answers every single-row read with
+/// `row_answer` when there is one.
+fn over_a_row_answer(schema: OrbitalSchema, row_answer: Option<Result<Value, String>>, event: &str, payload: serde_json::Value) -> (EffectResult, Arc<InMemoryEntityCache>) {
+    let host = Arc::new(InMemoryEntityCache::new());
+    let rows = InMemoryEntityCache::new();
+    seed(&rows);
+    for (entity, store) in [("ChannelMember", "channelmembers"), ("ChatMessage", "chatmessages")] {
+        for row in rows.list(entity).unwrap() {
+            host.create(store, &row).unwrap();
+        }
+    }
+    let kernel = kernel_of(schema, Arc::new(HostAnswered));
+    let answering = host.clone();
+    let _sink = hosted(&kernel, answers(move |_: &_, request: &IoRequest| match (request, &row_answer) {
+        (IoRequest::ReadRow { .. }, Some(row)) => IoAnswer::Row(row.clone()),
+        (request, _) => BlockingHost { source: &*answering, service: None, substrate: None }.answer(request),
+    }));
+    let persist = results(&kernel, "ann", event, payload)
+        .into_iter()
+        .find(|r| matches!(r.effect, Effect::Persist { .. }))
+        .expect("the persist is reported");
+    (persist, host)
+}
+
+fn over_an_unreadable_row(schema: OrbitalSchema, unreadable: bool, event: &str, payload: serde_json::Value) -> EffectResult {
+    let row_answer = unreadable.then(|| Err(STORE_TEXT.to_string()));
+    over_a_row_answer(schema, row_answer, event, payload).0
+}
+
+#[test]
+fn control_a_persist_read_of_an_absent_restricted_row_still_answers_not_found() {
+    let (absent, _) = over_a_row_answer(schema(), Some(Ok(Value::Null)), "READ", json!({}));
+    assert!(matches!(absent.outcome, EffectOutcome::Failed) && absent.code.is_none() && !absent.unevaluated, "{absent:?}");
+    let error = absent.error.as_deref().unwrap_or_default();
+    assert!(error.contains("not found") && !error.contains("the row read failed"), "{absent:?}");
+}
+
+/// `ChatMessage` whose delete carries no guard while its `@read` is judged per row, so the row is read before it.
+fn unguarded_delete_schema() -> OrbitalSchema {
+    schema_with(own(), |message| message["access_waivers"] = json!({ "delete_anyone": true }))
+}
+
+#[test]
+fn a_failed_read_before_an_unguarded_delete_fails_it_with_no_store_text() {
+    let (failed, host) = over_a_row_answer(unguarded_delete_schema(), Some(Err(STORE_TEXT.to_string())), "PURGE", json!({ "id": "a" }));
+    assert!(matches!(failed.outcome, EffectOutcome::Failed) && failed.code.is_none() && !failed.unevaluated, "{failed:?}");
+    let error = failed.error.as_deref().unwrap_or_default();
+    assert!(error.contains("the row read failed") && !error.contains("chatmessages_v2"), "{failed:?}");
+    assert!(host.find("chatmessages", "a").unwrap().is_some(), "nothing is deleted");
+}
+
+#[test]
+fn control_an_unguarded_delete_lands_when_the_row_reads() {
+    let (done, host) = over_a_row_answer(unguarded_delete_schema(), None, "PURGE", json!({ "id": "a" }));
+    assert!(matches!(done.outcome, EffectOutcome::Executed), "{done:?}");
+    assert!(host.find("chatmessages", "a").unwrap().is_none());
+}
+
+/// The persist read, the update judged on its row, and the row `@derived` fields are computed over.
+fn judged_reads() -> [(&'static str, OrbitalSchema, &'static str, serde_json::Value); 3] {
+    let edit = json!({ "data": { "id": "a", "body": "edited" } });
+    let derived = schema_with(own(), |message| {
+        message["fields"].as_array_mut().unwrap().push(json!({ "name": "joined", "type": "boolean", "derived": held() }));
+    });
+    [
+        ("read", schema(), "READ", json!({})),
+        ("judged row", body_ruled_schema(Some(held())), "EDIT", edit.clone()),
+        ("derived row", derived, "EDIT", edit),
+    ]
+}
+
+#[test]
+fn a_failed_read_an_access_decision_needs_tells_the_program_no_store_text() {
+    for (name, schema, event, payload) in judged_reads() {
+        let failed = over_an_unreadable_row(schema, true, event, payload);
+        assert!(matches!(failed.outcome, EffectOutcome::Failed) && failed.code.is_none() && !failed.unevaluated, "{name}: {failed:?}");
+        let error = failed.error.as_deref().unwrap_or_default();
+        assert!(error.contains("`ChatMessage`") && error.contains("the row read failed") && !error.contains("chatmessages_v2"), "{name}: {failed:?}");
+    }
+}
+
+#[test]
+fn control_the_same_persists_land_when_the_row_reads() {
+    for (name, schema, event, payload) in judged_reads() {
+        let done = over_an_unreadable_row(schema, false, event, payload);
+        assert!(matches!(done.outcome, EffectOutcome::Executed), "{name}: {done:?}");
+    }
 }

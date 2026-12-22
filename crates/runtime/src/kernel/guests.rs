@@ -103,8 +103,8 @@ pub struct GuestSession {
     pub(crate) snapshots: Arc<super::guest_snapshots::Snapshots>,
     /// A client-role guest (`program/open { role: "client" }`): its dispatches answer the legs it plans.
     pub(crate) client: Option<ClientGuest>,
-    /// The host viewer a hosted dispatch was made for: set on the per-dispatch copy of the session, never on the stored one,
-    /// so it reaches that run alone (G-CROSS-939).
+    /// Who a hosted dispatch steps as and its answer is judged for: set on the per-dispatch copy of the session, never
+    /// on the stored one (G-CROSS-939).
     host_viewer: Option<super::HostViewer>,
 }
 
@@ -366,6 +366,21 @@ struct Stepped<'a> {
     outcomes: &'a [(String, ProcessEventResult)],
     seed_trait: &'a str,
     event: &'a str,
+    ran_as: RanAs<'a>,
+}
+
+/// Who a guest's step ran as: whom its answer's rows are judged for.
+enum RanAs<'a> {
+    /// A client-role guest: a server already judged its rows for its own client.
+    ServerJudged,
+    /// The guest session `session` (`None`: the program session), entered with the host's viewer when `entered`.
+    Session { entered: Option<&'a super::HostViewer>, session: Option<&'a str> },
+    /// Each outcome in its own guest session, in outcome order.
+    Each(&'a [Option<Arc<str>>]),
+}
+
+impl RanAs<'_> {
+    const PROGRAM: Self = Self::Session { entered: None, session: None };
 }
 
 /// What a guest answer says beyond its step; the default says nothing more.

@@ -178,6 +178,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: yes (type system).
 - **G-ORBITAL-CORE-434** [mechanical] — Dispatch, intake, render and store hot paths allocate per event and deep-clone immutable data (Rust Guidelines 18): held rows, outcomes, the GpuTable base and legs are cloned instead of shared; lookups build a key `String` per call (`client_origin.rs:83`); step_io Arcs are built eagerly; instant canonicalization walks twice; `quiet_now` is computed per session pass; `pattern_props` re-walks subtrees per level. Fix: `Arc` sharing, borrowed or nested-map keys, lazy step_io, one-pass canonicalization from the declared shape, one mutating strip pass; measured on `p_086_*`. Occurrences (P-097 review of erlang → main, 2026-12-21; findings R066). Open: (R066 remainder) with server legs, `ByTopology::of_legs` still deep-clones `DispatchLegs` and `ClientKernel::plan` clones legs (crates/runtime/src/client/client_kernel.rs); sharing needs an `Arc` in a serialized, TS-exported type (owner-decision). Kept store reads (crates/runtime/src/kernel/store_park.rs) are indexed by a hash of borrowed fields; predicates are not hashed because `Value` has no `Hash`. Prevention rung: none (cost; held by the P-086 meter and bench gate).
+  Remainder after 2026-12-22 (legs shared by Arc): `ClientKernel::plan` still copies `dispatch.server_legs` and the stateful leg once per plan; posting makes one copy while the plan is held.
   Severity: medium.
   Root cause: OK8.
   Evidence: finding.
@@ -193,6 +194,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
 - **G-ORBITAL-CORE-456** [mechanical] — The row asks in crates/runtime/src/kernel/resumable/io_port_rows.rs use two answerer predicates (`!in_step()` and `at_hand()`); unifying them changes behaviour and is being fixed (P-097 review finding R160). Prevention rung: none.
+  2026-12-22: `answer_outside_a_step` no longer falls back to the source when the host's answerer was offered an ask and declined (it is unprovided); in a step a declined ask still parks.
   Severity: low.
   Root cause: one-off.
   Evidence: finding.
@@ -637,12 +639,21 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Validate-preventable: no.
 
 - **G-ORBITAL-CORE-544** [owner-decision] — A value leaving the kernel for a client does not say which entity its rows belong to, so rows are judged by the wrong entity, judged as an envelope, or not judged at all. Owner: orbital-core runtime (`kernel/viewer_scope.rs`, `effects/live_push.rs`, `effects/response.rs`, `effects/executor/persist.rs`, `kernel/client_leg.rs`). Symptom and paths: (1) peer live items are judged by the EMITTING trait's linked entity (`viewer_scope.rs:740-757` `live_item_visible_to`; also `kernel/live.rs:300`, `:436`, `embed/server.rs:1821`), so a trait bound to open A that persists or emits rows of owner-scoped or `@read server` B sends them to every peer. An unresolved trait or entity is now an error, not a delivery. (2) What is judged is often the payload envelope, not a row: `effects/live_push.rs:158-163` `judged_rows` treats any object as one row (only the `{data,before}` envelope is opened; a non-object becomes `{}`). A relayed server tick has no payload, and `live_item_visible_to` judges an empty object in its place (`effects/live_push.rs` `judged_rows`; node host path `driveDue` -> `relayTick` -> `live_publish`): a negated or `@user`-only rule delivers, an owner rule drops, a rule that errors fails the stream on every tick; no row data leaves, only the tick's existence. Two traits with one tick name coalesce in the relay (`embed/tick_relay.rs`, key `(client_id, orbital, event)`). Owner call: a payload-less server tick is either not relayed to peers, or admitted by the entity-level gate alone. A list payload `{rows:[..]}` is judged as a row with none of the entity's fields: a negated rule (`not @entity.private`) sends the whole list to peers, an owner-equality rule withholds all of it. (3) Origin items are never read-judged (`effects/live_push.rs:341-350` `delivered_to`). (4) The direct response: a persist's success payload, the `before:` row (`effects/executor/persist.rs`, `persistence.find` in `persist_written`), the written row, and rows fetched by program-session steps reach the causing client with no `@read` check; `kernel/client_leg.rs:216-260` `client_view`/`browser_rows` trims by what the page reads, never by `@read`. Rows a viewer's own step fetched are scoped at fetch, but that step runs with `client_step=false`, so `@read server` does not refuse it and what it fetched can reach the client in the response or frames. (5) A client-posted tick request supplies both payload and source trait, so the sender picks which entity's `@read` judges it. (6) A registered trait with no linked entity that emits to peers is withheld with a stream error since core 24ed165c (before: delivered to all). Reproduction (by reading, not run): (a) trait linked to open `Note` persists a row of owner-scoped `Secret` with a second viewer subscribed: the peer receives it; (b) emit `{rows:[private rows]}` from a trait whose entity has a negated `@read`: the peer receives the list; (c) as viewer B, fire a server step that fetches `@read server` rows: they are in the response. Class fix: emits and responses carry the entity of each row set, and one kernel filter where a value leaves for a client judges rows, never envelopes (a wire-shape change). Two conforming behaviors await the owner for a refused row: the event stays and loses its fields, or the writer's own success answer is declared not a read. Prevention rung: (3) a kernel twin test per door once ruled. Owner ruling 2026-12-22 on G-ORBITAL-CORE-543 occurrence 3: "origin client is read-filtered"; the gate cannot simply be applied in `delivered_to` because completions, running-call messages and error payloads are not rows and would be withheld with them, so the design is the open decision.
+  - Open occurrence (2026-12-22): rows in these declared positions are still not judged by the client row filter. `Map string @user` or `[@user]` on an ENTITY field lowers to a shapeless object, so the identity type is lost (fix in orbital-lolo `lower_type_expr`).
+  - Open occurrence (2026-12-22): a field typed opaque `object`, `array` or `json`; `@payload <sibling>` members; a union of an entity and a struct (the struct can be wrongly removed).
+  - Open occurrence (2026-12-22): rows inside literal `render-ui` trees and host-ask arguments; a trait's own scalar frame field copied from a row.
+  - Open occurrence (2026-12-22): a listen with a payload mapping moves rows to keys the emitter's row sites do not name; a trait re-emits a delete payload under its own untagged event.
+  - Open occurrence (2026-12-22): delete notices for row-ruled entities are withheld on OTHER server instances (the kept row lives in one kernel); a batch on a store without batch support can read the deleted row twice.
+  - Open occurrence (2026-12-22): a guest answer's `rendered` paints and `hostAsks` arguments are not judged (same limit as render trees elsewhere).
+  - Open occurrence (2026-12-22): a hosted tick-stream pass is judged for the guest's program session because its outcomes carry no session.
+  - Open occurrence (2026-12-22): a guest step that itself signs in or out is judged by the identity bound when it ends.
   Severity: critical.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
 
 - **G-ORBITAL-CORE-545** [owner-decision] — A peer live push whose `@read` names `@held` reads the memberships in place (`kernel/viewer_scope.rs` `retain_readable_by`), so on a host that answers later the peer's stream fails. Owner: orbital-core runtime. Ruling owed: how a live push waits. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a kernel test of a live push under `@held` over a later-answering store.
+  Status 2026-12-22: not written. The old plan no longer fits (judging is the whole row filter per item; no place to hold a parked judging; a host cannot learn a late verdict without a fact-only `streams` field on the wake answer). Re-planned in its own wave after the row-filter commit. Today: nothing leaks; on a later-answering host a peer whose `@read` names `@held` gets a stream error.
   Severity: high.
   Root cause: one-off.
   Evidence: finding.
@@ -733,7 +744,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: yes (orb validate rule).
 
-- **G-ORBITAL-CORE-560** [owner-decision] — A write refused because memberships could not be read answers with the raw store error text. Owner: orbital-core runtime (`effects/executor/persist.rs`, `persist_batch.rs`, `stores/entity_access.rs` `unjudged_held`). Options: answer a fixed "the access rule could not be judged" and log the store text, or keep sending the store text. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a failing-membership case asserting the completion's message.
+- **G-ORBITAL-CORE-560** [owner-decision] — Remaining after the fixed-message change: ordinary store failures with no access decision still carry the store's text to the failure route. Owner: orbital-core runtime (`effects/executor/persist.rs`, `persist_batch.rs`, `stores/entity_access.rs` `unjudged_held`). Reproduce: by reading, not run. Prevention rung: (3) verifiers: a failing-membership case asserting the completion's message.
   Severity: medium.
   Root cause: one-off.
   Evidence: finding.
@@ -775,7 +786,37 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-567`
+- **G-ORBITAL-CORE-567** [mechanical] — The shell-evaluator wall (`SHELL_EVALUATOR_REACHES` in orbital-integration-tests `workspace_grepwall.rs`) walks only `.rs` files, so it guards nothing in TypeScript (`fn-form-lambda.ts:235` evaluates at paint unlisted). Owner: orbital-integration-tests. Reproduce: read the wall's file walk. Prevention rung: (3) verifiers: the wall also walks the TypeScript sources.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-568** [mechanical] — A client tick heard through a renaming listen (`X -> Y`) is not relayed to peers: `relayed_emitter` requires the listen's trigger to equal the event name. Owner: orbital-core runtime (`kernel/cascade.rs`). Not established whether this predates 2026-12-22. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a kernel test of a relayed tick through a renaming listen.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-569** [mechanical] — `get_state_render_effects` and the render store's `stale` skip the field stamping and null stripping that `kernel/step_effects.rs` applies. Owner: orbital-core runtime (`kernel/repaint.rs`, `client/render_store.rs`). Reproduce: found by reading, not run. Prevention rung: (3) verifiers: a test comparing a repaint with the step's paint.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-570** [owner-decision] — An unhosted guest (run by the opener's own kernel) with no sign-in of its own steps as anonymous even when the opener is signed in, while a hosted one steps as the opener. Owner ruling 2026-12-22: the app's own sign-in, else the opener's viewer, else anonymous. Owner: orbital-core runtime (guests). Reproduce: by reading, not run. Prevention rung: (3) verifiers: a twin test of hosted and unhosted guests.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-571** [mechanical] — The no-I/O-pool ask hand-off (gap 1270 work, 2026-12-22) is compiled only for wasm32 and no native test reaches it; asks from a handed-off turn carry no client id, locale or session. No specific program was shown to reach it. Owner: orbital-core runtime. Prevention rung: (3) verifiers: a wasm-target test.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-572`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

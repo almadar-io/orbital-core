@@ -86,7 +86,8 @@ fn embedded_dispatch(embedded: &EmbeddedKernel, topology: HostTopology, trait_na
         .legs
         .into_iter()
         .map(|planned| {
-            let request = if planned.keeps_state { planned.leg } else { embedded.stateful_leg(planned.leg) };
+            let leg_request = std::sync::Arc::unwrap_or_clone(planned.leg);
+            let request = if planned.keeps_state { leg_request } else { embedded.stateful_leg(leg_request) };
             leg(kind, &planned.orbital, &request)
         })
         .collect()

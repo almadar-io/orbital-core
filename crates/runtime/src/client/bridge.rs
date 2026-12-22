@@ -19,6 +19,7 @@ use crate::kernel::AwaitingTrait;
 use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::value::Value;
+use std::sync::Arc;
 
 /// Whether a host keeps the circuit state between requests: the one declared fact of a connection that picks which of
 /// the kernel's planned legs a client posts (EXEC-DIST-2, -5, -11). The host declares it in its `/register` answer
@@ -51,7 +52,7 @@ impl HostTopology {
 #[serde(rename_all = "camelCase")]
 pub struct PlannedLeg {
     pub orbital: String,
-    pub leg: EventRequest,
+    pub leg: Arc<EventRequest>,
     /// Posted as planned; otherwise shaped for a host that holds the circuit state (`EmbeddedKernel::stateful_leg`).
     pub keeps_state: bool,
     pub already_delivered: Vec<(String, String)>,
@@ -60,7 +61,7 @@ pub struct PlannedLeg {
 impl PlannedLeg {
     /// A leg a fold owes the host, posted as the kernel planned it.
     pub fn follow_on(routed: RoutedLeg) -> Self {
-        Self { orbital: routed.orbital, leg: routed.leg, keeps_state: true, already_delivered: Vec::new() }
+        Self { orbital: routed.orbital, leg: Arc::new(routed.leg), keeps_state: true, already_delivered: Vec::new() }
     }
 }
 
@@ -117,7 +118,7 @@ impl HostTopology {
             let keeps_state = self == Self::CarriesCircuitState || matches!(mode, DispatchMode::HybridClientOnly);
             let mut legs: Vec<PlannedLeg> = server_legs
                 .into_iter()
-                .map(|routed| PlannedLeg { orbital: routed.orbital, leg: routed.leg, keeps_state, already_delivered: Vec::new() })
+                .map(|routed| PlannedLeg { orbital: routed.orbital, leg: Arc::new(routed.leg), keeps_state, already_delivered: Vec::new() })
                 .collect();
             if let Some((last, rest)) = legs.split_last_mut() {
                 for leg in rest {
@@ -131,7 +132,7 @@ impl HostTopology {
             (Self::HoldsCircuitState, Some(stateful)) => PlannedDispatch {
                 legs: vec![PlannedLeg {
                     orbital: stateful.orbital,
-                    leg: stateful.leg,
+                    leg: Arc::new(stateful.leg),
                     keeps_state: true,
                     already_delivered,
                 }],
@@ -188,13 +189,19 @@ impl ByTopology<PlannedDispatch> {
 
     /// What `legs` posts to a host of each topology.
     pub fn of_legs(legs: DispatchLegs) -> Self {
-        // With no server leg a host that carries the circuit state is posted nothing, so nothing is copied for it.
-        let carries = if legs.server_legs.is_empty() {
-            PlannedDispatch::default()
+        let server_backed = !legs.server_legs.is_empty();
+        let holds = HostTopology::HoldsCircuitState.plan_dispatch(legs);
+        // With no server leg a host that carries the circuit state is posted nothing.
+        let carries = if server_backed {
+            let mut carries = holds.clone();
+            for leg in &mut carries.legs {
+                leg.keeps_state = true;
+            }
+            carries
         } else {
-            HostTopology::CarriesCircuitState.plan_dispatch(legs.clone())
+            PlannedDispatch::default()
         };
-        ByTopology { carries, holds: HostTopology::HoldsCircuitState.plan_dispatch(legs) }
+        ByTopology { carries, holds }
     }
 }
 

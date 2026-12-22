@@ -114,15 +114,38 @@ impl EffectExecutor {
         persistence: &dyn PersistenceHandler,
         entity_type: &str,
         entity_id: &str,
+        judged: bool,
         code: &mut RefusedAs,
     ) -> Result<Value, String> {
-        match persistence.find(entity_type, entity_id)? {
+        match persistence.find(entity_type, entity_id).map_err(|cause| Self::row_unread_if(judged, persistence, entity_type, cause))? {
             Some(row) => Ok(row),
             None => {
                 *code = RefusedAs::Code(ServerEffectCode::NotFound);
                 Err(format!("{entity_type} {entity_id} not found"))
             }
         }
+    }
+
+    /// Whether an access rule judges the row of a write of `operation`.
+    fn rules_judge_row(policies: Option<&EntityAccessPolicies>, operation: PersistOperation) -> bool {
+        Self::guard_directive(policies, operation).is_some()
+            || (matches!(operation, PersistOperation::Update | PersistOperation::Upsert)
+                && policies.is_some_and(|p| p.update.is_some() || !p.field_updates.is_empty()))
+    }
+
+    fn row_unread_if(judged: bool, persistence: &dyn PersistenceHandler, entity_type: &str, cause: String) -> String {
+        match judged {
+            true => Self::row_unread(persistence, entity_type, cause),
+            false => cause,
+        }
+    }
+
+    /// The failure of a read an access decision depends on. A suspended read has no answer yet, so nothing is logged.
+    fn row_unread(persistence: &dyn PersistenceHandler, entity_type: &str, cause: String) -> String {
+        if persistence.suspended() {
+            return cause;
+        }
+        crate::entity_access::ReadFault::unjudged(entity_type, crate::entity_access::Unjudged::Rows, &cause).to_string()
     }
 
     /// Whether a delete of `entity_type` keeps the removed row: its client read is decided by the row.
@@ -189,7 +212,12 @@ impl EffectExecutor {
                         let held = (entity_type.to_string(), entity_id);
                         basis = match view.get(&held) {
                             Some(row) => row.clone(),
-                            None => persistence.find(entity_type, &held.1).map_err(|message| (message, RefusedAs::Plain))?,
+                            None => persistence
+                                .find(entity_type, &held.1)
+                                .map_err(|cause| {
+                                    let judged = Self::rules_judge_row(policies, operation);
+                                    (Self::row_unread_if(judged, persistence, entity_type, cause), RefusedAs::Plain)
+                                })?,
                         };
                         key = Some(held);
                     }
@@ -393,7 +421,7 @@ impl EffectExecutor {
                 || match persistence.find(entity_type, entity_id) {
                     Ok(Some(row)) => !row_where.matches(&row),
                     Ok(None) => true,
-                    Err(e) => return Some(Err(e)),
+                    Err(e) => return Some(Err(Self::row_unread(persistence, entity_type, e))),
                 };
             if rejected_by_where {
                 outcome = RowWriteOutcome::NotFound;
@@ -546,8 +574,9 @@ impl EffectExecutor {
         let id = id.as_str();
         let table = self.access_table();
         let policies = table.get(entity_type);
-        let existing = if policies.is_some_and(|p| p.update.is_some() || !p.field_updates.is_empty()) {
-            persistence.find(entity_type, id)?
+        let judged = Self::rules_judge_row(policies, PersistOperation::Upsert);
+        let existing = if judged {
+            persistence.find(entity_type, id).map_err(|cause| Self::row_unread(persistence, entity_type, cause))?
         } else {
             None
         };
@@ -583,7 +612,7 @@ impl EffectExecutor {
         }
         let existing = match existing {
             Some(row) => Some(row),
-            None => persistence.find(entity_type, id)?,
+            None => persistence.find(entity_type, id).map_err(|cause| Self::row_unread_if(judged, persistence, entity_type, cause))?,
         };
         let Some(existing) = existing else {
             return persistence.create(entity_type, data).inspect_err(|_| *written = Written::Unknown { key: id.to_string(), sent: data.clone() });
@@ -694,7 +723,16 @@ impl EffectExecutor {
             ReadScope::Scoped(policy) => Some(policy),
             ReadScope::Unscoped => None,
         };
-        let mut rows = vec![persistence.read(entity_type, entity_id)?];
+        // Absence is typed only by `find` (`Ok(None)`); `read` then words the miss.
+        let held = match &policy {
+            Some(_) => persistence.find(entity_type, entity_id).map_err(|cause| Self::row_unread(persistence, entity_type, cause))?,
+            None => None,
+        };
+        let row = match held {
+            Some(row) => row,
+            None => persistence.read(entity_type, entity_id)?,
+        };
+        let mut rows = vec![row];
         crate::entity_access::apply_read_access(&mut rows, policy.as_ref(), None, ctx, entity_type).map_err(|fault| {
             *code = RefusedAs::Unevaluated;
             fault.to_string()
@@ -842,6 +880,7 @@ impl EffectExecutor {
                             persistence.as_ref(),
                             entity_type,
                             &entity_id,
+                            Self::rules_judge_row(policies, operation),
                             &mut code,
                         )
                         .and_then(|existing| Self::where_holds(row_where.as_ref(), existing, entity_type, &entity_id, &mut code))
@@ -869,7 +908,10 @@ impl EffectExecutor {
                         Self::write_guard(operation, policy, ctx, declared_required).ok().flatten(),
                         row_where.clone(),
                     ).is_none() {
-                        persistence.find(entity_type, &entity_id).map(|row| gone = row)
+                        persistence
+                            .find(entity_type, &entity_id)
+                            .map(|row| gone = row)
+                            .map_err(|cause| Self::row_unread(persistence.as_ref(), entity_type, cause))
                     } else {
                         Ok(())
                     } {
@@ -893,7 +935,13 @@ impl EffectExecutor {
                             Some(pushed) => pushed,
                             None => match gone.clone() {
                                 Some(row) => Ok(row),
-                                None => Self::existing_row(persistence.as_ref(), entity_type, &entity_id, &mut code),
+                                None => Self::existing_row(
+                                    persistence.as_ref(),
+                                    entity_type,
+                                    &entity_id,
+                                    Self::rules_judge_row(policies, operation),
+                                    &mut code,
+                                ),
                             }
                             .and_then(|existing| Self::where_holds(row_where.as_ref(), existing, entity_type, &entity_id, &mut code))
                             .and_then(|existing| {

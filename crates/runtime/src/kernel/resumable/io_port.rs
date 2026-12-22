@@ -156,6 +156,14 @@ fn cannot_enter_a_kernel(request: &IoRequest) -> bool {
         || matches!(request, IoRequest::Os { .. } | IoRequest::Clock | IoRequest::Random { .. } | IoRequest::Secret { .. } | IoRequest::CallService { .. })
 }
 
+enum Installed {
+    /// The ask is not the installed answerer's, or none is installed.
+    NotOffered,
+    Answered(IoAnswer),
+    /// The host's answerer was offered the ask and gave no answer of the kind it calls for.
+    Declined,
+}
+
 impl Drop for AnswerNow<'_> {
     fn drop(&mut self) {
         let previous = self.previous.take();
@@ -798,18 +806,19 @@ impl IoPort {
         self.with_now(&self.now_slot(), |now| now.is_some())
     }
 
-    /// The installed answerer's answer to `request`, or `None` when none is installed, the ask is of a kind that can start
-    /// a dispatch (it parks instead), the answerer cannot answer at once, or its answer is not the kind the request calls
-    /// for. The answerer is out of the port while it answers, so the I/O it makes goes to the host handlers.
-    fn answer_installed(&self, request: &IoRequest) -> Option<IoAnswer> {
+    /// What the installed answerer makes of `request`. The answerer is out of the port while it answers, so the I/O it
+    /// makes goes to the host handlers.
+    fn answer_installed(&self, request: &IoRequest) -> Installed {
         if self.contained_guest_ask(request) {
-            return Some(super::hosts::unprovided_answer(request));
+            return Installed::Answered(super::hosts::unprovided_answer(request));
         }
         if !cannot_enter_a_kernel(request) || self.local_entity(request).is_some() {
-            return None;
+            return Installed::NotOffered;
         }
         let slot = self.now_slot();
-        let installed = self.with_now(&slot, Option::take)?;
+        let Some(installed) = self.with_now(&slot, Option::take) else {
+            return Installed::NotOffered;
+        };
         let answered = match &installed {
             NowCall::Host(call) => call(request),
             // A host's port asks are its host's, never the kernel's answerer's (EXEC-BOUND); an `os/` ask the kernel's
@@ -828,8 +837,15 @@ impl IoPort {
                 Some(check.checked_answer(request, self.answer_here(request)))
             }
         };
+        let unanswered = match &installed {
+            NowCall::Host(_) => Installed::Declined,
+            NowCall::Kernel(_) => Installed::NotOffered,
+        };
         self.with_now(&slot, |now| *now = Some(installed));
-        answered.filter(|answer| answer.answers(request))
+        match answered.filter(|answer| answer.answers(request)) {
+            Some(answer) => Installed::Answered(answer),
+            None => unanswered,
+        }
     }
 
     /// The answer of a guest with no host to a parked ask: it answers what its own port holds without a host (its rows of
@@ -1084,15 +1100,19 @@ impl IoPort {
             drop(slot);
             let answered = self.answer_installed(&request);
             slot = step.ledger();
-            if let Some(answer) = answered {
-                let ledger = &mut *slot;
-                if ledger.journal.capacity() == 0 {
-                    ledger.journal.reserve_exact(2);
+            match answered {
+                Installed::Answered(answer) => {
+                    let ledger = &mut *slot;
+                    if ledger.journal.capacity() == 0 {
+                        ledger.journal.reserve_exact(2);
+                    }
+                    ledger.journal.push(Exchange::new(request, answer.clone()));
+                    let at = ledger.journal.len() - 1;
+                    ledger.claimed.claim(at);
+                    return Asked::Answer(answer);
                 }
-                ledger.journal.push(Exchange::new(request, answer.clone()));
-                let at = ledger.journal.len() - 1;
-                ledger.claimed.claim(at);
-                return Asked::Answer(answer);
+                // A step parks what was not answered at once.
+                Installed::NotOffered | Installed::Declined => {}
             }
         }
         let ledger = &mut *slot;
@@ -1156,15 +1176,17 @@ impl IoPort {
         crate::store_driver::failed_answer(request, self.store_off_path(entity))
     }
 
-    /// An ask with no step in flight is answered in place: by the answerer installed on the port when it answers, else
-    /// by the port's own source, service, substrate and `os` answerer, except a row ask on a store-bound entity, which fails.
+    /// An ask with no step in flight is answered in place: by the answerer installed on the port when it is offered the
+    /// ask (unprovided when it declines), else by the port's own source, service, substrate and `os` answerer; a row ask
+    /// on a store-bound entity fails.
     fn answer_outside_a_step(&self, request: &IoRequest) -> IoAnswer {
         if let Some(answer) = self.store_bound_failure(request) {
             return answer;
         }
         match self.answer_installed(request) {
-            Some(answer) => answer,
-            None => self.answer_here(request),
+            Installed::Answered(answer) => answer,
+            Installed::Declined => super::hosts::unprovided_answer(request),
+            Installed::NotOffered => self.answer_here(request),
         }
     }
 

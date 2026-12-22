@@ -902,6 +902,8 @@ impl<'a> Lexer<'a> {
                 line,
                 col,
             })?;
+            // A zero literal has no sign (integer zero already has none).
+            let value = if value == 0.0 { 0.0 } else { value };
             self.tokens.push(Token {
                 kind: TokenKind::Number(value),
                 span: Span::new(line, col, buf.len() as u16),
@@ -1096,6 +1098,14 @@ mod tests {
             kinds("2.5 -0.5"),
             vec![TokenKind::Number(2.5), TokenKind::Number(-0.5)]
         );
+    }
+
+    #[test]
+    fn a_zero_literal_has_no_sign_and_other_negatives_keep_theirs() {
+        let zeros = kinds("-0 -0.0");
+        assert_eq!(zeros[0], TokenKind::Integer(0));
+        assert!(matches!(zeros[1], TokenKind::Number(n) if n.to_bits() == 0.0f64.to_bits()), "{:?}", zeros[1]);
+        assert_eq!(kinds("-1 -0.5"), vec![TokenKind::Integer(-1), TokenKind::Number(-0.5)]);
     }
 
     #[test]

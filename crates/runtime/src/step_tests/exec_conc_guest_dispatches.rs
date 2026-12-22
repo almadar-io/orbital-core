@@ -1561,3 +1561,302 @@ fn an_unjudgeable_guest_item_stays_behind_and_the_poll_reports_the_fault() {
     let fault = next_pass(&opener, &handle).expect_err("the poll reports the unjudged item");
     assert!(fault.contains("could not be judged"), "{fault}");
 }
+
+/// Notes read by their owner or when open; `Signer` signs the guest in from a dev token and out, and `Teller` emits one
+/// row of each owner, a row-less `PING`, and the `@user` its step reads.
+fn telling_program() -> OrbitalSchema {
+    let verify = |allow: bool| json!(["jws/verify", "@payload.token", [], { "issuer": "unsigned-issuer@example.com", "audience": "test", "allowUnsigned": allow }]);
+    let sign = |event: &str, allow: bool| json!({ "from": "idle", "to": "idle", "event": event,
+        "effects": [["let", [["v", verify(allow)]], ["identity/sign-in", "@v", { "emit": { "success": "IN_OK", "failure": "IN_FAIL" } }]]] });
+    let told = |id: &str, owner: &str, open: bool| json!(["emit", "TOLD", { "row": { "id": id, "ownerId": owner, "open": open } }]);
+    from_json_value(&json!({ "name": "telling", "typeContractVersion": 1, "orbitals": [
+        { "name": "Back",
+          "entity": { "name": "Note", "persistence": "runtime",
+                      "read_policy": ["or", ["=", "@entity.ownerId", "@user.id"], ["=", "@entity.open", true]],
+                      "create_policy": ["!=", "@user.id", "anonymous"],
+                      "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }, { "name": "open", "type": "boolean" }] },
+          "auxiliaryEntities": [{ "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
+          "traits": [
+              { "name": "Writer", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "wrote" }, { "name": "denied" }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "WRITE", "effects": [["persist", "create", "Note", { "id": "w", "ownerId": "@user.id", "open": true }, { "emit": { "success": "WROTE", "failure": "DENIED" } }]] },
+                    { "from": "idle", "to": "wrote", "event": "WROTE", "effects": [] },
+                    { "from": "idle", "to": "denied", "event": "DENIED", "effects": [] }] } },
+              { "name": "Signer", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    sign("SIGN", true), sign("SIGN_STRICT", false),
+                    { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", { "emit": { "success": "OUT_OK" } }]] }] } },
+              { "name": "Teller", "linkedEntity": "Note",
+                "emits": [
+                    { "event": "TOLD", "scope": "external", "payloadSchema": [{ "name": "row", "type": "Note" }] },
+                    { "event": "PING", "scope": "external", "payloadSchema": [{ "name": "text", "type": "string" }] },
+                    { "event": "WHO", "scope": "external", "payloadSchema": [{ "name": "id", "type": "string" }] }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "TELL", "effects": [
+                        told("a", "ana", false), told("b", "bo", false), told("o", "cy", true),
+                        ["emit", "PING", { "text": "hi" }], ["emit", "WHO", { "id": "@user.id" }]] }] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Signer" }, { "ref": "Teller" }, { "ref": "Writer" }] }] }
+    ] }))
+    .unwrap()
+}
+
+/// Runs a dispatch on the guest's kernel as the Rust shell's guest host does.
+struct RunningHost(Arc<RuntimeKernel>);
+
+impl GuestHost for RunningHost {
+    fn kernel(&self) -> Arc<RuntimeKernel> {
+        Arc::clone(&self.0)
+    }
+    fn environment_of(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn credential_of(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn deferred_denials(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+    fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
+        self.0.reregister_schema(schema).map_err(|e| e.to_string())
+    }
+    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        done(Ok(Default::default()))
+    }
+    fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
+        let orbital_core_runtime::kernel::guest_hosting::GuestDispatch { trait_name, row, event, payload, viewer, done, .. } = ask;
+        let start = event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned());
+        match self.0.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false) {
+            Ok(reply) => reply.when_ready(move |landed| done(landed.map_err(|e| e.to_string()))),
+            Err(_) => done(Err("the dispatch was not sent".to_string())),
+        }
+    }
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        done(Err(no_leg()))
+    }
+    fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
+        done(Err("this guest's host opens no .lolo leg".to_string()))
+    }
+    fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
+        (ask.done)(Err("this guest's host runs no single step".to_string()))
+    }
+    fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
+        Ok(Default::default())
+    }
+}
+
+struct RunningHosting(Arc<RunningHost>);
+
+impl GuestHosting for RunningHosting {
+    fn open(&self, _: GuestIntegrations, _: Option<&str>, _: &[(String, Option<String>)], _: bool) -> Arc<dyn GuestHost> {
+        Arc::clone(&self.0) as Arc<dyn GuestHost>
+    }
+}
+
+/// An opener of [`telling_program`] signed in as `viewer`, its guest open: hosted or run by the opener's kernel.
+fn telling_opener(viewer: Option<&str>, hosted: bool) -> (Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
+    telling_opener_in(None, viewer, hosted)
+}
+
+/// [`telling_opener`] whose guest is opened by `session` (`None`: by the program).
+fn telling_opener_in(session: Option<&'static str>, viewer: Option<&str>, hosted: bool) -> (Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
+    let on = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    let into = |address: &str, payload: serde_json::Value, success: &str| {
+        json!([["program/dispatch", address, payload, { "guest": "@entity.guest" }, { "emit": { "success": success, "failure": "REFUSED" } }]])
+    };
+    let program: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    on("OPEN", json!([["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]])),
+                    on("OPENED", json!([["set", "@entity.guest", "@payload.value.guest"]])),
+                    on("REFUSED", json!([["set", "@entity.refused", "@payload"]])),
+                    on("SIGN", into("Back.Signer.SIGN", json!({ "token": "@payload.token" }), "DONE")),
+                    on("SIGN_STRICT", into("Back.Signer.SIGN_STRICT", json!({ "token": "@payload.token" }), "DONE")),
+                    on("OUT", into("Back.Signer.OUT", json!({}), "DONE")),
+                    on("TELL", into("Back.Teller.TELL", json!({}), "TOLD")),
+                    on("WRITE", into("Back.Writer.WRITE", json!({}), "TOLD")),
+                    on("TELL_NAMING", into("Back.Teller.TELL", json!({ "user": { "id": "bo" }, "viewer": "bo" }), "TOLD")),
+                    on("DONE", json!([["set", "@entity.done", true]])),
+                    on("TOLD", json!([["set", "@entity.got", "@payload.value"]]))
+                ] } }] }]
+    }))
+    .unwrap();
+    let (opener, _sink, opener_handles) = served(program);
+    let mut handles = vec![opener_handles];
+    if hosted {
+        let (kernel, _guest_sink, guest_handles) = served(telling_program());
+        handles.push(guest_handles);
+        opener.set_guest_hosting(Arc::new(RunningHosting(Arc::new(RunningHost(kernel)))));
+    }
+    if let Some(id) = viewer {
+        opener.host_turn(session).bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
+    }
+    let guest = serde_json::to_value(telling_program()).unwrap();
+    act_from(&opener, Caller::session(session), "OPEN", from_json_value(&json!({ "program": guest })).unwrap());
+    (opener, handles)
+}
+
+/// Where an opener's event comes from: a viewer's session, or a program-session step working for an asker.
+#[derive(Clone, Copy, Default)]
+struct Caller {
+    session: Option<&'static str>,
+    asker: Option<&'static str>,
+}
+
+impl Caller {
+    fn session(session: Option<&'static str>) -> Self {
+        Self { session, asker: None }
+    }
+
+    fn asker(asker: &'static str) -> Self {
+        Self { session: None, asker: Some(asker) }
+    }
+}
+
+fn act_from(opener: &Arc<RuntimeKernel>, caller: Caller, event: &'static str, payload: Value) {
+    let kernel = Arc::clone(opener);
+    bounded(event, move || {
+        let turn = kernel.host_turn(caller.session);
+        let _asker = turn.enter_asker(caller.asker.map(Arc::from));
+        crate::support::door::run(&turn, "Opener", None, event, payload).map(|_| ()).map_err(|e| e.to_string())
+    })
+    .unwrap_or_else(|why| panic!("{event}: {why}"));
+    let entity = answered_entity(opener, caller);
+    assert!(entity["refused"].is_null(), "{event}: {entity}");
+}
+
+/// The opener instance `caller`'s completions step: its session's, else its asker's (EXEC-DIST-9).
+fn answered_entity(opener: &RuntimeKernel, caller: Caller) -> serde_json::Value {
+    serde_json::to_value(&opener.host_turn(caller.session.or(caller.asker)).snapshot_trait("Opener", None).entity).unwrap()
+}
+
+fn persona(opener: &Arc<RuntimeKernel>, event: &'static str, id: &str) {
+    persona_from(opener, Caller::default(), event, id);
+}
+
+fn persona_from(opener: &Arc<RuntimeKernel>, caller: Caller, event: &'static str, id: &str) {
+    act_from(opener, caller, event, from_json_value(&json!({ "token": crate::support::identity::token(id, json!({})) })).unwrap());
+}
+
+/// What `event` answered the opener: the owners of the rows that arrived, the `@user` the step read, the `PING` text and
+/// how many `TOLD` items arrived.
+fn told(opener: &Arc<RuntimeKernel>, event: &'static str) -> (Vec<String>, String, String, usize) {
+    told_from(opener, Caller::default(), event)
+}
+
+fn told_from(opener: &Arc<RuntimeKernel>, caller: Caller, event: &'static str) -> (Vec<String>, String, String, usize) {
+    act_from(opener, caller, event, Value::Null);
+    let entity = answered_entity(opener, caller);
+    let emitted = entity["got"]["emitted"].as_array().unwrap_or_else(|| panic!("the guest answered: {entity}")).clone();
+    let of = |name: &str| emitted.iter().filter(|e| e["event"] == name).map(|e| e["payload"].clone()).collect::<Vec<_>>();
+    let rows = of("TOLD");
+    let owners = rows.iter().filter_map(|p| p["row"]["ownerId"].as_str().map(str::to_string)).collect();
+    let text = |name: &str, field: &str| of(name).first().and_then(|p| p[field].as_str().map(str::to_string)).unwrap_or_else(|| panic!("{name} arrived: {entity}"));
+    (owners, text("WHO", "id"), text("PING", "text"), rows.len())
+}
+
+#[test]
+fn a_guest_answer_reaches_its_opener_without_a_row_its_step_may_not_read() {
+    let (opener, _handles) = telling_opener(Some("ana"), true);
+    let (owners, who, ping, items) = told(&opener, "TELL");
+    assert_eq!((owners, who.as_str()), (vec!["ana".to_string(), "cy".to_string()], "ana"));
+    assert_eq!((ping.as_str(), items), ("hi", 3), "control: the row-less event and the refused items still arrive");
+}
+
+#[test]
+fn a_guest_signed_in_as_a_persona_steps_and_is_judged_as_it_although_its_opener_is_bound() {
+    let (opener, _handles) = telling_opener_in(Some("tab"), Some("ana"), true);
+    let tab = Caller::session(Some("tab"));
+    persona_from(&opener, tab, "SIGN", "bo");
+    let (owners, who, ..) = told_from(&opener, tab, "TELL");
+    assert_eq!((owners, who.as_str()), (vec!["bo".to_string(), "cy".to_string()], "bo"));
+}
+
+#[test]
+fn control_a_persona_that_signed_out_leaves_the_openers_viewer() {
+    let (opener, _handles) = telling_opener_in(Some("tab"), Some("ana"), true);
+    let tab = Caller::session(Some("tab"));
+    persona_from(&opener, tab, "SIGN", "bo");
+    act_from(&opener, tab, "OUT", Value::Null);
+    let (owners, who, ..) = told_from(&opener, tab, "TELL");
+    assert_eq!((owners, who.as_str()), (vec!["ana".to_string(), "cy".to_string()], "ana"));
+}
+
+#[test]
+fn control_an_unsigned_token_without_allow_unsigned_binds_no_persona() {
+    let (opener, _handles) = telling_opener_in(Some("tab"), Some("ana"), true);
+    let tab = Caller::session(Some("tab"));
+    persona_from(&opener, tab, "SIGN_STRICT", "bo");
+    let (owners, who, ..) = told_from(&opener, tab, "TELL");
+    assert_eq!((owners, who.as_str()), (vec!["ana".to_string(), "cy".to_string()], "ana"));
+}
+
+#[test]
+fn a_persona_one_asker_signed_in_is_no_other_askers_in_a_program_owned_guest() {
+    let (opener, _handles) = telling_opener(Some("ana"), true);
+    opener.host_turn(Some("bo")).bind_test_identity(from_json_value(&json!({ "id": "bo" })).unwrap());
+    persona_from(&opener, Caller::asker("ana"), "SIGN", "dee");
+    let (owners, who, ..) = told_from(&opener, Caller::asker("bo"), "TELL");
+    assert_eq!((owners, who.as_str()), (vec!["bo".to_string(), "cy".to_string()], "bo"));
+    let (owners, who, ..) = told_from(&opener, Caller::asker("nobody"), "TELL");
+    assert_eq!((owners, who.as_str()), (vec!["cy".to_string()], "anonymous"));
+}
+
+/// The guest's `Writer` state after the opener's `WRITE`: whether the `@create` rule let the step write its note.
+fn writer_after_write(viewer: Option<&str>) -> serde_json::Value {
+    let (opener, _handles) = telling_opener(viewer, true);
+    act(&opener, "WRITE", Value::Null);
+    let entity = opener_entity(&opener);
+    entity["got"]["states"]["Writer"].clone()
+}
+
+#[test]
+fn a_signed_out_visitors_hosted_step_is_refused_a_write_its_rule_denies_the_anonymous_viewer() {
+    assert_eq!(writer_after_write(None), json!("denied"));
+}
+
+#[test]
+fn control_a_signed_in_visitors_hosted_step_writes() {
+    assert_eq!(writer_after_write(Some("ana")), json!("wrote"));
+}
+
+#[test]
+fn control_the_guest_programs_own_step_still_acts_as_the_program() {
+    let (guest, _sink, _handles) = served(telling_program());
+    let outcomes = crate::support::door::run(&guest.program_turn(), "Writer", None, "WRITE", Value::Null).unwrap();
+    let last = outcomes.iter().rev().find(|(name, _)| name == "Writer").map(|(_, result)| result.new_state.to_string());
+    assert_eq!(last.as_deref(), Some("wrote"));
+}
+
+#[test]
+fn control_an_identity_an_opener_puts_in_its_payload_changes_no_judge() {
+    let (opener, _handles) = telling_opener(Some("ana"), true);
+    let (owners, who, ..) = told(&opener, "TELL_NAMING");
+    assert_eq!((owners, who.as_str()), (vec!["ana".to_string(), "cy".to_string()], "ana"));
+}
+
+#[test]
+fn with_no_viewer_a_guest_answers_only_what_anyone_reads() {
+    let (opener, _handles) = telling_opener(None, true);
+    let (owners, ..) = told(&opener, "TELL");
+    assert_eq!(owners, vec!["cy".to_string()]);
+}
+
+#[test]
+fn a_host_less_guest_answer_is_judged_for_its_own_session_never_the_openers() {
+    let (opener, _handles) = telling_opener(Some("ana"), false);
+    let (owners, ..) = told(&opener, "TELL");
+    assert_eq!(owners, vec!["cy".to_string()], "the step ran signed out");
+    persona(&opener, "SIGN", "bo");
+    let (owners, who, ..) = told(&opener, "TELL");
+    assert_eq!((owners, who.as_str()), (vec!["bo".to_string(), "cy".to_string()], "bo"));
+}

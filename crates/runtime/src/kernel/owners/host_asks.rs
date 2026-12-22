@@ -53,6 +53,16 @@ fn landing_on(_: &OwnerPool) -> LandingHold {
     None
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn ask_landing_on(pool: &OwnerPool) -> LandingHold {
+    pool.runner().and_then(|runner| super::scheduler::here::Landing::on_ask(runner, |runner| runner.here_queue()))
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn ask_landing_on(_: &OwnerPool) -> LandingHold {
+    None
+}
+
 /// The one join of a parked turn's later work, held by its starter: it starts work as it walks the batch and closes once
 /// it has handed out every run, so no thread waits (G-ORBITAL-CORE-366). Dropped unclosed, the turn ends unresumed.
 pub(crate) struct LaterJoin {
@@ -172,14 +182,6 @@ fn join_later(kernel: &RuntimeKernel, parked: HostParked, runs: &[AskRun], answe
         }
     }
     join.close(HostParked::answer);
-}
-
-/// Which thread answers the asks of a turn [`RuntimeKernel::park_on_host_asks`] parked.
-pub(crate) enum AnswerOn {
-    /// The bounded I/O pool: a scheduler thread answers no I/O ask itself.
-    IoPool,
-    /// The turn's own thread, which a calling-thread turn answers its asks on.
-    ThisThread,
 }
 
 /// What the I/O pool brought back for a turn parked on host asks: the replies, or why answering them crashed. Its
@@ -344,9 +346,10 @@ impl crate::kernel::Turn<'_> {
 
 impl RuntimeKernel {
     /// Park `turn`, whose dispatch waits on `requests`, host asks a scheduler thread does not answer in place (S9, one way
-    /// to wait): its process keeps its turn, the asks are answered `on` its thread in the turn's own scope, and the turn
-    /// goes to the front of its mailbox with the replies.
-    pub(crate) fn park_on_host_asks(&self, message: &super::Turn<'_>, mut turn: YieldedTurn, frame: Option<String>, requests: Vec<crate::resumable::PendingRequest>, on: AnswerOn) {
+    /// to wait): its process keeps its turn, the asks are answered on the I/O pool, or on this thread by a kernel with
+    /// none and no host to hand them to, in the turn's own scope, and the turn goes to the front of its mailbox with the
+    /// replies.
+    pub(crate) fn park_on_host_asks(&self, message: &super::Turn<'_>, mut turn: YieldedTurn, frame: Option<String>, requests: Vec<crate::resumable::PendingRequest>) {
         let pool = Arc::clone(&self.owners);
         let who = frame.map_or_else(|| message.running_process(), |frame| ProcessId::store_call(&frame));
         let kernel = self.self_ref.read().clone().and_then(|own| own.upgrade());
@@ -358,12 +361,15 @@ impl RuntimeKernel {
         // A due tick's chain goes on as this turn's rest: the tick stays open until that rest ends.
         message.note_rest(turn.continuation.dispatch_id(), true);
         let pool_id = pool.id();
-        let ask = super::process_drive::AskId::mint();
+        // Held until the turn is back in its mailbox, so a calling-thread drain does not read the pool as idle.
+        let landing = ask_landing_on(&pool);
+        let lands = Arc::downgrade(&pool);
+        let ask =super::process_drive::AskId::mint();
         let asked = super::process_drive::Answering::of(ask, turn.continuation.dispatch_id(), Some(pool_id), true);
         // Parked before the asks are handed to a thread: a refused hand-over drops it, which ends the turn.
         let asker = Some(pool.note_asking(message, who.clone(), ask));
-        let mut parked = HostParked { pool, who, turn: Some(turn), hold: Some(hold), for_ask: admitted_for(message), asked, asker };
-        let answered = move || {
+        let parked = HostParked { pool, who, turn: Some(turn), hold: Some(hold), for_ask: admitted_for(message), asked, asker };
+        let answer = move |mut parked: HostParked| {
             parked.pool.procs.with_or_new(&parked.who, |proc| proc.answering.push(ask));
             let answering = HostAnswering { pool: Arc::clone(&parked.pool), process: parked.who.clone(), ask };
             let runs = crate::resumable::ask_runs(requests);
@@ -384,21 +390,22 @@ impl RuntimeKernel {
             drop(answering);
             parked.resume_with(replies);
         };
+        let answered = move || {
+            let _answering = super::scheduler::here::AnsweringMark::enter();
+            answer(parked);
+            // Landed from another thread, a calling-thread queue has nothing else to run the turn it resumed.
+            if let Some(pool) = lands.upgrade().filter(|pool| !pool.threads()) {
+                let _ = pool.with_here_queue(super::scheduler::here::HereQueue::settle);
+            }
+            drop(landing);
+        };
         // Its asks may wait on a dispatch whose store reads need the I/O pool (G-ORBITAL-CORE-368).
-        match on {
-            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-            AnswerOn::IoPool => {
-                if let Err(error) = crate::os_host::workers::Workers::waiting().submit(answered) {
-                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the dispatch lane refused a parked turn's host asks; the turn ends");
-                }
-            }
-            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-            AnswerOn::IoPool => {
-                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a kernel with no I/O pool parked a turn's host asks on it; the turn ends");
-                drop(answered);
-            }
-            AnswerOn::ThisThread => answered(),
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Err(error) = crate::os_host::workers::Workers::waiting().submit(answered) {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "the dispatch lane refused a parked turn's host asks; the turn ends");
         }
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        answered();
     }
 
     /// Park `turn`, whose dispatch waits on `requests` the host answers (its flight hands them over), as a turn parked on

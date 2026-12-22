@@ -86,18 +86,14 @@ impl TurnBudget {
     }
 }
 
-/// Scopes a host's answer to an ask, which is not the yielded cascade's work: no unit is charged and nothing parks.
-pub(crate) fn host_answer_scope() -> TurnBudget {
-    TurnBudget::off()
+/// Runs `run` with no turn budget armed: what it runs is not the yielded cascade's work.
+pub(crate) fn off_budget<R>(run: impl FnOnce() -> R) -> R {
+    let _off = TurnBudget::off();
+    run()
 }
 
 /// Scopes one unit, which runs whole: its nested work is not charged and may not park.
 pub(crate) fn atomic_unit_scope() -> TurnBudget {
-    TurnBudget::off()
-}
-
-/// Scopes starting later work, which only posts and is not charged to any turn.
-pub(crate) fn start_later_scope() -> TurnBudget {
     TurnBudget::off()
 }
 

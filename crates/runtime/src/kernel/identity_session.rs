@@ -20,10 +20,13 @@ pub(super) enum IdentityBinding {
     Anonymous,
 }
 
-/// The identity a host's viewer holds, handed with a dispatch into a hosted guest so the guest's run steps as that
-/// viewer (G-CROSS-939). It is a value of the dispatch, read from the opener's session when the dispatch is made.
+/// Who a dispatch into a hosted guest steps as (G-CROSS-939): the asker's identity in the opener, and whether the
+/// asker is the session that opened the guest. It is a value of the dispatch, read when the dispatch is made.
 #[derive(Clone, Debug)]
-pub struct HostViewer(IdentityBinding);
+pub struct HostViewer {
+    binding: IdentityBinding,
+    opener_asks: bool,
+}
 
 /// The embedded host's answer about its viewer: `user` is `@user`; `signed_in` is the kernel's fact that the session is
 /// bound to a subject, never part of `@user`.
@@ -108,6 +111,8 @@ pub(crate) struct RunIdentity {
     /// The session the run steps for: who asked for it, else its own session. `None` when that id is reserved: the run
     /// steps as the anonymous viewer and binds nothing.
     viewer: Option<SessionKey>,
+    /// Entered for a host's viewer ([`Turn::enter_host_viewer`]): its program-session steps are that viewer's.
+    host_viewer: core::sync::atomic::AtomicBool,
     /// The last bound user this run read and its roster-stamped copy, so its steps share one stamped value.
     stamped: orbital_core_base::sync::Mutex<Option<(Value, bool, Value)>>,
 }
@@ -345,6 +350,11 @@ impl crate::kernel::Turn<'_> {
             .flatten()
     }
 
+    /// Whether the run this turn steps was entered for a host's viewer, signed in or not.
+    pub(super) fn steps_for_host_viewer(&self) -> bool {
+        self.run_identity().is_some_and(|run| run.host_viewer.load(core::sync::atomic::Ordering::Relaxed))
+    }
+
     /// The identity a response's frame delta carries to the client (EXEC-IDENTITY-4); `None` on a client kernel (it
     /// mirrors, never owns) and when a persistent identity's row could not be read now (the next delta carries it).
     pub(super) fn mirrored_identity(&self) -> Option<FrameIdentity> {
@@ -478,29 +488,42 @@ impl crate::kernel::Turn<'_> {
                 fixed.insert(key.clone(), live);
             }
         }
-        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), viewer: key, stamped: Default::default() })
+        let host_viewer = core::sync::atomic::AtomicBool::new(outer.is_some_and(|outer| outer.host_viewer.load(core::sync::atomic::Ordering::Relaxed)));
+        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), viewer: key, host_viewer, stamped: Default::default() })
     }
 
-    /// The identity binding the step this turn runs steps as (the run's fixed binding, else the session's now), for a
-    /// hosted guest's run to step as (G-CROSS-939); `None` when it holds none.
-    pub fn host_viewer(&self) -> Option<HostViewer> {
+    /// Who a hosted guest's run steps as when this turn dispatches into a guest `opener` opened: the identity this
+    /// step's asker holds (the run's fixed binding, else the session's now), anonymous when it holds none.
+    pub fn host_viewer(&self, opener: Option<&str>) -> HostViewer {
         let who = self.thread_asker().or_else(|| self.thread_session());
-        let key = table_key(who.as_deref())?;
-        let live = || self.kernel().records.identity(&key);
-        match self.run_identity() {
-            Some(run) => run.fixed(&key, live),
-            None => live(),
+        let key = table_key(who.as_deref());
+        let binding = key.as_ref().and_then(|key| {
+            let live = || self.kernel().records.identity(key);
+            match self.run_identity() {
+                Some(run) => run.fixed(key, live),
+                None => live(),
+            }
+        });
+        HostViewer {
+            binding: binding.unwrap_or(IdentityBinding::Anonymous),
+            opener_asks: who.is_some() && key == table_key(opener),
         }
-        .map(HostViewer)
     }
 
     /// Enters a run whose program session steps as `viewer` until the guard drops: the dispatch a hosted guest runs
     /// for its host's viewer. The binding lives in that run's identity and the continuations that carry it, never in
     /// the guest's shared session table, so two viewers dispatching into one guest each read their own `@user`.
+    /// A subject the guest's own `identity/sign-in` bound wins only when the asker opened the guest.
     pub fn enter_host_viewer(&self, viewer: &HostViewer) -> TurnFrame<'_> {
         let identity = self.starting_identity(None);
+        identity.host_viewer.store(true, core::sync::atomic::Ordering::Relaxed);
         if let Some(program) = table_key(None) {
-            identity.commit(&program, viewer.0.clone());
+            let own = viewer.opener_asks.then(|| self.kernel().records.identity(&program)).flatten();
+            let binding = match own {
+                Some(own @ IdentityBinding::Subject { .. }) => own,
+                _ => viewer.binding.clone(),
+            };
+            identity.commit(&program, binding);
         }
         self.enter_run_identity(identity)
     }
@@ -778,6 +801,16 @@ impl crate::kernel::Turn<'_> {
 
 fn object_of<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>())
+}
+
+impl RuntimeKernel {
+    /// The `@user` a step in `session` read, entered with `entered` when its host's viewer made it: entered the way the
+    /// step entered it, so a guest's answer is judged for no one else.
+    pub(super) fn step_user(&self, entered: Option<&HostViewer>, session: Option<&str>) -> Result<Value, KernelError> {
+        let turn = self.host_turn(session);
+        let _as_viewer = entered.map(|viewer| turn.enter_host_viewer(viewer));
+        turn.session_viewer()
+    }
 }
 
 /// The anonymous viewer's `@user`.
@@ -1313,7 +1346,7 @@ mod unbound_viewer_tests {
         let (host, guest) = (kernel(), kernel());
         host.host_turn(Some("s1")).bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
         host.host_turn(Some("s2")).bind_test_identity(from_json_value(&json!({ "id": "u2" })).unwrap());
-        let (first, second) = (host.host_turn(Some("s1")).host_viewer().expect("s1 is bound"), host.host_turn(Some("s2")).host_viewer().expect("s2 is bound"));
+        let (first, second) = (host.host_turn(Some("s1")).host_viewer(Some("s1")), host.host_turn(Some("s2")).host_viewer(Some("s2")));
         let turn = guest.program_turn();
         let id = |turn: &Turn<'_>| turn.session_viewer().expect("a user").get("id").cloned();
         let _as_first = turn.enter_host_viewer(&first);
@@ -1329,7 +1362,7 @@ mod unbound_viewer_tests {
     fn control_a_host_viewer_leaves_the_guests_shared_session_signed_out() {
         let (host, guest) = (kernel(), kernel());
         host.host_turn(Some("s1")).bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
-        let viewer = host.host_turn(Some("s1")).host_viewer().expect("s1 is bound");
+        let viewer = host.host_turn(Some("s1")).host_viewer(Some("s1"));
         drop(guest.program_turn().enter_host_viewer(&viewer));
         let turn = guest.program_turn();
         let _entered = turn.enter_run_identity(turn.starting_identity(None));
@@ -1337,9 +1370,13 @@ mod unbound_viewer_tests {
     }
 
     #[test]
-    fn control_a_host_session_with_no_identity_hands_no_viewer() {
-        let host = kernel();
-        assert!(host.host_turn(Some("s1")).host_viewer().is_none());
+    fn control_a_host_session_with_no_identity_hands_the_anonymous_viewer() {
+        let (host, guest) = (kernel(), kernel());
+        guest.program_turn().bind_test_identity(from_json_value(&json!({ "id": "p" })).unwrap());
+        let viewer = host.host_turn(Some("s2")).host_viewer(Some("s1"));
+        let turn = guest.program_turn();
+        let _as_viewer = turn.enter_host_viewer(&viewer);
+        assert_eq!(turn.session_viewer().expect("a user").get("id"), Some(&Value::string("anonymous")));
     }
 }
 

@@ -259,9 +259,9 @@ pub(super) fn drive_with(
                 if requests.is_empty() && crate::kernel::scheduler::here::in_turn() && !crate::kernel::RuntimeKernel::parked_reply_ready(&continuation) {
                     return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn and parked on a reply")));
                 }
-                // This driver has no mailbox to park in: refused before the work starts, or it runs while reported failed.
-                if crate::kernel::scheduler::here::in_turn() && requests.iter().any(|p| p.request.is_later_work()) {
-                    return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn with later work")));
+                // This driver has no mailbox to park in: refused before the ask is made, or it runs while reported failed.
+                if crate::kernel::scheduler::here::in_turn() && requests.iter().any(|p| !p.request.answers_without_io()) {
+                    return Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a dispatch driven inside a turn with an ask it would wait on")));
                 }
                 let by = spare.take().unwrap_or_else(|| kernel.turn(Arc::clone(&kernel.answer_context)));
                 let (answering, registered) = asking(&by, &continuation);
@@ -333,8 +333,7 @@ fn asking(by: &crate::kernel::Turn<'_>, continuation: &DispatchContinuation) -> 
     (crate::kernel::Answering::of(ask, continuation.dispatch_id(), by.own_mailbox().map(|mailbox| mailbox.pool), false), registered)
 }
 
-/// The host's replies to one parked step's `requests`, answered with no turn budget armed: what a host's answer runs
-/// is not the yielded cascade's work.
+/// The host's replies to one parked step's `requests`, for a blocking driver.
 fn served(
     by: &crate::kernel::Turn<'_>,
     continuation: &DispatchContinuation,
@@ -344,7 +343,6 @@ fn served(
 ) -> Vec<IoReply> {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     by.schedule_point("asks-out");
-    let _off = crate::kernel::scheduler::host_answer_scope();
     let _unwound = by.answer_unwound(continuation.dispatch_id());
     serve(answering, requests)
 }
@@ -367,31 +365,17 @@ pub(crate) enum Asking {
     Asked(DispatchContinuation, Vec<PendingRequest>),
 }
 
-/// [`drive_concurrent`] for one scheduler turn: driven until the dispatch ends or the turn's budget is spent at a unit
-/// boundary ([`crate::kernel::scheduler::TurnBudget`]). A target with no threads answers a step's requests in order. A
-/// step asking guest work that answers later is handed back as [`Asking::Asked`], none of its requests answered.
-pub(crate) fn drive_turn_parking_later(
-    kernel: &crate::kernel::RuntimeKernel,
-    message: &crate::kernel::Turn<'_>,
-    progress: Progress<DispatchOutcomes>,
-    answer: &(dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Sync),
-) -> Asking {
-    turn_loop(kernel, message, progress, Some(answer))
-}
-
-/// [`drive_turn_parking_later`] for a turn whose host answers its asks itself: a step's requests are not answered here but handed back
-/// as [`Asking::Asked`], the dispatch parked on them.
+/// One scheduler turn's drive, until the dispatch ends or the turn's budget is spent at a unit boundary
+/// ([`crate::kernel::scheduler::TurnBudget`]). A step's requests are not answered here but handed back as
+/// [`Asking::Asked`], the dispatch parked on them.
 pub(crate) fn drive_turn_asking(kernel: &crate::kernel::RuntimeKernel, message: &crate::kernel::Turn<'_>, progress: Progress<DispatchOutcomes>) -> Asking {
-    turn_loop(kernel, message, progress, None)
+    turn_loop(kernel, message, progress)
 }
-
-type TurnAnswer<'a> = &'a (dyn Fn(&crate::kernel::Answering, &IoRequest) -> IoAnswer + Sync);
 
 fn turn_loop(
     kernel: &crate::kernel::RuntimeKernel,
     message: &crate::kernel::Turn<'_>,
     mut progress: Progress<DispatchOutcomes>,
-    answer: Option<TurnAnswer<'_>>,
 ) -> Asking {
     loop {
         match progress {
@@ -410,21 +394,10 @@ fn turn_loop(
                 if requests.is_empty() && !crate::kernel::RuntimeKernel::parked_reply_ready(&continuation) {
                     return Asking::Turn(Turn::Ended(Err(DispatchError::Kernel(crate::kernel::scheduler::serve::self_wait("a turn that cannot park, parked on a reply")))));
                 }
-                let later = requests.iter().any(|p| p.request.is_later_work());
-                let replies = match answer {
-                    Some(_) if later => return Asking::Asked(continuation, requests),
-                    Some(answer) => {
-                        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-                        let mut serve = |ask: &crate::kernel::Answering, requests: &[PendingRequest]| answer_batch(requests, &|request: &IoRequest| answer(ask, request));
-                        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-                        let mut serve = |ask: &crate::kernel::Answering, requests: &[PendingRequest]| -> Vec<IoReply> { requests.iter().map(|p| IoReply { id: p.id, answer: answer(ask, &p.request) }).collect() };
-                        let (answering, _registered) = asking(message, &continuation);
-                        served(message, &continuation, &answering, &requests, &mut serve)
-                    }
-                    None if requests.is_empty() => Vec::new(),
-                    None => return Asking::Asked(continuation, requests),
-                };
-                progress = match kernel.resume_as(message, continuation, replies) {
+                if !requests.is_empty() {
+                    return Asking::Asked(continuation, requests);
+                }
+                progress = match kernel.resume_as(message, continuation, Vec::new()) {
                     Ok(progress) => progress,
                     Err(error) => return Asking::Turn(Turn::Ended(Err(error))),
                 };
@@ -848,6 +821,13 @@ mod answer_now_tests {
     }
 
     #[test]
+    fn a_row_ask_driven_inside_a_turn_is_refused_before_it_is_answered_in_place() {
+        let (reached, ended) = driven_in_a_turn(read("1"));
+        assert_eq!(reached, 0);
+        assert!(ended.contains("wait on itself"), "{ended}");
+    }
+
+    #[test]
     fn control_a_clock_ask_driven_inside_a_turn_is_answered() {
         assert_eq!(driven_in_a_turn(IoRequest::Clock).0, 1);
     }
@@ -915,5 +895,38 @@ mod answer_now_tests {
     #[test]
     fn control_with_no_answerer_a_step_less_limited_list_and_batch_write_reach_the_source() {
         assert_eq!(limited_list_and_batch_write(false), (Vec::new(), 1, 2));
+    }
+
+    fn found_in_a_source_holding_the_row(answerer: bool) -> Result<Option<Arc<Value>>, String> {
+        let cache = Arc::new(crate::entity_source::InMemoryEntityCache::new());
+        cache.create("T", &row("1")).unwrap();
+        let port = IoPort::new(cache as Arc<dyn EntitySource>, None, None);
+        let declines: Arc<NowFn> = Arc::new(|_: &IoRequest| None);
+        let _now = answerer.then(|| port.answer_now(declines));
+        port.find("T", "1")
+    }
+
+    #[test]
+    fn a_step_less_ask_the_host_answerer_declines_is_unprovided_and_never_read_from_the_source() {
+        let IoAnswer::Row(Err(unprovided)) = super::super::hosts::unprovided_answer(&read("1")) else {
+            panic!("a row read is unprovided as a failed row");
+        };
+        assert_eq!(found_in_a_source_holding_the_row(true), Err(unprovided));
+    }
+
+    #[test]
+    fn control_with_no_answerer_a_step_less_read_is_answered_by_the_source() {
+        assert!(matches!(found_in_a_source_holding_the_row(false), Ok(Some(_))));
+    }
+
+    #[test]
+    fn control_a_kernel_held_runtime_row_is_read_from_memory_past_a_declining_answerer() {
+        let port = port();
+        port.serve_runtime_rows(true);
+        port.claim_runtime("T");
+        port.create("T", &row("1")).unwrap();
+        let declines: Arc<NowFn> = Arc::new(|_: &IoRequest| None);
+        let _now = port.answer_now(declines);
+        assert!(matches!(port.find("T", "1"), Ok(Some(_))));
     }
 }

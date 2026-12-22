@@ -88,9 +88,9 @@ fn psubmit(kernel: &RuntimeKernel, cmds: Json) -> Json {
     held(kernel)
 }
 
-/// A send only enqueues on the calling-thread scheduler: a dispatch that waits on a reply runs what the sends before it left.
+/// A row's turn parks on its ask, so a later dispatch's reply does not wait for it: the host's settle does.
 fn settle(kernel: &RuntimeKernel) {
-    psubmit(kernel, json!([{ "release": { "id": "Line#settle" } }]));
+    kernel.settle_host_work();
 }
 
 fn posted(kernel: &RuntimeKernel) {
@@ -334,6 +334,7 @@ fn sched_submit_take_removes_the_runnable_and_it_does_not_run_until_run() {
     assert_eq!(line_ran(&kernel), Json::Null, "a taken runnable does not run by the pick rule");
     let ran = submit(&kernel, json!([run()]));
     assert_eq!(answers(&ran)[0], json!({ "process": "Line#r9", "more": false }), "{ran}");
+    settle(&kernel);
     assert_eq!(line_ran(&kernel), json!(true), "run executed the trait's transition");
 }
 

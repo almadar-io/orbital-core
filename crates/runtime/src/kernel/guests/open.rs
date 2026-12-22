@@ -597,7 +597,7 @@ impl OpenedGuest {
             &opened_kernel,
             &orbitals,
             &embedded,
-            Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT" },
+            Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: RanAs::PROGRAM },
             AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
         )?;
         if let Value::Object(fields) = &mut answer {

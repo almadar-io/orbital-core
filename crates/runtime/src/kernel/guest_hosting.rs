@@ -243,15 +243,17 @@ pub trait GuestHost: Send + Sync {
     }
 }
 
-impl RuntimeKernel {
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl crate::kernel::Turn<'_> {
     /// The live stream of the hosted guest `handle` for the viewer `options.clientId` (`program/live { clientId, guest }`):
-    /// `None` when no guest has that handle or its host keeps no stream.
-    pub fn guest_live_source(&self, handle: &str, options: &orbital_core_base::value::ValueMap) -> Option<crate::native_host::SubstrateSource> {
-        let host = self.guests.read().get(handle).and_then(|session| session.host.clone())?;
-        host.live_source(options)
+    /// refused unless this turn's session opened the guest (EXEC-CONC-7), `None` when its host keeps no stream.
+    pub fn guest_live_source(&self, handle: &str, options: &orbital_core_base::value::ValueMap) -> Result<Option<crate::native_host::SubstrateSource>, String> {
+        let session = self.guest(&Value::string(handle.to_string()), "program/live").map_err(|refused| refused.error)?;
+        Ok(session.host.and_then(|host| host.live_source(options)))
     }
+}
 
+impl RuntimeKernel {
     /// Host the guests this kernel opens with `hosting` from now on.
     pub fn set_guest_hosting(&self, hosting: Arc<dyn GuestHosting>) {
         self.settings.guest_hosting.set(Some(hosting));

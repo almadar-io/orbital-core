@@ -30,7 +30,7 @@ pub type SubstrateLater = dyn Fn(&str, &[Value], &crate::resumable::Asker) -> Su
 pub type SubstrateSource = Box<dyn FnMut() -> crate::os_host::completion::StreamPoll + Send>;
 
 /// Opens the [`SubstrateSource`] of a streaming op from its name and arguments; `None` for an op that does not stream.
-pub type SubstrateStreams = dyn Fn(&str, &[Value]) -> Option<SubstrateSource> + Send + Sync;
+pub type SubstrateStreams = dyn Fn(&str, &[Value], &crate::resumable::Asker) -> Option<SubstrateSource> + Send + Sync;
 
 /// The credentials a guest kernel holds: none.
 struct NoSecrets;
@@ -194,7 +194,7 @@ impl NativeHost {
         };
         self.handles.completions.sink()?;
         if let (Some(streams), Some(_)) = (&self.substrate_streams, &site.emit.on_message) {
-            if let Some(source) = streams(op, args) {
+            if let Some(source) = streams(op, args, asker) {
                 return Some(crate::os_host::completion::Completions::open_substrate_stream(&self.handles.completions, key, site, source));
             }
         }

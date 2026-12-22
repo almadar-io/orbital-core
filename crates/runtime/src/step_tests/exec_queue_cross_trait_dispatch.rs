@@ -963,7 +963,7 @@ fn live_kernel_over(
             handles.clone(),
         )
         .with_substrate(Some(Arc::new(Streams) as Arc<dyn orbital_core_runtime::effects::SubstrateHandler>))
-        .with_substrate_streams(Some(Arc::new(move |op: &str, _: &[Value]| {
+        .with_substrate_streams(Some(Arc::new(move |op: &str, _: &[Value], _: &orbital_core_runtime::resumable::Asker| {
             let (make, receiver) = source.lock().unwrap().take().filter(|_| op == "program/live")?;
             Some(make(receiver))
         }) as Arc<orbital_core_runtime::native_host::SubstrateStreams>)),

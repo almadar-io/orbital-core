@@ -29,7 +29,7 @@ impl StrictOperator for EntityRelationsOp {
                     ("field".into(), text(field_name)),
                     ("entity".into(), text(&relation.entity)),
                     ("cardinality".into(), text(relation.cardinality_or_one().wire_name())),
-                    ("display".into(), text(relation.display.as_deref().unwrap_or(""))),
+                    ("display".into(), relation.display.as_deref().map_or(Value::Null, text)),
                 ])))
             })
             .collect::<Vec<_>>();
@@ -76,8 +76,8 @@ mod tests {
             out,
             serde_json::json!([
                 { "field": "assignee", "entity": "Staff", "cardinality": "one", "display": "name" },
-                { "field": "watchers", "entity": "Staff", "cardinality": "many", "display": "" },
-                { "field": "parent", "entity": "Task", "cardinality": "one", "display": "" }
+                { "field": "watchers", "entity": "Staff", "cardinality": "many", "display": null },
+                { "field": "parent", "entity": "Task", "cardinality": "one", "display": null }
             ])
         );
     }

@@ -3,7 +3,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::completion_route::{RouteEnd, RouteRun};
-use super::owners::{AnswerOn, CalledAnswer, ChildWait, HostHandle, OwnerRunner, YieldedTurn};
+use super::owners::{CalledAnswer,ChildWait, HostHandle, OwnerRunner, YieldedTurn};
 use super::process::Sender;
 use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
 use super::RuntimeKernel;
@@ -234,7 +234,7 @@ impl Held {
         }
     }
 
-    /// Answer `requests`, the asks the cascade parked on, in its own scope and off any scheduler turn (S9).
+    /// Answer `requests`, the asks the cascade parked on, in its own scope and on the I/O pool where there is one (S9).
     pub(crate) fn answer_asks(&mut self, kernel: &RuntimeKernel, continuation: &DispatchContinuation, requests: &[PendingRequest], ask: AskId, pool: u64) -> Vec<IoReply> {
         let program = self.program.upgrade();
         let on = program.as_deref().unwrap_or(kernel);
@@ -245,14 +245,15 @@ impl Held {
             _ => None,
         };
         let scope = &self.scope;
-        let _off = super::scheduler::host_answer_scope();
         let answering = Answering::of(ask, continuation.dispatch_id(), Some(pool), true);
         let answer = |request: &IoRequest| scope.answer(kernel, &answering, request);
-        #[cfg(feature = "std")]
-        let replies = crate::resumable::answer_batch(requests, &answer);
-        #[cfg(not(feature = "std"))]
-        let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
-        replies
+        super::scheduler::off_budget(|| {
+            #[cfg(feature = "std")]
+            let replies = crate::resumable::answer_batch(requests, &answer);
+            #[cfg(not(feature = "std"))]
+            let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
+            replies
+        })
     }
 
     /// Start `later`, the asks of the parked cascade that [`crate::resumable::ask_runs`] gave its driver to start, in its own scope as
@@ -261,12 +262,13 @@ impl Held {
         let program = self.program.upgrade();
         let on = program.as_deref().unwrap_or(kernel);
         let _viewer = self.viewer_thread().map(|thread| on.viewer_turn(&thread));
-        let _off = super::scheduler::start_later_scope();
-        for pending in later {
-            let id = pending.id;
-            let landed = Arc::clone(landed);
-            self.scope.start_later(kernel, asked, &pending.request, Box::new(move |answer| landed(IoReply { id, answer })));
-        }
+        super::scheduler::off_budget(|| {
+            for pending in later {
+                let id = pending.id;
+                let landed = Arc::clone(landed);
+                self.scope.start_later(kernel, asked, &pending.request, Box::new(move |answer| landed(IoReply { id, answer })));
+            }
+        });
     }
 
     pub(crate) fn viewer_thread(&self) -> Option<ViewerThread> {
@@ -492,21 +494,12 @@ impl RuntimeKernel {
             _ => None,
         };
         let flight = held.token.and_then(|token| held.program.upgrade().and_then(|program| program.host_runner()).map(|here| (token, here)));
-        let pooled = flight.is_none() && runner.threads() && super::scheduler::on_scheduler_thread();
-        let driven = if flight.is_some() || pooled {
-            crate::resumable::drive_turn_asking(self, message, progress)
-        } else {
-            let scope = &held.scope;
-            let answer = |ask: &Answering, request: &IoRequest| scope.answer(self, ask, request);
-            crate::resumable::drive_turn_parking_later(self, message, progress, &answer)
-        };
-        let (continuation, parked) = match driven {
+        let (continuation, parked) = match crate::resumable::drive_turn_asking(self, message, progress) {
             Asking::Turn(Turn::Ended(result)) => return self.end_held(message, runner, held, result),
             Asking::Turn(Turn::Yielded(continuation)) => (continuation, false),
             Asking::Turn(Turn::Parked(continuation)) => (continuation, true),
             Asking::Asked(continuation, requests) if flight.is_none() => {
-                let on = if pooled { AnswerOn::IoPool } else { AnswerOn::ThisThread };
-                return self.park_held_on_host_asks(message, runner, held, continuation, requests, on);
+                return self.park_held_on_host_asks(message, runner, held, continuation, requests);
             }
             Asking::Asked(continuation, requests) => {
                 let Some((token, here)) = flight else { return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
@@ -517,11 +510,9 @@ impl RuntimeKernel {
         self.yield_held(message, held, continuation, parked);
     }
 
-    /// A turn on a scheduler thread stopped on host asks. Asks that never wait on I/O (deferred, a cancel, a draw, the
-    /// clock) are answered here and the turn goes on; any other parks the turn while the I/O pool answers them (S9, one way
-    /// to wait). A scheduler thread never answers an I/O ask itself (EXEC-CONC-3). A calling-thread turn parks here when it
-    /// asks guest work that answers later, its other asks answered `on` its own thread.
-    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>, on: AnswerOn) {
+    /// A turn stopped on host asks. Asks that never wait are answered here; any other parks the turn while they are
+    /// answered off it (EXEC-CONC-3).
+    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
         if requests.iter().all(|pending| pending.request.answers_without_io()) {
             return self.answer_without_io(message, runner, held, continuation, &requests);
         }
@@ -533,28 +524,26 @@ impl RuntimeKernel {
                 message.carrying(self.turn(Arc::clone(&end.context))).route_parked(&end.site, &mut end.route);
             }
         }
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        if let Some(here) = held.program.upgrade().and_then(|program| program.host_runner()).filter(|here| here.hears_unposted()) {
+            let (holds, frame) = (held.holds_its_process() && continuation.holds_process(), held.frame());
+            let token = here.new_token();
+            here.tell_unposted(token);
+            return here.park_asked(self, message, YieldedTurn::of(message, continuation, held), frame, crate::kernel::here_runner::HostAsk { token, holds, requests });
+        }
         let frame = held.frame();
         let turn = YieldedTurn::of(message, continuation, held);
-        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-        if let AnswerOn::IoPool = on {
-            let mut turn = turn;
-            let Some(held) = turn.held.take() else { return };
-            let why = format!("{} stopped on an I/O ask on a kernel with no I/O pool to park on", turn.what);
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, what = %turn.what, "owner:host-ask-without-io-pool");
-            return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal(why))));
-        }
-        self.park_on_host_asks(message, turn, frame, requests, on);
+        self.park_on_host_asks(message, turn, frame, requests);
     }
 
     /// Answer `requests`, none of which waits on I/O, on this thread and drive the cascade on.
     fn answer_without_io(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: &[PendingRequest]) {
-        let replies = {
+        let replies = super::scheduler::off_budget(|| {
             let scope = &held.scope;
-            let _off = super::scheduler::host_answer_scope();
             let _unwound = message.answer_unwound(continuation.dispatch_id());
             let answering = Answering::of(AskId::mint(), continuation.dispatch_id(), message.own_mailbox().map(|mailbox| mailbox.pool), false);
             requests.iter().map(|p| IoReply { id: p.id, answer: scope.answer(self, &answering, &p.request) }).collect()
-        };
+        });
         match self.resume_as(message, continuation, replies) {
             Err(error) => self.end_held(message, runner, held, Err(error)),
             Ok(progress) => self.drive_held(message, runner, progress, held),

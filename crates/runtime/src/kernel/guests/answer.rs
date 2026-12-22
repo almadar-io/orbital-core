@@ -4,6 +4,7 @@
 use std::prelude::v1::*;
 
 use super::*;
+use crate::effects::response::EmittedEvent;
 
 /// Each outcome of a guest answer with its owner as the kernel decides it ([`RuntimeKernel::outcome_owners_in`]): its
 /// crossing, and with `named` the session it stepped in and its owner id.
@@ -115,10 +116,11 @@ fn guest_answer_unchecked(
     stepped: Stepped<'_>,
     context: AnswerContext<'_>,
 ) -> Result<Value, AgentPortFailure> {
-    let Stepped { outcomes, seed_trait, event } = stepped;
+    let Stepped { outcomes, seed_trait, event, ran_as } = stepped;
     let AnswerContext { guest, page, access, rerenders } = context;
     let mut response = EventResponse::from_process_results(outcomes, seed_trait, event);
     kernel.stamp_emitted_sources(&mut response);
+    judge_emitted(kernel, outcomes, ran_as, &mut response.emitted_events)?;
     response.fold_rerenders(rerenders);
     let (rendered, navigations) = paints_of(&response, orbitals, embedded);
     let host_asks = host_ask_rows(&response);
@@ -164,6 +166,41 @@ fn guest_answer_unchecked(
         answer.insert("access".into(), serialized("the page's access verdict", access)?);
     }
     Ok(Value::object(answer))
+}
+
+/// Removes from each emitted payload the rows whoever its step ran as may not read; the event itself stays.
+fn judge_emitted(
+    kernel: &RuntimeKernel,
+    outcomes: &[(String, ProcessEventResult)],
+    ran_as: RanAs<'_>,
+    emitted: &mut [EmittedEvent],
+) -> Result<(), AgentPortFailure> {
+    let strip = |events: &mut [EmittedEvent], entered: Option<&crate::kernel::HostViewer>, session: Option<&str>| -> Result<(), AgentPortFailure> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let user = kernel.step_user(entered, session).map_err(|e| failure(e.to_string()))?;
+        for item in events {
+            kernel
+                .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, &user)
+                .map_err(|fault| failure(fault.to_string()))?;
+        }
+        Ok(())
+    };
+    match ran_as {
+        RanAs::ServerJudged => Ok(()),
+        RanAs::Session { entered, session } => strip(emitted, entered, session),
+        RanAs::Each(sessions) => {
+            let mut rest = emitted;
+            for (outcome, session) in outcomes.iter().zip(sessions) {
+                let made = EventResponse::from_process_results(std::slice::from_ref(outcome), "", "").emitted_events.len();
+                let (own, after) = std::mem::take(&mut rest).split_at_mut(made);
+                strip(own, None, session.as_deref())?;
+                rest = after;
+            }
+            Ok(())
+        }
+    }
 }
 
 fn host_ask_rows(response: &EventResponse) -> Vec<Value> {

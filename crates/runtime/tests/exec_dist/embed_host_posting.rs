@@ -1662,7 +1662,31 @@ fn hybrid_client_only_server_leg(k: &EmbeddedKernel, topology: orbital_core_runt
         stateful_leg: None,
     };
     let planned = topology.plan_dispatch(wire).legs.remove(0);
-    serde_json::to_value(k.posted_leg(planned.leg, planned.keeps_state, topology)).unwrap()
+    serde_json::to_value(k.posted_leg(std::sync::Arc::unwrap_or_clone(planned.leg), planned.keeps_state, topology)).unwrap()
+}
+
+// G-ORBITAL-CORE-434: the plans for both topologies hold one request, not a copy each.
+#[test]
+fn both_topologies_plans_share_one_leg_request() {
+    use orbital_core_runtime::client::bridge::{ByTopology, DispatchLegs};
+    use orbital_core_runtime::embed::wire::RoutedLeg;
+    let by = ByTopology::of_legs(DispatchLegs {
+        server_legs: vec![RoutedLeg {
+            orbital: "Shop".to_string(),
+            leg: from_json_value(&json!({ "event": "LOAD", "targetTrait": "Lister" })).unwrap(),
+        }],
+        mode: orbital_core_base::dispatch_mode::DispatchMode::PersistedAwaited,
+        already_delivered: Vec::new(),
+        awaiting: Vec::new(),
+        flight: None,
+        stateful_leg: None,
+    });
+    assert!(std::sync::Arc::ptr_eq(&by.carries.legs[0].leg, &by.holds.legs[0].leg));
+    assert!(by.carries.legs[0].keeps_state && !by.holds.legs[0].keeps_state, "control: the two plans still differ");
+    let mut sealed = by.holds.legs[0].leg.clone();
+    std::sync::Arc::make_mut(&mut sealed).route = Some("/shop".to_string());
+    assert!(!std::sync::Arc::ptr_eq(&sealed, &by.holds.legs[0].leg), "control: a modified leg is its own copy");
+    assert_eq!(by.holds.legs[0].leg.route, None);
 }
 
 #[test]

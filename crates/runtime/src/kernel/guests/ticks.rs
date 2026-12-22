@@ -33,6 +33,14 @@ impl RuntimeKernel {
     }
 }
 
+impl crate::kernel::Turn<'_> {
+    /// Admits this turn's session to follow the hosted guest `handle` with `program/live` (EXEC-CONC-7); a host polls
+    /// [`RuntimeKernel::guest_live_pass`] only for a handle admitted here.
+    pub fn follow_guest(&self, handle: &str) -> Result<(), String> {
+        self.guest(&Value::string(handle.to_string()), "program/live").map(drop).map_err(|refused| refused.error)
+    }
+}
+
 /// Whether a viewer's stream has ticked the guest within [`VIEWER_TICKS_FOR_MS`].
 fn viewer_watching(viewer_ticked_ms: &std::sync::atomic::AtomicU64) -> bool {
     let last = viewer_ticked_ms.load(Ordering::Relaxed);
@@ -169,7 +177,7 @@ impl TickPass {
         let embedded = self.session.route.read().embedded.clone();
         let orbitals = painter_orbitals(guest, &self.outcomes);
         let seed_trait = self.outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
-        let mut answer = guest_answer(guest, &orbitals, &embedded, Stepped { outcomes: &self.outcomes, seed_trait: &seed_trait, event: "" }, AnswerContext::default())?;
+        let mut answer = guest_answer(guest, &orbitals, &embedded, Stepped { outcomes: &self.outcomes, seed_trait: &seed_trait, event: "", ran_as: RanAs::Each(&self.stepped_in) }, AnswerContext::default())?;
         stamp_owners(&mut answer, &guest.outcome_owners_in(&self.outcomes, Some(&self.stepped_in), &self.starts), &self.stepped_in, self.viewer.is_some());
         if let Value::Object(fields) = &mut answer {
             fields.insert("ran".into(), Value::array(self.ran));
@@ -229,7 +237,7 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
         &session.kernel,
         &orbitals,
         &embedded,
-        Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "" },
+        Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "", ran_as: RanAs::PROGRAM },
         AnswerContext { guest: Some(handle), rerenders: &rerenders, ..Default::default() },
     )
     .map_err(|refused| refused.error)?;

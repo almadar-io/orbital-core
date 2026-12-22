@@ -1060,6 +1060,7 @@ mod tests {
         payload
     }
 
+    /// EXEC-FETCH-9.
     #[test]
     fn a_delete_notice_is_judged_by_the_row_as_it_was() {
         assert_eq!(notice_for_ana("bo", 0), None);
@@ -1297,6 +1298,7 @@ mod tests {
         kernel().item_admitted(Some(&BusEventSource::from_trait(trait_name)), event, Some(&message), Receiver::Other)
     }
 
+    /// EXEC-FETCH-8.
     #[test]
     fn the_causing_client_keeps_a_row_less_message_of_a_read_server_entity() {
         let source = BusEventSource::from_trait("Closed");

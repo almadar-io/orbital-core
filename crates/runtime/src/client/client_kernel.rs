@@ -886,7 +886,7 @@ impl ClientKernel {
         let group_unit = |group: &MountLegWire| {
             let leg = PlannedLeg {
                 orbital: group.orbital.clone(),
-                leg: group.leg.clone(),
+                leg: Arc::new(group.leg.clone()),
                 keeps_state: true,
                 already_delivered: group.already_delivered.clone(),
             };

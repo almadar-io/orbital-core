@@ -86,6 +86,10 @@ fn a_calling_thread_kernel_and_a_served_one_give_the_same_outcomes() {
 type ProbedOn = Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>;
 
 fn probing_kernel(calling_thread: bool) -> (Arc<RuntimeKernel>, ProbedOn) {
+    probing_kernel_answering(calling_thread, || {})
+}
+
+fn probing_kernel_answering(calling_thread: bool, on_probe: impl Fn() + Send + Sync + 'static) -> (Arc<RuntimeKernel>, ProbedOn) {
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::os::{OsError, OsErrorKind};
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -109,6 +113,7 @@ fn probing_kernel(calling_thread: bool) -> (Arc<RuntimeKernel>, ProbedOn) {
                 return native.answer(ask, request);
             }
             probed.lock().unwrap().push(std::thread::current().id());
+            on_probe();
             IoAnswer::Os(Err(OsError::new(OsErrorKind::Io, "probed")))
         })
     };
@@ -121,7 +126,8 @@ fn probing_kernel(calling_thread: bool) -> (Arc<RuntimeKernel>, ProbedOn) {
     (kernel, probed)
 }
 
-// On the calling thread no scheduler thread runs kernel code: the row's process ran inside the sender's call.
+// On the calling thread no scheduler thread runs kernel code: the row's process runs inside the sender's call, and its
+// host ask is answered off that turn (EXEC-CONC-3).
 #[test]
 fn the_calling_thread_kernel_runs_its_row_processes_on_the_calling_thread() {
     let kernel = served_here_with(program());
@@ -134,12 +140,55 @@ fn the_calling_thread_kernel_runs_its_row_processes_on_the_calling_thread() {
     let (here, probed) = probing_kernel(true);
     let _ = viewer_reaches_a_row(&here);
     let probed = probed.lock().unwrap().clone();
-    assert!(!probed.is_empty() && probed.iter().all(|thread| *thread == caller), "the row's process ran off the calling thread: {probed:?}, caller {caller:?}");
+    assert!(!probed.is_empty() && probed.iter().all(|thread| *thread != caller), "the row's ask was answered inside its turn: {probed:?}, caller {caller:?}");
 
     let (served, probed) = probing_kernel(false);
     let _ = viewer_reaches_a_row(&served);
     let probed = probed.lock().unwrap().clone();
     assert!(!probed.is_empty() && probed.iter().all(|thread| *thread != caller), "control: a served kernel's row ran on the caller: {probed:?}");
+}
+
+/// Both rows' asks are out at once: each answer waits, bounded, for the other to have been asked.
+fn both_asks_out(calling_thread: bool) -> bool {
+    let asked = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+    let together = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (kernel, _) = {
+        let (asked, together) = (Arc::clone(&asked), Arc::clone(&together));
+        probing_kernel_answering(calling_thread, move || {
+            let (count, more) = &*asked;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            more.notify_all();
+            let (count, _) = more.wait_timeout_while(count, Duration::from_secs(5), |count| *count < 2).unwrap();
+            if *count >= 2 {
+                together.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+    };
+    let threads: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|key| {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || {
+                let turn = kernel.host_turn(Some(&format!("viewer-{key}")));
+                crate::support::door::run(&turn, "Desk", None, "GO", from_json_value(&json!({ "key": key })).unwrap()).unwrap();
+            })
+        })
+        .collect();
+    for thread in threads {
+        joined("both dispatches ended", thread);
+    }
+    together.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn a_calling_thread_kernels_ask_holds_no_turn_while_it_is_answered() {
+    assert!(both_asks_out(true), "the second row's ask waited for the first one's answer");
+}
+
+#[test]
+fn control_a_served_kernels_asks_are_out_together() {
+    assert!(both_asks_out(false));
 }
 
 /// A thread that waits on a reply of its own drains what is runnable on a kernel no scheduler thread serves, so the

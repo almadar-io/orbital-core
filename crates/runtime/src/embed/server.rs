@@ -116,6 +116,8 @@ enum Owed {
     },
     /// The target of a keyed call the kernel runs: the call's own completion answers it.
     Work(Arc<KernelWork>),
+    /// A turn nobody posted (a delivery, a driver's pass): its own mailbox ends it.
+    Unposted,
 }
 
 impl Owed {
@@ -126,6 +128,7 @@ impl Owed {
                 session: run.session().map(str::to_string),
             },
             Owed::Work(work) => work.scope.clone(),
+            Owed::Unposted => CallScope { asker: AskerWire { client_id: None, locale: None }, session: None },
         }
     }
 }
@@ -571,6 +574,28 @@ impl Core {
         }))
     }
 
+    fn hear_unposted(&self) {
+        let core = self.weakly();
+        self.kernel.on_unposted_ask(Arc::new(move |token| {
+            let Some(core) = core.upgrade() else { return };
+            core.watch_unposted(token);
+        }));
+    }
+
+    fn watch_unposted(&self, token: u64) {
+        let core = self.weakly();
+        let watched = self.kernel.notify_posted(token, Box::new(|_| {}), Box::new(move |notice| {
+            let Notice::Asking(asked) = notice else { return };
+            let Some(core) = core.upgrade() else { return };
+            let ticket = core.next_id();
+            core.answer_ready(ticket, core.park_owed(asked, token, Owed::Unposted));
+            core.tell_ready();
+        }));
+        if let Err(error) = watched {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "an unposted turn's host asks have no runner to watch them");
+        }
+    }
+
     /// Run a keyed call's kernel work: the kernel books the key, runs the work and releases the call's completion
     /// (EXEC-BOUND-2); the host is only asked what the work itself asks.
     fn run_kernel_work(&self, work: GuestWorkOnce, key: String, site: &CallSite, scope: &CallScope) -> IoAnswer {
@@ -746,6 +771,7 @@ impl Core {
                 self.watch_kernel_work(&work).map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
                 Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()))
             }
+            Owed::Unposted => Ok((ServerProgress::Done(EventResponse::success("")), Stream::new())),
         }
     }
 
@@ -954,14 +980,16 @@ impl EmbeddedServer {
         kernel
             .register_schema(schema)
             .map_err(EntryError::Register)?;
-        Ok(Self {
+        let server = Self {
             core: Core::of(kernel),
             source,
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
             inbound_open: Mutex::default(),
-        })
+        };
+        server.core.hear_unposted();
+        Ok(server)
     }
 
     /// A server holding this one's registered program and none of its session ([`RuntimeKernel::fork_session`]):
@@ -972,14 +1000,16 @@ impl EmbeddedServer {
         let kernel = self.kernel.fork_session(host, config).map_err(EntryError::ForkSession)?;
         kernel.answer_calls_by_host();
         kernel.collect_published_live();
-        Ok(Self {
+        let server = Self {
             core: Core::of(kernel),
             source,
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
             inbound_open: Mutex::default(),
-        })
+        };
+        server.core.hear_unposted();
+        Ok(server)
     }
 
     /// A fresh control program using this app's entity policies; app routes, sessions and grants are not inherited.
@@ -995,14 +1025,16 @@ impl EmbeddedServer {
             .map_err(EntryError::ForkProgram)?;
         kernel.answer_calls_by_host();
         kernel.collect_published_live();
-        Ok(Self {
+        let server = Self {
             core: Core::of(kernel),
             source,
             tick_relay: Mutex::new(Default::default()),
             streams: Mutex::new(HashMap::new()),
             live_streams: Mutex::new(HashMap::new()),
             inbound_open: Mutex::default(),
-        })
+        };
+        server.core.hear_unposted();
+        Ok(server)
     }
 
     pub fn kernel(&self) -> &RuntimeKernel {
@@ -1934,7 +1966,7 @@ impl EmbeddedServer {
     /// outcome returns to them without the host keeping who asked.
     fn stamp_askers(&self, flight: u64, requests: &mut [PendingRequestWire]) {
         let (asker, kernel_run) = match self.flights.lock().get(&flight) {
-            Some(held) => (held.owed.scope().asker, matches!(held.owed, Owed::Work(_))),
+            Some(held) => (held.owed.scope().asker, matches!(held.owed, Owed::Work(_) | Owed::Unposted)),
             None => return,
         };
         for pending in requests.iter_mut() {

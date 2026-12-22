@@ -6305,6 +6305,36 @@ fn the_opener_can() {
     assert_eq!(after["got"]["states"]["DiaryList"], "ready", "{after}");
 }
 
+#[test]
+fn a_session_cannot_follow_a_guest_another_session_opened() {
+    let (kernel, handle) = opened_in_session("ana");
+    let ben = kernel.host_turn(Some("ben"));
+    let refused = ben.follow_guest(&handle);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("belongs to the session that opened it")), "{refused:?}");
+    let streamed = ben.guest_live_source(&handle, &Default::default()).err();
+    assert!(streamed.as_ref().is_some_and(|e| e.contains("belongs to the session that opened it")), "{streamed:?}");
+}
+
+#[test]
+fn control_the_opener_follows_its_guest() {
+    let (kernel, handle) = opened_in_session("ana");
+    let ana = kernel.host_turn(Some("ana"));
+    assert_eq!(ana.follow_guest(&handle), Ok(()));
+    assert!(ana.guest_live_source(&handle, &Default::default()).is_ok());
+}
+
+/// A guest the program's own step opened has no opener session: the program's steps follow it, no session does.
+#[test]
+fn edge_a_program_owned_guest_is_followed_by_the_programs_steps_only() {
+    let kernel = opener(json!([open_transition()]));
+    let payload = from_json_value(&json!({ "program": guest() })).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload).unwrap();
+    let handle = entity(&kernel)["guest"].as_str().unwrap_or_default().to_string();
+    assert_eq!(kernel.program_turn().follow_guest(&handle), Ok(()));
+    let refused = kernel.host_turn(Some("ben")).follow_guest(&handle);
+    assert!(refused.as_ref().is_err_and(|e| e.contains("belongs to the session that opened it")), "{refused:?}");
+}
+
 // EXEC-CONC-14: `program/navigate` on a guest opened with `program: true` (its host posts as one that calls back into its
 // opener) is begun from the opener's running turn. The opener's turn parks on the guest's work as `program/open`'s does,
 // so the mount is answered, never refused as a self-wait; with a viewer's locale or none.

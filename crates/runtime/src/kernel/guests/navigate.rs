@@ -132,7 +132,7 @@ impl Navigation {
                 guest,
                 &std::collections::HashMap::new(),
                 &embedded,
-                Stepped { outcomes: &[], seed_trait: "", event: "INIT" },
+                Stepped { outcomes: &[], seed_trait: "", event: "INIT", ran_as: RanAs::PROGRAM },
                 AnswerContext { guest: Some(&handle), page: Some((&[], None)), access: Some(&access), ..Default::default() },
             )
             .map(Opened::Answer);
@@ -162,7 +162,7 @@ impl Navigation {
                 guest,
                 &orbitals,
                 &embedded,
-                Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT" },
+                Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: "INIT", ran_as: RanAs::PROGRAM },
                 AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
             )?;
             if let (false, Value::Object(fields)) = (mount, &mut answer) {

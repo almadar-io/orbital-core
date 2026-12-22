@@ -153,11 +153,25 @@ pub(crate) struct HereRunner {
     reports_to: Mutex<HashMap<u64, u64>>,
     /// The live items not yet taken; `None` until the host says it sends them.
     published: Mutex<Option<Vec<LiveBroadcastItem>>>,
+    /// Told the token of a turn nobody posted that parked on host asks, before it parks.
+    unposted: super::handle_slot::HandleSlot<dyn Fn(u64) + Send + Sync>,
 }
 
 impl HereRunner {
     pub(crate) fn on(queue: Option<Arc<HereQueue>>) -> Self {
-        HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default() }
+        HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default(), unposted: Default::default() }
+    }
+
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    pub(crate) fn hears_unposted(&self) -> bool {
+        self.unposted.get().is_some()
+    }
+
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    pub(crate) fn tell_unposted(&self, token: u64) {
+        if let Some(told) = self.unposted.get() {
+            told(token);
+        }
     }
 
     pub(crate) fn link(&self, callee: u64, caller: u64) {
@@ -344,6 +358,12 @@ impl RuntimeKernel {
     pub fn answer_calls_by_host(&self) {
         if let Some(runner) = self.here_runner.get() {
             runner.by_host.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn on_unposted_ask(&self, told: Arc<dyn Fn(u64) + Send + Sync>) {
+        if let Some(runner) = self.here_runner.get() {
+            runner.unposted.set(Some(told));
         }
     }
 
@@ -752,9 +772,12 @@ pub(super) mod tests {
         let _refused = crate::resumable::drive_blocking(kernel, progress, &host_answer);
     }
 
-    fn driven_on_this_thread(kernel: &RuntimeKernel, started: &Started) {
+    fn driven_by_the_pool(kernel: &RuntimeKernel, started: &Started) {
         let turn = held_turn(kernel);
-        kernel.park_on_host_asks(&kernel.program_turn(), turn, None, mixed_batch(started), super::super::owners::AnswerOn::ThisThread);
+        kernel.park_on_host_asks(&kernel.program_turn(), turn, None, mixed_batch(started));
+        while started.lock().len() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn driven_by_the_host(kernel: &RuntimeKernel, started: &Started) {
@@ -776,7 +799,7 @@ pub(super) mod tests {
     // EXEC-QUEUE-8b
     #[test]
     fn a_batch_of_own_later_and_host_asks_is_started_in_one_order_by_every_driver() {
-        let drivers: [(&str, fn(&RuntimeKernel, &Started)); 3] = [("drive_with", driven_blocking), ("park_on_host_asks", driven_on_this_thread), ("park_asked", driven_by_the_host)];
+        let drivers: [(&str, fn(&RuntimeKernel, &Started)); 3] = [("drive_with", driven_blocking), ("park_on_host_asks", driven_by_the_pool), ("park_asked", driven_by_the_host)];
         for (driver, drive) in drivers {
             let order = bounded(move || {
                 let kernel = calling_kernel();

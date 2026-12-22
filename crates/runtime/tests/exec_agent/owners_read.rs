@@ -204,9 +204,9 @@ fn submit(kernel: &RuntimeKernel, cmds: Json) -> Json {
     held(kernel, "Desk", None, "got")
 }
 
-/// A send only enqueues on the calling-thread scheduler: a dispatch that waits on a reply of its own runs what the sends before it left.
+/// A row's turn parks on its ask, so a later dispatch's reply does not wait for it: the host's settle does.
 fn settle(kernel: &RuntimeKernel) {
-    submit(kernel, json!([{ "release": { "id": "Line#settle" } }]));
+    kernel.settle_host_work();
 }
 
 fn answers(got: &Json) -> Vec<Json> {
@@ -635,6 +635,7 @@ fn proc_down_a_monitored_row_that_ends_is_heard_by_its_monitors_listens_as_ended
 fn proc_down_a_monitored_rows_failed_turn_is_heard_as_crashed_with_its_error() {
     let kernel = monitored();
     submit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "BOOM", "payload": {} } } }]));
+    settle(&kernel);
     let heard = taken(&kernel, "Watch#w1");
     assert_eq!((heard["event"].clone(), heard["payload"]["reason"].clone()), (json!("DOWN"), json!("crashed")), "{heard}");
     assert!(heard["payload"]["error"].as_str().is_some_and(|error| !error.is_empty()), "{heard}");

@@ -40,7 +40,7 @@ pub use surface::{CallerScope, HostHandle, OwnerRunner};
 pub(crate) use mailbox::{MessageKind, SentUnit, MAILBOX_BOUND};
 pub(crate) use run::{contained, MailboxTurn};
 pub(crate) use parked::SessionCallTurn;
-pub(crate) use host_asks::{AnswerOn, HostAnswering, LaterJoin, LaterParked};
+pub(crate) use host_asks::{HostAnswering, LaterJoin, LaterParked};
 pub(crate) use calls::{CalledSlot, ChildWait, OwnerCall, PendingCall};
 pub(crate) use due_ticks::DueWaiter;
 pub(crate) use surface::TurnStats;
