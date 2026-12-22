@@ -1,6 +1,7 @@
 //! The live stream's items and frames (EXEC-QUEUE-10, EXEC-DIST-9): which items a response makes, and how a client's
 //! items are numbered and replayed after a reopen. A host holds the socket and sends what this hands it.
 
+use super::row_gate::Receiver;
 use super::*;
 use crate::effects::{EventResponse, LiveBroadcastItem};
 use orbital_core_base::value_serialize::ValueSerializeError;
@@ -315,14 +316,18 @@ impl RuntimeKernel {
 
     fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>) -> Result<Option<LiveBroadcastItem>, KernelError> {
         let unjudged = |fault: crate::entity_access::ReadFault| KernelError::Internal(fault.to_string());
-        let admitted = self.item_admitted(Some(&item.source), &item.event, item.payload.as_ref()).map_err(unjudged)?;
+        let receiver = match client {
+            Some(client) if item.origin_client_id.as_deref() == Some(client) => Receiver::Causing,
+            _ => Receiver::Other,
+        };
+        let admitted = self.item_admitted(Some(&item.source), &item.event, item.payload.as_ref(), receiver).map_err(unjudged)?;
         // A dispatch item still goes out for its version span; its response's emits are judged one by one.
         if !admitted && item.dispatch.is_none() {
             return Ok(None);
         }
         let viewer = self.host_turn(client).session_viewer()?;
         if let Some(dispatch) = item.dispatch.as_mut() {
-            self.strip_response(&mut dispatch.response, &viewer).map_err(unjudged)?;
+            self.strip_response(&mut dispatch.response, &viewer, receiver).map_err(unjudged)?;
             self.strip_payload(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, &viewer).map_err(unjudged)?;
         }
         self.strip_payload(Some(&item.source), &item.event, &mut item.payload, &viewer).map_err(unjudged)?;
@@ -447,7 +452,7 @@ impl RuntimeKernel {
             self.drop_unmounted(&mut response, client);
         }
         let viewer = self.host_turn(client).session_viewer()?;
-        self.strip_response(&mut response, &viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
+        self.strip_response(&mut response, &viewer, Receiver::Causing).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }
 
@@ -1208,10 +1213,10 @@ mod tests {
         kernel
     }
 
-    /// The signed-in tabs a save of a note assigned to `bob` is published to, of `bob`'s and `carol`'s.
-    fn readers_of_assigned_note(before: bool) -> Vec<String> {
+    /// The payloads `bob`'s and `carol`'s tabs receive for a save of a note assigned to `bob`, in that order.
+    fn payloads_of_assigned_note(before: bool) -> Vec<Option<Value>> {
         let kernel = assigned_notes(before);
-        let _streams: Vec<LiveStream> = ["bob", "carol"]
+        let streams: Vec<LiveStream> = ["bob", "carol"]
             .into_iter()
             .map(|viewer| {
                 let stream = kernel.open_live_stream(viewer, None).expect("the viewer opens its live stream");
@@ -1225,18 +1230,36 @@ mod tests {
         kernel.stamp_emitted_sources(&mut response);
         let items: Vec<LiveBroadcastItem> = kernel.live_items_of(&response, Some("tab-1")).into_iter().filter(|item| item.event == "NOTE_ASSIGNED_SAVED").collect();
         assert_eq!(items.len(), 1, "{items:?}");
-        kernel.live_publish(&items[0])
+        kernel.live_publish(&items[0]);
+        streams
+            .into_iter()
+            .map(|mut stream| {
+                std::iter::from_fn(|| stream.next(&kernel).expect("the stream does not fail"))
+                    .find(|frame| frame.item.event == "NOTE_ASSIGNED_SAVED")
+                    .expect("the item arrives")
+                    .item
+                    .payload
+            })
+            .collect()
     }
 
-    // P5 live updates: a before: true persist's push carries { data, before }; the row a viewer's @read judges is data.
+    fn assignee(row: Option<&Value>) -> Option<&str> {
+        row.and_then(|row| row.get("assignee")).and_then(Value::as_str)
+    }
+
+    // P5 live updates: a before: true persist's push carries { data, before }; each is a row the viewer's @read judges.
     #[test]
-    fn a_before_persists_push_reaches_the_viewer_who_may_read_the_written_row() {
-        assert_eq!(readers_of_assigned_note(true), ["bob"], "bob is the assignee of the written row; carol may read neither row");
+    fn a_before_persists_push_carries_the_written_row_only_to_a_viewer_who_may_read_it() {
+        let [bob, carol]: [Option<Value>; 2] = payloads_of_assigned_note(true).try_into().expect("two viewers");
+        assert_eq!(assignee(bob.as_ref().and_then(|payload| payload.get("data"))), Some("bob"));
+        assert_eq!(carol.as_ref().and_then(|payload| payload.get("data")), None, "carol may not read the written row: {carol:?}");
     }
 
     #[test]
     fn control_a_plain_persists_push_is_judged_on_its_payload_row() {
-        assert_eq!(readers_of_assigned_note(false), ["bob"]);
+        let [bob, carol]: [Option<Value>; 2] = payloads_of_assigned_note(false).try_into().expect("two viewers");
+        assert_eq!(assignee(bob.as_ref()), Some("bob"));
+        assert_eq!(carol, None, "the item arrives for carol with the row removed");
     }
 
     /// The live items of `Asker`'s two addressed dispatches, asked by `tab-a`, each emitting a sealed `title`: `Shared`

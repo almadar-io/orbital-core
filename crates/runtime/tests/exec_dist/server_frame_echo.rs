@@ -772,7 +772,7 @@ fn shelf_frame() -> (Json, Json) {
             "name": "Main",
             "entity": { "name": "Shelf", "persistence": "runtime", "read_policy": true, "fields": [
                 { "name": "id", "type": "string" },
-                { "name": "secrets", "type": "array", "items": { "type": "object", "record": "Secret" }, "default": listed }
+                { "name": "secrets", "type": "array", "items": { "type": "object", "record": "Secret", "properties": { "id": { "type": "string" }, "owner": { "type": "string" } } }, "default": listed }
             ] },
             "auxiliaryEntities": [{ "name": "Secret", "persistence": "runtime", "read_policy": ["=", "@entity.owner", "pub"], "fields": fields }],
             "traits": [{ "name": "Holder", "linkedEntity": "Shelf", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [

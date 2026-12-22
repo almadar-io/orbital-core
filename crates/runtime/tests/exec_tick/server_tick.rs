@@ -290,7 +290,7 @@ fn the_tick_pass_names_the_declaring_orbital() {
     assert!(names.iter().all(|(orbital, _, _)| *orbital == "Board"));
 }
 
-/// `Watcher` hears `MOVED` from `Mover`, and `TURNED` from either of `Left` and `Right`; `Loose` also declares `MOVED`.
+/// `Watcher` hears `MOVED` from `Mover`, and `TURNED` from each of `Left` and `Right`; `Loose` also declares `MOVED`.
 fn relay_server() -> EmbeddedServer {
     let cell = |name: &str, emits: &str, listens: Json| {
         json!({ "name": name, "linkedEntity": "Cell", "emits": [{ "event": emits }], "listens": listens,
@@ -307,7 +307,8 @@ fn relay_server() -> EmbeddedServer {
                 cell("Right", "TURNED", json!([])),
                 cell("Watcher", "SEEN", json!([
                     { "event": "MOVED", "source": { "kind": "trait", "trait": "Mover" } },
-                    { "event": "TURNED", "source": { "kind": "any" } }
+                    { "event": "TURNED", "source": { "kind": "trait", "trait": "Left" } },
+                    { "event": "TURNED", "source": { "kind": "trait", "trait": "Right" } }
                 ])),
             ]
         }]
@@ -345,9 +346,17 @@ fn a_post_of_an_emission_its_target_does_not_hear_is_not_relayed() {
 }
 
 #[test]
-fn among_several_declared_emitters_the_post_only_chooses_one_of_them() {
-    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", "Right")).as_deref(), Some("Right"));
+fn among_several_declared_emitters_the_post_says_which_of_them_fired() {
+    for named in ["Right", "Left"] {
+        assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", named)).as_deref(), Some(named));
+    }
+}
+
+#[test]
+fn among_several_declared_emitters_a_post_naming_none_of_them_is_not_relayed() {
     assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", "Mover")), None);
+    let unnamed = EventRequest { source_trait: None, ..posted("Watcher", "TURNED", "Left") };
+    assert_eq!(relayed_from(&relay_server(), unnamed), None);
 }
 
 #[test]

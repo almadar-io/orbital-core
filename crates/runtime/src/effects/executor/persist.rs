@@ -37,6 +37,7 @@ impl EffectExecutor {
                 id,
                 ctx,
                 effect,
+                None,
             )
         } else {
             Self::no_store_handler(effect, "Persist", entity_type, "no persistence handler configured")
@@ -122,6 +123,17 @@ impl EffectExecutor {
                 Err(format!("{entity_type} {entity_id} not found"))
             }
         }
+    }
+
+    /// Whether a delete of `entity_type` keeps the removed row: its client read is decided by the row.
+    pub(super) fn notice_judged(policies: Option<&EntityAccessPolicies>, entity_type: &str) -> bool {
+        let client = ReadSite { program_step: false, client_step: true };
+        crate::kernel::deleted_rows::judged_per_row(&read_gate(policies, entity_type, client))
+    }
+
+    /// The key a delete notice carries for `row`.
+    pub(super) fn keep_deleted(&self, entity_type: &str, row: Value) -> Option<Box<str>> {
+        self.deleted_rows.keep(entity_type, row)
     }
 
     /// The entities' access table as it stands: one `Arc` clone, held for the whole persist.
@@ -350,6 +362,7 @@ impl EffectExecutor {
         ctx: &BindingContext,
         code: &mut RefusedAs,
         written: &mut Written,
+        gone: Option<&mut Option<Value>>,
     ) -> Option<Result<Value, String>> {
         let PushedArgs { persistence, operation, entity_type, entity_id, data, policy, declared_required, row_where } = write;
         let policy_guard = Self::write_guard(operation, policy, ctx, declared_required).ok()?;
@@ -387,6 +400,9 @@ impl EffectExecutor {
             }
         }
         let applied = Self::applied(&outcome);
+        if let (Some(gone), RowWriteOutcome::Deleted { before: Some(before) }) = (gone, &outcome) {
+            *gone = Some(before.clone());
+        }
         let value = Self::outcome_value(outcome, operation, entity_type, entity_id, guard.as_ref(), code);
         if applied && value.is_err() {
             *written = Written::Row(entity_id.to_string());
@@ -401,7 +417,7 @@ impl EffectExecutor {
 
     /// A `before: true` persist's outcome: `{ data, before }`, `data` the row written (a delete's `{ id, deleted }`) and
     /// `before` the row as it was, absent when there was none.
-    pub(super) fn with_before(operation: PersistOperation, value: Value, prior: Option<(String, Value)>, id: Option<&str>, ctx: &BindingContext) -> Value {
+    pub(super) fn with_before(operation: PersistOperation, value: Value, prior: Option<(String, Value)>, id: Option<&str>, ctx: &BindingContext, deleted_ref: Option<&str>) -> Value {
         let mut out = ValueMap::default();
         let data = match operation {
             PersistOperation::Delete => {
@@ -412,6 +428,9 @@ impl EffectExecutor {
                     gone.insert("id".into(), key);
                 }
                 gone.insert("deleted".into(), Value::Bool(true));
+                if let Some(key) = deleted_ref {
+                    gone.insert("deletedRef".into(), Value::string(key.to_string()));
+                }
                 Value::object(gone)
             }
             _ => value,
@@ -697,10 +716,11 @@ impl EffectExecutor {
         id: Option<&str>,
         ctx: &BindingContext,
         effect: Effect,
+        held: Option<Value>,
     ) -> EffectResult {
         let mut written = Written::Nothing;
         let write = PushArgs { operation, entity_type, resolved_data, id, effect };
-        let mut result = self.persist_written(write, ctx, &mut written, false);
+        let mut result = self.persist_written(write, ctx, &mut written, false, held);
         if result.is_failed() {
             if let Some(entry) = Self::unrestored_entry(entity_type, written) {
                 result.error = result.error.take().map(|error| Self::with_unrestored(error, vec![entry]));
@@ -717,6 +737,7 @@ impl EffectExecutor {
         ctx: &BindingContext,
         written: &mut Written,
         undoable: bool,
+        held: Option<Value>,
     ) -> EffectResult {
         let PushArgs { operation, entity_type, resolved_data, id, effect } = write;
         if let Some(persistence) = &self.persistence {
@@ -776,6 +797,9 @@ impl EffectExecutor {
                 Ok(row_where) => row_where,
                 Err(e) => return e.into_result(effect),
             };
+            let judged = operation == PersistOperation::Delete && Self::notice_judged(policies, entity_type);
+            // The row a judged delete removes, as whichever path holds it.
+            let mut gone = held.filter(|_| judged);
             let result = match operation {
                 PersistOperation::Create => self.create_row(persistence.as_ref(), entity_type, resolved_data, &mut code, written),
                 PersistOperation::Upsert => {
@@ -810,6 +834,7 @@ impl EffectExecutor {
                             ctx,
                             &mut code,
                             written,
+                            None,
                         )
                     } {
                         Some(pushed) => pushed,
@@ -839,40 +864,53 @@ impl EffectExecutor {
                         code = RefusedAs::Code(ServerEffectCode::NoRowKey);
                         Err(NO_ROW_KEY.to_string())
                     }
-                    Ok(entity_id) => match self.pushed_write(
-                        PushedArgs {
-                            persistence: persistence.as_ref(),
-                            operation,
-                            entity_type,
-                            entity_id: &entity_id,
-                            data: resolved_data,
-                            policy,
-                            declared_required,
-                            row_where: row_where.as_ref(),
-                        },
-                        ctx,
-                        &mut code,
-                        written,
-                    ) {
-                        Some(pushed) => pushed,
-                        None => Self::existing_row(
-                            persistence.as_ref(),
-                            entity_type,
-                            &entity_id,
+                    // A write with no guard answers no row, so the notice's row is read before it.
+                    Ok(entity_id) => match if judged && gone.is_none() && !wants_before && crate::row_query::and_predicates(
+                        Self::write_guard(operation, policy, ctx, declared_required).ok().flatten(),
+                        row_where.clone(),
+                    ).is_none() {
+                        persistence.find(entity_type, &entity_id).map(|row| gone = row)
+                    } else {
+                        Ok(())
+                    } {
+                        Err(e) => Err(e),
+                        Ok(()) => match self.pushed_write(
+                            PushedArgs {
+                                persistence: persistence.as_ref(),
+                                operation,
+                                entity_type,
+                                entity_id: &entity_id,
+                                data: resolved_data,
+                                policy,
+                                declared_required,
+                                row_where: row_where.as_ref(),
+                            },
+                            ctx,
                             &mut code,
-                        )
-                        .and_then(|existing| Self::where_holds(row_where.as_ref(), existing, entity_type, &entity_id, &mut code))
-                        .and_then(|existing| {
-                            Self::plan_on_row(policies, operation, entity_type, resolved_data, &existing, ctx).map_err(
-                                |(message, refused)| {
-                                    code = refused;
-                                    message
-                                },
-                            )?;
-                            persistence
-                                .delete(entity_type, &entity_id)
-                                .map(|()| Value::Null)
-                        }),
+                            written,
+                            judged.then_some(&mut gone),
+                        ) {
+                            Some(pushed) => pushed,
+                            None => match gone.clone() {
+                                Some(row) => Ok(row),
+                                None => Self::existing_row(persistence.as_ref(), entity_type, &entity_id, &mut code),
+                            }
+                            .and_then(|existing| Self::where_holds(row_where.as_ref(), existing, entity_type, &entity_id, &mut code))
+                            .and_then(|existing| {
+                                Self::plan_on_row(policies, operation, entity_type, resolved_data, &existing, ctx).map_err(
+                                    |(message, refused)| {
+                                        code = refused;
+                                        message
+                                    },
+                                )?;
+                                if judged {
+                                    gone = Some(existing);
+                                }
+                                persistence
+                                    .delete(entity_type, &entity_id)
+                                    .map(|()| Value::Null)
+                            }),
+                        },
                     },
                 },
             };
@@ -889,8 +927,14 @@ impl EffectExecutor {
                         *written = Written::Row(key);
                     }
                     info!(entity_type = entity_type, operation = ?operation, "Persist effect executed");
-                    let value = if wants_before { Self::with_before(operation, value, prior, id, ctx) } else { value };
-                    EffectResult::executed_with_value(effect, value)
+                    let deleted_ref = judged
+                        .then(|| gone.or_else(|| prior.as_ref().map(|(_, row)| row.clone())))
+                        .flatten()
+                        .and_then(|row| self.keep_deleted(entity_type, row));
+                    let value = if wants_before { Self::with_before(operation, value, prior, id, ctx, deleted_ref.as_deref()) } else { value };
+                    let mut result = EffectResult::executed_with_value(effect, value);
+                    result.write_note = deleted_ref.map(orbital_core_base::effect_types::WriteNote::DeletedRef);
+                    result
                 }
                 Err(e) => {
                     self.log_store_failure("Persist", entity_type, &e);

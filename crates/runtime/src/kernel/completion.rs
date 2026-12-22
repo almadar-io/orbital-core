@@ -281,7 +281,7 @@ pub(super) fn persist_completion_emit(
         EffectOutcome::Failed => {
             let mut payload = failure_payload_with_code(result);
             if let (Value::Object(fields), true) = (&mut payload, matches!(effect, Effect::PersistBatch { .. })) {
-                let at = result.batch_failure;
+                let at = result.batch_failure();
                 if let Some(f) = at {
                     fields.insert("index".into(), Value::Number(f.index as f64));
                 }
@@ -310,6 +310,9 @@ pub(super) fn persist_completion_emit(
                         );
                     }
                     payload.insert("deleted".into(), Value::Bool(true));
+                    if let Some(key) = result.deleted_ref() {
+                        payload.insert("deletedRef".into(), Value::string(key.to_string()));
+                    }
                     Value::object(payload)
                 }
                 _ => result.return_value.clone().unwrap_or(Value::Null),
@@ -426,10 +429,10 @@ mod absent_not_null_tests {
         ] {
             let done = EffectResult::executed(effect.clone());
             let success = persist_completion_emit(&routes(), &effect, &done, &ctx).expect("a completion");
-            assert_eq!((success.persist_success, success.rows), (true, Some(rows)));
+            assert_eq!((success.persist_success, success.rows()), (true, Some(rows)));
             let failed = EffectResult::failed(effect.clone(), "boom");
             let failure = persist_completion_emit(&routes(), &effect, &failed, &ctx).expect("a completion");
-            assert_eq!((failure.persist_success, failure.rows), (false, None));
+            assert_eq!((failure.persist_success, failure.rows()), (false, None));
         }
     }
 

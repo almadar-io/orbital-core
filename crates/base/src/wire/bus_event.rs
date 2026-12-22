@@ -52,9 +52,9 @@ pub struct BusEventSource {
     #[cfg_attr(feature = "ts-export", ts(type = "EventId"))]
     pub event_id: Option<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transition: Option<String>,
+    pub transition: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tick: Option<String>,
+    pub tick: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_bridge: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,7 +63,7 @@ pub struct BusEventSource {
     pub origin_client_id: Option<String>,
     /// Per-activation key a UI control stamps on the event it emits; never set by the kernel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_key: Option<String>,
+    pub pending_key: Option<Box<str>>,
     /// Set on a `persist` effect's `emit.success` envelope: the emit a live-push host fans out to the
     /// other connected clients. On the wire, not an `@event.source` binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]

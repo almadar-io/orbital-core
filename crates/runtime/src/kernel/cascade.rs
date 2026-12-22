@@ -165,33 +165,43 @@ impl RuntimeKernel {
         self.emit_source(trait_name).orbital
     }
 
-    /// The source of the declared emission of `event` that reaches `target` of `orbital`: a trait declaring `event` that
-    /// a `listens` of `target` hears it from, or `target` itself when its own arm takes it. `named` only chooses among
-    /// several such traits.
+    /// The source of the declared emission of `event` that reaches `target` of `orbital`. `named` only says which of
+    /// several such traits fired; it never picks the judge, the row gate judges by all of them ([`Self::heard_beside`]).
     pub(crate) fn relayed_emitter(&self, orbital: &str, target: &str, event: &str, named: Option<&str>) -> Option<BusEventSource> {
         if self.orbital_of_trait(target).as_deref() != Some(orbital) {
             return None;
         }
         let program = self.program();
-        let takes = program.trait_definitions.get(target)?.state_machine.transitions.iter().any(|t| t.event == event);
-        let heard = program.listeners.all().get(target);
-        let emitters: Vec<&str> = program
-            .trait_definitions
-            .iter()
-            .filter(|(name, def)| {
-                def.emits.iter().flat_map(|emits| emits.iter()).any(|contract| contract.event == event)
-                    && ((takes && name.as_str() == target)
-                        || heard.into_iter().flatten().any(|l| {
-                            l.triggers == event && l.event_pattern == event && l.matches_source(&self.emit_source(name))
-                        }))
-            })
-            .map(|(name, _)| name.as_str())
-            .collect();
-        let emitter = match emitters.as_slice() {
-            [only] => Some(*only),
-            several => several.iter().copied().find(|name| Some(*name) == named),
-        }?;
+        let mut emitters = program.trait_definitions.keys().filter(|name| self.hears(target, name, event));
+        let first = emitters.next()?;
+        let emitter = match emitters.next() {
+            None => first,
+            Some(_) => program.trait_definitions.keys().find(|name| Some(name.as_str()) == named && self.hears(target, name, event))?,
+        };
         Some(self.emit_source(emitter))
+    }
+
+    /// Whether `emitter` declares `event` and it reaches `target`: by a `listens` of `target`, or `target`'s own arm.
+    fn hears(&self, target: &str, emitter: &str, event: &str) -> bool {
+        let program = self.program();
+        let (Some(taker), Some(sender)) = (program.trait_definitions.get(target), program.trait_definitions.get(emitter)) else {
+            return false;
+        };
+        if !sender.emits.iter().flat_map(|emits| emits.iter()).any(|contract| contract.event == event) {
+            return false;
+        }
+        if target == emitter && taker.state_machine.transitions.iter().any(|t| t.event == event) {
+            return true;
+        }
+        let Some(heard) = program.listeners.all().get(target) else { return false };
+        let source = self.emit_source(emitter);
+        heard.iter().any(|l| l.triggers == event && l.event_pattern == event && l.matches_source(&source))
+    }
+
+    /// Whether some trait hears `event` from both `stamped` and `other`, so a relayed post stamped `stamped` may be
+    /// `other`'s emission.
+    pub(super) fn heard_beside(&self, stamped: &str, other: &str, event: &str) -> bool {
+        self.program().trait_definitions.keys().any(|target| self.hears(target, stamped, event) && self.hears(target, other, event))
     }
 
     /// The source of a firing of the declared or armed tick `tick` of `trait_name` in `orbital`.

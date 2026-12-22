@@ -19,7 +19,14 @@ impl EffectExecutor {
             host_streams: Arc::default(),
             asks_viewer: Arc::default(),
             host_contracts: None,
+            deleted_rows: Arc::default(),
         }
+    }
+
+    /// Set the table the kernel judges delete notices from.
+    pub(crate) fn with_deleted_rows(mut self, rows: Arc<crate::kernel::deleted_rows::DeletedRows>) -> Self {
+        self.deleted_rows = rows;
+        self
     }
 
     /// This executor as the step `step` names it sees the host: every handler that asks the host asks it for that step.
@@ -41,6 +48,7 @@ impl EffectExecutor {
             host_streams,
             asks_viewer,
             host_contracts,
+            deleted_rows,
         } = self;
         Self {
             environment: *environment,
@@ -56,6 +64,7 @@ impl EffectExecutor {
             host_streams: Arc::clone(host_streams),
             asks_viewer: Arc::clone(asks_viewer),
             host_contracts: host_contracts.clone(),
+            deleted_rows: Arc::clone(deleted_rows),
         }
     }
 
@@ -247,7 +256,9 @@ mod in_step_copy_tests {
             host_streams,
             asks_viewer,
             host_contracts,
+            deleted_rows,
         } = held.in_step(&NoLedger);
+        assert!(Arc::ptr_eq(&deleted_rows, &held.deleted_rows));
 
         fn same<T: ?Sized>(copy: &Option<Arc<T>>, held: &Option<Arc<T>>) -> bool {
             matches!((copy, held), (Some(copy), Some(held)) if Arc::ptr_eq(copy, held))

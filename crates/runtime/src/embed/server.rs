@@ -1266,11 +1266,15 @@ impl EmbeddedServer {
                 .target_trait
                 .as_deref()
                 .and_then(|target| self.kernel.relayed_emitter(orbital, target, &request.event, request.source_trait.as_deref()))
-                .map(|source| (request.event.clone(), request.payload.clone(), tick.clone(), source)),
+                .map(|mut source| {
+                    // Marks a client's post: the row gate judges it by every emitter it may be.
+                    source.from_bridge = Some(true);
+                    (request.event.clone(), request.payload.clone(), tick.clone(), source)
+                }),
             (None, None) => None,
         };
         let Some((event, payload, tick, mut source)) = relayed else { return false };
-        source.tick = Some(tick);
+        source.tick = Some(tick.into());
         let item = crate::effects::LiveBroadcastItem {
             event,
             payload,
@@ -3202,6 +3206,66 @@ mod relayed_tick_tests {
         assert!(!frame.contains("row-bo"), "{frame}");
     }
 
+    /// `Watcher` hears `MOVED` from any trait: `Loose` of `Board` declares no payload, `Mover` of `Vault` types `one` as
+    /// an owner-ruled `Note`; `SAID` is declared, untyped, by `Loose` and by `Hidden` of the `@read server` `Secret`.
+    fn two_emitters() -> EmbeddedServer {
+        let cell = |name: &str, entity: &str, emits: serde_json::Value| {
+            json!({ "name": name, "linkedEntity": entity, "emits": emits,
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } })
+        };
+        let fields = json!([{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }]);
+        let schema: OrbitalSchema = orbital_core_base::json_value::from_json_value(&json!({
+            "name": "own", "typeContractVersion": 1, "orbitals": [
+                { "name": "Desk",
+                  "entity": { "name": "Board", "persistence": "runtime", "fields": fields },
+                  "traits": [
+                    cell("Loose", "Board", json!([{ "event": "MOVED" }, { "event": "SAID" }])),
+                    { "name": "Watcher", "linkedEntity": "Board",
+                      "listens": [{ "event": "MOVED", "source": { "kind": "any" } }, { "event": "SAID", "source": { "kind": "any" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
+                { "name": "Vault",
+                  "entity": { "name": "Note", "persistence": "runtime", "read_policy": ["=", "@entity.owner", "@user.id"], "fields": fields },
+                  "traits": [cell("Mover", "Note", json!([{ "event": "MOVED", "payloadSchema": [{ "name": "one", "type": "object", "entity": "Note" }] }]))] },
+                { "name": "Cellar",
+                  "entity": { "name": "Secret", "persistence": "runtime", "access_waivers": { "read_server": "server only" }, "fields": fields },
+                  "traits": [cell("Hidden", "Secret", json!([{ "event": "SAID" }]))] }] }))
+        .unwrap();
+        EmbeddedServer::new(schema).unwrap()
+    }
+
+    fn peer_frame(event: &str, named: &str, peer: &str) -> Option<String> {
+        let server = two_emitters();
+        bind(&server, peer);
+        server.tick_pause();
+        let row = orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::from("row-bo")), ("owner".into(), Value::from("bo"))]);
+        let request = EventRequest {
+            event: event.to_string(),
+            payload: Some(Value::object(orbital_core_base::value::ValueMap::from_iter([("one".into(), Value::object(row))]))),
+            target_trait: Some("Watcher".to_string()),
+            source_trait: Some(named.to_string()),
+            tick: Some("beat".to_string()),
+            client_id: Some("cy".to_string()),
+            ..Default::default()
+        };
+        assert!(server.relay_tick("Desk", &request, 0));
+        let item = serde_json::to_string(&server.wake(DEFAULT_WINDOW_MS).relayed.remove(0)).unwrap();
+        server.live_item_for_client(&item, Some(peer)).unwrap()
+    }
+
+    #[test]
+    fn a_post_naming_the_loosest_emitter_is_judged_by_every_emitter_it_may_be() {
+        let frame = peer_frame("MOVED", "Loose", "ana").expect("the item arrives");
+        assert!(!frame.contains("row-bo"), "{frame}");
+        let owner = peer_frame("MOVED", "Loose", "bo").expect("the item arrives");
+        assert!(owner.contains("row-bo"), "control: a peer who may read it: {owner}");
+    }
+
+    #[test]
+    fn a_row_less_post_that_may_be_a_read_server_emission_is_withheld() {
+        assert_eq!(peer_frame("SAID", "Loose", "ana"), None);
+        assert!(peer_frame("MOVED", "Loose", "ana").is_some(), "control: no closed emitter of MOVED");
+    }
+
     #[test]
     fn a_relayed_server_tick_does_not_fail_a_peers_stream() {
         let server = board(json!(true));
@@ -3296,6 +3360,8 @@ mod relayed_tick_tests {
                         { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "SENT", { "one": { "id": "row-bo", "owner": "bo" } }]] }] } }] }] }))
         .unwrap();
         let server = EmbeddedServer::new(schema).unwrap();
+        let mount = EventRequest { event: "INIT".to_string(), target_trait: Some("Sender".to_string()), client_id: Some(client.to_string()), ..Default::default() };
+        server.start("Desk", mount).unwrap();
         bind(&server, client);
         let request = EventRequest { event: "GO".to_string(), target_trait: Some("Sender".to_string()), client_id: Some(client.to_string()), ..Default::default() };
         let progress = server.start("Desk", request).unwrap();

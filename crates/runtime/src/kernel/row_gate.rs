@@ -10,6 +10,13 @@ use orbital_core_base::language::program_types::program_type_field;
 use orbital_core_base::schema::types::{FieldDefinition, FieldType, PayloadField};
 use orbital_core_base::sealed::is_sealed_type;
 
+/// Which door an item leaves by: to the client whose own step produced it, or to any other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Receiver {
+    Causing,
+    Other,
+}
+
 /// One step from a value towards a position that holds rows.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Step {
@@ -330,11 +337,23 @@ fn entity_sites(next: &super::program_snapshot::ProgramSnapshot, entity: &str) -
     Ok(walk.out)
 }
 
-/// A persist's `{ id, deleted: true }` (a batch operation's carries its `action` and `entityType` too) is no row.
+/// A persist's `{ id, deleted: true }` delete notice (a batch operation's carries its `action` and `entityType` too),
+/// with the key to the removed row when its read is decided by the row.
 fn is_tombstone(value: &Value) -> bool {
     let Some(fields) = value.as_object() else { return false };
     matches!(fields.get("deleted"), Some(Value::Bool(true)))
-        && ["id", "deleted", "action", "entityType"].iter().filter(|key| fields.contains_key(**key)).count() == fields.len()
+        && ["id", "deleted", "action", "entityType", "deletedRef"].iter().filter(|key| fields.contains_key(**key)).count()
+            == fields.len()
+}
+
+/// A tombstone the kernel keyed: judged by its kept row wherever a row is judged.
+fn is_keyed_tombstone(value: &Value) -> bool {
+    value.get("deletedRef").is_some() && is_tombstone(value)
+}
+
+/// A client's post relayed to peers: the embedded server's relay alone marks a source this way.
+fn relayed_post(source: &BusEventSource) -> bool {
+    source.from_bridge == Some(true) && source.tick.is_some()
 }
 
 impl RuntimeKernel {
@@ -409,7 +428,16 @@ impl RuntimeKernel {
             return Ok(None);
         }
         let mut judged = objects.clone();
-        self.retain_readable_by(entity, &mut judged, viewer)?;
+        if objects.iter().any(is_keyed_tombstone) {
+            judged.clear();
+            for object in &objects {
+                if !self.row_unreadable(entity, object, viewer)? {
+                    judged.push(object.clone());
+                }
+            }
+        } else {
+            self.retain_readable_by(entity, &mut judged, viewer)?;
+        }
         let mut changed = judged.len() != objects.len();
         if !changed && !self.holds_nested(entity) {
             return Ok(None);
@@ -573,7 +601,27 @@ impl RuntimeKernel {
 
     /// Whether `viewer` may not read the object `row` of `entity`.
     fn row_unreadable(&self, entity: &str, row: &Value, viewer: &Value) -> Result<bool, ReadFault> {
+        if is_keyed_tombstone(row) {
+            return self.notice_unreadable(entity, row, viewer);
+        }
         let mut judged = vec![row.clone()];
+        self.retain_readable_by(entity, &mut judged, viewer)?;
+        Ok(judged.is_empty())
+    }
+
+    /// Whether `viewer` could not read the row a delete notice of `entity` stands for. A row no longer held, or a key
+    /// this kernel did not mint, withholds the notice.
+    fn notice_unreadable(&self, entity: &str, notice: &Value, viewer: &Value) -> Result<bool, ReadFault> {
+        let scope = self.client_read_gate(entity);
+        if matches!(scope, ReadScope::Refused(_)) {
+            return Ok(true);
+        }
+        if !crate::kernel::deleted_rows::judged_per_row(&scope) {
+            return Ok(false);
+        }
+        let kept = notice.get("deletedRef").and_then(Value::as_str).and_then(|key| self.deleted_rows.row(key));
+        let Some(kept) = kept.filter(|kept| &*kept.entity == entity) else { return Ok(true) };
+        let mut judged = vec![kept.row.clone()];
         self.retain_readable_by(entity, &mut judged, viewer)?;
         Ok(judged.is_empty())
     }
@@ -611,9 +659,12 @@ impl RuntimeKernel {
         Ok(true)
     }
 
-    /// One persisted row, unless it is a delete's tombstone. Answers whether it was refused.
+    /// One persisted row or delete notice. Answers whether it was refused.
     fn row_refused(&self, entity: &str, row: &Value, viewer: &Value) -> Result<bool, ReadFault> {
-        Ok(!is_tombstone(row) && row.is_object() && self.row_unreadable(entity, row, viewer)?)
+        if is_tombstone(row) {
+            return self.notice_unreadable(entity, row, viewer);
+        }
+        Ok(row.is_object() && self.row_unreadable(entity, row, viewer)?)
     }
 
     /// A `{ data, before }` envelope: each is one row, a refused one is removed.
@@ -687,13 +738,24 @@ impl RuntimeKernel {
                 for site in sites.into_iter().flatten() {
                     self.strip_value(value, &site.path, &site.entity, &site.holds, viewer, true)?;
                 }
+                if let Some(stamped) = source.r#trait.as_deref().filter(|_| relayed_post(source)) {
+                    for (other, events) in program.row_emit_sites.iter() {
+                        let Some(sites) = events.get(event).filter(|_| other != stamped) else { continue };
+                        if !self.heard_beside(stamped, other, event) {
+                            continue;
+                        }
+                        for site in sites {
+                            self.strip_value(value, &site.path, &site.entity, &site.holds, viewer, true)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())
     }
 
     /// Strip every row `response` carries to a client viewing as `viewer`.
-    pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: &Value) -> Result<(), ReadFault> {
+    pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: &Value, receiver: Receiver) -> Result<(), ReadFault> {
         for (entity, rows) in response.data.iter_mut().flatten() {
             if let Some(kept) = self.rows_kept(entity, rows, viewer)? {
                 *rows = kept;
@@ -724,7 +786,7 @@ impl RuntimeKernel {
         }
         let mut at = 0;
         while let Some(emitted) = response.emitted_events.get_mut(at) {
-            if !self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref())? {
+            if !self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref(), receiver)? {
                 response.emitted_events.remove(at);
                 continue;
             }
@@ -763,10 +825,17 @@ impl RuntimeKernel {
     }
 
     /// The entity-level door of an item pushed or answered to a client. A source naming no registered trait is the
-    /// fault. An item holding no row (no [`RowTag`] and no declared site, or no payload) is withheld when its
-    /// emitter's entity, or for a tick that of any trait declaring it, is `@read none` or `@read server`. No row is
-    /// built and no rule runs.
-    pub(crate) fn item_admitted(&self, source: Option<&BusEventSource>, event: &str, payload: Option<&Value>) -> Result<bool, ReadFault> {
+    /// fault. The causing client keeps its own row-less items; to any other, an item holding no row (no [`RowTag`]
+    /// and no declared site, or no payload) is withheld when its emitter's entity, or for a tick that of any trait declaring it, is `@read none` or `@read server`. No row is
+    /// built and no rule runs. A relayed post is also withheld for any other emitter it may be that holds no row and
+    /// is closed.
+    pub(crate) fn item_admitted(
+        &self,
+        source: Option<&BusEventSource>,
+        event: &str,
+        payload: Option<&Value>,
+        receiver: Receiver,
+    ) -> Result<bool, ReadFault> {
         let program = self.program();
         let unresolved = |named: &str| ReadFault {
             entity: String::new(),
@@ -776,17 +845,26 @@ impl RuntimeKernel {
             return Err(unresolved("none named"));
         };
         let Some(emitter) = program.trait_definitions.get(name) else { return Err(unresolved(name)) };
-        let holds_row = source.rows.is_some()
-            || (payload.is_some() && program.row_emit_sites.get(name).is_some_and(|events| events.contains_key(event)));
-        if holds_row {
+        if source.rows.is_some() || receiver == Receiver::Causing {
             return Ok(true);
         }
+        let holds_row = |name: &str| payload.is_some() && program.row_emit_sites.get(name).is_some_and(|events| events.contains_key(event));
         let closed = |def: &TraitDefinition| {
             def.linked_entity
                 .as_deref()
                 .and_then(|entity| program.entity_policies.get(entity))
                 .is_some_and(|p| p.read_server.is_some() || p.waives(PersistOperation::Read))
         };
+        let beside_closed = relayed_post(source)
+            && program.trait_definitions.iter().any(|(other, def)| {
+                other != name && closed(def) && !holds_row(other) && self.heard_beside(name, other, event)
+            });
+        if beside_closed {
+            return Ok(false);
+        }
+        if holds_row(name) {
+            return Ok(true);
+        }
         let ticked_closed = source.tick.as_deref().is_some_and(|tick| {
             self.traits_of_orbital(source.orbital.as_deref().unwrap_or_default()).iter().any(|name| {
                 program
@@ -798,14 +876,14 @@ impl RuntimeKernel {
         Ok(!ticked_closed && !closed(emitter))
     }
 
-    /// Each event item of a dispatch stream as `client` may receive it: a withheld one leaves, the others lose the
+    /// Each event item of `client`'s own dispatch stream as it may receive it: the others lose the
     /// rows that client may not read, and one that cannot be judged is replaced by the fault.
     pub fn strip_stream_items(&self, items: &mut Vec<crate::effects::live_push::StreamItem>, client: Option<&str>) {
         use crate::effects::live_push::{StreamErrorData, StreamItemPayload};
         let mut viewer = None;
         items.retain_mut(|item| {
             let StreamItemPayload::Event(emitted) = &mut item.payload else { return true };
-            let judged = match self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref()) {
+            let judged = match self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref(), Receiver::Causing) {
                 Ok(false) => return false,
                 Ok(true) if emitted.payload.is_none() => return true,
                 Ok(true) => {
@@ -850,7 +928,7 @@ mod tests {
                 policies.insert("Open".into(), ruled(json!(true)));
                 policies.insert("Broken".into(), ruled(json!(["+", 1, 1])));
                 policies.insert("Sealed".into(), EntityAccessPolicies { read_server: Some("internal".into()), ..Default::default() });
-                policies.insert("Unstated".into(), EntityAccessPolicies::default());
+                policies.insert("Unstated".into(), EntityAccessPolicies { persistent: true, ..Default::default() });
                 let board = from_json_value(&json!({ "name": "Board", "fields": [
                     { "name": "secrets", "type": "relation", "relation": { "entity": "Secret" } }
                 ] }))
@@ -910,6 +988,31 @@ mod tests {
         }
     }
 
+    /// The fetched rows of a registered persistent `Note` as an anonymous client receives them.
+    fn fetched_view(read: Option<bool>) -> Vec<Value> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let mut entity = json!({ "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] });
+        if let Some(read) = read {
+            entity["read_policy"] = json!(read);
+        }
+        let schema = from_json_value(&json!({
+            "name": "Unruled", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Desk", "entity": entity, "traits": [], "pages": [] }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        let rows = vec![value(json!({ "id": "1" }))];
+        let response = EventResponse { data: Some([("Note".to_string(), rows)].into_iter().collect()), ..Default::default() };
+        let view = kernel.client_view_for(response, None).unwrap();
+        view.data.and_then(|mut data| data.remove("Note")).unwrap()
+    }
+
+    #[test]
+    fn a_registered_persistent_entity_stating_no_read_sends_a_client_no_fetched_row() {
+        assert!(fetched_view(None).is_empty());
+        assert_eq!(fetched_view(Some(true)).len(), 1, "control: a stated read");
+    }
+
     #[test]
     fn a_row_that_cannot_be_judged_is_the_fault() {
         let mut held = value(two_rows());
@@ -935,10 +1038,56 @@ mod tests {
     }
 
     #[test]
-    fn control_a_tagged_readable_row_and_a_tombstone_stay() {
-        for row in [json!({ "id": "1", "owner": "ana" }), json!({ "id": "2", "deleted": true })] {
-            assert_eq!(stripped(tagged(RowTag::Entity("Secret".into()), false), row.clone()), Some(value(row)));
+    fn control_a_tagged_readable_row_and_an_open_entitys_tombstone_stay() {
+        let row = json!({ "id": "1", "owner": "ana" });
+        assert_eq!(stripped(tagged(RowTag::Entity("Secret".into()), false), row.clone()), Some(value(row)));
+        let gone = json!({ "id": "2", "deleted": true });
+        assert_eq!(stripped(tagged(RowTag::Entity("Open".into()), false), gone.clone()), Some(value(gone)));
+    }
+
+    /// The notice of a deleted `Secret` row of `owner`, judged for `ana` after crossing JSON; `evicted` rows are
+    /// deleted after it.
+    fn notice_for_ana(owner: &str, evicted: usize) -> Option<Value> {
+        let kernel = kernel();
+        let key = kernel.deleted_rows.keep("Secret", value(json!({ "id": "9", "owner": owner }))).unwrap();
+        for _ in 0..evicted {
+            kernel.deleted_rows.keep("Secret", value(json!({ "id": "x", "owner": "bo" }))).unwrap();
         }
+        let notice = value(json!({ "id": "9", "deleted": true, "deletedRef": &*key }));
+        let wire = serde_json::to_string(&notice).unwrap();
+        let mut payload = Some(orbital_core_base::json_value::parse_deep_json(&wire, "item").unwrap());
+        kernel.strip_payload(Some(&tagged(RowTag::Entity("Secret".into()), false)), "SENT", &mut payload, &ana()).unwrap();
+        payload
+    }
+
+    #[test]
+    fn a_delete_notice_is_judged_by_the_row_as_it_was() {
+        assert_eq!(notice_for_ana("bo", 0), None);
+        assert!(notice_for_ana("ana", 0).is_some(), "control: the owner");
+    }
+
+    #[test]
+    fn an_evicted_or_unknown_key_withholds_the_notice() {
+        let capacity = crate::kernel::deleted_rows::DELETED_ROWS_CAPACITY;
+        assert!(notice_for_ana("ana", capacity - 1).is_some(), "control: still held");
+        assert_eq!(notice_for_ana("ana", capacity), None);
+        let other = kernel().deleted_rows.keep("Secret", value(json!({ "id": "9", "owner": "ana" }))).unwrap();
+        for key in [json!({ "id": "9", "deleted": true, "deletedRef": &*other }), json!({ "id": "9", "deleted": true })] {
+            assert_eq!(stripped(tagged(RowTag::Entity("Secret".into()), false), key), None);
+        }
+    }
+
+    #[test]
+    fn a_batch_keeps_only_the_delete_notices_of_readable_rows() {
+        let kernel = kernel();
+        let entry = |id: &str, owner: &str| {
+            let key = kernel.deleted_rows.keep("Secret", value(json!({ "id": id, "owner": owner }))).unwrap();
+            json!({ "action": "delete", "entityType": "Secret", "id": id, "deleted": true, "deletedRef": &*key })
+        };
+        let (mine, theirs) = (entry("1", "ana"), entry("2", "bo"));
+        let mut payload = Some(value(json!({ "operations": [mine.clone(), theirs] })));
+        kernel.strip_payload(Some(&tagged(RowTag::Batch, false)), "SENT", &mut payload, &ana()).unwrap();
+        assert_eq!(payload, Some(value(json!({ "operations": [mine] }))));
     }
 
     /// `Vault`'s rule is a negation: a row holding no `sealed` flag reads as unsealed, so an envelope judged as
@@ -975,7 +1124,7 @@ mod tests {
             let wire = serde_json::to_string(&response).unwrap();
             response = orbital_core_base::json_value::parse_deep_json(&wire, "response_json").unwrap();
         }
-        kernel.strip_response(&mut response, &ana()).unwrap();
+        kernel.strip_response(&mut response, &ana(), Receiver::Causing).unwrap();
         response.effect_results.and_then(|mut results| results.pop()).and_then(|result| result.data)
     }
 
@@ -1025,7 +1174,7 @@ mod tests {
         let fields = || ValueMap::from_iter([("secrets".into(), value(two_rows())), ("other".into(), value(two_rows()))]);
         let ops = vec![FrameOp::Put { frame: "Boarding".into(), fields: fields() }];
         let mut response = EventResponse { frames: Some(FrameDelta { ops, ..Default::default() }), ..Default::default() };
-        kernel().strip_response(&mut response, &ana()).unwrap();
+        kernel().strip_response(&mut response, &ana(), Receiver::Causing).unwrap();
         let Some(FrameOp::Put { fields, .. }) = response.frames.as_ref().and_then(|d| d.ops.first()) else { panic!("the op stays") };
         assert_eq!(fields.get("secrets"), Some(&value(json!([{ "id": "1", "owner": "ana" }]))));
         assert_eq!(fields.get("other"), Some(&value(two_rows())), "control: a field that is no site");
@@ -1145,7 +1294,13 @@ mod tests {
 
     fn admitted(trait_name: &str, event: &str) -> Result<bool, ReadFault> {
         let message = value(json!({ "text": "hello", "owner": "bo" }));
-        kernel().item_admitted(Some(&BusEventSource::from_trait(trait_name)), event, Some(&message))
+        kernel().item_admitted(Some(&BusEventSource::from_trait(trait_name)), event, Some(&message), Receiver::Other)
+    }
+
+    #[test]
+    fn the_causing_client_keeps_a_row_less_message_of_a_read_server_entity() {
+        let source = BusEventSource::from_trait("Closed");
+        assert_eq!(kernel().item_admitted(Some(&source), "SAID", None, Receiver::Causing), Ok(true));
     }
 
     #[test]
@@ -1162,7 +1317,8 @@ mod tests {
     #[test]
     fn an_item_of_an_unresolved_trait_is_the_fault() {
         assert!(admitted("Ghost", "SAID").is_err());
-        assert!(kernel().item_admitted(None, "SAID", None).is_err());
+        assert!(kernel().item_admitted(None, "SAID", None, Receiver::Other).is_err());
+        assert!(kernel().item_admitted(None, "SAID", None, Receiver::Causing).is_err());
     }
 
     #[test]

@@ -39,6 +39,10 @@ pub(super) struct PreparedWrite {
     pub(super) guard: Option<RowPredicate>,
     /// A `before: true` write's row as it was, read just before it is sent.
     pub(super) prior: Option<(String, Value)>,
+    /// A delete whose notice is judged by the row: the removed row is kept.
+    pub(super) judged: bool,
+    /// Such a delete's row, read before an unguarded write that answers none.
+    pub(super) gone: Option<Value>,
 }
 
 /// What one write left in the store, answered by the write itself so an undo never recomputes the key.
@@ -144,6 +148,9 @@ pub(super) fn batch_entry(b: &BatchOp, result: &EffectResult) -> Value {
     }
     if b.operation == PersistOperation::Delete {
         entry.insert("deleted".into(), Value::Bool(true));
+    }
+    if let Some(key) = result.deleted_ref() {
+        entry.insert("deletedRef".into(), Value::string(key.to_string()));
     }
     Value::object(entry)
 }

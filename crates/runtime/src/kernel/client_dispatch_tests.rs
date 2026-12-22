@@ -3675,9 +3675,18 @@ fn control_a_readable_before_row_stays_and_the_refused_written_row_leaves() {
 }
 
 #[test]
-fn a_delete_tombstone_reaches_a_viewer_who_could_not_read_the_row() {
-    let payload = payload_in(&answered("ana", "Writer", "DROP").1.unwrap(), "SAVED").unwrap();
-    assert_eq!(payload, serde_json::json!({ "id": "r1", "deleted": true }));
+fn a_delete_notice_is_withheld_from_a_viewer_who_could_not_read_the_row() {
+    let (full, view) = answered("ana", "Writer", "DROP");
+    let view = view.unwrap();
+    assert!(text_of(&full).contains("deletedRef"));
+    assert!(view.success);
+    assert_eq!(payload_in(&view, "SAVED"), None);
+}
+
+#[test]
+fn control_a_delete_notice_reaches_a_viewer_who_could_read_the_row() {
+    let payload = payload_in(&answered("bo", "Writer", "DROP").1.unwrap(), "SAVED").unwrap();
+    assert_eq!((&payload["id"], &payload["deleted"]), (&serde_json::json!("r1"), &serde_json::json!(true)), "{payload}");
 }
 
 #[test]
@@ -3716,11 +3725,33 @@ fn control_a_payload_that_is_no_row_is_delivered_untouched_under_an_owner_rule()
 }
 
 #[test]
-fn a_message_of_a_read_server_emitter_is_not_answered_to_a_client() {
-    let (full, view) = answered("ana", "Teller", "TELL");
-    assert!(full.emitted_events.iter().any(|e| e.event == "TOLD"), "in-process consumers keep it");
-    let view = view.unwrap();
-    assert!(!view.emitted_events.iter().any(|e| e.event == "TOLD"), "{view:?}");
+fn the_causing_client_is_answered_its_row_less_message_of_a_read_server_emitter() {
+    let view = answered("ana", "Teller", "TELL").1.unwrap();
+    assert_eq!(payload_in(&view, "TOLD"), Some(serde_json::json!({ "text": "hello" })));
+}
+
+#[test]
+fn the_causing_clients_dispatch_stream_keeps_its_row_less_message_of_a_read_server_emitter() {
+    let kernel = vault_kernel();
+    let outcomes = kernel.host_turn(Some("ana")).dispatch("Teller", None, "TELL", Value::Null).unwrap();
+    let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
+    kernel.strip_stream_items(&mut stream, Some("ana"));
+    let told = |item: &crate::effects::live_push::StreamItem| matches!(&item.payload, crate::effects::live_push::StreamItemPayload::Event(e) if e.event == "TOLD");
+    assert!(stream.iter().any(told));
+}
+
+#[test]
+fn control_a_peer_is_not_sent_a_row_less_message_of_a_read_server_emitter() {
+    let kernel = vault_kernel();
+    let item = crate::effects::LiveBroadcastItem {
+        event: "TOLD".to_string(),
+        payload: Some(Value::object(ValueMap::from_iter([("text".into(), Value::from("hello"))]))),
+        source: orbital_core_base::bus_event::BusEventSource::from_trait("Teller"),
+        origin_client_id: Some("ana".to_string()),
+        target: crate::effects::LiveTarget::Peers,
+        dispatch: None,
+    };
+    assert!(kernel.live_item_to(&item, "bo").unwrap().is_none());
 }
 
 #[test]

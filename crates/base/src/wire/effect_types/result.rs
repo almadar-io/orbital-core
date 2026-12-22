@@ -55,10 +55,8 @@ pub struct EffectResult {
     /// Error message (if failed)
     pub error: Option<String>,
 
-    /// Entity type (for fetch effects, used to track which entity type was fetched)
-    ///
-    /// This is populated when executing Fetch effects, allowing the caller
-    /// to easily identify which entity type the returned data belongs to.
+    /// Whose rows the result carries: a fetch's entity, or a `persist` success envelope's (`None` there for a batch,
+    /// read through [`Self::rows`]).
     pub entity_type: Option<String>,
 
     /// A fetch's row count before offset/limit (the success payload's `totalCount`).
@@ -70,9 +68,6 @@ pub struct EffectResult {
 
     /// The persist that made this `emit.success` declared `before: true`: its payload is the `{ data, before }` envelope.
     pub persist_before: bool,
-
-    /// Whose rows a `persist` success envelope carries (`BusEventSource.rows`).
-    pub rows: Option<crate::bus_event::RowTag>,
 
     /// This `emit` is the reply or failure an effect's declared `emit` route fires on completion (`http`, `os`,
     /// `persist`, `fetch`, `random-bytes`, `credential-*`, `oauth-*`, a keyed `call-service`, ...): it carries that
@@ -86,11 +81,20 @@ pub struct EffectResult {
     /// For an `emit`: its cross-unit deliveries that were refused (EXEC-QUEUE-9); each one is a `DELIVERY_REJECTED`.
     pub refused: Vec<crate::envelope::DeliveryRefused>,
 
-    /// For a failed `persist batch`: the operation at fault and how many ran before it.
-    pub batch_failure: Option<BatchFailure>,
+    /// What a write left to say beyond its value.
+    pub write_note: Option<WriteNote>,
 
     /// Its key or arguments did not evaluate: unrouted, it fails the step.
     pub unevaluated: bool,
+}
+
+/// What a write left to say beyond its value: a result is at most one of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteNote {
+    /// For a failed `persist batch`: the operation at fault and how many ran before it.
+    BatchFailure(BatchFailure),
+    /// For a single delete whose notice is judged by the row: the kernel's key to the row it removed.
+    DeletedRef(Box<str>),
 }
 
 /// Where a `persist batch` stopped: the position of the failing operation in the batch and the number of
@@ -113,11 +117,10 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
-            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
-            batch_failure: None,
+            write_note: None,
             unevaluated: false,
         }
     }
@@ -133,11 +136,10 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
-            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
-            batch_failure: None,
+            write_note: None,
             unevaluated: false,
         }
     }
@@ -160,11 +162,10 @@ impl EffectResult {
             total_count: total,
             persist_success: false,
             persist_before: false,
-            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
-            batch_failure: None,
+            write_note: None,
             unevaluated: false,
         }
     }
@@ -180,11 +181,10 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
-            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
-            batch_failure: None,
+            write_note: None,
             unevaluated: false,
         }
     }
@@ -200,11 +200,10 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
-            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
-            batch_failure: None,
+            write_note: None,
             unevaluated: false,
         }
     }
@@ -224,9 +223,32 @@ impl EffectResult {
         self
     }
 
+    /// Whose rows a `persist` success envelope carries (`BusEventSource.rows`).
+    pub fn rows(&self) -> Option<crate::bus_event::RowTag> {
+        use crate::bus_event::RowTag;
+        self.persist_success.then(|| self.entity_type.clone().map_or(RowTag::Batch, RowTag::Entity))
+    }
+
+    pub fn batch_failure(&self) -> Option<BatchFailure> {
+        match self.write_note {
+            Some(WriteNote::BatchFailure(at)) => Some(at),
+            _ => None,
+        }
+    }
+
+    pub fn deleted_ref(&self) -> Option<&str> {
+        match &self.write_note {
+            Some(WriteNote::DeletedRef(key)) => Some(key),
+            _ => None,
+        }
+    }
+
     /// This result, marked as a `persist` effect's success envelope carrying `rows`.
     pub fn as_persist_success(mut self, rows: crate::bus_event::RowTag, before: bool) -> Self {
-        self.rows = Some(rows);
+        self.entity_type = match rows {
+            crate::bus_event::RowTag::Entity(entity) => Some(entity),
+            crate::bus_event::RowTag::Batch => None,
+        };
         self.persist_success = true;
         self.persist_before = before;
         self
@@ -248,7 +270,7 @@ impl EffectResult {
 
     /// This failed `persist batch`, with the operation that failed.
     pub fn with_batch_failure(mut self, index: usize, completed_count: usize) -> Self {
-        self.batch_failure = Some(BatchFailure { index, completed_count });
+        self.write_note = Some(WriteNote::BatchFailure(BatchFailure { index, completed_count }));
         self
     }
 
@@ -269,11 +291,10 @@ impl EffectResult {
             total_count: None,
             persist_success: false,
             persist_before: false,
-            rows: None,
             completion: false,
             code: None,
             refused: Vec::new(),
-            batch_failure: None,
+            write_note: None,
             unevaluated: false,
         }
     }

@@ -559,6 +559,8 @@ pub struct RuntimeKernel {
     config: KernelConfig,
     machine: StateMachineCore,
     effect_executor: Arc<EffectExecutor>,
+    /// The rows deletes removed, by the key each notice carries.
+    deleted_rows: Arc<deleted_rows::DeletedRows>,
     event_bus: SharedEventBus,
     /// What a host set for the whole program, one value for every kernel of it.
     settings: Arc<program_settings::ProgramSettings>,
@@ -860,7 +862,9 @@ impl RuntimeKernel {
         });
         let settings: Arc<program_settings::ProgramSettings> = Arc::default();
         let mode_table = Arc::clone(&program);
+        let deleted_rows: Arc<deleted_rows::DeletedRows> = Arc::default();
         let mut executor = EffectExecutor::new(environment)
+            .with_deleted_rows(Arc::clone(&deleted_rows))
             .with_trait_modes(Arc::new(move |name: &str| {
                 mode_table
                     .read()
@@ -933,6 +937,7 @@ impl RuntimeKernel {
             config,
             machine: StateMachineCore::new(),
             effect_executor,
+            deleted_rows,
             event_bus,
             registry: Registry::over(program, Arc::default()),
             settings,
@@ -1451,6 +1456,7 @@ mod host_effects;
 mod repaint;
 mod viewer_scope;
 mod row_gate;
+pub(crate) mod deleted_rows;
 mod live;
 pub use live::{live_boot_id, AnonymousLiveStream, HostRan, LiveFrame, LiveFrames, LiveStream, SENT_KEPT};
 mod session_life;

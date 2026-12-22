@@ -1110,7 +1110,7 @@ impl EventResponse {
                             dispatched: result.consumed_emits.contains(&index).then_some(true),
                             persist_success: er.persist_success.then_some(true),
                             persist_before: er.persist_before.then_some(true),
-                            rows: er.rows.clone(),
+                            rows: er.rows(),
                             ..result.emit_source.clone()
                         }),
                     });

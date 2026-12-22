@@ -1897,7 +1897,7 @@ fn a_batch_op_that_cannot_apply_fails_the_batch_with_its_code_index_and_count() 
             let failed: Vec<_> = results.iter().filter(|er| er.is_failed()).collect();
             assert_eq!(failed.len(), 1, "{event} pushed={pushed}: {results:?}");
             assert_eq!(failed[0].code, Some(code), "{event} pushed={pushed}");
-            let at = failed[0].batch_failure.as_ref().expect("a batch failure names its operation");
+            let at = failed[0].batch_failure().expect("a batch failure names its operation");
             assert_eq!((at.index, at.completed_count), (index, completed), "{event} pushed={pushed}");
             assert!(host.read("tickets", "nope").is_err(), "{event}: nothing was created");
         }

@@ -389,6 +389,8 @@ pub struct EffectExecutor {
     asks_viewer: Arc<std::sync::atomic::AtomicBool>,
     /// Checks a `host/ask` call's resolved arguments against the host contracts the program's std declares.
     host_contracts: Option<Arc<HostContractCheck>>,
+    /// The kernel's table of deleted rows; an executor no kernel wired keeps its own.
+    deleted_rows: Arc<crate::kernel::deleted_rows::DeletedRows>,
 }
 
 /// The kernel's check of one generic host ask: the contract's declared reply (JSON text), or the refusal's wording.

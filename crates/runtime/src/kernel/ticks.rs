@@ -419,7 +419,7 @@ impl crate::kernel::Turn<'_> {
         // Only an emit's envelope reads the source, so a tick that emits nothing builds none.
         let emit_source = if effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {
             let mut source = self.kernel().emit_source(trait_name);
-            source.tick = Some(tick_name.to_string());
+            source.tick = Some(tick_name.into());
             source
         } else {
             BusEventSource::default()
@@ -727,7 +727,7 @@ impl crate::kernel::Turn<'_> {
             .cloned()
             .ok_or_else(|| KernelError::TraitNotFound(trait_name.to_string()))?;
         let mut source = self.kernel().emit_source(trait_name);
-        source.tick = Some(tick_name.to_string());
+        source.tick = Some(tick_name.into());
         let mode = self.kernel().dispatch_mode_of(&trait_def);
         let seed_row = self.snapshot_trait(trait_name, Some(eid)).entity;
         let _stamp = self.begin_dispatch();

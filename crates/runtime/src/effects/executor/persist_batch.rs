@@ -111,7 +111,16 @@ impl EffectExecutor {
                 (op, row_id, guard)
             }
         };
+        let judged = operation == PersistOperation::Delete && Self::notice_judged(policies, entity_type);
+        let unread = judged && guard.is_none() && !matches!(effect, Effect::Persist { before: true, .. });
+        let gone = match unread.then(|| persistence.find(entity_type, &row_id)) {
+            None => None,
+            Some(Ok(row)) => row,
+            Some(Err(e)) => return refuse(effect, e, RefusedAs::Plain),
+        };
         PersistPrep::Push(Box::new(PreparedWrite {
+            judged,
+            gone,
             prior: None,
             effect,
             operation,
@@ -125,7 +134,14 @@ impl EffectExecutor {
     }
 
     /// The persist result of the outcome the store answered for a prepared write.
-    pub(super) fn finish_push(prepared: &PreparedWrite, outcome: RowWriteOutcome) -> EffectResult {
+    pub(super) fn finish_push(&self, prepared: &PreparedWrite, outcome: RowWriteOutcome) -> EffectResult {
+        let removed = match &outcome {
+            RowWriteOutcome::Deleted { before } if prepared.judged => before
+                .clone()
+                .or_else(|| prepared.gone.clone())
+                .or_else(|| prepared.prior.as_ref().map(|(_, row)| row.clone())),
+            _ => None,
+        };
         let mut code = RefusedAs::Plain;
         let applied = Self::applied(&outcome);
         match Self::outcome_value(
@@ -138,7 +154,9 @@ impl EffectExecutor {
         ) {
             Ok(value) => {
                 info!(entity_type = %prepared.entity_type, operation = ?prepared.operation, "Persist effect executed");
-                EffectResult::executed_with_value(prepared.effect.clone(), value)
+                let mut result = EffectResult::executed_with_value(prepared.effect.clone(), value);
+                result.write_note = removed.and_then(|row| self.keep_deleted(&prepared.entity_type, row)).map(orbital_core_base::effect_types::WriteNote::DeletedRef);
+                result
             }
             Err(e) => {
                 let written = if applied { Written::Row(prepared.row_id.clone()) } else { Written::Nothing };
@@ -272,6 +290,7 @@ impl EffectExecutor {
                         id.as_deref(),
                         ctx,
                         result_effect,
+                        None,
                     );
                     // A `where:` write was not planned into the view: a later plan reads the store.
                     let unplanned = matches!(effect, Effect::Persist { guard: Some(_), .. });
@@ -330,6 +349,7 @@ impl EffectExecutor {
                             p.id.as_deref(),
                             ctx,
                             p.effect,
+                            p.gone,
                         );
                         settle(k, result, p.entity_type, p.row_id);
                     }
@@ -349,11 +369,11 @@ impl EffectExecutor {
                 Some(Ok(outcomes)) => {
                     let attempted = outcomes.len().min(pending.len());
                     for ((k, p), outcome) in pending.drain(..attempted).zip(outcomes) {
-                        let mut result = Self::finish_push(&p, outcome);
+                        let mut result = self.finish_push(&p, outcome);
                         if matches!(p.effect, Effect::Persist { before: true, .. }) && result.is_executed() {
-                            result.return_value = result
-                                .return_value
-                                .map(|value| Self::with_before(p.operation, value, p.prior, p.id.as_deref(), ctx));
+                            let value = result.return_value.take();
+                            let key = result.deleted_ref();
+                            result.return_value = value.map(|value| Self::with_before(p.operation, value, p.prior, p.id.as_deref(), ctx, key));
                         }
                         settle(k, result, p.entity_type, p.row_id);
                     }
@@ -509,7 +529,7 @@ impl EffectExecutor {
                         if outcome == RowWriteOutcome::RolledBack {
                             continue;
                         }
-                        let result = Self::finish_push(p, outcome);
+                        let result = self.finish_push(p, outcome);
                         if !result.is_executed() {
                             let mut detail = result.error.clone().unwrap_or_else(|| "not executed".to_string());
                             // A store that applied the failing op committed the batch: name its other rows too.
@@ -570,7 +590,8 @@ impl EffectExecutor {
                 id: b.row_id.as_deref(),
                 effect: op_effect(b),
             };
-            let result = self.persist_written(write, ctx, &mut written, true);
+            let held = pre.as_ref().filter(|_| b.operation == PersistOperation::Delete).map(|row| Value::object(row.clone()));
+            let result = self.persist_written(write, ctx, &mut written, true, held);
             // A failed upsert of a row the batch read absent proves no row is the batch's to delete.
             let unproven = pre.is_none() && b.operation == PersistOperation::Upsert && !result.is_executed();
             // What this op wrote joins the undo set before its result is judged.
@@ -881,6 +902,10 @@ mod no_handler_tests {
         fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
             self.rows.list(entity_type)
         }
+        fn write_where(&self, op: &RowWriteOp) -> Option<Result<RowWriteOutcome, String>> {
+            let RowWriteOp::Delete { entity_type, id, guard: None } = op else { return None };
+            Some(self.rows.delete(entity_type, id).map(|()| RowWriteOutcome::Deleted { before: None }))
+        }
         fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
             let outcomes = batch.ops.iter().map(|op| match op {
                 RowWriteOp::Update { entity_type, id, data, .. } => self
@@ -1020,6 +1045,40 @@ mod no_handler_tests {
         assert!(results.iter().all(EffectResult::is_executed), "{results:?}");
         assert_eq!(email_of(&store, "r2").as_deref(), Some("first"));
         assert_eq!(email_of(&store, "5").as_deref(), Some("second"));
+    }
+
+    /// An unguarded delete of a `Person` under `read`: whether its notice is keyed, and the row reads it took.
+    fn unguarded_delete(read: serde_json::Value) -> (bool, usize) {
+        let store = Arc::new(Counting::default());
+        store.rows.create("Person", &value(serde_json::json!({ "id": "r1", "email": "a" }))).unwrap();
+        let mut table = EntityAccessTable::new();
+        let read = Some(crate::entity_access::Policy::new(value(read)));
+        table.insert("Person".to_string(), crate::entity_access::EntityAccessPolicies { read, ..Default::default() });
+        let executor = EffectExecutor::server()
+            .with_persistence(store.clone())
+            .with_entity_policies(Arc::new(orbital_core_base::sync::RwLock::new(Arc::new(table))));
+        let effect = Effect::Persist {
+            operation: PersistOperation::Delete,
+            entity_type: "Person".to_string(),
+            data: Value::Null,
+            id: Some("r1".to_string()),
+            emit: None,
+            guard: None,
+            before: false,
+        };
+        let result = executor.execute(&effect, &BindingContext::new());
+        assert!(result.is_executed(), "{result:?}");
+        (result.deleted_ref().is_some(), store.finds.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn an_unguarded_delete_of_a_restricted_entity_reads_the_row_first_and_keys_it() {
+        assert_eq!(unguarded_delete(serde_json::json!(["=", "@entity.owner", "@user.id"])), (true, 1));
+    }
+
+    #[test]
+    fn control_a_delete_of_an_entity_open_to_all_reads_nothing() {
+        assert_eq!(unguarded_delete(serde_json::json!(true)), (false, 0));
     }
 
     #[test]
