@@ -106,38 +106,38 @@ impl HostTopology {
     /// The legs `wire` posts: its server legs when it has any (a client-only seed's keep the state they carry, since no
     /// host holds it), else its stateful leg on a host that holds the circuit state, so that host advances its copy.
     pub fn dispatch_legs(self, wire: &DispatchWire) -> PlannedDispatch {
-        self.plan_dispatch(&DispatchLegs::from(wire))
+        self.plan_dispatch(DispatchLegs::from(wire))
     }
 
     /// [`Self::dispatch_legs`] over the legs a dispatch wire carries, however the host holds it.
-    pub fn plan_dispatch(self, wire: &DispatchLegs) -> PlannedDispatch {
-        if !wire.server_legs.is_empty() {
-            let keeps_state = self == Self::CarriesCircuitState || matches!(wire.mode, DispatchMode::HybridClientOnly);
+    pub fn plan_dispatch(self, wire: DispatchLegs) -> PlannedDispatch {
+        let DispatchLegs { server_legs, mode, already_delivered, awaiting, flight, stateful_leg } = wire;
+        if !server_legs.is_empty() {
+            let keeps_state = self == Self::CarriesCircuitState || matches!(mode, DispatchMode::HybridClientOnly);
             return PlannedDispatch {
-                legs: wire
-                    .server_legs
-                    .iter()
+                legs: server_legs
+                    .into_iter()
                     .map(|routed| PlannedLeg {
-                        orbital: routed.orbital.clone(),
-                        leg: routed.leg.clone(),
+                        orbital: routed.orbital,
+                        leg: routed.leg,
                         keeps_state,
-                        already_delivered: wire.already_delivered.clone(),
+                        already_delivered: already_delivered.clone(),
                     })
                     .collect(),
-                awaiting: wire.awaiting.clone(),
-                layer: wire.flight,
+                awaiting,
+                layer: flight,
             };
         }
-        match (self, &wire.stateful_leg) {
+        match (self, stateful_leg) {
             (Self::HoldsCircuitState, Some(stateful)) => PlannedDispatch {
                 legs: vec![PlannedLeg {
-                    orbital: stateful.orbital.clone(),
-                    leg: stateful.leg.clone(),
+                    orbital: stateful.orbital,
+                    leg: stateful.leg,
                     keeps_state: true,
-                    already_delivered: wire.already_delivered.clone(),
+                    already_delivered,
                 }],
-                awaiting: stateful.awaiting.clone(),
-                layer: wire.flight,
+                awaiting: stateful.awaiting,
+                layer: flight,
             },
             _ => PlannedDispatch::default(),
         }
@@ -184,12 +184,12 @@ impl<T> ByTopology<T> {
 impl ByTopology<PlannedDispatch> {
     /// What `wire` posts to a host of each topology.
     pub fn of_dispatch(wire: &DispatchWire) -> Self {
-        Self::of_legs(&DispatchLegs::from(wire))
+        Self::of_legs(DispatchLegs::from(wire))
     }
 
     /// What `legs` posts to a host of each topology.
-    pub fn of_legs(legs: &DispatchLegs) -> Self {
-        ByTopology { carries: HostTopology::CarriesCircuitState.plan_dispatch(legs), holds: HostTopology::HoldsCircuitState.plan_dispatch(legs) }
+    pub fn of_legs(legs: DispatchLegs) -> Self {
+        ByTopology { carries: HostTopology::CarriesCircuitState.plan_dispatch(legs.clone()), holds: HostTopology::HoldsCircuitState.plan_dispatch(legs) }
     }
 }
 
@@ -310,7 +310,7 @@ pub mod plans {
     /// The legs a dispatch wire (`DispatchWire` JSON) posts to a host of `topology`.
     pub fn plan_dispatch(topology: HostTopology, dispatch_wire_json: &str) -> Result<PlannedDispatch, String> {
         let wire: DispatchLegs = read(dispatch_wire_json, "dispatch wire")?;
-        Ok(topology.plan_dispatch(&wire))
+        Ok(topology.plan_dispatch(wire))
     }
 
     /// The mount legs a host of `topology` is posted: a `MountWire`'s `legs` or `statefulLegs`, each a JSON array.

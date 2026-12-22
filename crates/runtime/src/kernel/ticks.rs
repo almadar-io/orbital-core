@@ -463,6 +463,7 @@ impl crate::kernel::Turn<'_> {
     /// no event exists to replay it under), so it is discarded here too and must not ride the
     /// next dispatch's leg. Server work done by the emit's listeners does produce a leg, as a
     /// listener's dispatch does on web.
+    #[cfg(test)]
     pub(crate) fn dispatch_tick(
         &self,
         orbital: &str,
@@ -484,6 +485,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::dispatch_tick`] without the repaint pass: `rerenders` is empty and the caller owns the
     /// [`Self::rerender_stale`] call. A host frame running many ticks calls it once after the last
     /// one, so the render store is scanned once per frame instead of once per tick.
+    #[cfg(test)]
     pub(crate) fn dispatch_tick_unrepainted(
         &self,
         orbital: &str,

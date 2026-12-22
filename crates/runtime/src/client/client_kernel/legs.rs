@@ -1,6 +1,6 @@
 //! The one leg sequence of a client kernel: post each planned leg, revive a session the host ended and post the leg
-//! again, fold each answer, post the legs a fold owes, and fetch the frames a fold found missing. It never waits: each step asks for the answer to one post, and whoever holds the transport
-//! answers it (a blocking bridge in place, or a host through the client port).
+//! again, fold each answer, post the legs a fold owes, and fetch the frames a fold found missing. It never waits: each
+//! step asks for the answer to one post, which the host brings through the client port.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -117,22 +117,14 @@ enum Purpose {
     Resync { rerender: bool },
 }
 
-/// What one fold adds goes: into the settled response, or out on its own as the answer that brought it is folded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Folds {
-    Settle,
-    Stream,
-}
-
 /// A dispatch's legs, posted in order, each answer folded (the web's `sendLegs`).
 pub(crate) struct Legs {
     queue: VecDeque<PlannedLeg>,
     settled: EventResponse,
     posting: Option<(Posting, Purpose)>,
-    folds: Folds,
     /// What the host these legs go to declared.
     topology: HostTopology,
-    /// Each fold's addition, in order, when the folds stream.
+    /// Each fold's addition, in order.
     folded: Vec<EventResponse>,
     /// The rejections the folds surfaced, in fold order.
     surfaced: Vec<TransitionRejection>,
@@ -141,23 +133,16 @@ pub(crate) struct Legs {
 }
 
 impl Legs {
-    /// `legs` posted, folded per `folds` into `settled`.
-    pub(crate) fn new(legs: Vec<PlannedLeg>, settled: EventResponse, folds: Folds, topology: HostTopology) -> Self {
-        // Streamed, what was settled before the first post goes out ahead of the folds it leads to.
-        let (settled, folded) = match folds {
-            Folds::Settle => (settled, Vec::new()),
-            Folds::Stream => {
-                let (outcome, carried) = settled.split_outcome();
-                (outcome, carried.into_iter().collect())
-            }
-        };
+    /// `legs` posted; each fold's addition goes out on its own, and `settled` keeps the outcome.
+    pub(crate) fn new(legs: Vec<PlannedLeg>, settled: EventResponse, topology: HostTopology) -> Self {
+        // What was settled before the first post goes out ahead of the folds it leads to.
+        let (settled, carried) = settled.split_outcome();
         Self {
             queue: legs.into(),
             settled,
             posting: None,
-            folds,
             topology,
-            folded,
+            folded: carried.into_iter().collect(),
             surfaced: Vec::new(),
             orbital: None,
         }
@@ -173,13 +158,9 @@ impl Legs {
         self.orbital.as_deref()
     }
 
-    /// One fold's addition: appended to the settled response, or handed out on its own with only its outcome (success,
-    /// transition, error) kept in the settled one.
+    /// One fold's addition: handed out on its own, with only its outcome (success, transition, error) kept in the
+    /// settled response.
     fn add(&mut self, addition: EventResponse) {
-        if self.folds == Folds::Settle {
-            self.settled.append_fold(addition);
-            return;
-        }
         self.settled.success &= addition.success;
         self.settled.transitioned |= addition.transitioned;
         if addition.error.is_some() {
@@ -196,10 +177,9 @@ impl Legs {
         client_id: Option<String>,
         since: u64,
         settled: EventResponse,
-        folds: Folds,
         topology: HostTopology,
     ) -> (Self, Step) {
-        let mut legs = Self::new(Vec::new(), settled, folds, topology);
+        let mut legs = Self::new(Vec::new(), settled, topology);
         let step = legs.fetch_frames(client, orbital, client_id, since, false);
         (legs, step)
     }

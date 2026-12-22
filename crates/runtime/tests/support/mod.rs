@@ -12,6 +12,7 @@ use orbital_core_runtime::ServerLegCollector;
 use serde_json::{json, Value as Json};
 use std::sync::Arc;
 
+pub mod client;
 pub mod door;
 pub mod served;
 

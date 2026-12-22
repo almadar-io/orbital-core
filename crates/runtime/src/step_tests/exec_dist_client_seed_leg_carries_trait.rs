@@ -82,7 +82,7 @@ mod local_kernel_mount {
     }
 
     fn mount_leg() -> EventRequest {
-        serde_json::from_value(json!({
+        from_json_value(&json!({
             "event": "INIT", "payload": { "_awaitingInit": [] },
             "traits": [{ "trait": "InvoiceList", "from": "loading", "event": "INIT" }],
             "mount": [{ "trait": "InvoiceList", "event": "INIT" }],

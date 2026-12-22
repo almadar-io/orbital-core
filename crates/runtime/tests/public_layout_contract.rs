@@ -497,7 +497,8 @@ fn public_layouts_do_not_grow_past_their_measured_native_size() {
     // a tick seed's two names are `Box<str>` now (set once, never grown), measured back to 984.
     // 992 (2026-12-10, main merge): the emit scope carries `own` (the emitter steps its own instance), 8 bytes with padding.
     // 976 (2026-12-18, P-086 P1): the cascade's visit sets hash with foldhash (an 8-byte state, was SipHash's 16), two maps.
-    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 976, "Progress");
+    // 992: owner 2026-12-22, P-097: the size measured after the per-run state moved onto the turn (one process).
+    assert_eq!(size_of::<Progress<DispatchOutcomes>>(), 992, "Progress");
     // 496: a `RowQuery` carries its `nearest` selection (EXEC-FETCH-2) behind a box, 8 bytes; inline it was 56 (544).
     // 384: `Value` is 16 bytes (the lambda behind one `Arc`, P-017 K1), so the rows it holds shrink.
     // 392 (2026-12-05): the service read the kernel runs for a host (`ServiceRead`, boxed) rides the continuation.

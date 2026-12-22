@@ -14,7 +14,7 @@ use orbital_core_base::json_value::from_json_value;
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, PortDriver, PortWork};
+use crate::client::client_kernel::{ClientIn, ClientKernel, ClientOut, PortDriver, PortWork, TraitOutput};
 use crate::client::helpers::{get_string, SlotContent};
 use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
@@ -160,7 +160,8 @@ pub struct ClientCore {
     next_await_token: u64,
     awaiting_motion: Option<std::time::Duration>,
     ticks_started: orbital_core_base::time_util::Instant,
-    on_screen_reported: HashMap<String, bool>,
+    /// What was last posted of each trait's output: absent when nothing was.
+    shown_reported: HashMap<String, TraitOutput>,
 }
 
 /// What an input posted to the port was, for painting its outs.
@@ -277,7 +278,7 @@ impl ClientCore {
             next_await_token: 0,
             awaiting_motion: None,
             ticks_started: orbital_core_base::time_util::instant_now(),
-            on_screen_reported: HashMap::new(),
+            shown_reported: HashMap::new(),
         };
         match driver {
             Ok(driver) => {
@@ -380,22 +381,33 @@ impl ClientCore {
         Some(number)
     }
 
-    /// The host's report of the boxes painted now, one `(trait, visible)` each: a trait's any visible box makes it
-    /// visible, and a trait with no box is absent. A change posts [`ClientIn::OnScreen`] with that trait's own fact.
+    fn trait_names(&self) -> Vec<String> {
+        self.schema
+            .orbitals
+            .iter()
+            .flat_map(|orbital| orbital.traits.iter().filter_map(|t| t.trait_name().map(str::to_string)))
+            .collect()
+    }
+
+    /// The host's report of which traits' output is near the viewport: one `(trait, visible)` per box painted now, so a
+    /// trait with no box is absent and any visible box puts it on screen. A change posts [`ClientIn::Shown`]; the
+    /// kernel decides which `[visible]` ticks that pauses.
     pub fn report_presence(&mut self, boxes: &[(&str, bool)]) {
-        let mut rendered: HashMap<String, bool> = HashMap::new();
+        let mut outputs: HashMap<&str, TraitOutput> = HashMap::new();
         for (trait_name, visible) in boxes {
-            *rendered.entry(trait_name.to_string()).or_default() |= *visible;
-        }
-        let gone: Vec<String> = self.on_screen_reported.keys().filter(|name| !rendered.contains_key(*name)).cloned().collect();
-        for trait_name in gone {
-            self.on_screen_reported.remove(&trait_name);
-            self.post(ClientIn::OnScreen { trait_name, on_screen: None });
-        }
-        for (trait_name, visible) in rendered {
-            if self.on_screen_reported.insert(trait_name.clone(), visible) != Some(visible) {
-                self.post(ClientIn::OnScreen { trait_name, on_screen: Some(visible) });
+            let output = outputs.entry(trait_name).or_insert(TraitOutput::OffScreen);
+            if *visible {
+                *output = TraitOutput::OnScreen;
             }
+        }
+        for trait_name in self.trait_names() {
+            let output = outputs.get(trait_name.as_str()).copied().unwrap_or(TraitOutput::Absent);
+            let last = self.shown_reported.get(&trait_name).copied().unwrap_or(TraitOutput::Absent);
+            if output == last {
+                continue;
+            }
+            self.shown_reported.insert(trait_name.clone(), output);
+            self.post(ClientIn::Shown { trait_name, output });
         }
     }
 

@@ -145,8 +145,8 @@ mod browser {
     use super::*;
     use orbital_core_base::value::Value;
     use orbital_core_runtime::client::bridge::{HostTopology, ServerBridge};
-    use orbital_core_runtime::client::http::{BridgeError, PushedDispatch};
-    use orbital_core_runtime::client::ClientKernel;
+    use crate::support::client::Client;
+    use orbital_core_runtime::client::http::BridgeError;
     use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
     use orbital_core_runtime::embed::server::CompletionWire;
     use orbital_core_runtime::embed::wire::{AskerWire, CallSiteWire};
@@ -258,22 +258,21 @@ mod browser {
         }
     }
 
-    fn browser() -> (ClientKernel, Arc<Host>) {
+    fn browser() -> (Client, Arc<Host>) {
         let server = EmbeddedServer::new(program()).unwrap();
         server.set_stateful(true);
         let host = Arc::new(Host { server, deferred: Mutex::new(Vec::new()), states: Mutex::new(Default::default()) });
-        let client = ClientKernel::new(program(), Some(Arc::new(Bridge(Arc::clone(&host))) as Arc<dyn ServerBridge>)).unwrap();
+        let client = Client::new(program(), Some(Arc::new(Bridge(Arc::clone(&host))) as Arc<dyn ServerBridge>)).unwrap();
         let traits = ["Starter", "Worker", "Listener"].map(String::from);
-        client.mount(traits.iter().cloned());
+        client.embedded().mount(traits.to_vec());
         let seeds: Vec<MountSeed> = traits.iter().map(|t| MountSeed { r#trait: t.clone(), event: LifecycleEvent::Init }).collect();
-        let begun = client.begin_mount(&seeds, Value::Null).expect("the browser mounts");
-        client.settle_mount(&begun).expect("the mount settles");
+        client.mount(None, &seeds, Value::Null).expect("the browser mounts and the mount settles");
         (client, host)
     }
 
     /// The host's answer to the deferred call the browser's PLAN leg left, pushed to the browser as the live stream
     /// pushes it (`host_dispatch_item`) and folded as the browser folds it.
-    fn answer_the_deferred_call(client: &ClientKernel, host: &Host) {
+    fn answer_the_deferred_call(client: &Client, host: &Host) {
         let mut site = host.deferred.lock().unwrap().pop().expect("the PLAN leg left a deferred call-service");
         site.asker = Some(AskerWire { client_id: Some(TAB.to_string()), locale: None });
         let completion: CompletionWire = serde_json::from_value(json!({
@@ -292,11 +291,16 @@ mod browser {
             .expect("a browser runs Worker, so its completion is pushed to the asking tab");
         let pushed = item.dispatch.expect("a dispatch item");
         client
-            .fold_host_dispatch(&PushedDispatch { orbital_name: pushed.orbital_name, request: pushed.request, response: *pushed.response })
+            .frame(&json!({
+                "type": "dispatch",
+                "orbitalName": pushed.orbital_name,
+                "request": serde_json::to_value(&pushed.request).unwrap(),
+                "response": serde_json::to_value(&pushed.response).unwrap(),
+            }))
             .expect("the pushed completion folds");
     }
 
-    fn worker(client: &ClientKernel) -> String {
+    fn worker(client: &Client) -> String {
         client.snapshot_trait("Worker", None).state
     }
 
@@ -304,14 +308,14 @@ mod browser {
     fn a_browser_run_worker_completed_by_a_pushed_async_answer_reaches_the_server_listener_twice() {
         let (client, host) = browser();
 
-        client.dispatch("Starter", None, "GO", Value::Null).expect("round one starts");
+        client.dispatch("Starter", "GO", Value::Null).expect("round one starts");
         assert_eq!(worker(&client), "planning", "BUILD reached the browser's Worker and its PLAN step ran");
         assert_eq!(host.deferred.lock().unwrap().len(), 1, "the PLAN leg reached the host, which deferred its call");
         answer_the_deferred_call(&client, &host);
         assert_eq!(worker(&client), "planned", "the pushed answer completed the browser's Worker");
         assert_eq!(host.state("Listener").as_deref(), Some("first"), "its PROGRESS reached the server Listener");
 
-        client.dispatch("Starter", None, "GO", Value::Null).expect("round two starts");
+        client.dispatch("Starter", "GO", Value::Null).expect("round two starts");
         assert_eq!(worker(&client), "planning", "the second BUILD reached the browser's Worker");
         assert_eq!(host.deferred.lock().unwrap().len(), 1, "the second PLAN leg reached the host");
         answer_the_deferred_call(&client, &host);

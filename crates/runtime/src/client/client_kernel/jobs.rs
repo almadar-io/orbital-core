@@ -1,11 +1,10 @@
-//! A client kernel's server work as data. A job is the units one settle runs in order: post a dispatch's legs, record a
+//! A client kernel's server work as data. A job is the units one input runs in order: post a dispatch's legs, record a
 //! mount, fetch missing frames, repaint what a fold left stale. Jobs of one kernel run in the order they began (the
-//! web's flight order), and whoever holds the transport runs the front one: a blocking bridge in place, or a host
-//! through the client port.
+//! web's flight order); the client port runs the front one and hands its posts to the host.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::legs::{self, Folds, Legs, Step};
+use super::legs::{self, Legs, Step};
 use super::ClientKernel;
 use crate::client::bridge::{ByTopology, PlannedLeg};
 use crate::client::http::BridgeError;
@@ -38,8 +37,6 @@ pub(crate) enum Unit {
     /// Repaint the bound traits a fold left stale.
     Rerender,
     Record(Recorded),
-    /// The units after this run only if the job has succeeded so far.
-    StopUnlessSuccess,
     /// Report the state each of these traits holds now in the settled response.
     HeldStates(Vec<String>),
     /// The units the host's declared topology posts, picked when the job reaches them.
@@ -57,10 +54,8 @@ pub(crate) enum Advance {
 pub(crate) struct Job {
     units: VecDeque<Unit>,
     settled: Option<EventResponse>,
-    outputs: Vec<EventResponse>,
     running: Option<(Legs, Option<u64>)>,
-    folds: Folds,
-    /// Each fold's addition not yet handed out, when the folds stream.
+    /// Each fold's addition not yet handed out.
     folded: Vec<EventResponse>,
     /// The rejections the job's folds surfaced, in fold order.
     surfaced: Vec<TransitionRejection>,
@@ -74,9 +69,7 @@ impl Job {
         Self {
             units: units.into(),
             settled,
-            outputs: Vec::new(),
             running: None,
-            folds: Folds::Settle,
             folded: Vec::new(),
             surfaced: Vec::new(),
             failed_on: None,
@@ -89,13 +82,7 @@ impl Job {
         self
     }
 
-    /// This job handing out each fold's addition as it is folded ([`Self::take_folded`]); its end carries the rest.
-    pub(crate) fn streamed(mut self) -> Self {
-        self.folds = Folds::Stream;
-        self
-    }
-
-    /// The folds' additions since the last call, in order.
+    /// The folds' additions since the last call, in order; the job's end carries the rest.
     pub(crate) fn take_folded(&mut self) -> Vec<EventResponse> {
         std::mem::take(&mut self.folded)
     }
@@ -143,7 +130,7 @@ impl Job {
                             return Advance::Done(Err(e));
                         }
                     };
-                    let mut sequence = Legs::new(legs, base, self.folds, topology);
+                    let mut sequence = Legs::new(legs, base, topology);
                     let step = sequence.start(client);
                     self.running = Some((sequence, flight));
                     step
@@ -157,7 +144,7 @@ impl Job {
                         }
                     };
                     let settled = self.carry();
-                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, self.folds, topology);
+                    let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, topology);
                     self.running = Some((sequence, None));
                     step
                 }
@@ -191,12 +178,6 @@ impl Job {
                         }
                     }
                     self.settled = Some(settled);
-                    continue;
-                }
-                Unit::StopUnlessSuccess => {
-                    if !self.settled.as_ref().is_some_and(|settled| settled.success) {
-                        self.units.clear();
-                    }
                     continue;
                 }
                 Unit::ByTopology(units) => match client.topology() {
@@ -261,12 +242,7 @@ impl Job {
         match base {
             Base::Carry => self.carry(),
             Base::Fresh(response) => {
-                if let Some(settled) = self.settled.take() {
-                    match self.folds {
-                        Folds::Settle => self.outputs.push(settled),
-                        Folds::Stream => self.folded.push(settled),
-                    }
-                }
+                self.folded.extend(self.settled.take());
                 *response
             }
         }
@@ -277,8 +253,6 @@ impl Job {
     }
 
     fn finish(&mut self) -> Vec<EventResponse> {
-        let mut outputs = std::mem::take(&mut self.outputs);
-        outputs.extend(self.settled.take());
-        outputs
+        self.settled.take().into_iter().collect()
     }
 }

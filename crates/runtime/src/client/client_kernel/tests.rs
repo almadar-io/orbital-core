@@ -1,5 +1,6 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use super::*;
+use crate::support::client::{Client, Failure, Settled};
 use crate::entity_source::EntitySource;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::ValueMap;
@@ -8,40 +9,6 @@ use {
     crate::effects::response::EventResponse,
     orbital_core_base::bus_event::{BusEventSource, EmittedEvent},
 };
-
-/// Riya (2026-09-24): a mount's seeder INIT must not reach a sibling before
-/// that sibling's own INIT. `local` traits keep the dispatch client-only.
-#[test]
-fn remount_holds_a_seed_until_the_receivers_init() {
-    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
-        "name": "Boot",
-        "typeContractVersion": 1, "orbitals": [{
-            "name": "Level",
-            "entity": { "name": "World", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [
-                { "name": "Seeder", "dispatch": "client", "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }],
-                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["emit", "SEED", {}]] }] } },
-                { "name": "Body", "dispatch": "client",
-                  "listens": [{ "event": "SEED", "triggers": "SET", "source": { "kind": "trait", "trait": "Seeder" } }],
-                  "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }, { "name": "ready" }, { "name": "seeded" }],
-                    "transitions": [
-                        { "from": "idle", "to": "ready", "event": "INIT" },
-                        { "from": "ready", "to": "seeded", "event": "SET" }
-                    ] } }
-            ]
-        }]
-    })))
-    .unwrap();
-    let kernel = ClientKernel::new(schema, None).unwrap();
-    kernel.remount(["Seeder", "Body"]).unwrap();
-    kernel
-        .dispatch("Seeder", None, "INIT", Value::Null)
-        .unwrap();
-    let response = kernel.dispatch("Body", None, "INIT", Value::Null).unwrap();
-    assert_eq!(response.states.get("Body"), Some(&"seeded".to_string()));
-}
 
 fn persisted_awaited_with_watcher_schema() -> OrbitalSchema {
     from_json_value(&(serde_json::json!({
@@ -189,267 +156,12 @@ impl ServerBridge for ScriptedBridge {
     }
 }
 
-#[test]
-fn client_kernel_hybrid_persist_posts_one_leg_replaying_its_step() {
-    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success(""))]));
-    let kernel = ClientKernel::new(
-        hybrid_with_stray_persist_schema(),
-        Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>),
-    )
-    .unwrap();
-    let response = kernel
-        .dispatch("LocalToggle", None, "CREATE", Value::Null)
-        .unwrap();
-    assert!(response.success);
-    assert_eq!(
-        response.states.get("LocalToggle"),
-        Some(&"created".to_string())
-    );
-    let calls = bridge.calls.lock();
-    assert_eq!(calls.len(), 1, "the step's own server work is posted once");
-    assert_eq!(calls[0].target_trait.as_deref(), Some("LocalToggle"));
-    assert_eq!(calls[0].event, "CREATE");
-}
-
-#[test]
-fn control_a_hybrid_step_with_no_server_work_never_posts() {
-    let bridge: Arc<dyn ServerBridge> = Arc::new(PanicBridge);
-    let kernel = ClientKernel::new(hybrid_with_stray_persist_schema(), Some(bridge)).unwrap();
-    let response = kernel
-        .dispatch("LocalToggle", None, "INIT", Value::Null)
-        .unwrap();
-    assert!(response.success);
-}
-
-/// A `local` seed whose cascade reaches a listener that needs the server posts that
-/// listener's leg (orbital-core keeps it: `client_env_local_seed_posts_its_cascade_server_work`).
-#[test]
-fn a_local_seed_posts_the_server_work_its_cascade_reaches() {
-    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
-        "name": "App",
-        "typeContractVersion": 1, "orbitals": [{
-            "name": "Main",
-            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
-            "traits": [
-                { "name": "Composer", "dispatch": "client", "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "INIT" },
-                        { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["emit", "SUBMITTED", {}]] }
-                    ] } },
-                { "name": "Persistor", "linkedEntity": "Note",
-                  "listens": [{ "event": "SUBMITTED", "triggers": "SAVE", "source": { "kind": "trait", "trait": "Composer" } }],
-                  "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }, { "name": "saved" }],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "INIT" },
-                        { "from": "idle", "to": "saved", "event": "SAVE", "effects": [["persist", "create", "Note", { "title": "x" }]] }
-                    ] } }
-            ]
-        }]
-    })))
-    .unwrap();
-    let server = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success(""))]));
-    let kernel =
-        ClientKernel::new(schema, Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    kernel
-        .dispatch("Composer", None, "INIT", Value::Null)
-        .unwrap();
-    kernel
-        .dispatch("Composer", None, "SUBMIT", Value::Null)
-        .unwrap();
-    let calls = server.calls.lock();
-    assert_eq!(calls.len(), 1, "the listener's server work is posted");
-    assert_eq!(calls[0].target_trait.as_deref(), Some("Persistor"));
-}
-
-#[test]
-fn client_kernel_persisted_awaited_posts_leg_and_folds() {
-    let mut row = ValueMap::default();
-    row.insert("id".into(), Value::string("n-1"));
-    row.insert("title".into(), Value::string("From server"));
-    let mut data = HashMap::new();
-    data.insert("Note".to_string(), vec![Value::object(row)]);
-
-    let server_response = EventResponse {
-        success: true,
-        data: Some(data),
-        ..Default::default()
-    };
-    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(server_response)]));
-    let kernel = ClientKernel::new(
-        persisted_awaited_with_watcher_schema(),
-        Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>),
-    )
-    .unwrap();
-
-    let response = kernel
-        .dispatch("Persistor", None, "CREATE", Value::Null)
-        .unwrap();
-
-    // A server trait runs nothing in the browser: its event is posted as one leg to it.
-    assert!(response.success);
-    assert!(
-        response.data.is_none(),
-        "presented response stays the local one, not the server's"
-    );
-    assert!(
-        !response.states.contains_key("Persistor"),
-        "the browser holds no state for a server trait: {:?}",
-        response.states
-    );
-    let calls = bridge.calls.lock();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].target_trait.as_deref(), Some("Persistor"));
-    assert_eq!(calls[0].event, "CREATE");
-    drop(calls);
-
-    // The fold landed the server's data into the entity source.
-    let folded = kernel.embedded.entities().read("Note", "n-1").unwrap();
-    assert_eq!(
-        folded.as_object().and_then(|o| o.get("title")),
-        Some(&Value::string("From server"))
-    );
-
-    assert!(
-        kernel.embedded.kernel().program_turn().get_state("Watcher", None).is_none(),
-        "control: a server listener is never stepped in the browser"
-    );
-}
-
-#[test]
-fn begin_paints_locally_and_posts_nothing_until_settle() {
-    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse {
-        success: true,
-        ..Default::default()
-    })]));
-    let kernel = ClientKernel::new(
-        persisted_awaited_with_watcher_schema(),
-        Some(bridge.clone() as Arc<dyn ServerBridge>),
-    )
-    .unwrap();
-    let begun = kernel
-        .begin("Persistor", None, "CREATE", Value::Null)
-        .unwrap();
-    assert!(
-        !begun.local.states.contains_key("Persistor"),
-        "a server trait paints nothing before its answer: {:?}",
-        begun.local.states
-    );
-    assert!(begun.has_legs());
-    assert!(
-        bridge.calls.lock().is_empty(),
-        "nothing posted before settle"
-    );
-    assert!(
-        begun.awaiting().iter().any(|a| a.trait_name == "Persistor"),
-        "the persisting trait awaits its leg: {:?}",
-        begun.awaiting()
-    );
-    let delta = kernel.settle(&begun).unwrap();
-    assert_eq!(bridge.calls.lock().len(), 1);
-    assert!(
-        delta.states.is_empty(),
-        "control: settle adds only what the server answered"
-    );
-    assert!(delta.client_effects().is_empty());
-}
-
-#[test]
-fn a_later_server_flight_waits_for_the_earlier_fold() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    let bridge = Arc::new(ScriptedBridge::new(vec![
-        Ok(EventResponse {
-            success: true,
-            ..Default::default()
-        }),
-        Ok(EventResponse {
-            success: true,
-            ..Default::default()
-        }),
-    ]));
-    let kernel = Arc::new(
-        ClientKernel::new(
-            books_schema(),
-            Some(bridge.clone() as Arc<dyn ServerBridge>),
-        )
-        .unwrap(),
-    );
-    let first = kernel
-        .begin("InvoiceList", None, "ADD", Value::Null)
-        .unwrap();
-    let second = kernel
-        .begin("InvoiceList", None, "ADD", Value::Null)
-        .unwrap();
-    assert!(first.has_legs() && second.has_legs());
-    let (finished_tx, finished_rx) = mpsc::channel();
-    let worker_kernel = Arc::clone(&kernel);
-    let worker = std::thread::spawn(move || {
-        finished_tx.send(worker_kernel.settle(&second)).unwrap();
-    });
-    assert!(finished_rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert!(bridge.calls.lock().is_empty());
-    kernel.settle(&first).unwrap();
-    finished_rx
-        .recv_timeout(Duration::from_secs(2))
-        .unwrap()
-        .unwrap();
-    worker.join().unwrap();
-    assert_eq!(bridge.calls.lock().len(), 2);
-}
-
-#[test]
-fn dropping_an_unsettled_flight_releases_the_next_one() {
-    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse {
-        success: true,
-        ..Default::default()
-    })]));
-    let kernel = ClientKernel::new(
-        books_schema(),
-        Some(bridge.clone() as Arc<dyn ServerBridge>),
-    )
-    .unwrap();
-    let abandoned = kernel
-        .begin("InvoiceList", None, "ADD", Value::Null)
-        .unwrap();
-    let later = kernel
-        .begin("InvoiceList", None, "ADD", Value::Null)
-        .unwrap();
-    let abandoned_number = abandoned.flight.as_ref().unwrap().number;
-    let later_number = later.flight.as_ref().unwrap().number;
-    drop(abandoned);
-    kernel.settle(&later).unwrap();
-    assert_eq!(bridge.calls.lock().len(), 1);
-    assert!(!kernel.embedded.end_flight(abandoned_number), "the dropped flight is ended once");
-    assert!(!kernel.embedded.end_flight(later_number), "the settled flight is ended once");
-}
-
-#[test]
-fn a_dispatchs_planned_flight_and_its_place_in_the_order_are_one_number() {
-    let bridge = Arc::new(ScriptedBridge::new(vec![]));
-    let kernel = ClientKernel::new(books_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
-    let first = kernel.begin("InvoiceList", None, "ADD", Value::Null).unwrap();
-    let second = kernel.begin("InvoiceList", None, "ADD", Value::Null).unwrap();
-    let first_number = first.flight.as_ref().unwrap().number;
-    let second_number = second.flight.as_ref().unwrap().number;
-    assert!(first_number < second_number);
-    assert_eq!(first.planned.by.carries.layer, Some(first_number));
-    assert_eq!(second.planned.by.carries.layer, Some(second_number));
-    assert!(kernel.embedded.end_flight(first_number), "the flight's number is an open flight of the embedded kernel");
-    assert!(kernel.embedded.end_flight(second_number), "the flight's number is an open flight of the embedded kernel");
-}
-
 fn settled_effect_results(
     server: EventResponse,
 ) -> Option<Vec<crate::effects::response::ServerEffectResult>> {
     let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(server)]));
-    let kernel = ClientKernel::new(persisted_awaited_with_watcher_schema(), Some(bridge)).unwrap();
-    kernel
-        .dispatch("Persistor", None, "CREATE", Value::Null)
-        .unwrap()
-        .effect_results
+    let kernel = Client::new(persisted_awaited_with_watcher_schema(), Some(bridge)).unwrap();
+    whole(kernel.dispatch("Persistor", "CREATE", Value::Null).unwrap()).effect_results
 }
 
 #[test]
@@ -518,28 +230,6 @@ fn frames_only_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-#[test]
-fn a_server_traits_event_is_sent_up_and_no_state_is_created_for_it_here() {
-    let ok = Ok(EventResponse { success: true, ..Default::default() });
-    let bridge = Arc::new(ScriptedBridge::new(vec![ok]));
-    let kernel = ClientKernel::new(frames_only_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
-    kernel.dispatch("Remote", None, "PING", Value::Null).unwrap();
-    let posted: Vec<(Option<String>, String)> = bridge.calls.lock().iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
-    assert_eq!(posted, [(Some("Remote".to_string()), "PING".to_string())]);
-    let held = kernel.snapshot_trait("Remote", None);
-    assert!(held.state.is_empty(), "the browser holds no state for a server trait: {}", held.state);
-    assert!(held.entity.is_null(), "the browser holds no row for a server trait: {:?}", held.entity);
-}
-
-#[test]
-fn control_a_client_traits_event_steps_here_and_posts_nothing() {
-    let kernel = ClientKernel::new(frames_only_schema(), Some(Arc::new(PanicBridge) as Arc<dyn ServerBridge>)).unwrap();
-    let response = kernel.dispatch("Local", None, "PING", Value::Null).unwrap();
-    assert_eq!(response.states.get("Local"), Some(&"pinged".to_string()));
-    let held = serde_json::to_value(kernel.snapshot_trait("Local", None).entity).unwrap();
-    assert_eq!(held["title"], serde_json::json!("ping"), "{held}");
-}
-
 fn host_frames(frame: &str, title: &str) -> EventResponse {
     EventResponse {
         success: true,
@@ -549,26 +239,6 @@ fn host_frames(frame: &str, title: &str) -> EventResponse {
         )])),
         ..Default::default()
     }
-}
-
-#[test]
-fn a_frame_received_for_a_server_trait_is_painted_as_the_host_sent_it() {
-    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
-    kernel.embedded().apply_server_response(&host_frames("Remote", "from the host"), &std::collections::HashSet::new()).unwrap();
-    let held = serde_json::to_value(kernel.snapshot_trait("Remote", None).entity).unwrap();
-    assert_eq!(held["title"], serde_json::json!("from the host"), "{held}");
-    kernel.embedded().apply_server_response(&host_frames("Remote", "again"), &std::collections::HashSet::new()).unwrap();
-    let held = serde_json::to_value(kernel.snapshot_trait("Remote", None).entity).unwrap();
-    assert_eq!(held["title"], serde_json::json!("again"), "the newest frame replaces the one painted: {held}");
-}
-
-#[test]
-fn control_a_frame_received_for_a_client_trait_keeps_the_clients_value() {
-    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
-    kernel.dispatch("Local", None, "PING", Value::Null).unwrap();
-    kernel.embedded().apply_server_response(&host_frames("Local", "from the host"), &std::collections::HashSet::new()).unwrap();
-    let held = serde_json::to_value(kernel.snapshot_trait("Local", None).entity).unwrap();
-    assert_eq!(held["title"], serde_json::json!("ping"), "a `[client]` trait's frame is the client's: {held}");
 }
 
 /// A host run queued on the program's mailbox, and the flag it raises when it runs.
@@ -582,7 +252,7 @@ fn queued_program_work(kernel: &ClientKernel) -> Arc<std::sync::atomic::AtomicBo
 
 #[test]
 fn a_server_answer_folds_as_a_message_of_the_program() {
-    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
+    let kernel = Client::new(frames_only_schema(), None).unwrap();
     let ran = queued_program_work(&kernel);
     kernel.embedded().apply_server_response(&host_frames("Remote", "from the host"), &Default::default()).unwrap();
     assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "the answer's fold waited its turn behind the queued work");
@@ -596,29 +266,13 @@ fn a_server_answer_folds_as_a_message_of_the_program() {
 
 #[test]
 fn control_a_folded_server_answer_holds_the_hosts_row_and_posts_nothing() {
-    let kernel = ClientKernel::new(frames_only_schema(), None).unwrap();
+    let kernel = Client::new(frames_only_schema(), None).unwrap();
     let mut answer = host_frames("Remote", "from the host");
     answer.emitted_events = vec![EmittedEvent { external: None, event: "PING".into(), payload: None, source: None }];
     let applied = kernel.embedded().apply_server_response(&answer, &Default::default()).unwrap();
     assert!(applied.applied.is_empty() && applied.server_legs.is_empty());
     let held = serde_json::to_value(kernel.snapshot_trait("Remote", None).entity).unwrap();
     assert_eq!(held["title"], serde_json::json!("from the host"), "{held}");
-}
-
-#[test]
-fn client_kernel_offline_returns_local_response() {
-    let kernel = ClientKernel::new(persisted_awaited_with_watcher_schema(), None).unwrap();
-    let response = kernel
-        .dispatch("Persistor", None, "CREATE", Value::Null)
-        .unwrap();
-    assert!(response.success);
-    assert!(
-        !response.states.contains_key("Persistor"),
-        "offline, a server trait has no answer to paint: {:?}",
-        response.states
-    );
-    // Offline: nothing was ever posted, so the server-assigned row never lands.
-    assert!(kernel.embedded.entities().read("Note", "n-1").is_err());
 }
 
 struct RecordingBridge {
@@ -715,59 +369,24 @@ fn ticks(raw: &str) -> serde_json::Value {
     from_json_str(raw).unwrap()
 }
 
-fn fan_out_kernel(tick: &str) -> ClientKernel {
+fn fan_out_kernel(tick: &str) -> Client {
     let schema = schema_of(vec![orbital(
         "Main",
         "Note",
         vec![ticker_trait(ticks(tick)), listener_trait()],
     )]);
-    let kernel = ClientKernel::new(schema, None).unwrap();
+    let kernel = Client::new(schema, None).unwrap();
+    kernel.embedded().mount(vec!["Ticker".into(), "Listener".into()]).unwrap();
     kernel
-        .dispatch("Ticker", None, "INIT", Value::Null)
+        .dispatch("Ticker", "INIT", Value::Null)
         .unwrap();
     kernel
-}
-
-#[test]
-fn a_tick_emit_fans_out_to_its_listener() {
-    let kernel = fan_out_kernel(BEAT_TICK);
-    let response = kernel.tick("Ticker", "beat", None).unwrap();
-    assert_eq!(
-        response.states.get("Listener").map(String::as_str),
-        Some("heard")
-    );
-    assert_eq!(
-        kernel
-            .embedded
-            .kernel()
-            .program_turn().get_state("Listener", None)
-            .unwrap()
-            .current_state,
-        "heard"
-    );
-    assert!(
-        response.emitted_events.is_empty(),
-        "the cascade already delivered the emit; the caller's queue must not replay it"
-    );
-}
-
-#[test]
-fn control_a_tick_without_an_emit_leaves_the_listener_idle() {
-    let kernel = fan_out_kernel(QUIET_TICK);
-    let response = kernel.tick("Ticker", "beat", None).unwrap();
-    assert!(response.transitioned);
-    assert!(!response.states.contains_key("Listener"));
-    assert!(kernel
-        .embedded
-        .kernel()
-        .program_turn().get_state("Listener", None)
-        .is_none_or(|s| s.current_state == "idle"));
 }
 
 fn two_orbital_kernel(
     listener_orbital_is_ticker_orbital: bool,
     bridge: Arc<RecordingBridge>,
-) -> ClientKernel {
+) -> Client {
     let schema = if listener_orbital_is_ticker_orbital {
         schema_of(vec![
             orbital(
@@ -783,9 +402,10 @@ fn two_orbital_kernel(
             orbital("Beta", "Task", vec![persistor_trait()]),
         ])
     };
-    let kernel = ClientKernel::new(schema, Some(bridge as Arc<dyn ServerBridge>)).unwrap();
+    let kernel = Client::new(schema, Some(bridge as Arc<dyn ServerBridge>)).unwrap();
+    kernel.embedded().mount(vec!["Ticker".into()]).unwrap();
     kernel
-        .dispatch("Ticker", None, "INIT", Value::Null)
+        .dispatch("Ticker", "INIT", Value::Null)
         .unwrap();
     kernel
 }
@@ -796,86 +416,7 @@ fn listener_trait_named(name: &str) -> serde_json::Value {
     t
 }
 
-#[test]
-fn a_cross_orbital_tick_leg_posts_to_the_owning_orbital() {
-    let bridge = Arc::new(RecordingBridge::new());
-    let kernel = two_orbital_kernel(false, Arc::clone(&bridge));
-    kernel.tick("Ticker", "beat", None).unwrap();
-    assert_eq!(
-        *bridge.posts.lock(),
-        vec![("Beta".to_string(), "DO_CREATE".to_string())]
-    );
-}
-
-#[test]
-fn a_frame_exposes_local_tick_results_before_posting_its_server_leg() {
-    let bridge = Arc::new(RecordingBridge::new());
-    let kernel = two_orbital_kernel(false, Arc::clone(&bridge));
-    kernel.remount(["Ticker"]).unwrap();
-    assert!(
-        kernel.begin_frame(0).unwrap().is_none(),
-        "the first interval pass arms the clock"
-    );
-    let begun = kernel.begin_frame(1000).unwrap().expect("the beat is due");
-    assert!(begun.has_legs());
-    assert!(!begun.local().is_empty());
-    assert!(
-        bridge.posts.lock().is_empty(),
-        "local tick paint must precede the post"
-    );
-    kernel.settle_frame(&begun).unwrap();
-    assert_eq!(
-        *bridge.posts.lock(),
-        vec![("Beta".to_string(), "DO_CREATE".to_string())]
-    );
-}
-
-#[test]
-fn control_a_same_orbital_tick_leg_posts_to_that_orbital() {
-    let bridge = Arc::new(RecordingBridge::new());
-    let kernel = two_orbital_kernel(true, Arc::clone(&bridge));
-    kernel.tick("Ticker", "beat", None).unwrap();
-    assert_eq!(
-        *bridge.posts.lock(),
-        vec![("Alpha".to_string(), "DO_CREATE".to_string())]
-    );
-}
-
-#[test]
-fn a_cross_orbital_dispatch_leg_posts_to_the_owning_orbital() {
-    let bridge = Arc::new(RecordingBridge::new());
-    let schema = schema_of(vec![
-        orbital(
-            "Alpha",
-            "Note",
-            vec![serde_json::json!({
-                "name": "Ticker", "dispatch": "client",
-                "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "INIT" },
-                        { "from": "idle", "to": "idle", "event": "FIRE", "effects": [["emit", "BEAT", {}]] }
-                    ]
-                }
-            })],
-        ),
-        orbital("Beta", "Task", vec![persistor_trait()]),
-    ]);
-    let kernel =
-        ClientKernel::new(schema, Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>)).unwrap();
-    kernel
-        .dispatch("Ticker", None, "INIT", Value::Null)
-        .unwrap();
-    kernel
-        .dispatch("Ticker", None, "FIRE", Value::Null)
-        .unwrap();
-    assert_eq!(
-        *bridge.posts.lock(),
-        vec![("Beta".to_string(), "DO_CREATE".to_string())]
-    );
-}
-
-fn applies_to_kernel(applies_to: serde_json::Value) -> ClientKernel {
+fn applies_to_kernel(applies_to: serde_json::Value) -> Client {
     let mut tick =
         serde_json::json!({ "name": "beat", "interval": 1000, "effects": [["emit", "BEAT", {}]] });
     if !applies_to.is_null() {
@@ -886,43 +427,12 @@ fn applies_to_kernel(applies_to: serde_json::Value) -> ClientKernel {
         "Note",
         vec![ticker_trait(serde_json::json!([tick])), listener_trait()],
     )]);
-    let kernel = ClientKernel::new(schema, None).unwrap();
+    let kernel = Client::new(schema, None).unwrap();
+    kernel.embedded().mount(vec!["Ticker".into(), "Listener".into()]).unwrap();
     kernel
-        .dispatch("Ticker", None, "INIT", Value::Null)
+        .dispatch("Ticker", "INIT", Value::Null)
         .unwrap();
     kernel
-}
-
-#[test]
-fn a_tick_applies_to_another_state_does_not_fire() {
-    let kernel = applies_to_kernel(serde_json::json!(["active"]));
-    let response = kernel.tick("Ticker", "beat", None).unwrap();
-    assert!(!response.transitioned);
-    assert!(
-        !response.states.contains_key("Listener"),
-        "no emit, no fan-out"
-    );
-}
-
-#[test]
-fn control_a_tick_applies_to_the_current_state_fires() {
-    let kernel = applies_to_kernel(serde_json::json!(["active"]));
-    kernel.dispatch("Ticker", None, "GO", Value::Null).unwrap();
-    let response = kernel.tick("Ticker", "beat", None).unwrap();
-    assert!(response.transitioned);
-    assert_eq!(
-        response.states.get("Listener").map(String::as_str),
-        Some("heard")
-    );
-}
-
-#[test]
-fn control_an_absent_or_empty_applies_to_means_every_state() {
-    for applies_to in [serde_json::Value::Null, serde_json::json!([])] {
-        let kernel = applies_to_kernel(applies_to);
-        let response = kernel.tick("Ticker", "beat", None).unwrap();
-        assert!(response.transitioned);
-    }
 }
 
 fn mount_schema() -> OrbitalSchema {
@@ -985,13 +495,13 @@ impl ServerBridge for RecordingServer {
     }
 }
 
-fn mount_kernel(fail: bool) -> (ClientKernel, Arc<RecordingServer>) {
+fn mount_kernel(fail: bool) -> (Client, Arc<RecordingServer>) {
     let server = Arc::new(RecordingServer {
         server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
         sent: Mutex::new(Vec::new()),
         fail,
     });
-    let kernel = ClientKernel::new(
+    let kernel = Client::new(
         mount_schema(),
         Some(Arc::clone(&server) as Arc<dyn ServerBridge>),
     )
@@ -1004,133 +514,6 @@ fn seed(t: &str, e: &str) -> crate::effects::response::MountSeed {
         r#trait: t.to_string(),
         event: crate::effects::response::LifecycleEvent::parse(e).expect("a lifecycle event"),
     }
-}
-
-#[test]
-fn a_mount_paints_every_seed_then_posts_one_mount_leg_for_the_server_backed_seeds() {
-    let (kernel, server) = mount_kernel(false);
-    let begun = kernel
-        .begin_mount(
-            &[
-                seed("List", "INIT"),
-                seed("Stats", "LOAD"),
-                seed("Title", "INIT"),
-            ],
-            Value::Null,
-        )
-        .unwrap();
-    assert_eq!(
-        begun
-            .locals()
-            .map(|(t, _)| t.to_string())
-            .collect::<Vec<_>>(),
-        ["List", "Stats", "Title"]
-    );
-    assert!(
-        server.sent.lock().is_empty(),
-        "nothing is posted before settle"
-    );
-    let mut awaiting: Vec<&str> = begun.awaiting().map(|a| a.trait_name.as_str()).collect();
-    awaiting.sort();
-    assert_eq!(
-        awaiting,
-        ["List", "Stats"],
-        "control: the local-only Title awaits nothing"
-    );
-
-    kernel.settle_mount(&begun).unwrap();
-    let sent = server.sent.lock();
-    assert_eq!(sent.len(), 1, "one mount leg, not one request per seed");
-    assert_eq!(
-        sent[0].mount,
-        Some(vec![seed("List", "INIT"), seed("Stats", "LOAD")])
-    );
-    drop(sent);
-    assert_eq!(
-        kernel.snapshot_trait("List", None).state,
-        "ready",
-        "the folded leg delivered LOADED"
-    );
-}
-
-#[test]
-fn a_server_fetch_mount_returns_the_client_listeners_render_and_state() {
-    let mut raw = serde_json::to_value(mount_schema()).unwrap();
-    raw["orbitals"][0]["traits"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({
-            "name": "TodoView", "linkedEntity": "Item", "dispatch": "client",
-            "listens": [{ "event": "LOADED", "triggers": "LOADED",
-                "source": { "kind": "trait", "trait": "List" } }],
-            "stateMachine": {
-                "states": [{ "name": "loading", "isInitial": true }, { "name": "ready" }],
-                "transitions": [
-                    { "from": "loading", "to": "loading", "event": "INIT", "effects": [
-                        ["render-ui", "main", { "type": "typography", "content": "Loading" }]
-                    ] },
-                    { "from": "loading", "to": "ready", "event": "LOADED", "effects": [
-                        ["render-ui", "main", { "type": "data-list", "entity": "@payload.data",
-                            "fields": [{ "name": "id" }] }]
-                    ] }
-                ]
-            }
-        }));
-    raw["orbitals"][0]["pages"] = serde_json::json!([
-        { "name": "Home", "path": "/", "traits": [{ "ref": "List" }, { "ref": "TodoView" }] }
-    ]);
-    let schema: OrbitalSchema = from_json_value(&raw).unwrap();
-    let server = Arc::new(RecordingServer {
-        server: crate::client::bridge::KernelBridge::new(schema.clone()).unwrap(),
-        sent: Mutex::new(Vec::new()),
-        fail: false,
-    });
-    let kernel =
-        ClientKernel::new(schema, Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    let begun = kernel
-        .begin_mount(
-            &[seed("List", "INIT"), seed("TodoView", "INIT")],
-            Value::Null,
-        )
-        .unwrap();
-    let settled = kernel.settle_mount(&begun).unwrap();
-    assert_eq!(server.sent.lock().len(), 1);
-    assert_eq!(kernel.snapshot_trait("TodoView", None).state, "ready");
-    assert_eq!(settled.states.get("TodoView"), Some(&"ready".to_string()));
-    assert!(
-        settled
-            .client_effects_by_trait
-            .as_ref()
-            .is_some_and(|effects| effects.iter().any(|entry| {
-                entry.trait_name == "TodoView"
-                    && matches!(
-                        &entry.effect,
-                        orbital_core_base::client_effect::ClientEffect::RenderUi { .. }
-                    )
-            })),
-        "{settled:?}"
-    );
-}
-
-#[test]
-fn a_mount_with_no_server_backed_seed_posts_nothing() {
-    let (kernel, server) = mount_kernel(false);
-    let begun = kernel
-        .begin_mount(&[seed("Title", "INIT")], Value::Null)
-        .unwrap();
-    assert!(!begun.has_legs());
-    kernel.settle_mount(&begun).unwrap();
-    assert!(server.sent.lock().is_empty());
-}
-
-#[test]
-fn a_failed_mount_leg_is_reported() {
-    let (kernel, server) = mount_kernel(true);
-    let begun = kernel
-        .begin_mount(&[seed("List", "INIT"), seed("Title", "INIT")], Value::Null)
-        .unwrap();
-    assert!(kernel.settle_mount(&begun).is_err());
-    assert_eq!(server.sent.lock().len(), 1);
 }
 
 fn books_schema() -> OrbitalSchema {
@@ -1167,52 +550,10 @@ fn added_answer() -> EventResponse {
     }
 }
 
-/// G-ORB-280: the leg a fold's own arm owes the host (a refetch after a persist's success) is posted, not left for the next dispatch.
-#[test]
-fn a_fold_that_owes_the_host_a_leg_posts_it_in_the_same_dispatch() {
-    let bridge = Arc::new(ScriptedBridge::new(vec![
-        Ok(added_answer()),
-        Ok(EventResponse {
-            success: true,
-            ..Default::default()
-        }),
-    ]));
-    let kernel = ClientKernel::new(
-        books_schema(),
-        Some(bridge.clone() as Arc<dyn ServerBridge>),
-    )
-    .unwrap();
-    kernel
-        .dispatch("InvoiceList", None, "ADD", Value::Null)
-        .unwrap();
-    let calls = bridge.calls.lock();
-    assert_eq!(
-        calls.iter().map(|c| c.event.as_str()).collect::<Vec<_>>(),
-        ["ADD", "ADDED"]
-    );
-}
-
-#[test]
-fn control_a_fold_that_owes_nothing_posts_one_leg() {
-    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse {
-        success: true,
-        ..Default::default()
-    })]));
-    let kernel = ClientKernel::new(
-        books_schema(),
-        Some(bridge.clone() as Arc<dyn ServerBridge>),
-    )
-    .unwrap();
-    kernel
-        .dispatch("InvoiceList", None, "ADD", Value::Null)
-        .unwrap();
-    assert_eq!(bridge.calls.lock().len(), 1);
-}
-
 /// The listen-source shape the web shell dispatches (`listen-source-routing.test.ts`, "RouteCatalog.CREATE ->
 /// RouteCreate"): the emitter declares no arm for the event, a listener names it as its source. The hops below
 /// are the delivery both hosts must answer with, hop for hop.
-fn listen_source_kernel() -> ClientKernel {
+fn listen_source_kernel() -> Client {
     let catalog = serde_json::json!({
         "name": "RouteCatalog", "dispatch": "client",
         "stateMachine": { "states": [{ "name": "browsing", "isInitial": true }], "transitions": [] }
@@ -1225,7 +566,7 @@ fn listen_source_kernel() -> ClientKernel {
             "transitions": [{ "from": "closed", "to": "open", "event": "CREATE" }]
         }
     });
-    ClientKernel::new(
+    Client::new(
         schema_of(vec![orbital(
             "RouteOrbital",
             "Route",
@@ -1249,9 +590,7 @@ fn delivered_states(response: &EventResponse) -> Vec<(String, String)> {
 #[test]
 fn a_listen_source_dispatch_delivers_the_listener_with_the_states_the_web_shell_gets() {
     let kernel = listen_source_kernel();
-    let response = kernel
-        .dispatch("RouteCatalog", None, "CREATE", Value::Null)
-        .unwrap();
+    let response = whole(kernel.dispatch("RouteCatalog", "CREATE", Value::Null).unwrap());
     assert!(response.transitioned);
     assert_eq!(
         delivered_states(&response),
@@ -1265,56 +604,16 @@ fn a_listen_source_dispatch_delivers_the_listener_with_the_states_the_web_shell_
 #[test]
 fn control_an_event_nobody_listens_to_delivers_nothing() {
     let kernel = listen_source_kernel();
-    let response = kernel
-        .dispatch("RouteCatalog", None, "UNRELATED", Value::Null)
-        .unwrap();
+    let response = whole(kernel.dispatch("RouteCatalog", "UNRELATED", Value::Null).unwrap());
     assert!(!response.transitioned);
     assert!(delivered_states(&response)
         .iter()
         .all(|(t, s)| t != "RouteCreate" || s == "closed"));
 }
 
-/// The server's own render of a trait and its emits reach the settled response (the host paints them): the browser
-/// ran no step of a server trait, so none of its emits is an echo of one the client delivered.
-#[test]
-fn a_settled_answer_carries_the_servers_own_renders_and_undelivered_emits() {
-    let render = crate::effects::response::ClientEffectByTrait {
-        trait_name: "Persistor".to_string(),
-        effect: from_json_value(&(serde_json::json!(["render-ui", "main", { "type": "typography", "content": "From server" }]))).unwrap(),
-        event: None,
-        from_state: None,
-        callsite_payload: None,
-        repaint: None,
-    };
-    let server_response = EventResponse {
-        success: true,
-        client_effects_by_trait: Some(vec![render]),
-        emitted_events: vec![
-            EmittedEvent { external: None, event: "CREATED".to_string(), payload: None, source: Some(BusEventSource::from_trait("Persistor")) },
-            EmittedEvent { external: None, event: "SERVER_ONLY".to_string(), payload: None, source: Some(BusEventSource::from_trait("Persistor")) },
-        ],
-        ..Default::default()
-    };
-    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(server_response)]));
-    let kernel = ClientKernel::new(persisted_awaited_with_watcher_schema(), Some(bridge)).unwrap();
-    let response = kernel.dispatch("Persistor", None, "CREATE", Value::Null).unwrap();
-    let rendered: Vec<String> = response
-        .client_effects_by_trait
-        .iter()
-        .flatten()
-        .filter(|e| e.trait_name == "Persistor")
-        .filter_map(|e| e.effect.render_ui_value())
-        .filter_map(|v| v.as_object().and_then(|o| o.get("content")).and_then(|c| c.as_str()).map(str::to_string))
-        .collect();
-    assert!(rendered.contains(&"From server".to_string()), "{rendered:?}");
-    let emitted: Vec<&str> = response.emitted_events.iter().map(|e| e.event.as_str()).collect();
-    assert_eq!(emitted.iter().filter(|e| **e == "SERVER_ONLY").count(), 1, "{emitted:?}");
-    assert_eq!(emitted.iter().filter(|e| **e == "CREATED").count(), 1, "control: the browser delivered no CREATED, so it is carried: {emitted:?}");
-}
-
 /// `Link` (`[client]`) INIT emits LINKED; `Home` (`[client]`) hears it and emits WANT; `Data` (server) hears WANT (or,
 /// with `direct`, LINKED itself) and fetches. One route page places the three.
-fn browser_chain_kernel(direct: bool) -> (ClientKernel, Arc<RecordingBridge>) {
+fn browser_chain_kernel(direct: bool) -> (Client, Arc<RecordingBridge>) {
     let (data_source, data_event) = if direct { ("Link", "LINKED") } else { ("Home", "WANT") };
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "linked",
@@ -1346,30 +645,8 @@ fn browser_chain_kernel(direct: bool) -> (ClientKernel, Arc<RecordingBridge>) {
     })))
     .unwrap();
     let bridge = Arc::new(RecordingBridge::new());
-    let kernel = ClientKernel::new(schema, Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>)).unwrap();
+    let kernel = Client::new(schema, Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>)).unwrap();
     (kernel, bridge)
-}
-
-/// EXEC-DIST-10 + EXEC-ENDPOINT-3a: the host's replay of `Link` never runs `Home`, so the `Data` hop the client
-/// computed is posted after the mount leg (JS twin: `settleMount`'s `mount.hops`).
-#[test]
-fn a_settled_mount_posts_the_hop_a_browser_run_trait_delivered_after_its_mount_leg() {
-    let (kernel, bridge) = browser_chain_kernel(false);
-    let begun = kernel.begin_mount(&[seed("Home", "INIT"), seed("Data", "INIT"), seed("Link", "INIT")], Value::Null).unwrap();
-    kernel.settle_mount(&begun).unwrap();
-    let posts = bridge.posts.lock().clone();
-    assert_eq!(posts.last(), Some(&("Links".to_string(), "LOAD".to_string())), "{posts:?}");
-    assert_eq!(posts.iter().filter(|(_, e)| e == "LOAD").count(), 1, "{posts:?}");
-}
-
-/// P-071: the host never runs `Link`, so its emit straight to `Data` leaves as a hop too, once.
-#[test]
-fn control_a_settled_mount_whose_seed_emits_straight_to_the_server_trait_posts_the_hop_once() {
-    let (kernel, bridge) = browser_chain_kernel(true);
-    let begun = kernel.begin_mount(&[seed("Home", "INIT"), seed("Data", "INIT"), seed("Link", "INIT")], Value::Null).unwrap();
-    kernel.settle_mount(&begun).unwrap();
-    let posts = bridge.posts.lock().clone();
-    assert_eq!(posts, vec![("Links".to_string(), "INIT".to_string()), ("Links".to_string(), "LOAD".to_string())]);
 }
 
 /// G-ORBITAL-CORE-146 + EXEC-SEED-7: the native client kernel delivers a route's `$MOUNT` to its `[client]` route
@@ -1415,36 +692,9 @@ fn mount_seeds() -> Vec<crate::effects::response::MountSeed> {
         .collect()
 }
 
-#[test]
-fn g_orbital_core_146_a_native_client_mount_announces_to_its_client_listeners_and_posts_their_work_first() {
-    let server = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success("")), Ok(EventResponse::success(""))]));
-    let kernel = ClientKernel::new(mount_announce_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    kernel.remount(["Nav", "Data"]).unwrap();
-    let begun = kernel.begin_route_mount_crumbed(Some("/docs/7"), Some("Seven"), &mount_seeds(), Value::Null).unwrap();
-    let (first, local) = begun.locals().next().unwrap();
-    assert_eq!((first, local.states.get("Nav").map(String::as_str)), ("Nav", Some("seen")), "the announce paints first");
-    kernel.settle_mount(&begun).unwrap();
-    let calls = server.calls.lock();
-    let posted: Vec<(Option<&str>, &str, Option<&str>)> =
-        calls.iter().map(|c| (c.target_trait.as_deref(), c.event.as_str(), c.route.as_deref())).collect();
-    assert_eq!(posted.first().copied(), Some((Some("Data"), "LOAD", None)), "the announce's server work leaves before the mount");
-    assert_eq!(posted.get(1).map(|p| p.2), Some(Some("/docs/7")), "the mount leg still names the route for the host's listeners");
-}
-
-#[test]
-fn control_a_native_client_mount_naming_no_route_announces_nothing() {
-    let server = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse::success(""))]));
-    let kernel = ClientKernel::new(mount_announce_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    kernel.remount(["Nav", "Data"]).unwrap();
-    let begun = kernel.begin_route_mount_crumbed(None, None, &mount_seeds(), Value::Null).unwrap();
-    assert_eq!(begun.locals().map(|(t, _)| t).collect::<Vec<_>>(), ["Nav", "Data"], "only the seeds paint");
-    kernel.settle_mount(&begun).unwrap();
-    assert!(server.calls.lock().iter().all(|c| c.event != "LOAD"), "no $MOUNT ran, so nothing asked Data to load");
-}
-
 /// G-ORBITAL-SHELL-RUST-068: `Library` (`[client]`) INIT emits READ; `LibraryRows` (server) hears it, fetches and answers
 /// ROWS, which moves `Library` to ready. With `emits_read` false, `Library` INIT emits nothing.
-fn library_kernel(emits_read: bool) -> (ClientKernel, Arc<RecordingServer>, OrbitalSchema) {
+fn library_kernel(emits_read: bool) -> (Client, Arc<RecordingServer>, OrbitalSchema) {
     let init_effects = if emits_read { serde_json::json!([["emit", "READ", {}]]) } else { serde_json::json!([]) };
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "library", "typeContractVersion": 1, "orbitals": [{
@@ -1477,38 +727,12 @@ fn library_kernel(emits_read: bool) -> (ClientKernel, Arc<RecordingServer>, Orbi
         sent: Mutex::new(Vec::new()),
         fail: false,
     });
-    let kernel = ClientKernel::new(schema.clone(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    let kernel = Client::new(schema.clone(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
     (kernel, server, schema)
 }
 
 fn library_seeds() -> Vec<crate::effects::response::MountSeed> {
     vec![seed("Library", "INIT"), seed("LibraryRows", "INIT")]
-}
-
-#[test]
-fn g_orbital_shell_rust_068_a_client_seeds_emit_to_a_server_trait_is_answered_at_mount() {
-    let (kernel, server, schema) = library_kernel(true);
-    kernel.remount(["Library", "LibraryRows"]).unwrap();
-    let begun = kernel.begin_route_mount(Some("/"), &library_seeds(), Value::Null).unwrap();
-    kernel.settle_mount(&begun).unwrap();
-    let web = crate::embed::EmbeddedKernel::new(schema, kernel.embedded.client_id()).unwrap();
-    web.remount(vec!["Library".into(), "LibraryRows".into()]).unwrap();
-    let planned = web.dispatch_route_mount(Some("/"), &library_seeds(), None, Value::Null).unwrap();
-    let posted: Vec<Option<Vec<crate::effects::response::MountSeed>>> = server.sent.lock().iter().map(|r| r.mount.clone()).collect();
-    let web_posted: Vec<Option<Vec<crate::effects::response::MountSeed>>> =
-        planned.legs.iter().map(|l| l.leg.mount.clone()).chain(planned.hops.iter().map(|h| h.leg.mount.clone())).collect();
-    assert_eq!(posted, web_posted, "the native client posts the mount the web plans");
-    assert_eq!(kernel.snapshot_trait("Library", None).state, "ready", "{:?}", server.sent.lock());
-}
-
-#[test]
-fn control_a_client_seed_that_emits_nothing_leaves_its_page_waiting() {
-    let (kernel, server, _) = library_kernel(false);
-    kernel.remount(["Library", "LibraryRows"]).unwrap();
-    let begun = kernel.begin_route_mount(Some("/"), &library_seeds(), Value::Null).unwrap();
-    kernel.settle_mount(&begun).unwrap();
-    assert_eq!(kernel.snapshot_trait("Library", None).state, "waiting");
-    assert!(server.sent.lock().iter().all(|r| r.mount.as_ref().is_none_or(|m| m.iter().all(|s| s.r#trait != "Library"))));
 }
 
 /// The in-process server behind a bridge that ends the client's session once: the first request that is not a mount,
@@ -1535,15 +759,14 @@ impl ServerBridge for EndingServer {
     }
 }
 
-fn ending_kernel(end_after: Option<usize>) -> (ClientKernel, Arc<EndingServer>) {
+fn ending_kernel(end_after: Option<usize>) -> (Client, Arc<EndingServer>) {
     let server = Arc::new(EndingServer {
         server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
         sent: Mutex::new(Vec::new()),
         end_after,
     });
-    let kernel = ClientKernel::new(mount_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    let begun = kernel.begin_mount(&[seed("List", "INIT"), seed("Stats", "LOAD")], Value::Null).unwrap();
-    kernel.settle_mount(&begun).unwrap();
+    let kernel = Client::new(mount_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    kernel.mount(None, &[seed("List", "INIT"), seed("Stats", "LOAD")], Value::Null).unwrap();
     (kernel, server)
 }
 
@@ -1557,25 +780,6 @@ fn posted(server: &EndingServer) -> Vec<String> {
             None => r.event.clone(),
         })
         .collect()
-}
-
-/// G-ORBITAL-SHELL-RUST-070: a leg the host refuses because the client's session ended is posted again after a mount
-/// that carries the seeds this client mounted there (the web's `sendReseeding`), so the dispatch still lands.
-#[test]
-fn a_leg_refused_for_an_ended_session_mounts_again_and_is_resent() {
-    let (kernel, server) = ending_kernel(Some(1));
-    let begun = kernel.begin("Stats", None, "LOAD", Value::Null).unwrap();
-    let settled = kernel.settle(&begun).expect("the dispatch lands after the session is revived");
-    assert!(settled.success, "{settled:?}");
-    assert_eq!(posted(&server), ["mount List,Stats", "LOAD", "mount List,Stats", "LOAD"]);
-}
-
-#[test]
-fn control_a_live_session_posts_the_leg_once() {
-    let (kernel, server) = ending_kernel(None);
-    let begun = kernel.begin("Stats", None, "LOAD", Value::Null).unwrap();
-    kernel.settle(&begun).unwrap();
-    assert_eq!(posted(&server), ["mount List,Stats", "LOAD"]);
 }
 
 /// A host that sets a client's session up only on a mount (G-CROSS-706): a request but a mount before one is refused
@@ -1619,14 +823,14 @@ fn saving_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-fn admitting_kernel(always: bool) -> (ClientKernel, Arc<AdmittingServer>) {
+fn admitting_kernel(always: bool) -> (Client, Arc<AdmittingServer>) {
     let server = Arc::new(AdmittingServer {
         server: crate::client::bridge::KernelBridge::new(saving_schema()).unwrap(),
         sent: Mutex::new(Vec::new()),
         set_up: Mutex::new(false),
         always,
     });
-    let kernel = ClientKernel::new(saving_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    let kernel = Client::new(saving_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
     (kernel, server)
 }
 
@@ -1640,67 +844,6 @@ fn admitted_posts(server: &AdmittingServer) -> Vec<String> {
             (None, _) => r.event.clone(),
         })
         .collect()
-}
-
-/// G-CROSS-706: a client holding nothing to mount whose first leg the host refuses sets its session up with an empty
-/// `$MOUNT` and posts the leg once more.
-#[test]
-fn g_cross_706_a_client_with_nothing_mounted_sets_its_session_up_and_resends_the_refused_leg() {
-    let (kernel, server) = admitting_kernel(false);
-    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
-    let settled = kernel.settle(&begun).expect("the leg lands once the session is set up");
-    assert!(settled.success, "{settled:?}");
-    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
-}
-
-/// The empty mount names the route the client last opened, so the host announces the page it is on.
-#[test]
-fn g_cross_706_the_empty_mount_names_the_route_the_client_last_opened() {
-    let (kernel, server) = admitting_kernel(false);
-    let opened = kernel.begin_route_mount(Some("/"), &[], Value::Null).unwrap();
-    kernel.settle_mount(&opened).unwrap();
-    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
-    kernel.settle(&begun).expect("the leg lands once the session is set up");
-    let posts = admitted_posts(&server);
-    assert_eq!(posts[posts.len() - 3..], ["SAVE", "$MOUNT mount [] /", "SAVE"]);
-}
-
-/// G-CROSS-1206: an empty route names no page (a guest whose viewer may open none), so opening it posts no route-only
-/// leg: the host would read a leg with no event and no route as no request.
-#[test]
-fn an_empty_route_opens_no_route_and_posts_no_route_only_leg() {
-    let (kernel, server) = admitting_kernel(false);
-    let opened = kernel.begin_route_mount(Some(""), &[], Value::Null).unwrap();
-    kernel.settle_mount(&opened).unwrap();
-    let posts = admitted_posts(&server);
-    assert!(posts.iter().all(|p| !p.ends_with(" mount [] ")), "no leg names an empty route: {posts:?}");
-    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
-    kernel.settle(&begun).expect("the leg lands once the session is set up");
-    let posts = admitted_posts(&server);
-    assert_eq!(posts[posts.len() - 3..], ["SAVE", "$MOUNT mount [] -", "SAVE"], "the session's empty mount names no route");
-}
-
-/// A second refusal is the caller's: the leg is posted twice, never in a loop.
-#[test]
-fn g_cross_706_a_second_refusal_surfaces_after_one_retry() {
-    let (kernel, server) = admitting_kernel(true);
-    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
-    let refused = kernel.settle(&begun).expect_err("a host that refuses again is answered as is");
-    assert!(matches!(refused, BridgeError::SessionEnded(_)), "{refused:?}");
-    assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
-}
-
-/// Control: a client that mounted seeds there mounts them again, not an empty mount.
-#[test]
-fn g_cross_706_control_a_client_holding_seeds_mounts_them_again() {
-    let (kernel, server) = admitting_kernel(false);
-    let mounted = kernel.begin_mount(&[seed("Saver", "INIT")], Value::Null).unwrap();
-    kernel.settle_mount(&mounted).unwrap();
-    *server.set_up.lock() = false;
-    server.sent.lock().clear();
-    let begun = kernel.begin("Saver", None, "SAVE", Value::Null).unwrap();
-    kernel.settle(&begun).expect("the leg lands after the remount");
-    assert_eq!(admitted_posts(&server), ["SAVE", "INIT mount [Saver] -", "SAVE"]);
 }
 
 /// A bridge that counts the live streams it opens and how many are still held.
@@ -1761,7 +904,7 @@ fn control_a_driver_with_no_bridge_opens_no_stream() {
 /// G-ORBITAL-SHELL-RUST-071: `Reader` (`[client]`) asks `Vault` (server) for a part with LOAD; the vault's read finishes
 /// on the host and reaches this client on its live stream as a dispatch of READ that emitted PART. `Reader` hears PART as
 /// GOT and asks for the next part until `parts` arrived.
-fn vault_chain_kernel() -> (ClientKernel, Arc<RecordingServer>) {
+fn vault_chain_kernel() -> (Client, Arc<RecordingServer>) {
     let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
         "name": "vault", "typeContractVersion": 1, "orbitals": [{
             "name": "LivePage",
@@ -1794,10 +937,9 @@ fn vault_chain_kernel() -> (ClientKernel, Arc<RecordingServer>) {
         sent: Mutex::new(Vec::new()),
         fail: false,
     });
-    let kernel = ClientKernel::new(schema, Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    kernel.remount(["Reader", "Vault"]).unwrap();
-    let begun = kernel.begin_route_mount(Some("/live"), &[seed("Reader", "INIT"), seed("Vault", "INIT")], Value::Null).unwrap();
-    kernel.settle_mount(&begun).unwrap();
+    let kernel = Client::new(schema, Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    kernel.embedded().remount(["Reader", "Vault"].map(String::from).to_vec()).unwrap();
+    kernel.mount(Some("/live"), &[seed("Reader", "INIT"), seed("Vault", "INIT")], Value::Null).unwrap();
     (kernel, server)
 }
 
@@ -1833,39 +975,15 @@ fn loads_posted(server: &RecordingServer) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn g_orbital_shell_rust_071_a_pushed_part_reaches_the_client_listener_which_asks_for_the_next() {
-    let (kernel, server) = vault_chain_kernel();
-    let before = loads_posted(&server).len();
-    kernel.fold_host_dispatch(&pushed_part(0.0)).unwrap();
-    assert_eq!(loads_posted(&server).len(), before + 1, "the next LOAD is posted: {:?}", server.sent.lock());
-    kernel.fold_host_dispatch(&pushed_part(1.0)).unwrap();
-    kernel.fold_host_dispatch(&pushed_part(2.0)).unwrap();
-    assert_eq!(kernel.snapshot_trait("Reader", None).state, "loaded");
-}
-
-#[test]
-fn control_a_pushed_dispatch_nobody_here_listens_to_posts_nothing() {
-    let (kernel, server) = vault_chain_kernel();
-    let before = server.sent.lock().len();
-    let mut pushed = pushed_part(0.0);
-    pushed.response.emitted_events[0].event = "UNHEARD".into();
-    kernel.fold_host_dispatch(&pushed).unwrap();
-    assert_eq!(server.sent.lock().len(), before);
-    assert_eq!(kernel.snapshot_trait("Reader", None).state, "loading");
-}
-
 fn remount_payload(payload: Value) -> Option<serde_json::Value> {
     let server = Arc::new(EndingServer {
         server: crate::client::bridge::KernelBridge::new(mount_schema()).unwrap(),
         sent: Mutex::new(Vec::new()),
         end_after: Some(1),
     });
-    let kernel = ClientKernel::new(mount_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
-    let mounted = kernel.begin_mount(&[seed("List", "INIT"), seed("Stats", "LOAD")], payload).unwrap();
-    kernel.settle_mount(&mounted).unwrap();
-    let begun = kernel.begin("Stats", None, "LOAD", Value::Null).unwrap();
-    kernel.settle(&begun).unwrap();
+    let kernel = Client::new(mount_schema(), Some(Arc::clone(&server) as Arc<dyn ServerBridge>)).unwrap();
+    kernel.mount(None, &[seed("List", "INIT"), seed("Stats", "LOAD")], payload).unwrap();
+    kernel.dispatch("Stats", "LOAD", Value::Null).unwrap();
     let sent = server.sent.lock();
     let mounts: Vec<&crate::effects::response::EventRequest> = sent.iter().filter(|r| r.mount.is_some()).collect();
     assert_eq!(mounts.len(), 2, "the mount, then the one that revives the session: {sent:?}");
@@ -1914,9 +1032,9 @@ fn topology_kernel(
     schema: OrbitalSchema,
     topology: HostTopology,
     answer: fn(&crate::effects::response::EventRequest) -> EventResponse,
-) -> (ClientKernel, Arc<TopologyHost>) {
+) -> (Client, Arc<TopologyHost>) {
     let host = Arc::new(TopologyHost { topology, registered: Mutex::new(Vec::new()), sent: Mutex::new(Vec::new()), answer });
-    let kernel = ClientKernel::new(schema, Some(Arc::clone(&host) as Arc<dyn ServerBridge>)).unwrap();
+    let kernel = Client::new(schema, Some(Arc::clone(&host) as Arc<dyn ServerBridge>)).unwrap();
     (kernel, host)
 }
 
@@ -1956,52 +1074,12 @@ fn posted_events(host: &TopologyHost) -> Vec<(String, Option<String>)> {
     host.sent.lock().iter().map(|r| (r.event.clone(), r.target_trait.clone())).collect()
 }
 
-/// A host that holds the circuit state is posted the event of a server-backed dispatch that delegated nothing, so its
-/// copy moves (EXEC-DIST-11, the web's `planDispatch`).
-#[test]
-fn a_host_that_holds_the_circuit_state_is_posted_the_stateful_leg_of_a_dispatch_that_delegated_nothing() {
-    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
-    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
-    assert!(begun.has_legs());
-    assert_eq!(begun.awaiting().iter().map(|a| a.trait_name.as_str()).collect::<Vec<_>>(), ["Lister"]);
-    kernel.settle(&begun).unwrap();
-    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string()))]);
-}
-
-/// The client learns the topology from the host's answer to its program, once, and posts the legs that answer selects
-/// (G-CROSS-923): no builder names it.
-#[test]
-fn a_client_posts_the_stateful_leg_once_the_host_it_registered_with_declares_it_holds_the_circuit_state() {
-    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
-    assert!(host.registered.lock().is_empty(), "nothing is asked before the first leg is planned");
-    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
-    kernel.dispatch("Lister", None, "LOAD", Value::Null).unwrap();
-    assert_eq!(*host.registered.lock(), ["shop"], "asked once");
-    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string())), ("LOAD".to_string(), Some("Lister".to_string()))]);
-}
-
-/// Control: a host that carries the circuit state is posted nothing for it, as before, and a client-only dispatch posts
-/// nothing on either topology.
-#[test]
-fn control_a_host_that_carries_the_circuit_state_is_posted_the_same_seed_leg_and_a_client_dispatch_posts_nothing() {
-    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::CarriesCircuitState, answered);
-    let begun = kernel.begin("Lister", None, "OPEN", Value::Null).unwrap();
-    assert!(begun.has_legs());
-    kernel.settle(&begun).unwrap();
-    assert_eq!(posted_events(&host), [("OPEN".to_string(), Some("Lister".to_string()))]);
-    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
-    assert_eq!(host.sent.lock().len(), 1, "control: the client-only dispatch posts nothing");
-    let (kernel, host) = topology_kernel(shop_schema(), HostTopology::HoldsCircuitState, answered);
-    kernel.dispatch("Badge", None, "FLIP", Value::Null).unwrap();
-    assert!(host.sent.lock().is_empty());
-}
-
-fn posted_load(topology: HostTopology) -> (crate::effects::response::EventRequest, serde_json::Value, ClientKernel) {
+fn posted_load(topology: HostTopology) -> (crate::effects::response::EventRequest, serde_json::Value, Client) {
     let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
-    kernel.dispatch("Lister", None, "OPEN", Value::Null).unwrap();
-    let begun = kernel.begin("Lister", None, "LOAD", Value::Null).unwrap();
-    let planned = begun.planned.by.get(topology).legs[0].leg.clone();
-    kernel.settle(&begun).unwrap();
+    kernel.dispatch("Lister", "OPEN", Value::Null).unwrap();
+    let loading = kernel.begin("Lister", "LOAD", Value::Null);
+    let planned = kernel.asked().pop().expect("LOAD is posted").1;
+    kernel.settle(loading).unwrap();
     let sent = serde_json::to_value(host.sent.lock().last().unwrap()).unwrap();
     (planned, sent, kernel)
 }
@@ -2023,8 +1101,7 @@ fn control_a_host_that_carries_the_circuit_state_is_posted_the_server_leg_as_pla
 fn mounted_traits(topology: HostTopology) -> Vec<Vec<String>> {
     let (kernel, host) = topology_kernel(shop_schema(), topology, answered);
     let seeds = [seed("Lister", "INIT"), seed("Loader", "INIT"), seed("Badge", "INIT")];
-    let begun = kernel.begin_mount(&seeds, Value::Null).unwrap();
-    kernel.settle_mount(&begun).unwrap();
+    kernel.mount(None, &seeds, Value::Null).unwrap();
     let sent = host.sent.lock();
     sent.iter()
         .filter_map(|r| r.mount.as_ref())
@@ -2075,19 +1152,6 @@ fn echo_carried(request: &crate::effects::response::EventRequest) -> EventRespon
     }
 }
 
-/// A server trait's frame is painted as the host sent it, whatever the client holds of the row.
-#[test]
-fn a_hosts_answer_is_painted_as_received() {
-    let (kernel, _) = topology_kernel(editor_schema(), HostTopology::CarriesCircuitState, echo_carried);
-    let old = serde_json::json!({ "id": "i1", "note": "old", "count": 1.0 });
-    kernel.seed_trait("Editor", "idle", old.as_object()).unwrap();
-    let note: Value = from_json_value(&serde_json::json!({ "note": "new" })).unwrap();
-    kernel.dispatch("Editor", None, "SAVE", note).unwrap();
-    let row = serde_json::to_value(kernel.snapshot_trait("Editor", None).entity).unwrap();
-    assert_eq!(row["note"], serde_json::json!("new"), "the host's note is the one SAVE set: {row}");
-    assert_eq!(row["count"].as_f64(), Some(4.0), "the field the host changed folds: {row}");
-}
-
 /// `Writer`'s `LOAD` fetches, so it posts a leg whose answer carries a frame delta.
 fn writer_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
@@ -2124,41 +1188,6 @@ fn gap_then_snapshot(request: &crate::effects::response::EventRequest) -> EventR
         }
     };
     EventResponse { success: true, frames: Some(frames), ..Default::default() }
-}
-
-/// A fold that finds the host numbered frames past the version held posts `$FRAMES` for the frames since that version
-/// under the leg's client id and folds the snapshot (EXEC-DIST-7, the web's `resyncFrames`).
-#[test]
-fn a_fold_past_the_version_held_resyncs_the_frames_since_it() {
-    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, gap_then_snapshot);
-    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
-    let sent = host.sent.lock();
-    assert_eq!(sent.iter().map(|r| r.event.as_str()).collect::<Vec<_>>(), ["LOAD", "$FRAMES"]);
-    assert_eq!(sent[1].frames_since, Some(0));
-    assert_eq!(sent[1].client_id.as_deref(), Some(kernel.embedded.client_id()));
-    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
-    assert_eq!(row["v"], serde_json::json!("three"));
-}
-
-/// Control: an answer at the version held is folded and nothing more is posted.
-#[test]
-fn control_a_fold_at_the_version_held_posts_no_resync() {
-    fn in_order(_: &crate::effects::response::EventRequest) -> EventResponse {
-        let fields = from_json_value::<ValueMap>(&serde_json::json!({ "v": "one" })).unwrap();
-        let frames = crate::effects::FrameDelta {
-            session: Some("host-session".into()),
-            from: 0,
-            to: 1,
-            ops: vec![crate::effects::FrameOp::Set { frames: vec![("Writer".into(), fields)] }],
-            ..Default::default()
-        };
-        EventResponse { success: true, frames: Some(frames), ..Default::default() }
-    }
-    let (kernel, host) = topology_kernel(writer_schema(), HostTopology::CarriesCircuitState, in_order);
-    kernel.dispatch("Writer", None, "LOAD", Value::Null).unwrap();
-    assert_eq!(host.sent.lock().iter().map(|r| r.event.clone()).collect::<Vec<_>>(), ["LOAD"]);
-    let row = serde_json::to_value(kernel.snapshot_trait("Writer", None).entity).unwrap();
-    assert_eq!(row["v"], serde_json::json!("one"));
 }
 
 fn frames_at_version_one() -> LegAnswer {
@@ -2248,30 +1277,6 @@ fn refuses_alpha(request: &crate::effects::response::EventRequest) -> EventRespo
     EventResponse { success: !alpha, error: alpha.then(|| "refused".to_string()), ..Default::default() }
 }
 
-/// A mount group the host refuses has its refusal folded and the next group still goes (the web's `sendLegs` for a
-/// mount): the mount reports the failure, and the browser holds no state for the refused server trait.
-#[test]
-fn a_refused_mount_group_is_folded_and_the_next_group_is_still_posted() {
-    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, refuses_alpha);
-    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
-    let settled = kernel.settle_mount(&begun).unwrap();
-    let mounted: Vec<Vec<String>> =
-        host.sent.lock().iter().filter_map(|r| r.mount.as_ref()).map(|m| m.iter().map(|s| s.r#trait.clone()).collect()).collect();
-    assert_eq!(mounted, [vec!["Alpha".to_string()], vec!["Beta".to_string()]]);
-    assert!(!settled.success);
-    assert_eq!(settled.error.as_deref(), Some("refused"));
-    assert!(kernel.snapshot_trait("Alpha", None).state.is_empty(), "the browser holds no state for a server trait");
-}
-
-#[test]
-fn control_a_mount_the_host_takes_posts_every_group_and_keeps_its_steps() {
-    let (kernel, host) = topology_kernel(two_group_schema(), HostTopology::CarriesCircuitState, answered);
-    let begun = kernel.begin_mount(&[seed("Alpha", "INIT"), seed("Beta", "INIT")], Value::Null).unwrap();
-    let settled = kernel.settle_mount(&begun).unwrap();
-    assert_eq!(host.sent.lock().iter().filter(|r| r.mount.is_some()).count(), 2);
-    assert!(settled.success);
-}
-
 fn group(orbital: &str, seeds: &[&str]) -> MountLegWire {
     MountLegWire {
         orbital: orbital.to_string(),
@@ -2327,31 +1332,6 @@ fn self_routed_control_schema() -> OrbitalSchema {
         }]
     })))
     .unwrap()
-}
-
-#[test]
-fn g_orb_676_a_self_routed_control_event_reaches_every_listener() {
-    let ok = || Ok(EventResponse { success: true, ..Default::default() });
-    let bridge = Arc::new(ScriptedBridge::new(vec![ok(), ok(), ok()]));
-    let kernel = ClientKernel::new(self_routed_control_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
-    kernel.dispatch("Panel", None, "ADD", Value::Null).unwrap();
-    let calls = bridge.calls.lock();
-    let posted: Vec<(Option<String>, String)> = calls.iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
-    let reaches_picker = posted.iter().any(|(t, e)| (t.as_deref() == Some("Picker") && e == "PICK") || (t.as_deref() == Some("Panel") && e == "ADD"));
-    assert!(reaches_picker, "the picker's PICK must reach the server, directly or as the seed it routes: {posted:?}");
-}
-
-#[test]
-fn control_a_seed_whose_listeners_need_no_server_posts_nothing() {
-    let ok = || Ok(EventResponse { success: true, ..Default::default() });
-    let bridge = Arc::new(ScriptedBridge::new(vec![ok(), ok()]));
-    let mut raw = serde_json::to_value(self_routed_control_schema()).unwrap();
-    raw["orbitals"][0]["traits"][0]["dispatch"] = serde_json::json!("client");
-    let schema: OrbitalSchema = from_json_value(&raw).unwrap();
-    let kernel = ClientKernel::new(schema, Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
-    kernel.dispatch("Panel", None, "HIDE", Value::Null).unwrap();
-    let posted: Vec<(Option<String>, String)> = bridge.calls.lock().iter().map(|c| (c.target_trait.clone(), c.event.clone())).collect();
-    assert!(posted.is_empty(), "control: an arm with no server work stays in the browser: {posted:?}");
 }
 
 fn as_http(answer: Result<EventResponse, BridgeError>) -> LegAnswer {
@@ -2759,6 +1739,56 @@ fn control_views_holding_a_stream_open_one() {
     assert_eq!(opens(&taken(&port)), vec![None]);
 }
 
+/// `Ticker`'s `[visible]` beat, on an entity `Watcher` shares when `shared`.
+fn visible_port(shared: bool) -> (ClientPort, Vec<Vec<String>>) {
+    let mut schema = serde_json::to_value(schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(VISIBLE_TICK)), listener_trait()])])).unwrap();
+    schema["orbitals"][0]["entity"]["shared"] = serde_json::json!(shared);
+    let port = ClientPort::new(from_json_value(&schema).unwrap(), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
+    port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
+    port.run(0);
+    let named = watched(&taken(&port));
+    (port, named)
+}
+
+fn watched(outs: &[ClientOut]) -> Vec<Vec<String>> {
+    outs.iter().filter_map(|out| if let ClientOut::Watch { traits } = out { Some(traits.clone()) } else { None }).collect()
+}
+
+fn show(port: &ClientPort, trait_name: &str, output: TraitOutput) {
+    port.post(ClientIn::Shown { trait_name: trait_name.into(), output });
+    port.run(10);
+}
+
+/// EXEC-TICK-4 (G-CROSS-1267): the kernel names the traits a host watches and decides what their outputs pause.
+#[test]
+fn a_shared_frame_pauses_its_visible_tick_only_when_no_member_is_on_screen() {
+    let (port, traits) = visible_port(true);
+    assert_eq!(traits.len(), 1);
+    let other = traits[0].iter().find(|name| *name != "Ticker").expect("the trait sharing the frame is watched").clone();
+    let ticks = || port.kernel().embedded.next_wake_in_ms(10).is_some();
+    show(&port, "Ticker", TraitOutput::OffScreen);
+    assert!(!ticks(), "its output is off screen and no other member has any");
+    show(&port, &other, TraitOutput::OnScreen);
+    assert!(ticks(), "a member of the frame is on screen");
+    show(&port, &other, TraitOutput::OffScreen);
+    assert!(!ticks());
+    show(&port, "Ticker", TraitOutput::Absent);
+    assert!(!ticks(), "the member left with output is off screen");
+    show(&port, &other, TraitOutput::Absent);
+    assert!(ticks(), "edge: a group that renders nothing is not off screen");
+}
+
+#[test]
+fn control_an_unshared_trait_is_watched_alone_and_an_untagged_tick_asks_for_nothing() {
+    assert_eq!(visible_port(false).1, vec![vec!["Ticker".to_string()]]);
+    let schema = schema_of(vec![orbital("Main", "Note", vec![ticker_trait(ticks(QUIET_TICK)), listener_trait()])]);
+    let quiet = ClientPort::new(schema, "port-test").unwrap();
+    quiet.run(0);
+    assert!(watched(&taken(&quiet)).is_empty());
+}
+
 /// Books with a client `Tally` that counts each `ADDED` with `count`, and an `INIT` on `InvoiceList` for a mount.
 fn books_with_tally(count: serde_json::Value) -> OrbitalSchema {
     from_json_value(&serde_json::json!({
@@ -2898,17 +1928,6 @@ fn tally_init() -> ClientIn {
     ClientIn::Dispatch { trait_name: "Tally".into(), entity_id: None, event: "INIT".into(), payload: None }
 }
 
-/// The blocking twin of `a_ported_answer_paints_as_it_folds_and_done_carries_only_the_rest`: the same fold settles into
-/// the one response.
-#[test]
-fn a_blocking_dispatch_settles_the_fold_the_port_paints_as_it_folds() {
-    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(added_answer())]));
-    let kernel = ClientKernel::new(books_with_tally(serde_json::json!([])), Some(bridge)).unwrap();
-    kernel.dispatch("Tally", None, "INIT", Value::Null).unwrap();
-    let response = kernel.dispatch("InvoiceList", None, "ADD", Value::Null).unwrap();
-    assert_eq!(response.states.get("Tally").map(String::as_str), Some("counting"), "{response:?}");
-}
-
 fn enter(key: &str, traits: &[&str]) -> ClientIn {
     ClientIn::Enter { route: None, mount_key: key.into(), traits: traits.iter().map(|t| t.to_string()).collect() }
 }
@@ -3040,22 +2059,6 @@ fn control_a_failed_dispatch_names_no_seed() {
     port.run(0);
     let outs = taken(&port);
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { input: i, trait_name: None, event: None, .. } if *i == input)), "{outs:?}");
-}
-
-/// P-058 step 11 (Track B's ask e): a host dispatch is in view when it writes a frame a declared trait owns: the trait's
-/// own frame, its `[shared]` entity's frame, or a trait instance's state.
-#[test]
-fn a_delta_writing_a_frame_a_declared_trait_owns_is_in_view() {
-    use crate::effects::frame_delta::{FrameDelta, FrameOp};
-    let kernel = ClientKernel::new(books_with_tally(serde_json::json!([])), None).unwrap();
-    let writes = |op: FrameOp| kernel.embedded.kernel().delta_writes_declared_frame(&FrameDelta { ops: vec![op], ..Default::default() });
-    assert!(writes(FrameOp::Put { frame: "Tally".into(), fields: ValueMap::default() }));
-    assert!(writes(FrameOp::Set { frames: vec![("$shared::Count".into(), ValueMap::default())] }));
-    assert!(writes(FrameOp::State { frame: "Tally\u{1e}r1".into(), state: "counting".into() }));
-    assert!(!writes(FrameOp::Put { frame: "Elsewhere".into(), fields: ValueMap::default() }), "control");
-    assert!(!writes(FrameOp::Set { frames: vec![("$shared::Elsewhere".into(), ValueMap::default())] }), "control");
-    assert!(!writes(FrameOp::State { frame: "Elsewhere\u{1e}r1".into(), state: "x".into() }), "control");
-    assert!(!writes(FrameOp::Clear), "control: a clear writes no frame");
 }
 
 /// Track B's ask p: a fold reports the state each `state` op of the answer moved, since a host paints states only from
@@ -4342,29 +3345,6 @@ fn guest_stage_schema() -> OrbitalSchema {
 }
 
 #[test]
-fn a_server_emit_heard_by_a_client_trait_paints_in_the_same_settle() {
-    use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
-    let answer = EventResponse {
-        success: true,
-        emitted_events: vec![EmittedEvent { external: None,
-            event: "PAINTS".to_string(),
-            payload: None,
-            source: Some(BusEventSource { r#trait: Some("Session".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
-        }],
-        ..Default::default()
-    };
-    let bridge = Arc::new(ScriptedBridge::new(vec![Ok(answer)]));
-    let kernel = ClientKernel::new(guest_stage_schema(), Some(bridge.clone() as Arc<dyn ServerBridge>)).unwrap();
-    kernel.dispatch("Stage", None, "INIT", Value::Null).unwrap();
-    let begun = kernel.begin("Session", None, "OPEN", Value::Null).unwrap();
-    let delta = kernel.settle(&begun).unwrap();
-    assert_eq!(bridge.calls.lock().len(), 1);
-    assert_eq!(delta.states.get("Stage"), Some(&"shown".to_string()), "states: {:?}", delta.states);
-    let painted = delta.client_effects_by_trait.as_ref().is_some_and(|by| by.iter().any(|t| t.trait_name == "Stage"));
-    assert!(painted, "Stage's render-ui comes back in this settle: {:?}", delta.client_effects_by_trait);
-}
-
-#[test]
 fn a_server_emit_heard_by_a_client_trait_paints_in_the_ports_fold_for_that_dispatch() {
     use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
     let port = ClientPort::new(guest_stage_schema(), "port-test").unwrap();
@@ -4566,18 +3546,6 @@ fn one_hop_schema() -> OrbitalSchema {
     .unwrap()
 }
 
-#[test]
-fn local_answer_carries_transitions_only_when_the_host_observes() {
-    let silent = ClientKernel::new(one_hop_schema(), None).unwrap();
-    let begun = silent.begin("Mover", None, "GO", Value::Null).unwrap();
-    assert!(begun.local.transitions.is_none(), "undeclared: {:?}", begun.local.transitions);
-
-    let watching = ClientKernel::new(one_hop_schema(), None).unwrap();
-    watching.set_observes_transitions(true);
-    let begun = watching.begin("Mover", None, "GO", Value::Null).unwrap();
-    assert!(begun.local.transitions.as_ref().is_some_and(|hops| !hops.is_empty()), "declared: {:?}", begun.local.transitions);
-}
-
 fn dispatch_of(kernel: &ClientKernel, trait_name: &str, event: &str) -> ClientDispatch {
     let orbital = kernel.embedded.owning_orbital(trait_name).unwrap();
     kernel
@@ -4593,35 +3561,6 @@ fn planned_json(by: &ByTopology<PlannedDispatch>) -> serde_json::Value {
         serde_json::to_value(&by.carries).unwrap(),
         serde_json::to_value(&by.holds).unwrap()
     ])
-}
-
-#[test]
-fn a_plan_equals_the_plan_of_the_unflown_wire_for_a_dispatch_with_server_legs() {
-    let schema = schema_of(vec![
-        orbital(
-            "Alpha",
-            "Note",
-            vec![serde_json::json!({
-                "name": "Ticker", "dispatch": "client",
-                "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }],
-                    "transitions": [
-                        { "from": "idle", "to": "idle", "event": "INIT" },
-                        { "from": "idle", "to": "idle", "event": "FIRE", "effects": [["emit", "BEAT", {}]] }
-                    ]
-                }
-            })],
-        ),
-        orbital("Beta", "Task", vec![persistor_trait()]),
-    ]);
-    let kernel = ClientKernel::new(schema, None).unwrap();
-    kernel.dispatch("Ticker", None, "INIT", Value::Null).unwrap();
-    let dispatch = dispatch_of(&kernel, "Ticker", "FIRE");
-    assert!(!dispatch.server_legs.is_empty());
-    let wire = kernel.embedded.unflown_wire("Alpha", dispatch.clone()).unwrap();
-    let plan = kernel.plan(&dispatch).unwrap();
-    assert_eq!(planned_json(&plan.by), planned_json(&ByTopology::of_dispatch(&wire)));
-    assert!(!plan.by.carries.legs.is_empty());
 }
 
 #[test]
@@ -4641,7 +3580,7 @@ fn resync_job() -> super::jobs::Job {
 
 #[test]
 fn a_leg_with_no_declared_topology_fails_by_name() {
-    let kernel = ClientKernel::ported(books_schema(), "legs-test".into(), None).unwrap();
+    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None).unwrap();
     let advance = resync_job().advance(&kernel);
     assert!(
         matches!(&advance, super::jobs::Advance::Done(Err(BridgeError::InvalidRequest(message))) if message.contains("register")),
@@ -4651,7 +3590,7 @@ fn a_leg_with_no_declared_topology_fails_by_name() {
 
 #[test]
 fn control_a_leg_with_a_declared_topology_is_posted() {
-    let kernel = ClientKernel::ported(books_schema(), "legs-test".into(), None).unwrap();
+    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None).unwrap();
     kernel.registered(HostTopology::CarriesCircuitState);
     assert!(matches!(resync_job().advance(&kernel), super::jobs::Advance::Post { .. }));
 }
@@ -4773,37 +3712,6 @@ fn control_the_same_subject_told_again_changes_no_viewer() {
     assert!(gated_viewer("alice", "alice").is_empty());
 }
 
-/// Two traits of one `[shared]` frame, the ticker's tick `[visible]`: whether a wake is due after their reports.
-fn shared_frame_ticks(reports: [(&str, Option<bool>); 2]) -> bool {
-    let mut ticker = ticker_trait(ticks(VISIBLE_TICK));
-    ticker["linkedEntity"] = serde_json::json!("Note");
-    let mut listener = listener_trait();
-    listener["linkedEntity"] = serde_json::json!("Note");
-    let mut main = orbital("Main", "Note", vec![ticker, listener]);
-    main["entity"]["shared"] = serde_json::json!(true);
-    let port = ClientPort::new(schema_of(vec![main]), "presence-test").unwrap();
-    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
-    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Ticker".into(), "Listener".into()] });
-    port.post(ClientIn::Dispatch { trait_name: "Ticker".into(), entity_id: None, event: "INIT".into(), payload: None });
-    port.post(ClientIn::Wake);
-    port.run(0);
-    for (trait_name, on_screen) in reports {
-        port.post(ClientIn::OnScreen { trait_name: trait_name.into(), on_screen });
-    }
-    port.run(10);
-    port.kernel().embedded.next_wake_in_ms(10).is_some()
-}
-
-#[test]
-fn a_shared_frame_is_on_screen_while_any_of_its_traits_is_visible() {
-    assert!(shared_frame_ticks([("Ticker", Some(false)), ("Listener", Some(true))]));
-}
-
-#[test]
-fn control_a_shared_frame_with_a_hidden_trait_and_an_absent_one_is_off_screen() {
-    assert!(!shared_frame_ticks([("Ticker", Some(false)), ("Listener", None)]));
-}
-
 #[test]
 fn a_navigate_to_an_outside_address_is_answered_for_the_host_to_open() {
     let port = routed_port();
@@ -4854,10 +3762,10 @@ fn painter_trait(name: &str) -> serde_json::Value {
 }
 
 fn painted_by(trait_name: &str) -> Vec<String> {
-    let kernel = ClientKernel::new(schema_of(vec![orbital("Main", "Note", vec![painter_trait("Shown"), painter_trait("Gone")])]), None).unwrap();
-    kernel.remount(["Shown"]).unwrap();
-    let begun = kernel.begin(trait_name, None, "INIT", Value::Null).unwrap();
-    begun.local.client_effects_by_trait.into_iter().flatten().map(|paint| paint.trait_name).collect()
+    let kernel = Client::new(schema_of(vec![orbital("Main", "Note", vec![painter_trait("Shown"), painter_trait("Gone")])]), None).unwrap();
+    kernel.embedded().remount(vec!["Shown".into()]).unwrap();
+    let input = kernel.begin(trait_name, "INIT", Value::Null);
+    kernel.local(input).into_iter().flat_map(|response| response.client_effects_by_trait.into_iter().flatten()).map(|paint| paint.trait_name).collect()
 }
 
 #[test]
@@ -4960,3 +3868,23 @@ fn a_pageless_start_names_the_embedded_traits() {
 fn control_a_start_that_opens_a_page_leaves_the_embedded_set_to_its_mount() {
     assert_eq!(embedded_at_start(saving_schema()), [None]);
 }
+
+/// One response of everything in `responses`, folded in order.
+fn merged(responses: Vec<EventResponse>) -> EventResponse {
+    let mut all = EventResponse { success: true, ..Default::default() };
+    for response in responses {
+        all.append_fold(response);
+    }
+    all
+}
+
+/// What an input painted here and everything its answers added.
+fn whole(settled: Settled) -> EventResponse {
+    merged(settled.local.into_iter().chain(settled.added).collect())
+}
+
+mod settled_1;
+mod settled_2;
+mod settled_3;
+mod settled_4;
+mod settled_5;

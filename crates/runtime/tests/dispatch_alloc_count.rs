@@ -292,7 +292,8 @@ const STRAIGHT_THROUGH_FETCH_ALLOCATIONS: usize = 214;
 // row limit (G-CROSS-850), 2026-12-11.
 // 23872 -> 24273: the viewer's run's own scratch (core 2e594916, EXEC-CONC-11).
 // 24273 -> 24913: owner 2026-12-22, P-097: the last thread-bound kernel state moved onto the turn (one process), so per-run structs are larger.
-const STRAIGHT_THROUGH_FETCH_BYTES: usize = 24_913;
+// 24913 -> 25022: owner 2026-12-22, P-097 6.12: measured through the public door, which hands the work to the scheduler.
+const STRAIGHT_THROUGH_FETCH_BYTES: usize = 25_022;
 
 /// What the straight-through engine cost on the fetch workload when it was measured: `dispatch` runs the one engine,
 /// the kernel answering its asks at the ask point, and must cost no more.
