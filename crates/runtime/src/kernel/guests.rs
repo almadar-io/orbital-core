@@ -1072,8 +1072,7 @@ impl GuestRun {
         };
         posting.take_key_refusal();
         let (start_trait, start_row, start_event, payload) = (trait_name.clone(), self.row.clone(), self.event.clone(), self.payload.clone());
-        let name = DispatchName::Event { trait_name: start_trait.clone(), event: start_event.clone() };
-        let start = DispatchStart::new(name, move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+        let start = DispatchStart::event(start_trait, start_event, move |turn, trait_name, event| turn.start_dispatch(&trait_name, start_row.as_deref(), &event, payload, None, None));
         let start = if self.cost { super::viewer_dispatch::measured_start(start) } else { start };
         let unscoped = |start: DispatchStart| post_to_guest(&posting, viewer.as_deref(), self.row.as_deref().map(|row| (trait_name.as_str(), row)), start, None, self.locale.as_deref());
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -1119,8 +1118,7 @@ impl GuestRun {
             (Some(_), _) | (None, None) => return self.advance(turn, done),
             (None, Some(target)) => {
                 let (start_trait, start_row, start_event) = (target.clone(), request.entity_id.clone(), request.event.clone());
-                let name = DispatchName::Event { trait_name: start_trait.clone(), event: start_event.clone() };
-                let start = DispatchStart::new(name, move |turn| turn.start_dispatch(&start_trait, start_row.as_deref(), &start_event, payload, None, None));
+                let start = DispatchStart::event(start_trait, start_event, move |turn, trait_name, event| turn.start_dispatch(&trait_name, start_row.as_deref(), &event, payload, None, None));
                 post_to_guest(
                     posting,
                     request.client_id.as_deref(),

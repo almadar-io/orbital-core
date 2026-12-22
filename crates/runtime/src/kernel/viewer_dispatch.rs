@@ -50,41 +50,107 @@ impl KernelEntry {
     }
 }
 
-/// The work of a [`DispatchStart`]: everything it reads is its own, so any thread may run it.
+/// The work of a [`DispatchStart`] as a wrapper runs it: everything it reads is its own, so any thread may run it.
 pub type StartFn = Box<dyn for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
+
+/// A [`DispatchName`] borrowed from the start that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchNameRef<'a> {
+    Event { trait_name: &'a str, event: &'a str },
+    Tick { trait_name: &'a str, tick: &'a str },
+    Each { event: &'a str },
+    Announce { route: &'a str },
+    Mount { route: &'a str },
+    Seeds,
+    Kernel(KernelEntry),
+}
+
+impl DispatchName {
+    fn borrowed(&self) -> DispatchNameRef<'_> {
+        match self {
+            DispatchName::Event { trait_name, event } => DispatchNameRef::Event { trait_name, event },
+            DispatchName::Tick { trait_name, tick } => DispatchNameRef::Tick { trait_name, tick },
+            DispatchName::Each { event } => DispatchNameRef::Each { event },
+            DispatchName::Announce { route } => DispatchNameRef::Announce { route },
+            DispatchName::Mount { route } => DispatchNameRef::Mount { route },
+            DispatchName::Seeds => DispatchNameRef::Seeds,
+            DispatchName::Kernel(entry) => DispatchNameRef::Kernel(*entry),
+        }
+    }
+}
+
+/// An event's work, handed the trait and event its start is named by.
+type EventFn = Box<dyn for<'k> FnOnce(&super::Turn<'k>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
+
+/// A start's work beside exactly what it takes back.
+enum Work {
+    Event { trait_name: String, event: String, run: EventFn },
+    Named { name: DispatchName, run: StartFn },
+}
 
 /// What starts a dispatch, and its name: none is made without one.
 pub struct DispatchStart {
-    name: DispatchName,
-    run: StartFn,
+    work: Work,
 }
 
 impl DispatchStart {
     pub fn new(name: DispatchName, run: impl for<'k> FnOnce(&super::Turn<'k>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> Self {
-        DispatchStart { name, run: Box::new(run) }
+        DispatchStart { work: Work::Named { name, run: Box::new(run) } }
     }
 
-    pub fn name(&self) -> &DispatchName {
-        &self.name
+    /// A [`DispatchName::Event`] start whose work takes the trait and event back instead of holding copies of them.
+    pub(crate) fn event(trait_name: String, event: String, run: impl for<'k> FnOnce(&super::Turn<'k>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> Self {
+        DispatchStart { work: Work::Event { trait_name, event, run: Box::new(run) } }
+    }
+
+    pub fn name(&self) -> DispatchNameRef<'_> {
+        match &self.work {
+            Work::Event { trait_name, event, .. } => DispatchNameRef::Event { trait_name, event },
+            Work::Named { name, .. } => name.borrowed(),
+        }
     }
 
     pub fn run(self, turn: &super::Turn<'_>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        (self.run)(turn)
+        match self.work {
+            Work::Event { trait_name, event, run } => run(turn, trait_name, event),
+            Work::Named { run, .. } => run(turn),
+        }
     }
 
     /// The same work under the same name, run inside `wrap`.
     pub fn around(self, wrap: impl for<'k> FnOnce(&super::Turn<'k>, StartFn) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> Self {
-        let DispatchStart { name, run } = self;
-        DispatchStart { name, run: Box::new(move |turn| wrap(turn, run)) }
+        let work = match self.work {
+            Work::Event { trait_name, event, run } => Work::Event {
+                trait_name,
+                event,
+                run: Box::new(move |turn: &super::Turn<'_>, trait_name, event| wrap(turn, Box::new(move |turn: &super::Turn<'_>| run(turn, trait_name, event)))),
+            },
+            Work::Named { name, run } => Work::Named { name, run: Box::new(move |turn: &super::Turn<'_>| wrap(turn, run)) },
+        };
+        DispatchStart { work }
     }
 }
 
 /// `start` as a run its host wants measured (EXEC-COST-1): every step and authored effect of the run it begins is metered.
 pub fn measured_start(start: DispatchStart) -> DispatchStart {
-    start.around(|turn, run| {
-        turn.measure();
-        run(turn)
-    })
+    let work = match start.work {
+        Work::Event { trait_name, event, run } => Work::Event {
+            trait_name,
+            event,
+            run: Box::new(move |turn: &super::Turn<'_>, trait_name, event| {
+                turn.measure();
+                run(turn, trait_name, event)
+            }),
+        },
+        Work::Named { name, run } => Work::Named {
+            name,
+            run: Box::new(move |turn: &super::Turn<'_>| {
+                turn.measure();
+                run(turn)
+            }),
+        },
+    };
+    DispatchStart { work }
 }
 
 /// The start of `event` delivered to `trait_name` (on `row`), as the viewer `viewer` when one is named: what a host posts
@@ -98,8 +164,7 @@ pub fn event_start(
     log: Option<crate::effects::response::DispatchLog>,
     viewer: Option<super::HostViewer>,
 ) -> DispatchStart {
-    let name = DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() };
-    DispatchStart::new(name, move |turn| {
+    DispatchStart::event(trait_name, event, move |turn, trait_name, event| {
         let _as_viewer = viewer.as_ref().map(|viewer| turn.enter_host_viewer(viewer));
         turn.start_dispatch(&trait_name, row.as_deref(), &event, payload, delivery.as_ref(), log.as_ref())
     })
@@ -122,11 +187,13 @@ pub fn isolated_step_start(
     tick: Option<String>,
     frame: Option<super::guest_hosting::IsolatedFrame>,
 ) -> DispatchStart {
-    let name = match &tick {
-        Some(tick) => DispatchName::Tick { trait_name: trait_name.clone(), tick: tick.clone() },
-        None => DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() },
-    };
-    DispatchStart::new(name, move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, tick.as_deref(), frame))
+    match tick {
+        Some(tick) => {
+            let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick.clone() };
+            DispatchStart::new(name, move |turn| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, Some(&tick), frame))
+        }
+        None => DispatchStart::event(trait_name, event, move |turn, trait_name, event| turn.start_isolated_step(&trait_name, row.as_deref(), &event, payload, None, frame)),
+    }
 }
 
 /// A dispatch a host begins for a viewer, as a message carries it.

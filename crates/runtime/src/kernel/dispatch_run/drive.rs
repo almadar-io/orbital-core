@@ -3,6 +3,34 @@
 use super::*;
 use crate::kernel::owners::ChildWait;
 use crate::kernel::dispatch_run::{OwnAnswer, OwnAt, OwnLeg, OwnNext, OwnStart};
+use crate::kernel::viewer_dispatch::DispatchStart;
+
+/// What a posted entry's work enters before it runs: the program it was posted to and its poster's dispatch stamp.
+struct EntryPrologue {
+    program: Arc<RuntimeKernel>,
+    asked_at: Option<f64>,
+}
+
+impl EntryPrologue {
+    fn enter<R>(self, turn: &crate::kernel::Turn<'_>, work: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> R) -> R {
+        let entered = turn.on(&self.program);
+        let _stamp = self.asked_at.map(|now| entered.hold_stamp(now));
+        work(&entered)
+    }
+}
+
+/// Where an entry's body leaves its value for the thread that waits on the entry.
+type EntryValue<R> = Arc<std::sync::Mutex<Option<R>>>;
+
+fn keep_value<R>(slot: &EntryValue<R>, value: R) -> Progress<DispatchOutcomes> {
+    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
+    Progress::Done(Vec::new())
+}
+
+fn take_value<R>(slot: &EntryValue<R>) -> Result<R, KernelError> {
+    let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
+}
 
 enum OwnDriven {
     Replay,
@@ -251,9 +279,26 @@ impl crate::kernel::Turn<'_> {
         name: crate::kernel::viewer_dispatch::DispatchName,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Result<DispatchOutcomes, KernelError> {
+        self.await_entry(target, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, start)))
+    }
+
+    /// [`Self::run_here_to`] for an event whose work takes the trait and event back ([`DispatchStart::event`]).
+    pub(in crate::kernel) fn run_event_to(
+        &self,
+        target: Option<(&str, &str)>,
+        trait_name: String,
+        event: String,
+        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        self.await_entry(target, |prologue| {
+            DispatchStart::event(trait_name, event, move |turn, trait_name, event| prologue.enter(turn, move |entered| start(entered, trait_name, event)))
+        })
+    }
+
+    fn await_entry(&self, target: Option<(&str, &str)>, make: impl FnOnce(EntryPrologue) -> DispatchStart) -> Result<DispatchOutcomes, KernelError> {
         // The posted entry serves the tab its posting turn's host scope serves.
         let client = self.thread_context().host().and_then(|host| host.client()).map(|client| client.to_string());
-        match self.post_entry_to(client, target, name, start) {
+        match self.post_entry_to(client, target, make) {
             Entry::Sent { reply, program, .. } => crate::kernel::scheduler::host_wait::await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error),
             Entry::Refused(error) => Err(error),
         }
@@ -266,7 +311,7 @@ impl crate::kernel::Turn<'_> {
         name: crate::kernel::viewer_dispatch::DispatchName,
         start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
     ) -> Entry {
-        self.post_entry_to(None, None, name, start)
+        self.post_entry_to(None, None, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, start)))
     }
 
     /// Post asker-turn work as a new entry of this kernel, a message of `session`'s process when one is named
@@ -282,7 +327,8 @@ impl crate::kernel::Turn<'_> {
         // The send reads its mailbox from the posting turn's session, not from the dispatch.
         let _session = session.as_deref().map(|name| self.enter_session(name));
         // A refused entry drops `done`, which answers.
-        if let Entry::Sent { reply, .. } = self.post_entry_to(session, None, name, entry) {
+        let posted = self.post_entry_to(session, None, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, move |entered| entry(entered))));
+        if let Entry::Sent { reply, .. } = posted {
             reply.when_ready(|_| ());
         }
     }
@@ -362,8 +408,7 @@ impl crate::kernel::Turn<'_> {
         &self,
         client: Option<String>,
         target: Option<(&str, &str)>,
-        name: crate::kernel::viewer_dispatch::DispatchName,
-        start: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+        make: impl FnOnce(EntryPrologue) -> DispatchStart,
     ) -> Entry {
         let (program, here) = match self.entry_program() {
             Some(program) => (program, true),
@@ -372,15 +417,7 @@ impl crate::kernel::Turn<'_> {
                 None => return Entry::Refused(crate::kernel::Turn::refused_post()),
             },
         };
-        let sent = {
-            let program = Arc::clone(&program);
-            let asked_at = *self.scratch().dispatch_now.read();
-            crate::kernel::viewer_dispatch::DispatchStart::new(name, move |entered| {
-                let entered = entered.on(&program);
-                let _stamp = asked_at.map(|now| entered.hold_stamp(now));
-                start(&entered)
-            })
-        };
+        let sent = make(EntryPrologue { program: Arc::clone(&program), asked_at: *self.scratch().dispatch_now.read() });
         let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(client, None, sent);
         let dispatch = match target {
             Some((trait_name, row)) => dispatch.addressed_to(trait_name, row),
@@ -399,30 +436,29 @@ impl crate::kernel::Turn<'_> {
         name: crate::kernel::viewer_dispatch::DispatchName,
         body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
     ) -> Result<R, KernelError> {
-        let (entry, taken) = Self::valued_entry(body);
-        self.run_here(name, entry)?;
-        taken()
+        let slot: EntryValue<R> = Arc::default();
+        let put = Arc::clone(&slot);
+        self.run_here(name, move |turn| {
+            let value = body(turn)?;
+            Ok(keep_value(&put, value))
+        })?;
+        take_value(&slot)
     }
 
-    /// `body` as an entry's start, and the taker of the value it made once that entry has run.
-    fn valued_entry<R: Send + 'static>(
-        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<R, KernelError> + Send + 'static,
-    ) -> (
-        impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
-        impl FnOnce() -> Result<R, KernelError> + Send + 'static,
-    ) {
-        let slot: Arc<std::sync::Mutex<Option<R>>> = Arc::default();
+    /// [`Self::run_entry`] for an event's body that takes the trait and event back.
+    pub(in crate::kernel) fn run_entry_event<R: Send + 'static>(
+        &self,
+        trait_name: String,
+        event: String,
+        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, String, String) -> Result<R, KernelError> + Send + 'static,
+    ) -> Result<R, KernelError> {
+        let slot: EntryValue<R> = Arc::default();
         let put = Arc::clone(&slot);
-        let entry = move |kernel: &crate::kernel::Turn<'_>| -> Result<Progress<DispatchOutcomes>, DispatchError> {
-            let value = body(kernel)?;
-            *put.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
-            Ok(Progress::Done(Vec::new()))
-        };
-        let taken = move || {
-            let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
-        };
-        (entry, taken)
+        self.run_event_to(None, trait_name, event, move |turn, trait_name, event| {
+            let value = body(turn, trait_name, event)?;
+            Ok(keep_value(&put, value))
+        })?;
+        take_value(&slot)
     }
 
     /// Run units until the dispatch is done or one needs an answer the journal lacks.

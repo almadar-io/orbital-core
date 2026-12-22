@@ -532,7 +532,7 @@ impl RuntimeKernel {
                         post_step(
                             turn,
                             Some((begun.trait_name.as_str(), begun.eid.as_str())),
-                            DispatchStart::new(DispatchName::Event { trait_name: name.clone(), event: event.clone() }, move |turn| turn.start_dispatch(&name, Some(&eid), &event, payload, None, None)),
+                            DispatchStart::event(name, event, move |turn, name, event| turn.start_dispatch(&name, Some(&eid), &event, payload, None, None)),
                         )
                     }
                     ClientCascade::Through(kernel_trait) => {
@@ -540,9 +540,9 @@ impl RuntimeKernel {
                         post_step(
                             turn,
                             None,
-                            DispatchStart::new(DispatchName::Event { trait_name: kernel_trait.clone(), event: "KERNEL_DISPATCH".into() }, move |turn| {
+                            DispatchStart::event(kernel_trait, "KERNEL_DISPATCH".into(), move |turn, kernel_trait, event| {
                                 let _collecting = collecting.map(|steps| turn.enter_collecting(steps));
-                                turn.start_dispatch(&kernel_trait, None, "KERNEL_DISPATCH", request, None, None)
+                                turn.start_dispatch(&kernel_trait, None, &event, request, None, None)
                             }),
                         )
                     }
@@ -656,16 +656,22 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
         client_id: Option<&str>,
     ) -> Result<ClientDispatch, KernelError> {
-        let begin = (orbital.to_string(), trait_name.to_string(), entity_id.map(str::to_string), event.to_string(), client_id.map(str::to_string));
-        let name = DispatchName::Event { trait_name: begin.1.clone(), event: begin.3.clone() };
-        let begun = self.run_entry(name, move |kernel| kernel.begin_client_dispatch(&begin.0, &begin.1, begin.2.as_deref(), &begin.3, payload, begin.4.as_deref()))?;
+        let (orbital, trait_name, event) = (orbital.to_string(), trait_name.to_string(), event.to_string());
+        let (entity_id, client_id) = (entity_id.map(str::to_string), client_id.map(str::to_string));
+        let begun = self.run_entry_event(trait_name, event, move |kernel, trait_name, event| {
+            kernel.begin_client_dispatch(&orbital, &trait_name, entity_id.as_deref(), &event, payload, client_id.as_deref())
+        })?;
         let outcomes = match self.client_cascade(&begun) {
             ClientCascade::HostRuns => Vec::new(),
             ClientCascade::Through(kernel_trait) => self.run_client_dispatch_through(&begun, &kernel_trait)?,
             ClientCascade::Native => self.run_client_dispatch(&begun)?,
         };
-        let name = DispatchName::Event { trait_name: begun.trait_name.clone(), event: begun.event.clone() };
-        self.run_entry(name, move |kernel| Ok(kernel.finish_begun_client_dispatch(begun, &outcomes)))
+        let mut begun = begun;
+        let (trait_name, event) = (std::mem::take(&mut begun.trait_name), std::mem::take(&mut begun.event));
+        self.run_entry_event(trait_name, event, move |kernel, trait_name, event| {
+            (begun.trait_name, begun.event) = (trait_name, event);
+            Ok(kernel.finish_begun_client_dispatch(begun, &outcomes))
+        })
     }
 
     /// A begun client dispatch run by the program's `.lolo` kernel (`dispatchKernel`): KERNEL_DISPATCH to `kernel_trait`

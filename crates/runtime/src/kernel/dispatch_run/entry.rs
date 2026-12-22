@@ -443,8 +443,7 @@ impl crate::kernel::Turn<'_> {
         let target = entity_id.map(|row| (trait_name, row));
         let (trait_name, entity_id, event_name) = (trait_name.to_string(), entity_id.map(str::to_string), event_name.to_string());
         let (delivery, log) = (delivery.cloned(), log.cloned());
-        let name = DispatchName::Event { trait_name: trait_name.clone(), event: event_name.clone() };
-        self.run_here_to(target, name, move |kernel| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
+        self.run_event_to(target, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
     }
 
     /// A dispatch the program answers for and no viewer asked: an inbound hook's delivery. Its steps are program-session
@@ -465,8 +464,7 @@ impl crate::kernel::Turn<'_> {
         payload: Value,
     ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
         let (trait_name, event_name) = (trait_name.to_string(), event_name.to_string());
-        let name = DispatchName::Event { trait_name: trait_name.clone(), event: event_name.clone() };
-        self.run_here(name, move |kernel| kernel.start_dispatch_program(&trait_name, &event_name, payload))
+        self.run_event_to(None, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch_program(&trait_name, &event_name, payload))
     }
 
     /// [`Self::dispatch_program`] as a resumable dispatch.

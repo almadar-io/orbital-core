@@ -12,6 +12,8 @@ use super::process::ProcessId;
 mod proc_submit;
 mod sched_submit;
 mod clock_submit;
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod cycle_tests;
 pub(super) use proc_submit::{ProcCommand, ProcFailure};
 pub(super) use sched_submit::SchedCommand;
 pub(super) use clock_submit::ClockCommand;
@@ -984,11 +986,11 @@ impl OwnerMessage {
 
     /// The schedule point that records this message's start on the process `id` (P-058 recorded schedule).
     fn point_in(&self, id: &ProcessId) -> String {
-        self.recorded(id).point()
+        self.recorded(id, true).point()
     }
 
     /// This message as the process `id` records it (G-CROSS-993): the one source of its schedule point.
-    fn recorded(&self, id: &ProcessId) -> super::process::RecordedEntry {
+    fn recorded(&self, id: &ProcessId, recording: bool) -> super::process::RecordedEntry {
         let named = |message: super::process::RecordedMessage, trait_name: &str, event: Option<&str>, tick: Option<&str>| super::process::RecordedEntry {
             trait_name: Some(trait_name.to_string()),
             event: event.map(str::to_string),
@@ -1005,14 +1007,18 @@ impl OwnerMessage {
             OwnerMessage::Continue(turn, _) => keyed(super::process::RecordedMessage::Continue, &turn.what),
             OwnerMessage::EndSession { session, .. } => keyed(super::process::RecordedMessage::EndSession, session),
             OwnerMessage::Dispatch(message) => {
-                use super::viewer_dispatch::DispatchName as Name;
+                use super::viewer_dispatch::DispatchNameRef as Name;
                 let base = super::process::RecordedEntry::of(id.spelled(), super::process::RecordedMessage::Dispatch);
+                // A dispatch's point names no trait or event: with nothing recording, its names are not copied out.
+                if !recording {
+                    return base;
+                }
                 match message.dispatch.start.name() {
                     Name::Event { trait_name, event } => named(super::process::RecordedMessage::Dispatch, trait_name, Some(event), None),
                     Name::Tick { trait_name, tick } => named(super::process::RecordedMessage::Dispatch, trait_name, Some(&orbital_core_base::bus_event::tick_event_key(tick)), None),
-                    Name::Each { event } => super::process::RecordedEntry { event: Some(event.clone()), ..base },
-                    Name::Announce { route } => super::process::RecordedEntry { event: Some("$MOUNT".to_string()), route: Some(route.clone()), ..base },
-                    Name::Mount { route } => super::process::RecordedEntry { route: Some(route.clone()), key: Some("mount".to_string()), ..base },
+                    Name::Each { event } => super::process::RecordedEntry { event: Some(event.to_string()), ..base },
+                    Name::Announce { route } => super::process::RecordedEntry { event: Some("$MOUNT".to_string()), route: Some(route.to_string()), ..base },
+                    Name::Mount { route } => super::process::RecordedEntry { route: Some(route.to_string()), key: Some("mount".to_string()), ..base },
                     Name::Seeds => super::process::RecordedEntry { key: Some("seeds".to_string()), ..base },
                     Name::Kernel(entry) => super::process::RecordedEntry { key: Some(entry.as_str().to_string()), ..base },
                 }
@@ -2976,7 +2982,9 @@ impl OwnerPool {
     fn run_taken(self: &Arc<Self>, id: &ProcessId, to: Option<usize>, runner: Option<Arc<dyn OwnerRunner>>, next: OwnerMessage) {
         let (Some(kernel), Some(runner)) = (self.kernel(), runner) else { return };
         super::scheduler::note_message();
-        let entry = next.recorded(id);
+        // Taken once: a schedule followed while this message runs records neither its start nor its end.
+        let tap = kernel.schedule_tap_at(to);
+        let entry = next.recorded(id, tap.is_some() || self.record.is_on());
         let records = next.records();
         let budgeted = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. });
         let due = self.due_ticks.of(&next);
@@ -3011,7 +3019,9 @@ impl OwnerPool {
                 return None;
             }
             #[cfg(feature = "std")]
-            kernel.schedule_message_as(to, &entry);
+            if tap.is_some() {
+                kernel.schedule_message_as(to, &entry);
+            }
             self.record.note(to, &entry);
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
             // parks on a call it must wait for (P-058 L1-L5, P5-3, P5-4).
@@ -3040,7 +3050,7 @@ impl OwnerPool {
         drop(message_turn);
         self.spare_mailbox_turn(mailbox);
         #[cfg(feature = "std")]
-        if let (Ok(Some(units)), Some(tap)) = (&ran, kernel.schedule_tap_at(to).filter(|_| records)) {
+        if let (Ok(Some(units)), Some(tap)) = (&ran, tap.filter(|_| records)) {
             tap.record(super::process::RecordedEntry { units: Some(*units), parked: Some(parked), ..entry }, self.guest_name.read().is_none());
         }
         #[cfg(not(feature = "std"))]

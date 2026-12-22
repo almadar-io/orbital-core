@@ -173,6 +173,10 @@ impl PoolRecord {
         self.0.get_or_init(Default::default);
     }
 
+    pub(crate) fn is_on(&self) -> bool {
+        self.0.get().is_some()
+    }
+
     /// The message `entry` starts at the place `place`; dropped while the record is off.
     pub(crate) fn note(&self, place: Option<usize>, entry: &RecordedEntry) {
         let Some(ran) = self.0.get() else { return };
