@@ -3697,6 +3697,67 @@ fn a_ported_gated_page_waits_for_the_hosts_credential_then_opens() {
     assert!(verdicts(&taken(&port)).is_empty(), "control: an unchanged credential opens nothing");
 }
 
+/// The wait the port last named in its outs, if it named one.
+fn wake_named(outs: &[ClientOut]) -> Option<Option<u64>> {
+    outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })
+}
+
+/// G-CROSS-1302: a page asked for while the host still reads its kept store waits for the answer, then opens; the
+/// credential told meanwhile is heard. Control: a host that never says it is reading opens the page at once.
+#[test]
+fn g_cross_1302_a_page_waits_for_the_kept_store_its_host_is_reading() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(0);
+    assert!(pages_opened(&taken(&port)).is_empty(), "no page opens before the kept store is read");
+    port.post(ClientIn::Kept { identity: None, locale: None, trails: None, unread: None });
+    port.run(10);
+    let outs = taken(&port);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    let control = routed_port();
+    control.post(navigate("/notes"));
+    control.run(0);
+    assert_eq!(seeds_mounted(&taken(&control)), ["ListTrait"], "control: nothing is being read");
+}
+
+/// G-CROSS-1302: a kept store that never answers does not keep the page blank: the port names the wake itself and opens
+/// the page when it comes. Control: just before it the page still waits.
+#[test]
+fn g_cross_1302_a_kept_store_that_never_answers_does_not_keep_the_page_closed() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(100);
+    assert_eq!(wake_named(&taken(&port)), Some(Some(super::port::KEPT_WAIT_MS)), "the kernel asks to be woken for its own deadline");
+    port.run(100 + super::port::KEPT_WAIT_MS - 1);
+    assert!(pages_opened(&taken(&port)).is_empty(), "control: the wait is not over");
+    port.run(100 + super::port::KEPT_WAIT_MS);
+    let outs = taken(&port);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("did not answer"))), "the wait is reported: {outs:?}");
+    port.post(ClientIn::Kept { identity: None, locale: None, trails: None, unread: None });
+    port.run(9_000);
+    let late = taken(&port);
+    assert!(seeds_mounted(&late).is_empty(), "edge: an answer that comes late opens nothing twice: {late:?}");
+    assert!(late.iter().any(|out| matches!(out, ClientOut::Done { .. })), "edge: it is still taken: {late:?}");
+}
+
+/// Edge: an unreadable kept store ends the wait like a read one, and still reports its reason.
+#[test]
+fn edge_g_cross_1302_an_unreadable_kept_store_ends_the_wait() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Kept { identity: None, locale: None, trails: None, unread: Some("idb: quota".into()) });
+    port.run(5);
+    let outs = taken(&port);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("idb: quota"))), "{outs:?}");
+}
+
 /// Edge: a host that holds no credential has the gated page denied and its declared sign-in page opened instead.
 #[test]
 fn edge_a_ported_gated_page_with_no_credential_opens_the_sign_in_page() {

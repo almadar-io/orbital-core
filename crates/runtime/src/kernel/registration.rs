@@ -456,6 +456,8 @@ impl RuntimeKernel {
             next.trait_homes = Arc::new(homes);
             next.endpoint_traits = Arc::new(endpoint_traits);
         }
+        let listed = next.route_listed_traits();
+        Arc::make_mut(&mut next.endpoint_traits).retain(|name| !listed.contains(name));
         next.boot_traits = Arc::new(next.program_owned_traits());
         next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
         next.endpoint_mounted_traits = Arc::new(next.endpoint_mounted_set());

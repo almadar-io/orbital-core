@@ -368,12 +368,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
 
-- **G-ORBITAL-CORE-465** [mechanical] — A browser tab stops following its app: the server sends it the state of a server-only trait, and the browser kernel refuses that whole update and every later one that carries it. Seen on the local erlang box, 2026-12-22 (review e2e, test launchpad): after a push both reviewers' tabs stayed on "Pushing now"; the first tab logged 43 `feed-frame-failed` / `kernel-frame-failed`, all "it moves the state of trait `QaDeployHostSh`, which this program does not declare". That tab caught up about a minute later on another answer. Read in the code, not proven by a test: the sender's filter `browser_frames` (kernel/browser_reads.rs) passes every `FrameOp::State`, and `page_lacks` (kernel/live.rs) drops only browser-run traits, so a boot trait's state goes out; the receiver's `check_server_delta` (kernel/view_record.rs) skips a `Put` or `Set` of a lazy orbital's trait that has not loaded but not a `State` of one. EXEC-DIST-8 (the browser gets what it reads) decides: the sender should not send it. The same refusal failed both scenarios the first reviewer failed (the other reviewer was never shown; LANGUAGE_PICKED was refused, so no Arabic). On 2026-12-22 another session had an uncommitted fix of the lazy half open in kernel/view_record.rs and kernel/lazy.rs (`host_mode_of`, `waiting_states`): build on it, do not write a second one. Next: confirm it with this case, then rule whether the sender should send that state at all. Owner: orbital-core. Prevention rung: (3).
-  Severity: high.
-  Root cause: one-off.
-  Evidence: observed.
-  Validate-preventable: no.
-- **G-ORBITAL-CORE-466** [mechanical] — Store work a database refuses at boot is retried with no pause. Seen on the local erlang box, 2026-12-22: a release deployed with the wrong database user logged "permission denied for schema public" about 18 times a second, and went on after a corrected release had replaced it, until the box was restarted. Which loop retries is not known (`ensure_retries` in kernel/dispatch_run/drive.rs is the first place to read), nor why the replaced release kept running. Owner: orbital-core, or the server host if the replaced release was never closed. Prevention rung: (3).
+- **G-ORBITAL-CORE-474** [mechanical] — Store work a database refuses at boot is retried with no pause. Seen on the local erlang box, 2026-12-22: a release deployed with the wrong database user logged "permission denied for schema public" about 18 times a second, and went on after a corrected release had replaced it, until the box was restarted. Which loop retries is not known (`ensure_retries` in kernel/dispatch_run/drive.rs is the first place to read), nor why the replaced release kept running. Owner: orbital-core, or the server host if the replaced release was never closed. Prevention rung: (3).
   Severity: medium.
   Root cause: one-off.
   Evidence: observed.
@@ -385,7 +380,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-476`
+Next code: `G-ORBITAL-CORE-477`
+
+- **G-ORBITAL-CORE-476** [owner-decision] — `access-check` answers "not allowed" for a membership policy whenever the rows live behind a host or a driver. `run_access_check` (`runtime/src/kernel/host_effects.rs`) is documented to ask no host, so it reads `@held.<Entity>.<field>` through the kernel's base source, off the step's path; over a store that must wait, that read never answers and the policy compiles to a refusal, while a fetch or persist of the same row waits for the memberships and is allowed (`g_cross_1300_*`, `tests/exec_fetch/membership_fetch.rs`). It fails closed, so nothing is exposed, but a screen that asks `access-check` before offering an action would hide one the viewer may take. Read from the code on 2026-12-22, not seen in an app. Reproduce: a kernel test asking `access-check` for a read under an `@held` policy over a waiting store. Decision needed: `access-check` waits for the memberships like every other read, or refuses such a policy with a named error. Prevention rung: none in the language; that kernel test.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.

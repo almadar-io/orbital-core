@@ -129,6 +129,10 @@ pub enum ClientIn {
         #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
         mount_key: Option<String>,
     },
+    /// The host is reading its kept store and posts [`ClientIn::Kept`] with the answer: no page opens before it, so none
+    /// mounts without the kept identity or in another locale, and none waits past [`KEPT_WAIT_MS`] for a store that
+    /// never answers.
+    KeptPending,
     /// What the host kept from an earlier start ([`ClientOut::KeepIdentity`], [`ClientOut::KeepLocale`]): taken only
     /// while no server frame set the identity or the locale, and a locale only when the program declares it.
     Kept {
@@ -334,6 +338,48 @@ pub enum ClientOut {
     },
 }
 
+impl ClientIn {
+    /// Whether this input reads or changes what the kept store seeds (the page, the identity, the locale, the trail).
+    fn waits_for_kept(&self) -> bool {
+        match self {
+            ClientIn::Dispatch { .. }
+            | ClientIn::DispatchHeld { .. }
+            | ClientIn::Mount { .. }
+            | ClientIn::Enter { .. }
+            | ClientIn::Leave { .. }
+            | ClientIn::ViewerLocale { .. }
+            | ClientIn::Navigate { .. }
+            | ClientIn::Start
+            | ClientIn::OpenOrbital { .. }
+            | ClientIn::ViewerChanged
+            | ClientIn::Credential { .. }
+            | ClientIn::Back
+            | ClientIn::NavigateBack
+            | ClientIn::NavLabel { .. }
+            | ClientIn::NavItems { .. }
+            | ClientIn::Location { .. }
+            | ClientIn::HostAsked { .. }
+            | ClientIn::Emit { .. } => true,
+            ClientIn::Registered { .. }
+            | ClientIn::Answer { .. }
+            | ClientIn::Wake
+            | ClientIn::FeedStart
+            | ClientIn::FeedStop
+            | ClientIn::FeedOpened
+            | ClientIn::FeedClosed { .. }
+            | ClientIn::FeedFrame { .. }
+            | ClientIn::Presence { .. }
+            | ClientIn::KeptPending
+            | ClientIn::Kept { .. }
+            | ClientIn::Pause
+            | ClientIn::Resume
+            | ClientIn::OnScreen { .. }
+            | ClientIn::LazyRead { .. }
+            | ClientIn::Prefetch { .. } => false,
+        }
+    }
+}
+
 impl ClientOut {
     fn done(input: u64, responses: Vec<EventResponse>, rejections: Vec<TransitionRejection>) -> Self {
         ClientOut::Done { input, responses, rejections, item: None }
@@ -517,6 +563,8 @@ pub struct MountedSeed {
 const FEED_REOPEN_MS: u64 = 1_000;
 /// The longest wait between opens the host could not make; the wait doubles from [`FEED_REOPEN_MS`].
 const FEED_REOPEN_MAX_MS: u64 = 30_000;
+/// How long a page waits for the kept store its host is reading; it opens with nothing kept after that.
+pub(super) const KEPT_WAIT_MS: u64 = 2_000;
 /// How long a page stays away before its stream is closed: an open stream keeps the host awake.
 const FEED_AWAY_CLOSE_MS: u64 = 60_000;
 
@@ -601,6 +649,8 @@ struct PortState {
     wake: Option<Option<u64>>,
     feed: FeedState,
     kept: Kept,
+    /// The [`ClientIn::KeptPending`] not yet answered, and the instant its wait ends.
+    kept_wait: Option<(u64, u64)>,
     /// What each live frame input folds, until it is settled.
     folding: HashMap<u64, FeedFolded>,
     /// The page's locale when each input's job was queued: its legs carry it.
@@ -667,6 +717,7 @@ impl ClientPort {
             if self.draining.swap(true, Ordering::AcqRel) {
                 return;
             }
+            self.kept_due(now_ms);
             self.ask_register();
             loop {
                 if let Some((input, item)) = self.release_held() {
@@ -741,7 +792,8 @@ impl ClientPort {
 
     /// The place of the input that runs next, by selective receive: a job waits for the register answer, and one that
     /// holds a flight also for every older flight to be done; a job that waits for no flight runs first, then the
-    /// front flight's job, then the other inputs in arrival order.
+    /// front flight's job, then the other inputs in arrival order. While the host reads its kept store, what needs it
+    /// waits ([`ClientIn::waits_for_kept`]).
     fn runnable(&self, state: &PortState) -> Option<usize> {
         state
             .inputs
@@ -752,6 +804,7 @@ impl ClientPort {
                     Posted::Job { flight: None, .. } if state.registered => 0,
                     Posted::Job { flight: Some(number), .. } if state.registered && self.kernel.flights.is_front(*number) => 1,
                     Posted::Job { .. } => return None,
+                    Posted::In(message) if state.kept_wait.is_some() && message.waits_for_kept() => return None,
                     _ => 2,
                 };
                 Some((rank, at))
@@ -1325,7 +1378,12 @@ impl ClientPort {
                 self.release(left);
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
+            ClientIn::KeptPending => self.state.lock().kept_wait = Some((input, now_ms.saturating_add(KEPT_WAIT_MS))),
             ClientIn::Kept { identity, locale, trails, unread } => {
+                let waited = self.state.lock().kept_wait.take();
+                if let Some((pending, _)) = waited {
+                    self.out(ClientOut::done(pending, Vec::new(), Vec::new()));
+                }
                 if let Some(trails) = trails {
                     let mut state = self.state.lock();
                     if state.pages.current.is_none() {
@@ -1674,6 +1732,17 @@ impl ClientPort {
         state.outbox.push_back(ClientOut::OpenFeed { since });
     }
 
+    /// The kept store did not answer in time: what waited for it runs with nothing kept, and the wait answers failed.
+    fn kept_due(&self, now_ms: u64) {
+        let due = {
+            let mut state = self.state.lock();
+            state.kept_wait.take_if(|(_, until)| now_ms >= *until)
+        };
+        if let Some((input, _)) = due {
+            self.out(ClientOut::failed(input, None, format!("kept store did not answer in {KEPT_WAIT_MS} ms; started with nothing kept from it")));
+        }
+    }
+
     /// The stream's deadlines that came by `now_ms`: close it for a page away too long, ask for it again after a drop.
     fn feed_due(&self, now_ms: u64) {
         let mut state = self.state.lock();
@@ -1698,7 +1767,8 @@ impl ClientPort {
         let ticks = self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait));
         let mut state = self.state.lock();
         let away = state.feed.away_since.map(|since| since.saturating_add(FEED_AWAY_CLOSE_MS));
-        let at = [ticks, state.feed.reopen_at, away].into_iter().flatten().min();
+        let kept = state.kept_wait.map(|(_, until)| until);
+        let at = [ticks, state.feed.reopen_at, away, kept].into_iter().flatten().min();
         let in_ms = at.map(|at| at.saturating_sub(now_ms));
         if state.wake != Some(at) {
             state.wake = Some(at);

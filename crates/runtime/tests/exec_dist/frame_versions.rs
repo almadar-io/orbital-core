@@ -543,6 +543,77 @@ fn a_host_endpoint_orbitals_write_never_enters_the_clients_view_record() {
     assert_eq!(held(&frames)["Writer"]["v"], json!("two"), "control: the client's own frame is in the snapshot");
 }
 
+// The same rule for a keyed row: its frame and its state are filed under the trait and the row, and the trait decides.
+// Review launchpad detail: std-cli states `stepOwner: "viewer"`, so a deploy's keyed command row stepped in the viewer's
+// session and its state went to a browser whose program has no such trait (G-ORBITAL-CORE-473).
+fn keyed_host_schema(host_pages: serde_json::Value, home_lists: &[&str]) -> OrbitalSchema {
+    let home: Vec<_> = std::iter::once("Writer").chain(home_lists.iter().copied()).map(|name| json!({ "ref": name })).collect();
+    from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [
+            { "name": "Main",
+              "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "v", "type": "string" }] },
+              "traits": [{ "name": "Writer", "linkedEntity": "Doc",
+                  "emits": [{ "event": "ASKED", "scope": "external", "payloadSchema": [{ "name": "stage", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "SET_V",
+                          "effects": [["set", "@entity.v", "@payload.v"], ["emit", "ASKED", { "stage": "@payload.v" }]] }] } }],
+              "pages": [{ "name": "Home", "path": "/", "traits": home }] },
+            { "name": "Host",
+              "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string" }] },
+              "traits": [{ "name": "Runner", "linkedEntity": "Run",
+                  "config": { "stepOwner": { "type": "string", "default": "viewer" } },
+                  "listens": [{ "event": "ASKED", "triggers": "RUN", "source": { "kind": "orbital", "orbital": "Main", "trait": "Writer" }, "key": "@payload.stage" }],
+                  "stateMachine": { "states": [{ "name": "ready", "isInitial": true }, { "name": "running" }],
+                      "transitions": [{ "from": "ready", "to": "running", "event": "RUN", "effects": [["set", "@entity.note", "started"]] }] } }],
+              "pages": host_pages }
+        ]
+    }))
+    .unwrap()
+}
+
+fn runner_ops(schema: OrbitalSchema) -> Vec<String> {
+    let server = EmbeddedServer::new(schema).unwrap();
+    let mount = EventRequest { client_id: Some("tab".to_string()), mount: Some(Vec::new()), frames_protocol: 2, ..Default::default() };
+    done(server.start("Main", mount).unwrap());
+    let response = send(&server, EventRequest { frames_protocol: 2, ..request("SET_V", "tab", "v", "s1") });
+    let ops = &delta(&response).ops;
+    let of_runner = |frame: &str| frame.split('\u{1e}').next() == Some("Runner");
+    let mut found = Vec::new();
+    for op in ops {
+        match op {
+            FrameOp::State { frame, state } if of_runner(frame) => found.push(format!("state {state}")),
+            FrameOp::Put { frame, .. } | FrameOp::Del { frame } if of_runner(frame) => found.push("frame".to_string()),
+            FrameOp::Set { frames } if frames.iter().any(|(frame, _)| of_runner(frame)) => found.push("frame".to_string()),
+            _ => {}
+        }
+    }
+    assert!(ops.iter().any(|op| matches!(op, FrameOp::State { frame, .. } if frame == "Writer")), "control: the page's own state is sent: {ops:?}");
+    found
+}
+
+fn boot_page() -> serde_json::Value {
+    json!([{ "name": "Start", "path": "", "protocol": "boot", "traits": [{ "ref": "Runner" }] }])
+}
+
+#[test]
+fn g_orbital_core_473_a_keyed_row_of_a_host_endpoint_orbital_never_reaches_the_client() {
+    assert_eq!(runner_ops(keyed_host_schema(boot_page(), &[])), Vec::<String>::new());
+}
+
+#[test]
+fn control_g_orbital_core_473_a_keyed_row_of_a_page_orbital_reaches_the_client() {
+    let page = json!([{ "name": "Runs", "path": "/runs", "traits": [{ "ref": "Runner" }] }]);
+    assert_eq!(runner_ops(keyed_host_schema(page, &[])), ["frame", "state running"]);
+}
+
+/// A route page that lists a host orbital's trait has the client run it, so the client's program keeps it
+/// (`runs_on::client_program`) and its rows are the client's to know.
+#[test]
+fn control_g_orbital_core_473_a_keyed_row_of_a_host_trait_a_page_lists_reaches_the_client() {
+    assert_eq!(runner_ops(keyed_host_schema(boot_page(), &["Runner"])), ["frame", "state running"]);
+}
+
 fn set_fields(fields: serde_json::Value) -> FrameOp {
     FrameOp::Set {
         frames: vec![("Writer".into(), from_json_value(&fields).unwrap())],
