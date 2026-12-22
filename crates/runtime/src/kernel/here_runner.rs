@@ -32,6 +32,10 @@ struct AskedTurn {
     requests: Vec<PendingRequest>,
     /// Whether the turn holds its process until the host answers it (an unkeyed ask does, EXEC-CONC-13).
     holds: bool,
+    /// The turn parked here was posted by nobody: the host's hook for such turns hears its asks.
+    unposted: bool,
+    /// That hook has been told of this park.
+    told: bool,
     stage: AskStage,
 }
 
@@ -149,11 +153,11 @@ pub(crate) struct HereRunner {
     retired: Mutex<HashSet<u64>>,
     /// Who is told of the next park or reply of the dispatch posted under a token.
     watches: Mutex<HashMap<u64, Vec<Watch>>>,
-    /// A called unit's token to its caller's, while the caller is parked on the call.
-    reports_to: Mutex<HashMap<u64, u64>>,
+    /// A called unit's token to its caller's, while the caller is parked on the call; `None` for a caller nobody posted.
+    reports_to: Mutex<HashMap<u64, Option<u64>>>,
     /// The live items not yet taken; `None` until the host says it sends them.
     published: Mutex<Option<Vec<LiveBroadcastItem>>>,
-    /// Told the token of a turn nobody posted that parked on host asks, before it parks.
+    /// Told the token of a turn parked on host asks that no posted dispatch leads to.
     unposted: super::handle_slot::HandleSlot<dyn Fn(u64) + Send + Sync>,
 }
 
@@ -167,14 +171,7 @@ impl HereRunner {
         self.unposted.get().is_some()
     }
 
-    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    pub(crate) fn tell_unposted(&self, token: u64) {
-        if let Some(told) = self.unposted.get() {
-            told(token);
-        }
-    }
-
-    pub(crate) fn link(&self, callee: u64, caller: u64) {
+    pub(crate) fn link(&self, callee: u64, caller: Option<u64>) {
         self.reports_to.lock().insert(callee, caller);
         if let Some(asked) = self.asking_under(callee) {
             self.tell_asking(asked);
@@ -192,10 +189,12 @@ impl HereRunner {
             return Some(token);
         }
         let up = self.reports_to.lock();
-        asking.into_iter().find(|asked| std::iter::successors(up.get(asked).copied(), |at| up.get(at).copied()).any(|at| at == token))
+        asking.into_iter().find(|asked| std::iter::successors(up.get(asked).copied().flatten(), |at| up.get(at).copied().flatten()).any(|at| at == token))
     }
 
-    /// Tell the nearest watcher on `asked`'s chain of callers that it asks the host.
+    /// Tell who hears `asked`'s chain of callers that it asks the host: its nearest watcher, or the host's hook when
+    /// nobody posted the chain. A chain with neither yet is heard when its caller links it or its poster watches it.
+    /// Every writer (the park, [`Self::link`], a watch) writes first and reads the others after, so one of them sees both.
     fn tell_asking(&self, asked: u64) {
         if let Some(queue) = self.queue() {
             queue.wake();
@@ -203,8 +202,28 @@ impl HereRunner {
         let mut token = asked;
         while !self.fire(token, Notice::Asking(asked)) {
             let caller = self.reports_to.lock().get(&token).copied();
-            let Some(caller) = caller else { return };
-            token = caller;
+            match caller {
+                Some(Some(caller)) => token = caller,
+                Some(None) => return self.tell_unposted(asked, false),
+                None if token == asked => return self.tell_unposted(asked, true),
+                None => return,
+            }
+        }
+    }
+
+    /// Tell the hook of the turn parked on `asked`, once per park; `own` when no caller leads to it, so only a turn
+    /// nobody posted is told. With no hook nobody can ever answer it: the turn ends.
+    fn tell_unposted(&self, asked: u64, own: bool) {
+        let claimed = self.asked.lock().iter_mut().find(|entry| entry.token == asked && entry.askable() && !entry.told && (entry.unposted || !own)).map(|entry| entry.told = true).is_some();
+        if !claimed {
+            return;
+        }
+        match self.unposted.get() {
+            Some(told) => told(asked),
+            None => {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, token = asked, "a turn nobody posted asked a host that hears none; it ends");
+                drop(self.take_asked(asked, AskedTurn::askable));
+            }
         }
     }
 
@@ -258,6 +277,17 @@ impl HereRunner {
     /// ([`host_starts_later`]) is started here, and the asks after it are handed over without waiting for it to land;
     /// later work after a host ask starts once the host has answered that ask.
     pub(crate) fn park_asked(self: &Arc<Self>, kernel: &RuntimeKernel, message: &super::Turn<'_>, turn: YieldedTurn, frame: Option<String>, ask: HostAsk) {
+        self.park(kernel, message, turn, frame, ask, false);
+    }
+
+    /// [`Self::park_asked`] for a turn nobody posted, under a token of its own.
+    #[cfg(any(test, not(all(feature = "std", not(target_arch = "wasm32")))))]
+    pub(crate) fn park_unposted(self: &Arc<Self>, kernel: &RuntimeKernel, message: &super::Turn<'_>, turn: YieldedTurn, frame: Option<String>, holds: bool, requests: Vec<PendingRequest>) {
+        let token = self.new_token();
+        self.park(kernel, message, turn, frame, HostAsk { token, holds, requests }, true);
+    }
+
+    fn park(self: &Arc<Self>, kernel: &RuntimeKernel, message: &super::Turn<'_>, turn: YieldedTurn, frame: Option<String>, ask: HostAsk, unposted: bool) {
         let HostAsk { token, holds, requests } = ask;
         let Some(own) = kernel.self_ref.read().as_ref().and_then(std::sync::Weak::upgrade) else {
             tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "a turn asked the host on a kernel no host holds; its dispatch ends");
@@ -265,12 +295,12 @@ impl HereRunner {
         };
         let join = kernel.park_for_host(message, turn, frame, holds).join();
         let holds = join.parked.holds_process();
-        self.advance(token, holds, join, stages(requests), &own);
+        self.advance(token, unposted, holds, join, stages(requests), &own);
     }
 
     /// Start the next run's later work, then hand the host its run; with no host ask left the turn resumes once all of its
     /// later work has landed. The start order is [`ask_runs`]'s, ask index ascending, as every driver keeps it.
-    fn advance(self: &Arc<Self>, token: u64, holds: bool, mut join: LaterJoin, mut after: VecDeque<Stage>, kernel: &Arc<RuntimeKernel>) {
+    fn advance(self: &Arc<Self>, token: u64, unposted: bool, holds: bool, mut join: LaterJoin, mut after: VecDeque<Stage>, kernel: &Arc<RuntimeKernel>) {
         // The asker is gone: dropping `join` drops the turn, whose reply hears `Down::Ended`.
         if self.retired.lock().contains(&token) {
             return;
@@ -283,7 +313,7 @@ impl HereRunner {
             return self.resume_when_landed(token, holds, join);
         }
         let askable = Askable { join, after, kernel: Arc::downgrade(kernel) };
-        if self.register(AskedTurn { token, requests: host, holds, stage: AskStage::Askable(Box::new(askable)) }).is_ok() {
+        if self.register(AskedTurn { token, requests: host, holds, unposted, told: false, stage: AskStage::Askable(Box::new(askable)) }).is_ok() {
             self.tell_asking(token);
         }
     }
@@ -301,7 +331,7 @@ impl HereRunner {
     fn register_starting(self: &Arc<Self>, token: u64, holds: bool, turn: LaterParked) -> Starting {
         let id = self.new_token();
         // Refused under a retired token: the entry drops here, which ends the turn.
-        drop(self.register(AskedTurn { token, requests: Vec::new(), holds, stage: AskStage::Starting { id, _turn: turn } }));
+        drop(self.register(AskedTurn { token, requests: Vec::new(), holds, unposted: false, told: false, stage: AskStage::Starting { id, _turn: turn } }));
         Starting { runner: Arc::downgrade(self), token, id }
     }
 
@@ -343,11 +373,11 @@ impl HereRunner {
     /// front of its process's mailbox and resumes there; false when none is parked on it.
     pub(crate) fn answer_asked(self: &Arc<Self>, token: u64, replies: Vec<IoReply>) -> bool {
         let taken = self.take_asked(token, AskedTurn::askable);
-        let Some(AskedTurn { stage: AskStage::Askable(askable), holds, .. }) = taken else { return false };
+        let Some(AskedTurn { stage: AskStage::Askable(askable), holds, unposted, .. }) = taken else { return false };
         let Askable { join, after, kernel } = *askable;
         let Some(kernel) = kernel.upgrade() else { return false };
         join.answered(replies);
-        self.advance(token, holds, join, after, &kernel);
+        self.advance(token, unposted, holds, join, after, &kernel);
         true
     }
 }
@@ -661,6 +691,35 @@ pub(super) mod tests {
         kernel
     }
 
+    impl RuntimeKernel {
+        pub(crate) fn host_asking_kernel() -> Arc<RuntimeKernel> {
+            calling_kernel()
+        }
+
+        /// Park a held turn of [`Self::host_asking_kernel`] that nobody posted on `requests`, holding its process.
+        pub(crate) fn park_unposted_turn(&self, requests: Vec<PendingRequest>) {
+            let turn = held_turn(self);
+            let runner = self.host_runner().expect("a host-answered kernel has a runner");
+            runner.park_unposted(self, &self.program_turn(), turn, None, true, requests);
+        }
+
+        /// Post `View.HIT`, whose cascade calls the keyed row `Back.Line`, which asks the host; `token` when a poster
+        /// will watch it.
+        pub(crate) fn post_hit(&self, token: Option<u64>) -> crate::kernel::viewer_dispatch::ViewerReply {
+            let name = crate::kernel::viewer_dispatch::DispatchName::Event { trait_name: "View".to_string(), event: "HIT".to_string() };
+            let start = crate::kernel::viewer_dispatch::DispatchStart::new(name, move |turn| {
+                let payload = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "key": "k1" })).unwrap();
+                turn.start_dispatch("View", None, "HIT", payload, None, None)
+            });
+            let dispatch = crate::kernel::viewer_dispatch::ViewerDispatch::new(None, None, start);
+            let dispatch = match token {
+                Some(token) => dispatch.asked_by_host(token),
+                None => dispatch,
+            };
+            self.host_turn(Some("a")).post_dispatch(dispatch, crate::kernel::viewer_dispatch::PostTo::Viewer)
+        }
+    }
+
     /// A dispatch of `View` posted to `session`, its notices sent to the channel each time it is watched.
     struct Watched {
         token: u64,
@@ -856,6 +915,28 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_called_unit_no_host_can_hear_ends_instead_of_hanging() {
+        bounded(|| {
+            let kernel = calling_kernel();
+            let reply = kernel.post_hit(None);
+            kernel.settle_host_work();
+            assert!(kernel.host_runner().unwrap().asking_tokens().is_empty(), "no turn is left asking nobody");
+            let _ended = crate::kernel::scheduler::outcome(reply);
+        });
+    }
+
+    #[test]
+    fn control_a_posted_dispatches_called_unit_stays_parked_for_its_poster() {
+        bounded(|| {
+            let kernel = calling_kernel();
+            let token = kernel.host_token().expect("a host-answered kernel has a runner");
+            let _reply = kernel.post_hit(Some(token));
+            kernel.settle_host_work();
+            assert_eq!(kernel.host_runner().unwrap().asking_tokens().len(), 1);
+        });
+    }
+
+    #[test]
     fn a_nested_callees_park_reaches_the_root_token() {
         let kernel = kernel();
         let runner = Arc::new(HereRunner::on(Some(Default::default())));
@@ -864,8 +945,8 @@ pub(super) mod tests {
             let _ = told.send(notice);
         });
         runner.watches.lock().insert(7, vec![watch]);
-        runner.link(8, 7);
-        runner.link(9, 8);
+        runner.link(8, Some(7));
+        runner.link(9, Some(8));
         let turn = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "asked".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: None, parked_ns: 0, asked: None, origin: crate::kernel::process::Origin::root() };
         runner.park_asked(&kernel, &kernel.program_turn(), turn, None, HostAsk { token: 9, holds: false, requests: vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }] });
         assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Notice::Asking(9)]);

@@ -106,6 +106,37 @@ pub struct GuestSession {
     /// Who a hosted dispatch steps as and its answer is judged for: set on the per-dispatch copy of the session, never
     /// on the stored one (G-CROSS-939).
     host_viewer: Option<super::HostViewer>,
+    /// The open plain `.lolo` legs, shared by every copy of the session.
+    pub(crate) plain_legs: PlainLegs,
+}
+
+/// Who began each open plain leg, and who its steps run as: both fixed at its begin (EXEC-FIELD-3).
+#[derive(Clone, Default)]
+pub(crate) struct PlainLegs(Arc<orbital_core_base::sync::Mutex<std::collections::HashMap<String, PlainLeg>>>);
+
+#[derive(Clone)]
+struct PlainLeg {
+    asker: Option<Arc<str>>,
+    viewer: super::HostViewer,
+}
+
+impl PlainLegs {
+    pub(in crate::kernel) fn open(&self, leg: &str, asker: Option<Arc<str>>, viewer: super::HostViewer) {
+        self.0.lock().insert(leg.to_string(), PlainLeg { asker, viewer });
+    }
+
+    /// Who the plain leg `leg` runs as, `None` when no plain leg has that name; refused to anyone but who began it.
+    pub(in crate::kernel) fn admit(&self, leg: &str, asker: Option<&str>) -> Result<Option<super::HostViewer>, String> {
+        match self.0.lock().get(leg) {
+            None => Ok(None),
+            Some(open) if open.asker.as_deref() == asker => Ok(Some(open.viewer.clone())),
+            Some(_) => Err(format!("leg {leg} belongs to the asker that began it (EXEC-CONC-7)")),
+        }
+    }
+
+    pub(in crate::kernel) fn close(&self, leg: &str) {
+        self.0.lock().remove(leg);
+    }
 }
 
 /// What one open guest is built from; the rest of a session starts empty.
@@ -149,6 +180,7 @@ impl GuestSession {
             snapshots: Arc::default(),
             client,
             host_viewer: None,
+            plain_legs: PlainLegs::default(),
         }
     }
 }
@@ -296,6 +328,8 @@ struct HostScope {
 struct GuestRun {
     session: GuestSession,
     viewer: Option<Arc<str>>,
+    /// The identity the run was fixed with when it was entered; its answer is judged for it.
+    held: Option<Arc<super::identity_session::RunIdentity>>,
     targets: GuestTargets,
     /// The targets still to be dispatched to.
     pending: VecDeque<String>,
@@ -373,14 +407,15 @@ struct Stepped<'a> {
 enum RanAs<'a> {
     /// A client-role guest: a server already judged its rows for its own client.
     ServerJudged,
-    /// The guest session `session` (`None`: the program session), entered with the host's viewer when `entered`.
-    Session { entered: Option<&'a super::HostViewer>, session: Option<&'a str> },
+    /// The guest session `session` (`None`: the program session): the identity the run `held` from its start, else
+    /// entered with the host's viewer when `entered`.
+    Session { entered: Option<&'a super::HostViewer>, held: Option<&'a Arc<super::identity_session::RunIdentity>>, session: Option<&'a str> },
     /// Each outcome in its own guest session, in outcome order.
     Each(&'a [Option<Arc<str>>]),
 }
 
 impl RanAs<'_> {
-    const PROGRAM: Self = Self::Session { entered: None, session: None };
+    const PROGRAM: Self = Self::Session { entered: None, held: None, session: None };
 }
 
 /// What a guest answer says beyond its step; the default says nothing more.

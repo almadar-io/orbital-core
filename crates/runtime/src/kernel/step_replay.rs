@@ -11,7 +11,7 @@ use crate::kernel::viewer_dispatch::{DispatchName, DispatchStart};
 use crate::kernel::{RuntimeKernel, TraitSnapshot};
 use crate::process_result::{EffectRun, EffectRunStatus, ProcessEventResult};
 use crate::program_machine::{
-    played_effect, played_ensures, GuardVerdict, Play, PlayRequest, PlayedEffect, PlayedEmit,
+    played_effect, played_ensures, GuardVerdict, PlayRequest, PlayedEffect, PlayedEmit,
     PlayedEnsures, PlayedGuard, PlayedOutcome, PlayedResult, PlayedState, PlayedStep,
 };
 use crate::resumable::{
@@ -468,10 +468,6 @@ pub fn played_steps(
                     StepRefusal::new(format!("trait \"{}\" did not run", request.trait_name))
                 })?;
             let timestamp = i as u64;
-            let (event, tick) = match &request.play {
-                Play::Event { event } => (event.clone(), None),
-                Play::Tick { tick } => (orbital_core_base::bus_event::tick_event_key(tick), Some(tick.clone())),
-            };
             let guards = outcome
                 .guards
                 .iter()
@@ -499,17 +495,11 @@ pub fn played_steps(
                     })
                 })
                 .collect::<Result<Vec<_>, StepRefusal>>()?;
-            Ok(PlayedStep {
-                orbital: request.orbital.clone(),
-                trait_name: request.trait_name.clone(),
-                from: request.from.clone(),
-                event: event.clone(),
-                tick,
-                payload: request.payload.clone(),
-                seeds: request.seeds.clone(),
-                result: PlayedResult {
+            Ok(PlayedStep::new(
+                request,
+                PlayedResult {
                     trait_name: outcome.trait_name.clone(),
-                    event,
+                    event: request.play.event_key(),
                     transition_fired: outcome.executed,
                     guard,
                     fired_arm: outcome.fired_arm.map(|a| a as u32),
@@ -529,7 +519,7 @@ pub fn played_steps(
                     refused: step.map_or_else(BTreeMap::new, |s| s.refused.clone()),
                     cost: outcome.cost,
                 },
-            })
+            ))
         })
         .collect()
 }

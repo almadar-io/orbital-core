@@ -18,23 +18,6 @@ use std::thread::ThreadId;
 std::thread_local! {
     /// How many turns this thread is inside: the scheduler's bookkeeping about the thread, no state of any process.
     static IN_TURN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static ANSWERING_ASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Marks the calling thread as answering a parked turn's asks, so a settle it makes does not wait for its own answer.
-#[must_use = "the thread is answering only while the mark is held"]
-pub(crate) struct AnsweringMark(bool);
-
-impl AnsweringMark {
-    pub(crate) fn enter() -> Self {
-        AnsweringMark(ANSWERING_ASKS.with(|answering| answering.replace(true)))
-    }
-}
-
-impl Drop for AnsweringMark {
-    fn drop(&mut self) {
-        ANSWERING_ASKS.with(|answering| answering.set(self.0));
-    }
 }
 
 /// Marks the calling thread as running a turn, of whatever queue or scheduler thread, until dropped.
@@ -72,8 +55,6 @@ struct Queue {
     holding: Vec<ThreadId>,
     /// Turns parked on a later answer another thread will land.
     landing: usize,
-    /// The part of `landing` that is turns whose asks are being answered off them.
-    asks: usize,
     /// Runnables a program took off a queue (`sched/submit` `take`): on no queue until `run` runs them.
     taken: Vec<Queued<Ready>>,
     /// The pool that follows a schedule, and the schedule: while its recording has processes left, turns run one at a time,
@@ -91,14 +72,6 @@ struct Following {
     pool: u64,
     schedule: std::sync::Arc<crate::kernel::schedule::Schedule>,
     queue: std::sync::Weak<HereQueue>,
-}
-
-/// Which landings a drain with nothing runnable waits for.
-#[derive(Clone, Copy)]
-enum Awaits {
-    Nothing,
-    Asks,
-    Landings,
 }
 
 /// One program's run queue and wake.
@@ -121,27 +94,10 @@ pub(crate) struct Landing(Option<Box<dyn FnOnce() + Send>>);
 impl Landing {
     /// Await a landing on the queue `queue` reads from `holder`, which keeps it alive; `None` when it has none.
     pub(crate) fn on<H: Send + 'static>(holder: H, queue: fn(&H) -> Option<&HereQueue>) -> Option<Self> {
-        Self::counted(holder, queue, 0)
-    }
-
-    /// [`Self::on`] for the answer to a parked turn's asks, which [`HereQueue::settle_asks`] also waits for.
-    pub(crate) fn on_ask<H: Send + 'static>(holder: H, queue: fn(&H) -> Option<&HereQueue>) -> Option<Self> {
-        Self::counted(holder, queue, 1)
-    }
-
-    fn counted<H: Send + 'static>(holder: H, queue: fn(&H) -> Option<&HereQueue>, asks: usize) -> Option<Self> {
-        {
-            let mut state = queue(&holder)?.lock();
-            state.landing += 1;
-            state.asks += asks;
-        }
+        queue(&holder)?.lock().landing += 1;
         Some(Self(Some(Box::new(move || {
             if let Some(queue) = queue(&holder) {
-                {
-                    let mut state = queue.lock();
-                    state.landing -= 1;
-                    state.asks -= asks;
-                }
+                queue.lock().landing -= 1;
                 queue.turn_ended.notify_all();
             }
         }))))
@@ -251,23 +207,13 @@ impl HereQueue {
         (state, end)
     }
 
-    /// A thread that mailed work and waits on no reply runs what is runnable until nothing is, awaiting no landing; a
-    /// thread inside a turn leaves it to the drain it runs in.
+    /// A thread that mailed work and waits on no reply runs what is runnable until nothing is, awaiting no landing: what is
+    /// parked on a later answer is run by whoever lands it. A thread inside a turn leaves it to the drain it runs in.
     pub(crate) fn settle(&self) {
         if in_turn() {
             return;
         }
-        let _ = self.drain(|| false, Awaits::Nothing, false, true);
-    }
-
-    /// [`Self::settle`] that also waits for the parked turns whose asks are being answered, and runs their rests. A thread
-    /// answering such an ask waits for none.
-    pub(crate) fn settle_asks(&self) {
-        if in_turn() {
-            return;
-        }
-        let awaits = if ANSWERING_ASKS.with(std::cell::Cell::get) { Awaits::Nothing } else { Awaits::Asks };
-        let _ = self.drain(|| false, awaits, false, true);
+        let _ = self.drain(|| false, false, false, true);
     }
 
     /// A raw run of a process starts on this thread and holds it until [`Self::released`]: a caller on another thread waits
@@ -291,29 +237,25 @@ impl HereQueue {
     /// Run turns until `ready` holds, or nothing is runnable, no landing is awaited and no other thread runs a turn or holds
     /// a raw run that could make it so.
     pub(crate) fn drain_until(&self, ready: impl Fn() -> bool) -> Drained {
-        self.drain(ready, Awaits::Landings, false, true)
+        self.drain(ready, true, false, true)
     }
 
     /// [`Self::drain_until`] that never sleeps: it ends [`Drained::Idle`] where that one would, having armed no stall.
     pub(super) fn drain_runnable(&self, ready: impl Fn() -> bool) -> Drained {
-        self.drain(ready, Awaits::Landings, false, false)
+        self.drain(ready, true, false, false)
     }
 
     /// A host thread's wait: run turns until `ready` holds, sleeping while nothing is runnable until an offer or
     /// [`Self::wake`]; it never ends [`Drained::Idle`]. Whoever makes `ready` hold off a turn calls [`Self::wake`].
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn serve_host_until(&self, ready: impl Fn() -> bool) -> Drained {
-        self.drain(ready, Awaits::Landings, true, true)
+        self.drain(ready, true, true, true)
     }
 
-    fn drain(&self, ready: impl Fn() -> bool, awaits: Awaits, serves: bool, sleeps: bool) -> Drained {
+    fn drain(&self, ready: impl Fn() -> bool, awaits_landings: bool, serves: bool, sleeps: bool) -> Drained {
         let me = std::thread::current().id();
         let others = |state: &Queue| state.running.iter().chain(&state.holding).any(|thread| *thread != me);
-        let awaited = |state: &Queue| match awaits {
-            Awaits::Nothing => false,
-            Awaits::Asks => state.asks > 0,
-            Awaits::Landings => state.landing > 0,
-        };
+        let awaited = |state: &Queue| awaits_landings && state.landing > 0;
         let mut state = self.lock();
         loop {
             if ready() {
@@ -328,7 +270,7 @@ impl HereQueue {
                             continue;
                         }
                         let refused = schedule.refused(pool);
-                        if sleeps && !refused.is_empty() && matches!(awaits, Awaits::Landings) && state.landing == 0 {
+                        if sleeps && !refused.is_empty() && awaits_landings && state.landing == 0 {
                             match state.stalled.as_ref().map(|expired| expired.load(std::sync::atomic::Ordering::Acquire)) {
                                 Some(true) => {
                                     state.stalled = None;

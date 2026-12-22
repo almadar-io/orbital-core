@@ -1097,23 +1097,9 @@ impl EventResponse {
                     });
                     continue;
                 }
-                if let Effect::Emit { event, payload } = &er.effect {
-                    emitted_events.push(EmittedEvent {
-                        external: result.emit_source.declares_external(event).then_some(true),
-                        event: event.clone(),
-                        payload: if payload.is_null() {
-                            None
-                        } else {
-                            Some(payload.clone())
-                        },
-                        source: Some(BusEventSource {
-                            dispatched: result.consumed_emits.contains(&index).then_some(true),
-                            persist_success: er.persist_success.then_some(true),
-                            persist_before: er.persist_before.then_some(true),
-                            rows: er.rows(),
-                            ..result.emit_source.clone()
-                        }),
-                    });
+                if let Some(emitted) = emitted_event(result, index) {
+                    let target = emitted.event.clone();
+                    emitted_events.push(emitted);
                     effect_results.push(ServerEffectResult {
                         effect: ServerEffectKind::Emit,
                         action: None,
@@ -1124,7 +1110,7 @@ impl EventResponse {
                         denied: None,
                         error: None,
                         code: None,
-                        target: Some(event.clone()),
+                        target: Some(target),
                         routed: None,
                         persist_before: false,
                     });
@@ -1259,6 +1245,25 @@ fn dedup_rows_by_id(data: &mut HashMap<String, Vec<Value>>) {
             }
         });
     }
+}
+
+/// The event a client is sent for the `emit` at `index` of `result`, stamped with the row facts the row filter reads.
+/// The direct response and the dispatch stream both take their events from here. `None`: no emit there, or a failed one.
+pub(crate) fn emitted_event(result: &crate::process_result::ProcessEventResult, index: usize) -> Option<EmittedEvent> {
+    let er = result.effect_results.get(index).filter(|er| !er.is_failed())?;
+    let Effect::Emit { event, payload } = &er.effect else { return None };
+    Some(EmittedEvent {
+        external: result.emit_source.declares_external(event).then_some(true),
+        event: event.clone(),
+        payload: (!payload.is_null()).then(|| payload.clone()),
+        source: Some(BusEventSource {
+            dispatched: result.consumed_emits.contains(&index).then_some(true),
+            persist_success: er.persist_success.then_some(true),
+            persist_before: er.persist_before.then_some(true),
+            rows: er.rows(),
+            ..result.emit_source.clone()
+        }),
+    })
 }
 
 /// Map an internal server-side [`EffectResult`] to the wire [`ServerEffectResult`].

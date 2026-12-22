@@ -527,9 +527,7 @@ impl RuntimeKernel {
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         if let Some(here) = held.program.upgrade().and_then(|program| program.host_runner()).filter(|here| here.hears_unposted()) {
             let (holds, frame) = (held.holds_its_process() && continuation.holds_process(), held.frame());
-            let token = here.new_token();
-            here.tell_unposted(token);
-            return here.park_asked(self, message, YieldedTurn::of(message, continuation, held), frame, crate::kernel::here_runner::HostAsk { token, holds, requests });
+            return here.park_unposted(self, message, YieldedTurn::of(message, continuation, held), frame, holds, requests);
         }
         let frame = held.frame();
         let turn = YieldedTurn::of(message, continuation, held);
@@ -550,9 +548,10 @@ impl RuntimeKernel {
         }
     }
 
-    /// The parks of the units `continuation` waits on are told to the token `held`'s own asks are posted under.
+    /// The parks of the units `continuation` waits on are told to the token `held`'s own asks are posted under, or to the
+    /// host's hook when nobody posted `held`.
     fn link_callees(held: &Held, continuation: &DispatchContinuation) {
-        let Some(caller) = held.token else { return };
+        let caller = held.token;
         let Some(here) = held.program.upgrade().and_then(|program| program.host_runner()) else { return };
         let children = RuntimeKernel::child_waits(continuation);
         let of_children = children.iter().filter_map(|wait| match wait {
@@ -620,7 +619,11 @@ impl RuntimeKernel {
                 drop((thread, _ticket));
             }
             Some(reply) => held.report(Some(self), reply, result),
-            None => {}
+            None => {
+                if let Err(error) = result {
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = ?message.running_process(), ?error, "a turn nobody waits on failed");
+                }
+            }
         }
     }
 }

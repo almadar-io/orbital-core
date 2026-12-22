@@ -203,6 +203,12 @@ impl EffectExecutor {
         if let Some(policies) = policies {
             admit_write(policies, entity_type, operation, actor).map_err(|denied| Self::refusal(Denied::Access(denied)))?;
         }
+        if let Some(fault) = Self::refused_id(id, data) {
+            return Err((
+                format!("persist {entity_type}: {fault} (no-row-key)"),
+                RefusedAs::Code(ServerEffectCode::NoRowKey),
+            ));
+        }
         let mut key = None;
         let mut basis = None;
         if policies.is_some_and(|p| !p.derived_fields.is_empty()) {
@@ -470,11 +476,24 @@ impl EffectExecutor {
         Value::object(out)
     }
 
-    /// The text of a row id held as a value: a string, or a number stringified. `None` = not an id.
+    /// Whether a value is a row id (EXEC-STEP-8): non-empty text, never converted.
+    fn row_id(value: &Value) -> Option<&str> {
+        value.as_str().filter(|id| !id.is_empty())
+    }
+
     pub(super) fn id_text(id: &Value) -> Option<String> {
-        id.as_str().map(str::to_string).or_else(|| {
-            id.as_number().map(|n| if n.fract() == 0.0 { (n as i64).to_string() } else { n.to_string() })
-        })
+        Self::row_id(id).map(str::to_string)
+    }
+
+    /// A write given an id that is not a row id, as its `id` argument or its data's `id`. A null data `id` is none.
+    fn refused_id(id: Option<&str>, data: &Value) -> Option<String> {
+        if id == Some("") {
+            return Some("the `id` argument is empty, and a row id is non-empty text".to_string());
+        }
+        let carried = data.as_object().and_then(|o| o.get("id")).filter(|id| !id.is_null())?;
+        Self::row_id(carried)
+            .is_none()
+            .then(|| format!("the data's `id` is {carried:?}, and a row id is non-empty text"))
     }
 
     /// The row a store answered for a create or upsert: one with no string id cannot be addressed or undone.
@@ -487,7 +506,7 @@ impl EffectExecutor {
 
     /// The one rule for the key of the row a write addresses, over `id_text`: an update takes its `id` argument, else
     /// the data's `id`; a delete its argument; a create or upsert the data's `id`. `id` is already resolved.
-    /// A data `id` that is not text names no row: the policies compare it with the stored text id.
+    /// A write refuses a given `id` that is no row id (`refused_id`) before it is keyed.
     pub(super) fn row_key(operation: PersistOperation, id: Option<&str>, data: &Value) -> Option<String> {
         Self::row_key_ref(operation, id, data).map(str::to_string)
     }
@@ -495,7 +514,7 @@ impl EffectExecutor {
     /// `row_key`, borrowed from the argument or the data that names it.
     pub(super) fn row_key_ref<'a>(operation: PersistOperation, id: Option<&'a str>, data: &'a Value) -> Option<&'a str> {
         let named = id.filter(|id| !id.is_empty());
-        let carried = || data.as_object().and_then(|o| o.get("id")).and_then(Value::as_str).filter(|id| !id.is_empty());
+        let carried = || data.as_object().and_then(|o| o.get("id")).and_then(Self::row_id);
         match operation {
             PersistOperation::Update | PersistOperation::Read => named.or_else(carried),
             PersistOperation::Delete => named,

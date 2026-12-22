@@ -53,16 +53,6 @@ fn landing_on(_: &OwnerPool) -> LandingHold {
     None
 }
 
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-fn ask_landing_on(pool: &OwnerPool) -> LandingHold {
-    pool.runner().and_then(|runner| super::scheduler::here::Landing::on_ask(runner, |runner| runner.here_queue()))
-}
-
-#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-fn ask_landing_on(_: &OwnerPool) -> LandingHold {
-    None
-}
-
 /// The one join of a parked turn's later work, held by its starter: it starts work as it walks the batch and closes once
 /// it has handed out every run, so no thread waits (G-ORBITAL-CORE-366). Dropped unclosed, the turn ends unresumed.
 pub(crate) struct LaterJoin {
@@ -362,7 +352,7 @@ impl RuntimeKernel {
         message.note_rest(turn.continuation.dispatch_id(), true);
         let pool_id = pool.id();
         // Held until the turn is back in its mailbox, so a calling-thread drain does not read the pool as idle.
-        let landing = ask_landing_on(&pool);
+        let landing = landing_on(&pool);
         let lands = Arc::downgrade(&pool);
         let ask =super::process_drive::AskId::mint();
         let asked = super::process_drive::Answering::of(ask, turn.continuation.dispatch_id(), Some(pool_id), true);
@@ -390,12 +380,17 @@ impl RuntimeKernel {
             drop(answering);
             parked.resume_with(replies);
         };
+        // One value, so a refused hand-over drops the turn, which mails it back, before its landing.
+        let held = (parked, landing);
         let answered = move || {
-            let _answering = super::scheduler::here::AnsweringMark::enter();
+            let held = held;
+            let (parked, landing) = held;
             answer(parked);
             // Landed from another thread, a calling-thread queue has nothing else to run the turn it resumed.
             if let Some(pool) = lands.upgrade().filter(|pool| !pool.threads()) {
                 let _ = pool.with_here_queue(super::scheduler::here::HereQueue::settle);
+                // No host call waits for this rest: the host's wake is told what it left.
+                pool.ring_host();
             }
             drop(landing);
         };

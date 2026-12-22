@@ -49,31 +49,48 @@ thread_local! {
     static WRITING: RefCell<Option<WriteScope>> = const { RefCell::new(None) };
 }
 
-struct Close;
+/// The codec scratch of one scope: what [`Scoped`] installs, and holds of the outer scope until it drops.
+#[derive(Default)]
+struct Scratch {
+    write: Option<WriteScope>,
+    tally: Option<HashMap<usize, u32>>,
+    counting: Option<std::collections::HashSet<usize>>,
+    digest: Option<DigestScope>,
+}
 
-impl Drop for Close {
+impl Scratch {
+    fn swap(&mut self) {
+        self.write = WRITING.with(|w| w.replace(self.write.take()));
+        self.tally = TALLY.with(|t| t.replace(self.tally.take()));
+        self.counting = COUNTING.with(|c| c.replace(self.counting.take()));
+        self.digest = DIGESTING.with(|d| d.replace(self.digest.take()));
+    }
+}
+
+/// A scope that sees only its own scratch and gives the outer one back on drop.
+struct Scoped(Scratch);
+
+impl Scoped {
+    fn enter(mut own: Scratch) -> Self {
+        own.swap();
+        Scoped(own)
+    }
+}
+
+impl Drop for Scoped {
     fn drop(&mut self) {
-        WRITING.with(|w| w.borrow_mut().take());
+        self.0.swap();
     }
 }
 
 /// `value` as JSON with every shared expression subtree after its first occurrence written as a `$def` reference.
 pub fn to_vec_with_defs<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<Vec<u8>> {
-    WRITING.with(|w| *w.borrow_mut() = Some(WriteScope { ids: HashMap::new(), next: 0, only: None }));
-    let _close = Close;
+    let _scoped = Scoped::enter(Scratch { write: Some(WriteScope { ids: HashMap::new(), next: 0, only: None }), ..Scratch::default() });
     serde_json::to_vec(value)
 }
 
 thread_local! {
     static TALLY: RefCell<Option<HashMap<usize, u32>>> = const { RefCell::new(None) };
-}
-
-struct EndTally;
-
-impl Drop for EndTally {
-    fn drop(&mut self) {
-        TALLY.with(|t| t.borrow_mut().take());
-    }
 }
 
 /// Inside a counting pass: whether the shared node at `at` was met before, so its children are not walked again.
@@ -97,15 +114,13 @@ pub(crate) fn seen_before(at: usize, shared: bool) -> bool {
 /// `Value` or an expression) written in full the first time as `{ "$def": n, "value": … }` and as `{ "$def": n }` after:
 /// a held value nothing repeats is written plainly, and a repeated part is walked and written once (G-ORBITAL-CORE-375).
 pub fn write_with_repeats<T: serde::Serialize + ?Sized, R>(value: &T, write: impl FnOnce(&T) -> serde_json::Result<R>) -> serde_json::Result<R> {
-    TALLY.with(|t| *t.borrow_mut() = Some(HashMap::new()));
     let tallied = {
-        let _end = EndTally;
+        let _scoped = Scoped::enter(Scratch { tally: Some(HashMap::new()), ..Scratch::default() });
         len_plain(value)?;
         TALLY.with(|t| t.borrow_mut().take()).unwrap_or_default()
     };
     let only: std::collections::HashSet<usize> = tallied.into_iter().filter(|(_, times)| *times > 1).map(|(at, _)| at).collect();
-    WRITING.with(|w| *w.borrow_mut() = Some(WriteScope { ids: HashMap::new(), next: 0, only: Some(only) }));
-    let _close = Close;
+    let _scoped = Scoped::enter(Scratch { write: Some(WriteScope { ids: HashMap::new(), next: 0, only: Some(only) }), ..Scratch::default() });
     write(value)
 }
 
@@ -219,27 +234,9 @@ thread_local! {
     static DIGESTING: RefCell<Option<DigestScope>> = const { RefCell::new(None) };
 }
 
-struct EndDigest(bool);
-
-impl Drop for EndDigest {
-    fn drop(&mut self) {
-        if self.0 {
-            DIGESTING.with(|d| d.borrow_mut().take());
-        }
-    }
-}
-
-/// Runs `run` with expression nodes written as their hashes; a nested call joins the outermost scope.
+/// Runs `run` with expression nodes written as their hashes; a nested call joins the outer digest scope.
 pub fn digest_scope<R>(run: impl FnOnce() -> R) -> R {
-    let opened = DIGESTING.with(|d| {
-        let mut d = d.borrow_mut();
-        let opened = d.is_none();
-        if opened {
-            *d = Some(DigestScope { shared: HashMap::new() });
-        }
-        opened
-    });
-    let _end = EndDigest(opened);
+    let _scoped = (!digesting()).then(|| Scoped::enter(Scratch { digest: Some(DigestScope { shared: HashMap::new() }), ..Scratch::default() }));
     run()
 }
 
@@ -294,14 +291,6 @@ thread_local! {
     static COUNTING: RefCell<Option<std::collections::HashSet<usize>>> = const { RefCell::new(None) };
 }
 
-struct EndCount;
-
-impl Drop for EndCount {
-    fn drop(&mut self) {
-        COUNTING.with(|c| c.borrow_mut().take());
-    }
-}
-
 /// Inside a once-pass ([`len_once`], [`once`]): whether the shared node at `at` was already met, so it is not read again.
 pub(crate) fn counted_before(at: usize, shared: bool) -> bool {
     shared && COUNTING.with(|c| c.borrow_mut().as_mut().is_some_and(|seen| !seen.insert(at)))
@@ -310,22 +299,14 @@ pub(crate) fn counted_before(at: usize, shared: bool) -> bool {
 /// `f` with a once-pass installed: a shared node is read the first time and skipped after, nested passes each with
 /// their own set.
 pub(crate) fn once<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<std::collections::HashSet<usize>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let outer = self.0.take();
-            COUNTING.with(|c| *c.borrow_mut() = outer);
-        }
-    }
-    let _restore = Restore(COUNTING.with(|c| c.borrow_mut().replace(std::collections::HashSet::new())));
+    let _scoped = Scoped::enter(Scratch { counting: Some(std::collections::HashSet::new()), ..Scratch::default() });
     f()
 }
 
 /// How many bytes `value` takes written as JSON with each expression list or record it holds in several places counted
 /// once: what it holds, whatever else holds its parts for the moment. Counted with no copy of the text.
 pub fn len_once<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<u64> {
-    COUNTING.with(|c| *c.borrow_mut() = Some(std::collections::HashSet::new()));
-    let _end = EndCount;
+    let _scoped = Scoped::enter(Scratch { counting: Some(std::collections::HashSet::new()), ..Scratch::default() });
     #[cfg(feature = "std")]
     {
         struct Counting(u64);
@@ -369,6 +350,45 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&with_defs).matches("#0d0f1e").count(), 1);
         let back: SExpression = from_json_slice(&with_defs).unwrap();
         assert_eq!(serde_json::to_vec(&back).unwrap(), plain);
+    }
+
+    /// `tree`, then whatever `mid` does from inside the `Serialize` impl, then `tree` again.
+    struct Between<'a> {
+        tree: &'a SExpression,
+        mid: &'a dyn Fn(),
+    }
+
+    impl serde::Serialize for Between<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let mut seq = serializer.serialize_seq(Some(2))?;
+            seq.serialize_element(self.tree)?;
+            (self.mid)();
+            seq.serialize_element(self.tree)?;
+            seq.end()
+        }
+    }
+
+    #[test]
+    fn a_scoped_call_inside_another_keeps_both_scopes() {
+        let (tree, other) = (repeated(), repeated());
+        let outer = to_vec_with_defs(&[&tree, &tree]).unwrap();
+        let alone = to_vec_with_defs(&other).unwrap();
+        let inner = std::cell::RefCell::new(Vec::new());
+        let written = to_vec_with_defs(&Between { tree: &tree, mid: &|| *inner.borrow_mut() = to_vec_with_defs(&other).unwrap() }).unwrap();
+        assert_eq!(String::from_utf8_lossy(&written), String::from_utf8_lossy(&outer));
+        assert_eq!(String::from_utf8_lossy(&inner.borrow()), String::from_utf8_lossy(&alone));
+        let counted = len_once(&[&tree, &tree]).unwrap();
+        let nested = len_once(&Between { tree: &tree, mid: &|| assert!(len_once(&other).unwrap() > 0) }).unwrap();
+        assert_eq!(nested, counted);
+    }
+
+    #[test]
+    fn control_an_un_nested_scoped_write_is_unchanged() {
+        let tree = repeated();
+        let written = to_vec_with_defs(&Between { tree: &tree, mid: &|| {} }).unwrap();
+        assert_eq!(written, to_vec_with_defs(&[&tree, &tree]).unwrap());
+        assert!(String::from_utf8_lossy(&written).contains(DEF_MARKER));
     }
 
     #[test]

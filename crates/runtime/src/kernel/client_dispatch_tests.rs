@@ -3660,6 +3660,51 @@ fn control_a_writer_who_may_read_the_row_it_created_gets_it() {
     assert!(results.iter().any(|r| r.entity_type.as_deref() == Some("Secret") && r.data.is_some()), "{results:?}");
 }
 
+/// The same step of `viewer`, as its direct response and as its dispatch stream carry it.
+fn answered_and_streamed(viewer: &str, event: &str) -> (EventResponse, Vec<crate::effects::live_push::StreamItem>) {
+    let kernel = vault_kernel();
+    kernel.host_turn(Some(viewer)).bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::from(viewer))])));
+    let outcomes = kernel.host_turn(Some(viewer)).dispatch("Writer", None, event, Value::Null).unwrap();
+    let mut full = EventResponse::from_process_results(&outcomes, "Writer", event);
+    kernel.stamp_emitted_sources(&mut full);
+    let view = kernel.client_view_for(full, Some(viewer)).unwrap();
+    let mut stream = crate::effects::live_push::StreamItem::of_outcomes(&outcomes);
+    kernel.redact_stream_items(&mut stream);
+    kernel.strip_stream_items(&mut stream, Some(viewer));
+    (view, stream)
+}
+
+fn payload_streamed(stream: &[crate::effects::live_push::StreamItem], event: &str) -> Option<serde_json::Value> {
+    let emitted = stream
+        .iter()
+        .find_map(|item| match &item.payload {
+            crate::effects::live_push::StreamItemPayload::Event(e) if e.event == event => Some(e),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{event} is streamed: {stream:?}"));
+    emitted.payload.as_ref().map(|payload| serde_json::to_value(payload).unwrap())
+}
+
+#[test]
+fn a_writers_dispatch_stream_carries_no_row_the_direct_response_withholds() {
+    let (view, stream) = answered_and_streamed("ana", "SAVE");
+    assert_eq!(payload_streamed(&stream, "SAVED"), None);
+    assert_eq!(payload_streamed(&stream, "SAVED"), payload_in(&view, "SAVED"));
+
+    let (view, stream) = answered_and_streamed("ana", "CHANGE");
+    let payload = payload_streamed(&stream, "SAVED").unwrap();
+    assert!(payload.get("before").is_none(), "{payload}");
+    assert_eq!(Some(payload), payload_in(&view, "SAVED"));
+}
+
+#[test]
+fn control_a_readers_dispatch_stream_and_direct_response_both_carry_the_row() {
+    let (view, stream) = answered_and_streamed("bo", "SAVE");
+    let payload = payload_streamed(&stream, "SAVED").unwrap();
+    assert_eq!(payload["id"], "s-bo");
+    assert_eq!(Some(payload), payload_in(&view, "SAVED"));
+}
+
 #[test]
 fn a_refused_before_row_leaves_and_the_readable_written_row_stays() {
     let payload = payload_in(&answered("ana", "Writer", "CHANGE").1.unwrap(), "SAVED").unwrap();
@@ -3758,4 +3803,33 @@ fn control_a_peer_is_not_sent_a_row_less_message_of_a_read_server_emitter() {
 fn an_answer_holding_a_row_that_cannot_be_judged_is_the_error() {
     let view = answered("ana", "Writer", "BREAK").1;
     assert!(view.is_err(), "{view:?}");
+}
+
+/// What a stream naming no client receives of `trait_name`'s `event`, the program session signed in as `bo`.
+fn anonymously_heard(trait_name: &str, event: &str) -> String {
+    let kernel = vault_kernel();
+    kernel.program_turn().bind_test_identity(Value::object(ValueMap::from_iter([("id".into(), Value::from("bo"))])));
+    let mut stream = kernel.open_anonymous_live_stream();
+    let outcomes = kernel.host_turn(Some("bo")).dispatch(trait_name, None, event, Value::Null).unwrap();
+    let response = EventResponse::from_process_results(&outcomes, trait_name, event);
+    for item in kernel.live_items_of(&response, None) {
+        kernel.live_publish(&item);
+    }
+    let mut heard = String::new();
+    while let Some(frame) = stream.next(&kernel).unwrap() {
+        heard.push_str(&serde_json::to_string(&frame).unwrap());
+    }
+    heard
+}
+
+#[test]
+fn an_anonymous_stream_is_not_sent_a_row_only_the_program_sessions_identity_may_read() {
+    let heard = anonymously_heard("Writer", "SAVE");
+    assert!(!heard.contains("s-bo"), "{heard}");
+}
+
+#[test]
+fn control_an_anonymous_stream_is_sent_a_row_open_to_all() {
+    let heard = anonymously_heard("Keeper", "KEEP");
+    assert!(heard.contains("desk-bo"), "{heard}");
 }

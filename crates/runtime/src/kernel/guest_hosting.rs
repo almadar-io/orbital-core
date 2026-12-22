@@ -118,7 +118,24 @@ pub struct GuestStepLater<'a> {
     pub leg: Option<&'a str>,
     pub held: Option<&'a str>,
     pub frame: Option<IsolatedFrame>,
+    /// Who the kernel fixed this step to run as; a host passes it through, inside [`Self::into_start`].
+    pub viewer: Option<super::HostViewer>,
     pub done: StepDone,
+}
+
+impl GuestStepLater<'_> {
+    /// The start a host posts for this step, and where its answer goes.
+    pub fn into_start(self) -> (super::viewer_dispatch::DispatchStart, StepDone) {
+        let GuestStepLater { trait_name, row, event, payload, tick, frame, viewer, done, .. } = self;
+        let mut start = super::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
+        if let Some(viewer) = viewer {
+            start = start.around(move |turn, run| {
+                let _as_viewer = turn.enter_host_viewer(&viewer);
+                run(turn)
+            });
+        }
+        (start, done)
+    }
 }
 
 /// One guest's host over its own kernel. A method answered through `done` never waits where it is called.
@@ -154,7 +171,7 @@ pub trait GuestHost: Send + Sync {
     /// leg's, for `finish_leg` to answer. With `held` too, it runs as that held completion of the leg (its tab), which
     /// [`Self::settle_leg_later`] handed out; without, as the leg's own request or completion (P-058 step 11 W9).
     ///
-    /// A host passes `frame` to [`super::Turn::start_isolated_step`] inside the guest message that runs the step.
+    /// A host posts what [`GuestStepLater::into_start`] builds: the step, its `frame` and who it runs as.
     fn step_later(&self, ask: GuestStepLater<'_>);
     /// A split guest's server leg up to its dispatch, for a `.lolo` kernel to run the dispatch (`program/dispatch
     /// { lolo: "begin" }`): answered `{ answered }` when the request is answered before any dispatch, else

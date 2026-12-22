@@ -2,6 +2,7 @@
 
 use orbital_core_base::ir::OirType;
 use orbital_core_base::schema::{EntityRef, OrbitalSchema};
+use orbital_core_base::sync::LazyLock;
 use orbital_core_base::ir::types::ShapeError;
 use orbital_core_base::ir::OirField;
 use orbital_core_base::ir::types::ShapeGap;
@@ -669,13 +670,11 @@ impl<'a> DeclaredTypes<'a> {
 /// The `OirType` of a config knob whose shape its own `items` / `properties` carriers spell out, read where no program
 /// is in hand (the inline pass): every named type in a carrier is already inlined.
 pub fn config_field_carried_type(field: &orbital_core_base::schema::ConfigField) -> Result<OirType, FieldTypeError> {
-    thread_local! {
-        static NO_PROGRAM: OrbitalSchema = orbital_core_base::json_value::from_json_value(
-            &serde_json::json!({ "name": "", "orbitals": [] }),
-        )
-        .expect("the empty program");
-    }
-    NO_PROGRAM.with(|schema| config_field_oir_type(field, schema))
+    static NO_PROGRAM: LazyLock<OrbitalSchema> = LazyLock::new(|| {
+        orbital_core_base::json_value::from_json_value(&serde_json::json!({ "name": "", "orbitals": [] }))
+            .expect("the empty program")
+    });
+    config_field_oir_type(field, &NO_PROGRAM)
 }
 
 #[cfg(test)]
@@ -700,6 +699,16 @@ mod tests {
                 assert_eq!(format!("{:?}", type_string_to_oir(&text)), format!("{payload:?}"), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn control_a_carried_knob_type_reads_the_same_on_every_thread() {
+        let knob: orbital_core_base::schema::ConfigField =
+            orbital_core_base::json_value::from_json_value(&serde_json::json!({ "type": "string" })).unwrap();
+        let here = config_field_carried_type(&knob).unwrap();
+        let there = std::thread::spawn(move || config_field_carried_type(&knob).unwrap()).join().unwrap();
+        assert_eq!(here, OirType::String);
+        assert_eq!(there, here);
     }
 
     #[test]

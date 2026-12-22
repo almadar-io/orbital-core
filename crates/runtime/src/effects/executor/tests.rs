@@ -2029,7 +2029,33 @@ mod fetch_option_evaluation {
             json!({}),
         );
         assert!(!r.is_executed());
-        assert!(r.error.unwrap().contains("not a string or integer"));
+        assert_eq!(r.code, Some(ServerEffectCode::NoRowKey));
+        assert!(r.error.unwrap().contains("not non-empty text"));
+    }
+
+    #[test]
+    fn a_fetch_by_an_id_that_is_not_non_empty_text_is_refused_as_no_row_key() {
+        let expr = json!(["object/get", "@payload", "rowId"]);
+        for (id, row) in [
+            (json!(""), json!(null)),
+            (json!("@payload.rowId"), json!("")),
+            (json!("@payload.rowId"), json!(3)),
+            (expr.clone(), json!("")),
+            (expr, json!(3)),
+        ] {
+            let r = run(json!({ "id": id }), json!({ "rowId": row }), json!({}));
+            assert!(r.is_failed(), "{r:?}");
+            assert_eq!(r.code, Some(ServerEffectCode::NoRowKey), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn control_a_text_id_fetches_and_a_bad_limit_keeps_its_own_failure() {
+        let found = run(json!({ "id": "@payload.rowId" }), json!({ "rowId": "r3" }), json!({}));
+        assert_eq!(count(&found), 1);
+        let limited = run(json!({ "id": "r3", "limit": 0 }), json!({}), json!({}));
+        assert!(limited.is_failed(), "{limited:?}");
+        assert_eq!(limited.code, None, "{limited:?}");
     }
 
     #[test]
@@ -2911,6 +2937,8 @@ mod unreadable_pre_image {
             serde_json::json!([["delete", "Note", 5]]),
             serde_json::json!([["update", "Note", 5, { "title": "new" }]]),
             serde_json::json!([["update", "Note", 5, { "id": "a", "title": "new" }]]),
+            serde_json::json!([["update", "Note", "", { "id": "a", "title": "new" }]]),
+            serde_json::json!([["delete", "Note", ""]]),
         ] {
             let store = store_with_five();
             let result = run(&store, batch(ops));
@@ -2947,14 +2975,26 @@ mod unreadable_pre_image {
     }
 
     #[test]
-    fn control_a_numeric_id_binding_addresses_the_row_of_its_text() {
+    fn a_numeric_or_empty_id_binding_is_refused_as_no_row_key() {
+        for operation in [PersistOperation::Update, PersistOperation::Delete, PersistOperation::Read] {
+            for key in [serde_json::json!(5), serde_json::json!("")] {
+                let store = store_with_five();
+                let effect = write_of(operation, Some("@payload.key"), serde_json::json!({ "title": "new" }));
+                assert_no_row_key(&run_with_key(&store, key, effect), &store);
+                assert!(held(&store, "5"));
+            }
+        }
+    }
+
+    #[test]
+    fn control_a_text_id_binding_addresses_the_row() {
         let store = store_with_five();
         let update = write_of(PersistOperation::Update, Some("@payload.key"), serde_json::json!({ "title": "new" }));
-        let result = run_with_key(&store, serde_json::json!(5), update);
+        let result = run_with_key(&store, serde_json::json!("5"), update);
         assert!(result.is_executed(), "{result:?}");
         assert_eq!(title(&store, "5").as_deref(), Some("new"));
         let delete = write_of(PersistOperation::Delete, Some("@payload.key"), serde_json::json!(null));
-        let result = run_with_key(&store, serde_json::json!(5), delete);
+        let result = run_with_key(&store, serde_json::json!("5"), delete);
         assert!(result.is_executed(), "{result:?}");
         assert!(!held(&store, "5"));
     }
@@ -2968,21 +3008,61 @@ mod unreadable_pre_image {
     }
 
     #[test]
-    fn control_an_update_with_an_id_argument_takes_data_with_a_numeric_id() {
-        let store = store_with_five();
-        let effect = write_of(PersistOperation::Update, Some("5"), serde_json::json!({ "id": 5, "title": "new" }));
-        let result = run(&store, effect);
-        assert!(result.is_executed(), "{result:?}");
-        assert_eq!(title(&store, "5").as_deref(), Some("new"));
+    fn a_data_id_that_is_no_row_id_is_refused_on_every_write() {
+        for (operation, arg) in [
+            (PersistOperation::Create, None),
+            (PersistOperation::Upsert, None),
+            (PersistOperation::Update, None),
+            (PersistOperation::Update, Some("5")),
+        ] {
+            for id in [serde_json::json!(5), serde_json::json!("")] {
+                let store = store_with_five();
+                let rows = store.rows.list("Note").unwrap().len();
+                let effect = write_of(operation, arg, serde_json::json!({ "id": id, "title": "new" }));
+                assert_no_row_key(&run(&store, effect), &store);
+                assert_eq!(store.rows.list("Note").unwrap().len(), rows);
+            }
+        }
     }
 
     #[test]
-    fn control_a_create_with_a_numeric_data_id_goes_to_the_store() {
+    fn control_a_text_data_id_and_a_create_without_an_id_are_written() {
         let store = store_with_five();
-        let result = run(&store, write_of(PersistOperation::Create, None, serde_json::json!({ "id": 5, "title": "made" })));
+        let effect = write_of(PersistOperation::Update, Some("5"), serde_json::json!({ "id": "5", "title": "new" }));
+        assert!(run(&store, effect).is_executed());
+        assert_eq!(title(&store, "5").as_deref(), Some("new"));
+        let rows = store.rows.list("Note").unwrap().len();
+        for data in [serde_json::json!({ "title": "made" }), serde_json::json!({ "id": null, "title": "made" })] {
+            let result = run(&store, write_of(PersistOperation::Create, None, data));
+            assert!(result.is_executed(), "{result:?}");
+        }
+        assert_eq!(store.rows.list("Note").unwrap().len(), rows + 2);
+    }
+
+    #[test]
+    fn an_empty_id_argument_is_refused_and_the_data_id_is_not_used_instead() {
+        for operation in [PersistOperation::Update, PersistOperation::Delete] {
+            let store = store_with_five();
+            let effect = write_of(operation, Some(""), serde_json::json!({ "id": "5", "title": "new" }));
+            assert_no_row_key(&run(&store, effect), &store);
+        }
+    }
+
+    #[test]
+    fn a_batch_create_or_upsert_with_a_numeric_data_id_fails_the_batch() {
+        for action in ["create", "upsert"] {
+            let store = store_with_five();
+            let result = run(&store, batch(serde_json::json!([[action, "Note", { "id": 5, "title": "new" }]])));
+            assert_no_row_key(&result, &store);
+        }
+    }
+
+    #[test]
+    fn control_a_batch_create_with_a_text_data_id_is_written() {
+        let store = store_with_five();
+        let result = run(&store, batch(serde_json::json!([["create", "Note", { "id": "6", "title": "new" }]])));
         assert!(result.is_executed(), "{result:?}");
-        assert_eq!(store.rows.list("Note").unwrap().len(), 4);
-        assert_eq!(title(&store, "5").as_deref(), Some("old"));
+        assert_eq!(title(&store, "6").as_deref(), Some("new"));
     }
 
     #[test]

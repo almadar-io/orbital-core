@@ -184,12 +184,12 @@ impl RuntimeKernel {
         Ok(HostSlot::Posted)
     }
 
-    /// Run the host work that is runnable now on this thread, and the rests of the turns whose asks are being answered,
-    /// waiting for those answers, when no scheduler thread serves this kernel's mailboxes.
+    /// Run the host work that is runnable now on this thread, when no scheduler thread serves this kernel's mailboxes. It
+    /// waits for no ask's answer: a caller that owns a reply waits on that reply.
     pub fn settle_host_work(&self) {
         let pool = self.owner_pool();
         if !pool.threads() {
-            let _ = pool.with_here_queue(|queue| queue.settle_asks());
+            let _ = pool.with_here_queue(|queue| queue.settle());
         }
     }
 }

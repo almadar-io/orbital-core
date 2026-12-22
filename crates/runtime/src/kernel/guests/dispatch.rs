@@ -50,6 +50,7 @@ pub(crate) fn run_session_later(
     GuestRun {
         session: session.clone(),
         viewer: None,
+        held: None,
         targets: GuestTargets::Named(targets.to_vec()),
         pending: VecDeque::new(),
         seed_trait,
@@ -73,7 +74,7 @@ impl HostedDispatch {
     fn step(mut self, done: super::guest_hosting::GuestLegDone) {
         let _log_tags = self.session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         let Some(trait_name) = self.targets.pop_front() else {
-            return done(moved_answer(&self.session, None, &self.outcomes, &self.seed_trait, &self.event).map_err(guest_failed));
+            return done(moved_answer(&self.session, None, None, &self.outcomes, &self.seed_trait, &self.event).map_err(guest_failed));
         };
         let host = Arc::clone(&self.host);
         let (row, event, payload, viewer) = (self.row.clone(), self.event.clone(), self.payload.clone(), self.session.host_viewer.clone());
@@ -89,10 +90,10 @@ impl HostedDispatch {
 }
 
 /// What the dispatch of `event` into `session` moved, painted and emitted.
-fn moved_answer(session: &GuestSession, viewer: Option<&str>, outcomes: &[(String, ProcessEventResult)], seed_trait: &str, event: &str) -> Result<Value, AgentPortFailure> {
+fn moved_answer(session: &GuestSession, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, viewer: Option<&str>, outcomes: &[(String, ProcessEventResult)], seed_trait: &str, event: &str) -> Result<Value, AgentPortFailure> {
     let embedded = session.route.read().embedded.clone();
     let orbitals = painter_orbitals(&session.kernel, outcomes);
-    let ran_as = RanAs::Session { entered: session.host_viewer.as_ref(), session: viewer };
+    let ran_as = RanAs::Session { entered: session.host_viewer.as_ref(), held, session: viewer };
     guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes, seed_trait, event, ran_as }, AnswerContext::default())
 }
 
@@ -129,6 +130,7 @@ impl GuestRun {
             },
         };
         self.seed_trait = targets.first().cloned().unwrap_or_default();
+        self.held = Some(turn.kernel().run_start_identity(self.viewer.as_deref()));
         if let (GuestAsk::Request(page), Some(client)) = (&self.ask, self.viewer.as_deref()) {
             match guest_event_request(client, &targets, &self.event, &self.payload, self.row.as_deref(), page.clone()) {
                 Ok(mut request) => {
@@ -288,7 +290,7 @@ impl GuestRun {
     }
 
     fn answer(self) -> Result<Value, AgentPortFailure> {
-        let mut answer = moved_answer(&self.session, self.viewer.as_deref(), &self.outcomes, &self.seed_trait, &self.event)?;
+        let mut answer = moved_answer(&self.session, self.held.as_ref(), self.viewer.as_deref(), &self.outcomes, &self.seed_trait, &self.event)?;
         if let Some(name) = self.viewer {
             let sessions = vec![Some(name); self.outcomes.len()];
             stamp_owners(&mut answer, &self.session.kernel.outcome_owners_in(&self.outcomes, Some(&sessions), &[0]), &sessions, true);
@@ -468,6 +470,11 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// Who this step begins or addresses a leg as.
+    pub(in crate::kernel) fn leg_asker(&self) -> Option<Arc<str>> {
+        self.thread_asker().or_else(|| self.thread_session())
+    }
+
     /// `program/dispatch address payload { guest }`: dispatch the addressed event into the guest as its client would. The
     /// key decides the lane (EXEC-CONC-0a): unkeyed, it runs in the asking dispatch and answers what it moved, painted and
     /// emitted (in this kernel for a guest without grants, through the host for one with them; a hosted
@@ -516,6 +523,13 @@ impl crate::kernel::Turn<'_> {
             if options.contains_key("session") {
                 return Err(failure("program/dispatch: a leg names its client (clientId), not a session"));
             }
+            // Every verb on an open plain leg is its beginner's (EXEC-CONC-7).
+            if let Some(leg) = options.get("leg").and_then(Value::as_str) {
+                session.plain_legs.admit(leg, self.leg_asker().as_deref()).map_err(failure)?;
+                if options.get("lolo").and_then(Value::as_str) == Some("abandon") {
+                    session.plain_legs.close(leg);
+                }
+            }
             if options.get("plain").and_then(Value::as_bool) == Some(true) {
                 return self.plain_leg(&session, args, options);
             }
@@ -561,14 +575,23 @@ impl crate::kernel::Turn<'_> {
                 let payload = self.kernel().copy_into(session, &given)?;
                 let row = guest_row(args)?;
                 let (host, guest, event) = (Arc::clone(host), Arc::clone(&session.kernel), event.to_string());
+                let asker = self.host_viewer(session.opener_session.as_deref());
+                let (legs, began) = (session.plain_legs.clone(), self.leg_asker());
                 self.guest_work(
                     "program/dispatch",
                     args,
                     Box::new(move |done| {
                         let done = owed(done);
                         in_guest(&guest, move |turn| {
+                            let viewer = turn.fixed_viewer(&asker);
                             match named.map_or_else(|| turn.traits_handling(&event), Ok) {
-                                Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref())),
+                                Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref()).and_then(|begun| {
+                                    let leg = begun.get("leg").and_then(Value::as_str).ok_or_else(|| {
+                                        crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: a begun plain leg names no leg")
+                                    })?;
+                                    legs.open(leg, began, viewer);
+                                    Ok(begun)
+                                })),
                                 Err(refused) => done(Err(guest_failed(refused))),
                             }
                         });
@@ -577,10 +600,13 @@ impl crate::kernel::Turn<'_> {
             }
             Some("finish") => {
                 let leg = leg_option(options, "finish")?;
+                let viewer = session.plain_legs.admit(leg, self.leg_asker().as_deref()).map_err(failure)?;
+                let Some(viewer) = viewer else { return Err(failure(format!("program/dispatch: no open plain leg {leg}"))) };
                 let (outcomes, seed_trait, event) = host.finish_plain(leg).map_err(failure)?;
+                session.plain_legs.close(leg);
                 let embedded = session.route.read().embedded.clone();
                 let orbitals = painter_orbitals(&session.kernel, &outcomes);
-                guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: &event, ran_as: RanAs::PROGRAM }, AnswerContext::default())
+                guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: &event, ran_as: RanAs::Session { entered: Some(&viewer), held: None, session: None } }, AnswerContext::default())
             }
             Some("abandon") => abandon_leg(host.as_ref(), options),
             other => Err(failure(format!("program/dispatch: a plain leg's lolo is \"begin\", \"finish\" or \"abandon\", not {other:?}"))),
@@ -662,7 +688,8 @@ impl crate::kernel::Turn<'_> {
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         let carried;
         let session = if session.host.is_some() {
-            carried = GuestSession { host_viewer: Some(self.host_viewer(session.opener_session.as_deref())), ..session.clone() };
+            let asker = self.host_viewer(session.opener_session.as_deref());
+            carried = GuestSession { host_viewer: Some(session.kernel.program_turn().fixed_viewer(&asker)), ..session.clone() };
             &carried
         } else {
             session
@@ -714,6 +741,7 @@ impl crate::kernel::Turn<'_> {
         let run = GuestRun {
             session: session.clone(),
             viewer: viewer.map(Arc::from),
+            held: None,
             targets,
             pending: VecDeque::new(),
             seed_trait: String::new(),

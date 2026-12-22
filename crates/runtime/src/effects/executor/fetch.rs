@@ -64,13 +64,10 @@ impl EffectExecutor {
                     return e.into_result(effect);
                 }
             };
-            let resolved = self.resolve_fetch_id(id, ctx).and_then(|id| {
-                Ok((
-                    id,
-                    self.resolve_limit(limit, ctx)?,
-                    self.resolve_page_option(offset, ctx)?,
-                ))
-            });
+            let resolved_id = self.resolve_fetch_id(id, ctx);
+            let page = self
+                .resolve_limit(limit, ctx)
+                .and_then(|limit| Ok((limit, self.resolve_page_option(offset, ctx)?)));
             let order = match self.resolve_order_spec(order_by, ctx) {
                 Ok(order) => order,
                 Err(e) => {
@@ -78,7 +75,16 @@ impl EffectExecutor {
                     return e.into_result(effect);
                 }
             };
-            let (resolved_id, limit, offset) = match resolved {
+            let resolved_id = match resolved_id {
+                Ok(id) => id,
+                Err(e) => {
+                    error!(entity_type = entity_type, error = %e, "Fetch effect failed");
+                    let refused = matches!(e, ArgError::Refused(_));
+                    let result = e.into_result(effect);
+                    return if refused { result.with_code(ServerEffectCode::NoRowKey) } else { result };
+                }
+            };
+            let (limit, offset) = match page {
                 Ok(v) => v,
                 Err(e) => {
                     error!(entity_type = entity_type, error = %e, "Fetch effect failed");

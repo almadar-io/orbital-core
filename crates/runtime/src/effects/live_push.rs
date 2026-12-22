@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use orbital_core_base::bus_event::{BusEventSource, EmittedEvent};
 use orbital_core_base::client_effect::ClientEffect;
-use crate::effects::response::{EventRequest, EventResponse};
+use crate::effects::response::{emitted_event, EventRequest, EventResponse};
 use orbital_core_base::value::Value;
 use orbital_core_base::value_serialize::{to_value, ValueSerializeError};
 
@@ -53,23 +53,18 @@ impl StreamItem {
     pub fn of_outcomes(outcomes: &[(String, crate::ProcessEventResult)]) -> Vec<Self> {
         let mut items = Vec::new();
         for (trait_name, result) in outcomes {
-            for effect_result in &result.effect_results {
+            for (index, effect_result) in result.effect_results.iter().enumerate() {
                 if let Some(effect) = ClientEffect::from_result_in(effect_result, Some((trait_name.as_str(), crate::process_result::frame_row(&result.entity_id)))) {
                     items.push(Self::effect(effect));
-                } else if let orbital_core_base::effect_types::Effect::Emit { event, payload } = &effect_result.effect {
-                    items.push(Self::event(EmittedEvent {
-                        external: result.emit_source.declares_external(event).then_some(true),
-                        event: event.clone(),
-                        payload: (!payload.is_null()).then(|| payload.clone()),
-                        source: Some(result.emit_source.clone()),
-                    }));
+                } else if let Some(emitted) = emitted_event(result, index) {
+                    items.push(Self::event(emitted));
                 }
             }
         }
         items
     }
 
-    pub fn event(event: EmittedEvent) -> Self {
+    fn event(event: EmittedEvent) -> Self {
         Self {
             payload: StreamItemPayload::Event(event),
             timestamp: orbital_core_base::time_util::now_millis(),

@@ -5,6 +5,7 @@ use std::prelude::v1::*;
 
 use super::*;
 use crate::effects::response::EmittedEvent;
+use crate::kernel::row_gate::Receiver;
 
 /// Each outcome of a guest answer with its owner as the kernel decides it ([`RuntimeKernel::outcome_owners_in`]): its
 /// crossing, and with `named` the session it stepped in and its owner id.
@@ -175,12 +176,16 @@ fn judge_emitted(
     ran_as: RanAs<'_>,
     emitted: &mut [EmittedEvent],
 ) -> Result<(), AgentPortFailure> {
-    let strip = |events: &mut [EmittedEvent], entered: Option<&crate::kernel::HostViewer>, session: Option<&str>| -> Result<(), AgentPortFailure> {
+    let strip = |events: &mut [EmittedEvent], entered: Option<&crate::kernel::HostViewer>, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, session: Option<&str>| -> Result<(), AgentPortFailure> {
         if events.is_empty() {
             return Ok(());
         }
-        let user = kernel.step_user(entered, session).map_err(|e| failure(e.to_string()))?;
+        let user = kernel.step_user(entered, held, session).map_err(|e| failure(e.to_string()))?;
         for item in events {
+            // An item whose source does not resolve is the fault every door raises (R19); the causing opener keeps the rest.
+            kernel
+                .item_admitted(item.source.as_ref(), &item.event, item.payload.as_ref(), Receiver::Causing)
+                .map_err(|fault| failure(fault.to_string()))?;
             kernel
                 .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, &user)
                 .map_err(|fault| failure(fault.to_string()))?;
@@ -189,13 +194,13 @@ fn judge_emitted(
     };
     match ran_as {
         RanAs::ServerJudged => Ok(()),
-        RanAs::Session { entered, session } => strip(emitted, entered, session),
+        RanAs::Session { entered, held, session } => strip(emitted, entered, held, session),
         RanAs::Each(sessions) => {
             let mut rest = emitted;
             for (outcome, session) in outcomes.iter().zip(sessions) {
                 let made = EventResponse::from_process_results(std::slice::from_ref(outcome), "", "").emitted_events.len();
                 let (own, after) = std::mem::take(&mut rest).split_at_mut(made);
-                strip(own, None, session.as_deref())?;
+                strip(own, None, None, session.as_deref())?;
                 rest = after;
             }
             Ok(())

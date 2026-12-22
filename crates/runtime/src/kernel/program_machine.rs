@@ -389,6 +389,16 @@ impl<'de> Deserialize<'de> for Play {
     }
 }
 
+impl Play {
+    /// The event key the step plays: the event, or the tick's.
+    pub fn event_key(&self) -> String {
+        match self {
+            Play::Event { event } => event.clone(),
+            Play::Tick { tick } => orbital_core_base::bus_event::tick_event_key(tick),
+        }
+    }
+}
+
 /// A request `program/step` plays: the event, or the named tick, for `trait_name` in `orbital`, from the state `from`.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,22 +420,65 @@ pub struct PlayRequest {
 /// A request `program/step` played: the request as asked, and the circuit it ran.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct PlayedStep {
     pub orbital: String,
     #[serde(rename = "trait")]
     pub trait_name: String,
     pub from: String,
     /// The event played; for a tick step, the tick's event key.
-    pub event: String,
+    event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(all(test, feature = "ts-export"), ts(optional))]
-    pub tick: Option<String>,
+    tick: Option<String>,
     #[cfg_attr(all(test, feature = "ts-export"), ts(type = "EventPayload"))]
     pub payload: Value,
     #[serde(flatten)]
     #[cfg_attr(all(test, feature = "ts-export"), ts(flatten))]
     pub seeds: StepSeeds,
     pub result: PlayedResult,
+}
+
+impl PlayedStep {
+    pub fn new(request: &PlayRequest, result: PlayedResult) -> Self {
+        PlayedStep {
+            orbital: request.orbital.clone(),
+            trait_name: request.trait_name.clone(),
+            from: request.from.clone(),
+            event: request.play.event_key(),
+            tick: match &request.play {
+                Play::Event { .. } => None,
+                Play::Tick { tick } => Some(tick.clone()),
+            },
+            payload: request.payload.clone(),
+            seeds: request.seeds.clone(),
+            result,
+        }
+    }
+
+    /// The event played; for a tick step, the tick's event key.
+    pub fn event(&self) -> &str {
+        &self.event
+    }
+}
+
+impl Serialize for PlayedStep {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        PlayedStep::serialize(self, s)
+    }
+}
+
+// A tick step carries its tick's event key: any other pair names two plays.
+impl<'de> Deserialize<'de> for PlayedStep {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let step = PlayedStep::deserialize(d)?;
+        match &step.tick {
+            Some(tick) if step.event != orbital_core_base::bus_event::tick_event_key(tick) => Err(
+                serde::de::Error::custom("a played step names an event or a tick, exactly one"),
+            ),
+            _ => Ok(step),
+        }
+    }
 }
 
 /// Each proposition judged on its own through [`judge_propositions`], so every outcome is reported, not the first.
@@ -570,6 +623,30 @@ mod tests {
             from_json_value::<PlayedStep>(&bad).is_err(),
             "a guard verdict outside pass|fail|none is refused"
         );
+    }
+
+    fn step_wire(play: &str) -> String {
+        format!(
+            r#"{{"orbital":"O","trait":"T","from":"a",{play},"payload":{{}},"now":5.0,"result":{{"trait":"T","event":"E","transitionFired":false,"guard":"none","state":{{"before":"a","after":"a"}},"effects":[],"emitted":[],"guards":[],"ensures":[],"failure":null,"entityAfter":null,"pendingAsks":[],"outcomes":[]}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_played_step_naming_an_event_and_an_unrelated_tick_is_refused() {
+        let wire = step_wire(r#""event":"E","tick":"bump""#);
+        let refusal = orbital_core_base::json_value::from_json_str::<PlayedStep>(&wire)
+            .expect_err("refused")
+            .to_string();
+        assert!(refusal.contains("exactly one"), "{refusal}");
+    }
+
+    #[test]
+    fn control_an_event_step_and_a_tick_step_serialize_byte_identically() {
+        for play in [r#""event":"E""#, r#""event":"$TICK_bump","tick":"bump""#] {
+            let wire = step_wire(play);
+            let step: PlayedStep = orbital_core_base::json_value::from_json_str(&wire).expect("a played step");
+            assert_eq!(serde_json::to_string(&step).expect("serializes"), wire);
+        }
     }
 
     fn value(v: serde_json::Value) -> Value {

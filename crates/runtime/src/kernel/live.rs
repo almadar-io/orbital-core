@@ -325,7 +325,7 @@ impl RuntimeKernel {
         if !admitted && item.dispatch.is_none() {
             return Ok(None);
         }
-        let viewer = self.host_turn(client).session_viewer()?;
+        let viewer = self.connection_viewer(client)?;
         if let Some(dispatch) = item.dispatch.as_mut() {
             self.strip_response(&mut dispatch.response, &viewer, receiver).map_err(unjudged)?;
             self.strip_payload(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, &viewer).map_err(unjudged)?;
@@ -451,9 +451,18 @@ impl RuntimeKernel {
         if let Some(client) = client {
             self.drop_unmounted(&mut response, client);
         }
-        let viewer = self.host_turn(client).session_viewer()?;
+        let viewer = self.connection_viewer(client)?;
         self.strip_response(&mut response, &viewer, Receiver::Causing).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
+    }
+
+    /// The `@user` a connection's rows are judged for. One naming no client is the anonymous viewer, whatever the
+    /// program session binds (EXEC-SEED-5).
+    pub(super) fn connection_viewer(&self, client: Option<&str>) -> Result<Value, KernelError> {
+        match client {
+            Some(_) => self.host_turn(client).session_viewer(),
+            None => Ok(self.sessions.anonymous_stamped[usize::from(self.keeps_roster())].clone()),
+        }
     }
 
     fn drop_unmounted(&self, response: &mut EventResponse, client: &str) {
@@ -1472,13 +1481,13 @@ mod tests {
     }
 
     #[test]
-    fn an_anonymous_stream_whose_viewer_cannot_be_read_is_an_error() {
+    fn an_anonymous_stream_never_reads_the_program_sessions_identity() {
         let kernel = unreadable_identity_kernel();
         let mut stream = kernel.open_anonymous_live_stream();
         kernel.live_publish(&peers_item("SHARED"));
         let program = dispatch_scope::table_key(None).expect("the program session");
         kernel.records.set_identity(&program, identity_session::IdentityBinding::Subject { subject: "u1".into(), user: None });
-        assert!(stream.next(&kernel).is_err(), "a viewer that cannot be read is told, never a dropped item");
+        assert!(stream.next(&kernel).expect("it is judged as the anonymous viewer (EXEC-SEED-5)").is_some(), "the item arrives");
     }
 
     /// `Secret` rows are read by their owner, `Open` rows by all, `Broken`'s rule cannot be judged; `Lister` declares

@@ -88,9 +88,15 @@ fn psubmit(kernel: &RuntimeKernel, cmds: Json) -> Json {
     held(kernel)
 }
 
-/// A row's turn parks on its ask, so a later dispatch's reply does not wait for it: the host's settle does.
+/// Run what is runnable now; a turn parked on an ask is not waited for.
 fn settle(kernel: &RuntimeKernel) {
     kernel.settle_host_work();
+}
+
+/// Wait until the row has run the mail ahead of this: its mailbox is in order, and admits nothing while a turn of it
+/// waits on an ask, so a later dispatch's own reply comes after.
+fn row_ran(kernel: &RuntimeKernel) {
+    let _ = crate::support::door::run(&kernel.program_turn(), "Line", Some("r9"), "SETTLED", Value::Null);
 }
 
 fn posted(kernel: &RuntimeKernel) {
@@ -334,7 +340,7 @@ fn sched_submit_take_removes_the_runnable_and_it_does_not_run_until_run() {
     assert_eq!(line_ran(&kernel), Json::Null, "a taken runnable does not run by the pick rule");
     let ran = submit(&kernel, json!([run()]));
     assert_eq!(answers(&ran)[0], json!({ "process": "Line#r9", "more": false }), "{ran}");
-    settle(&kernel);
+    row_ran(&kernel);
     assert_eq!(line_ran(&kernel), json!(true), "run executed the trait's transition");
 }
 
@@ -342,7 +348,7 @@ fn sched_submit_take_removes_the_runnable_and_it_does_not_run_until_run() {
 fn control_sched_submit_without_a_take_the_runnable_runs_by_the_pick_rule() {
     let kernel = sched_kernel(all_granted());
     posted(&kernel);
-    settle(&kernel);
+    row_ran(&kernel);
     assert_eq!(line_ran(&kernel), json!(true));
 }
 
@@ -379,7 +385,7 @@ fn sched_submit_park_blocks_the_process_and_unpark_lets_its_turn_run() {
     assert_eq!(line_ran(&kernel), Json::Null, "a parked process runs none of its mail");
     let freed = submit(&kernel, json!([{ "unpark": { "process": "Line#r9" } }]));
     assert_eq!(freed["value"]["failed"], Json::Null, "{freed}");
-    settle(&kernel);
+    row_ran(&kernel);
     assert_eq!(line_ran(&kernel), json!(true), "the unparked process ran its mail");
 }
 
@@ -390,7 +396,7 @@ fn sched_submit_a_failed_list_gives_back_the_holds_its_parks_took() {
     let got = submit(&kernel, json!([{ "park": { "process": "Line#r9" } }, { "push": { "id": "Line#nobody" } }]));
     assert_eq!(got["value"]["failed"], 1, "{got}");
     psubmit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "WORK" } } }]));
-    settle(&kernel);
+    row_ran(&kernel);
     assert_eq!(line_ran(&kernel), json!(true), "the failed list's park was given back, so the mail ran");
 }
 

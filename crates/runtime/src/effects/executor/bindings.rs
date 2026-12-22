@@ -23,7 +23,7 @@ impl EffectExecutor {
                 return Err(format!("unresolved binding '{raw}' used as an entity id"));
             };
             return Self::id_text(&v).ok_or_else(|| {
-                format!("binding '{raw}' used as an entity id resolved to {v:?}, which is not a string or number")
+                format!("binding '{raw}' used as an entity id resolved to {v:?}, which is not non-empty text")
             });
         }
         Ok(raw.to_string())
@@ -37,14 +37,18 @@ impl EffectExecutor {
     ) -> Result<Option<String>, ArgError> {
         match id {
             None => Ok(None),
-            Some(Value::String(raw)) => self.resolve_id(Some(raw), ctx).map(Some).map_err(ArgError::Refused),
+            Some(Value::String(raw)) => self
+                .resolve_id(Some(raw), ctx)
+                .and_then(|id| match id.is_empty() {
+                    true => Err("fetch id is empty, which is not non-empty text".to_string()),
+                    false => Ok(Some(id)),
+                })
+                .map_err(ArgError::Refused),
             Some(expr) => {
                 let sexpr = SExpression::try_from(expr.clone()).map_err(|e| ArgError::Unevaluated(e.to_string()))?;
                 let value = Evaluator::new().evaluate(&sexpr, ctx).map_err(|e| ArgError::Unevaluated(e.to_string()))?;
-                // A fetch id is stricter than a write's: a fraction names no row.
-                let fraction = matches!(value, Value::Number(n) if n.fract() != 0.0);
-                Self::id_text(&value).filter(|_| !fraction).map(Some).ok_or_else(|| {
-                    ArgError::Refused(format!("fetch id expression resolved to {value:?}, which is not a string or integer"))
+                Self::id_text(&value).map(Some).ok_or_else(|| {
+                    ArgError::Refused(format!("fetch id expression resolved to {value:?}, which is not non-empty text"))
                 })
             }
         }

@@ -1573,7 +1573,7 @@ fn telling_program() -> OrbitalSchema {
         { "name": "Back",
           "entity": { "name": "Note", "persistence": "runtime",
                       "read_policy": ["or", ["=", "@entity.ownerId", "@user.id"], ["=", "@entity.open", true]],
-                      "create_policy": ["!=", "@user.id", "anonymous"],
+                      "create_policy": ["or", ["=", "@user.program", true], ["!=", "@user.id", "anonymous"]],
                       "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }, { "name": "open", "type": "boolean" }] },
           "auxiliaryEntities": [{ "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
           "traits": [
@@ -1594,6 +1594,10 @@ fn telling_program() -> OrbitalSchema {
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "TELL", "effects": [
                         told("a", "ana", false), told("b", "bo", false), told("o", "cy", true),
+                        ["emit", "PING", { "text": "hi" }], ["emit", "WHO", { "id": "@user.id" }]] },
+                    { "from": "idle", "to": "idle", "event": "TELL_OUT", "effects": [
+                        ["identity/sign-out", { "emit": { "success": "OUT_OK" } }],
+                        told("a", "ana", false), told("b", "bo", false), told("o", "cy", true),
                         ["emit", "PING", { "text": "hi" }], ["emit", "WHO", { "id": "@user.id" }]] }] } }],
           "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Signer" }, { "ref": "Teller" }, { "ref": "Writer" }] }] }
     ] }))
@@ -1601,11 +1605,19 @@ fn telling_program() -> OrbitalSchema {
 }
 
 /// Runs a dispatch on the guest's kernel as the Rust shell's guest host does.
-struct RunningHost(Arc<RuntimeKernel>);
+struct RunningHost {
+    kernel: Arc<RuntimeKernel>,
+    /// Answers outcomes whose emitting trait is registered nowhere.
+    ghost: bool,
+    legs: Legs,
+}
+
+/// Each open plain leg's viewer and the outcomes its steps made.
+type Legs = Arc<std::sync::Mutex<std::collections::HashMap<String, (Option<orbital_core_runtime::kernel::HostViewer>, DispatchOutcomes)>>>;
 
 impl GuestHost for RunningHost {
     fn kernel(&self) -> Arc<RuntimeKernel> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.kernel)
     }
     fn environment_of(&self, _: &str) -> Option<String> {
         None
@@ -1617,7 +1629,7 @@ impl GuestHost for RunningHost {
         Vec::new()
     }
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
-        self.0.reregister_schema(schema).map_err(|e| e.to_string())
+        self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
     fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
         done(Ok(Default::default()))
@@ -1625,8 +1637,16 @@ impl GuestHost for RunningHost {
     fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
         let orbital_core_runtime::kernel::guest_hosting::GuestDispatch { trait_name, row, event, payload, viewer, done, .. } = ask;
         let start = event_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, None, None, viewer.cloned());
-        match self.0.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false) {
-            Ok(reply) => reply.when_ready(move |landed| done(landed.map_err(|e| e.to_string()))),
+        let ghost = self.ghost;
+        match self.kernel.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false) {
+            Ok(reply) => reply.when_ready(move |landed| done(landed.map_err(|e| e.to_string()).map(|mut outcomes| {
+                if ghost {
+                    for (_, result) in &mut outcomes {
+                        result.emit_source = orbital_core_base::bus_event::BusEventSource::from_trait("Ghost");
+                    }
+                }
+                outcomes
+            }))),
             Err(_) => done(Err("the dispatch was not sent".to_string())),
         }
     }
@@ -1643,7 +1663,39 @@ impl GuestHost for RunningHost {
         done(Err("this guest's host opens no .lolo leg".to_string()))
     }
     fn step_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestStepLater<'_>) {
-        (ask.done)(Err("this guest's host runs no single step".to_string()))
+        let Some(leg) = ask.leg.map(str::to_string) else { return (ask.done)(Err("this guest's host runs a step of a leg only".to_string())) };
+        let viewer = self.leg_viewer(&leg);
+        let mut start = isolated_step_start(ask.trait_name.to_string(), None, ask.event.to_string(), ask.payload, None, None);
+        if let Some(viewer) = viewer {
+            start = start.around(move |turn, run| {
+                let _as_viewer = turn.enter_host_viewer(&viewer);
+                run(turn)
+            });
+        }
+        let (legs, done) = (Arc::clone(&self.legs), ask.done);
+        match self.kernel.program_turn().send_guest_dispatch(ViewerDispatch::new(None, None, start), false) {
+            Ok(reply) => reply.when_ready(move |landed| done(landed.map_err(|e| e.to_string()).inspect(|outcomes| {
+                if let Some(open) = legs.lock().unwrap().get_mut(&leg) {
+                    open.1.extend(outcomes.iter().cloned());
+                }
+            }))),
+            Err(_) => done(Err("the step was not sent".to_string())),
+        }
+    }
+    fn begin_plain(&self, _: &[String], _: &str, _: Value, _: Option<&str>) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+        self.legs.lock().unwrap().insert("leg-0".to_string(), Default::default());
+        Ok(from_json_value(&json!({ "leg": "leg-0" })).unwrap())
+    }
+    fn bind_leg(&self, leg: &str, viewer: orbital_core_runtime::kernel::HostViewer) -> Result<(), String> {
+        self.legs.lock().unwrap().get_mut(leg).ok_or("no such leg")?.0 = Some(viewer);
+        Ok(())
+    }
+    fn leg_viewer(&self, leg: &str) -> Option<orbital_core_runtime::kernel::HostViewer> {
+        self.legs.lock().unwrap().get(leg).and_then(|open| open.0.clone())
+    }
+    fn finish_plain(&self, leg: &str) -> Result<(DispatchOutcomes, String, String), String> {
+        let (_, outcomes) = self.legs.lock().unwrap().remove(leg).ok_or("no such leg")?;
+        Ok((outcomes, "Writer".to_string(), "WRITE".to_string()))
     }
     fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
         Ok(Default::default())
@@ -1665,6 +1717,11 @@ fn telling_opener(viewer: Option<&str>, hosted: bool) -> (Arc<RuntimeKernel>, Ve
 
 /// [`telling_opener`] whose guest is opened by `session` (`None`: by the program).
 fn telling_opener_in(session: Option<&'static str>, viewer: Option<&str>, hosted: bool) -> (Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
+    let (opener, handles, _) = telling_opener_with(session, viewer, hosted, false);
+    (opener, handles)
+}
+
+fn telling_opener_with(session: Option<&'static str>, viewer: Option<&str>, hosted: bool, ghost: bool) -> (Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>, Option<Arc<RunningHost>>) {
     let on = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
     let into = |address: &str, payload: serde_json::Value, success: &str| {
         json!([["program/dispatch", address, payload, { "guest": "@entity.guest" }, { "emit": { "success": success, "failure": "REFUSED" } }]])
@@ -1684,6 +1741,10 @@ fn telling_opener_in(session: Option<&'static str>, viewer: Option<&str>, hosted
                     on("OUT", into("Back.Signer.OUT", json!({}), "DONE")),
                     on("TELL", into("Back.Teller.TELL", json!({}), "TOLD")),
                     on("WRITE", into("Back.Writer.WRITE", json!({}), "TOLD")),
+                    on("TELL_OUT", into("Back.Teller.TELL_OUT", json!({}), "TOLD")),
+                    on("BEGIN", json!([["program/dispatch", "Back.Writer.WRITE", {}, { "guest": "@entity.guest", "lolo": "begin", "plain": true }, { "emit": { "success": "BEGUN", "failure": "REFUSED" } }]])),
+                    on("BEGUN", json!([["set", "@entity.leg", "@payload.value.leg"]])),
+                    on("FINISH", json!([["program/dispatch", "Back.Writer.WRITE", {}, { "guest": "@entity.guest", "lolo": "finish", "plain": true, "leg": "@entity.leg" }, { "emit": { "success": "TOLD", "failure": "REFUSED" } }]])),
                     on("TELL_NAMING", into("Back.Teller.TELL", json!({ "user": { "id": "bo" }, "viewer": "bo" }), "TOLD")),
                     on("DONE", json!([["set", "@entity.done", true]])),
                     on("TOLD", json!([["set", "@entity.got", "@payload.value"]]))
@@ -1692,17 +1753,20 @@ fn telling_opener_in(session: Option<&'static str>, viewer: Option<&str>, hosted
     .unwrap();
     let (opener, _sink, opener_handles) = served(program);
     let mut handles = vec![opener_handles];
+    let mut host = None;
     if hosted {
         let (kernel, _guest_sink, guest_handles) = served(telling_program());
         handles.push(guest_handles);
-        opener.set_guest_hosting(Arc::new(RunningHosting(Arc::new(RunningHost(kernel)))));
+        let running = Arc::new(RunningHost { kernel, ghost, legs: Default::default() });
+        host = Some(Arc::clone(&running));
+        opener.set_guest_hosting(Arc::new(RunningHosting(running)));
     }
     if let Some(id) = viewer {
         opener.host_turn(session).bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
     }
     let guest = serde_json::to_value(telling_program()).unwrap();
     act_from(&opener, Caller::session(session), "OPEN", from_json_value(&json!({ "program": guest })).unwrap());
-    (opener, handles)
+    (opener, handles, host)
 }
 
 /// Where an opener's event comes from: a viewer's session, or a program-session step working for an asker.
@@ -1732,6 +1796,13 @@ fn act_from(opener: &Arc<RuntimeKernel>, caller: Caller, event: &'static str, pa
     .unwrap_or_else(|why| panic!("{event}: {why}"));
     let entity = answered_entity(opener, caller);
     assert!(entity["refused"].is_null(), "{event}: {entity}");
+}
+
+/// [`act`] that may end in the opener's `REFUSED`.
+fn act_refusable(opener: &Arc<RuntimeKernel>, event: &'static str) {
+    let kernel = Arc::clone(opener);
+    bounded(event, move || crate::support::door::run(&kernel.program_turn(), "Opener", None, event, Value::Null).map(|_| ()).map_err(|e| e.to_string()))
+        .unwrap_or_else(|why| panic!("{event}: {why}"));
 }
 
 /// The opener instance `caller`'s completions step: its session's, else its asker's (EXEC-DIST-9).
@@ -1827,6 +1898,57 @@ fn a_signed_out_visitors_hosted_step_is_refused_a_write_its_rule_denies_the_anon
 #[test]
 fn control_a_signed_in_visitors_hosted_step_writes() {
     assert_eq!(writer_after_write(Some("ana")), json!("wrote"));
+}
+
+/// The write's completion the guest answers when its `.lolo` kernel runs `WRITE` as one plain leg.
+fn lolo_write(viewer: Option<&str>) -> Vec<String> {
+    let (opener, _handles, host) = telling_opener_with(None, viewer, true, false);
+    let host = host.expect("a hosted guest");
+    act(&opener, "BEGIN", Value::Null);
+    let (tx, rx) = std::sync::mpsc::channel();
+    host.step_later(orbital_core_runtime::kernel::guest_hosting::GuestStepLater { trait_name: "Writer", row: None, event: "WRITE", payload: Value::Null, tick: None, leg: Some("leg-0"), held: None, frame: None, done: Box::new(move |ran| drop(tx.send(ran.map(|_| ())))) });
+    rx.recv_timeout(Duration::from_secs(5)).expect("the step answers").expect("the step runs");
+    act(&opener, "FINISH", Value::Null);
+    let entity = opener_entity(&opener);
+    let emitted = entity["got"]["emitted"].as_array().unwrap_or_else(|| panic!("the guest answered: {entity}")).clone();
+    emitted.iter().filter_map(|e| e["event"].as_str().map(str::to_string)).collect()
+}
+
+#[test]
+fn a_signed_out_visitors_lolo_leg_step_is_refused_the_write_the_native_dispatch_refuses() {
+    let emitted = lolo_write(None);
+    assert!(emitted.contains(&"DENIED".to_string()) && !emitted.contains(&"WROTE".to_string()), "{emitted:?}");
+}
+
+#[test]
+fn control_a_signed_in_visitors_lolo_leg_step_writes() {
+    let emitted = lolo_write(Some("ana"));
+    assert!(emitted.contains(&"WROTE".to_string()) && !emitted.contains(&"DENIED".to_string()), "{emitted:?}");
+}
+
+fn rows_told_by_a_step_that_signs_out(hosted: bool) -> Vec<String> {
+    let (opener, _handles) = telling_opener_in(Some("tab"), Some("ana"), hosted);
+    let tab = Caller::session(Some("tab"));
+    persona_from(&opener, tab, "SIGN", "bo");
+    told_from(&opener, tab, "TELL_OUT").0
+}
+
+#[test]
+fn a_hosted_step_that_signs_out_is_judged_as_the_identity_it_started_with() {
+    assert_eq!(rows_told_by_a_step_that_signs_out(true), ["bo", "cy"]);
+}
+
+#[test]
+fn a_host_less_step_that_signs_out_is_judged_as_the_identity_it_started_with() {
+    assert_eq!(rows_told_by_a_step_that_signs_out(false), ["bo", "cy"]);
+}
+
+#[test]
+fn a_guest_answer_whose_emitting_trait_does_not_resolve_is_not_delivered_and_reports_the_fault() {
+    let (opener, _handles, _) = telling_opener_with(None, Some("ana"), true, true);
+    act_refusable(&opener, "TELL");
+    let entity = opener_entity(&opener);
+    assert!(entity["got"].is_null() && entity["refused"].to_string().contains("does not resolve"), "{entity}");
 }
 
 #[test]

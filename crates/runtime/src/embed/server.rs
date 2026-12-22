@@ -116,7 +116,7 @@ enum Owed {
     },
     /// The target of a keyed call the kernel runs: the call's own completion answers it.
     Work(Arc<KernelWork>),
-    /// A turn nobody posted (a delivery, a driver's pass): its own mailbox ends it.
+    /// A turn nobody posted (a delivery, a driver's pass, a unit one of those called): its own mailbox ends it.
     Unposted,
 }
 
@@ -576,24 +576,12 @@ impl Core {
 
     fn hear_unposted(&self) {
         let core = self.weakly();
-        self.kernel.on_unposted_ask(Arc::new(move |token| {
-            let Some(core) = core.upgrade() else { return };
-            core.watch_unposted(token);
-        }));
-    }
-
-    fn watch_unposted(&self, token: u64) {
-        let core = self.weakly();
-        let watched = self.kernel.notify_posted(token, Box::new(|_| {}), Box::new(move |notice| {
-            let Notice::Asking(asked) = notice else { return };
+        self.kernel.on_unposted_ask(Arc::new(move |asked| {
             let Some(core) = core.upgrade() else { return };
             let ticket = core.next_id();
-            core.answer_ready(ticket, core.park_owed(asked, token, Owed::Unposted));
+            core.answer_ready(ticket, core.park_owed(asked, asked, Owed::Unposted));
             core.tell_ready();
         }));
-        if let Err(error) = watched {
-            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %error, "an unposted turn's host asks have no runner to watch them");
-        }
     }
 
     /// Run a keyed call's kernel work: the kernel books the key, runs the work and releases the call's completion
@@ -2583,6 +2571,84 @@ mod program_context_tests {
         assert!(completions(&server).is_empty(), "the call waits on the target");
         server.resume(flight, random_replies(requests)).unwrap();
         assert_eq!(completions(&server), ["DONE"]);
+    }
+
+    /// Asks `1..=asks`: odd ones the host answers, even ones are later work the kernel starts, so each odd one is a
+    /// host stage of its own.
+    fn staged_batch(asks: u64) -> Vec<PendingRequest> {
+        (1..=asks)
+            .map(|n| {
+                let work = if n % 2 == 0 { GuestWorkOnce::later(Box::new(|done| done(Ok(Value::Null)))) } else { GuestWorkOnce::of(Box::new(|| Ok(Value::Null))) };
+                PendingRequest { id: RequestId::from_raw(n), request: IoRequest::GuestWork { op: "kernel/submit", work, key: None, site: None, reply: None } }
+            })
+            .collect()
+    }
+
+    /// A turn nobody posted, parked on `asks` as a kernel with no I/O pool hands it over.
+    fn unposted(asks: u64) -> Core {
+        let kernel = RuntimeKernel::host_asking_kernel();
+        let core = Core::of(Arc::clone(&kernel));
+        core.hear_unposted();
+        kernel.park_unposted_turn(staged_batch(asks));
+        core
+    }
+
+    fn next_flight(core: &Core) -> Option<(u64, Vec<PendingRequest>)> {
+        let next = core.ready.lock().pop_front();
+        next.map(|(_, answer, _)| awaiting(answer))
+    }
+
+    /// Answer every flight the turn hands over; how many there were.
+    fn answered_stages(core: &Core) -> usize {
+        let mut stages = 0;
+        while let Some((flight, requests)) = next_flight(core) {
+            let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Substrate(Ok(Value::Null)) }).collect();
+            assert!(core.resume_now(flight, replies).is_ok(), "flight {flight} is answered");
+            core.kernel.settle_host_work();
+            stages += 1;
+        }
+        assert!(core.flights.lock().is_empty(), "no flight is left held");
+        stages
+    }
+
+    #[test]
+    fn an_unposted_turns_every_host_stage_reaches_the_host() {
+        bounded(|| assert_eq!(answered_stages(&unposted(3)), 2));
+    }
+
+    #[test]
+    fn control_an_unposted_turn_with_one_host_stage_is_handed_over_once() {
+        bounded(|| assert_eq!(answered_stages(&unposted(1)), 1));
+    }
+
+    #[test]
+    fn a_called_unit_of_an_unposted_turn_reaches_the_host() {
+        bounded(|| {
+            let kernel = RuntimeKernel::host_asking_kernel();
+            let core = Core::of(Arc::clone(&kernel));
+            core.hear_unposted();
+            let reply = kernel.post_hit(None);
+            kernel.settle_host_work();
+            let (flight, requests) = next_flight(&core).expect("the called unit's ask is handed over");
+            assert!(matches!(requests[..], [PendingRequest { request: IoRequest::CallService { .. }, .. }]), "{requests:?}");
+            let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
+            assert!(core.resume_now(flight, replies).is_ok());
+            kernel.settle_host_work();
+            assert!(crate::kernel::scheduler::outcome(reply).is_ok(), "the delivery ends");
+            assert!(core.flights.lock().is_empty(), "no flight is left held");
+        });
+    }
+
+    #[test]
+    fn control_a_called_unit_of_a_posted_dispatch_is_not_handed_over_as_unposted() {
+        bounded(|| {
+            let kernel = RuntimeKernel::host_asking_kernel();
+            let core = Core::of(Arc::clone(&kernel));
+            core.hear_unposted();
+            let _reply = kernel.post_hit(Some(kernel.host_token().expect("the host answers")));
+            kernel.settle_host_work();
+            assert!(next_flight(&core).is_none(), "its poster hears it");
+        });
     }
 
     fn call_scope() -> CallScope {

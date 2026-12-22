@@ -261,6 +261,19 @@ impl GuestSpec {
     }
 }
 
+/// The whole environment a guest starts with (EXEC-CONC-7): the opener's value of each name it grants, under the
+/// `env` entries it passes. A name in neither is absent; a `None` entry is unset.
+#[cfg(feature = "std")]
+fn guest_env(opener: impl Fn(&str) -> Option<String>, granted: Option<&OsGrants>, passed: Vec<(String, Option<String>)>) -> Vec<(String, Option<String>)> {
+    let mut env: std::collections::BTreeMap<String, Option<String>> = granted
+        .into_iter()
+        .flat_map(|grants| grants.env.iter())
+        .filter_map(|name| opener(name).map(|value| (name.to_string(), Some(value))))
+        .collect();
+    env.extend(passed);
+    env.into_iter().collect()
+}
+
 /// The options that need a guest in this kernel, or a host of its own.
 fn check_guest_hosting(hosted: bool, budgeted: bool, serve: bool, split: bool) -> Result<(), AgentPortFailure> {
     if budgeted && hosted {
@@ -395,6 +408,13 @@ impl GuestBuild {
                 }
                 guest.set_cost_meter(self.cost_meter.clone());
                 guest.io.set_no_port_host();
+                #[cfg(feature = "std")]
+                if self.env.iter().any(|(_, value)| value.is_some()) {
+                    guest.set_os_anchors(orbital_core_base::os_grants::OsAnchors {
+                        env: orbital_core_base::os_grants::EnvSnapshot::default().overlaid(&self.env),
+                        ..Default::default()
+                    });
+                }
                 if self.local && !self.env.is_empty() {
                     guest.set_direct_os(Some(Arc::new(LocalGuestEnv::of(&self.env))));
                 }
@@ -718,6 +738,11 @@ impl crate::kernel::Turn<'_> {
         }
         let handed = self.handed_arenas(asked_arenas.as_ref())?;
         check_open_env(&env, opener_held.as_ref())?;
+        #[cfg(feature = "std")]
+        let env = {
+            let own = self.kernel().os_anchors().env;
+            guest_env(|name| own.get(name).map(str::to_string), granted.as_ref(), env)
+        };
         let hosting = if local { None } else { self.kernel().guest_hosting() };
         check_guest_hosting(hosting.is_some(), asked_budget.is_some(), serve, split)?;
         let opener_egress = self.kernel().egress();

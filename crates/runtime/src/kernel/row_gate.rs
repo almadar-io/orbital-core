@@ -887,7 +887,7 @@ impl RuntimeKernel {
                 Ok(false) => return false,
                 Ok(true) if emitted.payload.is_none() => return true,
                 Ok(true) => {
-                    let viewer = viewer.get_or_insert_with(|| self.host_turn(client).session_viewer().map_err(|e| e.to_string()));
+                    let viewer = viewer.get_or_insert_with(|| self.connection_viewer(client).map_err(|e| e.to_string()));
                     viewer.as_ref().map_err(String::clone).and_then(|viewer| {
                         self.strip_payload(emitted.source.as_ref(), &emitted.event, &mut emitted.payload, viewer).map_err(|fault| fault.to_string())
                     })

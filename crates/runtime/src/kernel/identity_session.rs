@@ -518,14 +518,20 @@ impl crate::kernel::Turn<'_> {
         let identity = self.starting_identity(None);
         identity.host_viewer.store(true, core::sync::atomic::Ordering::Relaxed);
         if let Some(program) = table_key(None) {
-            let own = viewer.opener_asks.then(|| self.kernel().records.identity(&program)).flatten();
-            let binding = match own {
-                Some(own @ IdentityBinding::Subject { .. }) => own,
-                _ => viewer.binding.clone(),
-            };
-            identity.commit(&program, binding);
+            identity.commit(&program, self.fixed_viewer(viewer).binding);
         }
         self.enter_run_identity(identity)
+    }
+
+    /// `viewer` as a run on this guest kernel holds it, read once when the run starts (EXEC-FIELD-3): entering the
+    /// result again, for a later step or the answer's judge, names the same identity whatever signed in or out since.
+    pub(super) fn fixed_viewer(&self, viewer: &HostViewer) -> HostViewer {
+        let program = viewer.opener_asks.then(|| table_key(None)).flatten();
+        let binding = match program.and_then(|program| self.kernel().records.identity(&program)) {
+            Some(own @ IdentityBinding::Subject { .. }) => own,
+            _ => viewer.binding.clone(),
+        };
+        HostViewer { binding, opener_asks: false }
     }
 
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
@@ -804,11 +810,18 @@ fn object_of<const N: usize>(fields: [(&str, Value); N]) -> Value {
 }
 
 impl RuntimeKernel {
-    /// The `@user` a step in `session` read, entered with `entered` when its host's viewer made it: entered the way the
-    /// step entered it, so a guest's answer is judged for no one else.
-    pub(super) fn step_user(&self, entered: Option<&HostViewer>, session: Option<&str>) -> Result<Value, KernelError> {
+    /// The identity a run in `session` starting now is fixed with (EXEC-FIELD-3), held to judge what it answers.
+    pub(super) fn run_start_identity(&self, session: Option<&str>) -> Arc<RunIdentity> {
+        let viewer = session.map(Arc::from);
+        self.host_turn(session).starting_identity(viewer.as_ref())
+    }
+
+    /// The `@user` a step in `session` read: of the identity `held` when its run fixed one, else entered with `entered`
+    /// when its host's viewer made it, so a guest's answer is judged for no one else.
+    pub(super) fn step_user(&self, entered: Option<&HostViewer>, held: Option<&Arc<RunIdentity>>, session: Option<&str>) -> Result<Value, KernelError> {
         let turn = self.host_turn(session);
         let _as_viewer = entered.map(|viewer| turn.enter_host_viewer(viewer));
+        let _as_run = held.map(|run| turn.enter_run_identity(Arc::clone(run)));
         turn.session_viewer()
     }
 }

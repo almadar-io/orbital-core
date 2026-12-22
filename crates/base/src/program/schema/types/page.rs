@@ -129,7 +129,12 @@ pub fn nav_entries<'a>(pages: impl IntoIterator<Item = &'a PageRef>) -> Vec<NavE
         if page.path.contains(':') || !seen.insert(page.path.clone()) {
             continue;
         }
-        entries.push(NavEntry { href: page.path.clone(), label: label.clone(), icon: page.icon.clone(), roles: page.roles.as_ref().map(|roles| roles.iter().map(|role| role.to_string()).collect::<Vec<String>>()) });
+        entries.push(NavEntry {
+            href: page.path.clone(),
+            label: label.clone(),
+            icon: page.icon.clone(),
+            roles: page.roles.as_ref().map(|roles| roles.iter().map(ToString::to_string).collect()),
+        });
     }
     entries
 }

@@ -8,7 +8,7 @@ use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
-use orbital_core_runtime::effects::{SubstrateFailure, SubstrateHandler};
+use orbital_core_runtime::effects::{ServiceCaller, ServiceHandler, SubstrateFailure, SubstrateHandler};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
 use orbital_core_runtime::kernel::RuntimeKernel;
@@ -204,9 +204,15 @@ fn submit(kernel: &RuntimeKernel, cmds: Json) -> Json {
     held(kernel, "Desk", None, "got")
 }
 
-/// A row's turn parks on its ask, so a later dispatch's reply does not wait for it: the host's settle does.
+/// Run what is runnable now; a turn parked on an ask is not waited for.
 fn settle(kernel: &RuntimeKernel) {
     kernel.settle_host_work();
+}
+
+/// Wait until the row has run the mail ahead of this: its mailbox is in order, and admits nothing while a turn of it
+/// waits on an ask, so a later dispatch's own reply comes after.
+fn row_ran(kernel: &RuntimeKernel, trait_name: &str, row: &str) {
+    let _ = door::run(&kernel.program_turn(), trait_name, Some(row), "SETTLED", Value::Null);
 }
 
 fn answers(got: &Json) -> Vec<Json> {
@@ -342,7 +348,7 @@ fn control_proc_submit_take_with_every_message_excepted_answers_null_and_keeps_t
 fn proc_submit_a_posted_message_nobody_takes_is_delivered_to_the_trait() {
     let kernel = proc_kernel(proc_all_granted());
     submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "post": { "id": "Line#r9", "message": { "event": "WORK" } } }]));
-    settle(&kernel);
+    row_ran(&kernel, "Line", "r9");
     assert_eq!(held(&kernel, "Line", Some("r9"), "me")["id"], json!("Line#r9"), "the row's WORK transition ran on the posted event");
 }
 
@@ -635,7 +641,7 @@ fn proc_down_a_monitored_row_that_ends_is_heard_by_its_monitors_listens_as_ended
 fn proc_down_a_monitored_rows_failed_turn_is_heard_as_crashed_with_its_error() {
     let kernel = monitored();
     submit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "BOOM", "payload": {} } } }]));
-    settle(&kernel);
+    row_ran(&kernel, "Line", "r9");
     let heard = taken(&kernel, "Watch#w1");
     assert_eq!((heard["event"].clone(), heard["payload"]["reason"].clone()), (json!("DOWN"), json!("crashed")), "{heard}");
     assert!(heard["payload"]["error"].as_str().is_some_and(|error| !error.is_empty()), "{heard}");
@@ -661,7 +667,7 @@ fn proc_down_a_listens_when_that_rejects_the_payload_does_not_fire() {
     let kernel = guarded_watch(json!(["=", "@payload.reason", "crashed"]));
     submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
     submit(&kernel, json!([{ "release": { "id": "Watch#w1" } }]));
-    settle(&kernel);
+    row_ran(&kernel, "Watch", "w1");
     assert_eq!(held(&kernel, "Watch", Some("w1"), "down"), Json::Null, "the guard saw reason ended and blocked the delivery");
 }
 
@@ -670,7 +676,7 @@ fn control_proc_down_a_matching_when_fires_and_its_with_mapping_is_applied() {
     let kernel = guarded_watch(json!(["=", "@payload.reason", "ended"]));
     submit(&kernel, json!([{ "drop": { "id": "Line#r9" } }]));
     submit(&kernel, json!([{ "release": { "id": "Watch#w1" } }]));
-    settle(&kernel);
+    row_ran(&kernel, "Watch", "w1");
     assert_eq!(held(&kernel, "Watch", Some("w1"), "down"), json!({ "who": "Line#r9" }));
 }
 
@@ -758,4 +764,95 @@ fn proc_down_a_monitored_session_that_ends_notifies_with_ended() {
     settle(&kernel);
     let down = held(&kernel, "Sentinel", None, "down");
     assert_eq!(down["reason"], json!("ended"), "{down}");
+}
+
+/// `body` on its own thread; the test fails, never hangs, when it has not ended in five seconds.
+fn bounded<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(body()));
+    ended.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|why| panic!("{what}: {why}"))
+}
+
+/// A substrate ask that says it began and answers only once released.
+struct Gated {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl SubstrateHandler for Gated {
+    fn run(&self, _op: &str, _args: &[Value]) -> Result<Value, SubstrateFailure> {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().recv_timeout(std::time::Duration::from_secs(20));
+        Ok(Value::Null)
+    }
+}
+
+// EXEC-CONC-9a: a settle owns no reply, so another caller's ask still out does not hold it; the dispatch that does own
+// the reply waits for the answer.
+#[test]
+fn a_settle_returns_while_another_dispatchs_ask_is_out_and_that_dispatch_waits_for_it() {
+    let (entered, began) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let mut config = KernelConfig::default();
+    config.substrate_handler = Some(Arc::new(Gated { entered, release: Mutex::new(released) }) as Arc<dyn SubstrateHandler>);
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+    kernel.register_schema(program()).expect("the program registers");
+    kernel.serve_here();
+    let (done, waiter) = std::sync::mpsc::channel();
+    let owner = Arc::clone(&kernel);
+    std::thread::spawn(move || done.send(door::run(&owner.program_turn(), "Desk", None, "INIT", Value::Null).map(|_| ())));
+    began.recv_timeout(std::time::Duration::from_secs(5)).expect("the ask began");
+    let other = Arc::clone(&kernel);
+    bounded("a settle waited for another dispatch's ask", move || other.settle_host_work());
+    assert!(waiter.try_recv().is_err(), "control: the dispatch's reply waits for its ask");
+    release.send(()).expect("the ask is waiting");
+    waiter.recv_timeout(std::time::Duration::from_secs(5)).expect("the dispatch ends").expect("the dispatch runs");
+    assert_eq!(kernel.program_turn().snapshot_trait("Desk", None).state, "booted");
+}
+
+/// A `call-service` handler that settles the kernel it answers for.
+struct Settling {
+    kernel: std::sync::OnceLock<std::sync::Weak<RuntimeKernel>>,
+    returned: std::sync::mpsc::Sender<()>,
+}
+
+impl ServiceHandler for Settling {
+    fn call(&self, _service: &str, _method: &str, _args: &Value, _key: Option<&str>, _caller: Option<&ServiceCaller>) -> Result<Value, String> {
+        if let Some(kernel) = self.kernel.get().and_then(std::sync::Weak::upgrade) {
+            kernel.settle_host_work();
+            let _ = self.returned.send(());
+        }
+        Ok(Value::Null)
+    }
+
+    fn cancel(&self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+// A keyed call is answered on a thread of its own: a settle there does not wait for its own answer.
+#[test]
+fn a_keyed_service_handler_that_settles_returns() {
+    let (returned, heard) = std::sync::mpsc::channel();
+    let handler = Arc::new(Settling { kernel: std::sync::OnceLock::new(), returned });
+    let mut config = KernelConfig::default();
+    config.service_handler = Some(Arc::clone(&handler) as Arc<dyn ServiceHandler>);
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+    kernel
+        .register_schema(
+            from_json_value(&json!({ "name": "settling", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Runner", "linkedEntity": "Job",
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["call-service", "svc", "work", {}, { "key": "job", "emit": { "success": "DONE" } }]] },
+                        { "from": "idle", "to": "idle", "event": "DONE" }] } }] }] }))
+            .unwrap(),
+        )
+        .expect("the program registers");
+    kernel.serve_here();
+    let _ = handler.kernel.set(Arc::downgrade(&kernel));
+    let owner = Arc::clone(&kernel);
+    bounded("the dispatch", move || door::run(&owner.program_turn(), "Runner", None, "GO", Value::Null).map(|_| ())).expect("the dispatch runs");
+    heard.recv_timeout(std::time::Duration::from_secs(5)).expect("the handler's settle returned");
 }

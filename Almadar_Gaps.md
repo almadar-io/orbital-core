@@ -647,6 +647,10 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   - Open occurrence (2026-12-22): a guest answer's `rendered` paints and `hostAsks` arguments are not judged (same limit as render trees elsewhere).
   - Open occurrence (2026-12-22): a hosted tick-stream pass is judged for the guest's program session because its outcomes carry no session.
   - Open occurrence (2026-12-22): a guest step that itself signs in or out is judged by the identity bound when it ends.
+  - Open occurrence (2026-12-22): guest tick answers read each session's identity after the pass (`kernel/guests/ticks.rs`), and `judge_emitted` (`kernel/guests/answer.rs`) discards `item_admitted`'s verdict and always passes `Receiver::Causing`, so a row-less event of a `@read none` or `server` entity from a program tick reaches the opener, who did not cause it.
+  - Open occurrence (2026-12-22): guest open and navigate answers are judged as the program.
+  - Open occurrence (2026-12-22): a wire leg's `clientId` selects the guest session whose rules judge live items (one `viewer_client` slot per guest, last writer wins).
+  - Open occurrence (2026-12-22): response and stream row filtering depends on the host's `wire` flag (`orbital-shell-rust` `runtime.rs`, `OrbitalServerRuntime.ts`, default false), so an outside input route that omits it answers unjudged rows; the kernel should derive the filter from the request channel.
   Severity: critical.
   Root cause: one-off.
   Evidence: finding.
@@ -816,7 +820,96 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-572`
+- **G-ORBITAL-CORE-572** [architectural] — The waiting worker lane (`MAX_WORKERS` = 64) can fill with workers that are all waiting on dispatches, so the dispatch that would free them only queues (`os-worker:saturated`). Owner: orbital-core runtime (`host/os_host/workers.rs`, `kernel/owners/host_asks.rs`). Symptom: deadlock; unkeyed `program/dispatch` is later work and holds no worker, so only a handler that blocks its thread on a dispatch (or a settle that waits in place, G-ORBITAL-CORE-573) reaches it. Reproduce: by reading, not run; 65 such blocking handlers on a calling-thread kernel. Class fix: a handler waiting on a dispatch is later work. Prevention rung: (3) verifiers: that case in exec_conc.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-573** [mechanical] — A settle still waits in place on other threads' turns and raw holds (`kernel/scheduler/here.rs` `drain`: `others()` counts running and holding), including on pool workers. Owner: orbital-core runtime. Symptom: `abandon`, `next` and `send_end_session` block while another thread holds a raw run (`hold_host_run`, `kernel/owners/host_door.rs`) across its host I/O, and each dispatch worker that settles keeps a lane slot and its `Landing`, so 64 of them fill the waiting lane. Reproduce: by reading, not run; hold a raw run on thread A and call `settle_host_work` on thread B. Fix: `settle` does not count `holding` (the releaser drains that process). Prevention rung: (3) verifiers: that case, bounded.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-574** [mechanical] — An unposted flight carries no session and no client id (`embed/server.rs`, `Owed::Unposted`), so ending the session does not remove it, and a batch of only kernel-started later work leaves one watch that never fires. Owner: orbital-core runtime. Symptom: the process stays `asking` until the host answers, a deferred outcome returns to no client, the asks carry no asker, and the watch entry stays. Reproduce: by reading, not run; a session delivery on a no-pool server, then end the session. Fix: take the scope from the parked turn when parking, and drop the watch when nothing can fire it. Prevention rung: (3) verifiers: an embed test that the ended session's flight is gone.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-575** [mechanical] — Dispatch stream effect items skip the browser projection the response gets: `effects/live_push.rs` `of_outcomes` builds `items` from raw outcomes, without `client_view` and `drop_unmounted`. Owner: orbital-core runtime. Symptom: a `wire` stream keeps renders of client-only traits, emits no browser hears and entries of unmounted traits, and rows in these are unjudged. Reproduce: by reading, not run; compare a `wire` stream's `event` and `effect` items with the response's `emittedEvents` and `clientEffectsByTrait`. Fix: build stream items from the projected and judged response. Prevention rung: (3) verifiers: that equality test.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-576** [architectural] — Delete notices are judged from one kernel-wide table of 4096 deleted rows (`kernel/deleted_rows.rs`), FIFO across entities and sessions. Owner: orbital-core runtime. Symptom: a bulk delete or a busy neighbour evicts rows before their notices are judged, the notice is withheld from everyone and client lists keep dead rows with no resync; without `std` no key is minted, so per-row notices are never delivered. Reproduce: by reading, not run; delete capacity+1 rows under a per-row read rule in one batch. Fix: keep the row with the item until published, or send a resync on a miss. Prevention rung: (3) verifiers: that case.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-577** [mechanical] — `publish_released` (`kernel/live.rs`) has no drop guard on `publishing`, and two publishers can hand their returned batches to the host channel out of order. Owner: orbital-core runtime. Symptom: a panic inside `live_publish` leaves `publishing = true` and that session's ordered stream stalls for good. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a test with a panicking publish.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-578** [mechanical] — `retain_ids` (`kernel/row_gate.rs`) reads through `self.io.find` off any step while judging a publish or response. Owner: orbital-core runtime. Symptom: on a store-driver entity the read fails closed and errors the stream or request; no program producing `data_refs` there was traced. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a test of `data_refs` judging over a store driver.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-579** [mechanical] — A union-by-name payload field in an emit contract yields no row site and no load error (only `entity_sites` rejects `by_name`; `kernel/row_gate.rs`). Owner: orbital-core runtime. Symptom: rows in such a field are delivered to peers unjudged with nothing reported. Reproduce: by reading, not run. Fix: the same load error for emit contracts. Prevention rung: (2) `orb validate` / load refusal.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: yes (orb validate rule).
+
+- **G-ORBITAL-CORE-580** [owner-decision] — A hosted guest can declare any environment name as a `secret` knob default and be handed the value: `env_value` falls back to the serving process's anchor env (`security/credentials.rs`, `host/os_host/mod.rs`, orbital-shell-rust `runtime.rs` `hand_in_credentials`). Owner: orbital-core runtime. Symptom: a guest opened with live integrations and naming `DATABASE_URL` is handed the server's value. How `HostGuests::open` scopes a guest's anchors was not read; confirm first. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a test that a guest's undeclared-by-host name is refused.
+  Severity: critical.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-581** [mechanical] — The delete pre-read `gone` is taken at prepare time (`effects/executor/persist_batch.rs`), so in the per-op fallback (no `write_batch`) an earlier write of the same run can change the row and the notice and `persist_written` are judged against the old version. Owner: orbital-core runtime. Reproduce: by reading, not run. Prevention rung: (3) verifiers: an update-then-delete batch under a row rule on a store without batch support.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-582** [mechanical] — Loose ends in the ask hand-off. Owner: orbital-core runtime (`kernel/owners/host_asks.rs`, `kernel/process_drive.rs`). Occurrences: (1) a refused `submit` drops `parked` and `landing` in no fixed order, so a settling drain can leave before the abandoned turn is mailed; (2) the `cfg`s disagree (`not(target_arch = "wasm32")` for `route_parked`, `not(all(std, not wasm32))` for the unposted hand-off), and a no_std non-wasm build takes both; (3) a wasm kernel with no hand-off answers in place inside the turn instead of refusing by name. Reproduce: by reading, not run. Prevention rung: (3) verifiers for (1); none for (2) and (3).
+  Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-583** [mechanical] — A guest plain leg's `finish` (`kernel/guests/dispatch.rs` `plain_leg`) does not check that the finisher is the asker who began, and `finish_plain` runs before the missing-viewer check. Owner: orbital-core runtime. Symptom: for a program-opened guest serving several askers, a known or guessed `leg-N` answers another asker's rows (whether a client can set `leg` through std-guest-session was not checked); an unbound leg is consumed and then errors. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a second asker finishing the first's leg is refused.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-584** [mechanical] — In the node host, a throw from `liveItemForClient` in `handDispatch` after the commit escapes `publishKernelResponse`, so the remaining items of that response are not published. Owner: orbital-shell-typescript (`hosts/node/src/runtime/OrbitalServerRuntime.ts`). Reproduce: by reading, not run. Fix: report the fault to the sink's path and continue. Prevention rung: (3) verifiers: a node test with a failing judgement.
+  Severity: low.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-585** [mechanical] — Tests of the 2026-12-22 scheduling and access repairs do not prove them. Owner: orbital-core runtime tests and orbital-shell-rust tests. Occurrences: (1) the thread-local mark test (`tests/exec_agent/owners_read.rs`) never parks, so it passes on the old code; (2) `an_abandoned_unposted_turn...` passes on the old code, `tell_unposted` -> `park_held_on_host_asks` has no test (compiled out natively), and the settle test covers only `settle_host_work`, not `abandon`, `send_end_session` or `next`; (3) `row_ran` (`owners_read.rs`, `sched_read.rs`) discards the dispatch result and has no bound, so a refusal can pass an absence assertion empty and a lost wake hangs the suite; (4) `lolo_write` asserts only DENIED or WROTE (no `finish` judgement of a refused row), `RunningHost` re-implements the shell's `step_later` so removing the shell's re-entry fails nothing, and the node sink tests are skipped without `MEMORY_KERNEL_PATH`; (5) the fixture's `create_policy` was widened to admit `@user.program` (`step_tests/exec_conc_guest_dispatches.rs`), and which step needed it is unchecked. Reproduce: by reading, not run. Prevention rung: (3) verifiers: each test shown red without its repair.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-586** [owner-decision] — The program codec's `$def`, tally, read, digest and count scratch stays thread-local (R016) because serde's seam passes no context to a nested `Serialize`/`Deserialize` impl. Owner: orbital-core base (`program/def_refs.rs`). Symptom: a plain `serde_json::to_vec` called inside a `Serialize` impl while a scope is open inherits the outer scope. Reproduction: a custom `Serialize` impl of A that calls `serde_json::to_vec(b)` under `to_vec_with_defs(a)`; no production impl does this, and scoped calls nest correctly (`a_scoped_call_inside_another_keeps_both_scopes`). Options: keep as codec scratch, or a full `Serializer` adapter keyed by a reserved newtype-struct name (the read flag stays unsolved). Prevention rung: the thread-bound wall in `workspace_grepwall.rs`.
+  Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+Next code: `G-ORBITAL-CORE-587`
 
 - **G-ORBITAL-CORE-384** [mechanical] — `client::client_core::tests::host_feed::a_keyed_completion_pushed_to_the_window_folds_into_its_state_and_paint` fails under a loaded parallel lib run and passes alone: `heard_until` polls the window 50 times 100 ms apart (wall clock), so a busy machine runs out the 5 s before the host's completion lands (seen 2026-12-18 in a filtered `cargo test -p orbital-core-runtime --lib -- callsite fold capture` run, load ~3.5; passed alone 0.22 s). Owner: orbital-core runtime tests (wait on the completion itself, or drive the host feed deterministically, not on a wall-clock budget). Reproduce: run the runtime lib suite while another cargo build loads the machine. Prevention rung: none (a test-harness timing defect).
   Severity: low.
