@@ -52,6 +52,7 @@ pub use asks::{
     Asker, CallVerdict, CompletionKind, CompletionOutcome, CompletionPayload, GuestKernel, GuestWorkFn, GuestWorkOnce, GuestReply, IoAnswer, IoRequest, ModelFailure, ModelFailureKind, PageFacts, RequestId,
 };
 pub(crate) use asks::host_call_parts;
+pub(crate) use asks::StartedWorks;
 pub use asks::LaterDone;
 pub(crate) use asks::GuestWorkLaterFn;
 #[cfg(feature = "wire-drivers")]

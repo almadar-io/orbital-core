@@ -241,6 +241,180 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
+/// An inbound answer as `program/dispatch` reports it: `{ status, body, headers? }`.
+pub fn inbound_answer_value(answer: InboundAnswer) -> Value {
+    let mut out = ValueMap::default();
+    out.insert("status".into(), Value::Int(answer.status.into()));
+    out.insert("body".into(), Value::string(answer.body));
+    if let Some(headers) = answer.headers {
+        let headers: ValueMap = headers.into_iter().map(|(name, value)| (name.into(), Value::string(value))).collect();
+        out.insert("headers".into(), Value::object(headers));
+    }
+    Value::object(out)
+}
+
+/// An inbound delivery whose dispatch failed: the failure's `(code, status)` and `kind` as every host names them.
+#[cfg(feature = "std")]
+pub fn inbound_dispatch_failed(error: &DispatchError) -> InboundAnswer {
+    let refusal = error.refusal();
+    let body = serde_json::json!({ "error": error.to_string(), "code": refusal.code, "kind": error.failure_kind().as_str() });
+    InboundAnswer { status: refusal.status, body: body.to_string(), stderr: None, headers: None, exit: None }
+}
+
+/// One delivery as it is posted ([`post_inbound`]).
+#[cfg(feature = "std")]
+pub struct InboundDelivery {
+    pub route: InboundRoute,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub credential: Option<String>,
+    /// The session the delivery names.
+    pub session: Option<String>,
+}
+
+/// Who a delivery is posted for and where ([`post_inbound`]).
+#[cfg(feature = "std")]
+pub struct InboundPost {
+    pub client: Option<String>,
+    pub locale: Option<String>,
+    pub to: super::viewer_dispatch::PostTo,
+}
+
+#[cfg(feature = "std")]
+type InboundRan = Box<dyn FnOnce(&DispatchOutcomes) + Send>;
+
+/// Post `delivery` from `turn` and hand `done` its answer once it is decided; no thread waits. A delivery whose handler
+/// runs in the session it names leaves as that session's turn, else as `turn` (EXEC-INBOUND-1).
+#[cfg(feature = "std")]
+pub fn post_inbound(kernel: Arc<RuntimeKernel>, turn: crate::kernel::Turn<'_>, delivery: InboundDelivery, post: InboundPost, done: Box<dyn FnOnce(InboundAnswer) + Send>) {
+    deliver_posted(kernel, turn, delivery, post, None, None, done)
+}
+
+/// [`post_inbound`]; `sent` names the step that sends it, `ran` sees what the delivering dispatch ran before `done`.
+#[cfg(feature = "std")]
+fn deliver_posted(
+    kernel: Arc<RuntimeKernel>,
+    turn: crate::kernel::Turn<'_>,
+    delivery: InboundDelivery,
+    post: InboundPost,
+    sent: Option<(super::process::Sender, super::process::Origin)>,
+    ran: Option<InboundRan>,
+    done: Box<dyn FnOnce(InboundAnswer) + Send>,
+) {
+    let InboundDelivery { route, headers, body, credential, session } = delivery;
+    let wait = kernel.await_inbound(&route);
+    let turn = match kernel.inbound_session(&route, session.as_deref()) {
+        Some(session) => turn.carrying(kernel.host_turn(Some(session))),
+        None => turn,
+    };
+    let start = inbound_start(Arc::clone(&kernel), route.clone(), headers, body, credential, session);
+    let dispatch = super::viewer_dispatch::ViewerDispatch::new(post.client, Some(wait.lineage()), start).in_locale(post.locale.as_deref());
+    let dispatch = match &sent {
+        Some((sender, origin)) => dispatch.sent_by(*sender, origin),
+        None => dispatch,
+    };
+    let reply = turn.post_dispatch(dispatch, post.to);
+    drop(turn);
+    reply.when_ready(move |landed| match landed {
+        Err(error) => done(inbound_dispatch_failed(&error)),
+        Ok(outcomes) => {
+            if let Some(ran) = ran {
+                ran(&outcomes);
+            }
+            if RuntimeKernel::inbound_answered(&route, &outcomes) {
+                done(RuntimeKernel::inbound_answer(&route, &outcomes))
+            } else {
+                wait.answer_then(outcomes, || false, done)
+            }
+        }
+    });
+}
+
+/// The live items of a delivery a program's own step sent, published through the host port.
+#[cfg(feature = "std")]
+fn publish_delivered(kernel: &RuntimeKernel, asker: &crate::resumable::Asker, trait_name: &str, event: &str, outcomes: &DispatchOutcomes) {
+    let mut response = crate::effects::response::EventResponse::from_process_results(outcomes, trait_name, event);
+    kernel.stamp_emitted_sources(&mut response);
+    let turn = kernel.asked_turn(asker);
+    let session = turn.thread_session();
+    turn.seal_pushed(trait_name, &mut response, outcomes, session.as_deref());
+    let items = kernel.live_items_of(&response, None);
+    drop(turn);
+    let runner = kernel.owner_runner.read().clone();
+    if let Some(runner) = runner.and_then(|runner| runner.upgrade()) {
+        runner.publish_live(items);
+    }
+}
+
+impl crate::kernel::Turn<'_> {
+    /// `program/dispatch { inbound }`: the kernel delivers it as its own work and no host is asked (EXEC-INBOUND-1).
+    /// Unkeyed the asking step parks until the answer is decided; keyed it comes as the call site's event.
+    #[cfg(feature = "std")]
+    pub(super) fn dispatch_inbound(&self, name: String, headers: ValueMap, body: String, session: Option<String>) -> Result<Value, orbital_core_base::agent_ports::AgentPortFailure> {
+        use orbital_core_base::agent_ports::AgentPortFailure;
+        let route = match self.kernel().inbound_route(&name) {
+            Ok(route) => route,
+            Err(refused) => return Ok(inbound_answer_value(refused)),
+        };
+        let looked = match &route.verifies {
+            Some(verifies) => self.step_io().secret(&verifies.credential, None).map(|value| value.map(|secret| secret.into_inner())),
+            None => Ok(None),
+        };
+        let credential = match RuntimeKernel::inbound_credential(&route, &LookedUp(looked)) {
+            Ok(credential) => credential,
+            Err(failed) => return Ok(inbound_answer_value(failed)),
+        };
+        let texts = headers
+            .iter()
+            .map(|(header, value)| match value {
+                Value::String(value) => Ok((header.to_string(), value.to_string())),
+                _ => Err(AgentPortFailure::plain(format!("program/dispatch: the inbound header {header} is not a string"))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let call = vec![Value::object(orbital_core_base::agent_ports::inbound_ask_of(name, body.clone(), headers, session.clone()))];
+        let kernel = self.shared_kernel()?;
+        let context = self.thread_context();
+        let tab = context.host().and_then(|host| host.client());
+        let asker = crate::resumable::Asker::new(self.asking_session()).in_context(context).serving(tab.as_deref(), self.thread_lineage());
+        let sender = if self.step_io().keyed_call() { super::process::Sender::DoesNotWait } else { super::process::Sender::Waits };
+        let origin = self.origin();
+        let delivery = InboundDelivery { route, headers: texts, body, credential, session };
+        let work = crate::resumable::GuestWorkOnce::asked(Box::new(move |answering, done| {
+            let done = super::guests::owed(done);
+            let turn = kernel.asked_turn(&asker).answering(answering);
+            let post = InboundPost {
+                client: asker.client().or(asker.session()).map(str::to_string),
+                locale: asker.locale().map(str::to_string),
+                to: super::viewer_dispatch::PostTo::Viewer,
+            };
+            let (publishing, asked_by) = (Arc::clone(&kernel), asker.clone());
+            let (trait_name, event) = (delivery.route.trait_name.clone(), delivery.route.event.clone());
+            let ran: InboundRan = Box::new(move |outcomes| publish_delivered(&publishing, &asked_by, &trait_name, &event, outcomes));
+            deliver_posted(Arc::clone(&kernel), turn, delivery, post, Some((sender, origin)), Some(ran), Box::new(move |answer| done(Ok(inbound_answer_value(answer)))));
+        }));
+        self.step_io()
+            .guest_work("program/dispatch", work, call)
+            .map(|answer| answer.unwrap_or(Value::Null))
+            .map_err(|refused| AgentPortFailure { error: refused.message, errors: refused.errors })
+    }
+
+    #[cfg(not(feature = "std"))]
+    pub(super) fn dispatch_inbound(&self, _: String, _: ValueMap, _: String, _: Option<String>) -> Result<Value, orbital_core_base::agent_ports::AgentPortFailure> {
+        Err(orbital_core_base::agent_ports::AgentPortFailure::plain("program/dispatch: this build delivers no inbound request"))
+    }
+}
+
+/// The one credential a route verifies, already looked up through the step's `Secret` ask.
+#[cfg(feature = "std")]
+struct LookedUp(Result<Option<String>, String>);
+
+#[cfg(feature = "std")]
+impl crate::secret_source::SecretSource for LookedUp {
+    fn secret(&self, _: &str) -> Result<Option<String>, String> {
+        self.0.clone()
+    }
+}
+
 #[cfg(feature = "std")]
 impl InboundWait {
     /// The lineage the delivery is begun in.
@@ -274,17 +448,18 @@ impl InboundWait {
 
     /// [`Self::answer`] with no deadline, handed to `done` once it is decided; no thread waits.
     pub fn answer_then(self, outcomes: DispatchOutcomes, ticks_wanted: impl Fn() -> bool + Send + Sync + 'static, done: Box<dyn FnOnce(InboundAnswer) + Send>) {
-        self.settle_without_reply(Arc::new(ticks_wanted));
-        let watched: Arc<dyn super::call::Poke + Send + Sync> = Arc::clone(&self.lineage) as Arc<dyn super::call::Poke + Send + Sync>;
-        self.wake.watch(&watched);
-        self.lineage.notify();
-        let slot = Arc::clone(&self.waiter.slot);
+        let InboundWait { waiter, lineage, pool: _, wake, _enrolled: enrolled } = self;
+        settle_check(Arc::clone(&lineage), Arc::clone(&waiter.slot), Arc::new(ticks_wanted));
+        let watched: Arc<dyn super::call::Poke + Send + Sync> = Arc::clone(&lineage) as Arc<dyn super::call::Poke + Send + Sync>;
+        wake.watch(&watched);
+        lineage.notify();
+        let slot = Arc::clone(&waiter.slot);
         slot.when_ready(Box::new(move || {
-            let _watched = watched;
-            let route = &self.waiter.route;
-            done(match self.waiter.slot.reply() {
+            let (_watched, _enrolled) = (watched, enrolled);
+            let route = &waiter.route;
+            done(match waiter.slot.reply() {
                 Some(Ok(answer)) => answer,
-                Some(Err(down)) => inbound_down_answer(&down, route, &self.waiter.failures.lock()),
+                Some(Err(down)) => inbound_down_answer(&down, route, &waiter.failures.lock()),
                 None => RuntimeKernel::inbound_answer(route, &outcomes),
             });
         }));
@@ -804,15 +979,60 @@ mod tests {
         assert!(wait.waiter.slot.reply().is_none());
     }
 
-    fn later_answering_dispatch(kernel: &RuntimeKernel, wait: &InboundWait) {
+    fn later_answering_dispatch(kernel: &RuntimeKernel, lineage: Arc<super::super::mount_barrier::MountLineage>) {
         let payload = from_json_value(&json!({ "headers": { "x-goog-resource-state": "exists" }, "verified": true })).unwrap();
         let turn = kernel.program_turn();
-        let _chain = turn.in_lineage(Some(wait.lineage()));
+        let _chain = turn.in_lineage(Some(lineage));
         turn.dispatch("Push", None, "PUSH", payload).unwrap();
     }
 
     const LATE_BODY: &str = r#"{"ok":true,"dispatched":true}"#;
     const WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn answered_later(wait: InboundWait, outcomes: DispatchOutcomes) -> std::sync::mpsc::Receiver<InboundAnswer> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        wait.answer_then(outcomes, || false, Box::new(move |answer| {
+            let _ = tx.send(answer);
+        }));
+        rx
+    }
+
+    #[test]
+    fn an_answer_emitted_after_answer_then_returned_reaches_its_caller() {
+        let (kernel, _route, wait, outcomes) = unanswered_delivery();
+        let lineage = wait.lineage();
+        let ticket = lineage.ticket();
+        let rx = answered_later(wait, outcomes);
+        later_answering_dispatch(&kernel, Arc::clone(&lineage));
+        drop(ticket);
+        let answer = rx.recv_timeout(WAIT_BOUND).expect("answered");
+        assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));
+    }
+
+    #[test]
+    fn control_an_answer_then_wait_nobody_answers_is_unanswered_once_its_last_ticket_goes() {
+        let (_kernel, _route, wait, outcomes) = unanswered_delivery();
+        let ticket = wait.lineage().ticket();
+        let rx = answered_later(wait, outcomes);
+        assert!(rx.try_recv().is_err(), "answered with a ticket open");
+        drop(ticket);
+        let answer = rx.recv_timeout(WAIT_BOUND).expect("answered");
+        let body: serde_json::Value = from_json_str(&answer.body).unwrap();
+        assert_eq!((answer.status, body["code"].as_str()), (500, Some("inbound-unanswered")));
+    }
+
+    #[test]
+    fn the_waiter_leaves_the_table_once_answer_then_has_answered() {
+        let (kernel, _route, wait, outcomes) = unanswered_delivery();
+        let lineage = wait.lineage();
+        let ticket = lineage.ticket();
+        let rx = answered_later(wait, outcomes);
+        assert_eq!(kernel.reply_waiters.lock().len(), 1, "the wait left the table before it was answered");
+        later_answering_dispatch(&kernel, Arc::clone(&lineage));
+        drop(ticket);
+        rx.recv_timeout(WAIT_BOUND).expect("answered");
+        assert_eq!(kernel.reply_waiters.lock().len(), 0, "the answered wait stayed in the table");
+    }
 
     /// G-ORB-472: a delivery with no answer and no open call left is answered, instead of parking its host forever.
     #[test]
@@ -891,7 +1111,7 @@ mod tests {
     fn control_a_late_answer_emitted_as_the_last_ticket_closes_is_still_the_answer() {
         let (kernel, _route, wait, outcomes) = unanswered_delivery();
         let ticket = wait.lineage().ticket();
-        later_answering_dispatch(&kernel, &wait);
+        later_answering_dispatch(&kernel, wait.lineage());
         drop(ticket);
         let answer = wait.answer(&outcomes, || false, Some(WAIT_BOUND));
         assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));
@@ -908,7 +1128,7 @@ mod tests {
                 tx.send(answer).unwrap();
             });
             assert!(rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "an open ticket holds the delivery");
-            later_answering_dispatch(&kernel, &wait);
+            later_answering_dispatch(&kernel, wait.lineage());
             drop(ticket);
             let answer = rx.recv_timeout(WAIT_BOUND).expect("answered");
             assert_eq!((answer.status, answer.body.as_str()), (200, LATE_BODY));

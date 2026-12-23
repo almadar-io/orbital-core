@@ -1328,5 +1328,6 @@
   "form.timeOfField": "وقت {{label}}",
   "form.timePlaceholder": "س س:د د",
   "dashboardLayout.noNotifications": "لا توجد إشعارات",
-  "dashboardLayout.seeAllNotifications": "عرض كل الإشعارات"
+  "dashboardLayout.seeAllNotifications": "عرض كل الإشعارات",
+  "flow.openLesson": "افتح الدرس"
 }

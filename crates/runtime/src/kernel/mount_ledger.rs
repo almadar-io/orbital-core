@@ -120,7 +120,8 @@ impl RuntimeKernel {
     }
 
     /// The client's mount ledger follows its requests (EXEC-TICK-4): a request that mounts ([`Self::request_mounts`])
-    /// mounts the traits it names for the client. A request naming no client is no client's mount (the host's own boot
+    /// mounts the traits it names for the client, and with a mount batch every trait of the page its route opens
+    /// (EXEC-SEED-8), each under its owning orbital, as the client's kernel holds them. A request naming no client is no client's mount (the host's own boot
     /// mount). A host calls it once the request is admitted, so a refused request leaves no entry.
     pub fn record_request_mount(&self, orbital: &str, request: &crate::effects::response::EventRequest) {
         let Some(client) = request.client_id.as_deref() else {
@@ -133,6 +134,11 @@ impl RuntimeKernel {
             Some(seeds) => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
             None => request.target_trait.iter().cloned().collect(),
         };
+        if let Some(page) = request.mount_batch().and_then(|_| self.program_turn().page_of_mount(request)) {
+            for (name, owner) in page.orbital_by_trait {
+                self.mount_client(client, &owner, [name]);
+            }
+        }
         self.mount_client(client, orbital, traits);
     }
 

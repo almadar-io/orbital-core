@@ -222,25 +222,13 @@ impl crate::kernel::Turn<'_> {
         &self,
         trait_name: &str,
     ) -> Option<crate::effects::response::LifecycleEvent> {
-        use crate::effects::response::LifecycleEvent;
         let def = self.kernel()
             .program()
             .trait_definitions
             .get(trait_name)
             .cloned()?;
         let state = self.mount_state_of(trait_name)?;
-        [
-            LifecycleEvent::Init,
-            LifecycleEvent::Load,
-            LifecycleEvent::Mount,
-        ]
-        .into_iter()
-        .find(|event| {
-            def.state_machine
-                .transitions
-                .iter()
-                .any(|t| t.event == event.as_str() && t.from.matches(&state))
-        })
+        Self::lifecycle_event_from(&def, &state)
     }
 
     /// What mounts when a host starts (EXEC-ENDPOINT-3): the traits of every endpoint whose

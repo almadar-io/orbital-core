@@ -1895,11 +1895,20 @@ fn a_persona_one_asker_signed_in_is_no_other_askers_in_a_program_owned_guest() {
     assert_eq!((owners, who.as_str()), (vec!["cy".to_string()], "anonymous"));
 }
 
+/// An opener of [`telling_program`] whose steps work for `visitor`, signed in as `viewer` when one is named.
+fn visitors_opener(viewer: Option<&str>, hosted: bool) -> (Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>, Caller) {
+    let (opener, handles) = telling_opener(None, hosted);
+    if let Some(id) = viewer {
+        opener.host_turn(Some("visitor")).bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
+    }
+    (opener, handles, Caller::asker("visitor"))
+}
+
 /// The guest's `Writer` state after the opener's `WRITE`: whether the `@create` rule let the step write its note.
 fn writer_after_write(viewer: Option<&str>, hosted: bool) -> serde_json::Value {
-    let (opener, _handles) = telling_opener(viewer, hosted);
-    act(&opener, "WRITE", Value::Null);
-    let entity = opener_entity(&opener);
+    let (opener, _handles, visitor) = visitors_opener(viewer, hosted);
+    act_from(&opener, visitor, "WRITE", Value::Null);
+    let entity = answered_entity(&opener, visitor);
     entity["got"]["states"]["Writer"].clone()
 }
 
@@ -1952,17 +1961,19 @@ fn control_the_guest_programs_own_leg_less_commit_still_writes() {
 
 /// The write's completion the guest answers when its `.lolo` kernel runs `WRITE` as one plain leg.
 fn lolo_write(viewer: Option<&str>) -> Vec<String> {
-    let (opener, _handles) = telling_opener(viewer, true);
-    act(&opener, "BEGIN", Value::Null);
-    act(&opener, "STEP", Value::Null);
+    // A visitor's own session, so the leg `BEGUN` records is in the instance `FINISH` steps.
+    let (opener, _handles) = telling_opener_in(Some("visitor"), viewer, true);
+    let visitor = Caller::session(Some("visitor"));
+    act_from(&opener, visitor, "BEGIN", Value::Null);
+    act_from(&opener, visitor, "STEP", Value::Null);
     let until = std::time::Instant::now() + Duration::from_secs(5);
-    while opener_entity(&opener)["done"] != json!(true) {
-        let entity = opener_entity(&opener);
+    while answered_entity(&opener, visitor)["done"] != json!(true) {
+        let entity = answered_entity(&opener, visitor);
         assert!(entity["refused"].is_null() && std::time::Instant::now() < until, "the step did not land: {entity}");
         std::thread::yield_now();
     }
-    act(&opener, "FINISH", Value::Null);
-    let entity = opener_entity(&opener);
+    act_from(&opener, visitor, "FINISH", Value::Null);
+    let entity = answered_entity(&opener, visitor);
     let emitted = entity["got"]["emitted"].as_array().unwrap_or_else(|| panic!("the guest answered: {entity}")).clone();
     emitted.iter().filter_map(|e| e["event"].as_str().map(str::to_string)).collect()
 }
@@ -2050,6 +2061,23 @@ fn a_host_less_step_that_signs_out_is_judged_as_the_identity_it_started_with() {
     assert_eq!(rows_told_by_a_step_that_signs_out(false), ["bo", "cy"]);
 }
 
+// The plain-leg door of EXEC-FIELD-1: a leg the signed-out program session begins itself runs as the guest's program.
+#[test]
+fn a_signed_out_host_programs_plain_leg_into_its_guest_is_a_program_step() {
+    let (opener, _handles) = telling_opener(None, true);
+    act(&opener, "BEGIN", Value::Null);
+    act(&opener, "STEP", Value::Null);
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while opener_entity(&opener)["done"] != json!(true) {
+        let entity = opener_entity(&opener);
+        assert!(entity["refused"].is_null() && std::time::Instant::now() < until, "the step did not land: {entity}");
+        std::thread::yield_now();
+    }
+    act(&opener, "FINISH", Value::Null);
+    let emitted = opener_entity(&opener)["got"]["emitted"].to_string();
+    assert!(emitted.contains("WROTE") && !emitted.contains("DENIED"), "{emitted}");
+}
+
 #[test]
 fn a_guest_answer_whose_emitting_trait_does_not_resolve_is_not_delivered_and_reports_the_fault() {
     let (opener, _handles, _) = telling_opener_with(None, Some("ana"), true, true);
@@ -2112,4 +2140,238 @@ fn control_an_identity_in_the_payload_changes_no_judge_of_a_host_less_guest() {
     let (opener, _handles) = telling_opener(Some("ana"), false);
     let (owners, who, ..) = told(&opener, "TELL_NAMING");
     assert_eq!((owners, who.as_str()), (vec!["ana".to_string(), "cy".to_string()], "ana"));
+}
+
+/// A guest whose `Walker` runs `walk` on `WALK`, opens `@payload.program` on `OPEN_INNER` and keeps what it hears.
+fn asking_walker(walk: serde_json::Value) -> serde_json::Value {
+    json!({ "name": "asking", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
+        "orbitals": [{ "name": "Back",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Walker", "linkedEntity": "Job",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN_INNER", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.inner", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "WALK", "effects": [walk] },
+                    { "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.heard", "@payload.value"], ["set", "@entity.seen", "@user.id"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }] } }],
+            "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }] }] }] })
+}
+
+fn submit_into_inner() -> serde_json::Value {
+    // A step reads the stored row, not what a dispatch set in the frame, so the handle travels in its payload.
+    json!(["kernel/submit", "@payload.inner", [{ "commit": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": {} } }], { "key": "inner", "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }])
+}
+
+/// A host-served opener holding the host-less guest `program`.
+fn opener_of_host_less(program: serde_json::Value) -> (Arc<RuntimeKernel>, Arc<RuntimeKernel>) {
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "grants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] } }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                    { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] },
+                    { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["kernel/submit", "@entity.guest", [{ "commit": "@payload.commit" }], { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.got", "@payload.value"]] }] } }] }]
+    }))
+    .unwrap();
+    let (opener, sink, handles) = served(opener);
+    std::mem::forget((sink, handles));
+    let open = from_json_value(&json!({ "program": program })).unwrap();
+    crate::support::door::run(&opener.program_turn(), "Opener", None, "OPEN", open).unwrap();
+    let entity = opener_entity(&opener);
+    let handle = entity["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {entity}"));
+    let guest = opener.guest_kernel(handle).expect("the guest is open");
+    (opener, guest)
+}
+
+/// The guest `Walker`'s `field` once it is set, the guest's queue served until then.
+fn walker_hears(guest: &RuntimeKernel, session: Option<&str>, field: &str) -> serde_json::Value {
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        guest.settle_host_work();
+        let held = serde_json::to_value(&guest.host_turn(session).snapshot_trait("Walker", None).entity).unwrap()[field].clone();
+        if !held.is_null() {
+            return held;
+        }
+        if std::time::Instant::now() >= until {
+            let walker = guest.host_turn(session).snapshot_trait("Walker", None);
+            panic!("the guest never heard `{field}`: Walker state {}, row {}", walker.state, serde_json::to_value(&walker.entity).unwrap());
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// `body` bounded to 5 s: a regression fails, never hangs.
+fn within_five_seconds(body: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        body();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5)).expect("the body hung or failed");
+}
+
+/// The host-less guest holding its own guest [`walking_program`], and that inner guest.
+fn guest_with_inner() -> (Arc<RuntimeKernel>, Arc<RuntimeKernel>, Arc<RuntimeKernel>, serde_json::Value) {
+    let (opener, guest) = opener_of_host_less(asking_walker(submit_into_inner()));
+    let program = from_json_value(&json!({ "program": serde_json::to_value(walking_program()).unwrap() })).unwrap();
+    crate::support::door::run(&guest.program_turn(), "Walker", None, "OPEN_INNER", program).unwrap();
+    let handle = walker_hears(&guest, None, "inner");
+    let inner = guest.guest_kernel(handle.as_str().expect("a handle")).expect("the inner guest is open");
+    let handle = json!(handle.as_str());
+    (opener, guest, inner, handle)
+}
+
+fn walk_commit(inner: &serde_json::Value, session: Option<&str>) -> Value {
+    let mut commit = json!({ "trait": "Walker", "from": "idle", "event": "WALK", "payload": { "inner": inner } });
+    if let Some(session) = session {
+        commit["session"] = json!(session);
+    }
+    from_json_value(&json!({ "commit": commit })).unwrap()
+}
+
+// EXEC-CONC-1: a host-less guest's keyed work is answered later, as a message to the row that asked.
+#[test]
+fn a_host_less_guests_keyed_commit_into_its_own_guest_lands_and_its_completion_is_heard() {
+    within_five_seconds(|| {
+        let (opener, guest, inner, handle) = guest_with_inner();
+        crate::support::door::run(&opener.program_turn(), "Opener", None, "SUBMIT", walk_commit(&handle, None)).unwrap();
+        let heard = walker_hears(&guest, None, "heard");
+        assert!(heard["answers"][0]["step"].is_object(), "the inner commit answered: {heard}");
+        assert_eq!(inner.program_turn().snapshot_trait("Walker", None).state, "touched");
+    });
+}
+
+/// What the boot `Walker` heard of the row its keyed commit's completion creates (`@create server`), the commit
+/// submitted by an opener run in `session` (`None`: its signed-out program session).
+fn created_by_a_host_less_keyed_completion(session: Option<&'static str>) -> serde_json::Value {
+    let mut program = asking_walker(submit_into_inner());
+    let orbital = &mut program["orbitals"][0];
+    orbital["auxiliaryEntities"] = json!([
+        { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        { "name": "Note", "persistence": "persistent", "collection": "notes", "read_policy": true, "update_policy": true, "delete_policy": true,
+          "access_waivers": { "create_server": "the program's own rows" }, "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] }
+    ]);
+    for transition in orbital["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap() {
+        if transition["event"] == "SUBMITTED" {
+            transition["effects"] = json!([["persist", "create", "Note", { "body": "hi" }, { "emit": { "success": "WROTE", "failure": "NOT_WRITTEN" } }]]);
+        }
+    }
+    orbital["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().extend([
+        json!({ "from": "idle", "to": "idle", "event": "WROTE", "effects": [["set", "@entity.heard", "wrote"]] }),
+        json!({ "from": "idle", "to": "idle", "event": "NOT_WRITTEN", "effects": [["set", "@entity.heard", "refused"]] }),
+    ]);
+    let (opener, mut guest) = opener_of_host_less(program.clone());
+    let turn = || match session {
+        Some(session) => opener.host_turn(Some(session)),
+        None => opener.program_turn(),
+    };
+    let asking = || serde_json::to_value(&turn().snapshot_trait("Opener", None).entity).unwrap();
+    if session.is_some() {
+        // The asking session holds its own opener row, so it opens its own guest of the same program.
+        crate::support::door::run(&turn(), "Opener", None, "OPEN", from_json_value(&json!({ "program": program })).unwrap()).unwrap();
+        let entity = asking();
+        let handle = entity["guest"].as_str().unwrap_or_else(|| panic!("the visitor's guest opened: {entity}"));
+        guest = opener.guest_kernel(handle).expect("the visitor's guest is open");
+    }
+    let inner_program = from_json_value(&json!({ "program": serde_json::to_value(walking_program()).unwrap() })).unwrap();
+    crate::support::door::run(&guest.program_turn(), "Walker", None, "OPEN_INNER", inner_program).unwrap();
+    let handle = walker_hears(&guest, None, "inner");
+    let inner = guest.guest_kernel(handle.as_str().expect("a handle")).expect("the inner guest is open");
+    crate::support::door::run(&turn(), "Opener", None, "SUBMIT", walk_commit(&json!(handle.as_str()), None)).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        guest.settle_host_work();
+        let walker = guest.program_turn().snapshot_trait("Walker", None);
+        let row = serde_json::to_value(&walker.entity).unwrap();
+        if !row["heard"].is_null() {
+            return row["heard"].clone();
+        }
+        if std::time::Instant::now() >= until {
+            let asked = inner.program_turn().snapshot_trait("Walker", None);
+            panic!(
+                "the completion never landed: the asking step answered {}; Walker {} {row}; inner Walker {} {}",
+                asking(), walker.state, asked.state, serde_json::to_value(&asked.entity).unwrap()
+            );
+        }
+        std::thread::yield_now();
+    }
+}
+
+// G-ORBITAL-CORE-611
+#[test]
+fn a_signed_out_visitors_host_less_keyed_completion_on_a_guest_boot_trait_creates_nothing() {
+    within_five_seconds(|| assert_eq!(created_by_a_host_less_keyed_completion(Some("visitor")), json!("refused")));
+}
+
+#[test]
+fn control_a_program_steps_host_less_keyed_completion_on_a_guest_boot_trait_creates_the_row() {
+    within_five_seconds(|| assert_eq!(created_by_a_host_less_keyed_completion(None), json!("wrote")));
+}
+
+// A contained step's `os/` ask is refused, never handed to a driver that could run it.
+#[test]
+fn a_contained_steps_unkeyed_os_wait_is_refused() {
+    within_five_seconds(|| {
+        let wait = json!(["os/wait", 7, { "emit": { "success": "SUBMITTED", "failure": "REFUSED" } }]);
+        let (opener, _guest) = opener_of_host_less(asking_walker(wait));
+        let commit = from_json_value(&json!({ "commit": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": {} } })).unwrap();
+        crate::support::door::run(&opener.program_turn(), "Opener", None, "SUBMIT", commit).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        while opener_entity(&opener)["got"].is_null() {
+            assert!(std::time::Instant::now() < until, "the opener never heard its commit");
+            std::thread::yield_now();
+        }
+        let got = opener_entity(&opener)["got"].clone();
+        let emits = got["answers"][0]["step"]["emits"].as_array().cloned().unwrap_or_default();
+        assert!(emits.iter().any(|emit| emit["event"] == "REFUSED") && !emits.iter().any(|emit| emit["event"] == "SUBMITTED"), "{got}");
+    });
+}
+
+#[test]
+fn a_stepped_guest_atom_that_opens_its_own_guest_gets_it() {
+    within_five_seconds(|| {
+        let walk = json!(["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]);
+        let (opener, _guest) = opener_of_host_less(asking_walker(walk));
+        let commit = from_json_value(&json!({ "commit": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": { "program": serde_json::to_value(walking_program()).unwrap() } } })).unwrap();
+        crate::support::door::run(&opener.program_turn(), "Opener", None, "SUBMIT", commit).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        while opener_entity(&opener)["got"].is_null() {
+            assert!(std::time::Instant::now() < until, "the opener never heard its commit");
+            std::thread::yield_now();
+        }
+        let got = opener_entity(&opener)["got"].clone();
+        let emits = got["answers"][0]["step"]["emits"].as_array().cloned().unwrap_or_default();
+        assert!(emits.iter().any(|emit| emit["event"] == "OPENED"), "the stepped guest's open answered: {got}");
+    });
+}
+
+// Control: a dry step keeps nothing, so it cannot wait for a later completion.
+#[test]
+fn a_frame_that_cannot_park_is_still_refused_guest_work_naming_its_op() {
+    within_five_seconds(|| {
+        let (opener, _guest, inner, handle) = guest_with_inner();
+        let request = from_json_value(&json!({ "request": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": { "inner": handle } } })).unwrap();
+        crate::support::door::run(&opener.program_turn(), "Opener", None, "STEP", request).unwrap();
+        let got = opener_entity(&opener)["got"].clone();
+        assert!(got.to_string().contains("kernel/submit: this host starts no guest kernels"), "{got}");
+        assert_ne!(inner.program_turn().snapshot_trait("Walker", None).state, "touched", "{got}");
+    });
+}
+
+// EXEC-FIELD-3: the completion runs as the run that asked, not as a fresh program session.
+#[test]
+fn a_parked_guest_commits_completion_runs_as_the_asking_runs_viewer() {
+    within_five_seconds(|| {
+        let (opener, guest, _inner, handle) = guest_with_inner();
+        guest.host_turn(Some("visitor")).bind_test_identity(from_json_value(&json!({ "id": "ana" })).unwrap());
+        crate::support::door::run(&opener.program_turn(), "Opener", None, "SUBMIT", walk_commit(&handle, Some("visitor"))).unwrap();
+        assert_eq!(walker_hears(&guest, Some("visitor"), "seen"), json!("ana"));
+    });
 }

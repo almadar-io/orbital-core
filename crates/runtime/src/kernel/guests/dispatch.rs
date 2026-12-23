@@ -18,15 +18,13 @@ pub(crate) fn run_session_later(
     let SessionAsk { targets, event, payload, row, leg, reply } = ask;
     // Run off the asking turn, the guest's work logs under its own tags.
     let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
-    // A guest over its own rows resolves its grants against this process and its own environment, placed by a message
-    // of the guest's own.
+    // A guest over its own rows resolves its grants against this process's directories, placed by a message of the
+    // guest's own; its environment and command lookup stay the ones fixed at open.
     #[cfg(feature = "std")]
     if session.source.is_some() {
         in_guest(&session.kernel, |turn| {
-            let env = turn.kernel().os_anchors().env;
-            let process = orbital_core_base::os_grants::OsAnchors::of_process();
-            let tools = process.guest_tools();
-            turn.kernel().set_os_anchors(orbital_core_base::os_grants::OsAnchors { env, tools, ..process })
+            let held = turn.kernel().os_anchors();
+            turn.kernel().set_os_anchors(orbital_core_base::os_grants::OsAnchors { env: held.env, tools: held.tools, ..orbital_core_base::os_grants::OsAnchors::of_process() })
         });
     }
     if let Some(leg) = leg {
@@ -591,7 +589,7 @@ impl crate::kernel::Turn<'_> {
                 let payload = self.kernel().copy_into(session, &given)?;
                 let row = guest_row(args)?;
                 let (host, guest, event) = (Arc::clone(host), Arc::clone(&session.kernel), event.to_string());
-                let asker = self.host_viewer(session.opener_session.as_deref());
+                let asker = self.guest_run_viewer(session.opener_session.as_deref());
                 let (legs, began) = (session.plain_legs.clone(), self.leg_asker());
                 self.guest_work(
                     "program/dispatch",
@@ -599,7 +597,7 @@ impl crate::kernel::Turn<'_> {
                     Box::new(move |done| {
                         let done = owed(done);
                         in_guest(&guest, move |turn| {
-                            let viewer = turn.fixed_viewer(&asker);
+                            let viewer = asker.map(|asker| turn.fixed_viewer(&asker));
                             match named.map_or_else(|| turn.traits_handling(&event), Ok) {
                                 Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref()).and_then(|begun| {
                                     let leg = begun.get("leg").and_then(Value::as_str).ok_or_else(|| {
@@ -622,7 +620,7 @@ impl crate::kernel::Turn<'_> {
                 session.plain_legs.close(leg);
                 let embedded = session.route.read().embedded.clone();
                 let orbitals = painter_orbitals(&session.kernel, &outcomes);
-                guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: &event, ran_as: RanAs::Session { entered: Some(&viewer), held: None, session: None } }, AnswerContext::default())
+                guest_answer(&session.kernel, &orbitals, &embedded, Stepped { outcomes: &outcomes, seed_trait: &seed_trait, event: &event, ran_as: RanAs::Session { entered: viewer.as_ref(), held: None, session: None } }, AnswerContext::default())
             }
             Some("abandon") => abandon_leg(host.as_ref(), options),
             other => Err(failure(format!("program/dispatch: a plain leg's lolo is \"begin\", \"finish\" or \"abandon\", not {other:?}"))),
@@ -703,8 +701,8 @@ impl crate::kernel::Turn<'_> {
         let GuestDelivery { targets, event, payload, row, leg } = delivery;
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         // Who this run's steps are, fixed where the dispatch is asked, hosted or not (EXEC-FIELD-3).
-        let asker = self.host_viewer(session.opener_session.as_deref());
-        let carried = GuestSession { host_viewer: Some(session.kernel.program_turn().fixed_viewer(&asker)), ..session.clone() };
+        let asker = self.guest_run_viewer(session.opener_session.as_deref());
+        let carried = GuestSession { host_viewer: asker.map(|asker| session.kernel.program_turn().fixed_viewer(&asker)), ..session.clone() };
         let session = &carried;
         let guest = &session.kernel;
         let keyed = self.step_io().keyed_call();

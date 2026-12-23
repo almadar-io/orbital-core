@@ -1825,11 +1825,7 @@ fn holds_session(requester: &Requester, session: &str) -> bool {
 /// program session, its one instance's session, whatever session it worked for; the asking client still receives its
 /// result. A viewer's own step's ask completes in that viewer's session (EXEC-DIST-9, G-ORBITAL-CORE-236).
 fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Arc<Requester>) -> Arc<Requester> {
-    if requester.session().is_none() || !requester.context.program_step() || !kernel.program_wide(&site.trait_name) {
-        return requester;
-    }
-    let asker = requester.asker_held().or_else(|| requester.session_held());
-    let context = requester.context.stepping_as(None, asker.clone(), asker.is_none() && requester.lineage.is_none());
+    let Some(context) = kernel.program_wide_context(site, &requester.context) else { return requester };
     Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_call: requester.store_call.clone(), context, receiver: requester.receiver.clone() })
 }
 

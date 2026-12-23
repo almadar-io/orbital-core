@@ -40,6 +40,30 @@ enum GuestWorkForm {
     Own(crate::kernel::dispatch_run::OwnStart),
 }
 
+/// Works [`GuestWorkOnce::start_all`] started: their answers, in the works' order.
+pub(crate) struct StartedWorks<T> {
+    #[cfg(feature = "std")]
+    lineage: Arc<crate::kernel::mount_barrier::MountLineage>,
+    answers: Vec<Arc<orbital_core_base::sync::Mutex<Option<T>>>>,
+}
+
+impl<T: Send + 'static> StartedWorks<T> {
+    /// Serve `kernel`'s schedulers from a host's thread until every work has answered.
+    pub(crate) fn serve(self, kernel: &crate::kernel::RuntimeKernel, unanswered: impl Fn(Option<&crate::kernel::KernelError>) -> T) -> Vec<T> {
+        #[cfg(feature = "std")]
+        let diverged = kernel.await_lineage(&self.lineage, crate::kernel::mount_barrier::Until::Settled).err();
+        #[cfg(not(feature = "std"))]
+        let diverged: Option<crate::kernel::KernelError> = {
+            let _ = kernel;
+            None
+        };
+        self.answers
+            .iter()
+            .map(|answer| answer.lock().take().unwrap_or_else(|| unanswered(diverged.as_ref())))
+            .collect()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct GuestWorkOnce(Arc<orbital_core_base::sync::Mutex<Option<GuestWorkForm>>>);
 
@@ -111,9 +135,14 @@ impl GuestWorkOnce {
         if works.is_empty() {
             return Vec::new();
         }
+        Self::start_all(works, start).serve(kernel, unanswered)
+    }
+
+    /// Start each work and wait for none: an asker whose process the works may post to serves them once its ask is answered.
+    pub(crate) fn start_all<W, T: Send + 'static>(works: &[W], start: impl Fn(&W, Box<dyn FnOnce(T) + Send>)) -> StartedWorks<T> {
         #[cfg(feature = "std")]
         let lineage = Arc::new(crate::kernel::mount_barrier::MountLineage::default());
-        let answers: Vec<_> = works
+        let answers = works
             .iter()
             .map(|work| {
                 let answer = Arc::new(orbital_core_base::sync::Mutex::new(None));
@@ -128,19 +157,11 @@ impl GuestWorkOnce {
                 answer
             })
             .collect();
-        #[cfg(feature = "std")]
-        let diverged = kernel.await_lineage(&lineage, crate::kernel::mount_barrier::Until::Settled).err();
-        #[cfg(not(feature = "std"))]
-        let diverged: Option<crate::kernel::KernelError> = {
-            let _ = kernel;
-            None
-        };
-        answers
-            .iter()
-            .map(|answer| {
-                answer.lock().take().unwrap_or_else(|| unanswered(diverged.as_ref()))
-            })
-            .collect()
+        StartedWorks {
+            #[cfg(feature = "std")]
+            lineage,
+            answers,
+        }
     }
 
     pub(crate) fn unanswered() -> crate::effects::executor::SubstrateFailure {

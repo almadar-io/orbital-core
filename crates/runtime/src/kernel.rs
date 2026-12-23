@@ -338,6 +338,8 @@ struct Sessions {
 struct SessionMount {
     awaiting: HashSet<String>,
     held: HashMap<String, Vec<CascadeItem>>,
+    /// The traits whose lifecycle step this kernel has run since they last entered the mount.
+    ran: HashSet<String>,
     /// Route mounts whose `$MOUNT` work is running for this session: it precedes every seed's lifecycle step (EXEC-SEED-7), so
     /// nothing is held while one is.
     announcing: usize,
@@ -348,6 +350,7 @@ impl SessionMount {
     /// still awaits when it posts. Held deliveries for a trait the client has
     /// since initialized are released (its INIT may never reach this host),
     /// except the request's own lifecycle target, held until its step runs.
+    /// A leg's list never re-marks a trait this kernel has run (EXEC-SEED-2).
     fn sync(&mut self, awaiting: HashSet<String>, lifecycle_targets: &[&str]) -> Vec<CascadeItem> {
         let mut next = awaiting;
         for t in lifecycle_targets {
@@ -355,6 +358,7 @@ impl SessionMount {
                 next.insert(t.to_string());
             }
         }
+        next.retain(|t| !self.ran.contains(t));
         let mut released = Vec::new();
         for t in self.awaiting.iter().filter(|t| !next.contains(*t)) {
             released.extend(self.held.remove(t).unwrap_or_default());

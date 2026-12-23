@@ -180,10 +180,7 @@ impl RuntimeKernel {
     /// The id of the identity row `@user.id` reads in `session`: the subject it is signed in as; `None` for a session with no signed-in member.
     fn session_subject(&self, session: &str) -> Option<Arc<str>> {
         let key = orbital_core_base::session_key::SessionKey::viewer(session).ok()?;
-        match self.records.identity(&key)? {
-            super::super::identity_session::IdentityBinding::Subject { subject, .. } => Some(subject),
-            super::super::identity_session::IdentityBinding::Anonymous => None,
-        }
+        self.records.identity(&key)?.subject().cloned()
     }
 
     /// A session ends (EXEC-DIST-20): each program-wide trait that listens for `$SESSION_FREED` is sent `{ clientId, userId? }` through

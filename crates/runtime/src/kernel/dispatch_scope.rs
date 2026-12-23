@@ -173,6 +173,9 @@ pub(super) struct ProcessRecords {
     ended_live: RwLock<HashMap<String, (super::LiveFrames, f64)>>,
     /// Bumped when something every frame reads changes (the registered entity defaults): a record not made yet reads it too.
     frame_epoch: std::sync::atomic::AtomicU64,
+    /// How many times the persistent `[identity]` entity was written: a row read before the last one is not kept by a
+    /// session. 32 bits, so a run's note of it fits in `RunIdentity`'s padding.
+    identity_writes: std::sync::atomic::AtomicU32,
     /// The processes that may hold a row armed on each deadline tick: every one that does, and perhaps some emptied since
     /// (pruned when a take finds them empty or their record goes). Written under the record's lock, after it, so the
     /// lock order is the table, a record, then this; a reader copies it out before it locks a record.
@@ -245,6 +248,14 @@ impl ProcessRecords {
 
     pub(super) fn frame_epoch(&self) -> u64 {
         self.frame_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn note_identity_write(&self) {
+        self.identity_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn identity_writes(&self) -> u32 {
+        self.identity_writes.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(super) fn read<R>(&self, session: &SessionKey, f: impl FnOnce(&ProcessState) -> R) -> Option<R> {
@@ -583,6 +594,25 @@ impl ProcessRecords {
     /// Binds `binding` to `session`; answers what it was bound to before.
     pub(super) fn set_identity(&self, session: &SessionKey, binding: super::identity_session::IdentityBinding) -> Option<super::identity_session::IdentityBinding> {
         self.write(session, |record| record.identity.replace(binding))
+    }
+
+    /// The one rule for a persistent identity's row kept by a session (EXEC-IDENTITY-1): `row`, noted at `since` identity
+    /// writes, is kept only while that is still the count, compared under the record's write, so a write either refuses
+    /// it here or finds it held and drops it. `signs_in` binds `subject`; otherwise only the session's own cold binding of
+    /// `subject` takes the row.
+    pub(super) fn keep_identity_row(&self, session: &SessionKey, subject: &Arc<str>, row: std::borrow::Cow<'_, orbital_core_base::value::Value>, since: u32, signs_in: bool) {
+        use super::identity_session::IdentityBinding;
+        if signs_in {
+            // Bound cold first: the sweep finds a session only once it is indexed.
+            self.set_identity(session, IdentityBinding::Subject { subject: Arc::clone(subject), user: None });
+        }
+        self.identity_mut(session, |binding| {
+            if let IdentityBinding::Subject { subject: held, user: slot @ None } = binding {
+                if held == subject && self.identity_writes() == since {
+                    *slot = Some(row.into_owned());
+                }
+            }
+        });
     }
 
     /// Puts back what `session` was bound to: `None` unbinds it and creates no record.
@@ -1922,6 +1952,65 @@ mod session_end_tests {
         assert!(entity_row(&kernel, "both"));
     }
 
+    /// [`keyed_rows`] with its entity the persistent `[identity]`.
+    fn keyed_identity_rows() -> Arc<RuntimeKernel> {
+        let mut schema = serde_json::to_value(keyed_rows_schema(false)).unwrap();
+        schema["orbitals"][0]["entity"] = serde_json::json!({ "name": "Row", "persistence": "persistent", "identity": true, "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+            "fields": [{ "name": "id", "type": "string" }] });
+        let kernel = kernel();
+        kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
+        kernel
+    }
+
+    /// Binds `cara` with a held identity row, and answers a probe for whether her session still holds one.
+    fn cara_holds_a_row(kernel: &RuntimeKernel) -> impl Fn() -> bool + '_ {
+        use super::super::identity_session::IdentityBinding;
+        let cara = key("cara");
+        kernel.records.set_identity(&cara, IdentityBinding::Subject { subject: Arc::from("u1"), user: Some(orbital_core_base::value::Value::string("row")) });
+        move || matches!(kernel.records.identity(&cara), Some(IdentityBinding::Subject { user: Some(_), .. }))
+    }
+
+    // EXEC-IDENTITY-1: the delete a session's end makes of an identity row is a write of the identity entity.
+    #[test]
+    fn a_session_end_that_deletes_an_identity_row_drops_the_held_rows() {
+        let kernel = keyed_identity_rows();
+        open_row(&kernel, "ana", "solo");
+        assert!(entity_row(&kernel, "solo"), "control: the identity row exists");
+        let held = cara_holds_a_row(&kernel);
+        kernel.free_session("ana");
+        assert!(!entity_row(&kernel, "solo"), "control: the row went with ana");
+        assert!(!held(), "a session still holds a row read before the delete");
+    }
+
+    #[test]
+    fn control_a_session_end_that_deletes_no_identity_row_keeps_the_held_rows() {
+        let kernel = keyed_identity_rows();
+        open_row(&kernel, "ana", "both");
+        open_row(&kernel, "ben", "both");
+        let held = cara_holds_a_row(&kernel);
+        kernel.free_session("ana");
+        assert!(entity_row(&kernel, "both"));
+        assert!(held());
+    }
+
+    #[test]
+    fn a_keyed_row_made_in_the_identity_entity_is_an_identity_write() {
+        let kernel = keyed_identity_rows();
+        let held = cara_holds_a_row(&kernel);
+        open_row(&kernel, "ana", "made");
+        assert!(entity_row(&kernel, "made"), "control: the row was made");
+        assert!(!held());
+    }
+
+    #[test]
+    fn control_a_keyed_row_made_in_another_entity_keeps_the_held_rows() {
+        let kernel = keyed_rows(false);
+        let held = cara_holds_a_row(&kernel);
+        open_row(&kernel, "ana", "made");
+        assert!(entity_row(&kernel, "made"), "control: the row was made");
+        assert!(held());
+    }
+
     /// An entity source that records, at each delete, whether its kernel already reads `session` as ended.
     struct EndWatch {
         inner: InMemoryEntityCache,
@@ -2409,6 +2498,49 @@ mod fact_index_tests {
         assert_eq!(kernel.records.instances_of(&SessionKey::Program, "Other").len(), 3, "control: another trait's instances stay");
         assert_eq!(kernel.records.fact_visits.load(SeqCst), 3, "a record emptied by the drop stayed indexed");
         assert_eq!(kernel.records.instances_of(&SessionKey::viewer("tab-7").expect("an ordinary viewer id"), "View").len(), 1, "control: a session lists its own instance");
+    }
+
+    /// A sign-in stopped where it enters the fact index, an identity write and its sweep's look at the index run there.
+    /// Answers the sessions that sweep saw and what the sign-in left bound.
+    fn sign_in_stopped_at_the_index(write: bool) -> (usize, Option<super::identity_session::IdentityBinding>) {
+        let records = Arc::new(ProcessRecords::default());
+        let session = SessionKey::viewer("ana").expect("an ordinary viewer id");
+        let held = records.facts.read();
+        let since = records.identity_writes();
+        let signing_in = {
+            let (records, session) = (records.clone(), session.clone());
+            std::thread::spawn(move || {
+                let row = orbital_core_base::value::Value::string("admin row");
+                records.keep_identity_row(&session, &Arc::from("u1"), std::borrow::Cow::Owned(row), since, true);
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // A waiting writer refuses new readers.
+        while records.facts.try_read().is_some() {
+            assert!(std::time::Instant::now() < deadline, "the sign-in never reached the fact index");
+            std::thread::yield_now();
+        }
+        if write {
+            records.note_identity_write();
+        }
+        let swept = held.identity.len();
+        drop(held);
+        signing_in.join().expect("the sign-in ends");
+        (swept, records.identity(&session))
+    }
+
+    #[test]
+    fn a_first_sign_in_the_sweep_cannot_see_yet_keeps_no_row_read_before_the_write() {
+        let (swept, bound) = sign_in_stopped_at_the_index(true);
+        assert_eq!(swept, 0, "the sweep does not list the session yet");
+        assert_eq!(bound, Some(super::identity_session::IdentityBinding::Subject { subject: Arc::from("u1"), user: None }));
+    }
+
+    #[test]
+    fn control_a_first_sign_in_with_no_write_keeps_its_row() {
+        let (_, bound) = sign_in_stopped_at_the_index(false);
+        let user = Some(orbital_core_base::value::Value::string("admin row"));
+        assert_eq!(bound, Some(super::identity_session::IdentityBinding::Subject { subject: Arc::from("u1"), user }));
     }
 
     #[test]

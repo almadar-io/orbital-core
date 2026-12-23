@@ -2844,6 +2844,53 @@ fn g_cross_1302_a_kept_store_that_never_answers_does_not_keep_the_page_closed() 
     assert!(late.iter().any(|out| matches!(out, ClientOut::Done { .. })), "edge: it is still taken: {late:?}");
 }
 
+fn reported_unanswered(outs: &[ClientOut]) -> bool {
+    outs.iter().any(|out| matches!(out, ClientOut::Failed { message, .. } if message.contains("did not answer")))
+}
+
+fn kept_locale(code: &str) -> ClientIn {
+    ClientIn::Kept { identity: None, locale: Some(code.into()), trails: None, unread: None }
+}
+
+/// G-CROSS-1304: an answer posted before the run that passes the deadline is taken first, not timed out; the page opens
+/// once, in the kept locale.
+#[test]
+fn g_cross_1304_a_kept_answer_posted_before_a_late_run_is_taken_not_timed_out() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(100);
+    taken(&port);
+    port.post(kept_locale("ar"));
+    port.run(100 + super::port::KEPT_WAIT_MS + 500);
+    let outs = taken(&port);
+    assert!(!reported_unanswered(&outs), "the store answered: {outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    assert_eq!(page_locales(&outs), [Some("ar".to_string())], "{outs:?}");
+}
+
+/// Control of G-CROSS-1304: an answer posted after the deadline's run is too late for that page; it opens in the route's
+/// locale, and the late kept locale then enters it again (EXEC-SEED-9).
+#[test]
+fn control_a_kept_answer_posted_after_the_deadline_run_arrives_too_late() {
+    let port = routed_port();
+    port.post(ClientIn::KeptPending);
+    port.post(navigate("/notes"));
+    port.run(100);
+    taken(&port);
+    port.run(100 + super::port::KEPT_WAIT_MS + 500);
+    let outs = taken(&port);
+    assert!(reported_unanswered(&outs), "{outs:?}");
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "{outs:?}");
+    assert_eq!(page_locales(&outs), [Some("en".to_string())], "{outs:?}");
+    port.post(kept_locale("ar"));
+    port.run(9_000);
+    let late = taken(&port);
+    assert!(!reported_unanswered(&late), "reported once: {late:?}");
+    assert_eq!(seeds_mounted(&late), ["ListTrait"], "{late:?}");
+    assert_eq!(page_locales(&late), [Some("ar".to_string())], "{late:?}");
+}
+
 /// Edge: an unreadable kept store ends the wait like a read one, and still reports its reason.
 #[test]
 fn edge_g_cross_1302_an_unreadable_kept_store_ends_the_wait() {

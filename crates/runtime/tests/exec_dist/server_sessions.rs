@@ -519,13 +519,14 @@ fn paged_schema() -> OrbitalSchema {
     from_json_value(&paged).unwrap()
 }
 
-/// An empty mount batch that names a route sets a fresh session up and seeds nothing.
+/// An empty mount batch that names a route sets a fresh session up and seeds nothing; the page it opened is held all the
+/// same (EXEC-TICK-6).
 #[test]
 fn g_cross_706_an_empty_route_mount_sets_a_fresh_session_up() {
     let server = EmbeddedServer::new(paged_schema()).unwrap();
     let route_mount = EventRequest { event: "$MOUNT".to_string(), client_id: Some("tab-a".to_string()), mount: Some(Vec::new()), route: Some("/".to_string()), ..Default::default() };
     done(server.start("Main", route_mount).unwrap());
-    assert!(!server.kernel().trait_mounted("Editor"), "an empty mount mounts no trait");
+    assert!(server.kernel().trait_mounted("Editor"), "the opened page's trait is held");
     done(server.start("Main", request("SET", "tab-a", Some("app"))).unwrap());
     assert_eq!(name_in(&done(server.start("Main", request("LOOK", "tab-a", None)).unwrap())), json!("app"));
 }

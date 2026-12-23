@@ -24,14 +24,18 @@ struct OwnDispatch {
 }
 
 impl Turn<'_> {
-    /// Dispatch `input` with `payload` as the asking step's viewer, answered `{ ok, emitted }` or `{ ok: false, error }`.
-    pub(super) fn dispatch_own(&self, input: ExternalInput, payload: Value, reply: Option<GuestReply>) -> Result<Value, AgentPortFailure> {
-        let kernel = self
-            .kernel().owners
+    /// This kernel as the work of a `program/dispatch` holds it.
+    pub(super) fn shared_kernel(&self) -> Result<Arc<RuntimeKernel>, AgentPortFailure> {
+        self.kernel().owners
             .program()
             .upgrade()
             .or_else(|| self.kernel().self_ref.read().clone().and_then(|own| own.upgrade()))
-            .ok_or_else(|| AgentPortFailure::plain("program/dispatch: this kernel is not shared, so it can send no dispatch".to_string()))?;
+            .ok_or_else(|| AgentPortFailure::plain("program/dispatch: this kernel is not shared, so it can send no dispatch".to_string()))
+    }
+
+    /// Dispatch `input` with `payload` as the asking step's viewer, answered `{ ok, emitted }` or `{ ok: false, error }`.
+    pub(super) fn dispatch_own(&self, input: ExternalInput, payload: Value, reply: Option<GuestReply>) -> Result<Value, AgentPortFailure> {
+        let kernel = self.shared_kernel()?;
         let context = self.thread_context();
         let tab = context.host().and_then(|host| host.client());
         let asker = Asker::new(self.asking_session()).in_context(context).serving(tab.as_deref(), self.thread_lineage());
@@ -600,15 +604,137 @@ mod tests {
     }
 
     #[test]
-    fn control_the_request_and_inbound_forms_still_ask_the_host() {
-        for (effect, args) in [
-            (json!(["program/dispatch", "Desk.Target.HIT", { "title": "x" }, { "orbital": "Desk", "targetTrait": "Target", "event": "HIT" }, routes()]), 3),
-            (json!(["program/dispatch", { "inbound": "h", "body": "{}", "headers": {} }, routes()]), 1),
-        ] {
-            let served = served(effect, false);
-            go(&served, None);
-            assert_eq!(*served.asked.lock(), [("program/dispatch".to_string(), args)]);
-            assert!(served.live.lock().is_empty());
+    fn control_the_request_form_still_asks_the_host() {
+        let served = served(json!(["program/dispatch", "Desk.Target.HIT", { "title": "x" }, { "orbital": "Desk", "targetTrait": "Target", "event": "HIT" }, routes()]), false);
+        go(&served, None);
+        assert_eq!(*served.asked.lock(), [("program/dispatch".to_string(), 3)]);
+        assert!(served.live.lock().is_empty());
+    }
+
+    /// `Asker`'s `GO` runs `effect`; `Who` handles the inbound name `who` with `handler`, in the boot page when `boot`.
+    /// `Who`'s `beat` is a `[background]` tick that would answer a delivery left in `waiting`.
+    fn served_inbound(effect: serde_json::Value, handler: serde_json::Value, boot: bool) -> Served {
+        let traits = if boot { json!([{ "ref": "Asker" }, { "ref": "Who" }]) } else { json!([{ "ref": "Asker" }]) };
+        let done = if effect[2].get("key").is_some() { "@payload" } else { "@payload.value" };
+        let program = json!({ "name": "own", "inbound": ["who"], "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "got", "type": "object", "properties": { "ok": { "type": "boolean" } } }] },
+            "traits": [
+                { "name": "Asker", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [effect] },
+                    { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", done]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.got", "@payload"]] }] } },
+                { "name": "Who", "linkedEntity": "Note",
+                  "emits": [{ "event": "ANSWERED" }, { "event": "NOTE_SAVED" }],
+                  "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "appliesTo": ["waiting"], "effects": [["emit", "ANSWERED", { "status": 200, "body": "late" }]] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                    "events": [{ "key": "WHO", "inbound": { "name": "who", "answers": "ANSWERED" } }],
+                    "transitions": [handler] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": traits }] }] });
+        serve(&program, false)
+    }
+
+    fn says_who() -> serde_json::Value {
+        json!({ "from": "idle", "to": "idle", "event": "WHO", "effects": [["emit", "ANSWERED", { "status": 200, "body": "@user.id" }]] })
+    }
+
+    fn deliver_who(client: Option<&str>) -> serde_json::Value {
+        let mut ask = json!({ "inbound": "who", "body": "{}", "headers": {} });
+        if let Some(client) = client {
+            ask["clientId"] = json!(client);
         }
+        json!(["program/dispatch", ask, routes()])
+    }
+
+    fn sign_in(served: &Served, session: &str, id: &str) {
+        served.kernel.host_turn(Some(session)).bind_test_identity(from_json_value(&json!({ "id": id })).expect("a user"));
+    }
+
+    #[test]
+    fn an_inbound_delivery_is_run_by_the_kernel_and_asks_the_host_nothing() {
+        let served = served_inbound(deliver_who(None), says_who(), true);
+        let got = go(&served, None);
+        assert_eq!(got["status"], json!(200), "{got}");
+        assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
+    }
+
+    #[test]
+    fn an_inbound_delivery_naming_no_session_runs_as_the_program() {
+        for boot in [true, false] {
+            let served = served_inbound(deliver_who(None), says_who(), boot);
+            sign_in(&served, "s2", "alice");
+            let got = go(&served, None);
+            assert_eq!(got["body"], json!("anonymous"), "{got}");
+        }
+    }
+
+    #[test]
+    fn an_inbound_delivery_naming_a_session_runs_as_that_viewer() {
+        for boot in [true, false] {
+            let served = served_inbound(deliver_who(Some("s2")), says_who(), boot);
+            sign_in(&served, "s2", "alice");
+            let got = go(&served, None);
+            assert_eq!(got["body"], json!("alice"), "boot {boot}: {got}");
+        }
+    }
+
+    #[test]
+    fn control_a_sessions_step_cannot_name_the_session_a_delivery_runs_as() {
+        let served = served_inbound(deliver_who(Some("s2")), says_who(), false);
+        let got = go(&served, Some("s1"));
+        assert!(got["error"].as_str().unwrap_or_default().contains("not-program-session"), "{got}");
+        assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
+    }
+
+    #[test]
+    fn a_keyed_inbound_delivery_answers_the_call_sites_route() {
+        let effect = json!(["program/dispatch", { "inbound": "who", "body": "{}", "headers": {} }, { "key": "k1", "emit": { "success": "DONE", "failure": "REFUSED" } }]);
+        let served = served_inbound(effect, says_who(), true);
+        start(&served, None);
+        let got = completed(&served, None);
+        assert_eq!((&got["key"], &got["value"]["status"]), (&json!("k1"), &json!(200)), "{got}");
+        assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
+    }
+
+    #[test]
+    fn a_hook_only_a_tick_would_answer_is_answered_inbound_unanswered_at_once() {
+        let waits = json!({ "from": "idle", "to": "waiting", "event": "WHO", "effects": [] });
+        let got = go(&served_inbound(deliver_who(None), waits, true), None);
+        assert_eq!(got["status"], json!(500), "{got}");
+        assert!(got["body"].as_str().unwrap_or_default().contains("inbound-unanswered"), "{got}");
+    }
+
+    #[test]
+    fn a_failing_handler_answers_its_status_on_the_success_route() {
+        let fails = json!({ "from": "idle", "to": "idle", "event": "WHO", "effects": [["emit", "ANSWERED", { "status": 403, "body": "no" }]] });
+        let got = go(&served_inbound(deliver_who(None), fails, true), None);
+        assert_eq!((&got["status"], &got["body"]), (&json!(403), &json!("no")), "{got}");
+        let unknown = json!(["program/dispatch", { "inbound": "nobody", "body": "{}", "headers": {} }, routes()]);
+        let got = go(&served_inbound(unknown, says_who(), true), None);
+        assert_eq!(got["status"], json!(404), "{got}");
+    }
+
+    #[test]
+    fn control_a_malformed_delivery_takes_the_failure_route() {
+        let malformed = json!(["program/dispatch", { "inbound": "who", "verb": "POST" }, routes()]);
+        let got = go(&served_inbound(malformed, says_who(), true), None);
+        assert!(got.get("status").is_none() && got["error"].is_string(), "{got}");
+    }
+
+    #[test]
+    fn a_deliverys_live_items_reach_the_host_once() {
+        let saves = json!({ "from": "idle", "to": "idle", "event": "WHO", "effects": [
+            ["persist", "create", "Note", {}, { "emit": { "success": "NOTE_SAVED" } }],
+            ["emit", "ANSWERED", { "status": 200, "body": "saved" }]] });
+        let served = served_inbound(deliver_who(None), saves, true);
+        go(&served, None);
+        assert_eq!(served.live.lock().iter().flatten().filter(|item| item.event == "NOTE_SAVED").count(), 1);
+    }
+
+    #[test]
+    fn control_a_delivery_that_writes_nothing_publishes_no_live_item() {
+        let served = served_inbound(deliver_who(None), says_who(), true);
+        go(&served, None);
+        assert!(served.live.lock().iter().all(|batch| batch.is_empty()));
     }
 }

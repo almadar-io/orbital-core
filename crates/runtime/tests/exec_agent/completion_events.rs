@@ -897,7 +897,7 @@ mod agent_ports {
     }
 
     #[test]
-    fn an_inbound_dispatch_asks_the_host_to_deliver_and_answers_the_handlers_status_and_body() {
+    fn an_inbound_dispatch_is_answered_by_the_kernel_and_asks_the_host_nothing() {
         let fixture: Json = from_json_str(VECTORS).unwrap();
         let host = Arc::new(Recording {
             asked: Mutex::new(Vec::new()),
@@ -906,15 +906,8 @@ mod agent_ports {
         let effect = json!(["program/dispatch", { "inbound": "github", "body": "{}", "headers": { "x-sig": "s" } }, options()]);
         let (state, got) = run_hosted(&fixture, effect, Some(host.clone()));
         assert_eq!(state, "done", "{got}");
-        assert_eq!(got["value"], json!({ "status": 202, "body": "queued" }));
-        assert_eq!(
-            host.asked.lock().clone(),
-            [(
-                "program/dispatch".to_string(),
-                json!([{ "inbound": "github", "body": "{}", "headers": { "x-sig": "s" } }])
-            )],
-            "the host is asked for the delivery, never an address"
-        );
+        assert_eq!(got["value"], json!({ "status": 404, "body": "{\"error\":\"Unknown hook provider: github\"}" }));
+        assert!(host.asked.lock().is_empty(), "no host is asked to deliver");
         let refused =
             json!(["program/dispatch", { "inbound": "github", "verb": "POST" }, options()]);
         let host = Arc::new(Recording {

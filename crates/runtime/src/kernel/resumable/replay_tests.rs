@@ -906,10 +906,10 @@ fn guest_commit_in(contained: bool) -> (Result<Option<Value>, String>, bool) {
 }
 
 #[test]
-fn a_commit_into_a_guest_from_a_guest_with_no_host_ends_with_the_unprovided_refusal_never_parked() {
+fn a_commit_into_a_guest_from_a_guest_with_no_host_parks_for_its_drive() {
     let (out, ran) = guest_commit_in(true);
-    assert_eq!(out, Err("program/dispatch: this host starts no guest kernels".to_string()));
-    assert!(!ran, "no host starts the guest, so its work never runs");
+    assert_eq!(out, Err(AWAITING_HOST.to_string()));
+    assert!(!ran, "the drive serves it, never the ask point");
 }
 
 #[test]

@@ -318,12 +318,47 @@ impl crate::kernel::Turn<'_> {
                         Err(error) => tail(self, Err(error)),
                         Ok(Progress::Done(outcomes)) => tail(self, Ok(outcomes)),
                         Ok(Progress::Await { mut continuation, requests }) => {
-                            // A guest with no host starts nothing: every ask it cannot answer is unprovided.
                             let hostless = continuation.run.contained.is_some();
-                            let later = !hostless && requests.iter().any(|p| p.request.is_later_work());
+                            // A contained step's `os/` ask is never later work: it is refused here, and guest work asked
+                            // beside it is refused with it, since a batch is answered whole.
+                            let refused_os = requests.iter().find_map(|p| match &p.request {
+                                IoRequest::Os { op, .. } if hostless && p.request.is_later_work() => Some(*op),
+                                _ => None,
+                            });
+                            let later = refused_os.is_none() && requests.iter().any(|p| p.request.is_later_work());
                             if !requests.is_empty() && !later {
-                                let answer = |request: &IoRequest| if hostless { self.kernel().answer_hostless(request) } else { self.kernel().io.answer_here(request) };
+                                let held: core::cell::RefCell<Option<Box<crate::kernel::keyed_parks::KeyedHold>>> = Default::default();
+                                let answer = |request: &IoRequest| {
+                                    if !hostless {
+                                        return self.kernel().io.answer_here(request);
+                                    }
+                                    if let (Some(op), IoRequest::Guest { .. } | IoRequest::GuestWork { .. }) = (refused_os, request) {
+                                        let message = format!("this step's asks are refused together: {}", orbital_core_base::os::OsError::no_os_host(op).message);
+                                        return IoAnswer::Substrate(Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, message)));
+                                    }
+                                    // A dry step keeps nothing, so no completion of it may step the guest later.
+                                    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                                    if continuation.run.contained.as_ref().is_some_and(|step| step.held.is_none()) {
+                                        if let Some((deferred, hold)) = self.start_hostless_keyed(request, &continuation.run.context, continuation.run.dispatch_id()) {
+                                            if let Some(hold) = hold {
+                                                let mut held = held.borrow_mut();
+                                                match held.as_mut() {
+                                                    Some(holding) => holding.absorb(*hold),
+                                                    None => *held = Some(hold),
+                                                }
+                                            }
+                                            return deferred;
+                                        }
+                                    }
+                                    self.kernel().answer_hostless(request)
+                                };
                                 let replies = requests.iter().map(|p| IoReply { id: p.id, answer: answer(&p.request) }).collect();
+                                if let Some(hold) = held.into_inner() {
+                                    match continuation.keyed.as_mut() {
+                                        Some(holding) => holding.absorb(*hold),
+                                        None => continuation.keyed = Some(hold),
+                                    }
+                                }
                                 accept_into(&mut continuation, replies, &|request, answer| self.kernel().checked_answer(request, answer))?;
                                 at = OwnAt::Running(Box::new(continuation), tail);
                                 continue;
@@ -431,12 +466,15 @@ impl crate::kernel::Turn<'_> {
             // A store driver's own work writes no seeds: an ensure's I/O would send another ensure (EXEC-STORE-4).
             let driver_work = c.seeds.is_none() && c.run.first_trait().and_then(|t| self.kernel().orbital_of_trait(t)).is_some_and(|orbital| self.kernel().io.is_store_driver(&orbital));
             let seeds = c.seeds.get_or_insert_with(|| if driver_work { Default::default() } else { self.kernel().pending_store_seeds() });
+            // EXEC-FIELD-3: a viewer's row nothing holds is read before the run's first step, and before it splits into
+            // runs of their own, which take it from this one. A store driver's run is the store seam and reads none.
+            let row_due = !c.run.program && self.viewer_row_due();
             if c.store.is_none() {
                 if let Some((origin, ask)) = seeds.pop_front() {
                     c.store = self.seed_leg_for(origin, ask);
                     continue;
                 }
-                if c.children.is_empty() {
+                if !row_due && c.children.is_empty() {
                     if let Err(error) = self.start_keyed_children(&mut c) {
                         self.observe_dispatch(&c.run, Some(error.to_string()));
                         return Err(error);
@@ -539,7 +577,13 @@ impl crate::kernel::Turn<'_> {
             let (result, mut end) =
                 self.kernel().io
                     .run_step_as(journal, std::mem::take(&mut c.reads), asker, |io| {
-                        crate::kernel::scheduler::host_wait::atomic_unit(|| self.unit(&mut c.run, super::units::RunMode { parks }, io))
+                        crate::kernel::scheduler::host_wait::atomic_unit(|| {
+                            if row_due {
+                                self.read_viewer_row(io).map(|()| Flow::More)
+                            } else {
+                                self.unit(&mut c.run, super::units::RunMode { parks }, io)
+                            }
+                        })
                     });
             let committed = std::mem::replace(&mut *self.scratch().suspended_commit.write(), outer_commit);
             let suspended = !end.pending.is_empty() || !end.store_asks.is_empty();
@@ -618,7 +662,7 @@ impl crate::kernel::Turn<'_> {
             match result {
                 // A scheduler turn that spent its budget ends at this unit boundary; the dispatch goes on as its owner's
                 // next turn, its worklist, visits and memory in the continuation (P5-1b).
-                Ok(Flow::More) if crate::kernel::scheduler::spend_unit() => {
+                Ok(Flow::More) if !row_due && crate::kernel::scheduler::spend_unit() => {
                     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                     self.schedule_note("turn-yield");
                     return Ok(Progress::Await { continuation: c, requests: Vec::new() });
@@ -992,7 +1036,7 @@ impl crate::kernel::Turn<'_> {
         ));
         driver.seeds = Some(Default::default());
         driver.run.program = true;
-        driver.run.context.with_own_scratch();
+        *driver.run.context = driver.run.context.of_store_driver();
         self.kernel().open_store_call(&ask.key, target);
         Ok(driver)
     }

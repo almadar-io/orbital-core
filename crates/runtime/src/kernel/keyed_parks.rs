@@ -93,6 +93,12 @@ impl RuntimeKernel {
         KeyedHold { records: Arc::clone(&self.records), owners: Arc::clone(&self.owners), held: keys }
     }
 
+    /// `cancel-call` of `key`: its reply wait closes and its pending completion is dropped.
+    pub(crate) fn cancel_keyed_call(&self, key: &str) {
+        self.drop_reply_gate(key);
+        self.keyed_parks.leases.remove(key);
+    }
+
     /// Whether a dispatch that deferred `key` for `receiver` is still open.
     pub(crate) fn keyed_open(&self, receiver: &ProcessId, key: &str) -> bool {
         has_record(receiver) && self.records.read_at(receiver.borrowed(), |state| state.keyed_open.contains_key(key)).unwrap_or(false)
@@ -116,6 +122,13 @@ pub struct KeyedHold {
     records: Arc<ProcessRecords>,
     owners: Arc<OwnerPool>,
     held: Vec<(ProcessId, String)>,
+}
+
+impl KeyedHold {
+    /// Take over `other`'s keys: they are released with this hold's.
+    pub(crate) fn absorb(&mut self, mut other: KeyedHold) {
+        self.held.append(&mut other.held);
+    }
 }
 
 impl Drop for KeyedHold {

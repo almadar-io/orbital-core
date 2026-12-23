@@ -341,6 +341,47 @@ fn exec_identity_1_control_a_step_that_writes_its_own_identity_row_leaves_the_ne
     assert_eq!(next["Gate"]["who"], json!("user-1/lead"), "the next step reads the written row");
 }
 
+/// EXEC-IDENTITY-1: a sign-in whose row read was in flight across a write of the identity entity keeps no row for the
+/// session, so its next run reads the written one.
+#[test]
+fn exec_identity_1_a_sign_in_read_in_flight_across_a_demotion_is_not_kept_by_the_session() {
+    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    crate::support::mount_session(&server, "Main", "tab-a");
+    crate::support::mount_session(&server, "Main", "tab-b");
+    let mut store = vec![person("user-1", "admin")];
+    frames(&finish_writing(&server, request("SIGN_IN", "tab-b", credential("rs256_valid")), &mut store));
+    let before = store.clone();
+    let ServerProgress::Await { flight, requests } = server.start("Main", request("SIGN_IN", "tab-a", credential("rs256_valid"))).unwrap() else {
+        panic!("the sign-in asks for its row");
+    };
+    assert!(matches!(requests.as_slice(), [PendingRequest { request: IoRequest::ReadRow { .. }, .. }]), "{requests:?}");
+    let edit = request("EDIT_THEN_WAIT", "tab-b", json!({ "id": "user-1", "role": "member" }));
+    frames(&finish_writing(&server, edit, &mut store));
+    assert_eq!(store[0]["role"], json!("member"), "control: the demotion was written");
+
+    let mut progress = server.resume(flight, answer(requests, &before)).unwrap();
+    loop {
+        match progress {
+            ServerProgress::Done(_) => break,
+            ServerProgress::Await { flight, requests } => progress = server.resume(flight, answer(requests, &store)).unwrap(),
+            ServerProgress::Queued { ticket } => panic!("the sign-in was queued (ticket {ticket})"),
+        }
+    }
+    let next = frames(&finish_writing(&server, request("WHO", "tab-a", json!({})), &mut store));
+    assert_eq!(next["Gate"]["who"], json!("user-1/member"), "the next run reads the written row");
+}
+
+#[test]
+fn exec_identity_1_control_a_sign_in_with_no_write_in_between_is_kept_by_the_session() {
+    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    crate::support::mount_session(&server, "Main", "tab-a");
+    let mut store = vec![person("user-1", "admin")];
+    frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
+    store[0]["role"] = json!("member");
+    let next = frames(&finish_writing(&server, request("WHO", "tab-a", json!({})), &mut store));
+    assert_eq!(next["Gate"]["who"], json!("user-1/admin"), "the held row answers");
+}
+
 #[test]
 fn exec_identity_3_a_replayed_step_binds_the_same_identity_as_a_straight_one() {
     let rig = Rig::new("persistent", vec![person("user-1", "admin")]);

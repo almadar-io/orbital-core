@@ -179,11 +179,14 @@ impl crate::kernel::Turn<'_> {
         self.start_route_as(site, &route.event, route.payload.clone(), self.route_program_step(site))
     }
 
-    // EXEC-FIELD-3: routed to a program-wide (`boot`) trait it is the program's own step whoever asked; `@user` stays the asker.
-    // EXEC-DIST-9 (G-ORBITAL-CORE-236): the completion of a viewer's own step on that trait stays that viewer's step, on the
-    // instance the step wrote, so only a completion in the program session is the program's.
+    // EXEC-OWNER-1, EXEC-FIELD-3: a completion steps as the step that asked did; a viewer's step, signed in or not, is
+    // never made the program's by the trait it lands on (G-ORBITAL-CORE-236, G-ORBITAL-CORE-611).
     fn route_program_step(&self, site: &CallSite) -> bool {
-        self.program_step() || (self.thread_session().is_none() && !self.kernel().effect_executor.environment().is_client() && self.kernel().program_wide(&site.trait_name))
+        if self.program_step() {
+            return true;
+        }
+        let (acting, continues) = self.program_session_step(&site.trait_name);
+        acting || continues
     }
 
     fn start_route_as(&self, site: &CallSite, event: &str, payload: Value, program_step: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
@@ -518,5 +521,42 @@ mod tests {
         let kernel = asker_kernel();
         let begun = kernel.program_turn().begin_route(&site(Some("FAILED")), "DONE".to_string(), Value::Null, false);
         assert!(begun.is_ok());
+    }
+
+    /// A kernel whose boot page's `Booter` creates `@create server` rows.
+    fn booting_kernel() -> Arc<RuntimeKernel> {
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "App",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "access_waivers": { "create_server": "the program's own rows" }, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Booter", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "DONE" }] } }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Booter" }] }]
+            }]
+        }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn booter_site() -> CallSite {
+        CallSite { trait_name: "Booter".to_string(), ..site(None) }
+    }
+
+    #[test]
+    fn a_signed_out_visitors_keyed_completion_on_a_guest_boot_trait_is_not_a_program_step() {
+        let kernel = booting_kernel();
+        let turn = kernel.program_turn();
+        let viewer = turn.host_viewer(None);
+        let _visitor = turn.enter_host_viewer(&viewer);
+        assert!(!turn.route_program_step(&booter_site()));
+    }
+
+    #[test]
+    fn control_a_program_steps_keyed_completion_on_a_guest_boot_trait_is_a_program_step() {
+        let kernel = booting_kernel();
+        assert!(kernel.program_turn().route_program_step(&booter_site()));
     }
 }

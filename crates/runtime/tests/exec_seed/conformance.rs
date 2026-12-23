@@ -182,6 +182,33 @@ fn exec_seed_4_a_mount_batch_runs_seeds_in_order_syncs_the_clients_mount_once_an
     assert_eq!(body_state(&partial), "idle", "control: with no seed for Body its held delivery stays held");
 }
 
+/// EXEC-SEED-2: one mount posted as a leg per orbital repeats the same awaiting list on every leg (G-ORBITAL-CORE-597).
+#[test]
+fn exec_seed_2_a_later_leg_never_re_marks_a_trait_this_mount_already_initialized() {
+    let posted = || leg(&["Body", "Seeder"]);
+    let kernel = mount_kernel();
+    mount(&kernel, &[("Body", "INIT")], posted());
+    mount(&kernel, &[("Seeder", "INIT")], posted());
+    assert_eq!(body_state(&kernel), "seeded", "Body ran INIT in the first leg: the later leg's list cannot hold its SEED again");
+
+    let reversed = mount_kernel();
+    mount(&reversed, &[("Seeder", "INIT")], posted());
+    mount(&reversed, &[("Body", "INIT")], posted());
+    assert_eq!(body_state(&reversed), "seeded", "control: the receiver's leg lands second");
+
+    let unrun = mount_kernel();
+    mount(&unrun, &[("Seeder", "INIT")], posted());
+    assert_eq!(body_state(&unrun), "idle", "control: a trait whose INIT has not run stays held");
+
+    kernel.program_turn().mount_traits(["Seeder", "Body"]);
+    mount(&kernel, &[("Seeder", "INIT")], posted());
+    let tables = orbital_core_base::json_value::value_to_json(&kernel.tables_fact());
+    let held = tables.as_array().unwrap().iter().find(|t| t["table"] == "mountHeld").expect("the mountHeld table");
+    assert_eq!(held["entries"].as_f64(), Some(1.0), "control: a new mount holds again");
+    mount(&kernel, &[("Body", "INIT")], posted());
+    assert_eq!(body_state(&kernel), "seeded", "the new mount's SEED waited for the new INIT");
+}
+
 fn figures_kernel() -> std::sync::Arc<RuntimeKernel> {
     TestKernel::server().build(json!({
         "name": "Home",

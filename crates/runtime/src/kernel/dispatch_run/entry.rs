@@ -1067,7 +1067,7 @@ impl crate::kernel::Turn<'_> {
         // A viewer session's dispatch, a signed-in program session's own, or one run for a host's viewer (signed in or
         // not) stays a viewer step.
         let in_program_session = !self.kernel().effect_executor.environment().is_client() && self.thread_session().is_none() && self.kernel().program_wide(trait_name);
-        let program_acting = in_program_session && self.thread_asker().is_none() && !self.steps_for_host_viewer() && self.session_identity().is_none();
+        let program_acting = in_program_session && self.unasked_program_session();
         // EXEC-FIELD-3: a dispatch to a `boot` trait in the program session for an asker is the continuation of a
         // program-session step that viewer asked for (the completion of a keyed ask the step made). It comes from the
         // host, never from a client, and steps as the step that asked did, for the same asker.

@@ -1,6 +1,7 @@
 //! The live stream's items and frames (EXEC-QUEUE-10, EXEC-DIST-9): which items a response makes, and how a client's
 //! items are numbered and replayed after a reopen. A host holds the socket and sends what this hands it.
 
+use super::request::RequestCaller;
 use super::row_gate::Receiver;
 use super::*;
 use crate::effects::{EventResponse, LiveBroadcastItem};
@@ -630,6 +631,28 @@ impl RuntimeKernel {
         self.judged_answer(response, client)
     }
 
+    /// The answer `caller` is told: a `wire` request's browser view ([`Self::client_view_for`]); else, when the request
+    /// names a client session or arrives on a client channel, the judged answer; the program's own request, whole.
+    pub fn answer_for(&self, response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<EventResponse, KernelError> {
+        if caller.wire {
+            self.client_view_for(response, client)
+        } else if Self::judges_answer(client, caller) {
+            self.judged_answer(response, client)
+        } else {
+            Ok(response)
+        }
+    }
+
+    /// Whether `caller` is told less than the whole answer.
+    pub(crate) fn judges_answer(client: Option<&str>, caller: RequestCaller) -> bool {
+        use crate::effects::response::RequestChannel;
+        let client_door = match caller.channel() {
+            RequestChannel::Client | RequestChannel::ClientInput => true,
+            RequestChannel::Program | RequestChannel::Input => false,
+        };
+        caller.wire || client_door || client.is_some()
+    }
+
     /// The one rule of a run's direct answer and of each of its stream entries (EXEC-FIELD-3): judged for the identity
     /// the run was fixed with, and, when the tab is no longer that identity, what a receiver that caused nothing gets
     /// ([`Self::judged_item`]): the version span alone.
@@ -648,7 +671,7 @@ impl RuntimeKernel {
         let Some(identity) = &ran_as.0 else { return self.connection_viewer(client) };
         let turn = self.program_turn();
         let _as_run = turn.enter_run_identity(Arc::clone(identity));
-        turn.session_viewer()
+        turn.judging_viewer()
     }
 
     /// The `@user` a connection's rows are judged for. One naming no client is the anonymous viewer, whatever the
@@ -1410,9 +1433,12 @@ mod tests {
             "orbitals": [{
                 "name": "Vaults",
                 "entity": { "name": "Vault", "persistence": "runtime", "access_waivers": { "read_server": "read by the server's traits" }, "fields": [{ "name": "id", "type": "string" }] },
-                "traits": [{ "name": "Teller", "linkedEntity": "Vault", "dispatch": "client",
-                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "TELL" }] } }],
-                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Teller" }] }]
+                "traits": [{ "name": "Teller", "linkedEntity": "Vault", "dispatch": "client", "emits": [{ "event": "ASK" }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "TELL", "effects": [["emit", "ASK", {}]] }] } },
+                    { "name": "Mover", "linkedEntity": "Vault",
+                    "listens": [{ "event": "ASK", "triggers": "MOVE", "source": { "kind": "trait", "trait": "Teller" } }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "MOVE", "effects": [["navigate", "/ana"]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Teller" }, { "ref": "Mover" }] }, { "name": "Ana", "path": "/ana", "traits": [{ "ref": "Mover" }] }]
             }]
         }))
         .expect("the program parses");
@@ -1421,7 +1447,7 @@ mod tests {
     }
 
     /// The dispatch `tab-a` receives of that completion, each item carried to the release by `door`, its response
-    /// holding a navigation of Ana's run.
+    /// holding the navigation Ana's run made.
     fn delivered_through(change: impl FnOnce(&RuntimeKernel), door: impl Fn(LiveBroadcastItem) -> LiveBroadcastItem) -> crate::effects::live_push::HostDispatch {
         let kernel = vault();
         let mut stream = kernel.open_live_stream("tab-a", None).unwrap();
@@ -1430,17 +1456,7 @@ mod tests {
         change(&kernel);
         let payload = identity("ana's note");
         let ran = HostRan { orbital: None, trait_name: "Teller", event: "TELL", payload: &payload, entity_id: None };
-        for mut item in kernel.completion_publish(&ran, &outcomes, Some("tab-a")) {
-            if let Some(dispatch) = item.dispatch.as_mut() {
-                dispatch.response.client_effects_by_trait = Some(vec![crate::effects::response::ClientEffectByTrait {
-                    trait_name: "Teller".to_string(),
-                    effect: orbital_core_base::client_effect::ClientEffect::Navigate { path: "/ana".into(), params: None, options: None },
-                    event: None,
-                    from_state: None,
-                    callsite_payload: None,
-                    repaint: None,
-                }]);
-            }
+        for item in kernel.completion_publish(&ran, &outcomes, Some("tab-a")) {
             kernel.live_release(door(item));
         }
         let item = stream.next(&kernel).unwrap().expect("the dispatch still arrives for its version span").item;
@@ -1807,6 +1823,80 @@ mod tests {
         let program = dispatch_scope::table_key(None).expect("the program session");
         kernel.records.set_identity(&program, identity_session::IdentityBinding::Subject { subject: "u1".into(), user: None });
         assert!(stream.next(&kernel).expect("it is judged as the anonymous viewer (EXEC-SEED-5)").is_some(), "the item arrives");
+    }
+
+    /// `ben`'s run, whose start read of its identity row failed; `Mine` rows are read by `@user.id`, `Team` rows by a
+    /// field of the viewer's row.
+    fn unread_run() -> (Arc<RuntimeKernel>, RunViewer) {
+        let kernel = unreadable_identity_kernel();
+        kernel
+            .build_program(|next, _| {
+                let policies = Arc::make_mut(&mut next.entity_policies);
+                let ruled = |rule: serde_json::Value| crate::entity_access::EntityAccessPolicies {
+                    read: Some(crate::entity_access::Policy::new(orbital_core_base::json_value::from_json_value(&rule).unwrap())),
+                    ..Default::default()
+                };
+                policies.insert("Mine".into(), ruled(serde_json::json!(["=", ["object/get", "@entity", "owner"], "@user.id"])));
+                policies.insert("Team".into(), ruled(serde_json::json!(["=", ["object/get", "@entity", "role"], "@user.role"])));
+                Ok(true)
+            })
+            .unwrap();
+        let ben = dispatch_scope::table_key(Some("ben")).expect("ben's session");
+        kernel.records.set_identity(&ben, identity_session::IdentityBinding::Subject { subject: "u1".into(), user: None });
+        let run = {
+            let turn = kernel.host_turn(Some("ben"));
+            let viewer: Arc<str> = Arc::from("ben");
+            let run = turn.starting_identity(Some(&viewer));
+            let _entered = turn.enter_run_identity(Arc::clone(&run));
+            assert!(turn.read_viewer_row(&kernel.io).is_ok(), "the run goes on");
+            run
+        };
+        (kernel, RunViewer(Some(run)))
+    }
+
+    fn unread_rows() -> Vec<Value> {
+        orbital_core_base::json_value::from_json_value(&serde_json::json!([{ "id": "1", "owner": "u1", "role": "admin" }, { "id": "2", "owner": "u2", "role": "admin" }])).unwrap()
+    }
+
+    fn unread_answer(entity: Option<&str>) -> Result<EventResponse, KernelError> {
+        let (kernel, ran_as) = unread_run();
+        let data = entity.map(|entity| [(entity.to_string(), unread_rows())].into_iter().collect());
+        kernel.judged_answer(EventResponse { success: true, data, ran_as, ..Default::default() }, Some("ben"))
+    }
+
+    #[test]
+    fn an_unread_runs_answer_with_no_row_to_judge_is_delivered() {
+        assert!(unread_answer(None).expect("nothing needs the viewer's row").success);
+    }
+
+    #[test]
+    fn an_unread_runs_row_judged_by_the_viewers_row_fails_the_answer_with_the_fixed_message() {
+        let error = unread_answer(Some("Team")).map(|_| ()).expect_err("the rule needs the viewer's row").to_string();
+        assert!(error.contains("the row read failed") && !error.contains("store down"), "{error}");
+    }
+
+    #[test]
+    fn an_unread_runs_rows_judged_by_the_subject_id_alone_are_judged() {
+        let answered = unread_answer(Some("Mine")).expect("the subject id is known without the row");
+        assert_eq!(answered.data.and_then(|data| data.get("Mine").cloned()), Some(vec![unread_rows()[0].clone()]));
+    }
+
+    /// The causing client's stream item of that run, holding the first row of `entity`.
+    fn unread_item(entity: &str) -> Result<Option<LiveBroadcastItem>, KernelError> {
+        let (kernel, ran_as) = unread_run();
+        let mut item = item_for("SHARED", "ben");
+        item.ran_as_ref = kernel.run_ref(&ran_as);
+        item.source.rows = Some(orbital_core_base::bus_event::RowTag::Entity(entity.into()));
+        item.payload = Some(unread_rows()[0].clone());
+        kernel.live_item_to(&item, "ben")
+    }
+
+    #[test]
+    fn an_unread_runs_stream_item_is_judged_as_its_answer_is() {
+        let delivered = unread_item("Mine").expect("the subject id is enough").expect("the causing client's item");
+        assert_eq!(delivered.payload, Some(unread_rows()[0].clone()));
+        let error = unread_item("Team").map(|_| ()).expect_err("the rule needs the viewer's row").to_string();
+        assert!(error.contains("the row read failed") && !error.contains("store down"), "{error}");
     }
 
     /// `Secret` rows are read by their owner, `Open` rows by all, `Broken`'s rule cannot be judged; `Lister` declares

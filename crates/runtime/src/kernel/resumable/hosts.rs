@@ -86,6 +86,10 @@ impl Unprovided {
     }
 }
 
+fn no_guest_kernels(op: &str) -> String {
+    format!("{op}: this host starts no guest kernels")
+}
+
 /// The refusal of `request` by a host that did not declare its kind. The wording of a service refusal is the JS host's
 /// `NOT_CONFIGURED` integration error, so a program sees one refusal on every host.
 pub(super) fn unprovided(request: &IoRequest) -> Unprovided {
@@ -93,9 +97,8 @@ pub(super) fn unprovided(request: &IoRequest) -> Unprovided {
     let (kind, message) = match request {
         IoRequest::CallService { service, method, .. } => (Unavailable, format!("Integration not configured: {service}.{method}")),
         IoRequest::Substrate { op, .. } => return unprovided_ask(op),
-        IoRequest::Guest { .. } | IoRequest::GuestWork { .. } => {
-            (Unsupported, "program/dispatch: this host starts no guest kernels".to_string())
-        }
+        IoRequest::Guest { .. } => (Unsupported, no_guest_kernels("program/dispatch")),
+        IoRequest::GuestWork { op, .. } => (Unsupported, no_guest_kernels(op)),
         IoRequest::PageFacts { .. } => (Unavailable, NO_PAGE_FACTS_HOST.to_string()),
         IoRequest::Tab { .. } => (Unavailable, NO_TAB_HOST.to_string()),
         IoRequest::Prompt { .. } => (Unavailable, NO_PROMPT_HOST.to_string()),

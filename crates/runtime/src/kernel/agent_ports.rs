@@ -4,7 +4,8 @@
 //!
 //! - `program/inputs` reflects the registered programs' declared external inputs, and on request the running states
 //!   of one orbital, the kernel's counters and the host's last trace steps. Only `trace` asks the host.
-//! - `program/dispatch { inbound, body, headers }` asks the host to deliver to an inbound handler (EXEC-INBOUND-1).
+//! - `program/dispatch { inbound, body, headers }` delivers to an inbound handler; the kernel runs it and asks no
+//!   host (`dispatch_inbound`, EXEC-INBOUND-1).
 //! - `persist/read-named` reads a persisted entity of the program by a name chosen at run time, through the
 //!   ordinary `fetch` (read policy for the dispatch's viewer, default row order).
 //! - `program/dispatch` dispatches a declared input AS THE DISPATCH'S VIEWER through its ordinary input channel
@@ -630,7 +631,10 @@ impl crate::kernel::Turn<'_> {
                 )
             }
             DispatchPlan::Inbound { name, body, headers, client_id } => {
-                vec![Value::object(orbital_core_base::agent_ports::inbound_ask_of(name, body, headers, client_id))]
+                return match self.dispatch_inbound(name, headers, body, client_id) {
+                    Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
+                    Err(failure) => failure_result(effect, failure),
+                };
             }
         };
         let io = self.step_io();

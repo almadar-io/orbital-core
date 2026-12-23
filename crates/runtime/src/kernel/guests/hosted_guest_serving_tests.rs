@@ -53,3 +53,64 @@
     fn control_a_guest_on_a_queue_of_its_own_is_not_run_by_its_openers_drain() {
         assert!(drained_opener(false).try_recv().is_err());
     }
+
+    /// Opens a guest over its own rows from an opener whose boot `PATH` is `path`, dispatches into it once, and answers
+    /// the guest's anchors.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn anchors_of_a_dispatched_guest(path: &std::path::Path) -> orbital_core_base::os_grants::OsAnchors {
+        use orbital_core_base::json_value::from_json_value;
+        use orbital_core_base::os_grants::{EnvSnapshot, OsAnchors};
+        let guest = serde_json::json!({ "name": "G", "typeContractVersion": 1, "orbitals": [{
+            "name": "G",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "T", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "PING" }] } }],
+            "pages": [{ "name": "P", "path": "/p", "traits": [{ "ref": "T" }] }]
+        }] });
+        let emit = serde_json::json!({ "success": "ANSWERED", "failure": "REFUSED" });
+        let opener = serde_json::json!({ "name": "Playground", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "G.T.PING", {}, { "guest": "@entity.guest", "emit": emit }]] },
+                { "from": "idle", "to": "idle", "event": "ANSWERED" },
+                { "from": "idle", "to": "idle", "event": "REFUSED" }
+            ] } }]
+        }] });
+        let path = path.to_str().expect("a UTF-8 directory").to_string();
+        let (answered, answer) = channel();
+        std::thread::spawn(move || {
+            let kernel = kernel();
+            kernel.set_os_anchors(OsAnchors { env: EnvSnapshot::from_pairs([("PATH".to_string(), path)]), ..OsAnchors::default() });
+            kernel.register_schema(from_json_value(&opener).expect("opener")).expect("registered");
+            let payload = from_json_value(&serde_json::json!({ "program": guest })).expect("payload");
+            crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload).expect("opens");
+            crate::support::door::run(&kernel.program_turn(), "Opener", None, "ASK", orbital_core_base::value::Value::Null).expect("dispatches");
+            let guest = kernel.guests.read().values().next().map(|session| Arc::clone(&session.kernel)).expect("a guest opened");
+            let _ = answered.send(guest.os_anchors());
+        });
+        answer.recv_timeout(Duration::from_secs(5)).expect("the guest was not dispatched")
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn a_guests_command_lookup_at_dispatch_is_the_one_fixed_at_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("a directory");
+        let probe = dir.path().join("orbital-probe-command");
+        std::fs::write(&probe, "#!/bin/sh\n").expect("written");
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        let anchors = anchors_of_a_dispatched_guest(dir.path());
+        assert_eq!(anchors.resolve_tool("orbital-probe-command"), Ok(probe));
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn control_a_guest_reads_no_path_and_finds_no_command_its_openers_path_lacks() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let anchors = anchors_of_a_dispatched_guest(dir.path());
+        assert_eq!(anchors.env.get("PATH"), None);
+        assert!(anchors.resolve_tool("sh").is_err());
+    }

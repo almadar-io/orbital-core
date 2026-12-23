@@ -6010,10 +6010,82 @@ mod guest_anonymous_writes {
         assert_eq!(state_in(&guest, "Poster"), "wrote");
     }
 
-    // The opener program's dispatch is not a step the guest program starts: with no user of its own it is anonymous.
+    // EXEC-FIELD-1: the signed-out host program's own dispatch into its guest's `boot` trait is a program-session step.
     #[test]
-    fn an_opener_programs_dispatch_naming_no_session_is_refused_the_write_as_anonymous() {
-        assert_eq!(native("Main.Booter.SEED", None), "refused");
+    fn a_signed_out_host_programs_dispatch_into_its_guests_boot_trait_is_a_program_step() {
+        assert_eq!(native("Main.Booter.SEED", None), "wrote");
+    }
+
+    /// [`roster_guest`] whose `Note` rows only a program-session step creates.
+    fn server_create_guest() -> serde_json::Value {
+        let mut guest = roster_guest();
+        let note = guest["orbitals"][0]["entity"].as_object_mut().unwrap();
+        note.remove("create_policy");
+        note.insert("access_waivers".to_string(), json!({ "create_server": "the program's own rows" }));
+        guest
+    }
+
+    fn seed_booter(event: &str) -> serde_json::Value {
+        json!({ "from": "idle", "to": "idle", "event": event, "effects": [["program/dispatch", "Main.Booter.SEED", {}, { "guest": "@entity.guest", "emit": emit() }]] })
+    }
+
+    /// `Booter`'s state after the boot opener's `ASK` steps in the program session, signed in as `program_subject` when
+    /// one is named.
+    fn booter_seeded_by_boot_opener(program_subject: Option<&str>) -> serde_json::Value {
+        let kernel = boot_opener_over(server_create_guest(), json!([seed_booter("ASK")]));
+        if let Some(subject) = program_subject {
+            kernel.program_turn().bind_test_identity(from_json_value(&json!({ "id": subject })).unwrap());
+        }
+        crate::support::door::run(&kernel.program_turn(), "Opener", None, "ASK", Value::Null).unwrap();
+        let after = entity(&kernel);
+        assert!(after["refused"].is_null(), "{after}");
+        after["got"]["states"]["Booter"].clone()
+    }
+
+    /// `Booter`'s state after a client session's `asks` run of a route opener, signed in as `subject` when one is named.
+    fn booter_seeded_for_a_visitor(subject: Option<&str>, asks: serde_json::Value) -> serde_json::Value {
+        let mut transitions = vec![open_transition()];
+        transitions.extend(asks.as_array().unwrap().iter().cloned());
+        let kernel = opener(serde_json::Value::Array(transitions));
+        if let Some(subject) = subject {
+            kernel.host_turn(Some("visitor")).bind_test_identity(from_json_value(&json!({ "id": subject })).unwrap());
+        }
+        let program: Value = from_json_value(&json!({ "program": server_create_guest() })).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("visitor")), "Opener", None, "GO", program).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("visitor")), "Opener", None, "ASK", Value::Null).unwrap();
+        let after = entity_in(&kernel, "visitor");
+        assert!(after["refused"].is_null(), "{after}");
+        after["got"]["states"]["Booter"].clone()
+    }
+
+    #[test]
+    fn a_signed_out_host_programs_create_server_write_into_its_guest_succeeds() {
+        assert_eq!(booter_seeded_by_boot_opener(None), "wrote");
+    }
+
+    #[test]
+    fn a_signed_in_host_program_sessions_dispatch_into_a_guest_acts_as_its_viewer() {
+        assert_eq!(booter_seeded_by_boot_opener(Some("p")), "refused");
+    }
+
+    // A client session reaches only a guest it opened, so its own dispatch is driven over its own guest.
+    #[test]
+    fn a_client_sessions_own_dispatch_into_a_guest_is_never_the_program() {
+        assert_eq!(booter_seeded_for_a_visitor(Some("ana"), json!([seed_booter("ASK")])), "refused");
+    }
+
+    #[test]
+    fn a_client_asked_opener_steps_dispatch_into_a_guest_is_judged_as_that_visitor() {
+        assert_eq!(booter_seeded_for_a_visitor(None, json!([seed_booter("ASK")])), "refused");
+    }
+
+    #[test]
+    fn a_client_asked_opener_steps_continuation_into_a_guest_keeps_the_visitor() {
+        let asks = json!([
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "Main.Composer.ADD_TICKET", {}, { "guest": "@entity.guest", "emit": { "success": "CHAIN", "failure": "REFUSED" } }]] },
+            seed_booter("CHAIN")
+        ]);
+        assert_eq!(booter_seeded_for_a_visitor(None, asks), "refused");
     }
 
     #[test]

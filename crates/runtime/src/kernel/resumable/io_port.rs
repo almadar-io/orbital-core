@@ -809,9 +809,6 @@ impl IoPort {
     /// What the installed answerer makes of `request`. The answerer is out of the port while it answers, so the I/O it
     /// makes goes to the host handlers.
     fn answer_installed(&self, request: &IoRequest) -> Installed {
-        if self.contained_guest_ask(request) {
-            return Installed::Answered(super::hosts::unprovided_answer(request));
-        }
         if !cannot_enter_a_kernel(request) || self.local_entity(request).is_some() {
             return Installed::NotOffered;
         }
@@ -861,11 +858,6 @@ impl IoPort {
         }
         let program = Arc::clone(&checks.program.read());
         crate::kernel::row_intake::RowCheck { program: &program }.checked_answer(request, self.answer_here(request))
-    }
-
-    /// Whether `request` starts a guest kernel while the installed answerer is a host-less guest's own: no host starts one, so it ends unprovided instead of parking.
-    fn contained_guest_ask(&self, request: &IoRequest) -> bool {
-        matches!(request, IoRequest::Guest { .. } | IoRequest::GuestWork { .. }) && self.contained()
     }
 
     /// The installed answerer is a host-less guest's own.

@@ -254,6 +254,14 @@ impl RunContext {
         context
     }
 
+    /// This context as a store driver's run starts in it (EXEC-STORE-4): the store's own process, holding no viewer's
+    /// session, asker or row, so none of its steps has a viewer row to read through the store again.
+    pub(super) fn of_store_driver(&self) -> Self {
+        let mut context = RunContext { session: None, asker: None, asker_row: None, ..self.copied() };
+        context.with_own_scratch();
+        context
+    }
+
     /// This context with a scratch of its own, holding the stamp and locale the one it had held: a run another thread steps
     /// (a store driver's pass, a tool's dispatch, a delivery, the first message of its frame) never writes the scratch of
     /// the run that asked, whose other passes step at the same time.
@@ -450,6 +458,17 @@ impl RuntimeKernel {
     /// session whichever session reached it (EXEC-DIST-9).
     pub fn program_wide(&self, trait_name: &str) -> bool {
         self.program().boot_traits.contains(trait_name)
+    }
+
+    /// The context a completion of a program-wide row runs in when a program-session step asked for a viewer: the program
+    /// session, its asker kept (EXEC-FIELD-3); `None` when `context` stands.
+    pub(crate) fn program_wide_context(&self, site: &crate::resumable::CallSite, context: &Arc<RunContext>) -> Option<Arc<RunContext>> {
+        let session = context.session_held()?;
+        if !context.program_step() || !self.program_wide(&site.trait_name) {
+            return None;
+        }
+        let asker = context.asker().unwrap_or(session);
+        Some(context.stepping_as(None, Some(Arc::clone(asker)), false))
     }
 
     /// Free `session`'s trait states and frames and mark it ended (EXEC-DIST-9): a request but a mount to it is refused
@@ -737,6 +756,11 @@ impl RuntimeKernel {
                 return Ok(());
             }
         };
+        if let Some(fault) = user.get(crate::entity_access::UNREAD_VIEWER).and_then(Value::as_str) {
+            if !rows.is_empty() && policy.needs_viewer_row() {
+                return Err(crate::entity_access::ReadFault::unjudged(entity_type, crate::entity_access::Unjudged::Rows, &fault));
+            }
+        }
         let mut ctx = BindingContext::new();
         ctx.set_user(user.clone());
         let ctx = self.held_read_ctx(&[policy.value()], &ctx)?;

@@ -91,6 +91,11 @@ pub struct StepAnswers {
 /// A deferred ask's outcome waiting for the dispatch that asked to end: a scripted os/* answer the kernel completes, or a
 /// guest work's outcome settled as a live host's completion sink settles it.
 enum Deferred {
+    Landed(Landed),
+    Started(crate::resumable::StartedWorks<Result<Value, crate::effects::executor::SubstrateFailure>>),
+}
+
+enum Landed {
     Complete(Result<Value, OsError>),
     Settle(Result<Value, Value>),
 }
@@ -584,8 +589,8 @@ pub fn with_step_config(
 /// answer waits for the dispatch to end and arrives as its completion); any other keyed os/* ask is left pending (its
 /// answer event is a later step's to play, G-ORB-459); a `cancel-call` succeeds, since a replay leaves every keyed call
 /// pending and withdrawing one leaves nothing to stop, as a live host answers a key with no call in flight; a credential
-/// ask is answered from the step's `credentials`; a keyed guest work runs here and its outcome arrives as its completion
-/// once the dispatch that asked has ended, as a live host settles it; every other ask is answered as a kernel with no host answers it.
+/// ask is answered from the step's `credentials`; a keyed guest work starts here, waited on by nobody while its asker is
+/// parked, and its outcome arrives as its completion once the dispatch that asked has ended, as a live host settles it; every other ask is answered as a kernel with no host answers it.
 pub fn step_answer(
     kernel: &RuntimeKernel,
     credentials: &StepCredentials,
@@ -596,7 +601,7 @@ pub fn step_answer(
         if let Some(outcome) = answers.take(*op) {
             return match request.completes_later() {
                 Some((key, site, false)) => {
-                    answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Complete(outcome)));
+                    answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Landed(Landed::Complete(outcome))));
                     IoAnswer::ServiceDeferred
                 }
                 _ => IoAnswer::Os(outcome.map(Into::into)),
@@ -604,10 +609,9 @@ pub fn step_answer(
         }
     }
     if let IoRequest::GuestWork { work, key: Some(key), site: Some(site), .. } = request {
-        for answered in crate::resumable::GuestWorkOnce::start_and_serve(kernel, std::slice::from_ref(work), |work, done| work.start(done), |diverged| Err(diverged.map_or_else(crate::resumable::GuestWorkOnce::unanswered, |e| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, e.to_string())))) {
-            let outcome = answered.map_err(|failure| crate::agent_ports::failure_payload(&failure));
-            answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Settle(outcome)));
-        }
+        // The work may post to the asking process, which this unanswered ask holds: it is served after the dispatch.
+        let started = crate::resumable::GuestWorkOnce::start_all(std::slice::from_ref(work), |work, done| work.start(done));
+        answers.deferred.lock().push((site.clone(), key.clone(), Deferred::Started(started)));
         return IoAnswer::ServiceDeferred;
     }
     match request {
@@ -705,7 +709,22 @@ pub fn replay_dispatch(
     let mut asks = host_asks(&dispatched);
     let mut left_open = Vec::new();
     loop {
-        let deferred = answers.take_deferred();
+        // Every started work is served before the first completion is delivered, with no asker parked on it.
+        let deferred: Vec<_> = answers
+            .take_deferred()
+            .into_iter()
+            .flat_map(|(site, key, outcome)| {
+                let settled: Vec<Landed> = match outcome {
+                    Deferred::Started(started) => started
+                        .serve(kernel, |diverged| Err(diverged.map_or_else(crate::resumable::GuestWorkOnce::unanswered, |e| crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, e.to_string()))))
+                        .into_iter()
+                        .map(|answered| Landed::Settle(answered.map_err(|failure| crate::agent_ports::failure_payload(&failure))))
+                        .collect(),
+                    Deferred::Landed(landed) => vec![landed],
+                };
+                settled.into_iter().map(move |outcome| (site.clone(), key.clone(), outcome))
+            })
+            .collect();
         let mut answered = Vec::new();
         for ask in std::mem::take(&mut asks) {
             match answers.take_host(&ask.op) {
@@ -718,8 +737,8 @@ pub fn replay_dispatch(
         }
         for (site, key, outcome) in deferred {
             let routed = match outcome {
-                Deferred::Complete(outcome) => kernel.completion_route(&site, &key, outcome),
-                Deferred::Settle(outcome) => {
+                Landed::Complete(outcome) => kernel.completion_route(&site, &key, outcome),
+                Landed::Settle(outcome) => {
                     let failed = outcome.is_err();
                     crate::resumable::substrate_completion_event(&site, &key, outcome).map(|(event, payload)| (event, payload, failed))
                 }
@@ -2420,5 +2439,39 @@ mod tests {
         let ops = serde_json::json!([["create", "Row", { "id": "a" }], ["create", "Row", { "id": "a" }]]);
         let report = staged("persistent", ops);
         assert_eq!(report["steps"][0]["entityAfter"]["id"], "failed", "{report}");
+    }
+
+    /// One `proc/submit` drop, asked with `options`: a keyed one is later work posted to the asking process's own mailbox.
+    fn dropping(options: &str) -> String {
+        r#"{"name":"DropApp","typeContractVersion":1,"osGrants":{"proc":[{"target":"lifecycle","kinds":["drop"]}]},"orbitals":[{"name":"Shop",
+            "entity":{"name":"Cart","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],
+            "traits":[{"name":"Desk","linkedEntity":"Cart","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[
+              {"from":"idle","to":"idle","event":"SUBMIT","effects":[["proc/submit",[{"drop":{"id":"Line#r9"}}],OPTIONS]]},
+              {"from":"idle","to":"idle","event":"DONE"},
+              {"from":"idle","to":"idle","event":"FAILED"}]}}]}]}"#
+            .replace("OPTIONS", options)
+    }
+
+    fn submitted_within_the_bound(options: &str) -> serde_json::Value {
+        let program = dropping(options);
+        let (told, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || told.send(play_on(&program, serde_json::json!([{ "trait": "Desk", "event": "SUBMIT" }]))));
+        heard.recv_timeout(std::time::Duration::from_secs(5)).expect("the replayed step did not end").expect("the step ran")
+    }
+
+    fn answered_done(report: &serde_json::Value) -> bool {
+        report["steps"][0]["outcomes"].as_array().is_some_and(|outcomes| outcomes.iter().any(|outcome| outcome["event"] == "DONE"))
+    }
+
+    #[test]
+    fn a_keyed_work_that_posts_to_the_asking_process_lands_after_the_asking_dispatch() {
+        let report = submitted_within_the_bound(r#"{"key":"d","emit":{"success":"DONE","failure":"FAILED"}}"#);
+        assert!(answered_done(&report), "{report}");
+    }
+
+    #[test]
+    fn control_an_unkeyed_work_of_the_asking_process_answers_in_its_dispatch() {
+        let report = submitted_within_the_bound(r#"{"emit":{"success":"DONE","failure":"FAILED"}}"#);
+        assert!(answered_done(&report), "{report}");
     }
 }

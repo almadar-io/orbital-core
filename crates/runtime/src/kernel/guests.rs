@@ -117,16 +117,17 @@ pub(crate) struct PlainLegs(Arc<orbital_core_base::sync::Mutex<std::collections:
 #[derive(Clone)]
 struct PlainLeg {
     asker: Option<Arc<str>>,
-    viewer: super::HostViewer,
+    /// `None`: the guest's program acts.
+    viewer: Option<super::HostViewer>,
 }
 
 impl PlainLegs {
-    pub(in crate::kernel) fn open(&self, leg: &str, asker: Option<Arc<str>>, viewer: super::HostViewer) {
+    pub(in crate::kernel) fn open(&self, leg: &str, asker: Option<Arc<str>>, viewer: Option<super::HostViewer>) {
         self.0.lock().insert(leg.to_string(), PlainLeg { asker, viewer });
     }
 
     /// Who the plain leg `leg` runs as, `None` when no plain leg has that name; refused to anyone but who began it.
-    pub(in crate::kernel) fn admit(&self, leg: &str, asker: Option<&str>) -> Result<Option<super::HostViewer>, String> {
+    pub(in crate::kernel) fn admit(&self, leg: &str, asker: Option<&str>) -> Result<Option<Option<super::HostViewer>>, String> {
         match self.0.lock().get(leg) {
             None => Ok(None),
             Some(open) if open.asker.as_deref() == asker => Ok(Some(open.viewer.clone())),

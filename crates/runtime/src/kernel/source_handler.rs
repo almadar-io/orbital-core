@@ -81,14 +81,25 @@ impl EntitySourceHandler {
         }
     }
 
-    pub(super) fn note_write(&self, entity_type: &str) {
-        self.written.lock().insert(entity_type.to_string());
-        let persistent_identity = self
-            .snapshot()
+    fn persistent_identity(&self, entity_type: &str) -> bool {
+        self.snapshot()
             .entity_definitions
             .get(entity_type)
-            .is_some_and(|def| def.identity && def.persistence != Some(orbital_core_base::schema::Persistence::Runtime));
-        if persistent_identity {
+            .is_some_and(|def| def.identity && def.persistence != Some(orbital_core_base::schema::Persistence::Runtime))
+    }
+
+    /// A row the kernel wrote past [`PersistenceHandler`] (a keyed or store-call row): noted as any write is when it is
+    /// the persistent identity's (EXEC-IDENTITY-1).
+    pub(super) fn note_row_written(&self, entity_type: &str) {
+        if self.persistent_identity(entity_type) {
+            self.note_write(entity_type);
+        }
+    }
+
+    pub(super) fn note_write(&self, entity_type: &str) {
+        self.written.lock().insert(entity_type.to_string());
+        if self.persistent_identity(entity_type) {
+            self.records.note_identity_write();
             self.records.each_identity_mut(|binding| {
                 if let identity_session::IdentityBinding::Subject { user, .. } = binding {
                     *user = None;

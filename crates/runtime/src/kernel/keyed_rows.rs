@@ -285,6 +285,7 @@ impl crate::kernel::Turn<'_> {
             return Err(Fault::Suspended);
         }
         created.map_err(KernelError::Internal)?;
+        self.kernel().rows.note_row_written(&entity_type);
         Ok(())
     }
 
@@ -469,6 +470,7 @@ impl crate::kernel::Turn<'_> {
         #[cfg(feature = "wire-drivers")]
         self.kernel().tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
         deleted.map_err(KernelError::Internal)?;
+        self.kernel().rows.note_row_written(&entity_type);
         Ok(())
     }
 
@@ -502,6 +504,9 @@ impl crate::kernel::Turn<'_> {
         };
         if io.suspended() {
             return Err(Fault::Suspended);
+        }
+        if !held_elsewhere && deleted.is_ok() {
+            self.kernel().rows.note_row_written(&entity_type);
         }
         let frame = self.kernel().row_frame_key(trait_name, row);
         if let Some(session) = self.session_key() {

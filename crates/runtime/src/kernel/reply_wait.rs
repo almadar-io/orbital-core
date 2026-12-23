@@ -71,7 +71,7 @@ impl CallGate {
 
     /// [`Self::answered`] for a host that runs no kernel thread: the wait runs out at a wake, and `resume` runs on the
     /// thread that ends it.
-    pub(crate) fn answered_for_host(self: &Arc<Self>, outcome: Result<Value, Value>, now_ms: f64, resume: Resume) -> Option<Result<Value, Value>> {
+    fn answered_for_host(self: &Arc<Self>, outcome: Result<Value, Value>, now_ms: f64, resume: Resume) -> Option<Result<Value, Value>> {
         self.answer_until(outcome, Some(now_ms + self.wanted.timeout_ms as f64), resume)
     }
 
@@ -277,17 +277,31 @@ impl RuntimeKernel {
         }
     }
 
-    /// How long until the next host-woken wait runs out.
-    pub(crate) fn next_host_reply_due_in_ms(&self) -> Option<u64> {
-        let now = self.clock_now();
+    /// [`CallGate::answered_for_host`] on this kernel's clock. A wait it parks is a new due instant: off a draining
+    /// thread the host is told here, and a host door compares it as it leaves.
+    pub(crate) fn answer_host_wait(&self, gate: &Arc<CallGate>, outcome: Result<Value, Value>, resume: Resume) -> Option<Result<Value, Value>> {
+        let answered = gate.answered_for_host(outcome, self.clock_now(), resume);
+        if answered.is_none() {
+            self.tell_earlier_wake();
+        }
+        answered
+    }
+
+    /// The earliest instant a host-woken wait runs out, epoch milliseconds: a table read.
+    pub(super) fn earliest_host_reply_due_ms(&self) -> Option<f64> {
         self.call_gates(&[GateSide::Own, GateSide::Holds])
             .iter()
             .filter_map(|gate| {
                 let state = gate.state.lock();
                 if state.finished { None } else { state.due_ms }
             })
-            .map(|due| (due - now).max(0.0).ceil() as u64)
-            .min()
+            .reduce(f64::min)
+    }
+
+    /// How long until the next host-woken wait runs out.
+    pub(crate) fn next_host_reply_due_in_ms(&self) -> Option<u64> {
+        let now = self.clock_now();
+        self.earliest_host_reply_due_ms().map(|due| (due - now).max(0.0).ceil() as u64)
     }
 
     /// The call `key` was cancelled or never deferred: its wait goes, routing nothing.

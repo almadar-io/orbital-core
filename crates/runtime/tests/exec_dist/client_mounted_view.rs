@@ -95,3 +95,51 @@ fn a_push_to_a_session_omits_an_unmounted_traits_frame_and_keeps_a_mounted_one()
     assert_eq!(frames_of(&pushed), ["Shown"]);
     assert_eq!(emits_of(&pushed), ["Shown_SAID"]);
 }
+
+/// Home places `Shown` (it seeds) and `Quiet` (no lifecycle arm, so no seed names it) of two orbitals; Away places `Elsewhere`.
+fn paged_kernel() -> Arc<RuntimeKernel> {
+    let quiet = |name: &str| json!({ "name": name, "linkedEntity": "Obj", "dispatch": "client",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "PING" }] } });
+    let seeded = json!({ "name": "Shown", "linkedEntity": "Obj", "dispatch": "client",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } });
+    let entity = json!({ "name": "Obj", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] });
+    let schema: OrbitalSchema = from_json_value(&json!({ "name": "Paged", "typeContractVersion": 1, "orbitals": [
+        { "name": "Desk", "entity": entity, "traits": [seeded, quiet("Elsewhere")],
+          "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Shown" }, { "ref": "Quiet" }] },
+                    { "name": "Away", "path": "/away", "traits": [{ "ref": "Elsewhere" }] }] },
+        { "name": "Side", "entity": entity, "traits": [quiet("Quiet")], "pages": [] }] }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), Default::default());
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn said(kernel: &RuntimeKernel, client: &str) -> Vec<String> {
+    let response = EventResponse { success: true, emitted_events: ["Shown", "Quiet", "Elsewhere"].map(emitted).into(), ..Default::default() };
+    emits_of(&kernel.client_view_for(response, Some(client)).unwrap())
+}
+
+/// A page's trait with no lifecycle arm has no seed; the route's mount holds it all the same (EXEC-SEED-8, EXEC-TICK-6),
+/// so what it says reaches the page.
+#[test]
+fn a_routes_mount_holds_every_trait_of_its_page_the_unseeded_ones_too() {
+    let kernel = paged_kernel();
+    let request: EventRequest = from_json_value(&json!({ "event": "INIT", "clientId": "page-1", "route": "/", "mount": [{ "trait": "Shown", "event": "INIT" }] })).unwrap();
+    kernel.record_request_mount("Desk", &request);
+    assert_eq!(said(&kernel, "page-1"), ["Shown_SAID", "Quiet_SAID"]);
+    assert!(kernel.trait_mounted("Quiet") && !kernel.trait_mounted("Elsewhere"));
+    // The browser leaves a page with one `$UNMOUNT` per owning orbital.
+    for (orbital, left) in [("Desk", "Shown"), ("Side", "Quiet")] {
+        let leave: EventRequest = from_json_value(&json!({ "event": "$UNMOUNT", "clientId": "page-1", "unmount": [left] })).unwrap();
+        kernel.release_request(orbital, &leave).expect("an unmount");
+    }
+    assert!(!kernel.trait_mounted("Shown") && !kernel.trait_mounted("Quiet"), "the page left whole");
+}
+
+#[test]
+fn control_a_mount_naming_no_route_holds_only_its_seeds() {
+    let kernel = paged_kernel();
+    let request: EventRequest = from_json_value(&json!({ "event": "INIT", "clientId": "page-1", "mount": [{ "trait": "Shown", "event": "INIT" }] })).unwrap();
+    kernel.record_request_mount("Desk", &request);
+    assert_eq!(said(&kernel, "page-1"), ["Shown_SAID"]);
+}

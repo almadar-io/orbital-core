@@ -14,6 +14,7 @@
 use std::prelude::v1::*;
 
 use orbital_core_base::effect_types::PersistOperation;
+use orbital_core_base::ir::expr::{OirBinding, OirBindingRootRef};
 use orbital_core_eval::evaluator::context::BindingContext;
 use orbital_core_eval::evaluator::Evaluator;
 use orbital_core_base::schema::types::{EntityDefinition, FieldUpdate};
@@ -508,7 +509,28 @@ impl Policy {
     fn expression(&self) -> Result<&SExpression, String> {
         self.expression.as_ref().as_ref().map_err(Clone::clone)
     }
+
+    /// Whether judging a row needs the viewer's own row: the rule names a `@held` membership, or any `@user` path but
+    /// the subject id, which a run knows without the row. An unparsed rule is taken to.
+    pub(crate) fn needs_viewer_row(&self) -> bool {
+        let Ok(expression) = self.expression() else { return true };
+        expression.any_string(|text| {
+            text.match_indices('@').any(|(at, _)| {
+                let Some(end) = BindingContext::binding_token_end(text, at) else { return false };
+                let token = &text[at..end];
+                match OirBinding::root_of(token) {
+                    Some(OirBindingRootRef::User) => token != "@user.id",
+                    Some(OirBindingRootRef::Local(name)) => name.split_once('[').map_or(name, |(name, _)| name) == HELD_ROOT,
+                    _ => false,
+                }
+            })
+        })
+    }
 }
+
+/// The key a judge's `@user` carries when the run could not read the viewer's row: the store's fault. No field name can
+/// spell it.
+pub(crate) const UNREAD_VIEWER: &str = "\u{1}unread";
 
 impl PartialEq for Policy {
     fn eq(&self, other: &Self) -> bool {
@@ -1718,6 +1740,39 @@ mod tests {
             Value::String(("@entity.memberId".to_string()).into()),
             Value::String(("@user.id".to_string()).into()),
         ]))
+    }
+
+    fn needs_viewer_row(rule: serde_json::Value) -> bool {
+        Policy::new(orbital_core_base::json_value::from_json_value(&rule).unwrap()).needs_viewer_row()
+    }
+
+    #[test]
+    fn a_rule_reading_more_of_the_viewer_than_its_id_needs_the_viewers_row() {
+        use serde_json::json;
+        for rule in [
+            json!(["=", "@entity.team", "@held.Member"]),
+            json!(["array/includes", "@entity.readers", "@user"]),
+            json!(["=", ["object/get", "@user", "id"], "@entity.owner"]),
+            json!(["=", "@entity.org", "@user.profile.org"]),
+            json!(["=", "@entity.owner", "@user.identity"]),
+            json!(["not", ["=", "@user.role", "guest"]]),
+            json!(["and", ["=", "@entity.owner", "@user.id"], ["array/includes", "@user.teams", "@entity.team"]]),
+        ] {
+            assert!(needs_viewer_row(rule.clone()), "{rule}");
+        }
+    }
+
+    #[test]
+    fn control_a_rule_reading_only_the_row_and_the_viewers_id_needs_no_viewer_row() {
+        use serde_json::json;
+        for rule in [
+            json!(true),
+            json!(["=", "@entity.owner", "@user.id"]),
+            json!(["not", ["=", "@entity.owner", "@user.id"]]),
+            json!(["and", ["=", "@entity.status", "open"], ["array/includes", "@entity.readers", "@user.id"]]),
+        ] {
+            assert!(!needs_viewer_row(rule.clone()), "{rule}");
+        }
     }
 
     fn status_open_predicate() -> Value {

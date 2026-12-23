@@ -572,7 +572,7 @@ impl super::RuntimeKernel {
         self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program), contained: false })
     }
 
-    /// [`Self::answer_kernel_now_in`] for the step of a guest with no host of its own: an ask that would start a guest kernel ends unprovided.
+    /// [`Self::answer_kernel_now_in`] for the step of a guest with no host of its own, whose row reads stay its own.
     pub(crate) fn answer_contained_now_in(&self, run: Arc<super::run_scratch::RunScratch>) -> crate::resumable::AnswerNow<'_> {
         self.io.answer_kernel_in(run, super::resumable::KernelRowChecks { program: Arc::clone(&self.registry.program), contained: true })
     }

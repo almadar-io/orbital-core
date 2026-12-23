@@ -726,7 +726,7 @@ impl StepKernel {
         // A plain leg steps as who the kernel fixed when it began, for its beginner only; a held completion's step
         // carries the run that asked (EXEC-FIELD-3).
         let leg_viewer = match &leg {
-            Some(leg) => plain_legs.admit(leg, self.asker.as_deref()).map_err(|refused| format!("{op}: {refused}"))?.filter(|_| held_run.is_none()),
+            Some(leg) => plain_legs.admit(leg, self.asker.as_deref()).map_err(|refused| format!("{op}: {refused}"))?.flatten().filter(|_| held_run.is_none()),
             None => None,
         };
         // EXEC-DIST-9: the step runs in that client session, as a guest dispatch naming it does (G-ORBITAL-CORE-266).

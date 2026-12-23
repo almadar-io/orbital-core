@@ -866,7 +866,6 @@ impl ClientPort {
             if self.draining.swap(true, Ordering::AcqRel) {
                 return;
             }
-            self.kept_due(now_ms);
             self.ask_register();
             loop {
                 if let Some((input, item)) = self.release_held() {
@@ -877,6 +876,8 @@ impl ClientPort {
                     break;
                 }
             }
+            // Deadlines are judged after the drain: an answer already posted is taken first.
+            self.kept_due(now_ms);
             self.feed_due(now_ms);
             self.keep();
             self.reenter_on_locale();

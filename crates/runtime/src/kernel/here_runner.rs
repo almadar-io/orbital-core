@@ -150,6 +150,10 @@ struct KernelAnswers;
 impl AskScope for KernelAnswers {
     fn answer(&self, kernel: &RuntimeKernel, _ask: &super::Answering, request: &IoRequest) -> IoAnswer {
         if kernel.io.no_port_host() {
+            if let IoRequest::CancelCall { key } = request {
+                kernel.cancel_keyed_call(key);
+                return IoAnswer::Cancelled(Ok(()));
+            }
             kernel.answer_hostless(request)
         } else {
             kernel.io.answer_here(request)
@@ -551,12 +555,118 @@ impl OwnerRunner for HereRunner {
         }
     }
 
-    fn run_completion(&self, _kernel: &RuntimeKernel, _message: &super::Turn<'_>, completion: OwnerCompletion, _postponed: bool) {
-        drop(completion);
+    fn run_completion(&self, kernel: &RuntimeKernel, message: &super::Turn<'_>, completion: OwnerCompletion, _postponed: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        kernel.run_hostless_completion(message, completion);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (kernel, message);
+            drop(completion);
+        }
     }
 
     fn completion_waits(&self, _key: &str, _session_waits: &dyn Fn(&str) -> bool) -> bool {
         false
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl super::Turn<'_> {
+    /// The context a host-less completion of `key` steps in: the one a host's sink books ([`Self::ask_context`]).
+    pub(in crate::kernel) fn hostless_completion_context(&self, context: &super::viewer_dispatch::RunContext, key: &str) -> Arc<super::viewer_dispatch::RunContext> {
+        let _asking = self.enter_context(context);
+        self.ask_context(key)
+    }
+
+    /// Start the keyed guest work a host-less guest's step asks, its outcome mailed to the asking row's owner as a host's
+    /// sink mails one (EXEC-CONC-1), with the hold that keeps it behind the asking run; a `cancel-call` drops it. `None`
+    /// for any other ask, and where nothing would hear it: a reply or a leg is its host's, and a guest a `.lolo` kernel
+    /// holds mail for takes completions from its host alone.
+    pub(in crate::kernel) fn start_hostless_keyed(&self, request: &IoRequest, context: &super::viewer_dispatch::RunContext, dispatch: u64) -> Option<(IoAnswer, Option<Box<super::keyed_parks::KeyedHold>>)> {
+        let kernel = self.kernel();
+        if kernel.holds_mail_for_opener() {
+            return None;
+        }
+        if let IoRequest::CancelCall { key } = request {
+            kernel.cancel_keyed_call(key);
+            return Some((IoAnswer::Cancelled(Ok(())), None));
+        }
+        if !matches!(request, IoRequest::GuestWork { reply: None, .. } | IoRequest::Guest { reply: None, leg: None, .. }) {
+            return None;
+        }
+        let (key, site, _) = request.completes_later()?;
+        let runner = kernel.here_runner.get()?;
+        let Some(lease) = kernel.keyed_parks.leases.begin(key) else {
+            let pending = crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Invalid, format!("key {key} already has a completion pending"));
+            return Some((IoAnswer::Substrate(Err(pending)), None));
+        };
+        let pool = Arc::clone(kernel.owner_pool());
+        let viewer = context.session().or_else(|| context.asker().map(|asker| &**asker));
+        let receiver = kernel.completion_receiver(Some(site), None, viewer);
+        let landing = super::scheduler::here::Landing::on(runner, |runner| runner.here_queue());
+        let ticket = context.lineage().map(|lineage| lineage.ticket());
+        let asked = super::Answering::of(super::AskId::mint(), dispatch, Some(pool.id()), false).unwaited();
+        let context = self.hostless_completion_context(context, key);
+        let hold = Box::new(kernel.hold_keys(vec![(receiver.clone(), key.clone())]));
+        let parks = Arc::clone(&kernel.keyed_parks);
+        let (key, site) = (key.clone(), site.clone());
+        let done = super::guests::owed(Box::new(move |answered: Result<Value, crate::effects::executor::SubstrateFailure>| {
+            if parks.leases.claim(&key, lease) {
+                let outcome = answered.map_err(|failure| crate::agent_ports::failure_payload(&failure));
+                let completion = OwnerCompletion { site, key, kind: super::owners::CompletionKind::Settle(outcome), receipt: ticket.map(super::owners::Receipt::new), context, receiver: receiver.clone() };
+                pool.mail(receiver, super::owners::OwnerMessage::Completion(completion));
+            }
+            drop(landing);
+        }));
+        match request {
+            IoRequest::GuestWork { work, .. } => work.start_asked(&asked, done),
+            _ => crate::native_host::run_guest_later(&asked, request, done),
+        }
+        Some((IoAnswer::ServiceDeferred, Some(hold)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RuntimeKernel {
+    /// A completion with no host sink: the route a hosted completion takes, in the context of the run that asked.
+    fn run_hostless_completion(&self, message: &super::Turn<'_>, completion: OwnerCompletion) {
+        let OwnerCompletion { site, key, kind, receipt, context, receiver: _ } = completion;
+        let _receipt = receipt;
+        let super::owners::CompletionKind::Settle(outcome) = kind else {
+            tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, kind = kind.as_str(), "a completion only a host answers reached a kernel no host drives");
+            return;
+        };
+        let Some(here) = self.here_runner.get() else { return };
+        let runner: Arc<dyn OwnerRunner> = here;
+        let context = self.program_wide_context(&site, &context).unwrap_or(context);
+        if context.session().is_some_and(|session| self.session_ended(session)) {
+            tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %site.trait_name, key, "completion:session-ended");
+            return;
+        }
+        let turn = message.carrying(self.turn(Arc::clone(&context)));
+        let _context = turn.enter_context(&context);
+        let failed = outcome.is_err();
+        let Some((event, payload)) = crate::resumable::substrate_completion_event(&site, &key, outcome) else {
+            if let Err(error) = turn.end_keyed_ask(&site.trait_name, &site.entity_id, &key) {
+                tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, key, error = %error, "a keyed call whose outcome took no route could not settle its row");
+            }
+            return;
+        };
+        if let Some(refused) = self.refused_route(&site, &key, &event) {
+            runner.report(&site, &event, &payload, None, Err(refused));
+            return;
+        }
+        let route = match turn.begin_route(&site, event.clone(), payload.clone(), failed) {
+            Ok(route) => route,
+            Err(refused) => {
+                runner.report(&site, &event, &payload, None, Err(refused));
+                return;
+            }
+        };
+        let scope = runner.scope(AskScopeOf::Program);
+        let ticket = context.lineage().map(|lineage| lineage.ticket());
+        let end = super::process_drive::RouteReply { site, key, route, context, client_id: None, frame: None, _ticket: ticket, _work: None };
+        self.drive_route(message, &runner, scope, end);
     }
 }
 
@@ -679,6 +789,67 @@ pub(super) mod tests {
     #[test]
     fn control_an_ask_that_is_no_later_work_is_handed_to_the_host() {
         assert_eq!(handed_to_the_host(vec![IoRequest::Clock]).len(), 1);
+    }
+
+    /// Keyed guest work `key` whose completion callback is never run by the test.
+    fn keyed_work<D: Send + 'static>(kept: &Arc<Mutex<Option<D>>>, work: impl FnOnce(&Arc<Mutex<Option<D>>>) -> GuestWorkOnce) -> IoRequest {
+        let site = CallSite { orbital: None, trait_name: "Asker".to_string(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: crate::resumable::CallRoutes { success: Some("DONE".to_string()), ..Default::default() } };
+        IoRequest::GuestWork { op: "kernel/submit", work: work(kept), key: Some("k".to_string()), site: Some(site), reply: None }
+    }
+
+    /// The hold `start_hostless_keyed` hands back for a pending keyed work, with the kernel and the work's kept callback.
+    fn started_keyed(cancel: bool, check: impl FnOnce(&RuntimeKernel, Option<Box<super::super::keyed_parks::KeyedHold>>)) {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let kept = Arc::new(Mutex::new(None));
+        let request = keyed_work(&kept, |kept| {
+            let kept = Arc::clone(kept);
+            GuestWorkOnce::later(Box::new(move |done| *kept.lock() = Some(done)))
+        });
+        let (_, hold) = turn.start_hostless_keyed(&request, &turn.thread_context(), 0).expect("keyed guest work is started here");
+        if cancel {
+            let cancel = IoRequest::CancelCall { key: "k".to_string() };
+            assert!(matches!(turn.start_hostless_keyed(&cancel, &turn.thread_context(), 0), Some((IoAnswer::Cancelled(Ok(())), None))));
+        }
+        check(&kernel, hold);
+    }
+
+    // EXEC-CONC-1
+    #[test]
+    fn a_host_less_keyed_ask_holds_its_key_until_its_asking_run_ends() {
+        started_keyed(false, |kernel, hold| {
+            assert!(kernel.keyed_open_anywhere("k"));
+            drop(hold);
+            assert!(!kernel.keyed_open_anywhere("k"), "control: the ended run releases it");
+        });
+    }
+
+    // EXEC-CONC-7: a cancelled call's lease is gone, so its completion claims nothing.
+    #[test]
+    fn a_cancelled_host_less_keyed_call_routes_no_completion() {
+        started_keyed(true, |kernel, _hold| assert!(kernel.keyed_parks.leases.begin("k").is_some()));
+    }
+
+    #[test]
+    fn control_an_uncancelled_host_less_keyed_call_keeps_its_lease() {
+        started_keyed(false, |kernel, _hold| assert!(kernel.keyed_parks.leases.begin("k").is_none()));
+    }
+
+    #[test]
+    fn a_host_less_completion_context_is_the_hosted_sinks_with_a_fixed_identity() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let asking = turn.thread_context();
+        let completion = turn.hostless_completion_context(&asking, "k");
+        assert!(completion.identity().is_some() && !completion.is_called());
+    }
+
+    #[test]
+    fn control_a_host_less_completion_context_keeps_its_askers_program_step() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let _program = turn.enter_program_step(true);
+        assert!(turn.hostless_completion_context(&turn.thread_context(), "k").program_step());
     }
 
     #[test]

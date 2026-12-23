@@ -409,13 +409,19 @@ impl GuestBuild {
                 }
                 guest.set_cost_meter(self.cost_meter.clone());
                 guest.io.set_no_port_host();
+                // Where the guest's commands are looked up is fixed here, from its opener, for every later dispatch.
                 #[cfg(feature = "std")]
-                if self.env.iter().any(|(_, value)| value.is_some()) {
-                    guest.set_os_anchors(orbital_core_base::os_grants::OsAnchors {
-                        env: orbital_core_base::os_grants::EnvSnapshot::default().overlaid(&self.env),
-                        tools: self.opener.os_anchors().guest_tools(),
-                        ..Default::default()
-                    });
+                {
+                    let tools = self.opener.os_anchors().guest_tools();
+                    if self.env.iter().any(|(_, value)| value.is_some()) {
+                        guest.set_os_anchors(orbital_core_base::os_grants::OsAnchors {
+                            env: orbital_core_base::os_grants::EnvSnapshot::default().overlaid(&self.env),
+                            tools,
+                            ..Default::default()
+                        });
+                    } else {
+                        guest.grants.os_anchors.write().tools = tools;
+                    }
                 }
                 if self.local && !self.env.is_empty() {
                     guest.set_direct_os(Some(Arc::new(LocalGuestEnv::of(&self.env))));

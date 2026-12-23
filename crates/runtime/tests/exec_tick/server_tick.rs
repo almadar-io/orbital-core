@@ -409,29 +409,40 @@ fn control_a_due_tick_no_session_could_step_relays_nothing() {
     assert_eq!(due_tick_relayed_when_only("cy"), 0);
 }
 
-/// The relay items of one due tick over rows `a` and `b`, of which only `running` was started.
-fn due_tick_relayed_over_rows(running: Option<&str>) -> usize {
-    let server = EmbeddedServer::new(schema()).unwrap();
+/// The relay items of one due tick over rows `a` and `b`, whose guard admits only the row `admitted`. The rows of an
+/// unkeyed trait share its one state, so only the row's own data can tell them apart (EXEC-TICK-5).
+fn due_tick_relayed_over_rows(admitted: &str) -> usize {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Pulse", "linkedEntity": "Cell", "emits": [{ "event": "PULSED" }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                "ticks": [{ "name": "beat", "interval": 10, "runsInBackground": true, "guard": ["=", "@entity.id", admitted],
+                    "effects": [["emit", "PULSED", {}]] }]
+            }]
+        }]
+    }))
+    .unwrap();
+    let server = EmbeddedServer::new(schema).unwrap();
     server.seed_rows("Cell", &[row("a"), row("b")]).unwrap();
-    if let Some(running) = running {
-        start_done(&server, EventRequest { entity_id: Some(running.to_string()), ..start("InRunning") });
-    }
     server.tick_pause();
-    post(&server, tick("InRunning", None));
+    post(&server, tick("Pulse", None));
     server.next_wake_in_ms(0);
     server.wake(1_000).relayed.len()
 }
 
 #[test]
 fn a_due_tick_over_rows_relays_once_when_any_row_stepped() {
-    for running in ["a", "b"] {
-        assert_eq!(due_tick_relayed_over_rows(Some(running)), 1, "only row {running} stepped");
+    for admitted in ["a", "b"] {
+        assert_eq!(due_tick_relayed_over_rows(admitted), 1, "only row {admitted} stepped");
     }
 }
 
 #[test]
 fn control_a_due_tick_no_row_could_step_relays_nothing() {
-    assert_eq!(due_tick_relayed_over_rows(None), 0);
+    assert_eq!(due_tick_relayed_over_rows("c"), 0);
 }
 
 #[test]

@@ -1685,6 +1685,12 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
+    /// The page a mount request opens: the one its route resolves to. Every trait it binds enters with it, the ones no seed
+    /// names too (EXEC-SEED-8).
+    pub(super) fn page_of_mount(&self, request: &EventRequest) -> Option<super::page_circuit::PageCircuit> {
+        request.route.as_deref().and_then(|route| self.page_circuit(None, Some(route)).ok()).filter(|circuit| circuit.page.is_some())
+    }
+
     /// The seeding every server-role host runs before a request that is no mount (EXEC-DIST-11), in one place: the
     /// entity id the request names, else the id of the row it carries for its target trait, with the carried states and
     /// rows seeded under it ([`Self::seed_leg`]). Answers that entity id.
@@ -1715,8 +1721,7 @@ impl crate::kernel::Turn<'_> {
             self.listen_row_of_request(target, &request.event, payload)
         });
         if let Some(seeds) = request.mount.as_ref().filter(|_| mounting && request.client_id.is_some()) {
-            let page = request.route.as_deref().and_then(|route| self.page_circuit(None, Some(route)).ok()).filter(|circuit| circuit.page.is_some());
-            let entering = match page {
+            let entering = match self.page_of_mount(request) {
                 Some(circuit) => circuit.traits,
                 None => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
             };

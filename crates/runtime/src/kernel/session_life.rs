@@ -60,7 +60,7 @@ impl Life {
 
 /// What a session's end needs to delete the entity rows of the keyed rows only it held.
 pub(super) struct RowEntities {
-    source: Arc<dyn crate::entity_source::EntitySource>,
+    handler: Arc<super::source_handler::EntitySourceHandler>,
     listeners: super::program_snapshot::TableView<crate::listener::ListenerTable>,
     definitions: super::program_snapshot::TableView<HashMap<String, Arc<TraitDefinition>>>,
 }
@@ -112,8 +112,9 @@ impl RowEntities {
             return;
         }
         let entity_type = self.definitions.read().get(trait_name).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| trait_name.clone());
-        if let Err(error) = self.source.delete(&entity_type, row) {
-            tracing::warn!(trait_name, row, error, "kernel: a keyed row's entity row could not be deleted when its last session ended");
+        match self.handler.source.delete(&entity_type, row) {
+            Ok(()) => self.handler.note_row_written(&entity_type),
+            Err(error) => tracing::warn!(trait_name, row, error, "kernel: a keyed row's entity row could not be deleted when its last session ended"),
         }
     }
 }
@@ -427,9 +428,9 @@ impl SessionLives {
         Some(move |session: &str, life: &Life| over(life) && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session) && !mailed.contains(session))
     }
 
-    /// Whether some stream-less, idle session is waiting out its expiry: read without the clock.
-    pub(super) fn names_expiry(&self) -> bool {
-        self.unconnected_expiry_ms.read().is_some() && self.lives.lock().values().any(|life| !life.opened && !life.dropped && life.active == 0)
+    /// The instant of the earliest session expiry that names a wake: [`Self::next_expiry_in_ms`]'s own input.
+    pub(super) fn earliest_expiry_at_ms(&self) -> Option<i64> {
+        self.named_expiries().1.into_iter().map(|(_, at)| at).min()
     }
 
     /// How many milliseconds until the first stream-less session's declared expiry passes; `None` with no expiry declared
@@ -443,8 +444,14 @@ impl SessionLives {
     /// Each stream-less session that names a wake, with how many milliseconds until its expiry passes (0: past it, and
     /// freed on the clock's next pass).
     pub(super) fn expiry_waits(&self) -> Vec<(String, u64)> {
-        let Some(expiry) = *self.unconnected_expiry_ms.read() else { return Vec::new() };
+        let (now, named) = self.named_expiries();
+        named.into_iter().map(|(session, at)| (session, u64::try_from(at.saturating_sub(now)).unwrap_or(0))).collect()
+    }
+
+    /// The wall instant read, and each stream-less session that names a wake with the instant its expiry passes.
+    fn named_expiries(&self) -> (i64, Vec<(String, i64)>) {
         let now = orbital_core_base::time_util::now_millis();
+        let Some(expiry) = *self.unconnected_expiry_ms.read() else { return (now, Vec::new()) };
         let quiet = self.quiet_now();
         let mut busy = false;
         let waits = self
@@ -453,14 +460,14 @@ impl SessionLives {
             .iter()
             .filter(|(_, life)| !life.opened && !life.dropped && life.active == 0)
             .filter_map(|(session, life)| {
-                let left = u64::try_from(life.idle_since_ms.saturating_add(expiry).saturating_sub(now)).unwrap_or(0);
-                let names = left > 0 || quiet.as_ref().is_some_and(|quiet| quiet(session.as_str(), life));
+                let at = life.idle_since_ms.saturating_add(expiry);
+                let names = at > now || quiet.as_ref().is_some_and(|quiet| quiet(session.as_str(), life));
                 busy |= !names;
-                names.then(|| (session.to_string(), left))
+                names.then(|| (session.to_string(), at))
             })
             .collect();
         self.busy_expired.store(busy, std::sync::atomic::Ordering::Release);
-        waits
+        (now, waits)
     }
 
     /// Whether `session` is past its expiry with no stream and no request yet not freed, its own work still running: when
@@ -619,7 +626,7 @@ impl RuntimeKernel {
     /// Hand the session lives what an end needs from this kernel; the first kernel to ask binds it.
     pub(super) fn bind_session_ends(&self) {
         self.session_lives.rows.get_or_init(|| RowEntities {
-            source: Arc::clone(&self.entity_source),
+            handler: Arc::clone(&self.rows),
             listeners: super::program_snapshot::TableView::of(&self.registry.program, |p| &p.listeners),
             definitions: super::program_snapshot::TableView::of(&self.registry.program, |p| &p.trait_definitions),
         });

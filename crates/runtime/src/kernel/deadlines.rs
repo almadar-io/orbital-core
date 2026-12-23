@@ -278,34 +278,81 @@ impl HostWake {
     }
 }
 
-/// What names the next wake, read from the kernel's tables only: no clock is read, so it needs no crash guard.
+/// The inputs that name the next wake, read from the kernel's tables with no program-suppliable clock read, so it needs
+/// no crash guard.
+#[derive(Default)]
 pub(super) struct WakeWatch {
     armed: Option<f64>,
+    /// Every-pass ticks that are due on the next pass: a held one names no wake.
+    every_pass: usize,
+    expiry_at: Option<i64>,
     relay_unasked: bool,
     published: bool,
-    quiet_session: bool,
+    reply_due: Option<f64>,
     sooner: u64,
+    /// Where the host keeps the hosted guests' clocks, their wakes are this kernel's too.
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    guests: Vec<(String, WakeWatch)>,
+}
+
+impl WakeWatch {
+    fn earlier_than(&self, was: &WakeWatch) -> bool {
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        if self.guests.iter().any(|(name, now)| now.earlier_than(was.guests.iter().find(|(held, _)| held == name).map_or(&WakeWatch::default(), |(_, was)| was))) {
+            return true;
+        }
+        self.armed.is_some_and(|at| was.armed.is_none_or(|before| at < before))
+            || self.every_pass > was.every_pass
+            || self.expiry_at.is_some_and(|at| was.expiry_at.is_none_or(|before| at < before))
+            || (self.relay_unasked && !was.relay_unasked)
+            || (self.published && !was.published)
+            || self.reply_due.is_some_and(|at| was.reply_due.is_none_or(|before| at < before))
+            || self.sooner != was.sooner
+    }
 }
 
 impl RuntimeKernel {
     pub(super) fn wake_watch(&self) -> WakeWatch {
         WakeWatch {
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+            guests: self.hosted_guest_watches(),
+            ..self.own_wake_watch()
+        }
+    }
+
+    fn own_wake_watch(&self) -> WakeWatch {
+        WakeWatch {
             armed: self.earliest_armed(),
+            every_pass: self.every_pass_due(),
+            expiry_at: self.session_lives.earliest_expiry_at_ms(),
             relay_unasked: self.tick_relay.lock().unasked_window_ms().is_some(),
             published: self.has_published_live(),
-            quiet_session: self.session_lives.names_expiry(),
+            reply_due: self.earliest_host_reply_due_ms(),
             sooner: self.deadlines.sooner.load(std::sync::atomic::Ordering::Acquire),
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+            guests: Vec::new(),
         }
+    }
+
+    /// The guests [`Self::guests_next_wake_in_ms`] reads, each by the same inputs.
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    fn hosted_guest_watches(&self) -> Vec<(String, WakeWatch)> {
+        let hosted: Vec<(String, Arc<RuntimeKernel>)> =
+            self.guests.read().iter().filter(|(_, guest)| guest.host.is_some()).map(|(name, guest)| (name.to_string(), Arc::clone(&guest.kernel))).collect();
+        hosted.into_iter().map(|(name, guest)| (name, guest.own_wake_watch())).collect()
+    }
+
+    fn every_pass_due(&self) -> usize {
+        let clock = self.deadlines.clock.lock();
+        if clock.is_paused() {
+            return 0;
+        }
+        clock.count_among(|trait_name, tick| clock.fires_every_pass(trait_name, tick) && self.tick_runs(trait_name, tick) && !self.due_tick_held(trait_name, tick))
     }
 
     /// Whether the next wake is named earlier now than when `was` was read.
     pub(super) fn wake_earlier_than(&self, was: &WakeWatch) -> bool {
-        let now = self.wake_watch();
-        now.armed.is_some_and(|at| was.armed.is_none_or(|before| at < before))
-            || (now.relay_unasked && !was.relay_unasked)
-            || (now.published && !was.published)
-            || (now.quiet_session && !was.quiet_session)
-            || now.sooner != was.sooner
+        self.wake_watch().earlier_than(was)
     }
 
     /// A declared tick may run sooner: it gained a holder, came on screen, or the clock came back.
@@ -340,7 +387,7 @@ impl RuntimeKernel {
         }
     }
 
-    fn tell_earlier_wake(&self) {
+    pub(super) fn tell_earlier_wake(&self) {
         let _ = self.owner_pool().with_here_queue(|queue| queue.tell_earlier_wake());
     }
 
@@ -1501,6 +1548,101 @@ mod clock_tests {
         }
         assert_eq!(done.try_recv(), Ok(()), "the leaving door ran what it queued");
         assert!(kernel.next_wake_in_ms(0).is_some());
+    }
+
+    /// Runs `before` on a served kernel holding a frame tick, registers a hook, runs `during` inside one host door, and
+    /// answers what `during` answered beside how often the door's end told the hook.
+    fn told_after<T: Send + 'static>(before: impl FnOnce(&Arc<RuntimeKernel>) + Send + 'static, during: impl FnOnce(&Arc<RuntimeKernel>) -> T + Send + 'static) -> (T, usize) {
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = registered(serde_json::json!([{ "name": "beat", "interval": "frame", "runsInBackground": true, "effects": [["log", "tick"]] }]));
+            kernel.serve_here();
+            assert!(kernel.hand_tick_out("Pulse", "beat"));
+            before(&kernel);
+            let tells = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let into = Arc::clone(&tells);
+            kernel.on_landed(Arc::new(move || {
+                into.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let registered = tells.load(std::sync::atomic::Ordering::SeqCst);
+            let ran = {
+                let _call = kernel.host_drain();
+                during(&kernel)
+            };
+            let _ = answered.send((ran, tells.load(std::sync::atomic::Ordering::SeqCst) - registered));
+        });
+        answer.recv_timeout(std::time::Duration::from_secs(5)).expect("the door did not end")
+    }
+
+    /// A session past its expiry whose own host run still waits in its mailbox.
+    fn busy_expired_session(kernel: &Arc<RuntimeKernel>) {
+        kernel.set_unconnected_session_expiry(Some(std::time::Duration::from_millis(1)));
+        drop(kernel.program_turn().admit_request(Some("tab-a"), true, false).expect("a mount sets a fresh session up"));
+        kernel.post_host_run(Some("tab-a"), false, Box::new(|_| {}));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // EXEC-DIST-9, EXEC-TICK-7: a busy expired session names no wake until its work ends.
+    #[test]
+    fn a_busy_expired_session_that_becomes_free_is_told_when_the_door_leaves() {
+        let (wakes, tells) = told_after(busy_expired_session, |kernel| {
+            let busy = kernel.next_wake_in_ms(0);
+            kernel.settle_host_work();
+            (busy, kernel.next_wake_in_ms(0))
+        });
+        assert_eq!(wakes, (None, Some(0)), "the session's run held its expiry back, and its end freed it");
+        assert_eq!(tells, 1);
+    }
+
+    #[test]
+    fn a_held_every_pass_tick_that_is_released_is_told_when_the_door_leaves() {
+        let (_, tells) = told_after(|_| {}, |kernel| kernel.tick_handed_back("Pulse", "beat"));
+        assert_eq!(tells, 1);
+    }
+
+    #[test]
+    fn control_a_door_that_changes_no_wake_source_tells_nobody() {
+        let (wake, tells) = told_after(busy_expired_session, |kernel| kernel.next_wake_in_ms(0));
+        assert_eq!(wake, None);
+        assert_eq!(tells, 0);
+    }
+
+    /// Park a keyed call's host-woken reply wait on `kernel`.
+    fn park_host_reply(kernel: &Arc<RuntimeKernel>) {
+        let wanted = crate::resumable::GuestReply { events: Vec::new(), field: "key".to_string(), value: orbital_core_base::value::Value::string("k".to_string()), timeout_ms: 60_000 };
+        let gate = kernel.hold_reply(kernel, "k1", wanted);
+        assert!(kernel.answer_host_wait(&gate, Ok(orbital_core_base::value::Value::Null), Box::new(|_| {})).is_none(), "the wait is parked");
+    }
+
+    #[test]
+    fn a_host_reply_timeout_armed_in_a_door_is_told_when_the_door_leaves() {
+        let (_, tells) = told_after(|_| {}, park_host_reply);
+        assert_eq!(tells, 1);
+    }
+
+    #[test]
+    fn a_host_reply_timeout_armed_off_a_door_is_told_at_once() {
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let kernel = registered(serde_json::json!([]));
+            kernel.serve_here();
+            let tells = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let into = Arc::clone(&tells);
+            kernel.on_landed(Arc::new(move || {
+                into.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let before = tells.load(std::sync::atomic::Ordering::SeqCst);
+            park_host_reply(&kernel);
+            let _ = answered.send(tells.load(std::sync::atomic::Ordering::SeqCst) - before);
+        });
+        assert_eq!(answer.recv_timeout(std::time::Duration::from_secs(5)), Ok(1));
+    }
+
+    // Control: a wait parked before a door is no earlier wake when the door leaves.
+    #[test]
+    fn control_a_door_after_a_parked_host_reply_wait_tells_nobody() {
+        let (_, tells) = told_after(park_host_reply, |_| {});
+        assert_eq!(tells, 0);
     }
 
     // Control: a sleep that names its next wake returns once it comes, with nothing rung.

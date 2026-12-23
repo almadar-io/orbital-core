@@ -806,10 +806,26 @@ impl crate::kernel::Turn<'_> {
         if !orbital_core_base::events::is_bus_excluded_event(event) || self.kernel().is_keyed_row(trait_name, row) {
             return Vec::new();
         }
+        // Read from the initial state: after the step, the trait's state may handle no lifecycle event.
+        let def = self.kernel().program().trait_definitions.get(trait_name).cloned();
+        let own = def
+            .zip(self.kernel().get_initial_state(trait_name))
+            .and_then(|(def, initial)| Self::lifecycle_event_from(&def, &initial));
+        if own.is_some_and(|own| own.as_str() == event) {
+            self.with_session_mount(|mount| mount.ran.insert(trait_name.to_string()));
+        }
         if !self.mount_awaits(trait_name) {
             return Vec::new();
         }
         self.with_session_mount(|mount| mount.release_after(trait_name, event))
+    }
+
+    /// The first lifecycle event (`INIT`, `LOAD`, `$MOUNT`) `def` handles from `state`.
+    pub(super) fn lifecycle_event_from(def: &TraitDefinition, state: &str) -> Option<crate::effects::response::LifecycleEvent> {
+        use crate::effects::response::LifecycleEvent;
+        [LifecycleEvent::Init, LifecycleEvent::Load, LifecycleEvent::Mount]
+            .into_iter()
+            .find(|event| def.state_machine.transitions.iter().any(|t| t.event == event.as_str() && t.from.matches(state)))
     }
 
     /// A mount leg posted `trait_name`'s lifecycle `event` for the host to run (P-071): the legs after it no longer name the
@@ -845,6 +861,7 @@ impl crate::kernel::Turn<'_> {
             self.kernel().records.drop_instances_of_traits(session, traits);
         }
         self.with_frames_mut(|frames| frames.retain(|(key, _), _| !traits.contains(key)));
+        self.with_session_mount(|mount| mount.ran.retain(|t| !traits.contains(t)));
         if let Some(session) = &session {
             self.kernel().records.forget_deadlines_of(session, traits);
         }
@@ -860,7 +877,10 @@ impl crate::kernel::Turn<'_> {
     /// `trait_name` is held in a state a step seeded (`program/step`'s `from`): it is past its lifecycle event, so a
     /// delivery to it is not held for one (EXEC-SEED-2).
     pub fn seeded_past_lifecycle(&self, trait_name: &str) {
-        self.with_session_mount(|mount| mount.awaiting.remove(trait_name));
+        self.with_session_mount(|mount| {
+            mount.awaiting.remove(trait_name);
+            mount.ran.insert(trait_name.to_string());
+        });
     }
 
     /// The traits among `traits` that handle a lifecycle event: only those have one to wait for (a mount seeds
@@ -889,7 +909,10 @@ impl crate::kernel::Turn<'_> {
         let awaiting = self.awaiting_lifecycle(traits);
         self.with_session_mount(|mount| {
             mount.awaiting.clear();
-            mount.held.clear();
+            mount.ran.clear();
+            for item in mount.held.drain().flat_map(|(_, held)| held) {
+                tracing::warn!(trait_name = %item.trait_name, event = %item.event, "mount:held-delivery-dropped");
+            }
             mount.awaiting.extend(awaiting);
         });
         self.with_render_viewer(|viewer| self.kernel().renders.clear(viewer));
@@ -905,7 +928,10 @@ impl crate::kernel::Turn<'_> {
         self.with_session_mount(|mount| {
             for t in &traits {
                 mount.awaiting.remove(t);
-                mount.held.remove(t);
+                mount.ran.remove(t);
+                for item in mount.held.remove(t).into_iter().flatten() {
+                    tracing::warn!(trait_name = %item.trait_name, event = %item.event, "mount:held-delivery-dropped");
+                }
             }
         });
         self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, traits.iter().map(String::as_str)));

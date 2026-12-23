@@ -1326,5 +1326,6 @@
   "form.timeOfField": "{{label}} – čas",
   "form.timePlaceholder": "UU:MM",
   "dashboardLayout.noNotifications": "Ni obvestil",
-  "dashboardLayout.seeAllNotifications": "Vsa obvestila"
+  "dashboardLayout.seeAllNotifications": "Vsa obvestila",
+  "flow.openLesson": "Odpri lekcijo"
 }
