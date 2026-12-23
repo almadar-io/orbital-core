@@ -533,6 +533,39 @@ fn control_from_process_results_sets_guard_failed_when_the_seed_event_found_no_a
     assert_eq!(resp.guard_failed.as_deref(), Some("Finder.SEARCH"));
 }
 
+fn guard_refused() -> ProcessEventResult {
+    use orbital_core_eval::state_machine::types::{ArmGuard, GuardResult};
+    let guard = GuardResult {
+        passed: false,
+        guard: std::sync::Arc::new(orbital_core_base::schema::sexpr::SExpression::Bool(false)),
+        value: Value::Bool(false),
+        error: None,
+    };
+    ProcessEventResult { guards: vec![ArmGuard { arm: 0, guard }], ..empty_result("idle", false) }
+}
+
+#[test]
+fn c55_a_downstream_guard_refusal_is_in_the_programs_answer() {
+    let outcomes = [("Entry".to_string(), empty_result("sent", true)), ("Writer".to_string(), guard_refused())];
+    let resp = EventResponse::from_process_results(&outcomes, "Entry", "GO");
+    let rejections = resp.rejections.expect("the program is told");
+    assert_eq!(rejections.len(), 1);
+    assert_eq!(rejections[0].code, TransitionRejectionCode::DownstreamGuardRejected);
+    assert_eq!(rejections[0].trait_name.as_deref(), Some("Writer"));
+    assert!(resp.guard_failed.is_none());
+}
+
+#[test]
+fn control_c55_a_client_answer_lists_only_the_addressed_traits_refusal() {
+    let outcomes = [("Entry".to_string(), guard_refused()), ("Writer".to_string(), guard_refused())];
+    let mut resp = EventResponse::from_process_results(&outcomes, "Entry", "GO");
+    resp.drop_downstream_refusals();
+    let rejections = resp.rejections.expect("the addressed trait's refusal stays");
+    let named: Vec<_> = rejections.iter().map(|r| r.trait_name.as_deref()).collect();
+    assert_eq!(named, [Some("Entry")]);
+    assert_eq!(resp.guard_failed.as_deref(), Some("Entry.GO"));
+}
+
 #[test]
 fn from_process_result_matches_single_outcome_of_from_process_results() {
     let result = empty_result("browsing", true);

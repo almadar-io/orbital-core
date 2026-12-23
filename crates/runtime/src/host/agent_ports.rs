@@ -18,7 +18,8 @@ fn spelled<T: serde::Serialize>(value: &T) -> String {
 
 /// Why a dispatch did not take effect, or `None` when it did.
 pub fn dispatch_failure(response: &EventResponse) -> Option<String> {
-    if let Some(rejections) = response.rejections.as_ref().filter(|r| !r.is_empty()) {
+    let rejections: Vec<_> = response.rejections.iter().flatten().filter(|r| !r.is_downstream_refusal()).collect();
+    if !rejections.is_empty() {
         if rejections.iter().all(|r| r.code == TransitionRejectionCode::NoMatchingTransition) {
             return Some("no transition".to_string());
         }

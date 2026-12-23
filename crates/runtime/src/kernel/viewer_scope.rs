@@ -138,9 +138,9 @@ impl RunContext {
         self.program_step
     }
 
-    /// The viewer a program seed of the run steps for: its session, else who asked for it.
+    /// The viewer a program seed of the run steps for: [`Self::step_viewer`], held.
     pub(crate) fn viewer(&self) -> Option<Arc<str>> {
-        self.session.clone().or_else(|| self.asker.clone())
+        self.step_viewer().cloned()
     }
 
     /// The viewer a keyed ask of this run names to the host: its session, else the viewer its program-session step works
@@ -961,6 +961,20 @@ mod program_step_tests {
     #[test]
     fn control_r3_a_viewers_completion_on_a_page_trait_stays_in_the_viewers_session() {
         assert!(placed_completion("Page").is_none());
+    }
+
+    #[test]
+    fn a_program_seed_steps_for_the_viewer_the_run_works_for_not_the_session_that_sent_it() {
+        let sent = RunContext::unit(Some(Arc::from("sender")), Some(Arc::from("named")), None, false, false);
+        assert_eq!(sent.viewer().as_deref(), Some("named"));
+    }
+
+    #[test]
+    fn control_a_program_seed_with_one_viewer_named_steps_for_it() {
+        let viewer = |session: Option<&str>, asker: Option<&str>| RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false).viewer();
+        assert_eq!(viewer(Some("own"), None).as_deref(), Some("own"));
+        assert_eq!(viewer(None, Some("asked")).as_deref(), Some("asked"));
+        assert_eq!(viewer(None, None), None);
     }
 
     #[test]

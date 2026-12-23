@@ -990,11 +990,24 @@ fn play_step(
         },
         _ => return Err(format!("step {i}: `session` must be the non-empty id of the viewer session the step runs in")),
     };
-    let turn = match step["session"].as_str() {
+    // A live call naming no session is a signed-out visitor, held here so the step is read back where it ran.
+    let visitor = if live && !in_session {
+        let admitted = kernel.program_turn().admit_or_refuse(None, false, true).map_err(|failure| format!("step {i}: {}", failure.into_parts().0))?;
+        let crate::kernel::RequestSession::Scratch(entry) = admitted else {
+            return Err(format!("step {i}: a live call naming no session was admitted outside a scratch session"));
+        };
+        Some(entry)
+    } else {
+        None
+    };
+    let session = step["session"].as_str().or_else(|| visitor.as_ref().and_then(|entry| entry.scratch_id()));
+    let turn = match session {
         Some(session) => kernel.host_turn(Some(session)),
         None => kernel.program_turn(),
     };
-    let identity = match &step["identity"] {
+    // A program-wide trait's state is the program session's, never the visitor's.
+    let program_state = visitor.is_some() && kernel.program_wide(trait_name);
+    let identity =match &step["identity"] {
         serde_json::Value::Null => None,
         user @ serde_json::Value::Object(_) => Some(to_value(user)?),
         _ => return Err(format!("step {i}: `identity` must be an identity object or null")),
@@ -1050,6 +1063,7 @@ fn play_step(
         }
     };
     if step["from"].is_string() || seed.is_some() {
+        let _program = program_state.then(|| turn.enter_program_session());
         let snapshot = seeded_snapshot(turn.snapshot_trait(trait_name, None), step["from"].as_str(), seed)?;
         turn.restore_trait(trait_name, None, snapshot);
         if step["from"].is_string() {
@@ -1073,7 +1087,7 @@ fn play_step(
     let refused = as_client.then(|| kernel.client_refusal(trait_name, event)).flatten().map(client_refusal_text);
     let outcomes = match refused {
         Some(refusal) => Err(refusal),
-        None => dispatch(trait_name, fire, payload, settle_ms, step["session"].as_str()),
+        None => dispatch(trait_name, fire, payload, settle_ms, session),
     };
     let unused = answers.unused();
     answers.hold(ScriptedAnswers::default());
@@ -1084,6 +1098,7 @@ fn play_step(
     let outcomes = match outcomes {
         Ok(outcomes) => outcomes,
         Err(refusal) => {
+            let _program = program_state.then(|| turn.enter_program_session());
             let snapshot = turn.snapshot_trait(trait_name, None);
             let orbital = kernel
                 .orbital_of_trait(trait_name)
@@ -1133,14 +1148,17 @@ fn play_step(
         .and_then(|d| d.linked_entity.clone())
         .unwrap_or_else(|| trait_name.to_string());
     // What `@entity` reads after the step (EXEC-STEP-1): declared defaults, then the row, then the frame.
-    let entity_after = serde_json::to_value(turn.read_trait_entity(trait_name, &entity_type, crate::process_result::RUNTIME_SINGLETON).to_value())
-        .unwrap_or(serde_json::Value::Null);
+    let entity_after = {
+        let _program = program_state.then(|| turn.enter_program_session());
+        serde_json::to_value(turn.read_trait_entity(trait_name, &entity_type, crate::process_result::RUNTIME_SINGLETON).to_value())
+            .unwrap_or(serde_json::Value::Null)
+    };
     let entities: serde_json::Map<String, serde_json::Value> = outcomes
         .iter()
         .filter(|(_, r)| keep_states && r.executed)
         .map(|(t, _)| {
             // A program-wide trait's frame is the program session's, whichever session the step ran in.
-            let _program = (in_session && kernel.program_wide(t)).then(|| turn.enter_program_session());
+            let _program = ((in_session || visitor.is_some()) && kernel.program_wide(t)).then(|| turn.enter_program_session());
             let row = turn.snapshot_trait(t, None).entity;
             (
                 t.to_string(),

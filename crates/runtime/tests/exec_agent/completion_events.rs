@@ -1000,7 +1000,9 @@ mod agent_ports {
 
     #[test]
     fn program_inputs_answers_the_hosts_last_trace_steps() {
-        let fixture: Json = from_json_str(VECTORS).unwrap();
+        let ungranted: Json = from_json_str(VECTORS).unwrap();
+        let mut fixture = ungranted.clone();
+        fixture["schema"]["orbitals"][0]["osGrants"] = json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] });
         let host = Arc::new(Recording {
             asked: Mutex::new(Vec::new()),
             answer: |_, _| json!([{ "seq": 1 }]),
@@ -1036,8 +1038,6 @@ mod agent_ports {
                 json!("no substrate host configured for program/inputs")
             )
         );
-        let mut ungranted = fixture.clone();
-        ungranted["schema"]["orbitals"][0].as_object_mut().unwrap().remove("osGrants");
         let unasked = Arc::new(Recording {
             asked: Mutex::new(Vec::new()),
             answer: |_, _| json!([{ "seq": 1 }]),

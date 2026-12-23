@@ -745,6 +745,9 @@ impl RuntimeKernel {
 
     /// Strip every row `response` carries to a client viewing as `viewer`.
     pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: Judge<'_>, receiver: Receiver) -> Result<(), ReadFault> {
+        if !viewer.program {
+            response.drop_downstream_refusals();
+        }
         for (entity, rows) in response.data.iter_mut().flatten() {
             if let Some(kept) = self.rows_kept(entity, rows, viewer)? {
                 *rows = kept;

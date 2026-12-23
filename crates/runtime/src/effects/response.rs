@@ -629,6 +629,8 @@ pub enum TransitionRejectionCode {
     /// A client request named an event no client can produce (EXEC-DIST-8) and no declared external input: an internal
     /// step only the program's own cascade delivers (G-CROSS-959).
     NotClientSendable,
+    /// A trait the caller did not address refused the event at its guard; reported to the program only.
+    DownstreamGuardRejected,
 }
 
 impl TransitionRejectionCode {
@@ -679,6 +681,13 @@ pub struct TransitionRejection {
     /// `repaint-failed`: the slot whose repaint failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+}
+
+impl TransitionRejection {
+    /// A guard refusal of a trait the caller did not address.
+    pub fn is_downstream_refusal(&self) -> bool {
+        self.code == TransitionRejectionCode::DownstreamGuardRejected
+    }
 }
 
 /// How one authored effect of a hop ran.
@@ -962,6 +971,16 @@ impl EventResponse {
         self.client_effects_by_trait.iter().flatten().map(|e| &e.effect).collect()
     }
 
+    /// What a client is told of `rejections`: nothing about a trait it did not address.
+    pub(crate) fn drop_downstream_refusals(&mut self) {
+        if let Some(rejections) = self.rejections.as_mut() {
+            rejections.retain(|rejection| !rejection.is_downstream_refusal());
+            if rejections.is_empty() {
+                self.rejections = None;
+            }
+        }
+    }
+
     /// Append the renders of traits repainted for an entity change
     /// ([`crate::runtime::Rerender`]), after everything the dispatch itself rendered.
     pub fn fold_rerenders(&mut self, rerenders: &[crate::kernel::Rerender]) {
@@ -1028,10 +1047,9 @@ impl EventResponse {
     /// data, in dispatch order — so a single user event returns the full cross-trait
     /// fan-out (modal open, persist, list refetch) in one response.
     ///
-    /// `seed_trait`/`event_name` are the ORIGINAL dispatch target — used only to detect
-    /// and address a `guardFailed` on that one outcome (§156: cascaded guard failures
-    /// downstream of the seed are tolerated no-ops, exactly like the JS runtime's embed
-    /// bubble; only the seed's own rejection is reported to the caller).
+    /// `seed_trait`/`event_name` are the ORIGINAL dispatch target: `guardFailed` names only that outcome. A guard
+    /// refusal downstream of it is listed in `rejections` for the program alone
+    /// ([`TransitionRejection::is_downstream_refusal`]); a client's view drops it (EXEC-STEP-5).
     ///
     /// The frames a dispatch wrote are not in the response until the kernel seals them against its view record
     /// ([`RuntimeKernel::seal_outcomes`](crate::kernel::RuntimeKernel::seal_outcomes), EXEC-DIST-7).
@@ -1135,6 +1153,18 @@ impl EventResponse {
                         });
                     }
                 }
+            } else if seed.is_some_and(|(seed_trait, _)| !seed_trait.is_empty() && seed_trait != trait_name) && result.guard_rejected() {
+                rejections.push(TransitionRejection {
+                    code: TransitionRejectionCode::DownstreamGuardRejected,
+                    trait_name: Some(trait_name.to_string()),
+                    from: Some(result.previous_state.clone()),
+                    event: None,
+                    states_declaring_event: None,
+                    transition: None,
+                    guard: None,
+                    error: None,
+                    slot: None,
+                });
             }
 
             for (index, er) in result.effect_results.iter().enumerate() {

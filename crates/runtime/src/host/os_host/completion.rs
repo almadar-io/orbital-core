@@ -1412,12 +1412,14 @@ impl KernelCompletionSink {
             || self.requesters.lock().iter().any(|(key, (_, stream, _))| !*stream && live.contains(key))
     }
 
+    /// A completion counts from the moment it is mailed until its run ends, so a session is not retired between the two.
     pub fn session_pending(&self, session: &str, live: &[String]) -> bool {
+        let mailed: Vec<String> = self.in_flight.lock().keys().cloned().collect();
         let asked = self
             .requesters
             .lock()
             .iter()
-            .any(|(key, (requester, _, _))| holds_session(requester, session) && live.contains(key));
+            .any(|(key, (requester, _, _))| holds_session(requester, session) && (live.contains(key) || mailed.contains(key)));
         if asked {
             return true;
         }
