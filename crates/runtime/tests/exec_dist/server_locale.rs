@@ -488,7 +488,7 @@ mod guest_viewer_locale {
                             { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },
                             { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                                ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                                ["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                             { "from": "idle", "to": "idle", "event": "PUSH", "effects": [
                                 ["program/dispatch", "G.Greeter.INIT", {}, { "guest": "@payload.guest", "session": "s1", "emit": emit }]] },
                             { "from": "idle", "to": "idle", "event": "READ", "effects": [

@@ -614,6 +614,10 @@ mod tests {
     /// `Asker`'s `GO` runs `effect`; `Who` handles the inbound name `who` with `handler`, in the boot page when `boot`.
     /// `Who`'s `beat` is a `[background]` tick that would answer a delivery left in `waiting`.
     fn served_inbound(effect: serde_json::Value, handler: serde_json::Value, boot: bool) -> Served {
+        served_inbound_under(json!({}), effect, handler, boot)
+    }
+
+    fn served_inbound_under(grants: serde_json::Value, effect: serde_json::Value, handler: serde_json::Value, boot: bool) -> Served {
         let traits = if boot { json!([{ "ref": "Asker" }, { "ref": "Who" }]) } else { json!([{ "ref": "Asker" }]) };
         let done = if effect[2].get("key").is_some() { "@payload" } else { "@payload.value" };
         let program = json!({ "name": "own", "inbound": ["who"], "typeContractVersion": 1, "orbitals": [{
@@ -630,7 +634,8 @@ mod tests {
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
                     "events": [{ "key": "WHO", "inbound": { "name": "who", "answers": "ANSWERED" } }],
                     "transitions": [handler] } }],
-            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": traits }] }] });
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": traits }],
+            "osGrants": grants }] });
         serve(&program, false)
     }
 
@@ -671,7 +676,8 @@ mod tests {
     #[test]
     fn an_inbound_delivery_naming_a_session_runs_as_that_viewer() {
         for boot in [true, false] {
-            let served = served_inbound(deliver_who(Some("s2")), says_who(), boot);
+            let grants = json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] });
+            let served = served_inbound_under(grants, deliver_who(Some("s2")), says_who(), boot);
             sign_in(&served, "s2", "alice");
             let got = go(&served, None);
             assert_eq!(got["body"], json!("alice"), "boot {boot}: {got}");
@@ -682,7 +688,7 @@ mod tests {
     fn control_a_sessions_step_cannot_name_the_session_a_delivery_runs_as() {
         let served = served_inbound(deliver_who(Some("s2")), says_who(), false);
         let got = go(&served, Some("s1"));
-        assert!(got["error"].as_str().unwrap_or_default().contains("not-program-session"), "{got}");
+        assert_eq!(got["kind"], json!("denied"), "{got}");
         assert_eq!(*served.asked.lock(), Vec::<(String, usize)>::new());
     }
 

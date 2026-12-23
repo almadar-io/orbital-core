@@ -92,6 +92,7 @@ pub(super) fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> 
                 "{op}: a seeded row does not fit: {misfit}"
             )));
         }
+        judge_seeded_creates(guest, entity, &list, op)?;
         let mut ops = Vec::with_capacity(list.len());
         for row in list.iter() {
             row.get("id")
@@ -122,6 +123,34 @@ pub(super) fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> 
             }
         }
         guest.rows.note_write(entity);
+    }
+    Ok(())
+}
+
+/// Seeded rows are the opener program's create: each passes its entity's `@create` before any is written.
+fn judge_seeded_creates(guest: &RuntimeKernel, entity: &str, rows: &[Value], op: &str) -> Result<(), AgentPortFailure> {
+    use crate::entity_access::{directives_of, held_rules_of, plan_write, Denied, Existing, WriteActor, WriteMode, WritePlan};
+    use orbital_core_base::effect_types::PersistOperation;
+    use orbital_core_eval::evaluator::context::{BindingContext, StepRole};
+
+    let table = guest.program().entity_policies.clone();
+    let Some(policies) = table.get(entity) else {
+        return Ok(());
+    };
+    let held_rules = held_rules_of(policies, PersistOperation::Create);
+    let mut rules = directives_of(policies, PersistOperation::Create);
+    rules.extend(&held_rules);
+    let mut step = BindingContext::new();
+    step.set_step_role(StepRole { program_step: true, ..StepRole::default() });
+    step.now = Some(guest.clock_now());
+    let step = guest.held_read_ctx(&rules, &step).map_err(|fault| failure(format!("{op}: {fault}")))?;
+    let actor = WriteActor { program_step: true, seed_writer: false, unbound: false, roster: guest.keeps_roster(), exempt_anonymous: false };
+    for row in rows {
+        let asked = WritePlan { policies: Some(policies), entity, op: PersistOperation::Create, data: row, existing: Existing::Absent, actor, mode: WriteMode::Ask };
+        plan_write(asked, &step).map_err(|denied| match denied {
+            Denied::Access(_) | Denied::Unjudged(_) => guest_refusal(orbital_core_base::os::OsErrorKind::Denied, format!("{op}: {}", denied.into_message())),
+            Denied::Missing(_) | Denied::Derived(_) => failure(format!("{op}: {}", denied.into_message())),
+        })?;
     }
     Ok(())
 }
@@ -220,7 +249,8 @@ impl GuestSpec {
         };
         let withhold = withhold_option(get("withhold"))?;
         let integrations = match get("integrations") {
-            None | Some(Value::Null) => GuestIntegrations::Live,
+            None | Some(Value::Null) if local => GuestIntegrations::Live,
+            None | Some(Value::Null) => return Err(invalid("program/open: name the guest's `integrations`, \"live\" or \"mock\"")),
             Some(Value::String(word)) if word.as_str() == "live" => GuestIntegrations::Live,
             Some(Value::String(word)) if word.as_str() == "mock" => GuestIntegrations::Mock,
             Some(_) => return Err(invalid("program/open: `integrations` is \"live\" or \"mock\"")),

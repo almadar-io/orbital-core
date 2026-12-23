@@ -4,6 +4,7 @@
 use std::prelude::v1::*;
 
 use super::*;
+use crate::kernel::session_grant::Act;
 
 /// Milliseconds on the kernel clock, for comparing a viewer's last tick with now; never zero, which marks no tick yet.
 #[cfg(not(target_arch = "wasm32"))]
@@ -365,6 +366,7 @@ impl crate::kernel::Turn<'_> {
             ));
         }
         let viewer: Option<Arc<str>> = session_option(args.first(), "program/tick")?.map(Arc::from);
+        self.may_name_at_guest_door("program/tick", viewer.as_deref(), Act::Act)?;
         let now_ms = (*self.scratch().dispatch_now.read()).unwrap_or_else(|| self.kernel().clock_now()).max(0.0) as u64;
         let pass = TickPass {
             viewer,

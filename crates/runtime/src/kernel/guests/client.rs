@@ -260,7 +260,7 @@ impl ClientOpen {
         }
         let route = route_option(option("route"), "program/open:")?;
         let client_id = match option("clientId") {
-            None => "client".to_string(),
+            None => return Err(invalid("program/open: a client-role guest names its `clientId`".to_string())),
             Some(Value::String(id)) if !id.is_empty() => id.to_string(),
             Some(_) => return Err(invalid("program/open: `clientId` is non-empty text".to_string())),
         };

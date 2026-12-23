@@ -123,7 +123,7 @@ fn opener_schema(transitions: serde_json::Value, os_grants: serde_json::Value, e
 
 fn open_transition() -> serde_json::Value {
     json!({ "from": "idle", "to": "idle", "event": "GO", "effects": [
-        ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+        ["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]
     ] })
 }
 
@@ -299,7 +299,8 @@ fn policed_guest() -> serde_json::Value {
 }
 
 /// A guest opened with `options`, then `event` (`SEED`, `WRITE`, or none) sent to its trait: the opener's entity after it.
-fn policed(options: serde_json::Value, event: &str) -> serde_json::Value {
+fn policed(mut options: serde_json::Value, event: &str) -> serde_json::Value {
+    options["integrations"] = json!("live");
     let kernel = opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
             ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -445,7 +446,7 @@ fn control_a_dispatch_to_a_guest_never_opened_is_refused_as_closed_too() {
 fn edge_a_guest_given_grants_needs_the_openers_kernel_spawn_grant() {
     let kernel = opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
-            ["program/open", "@payload.program", { "grants": { "net": {} } }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ["program/open", "@payload.program", { "grants": { "net": {} }, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
         ] }
     ]));
     let after = run(&kernel, "GO");
@@ -461,7 +462,7 @@ fn opening_with_anchored_grants(held: serde_json::Value) -> serde_json::Value {
     let kernel = opener_granted(
         json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "grants": { "anchored": { "exec": [{ "anchor": "exe" }] } } }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "grants": { "anchored": { "exec": [{ "anchor": "exe" }] } }, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]),
         held,
@@ -509,47 +510,47 @@ fn opened_with(options: serde_json::Value) -> serde_json::Value {
 
 #[test]
 fn edge_a_guest_keeping_its_declared_grants_needs_the_openers_kernel_spawn_grant() {
-    let after = opened_with(json!({ "declared": true }));
+    let after = opened_with(json!({ "declared": true, "integrations": "live" }));
     assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("no kernel guest grant covers it")), "{after}");
 }
 
 #[test]
 fn a_guest_opened_with_log_tags_opens() {
-    let after = opened_with(json!({ "log": { "app": "tukaj-lej", "release": "releases/41" } }));
+    let after = opened_with(json!({ "log": { "app": "tukaj-lej", "release": "releases/41" }, "integrations": "live" }));
     assert!(after.get("refused").is_none_or(|r| r.is_null()), "{after}");
 }
 
 #[test]
 fn edge_log_is_a_record_of_text() {
     for bad in [json!("tukaj-lej"), json!({ "app": 5 }), json!(["app"])] {
-        let after = opened_with(json!({ "log": bad }));
+        let after = opened_with(json!({ "log": bad, "integrations": "live" }));
         assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("`log` is a record of text values")), "{after}");
     }
 }
 
 #[test]
 fn edge_declared_is_a_boolean() {
-    let after = opened_with(json!({ "declared": "yes" }));
+    let after = opened_with(json!({ "declared": "yes", "integrations": "live" }));
     assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("`declared` is true or false")), "{after}");
 }
 
 #[test]
 fn edge_withhold_names_only_listen_or_self_signal() {
     for bad in [json!("listen"), json!(["exec"]), json!([7])] {
-        let after = opened_with(json!({ "withhold": bad }));
+        let after = opened_with(json!({ "withhold": bad, "integrations": "live" }));
         assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("`withhold` is a list of \"listen\" and \"self-signal\"")), "{after}");
     }
 }
 
 #[test]
 fn control_withhold_opens_like_no_options() {
-    let after = opened_with(json!({ "withhold": ["listen", "self-signal"] }));
+    let after = opened_with(json!({ "withhold": ["listen", "self-signal"], "integrations": "live" }));
     assert!(after["guest"].as_str().is_some_and(|g| g.starts_with("guest-")), "{after}");
 }
 
 #[test]
 fn control_declared_false_opens_like_no_options() {
-    let after = opened_with(json!({ "declared": false }));
+    let after = opened_with(json!({ "declared": false, "integrations": "live" }));
     assert!(after["guest"].as_str().is_some_and(|g| g.starts_with("guest-")), "{after}");
 }
 
@@ -737,14 +738,63 @@ fn listing_guest() -> serde_json::Value {
 }
 
 fn open_with_rows(rows: serde_json::Value) -> serde_json::Value {
+    open_program_with_rows(listing_guest(), rows)
+}
+
+fn open_program_with_rows(program: serde_json::Value, rows: serde_json::Value) -> serde_json::Value {
     let kernel = opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
-            ["program/open", "@payload.program", { "rows": "@payload.rows" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ["program/open", "@payload.program", { "rows": "@payload.rows", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
         ] }
     ]));
-    let payload = from_json_value(&json!({ "program": listing_guest(), "rows": rows })).unwrap();
+    let payload = from_json_value(&json!({ "program": program, "rows": rows })).unwrap();
     crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload).unwrap();
     entity(&kernel)
+}
+
+fn seeded_under_create_rule(rule: serde_json::Value) -> serde_json::Value {
+    let mut program = listing_guest();
+    program["orbitals"][0]["entity"]["create_policy"] = rule;
+    open_program_with_rows(program, json!([{ "entity": "DiaryNote", "rows": [{ "id": "n1", "text": "Seeded note" }] }]))
+}
+
+#[test]
+fn c65_a_row_the_create_rule_refuses_is_not_seeded_by_open() {
+    let after = seeded_under_create_rule(json!(false));
+    assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("@Create denied")), "{after}");
+    assert!(after.get("guest").is_none_or(serde_json::Value::is_null), "{after}");
+}
+
+#[test]
+fn control_c65_a_create_rule_naming_the_program_admits_seeded_rows() {
+    let after = seeded_under_create_rule(json!(["=", "@user.program", true]));
+    assert!(painted(&after["got"]).contains(&"Seeded note".to_string()), "{after}");
+}
+
+#[test]
+fn g65_an_open_naming_no_integrations_is_refused() {
+    let after = opened_with(json!({}));
+    assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("`integrations`")), "{after}");
+}
+
+#[test]
+fn control_g65_live_and_mock_opens_open_as_named() {
+    for word in ["live", "mock"] {
+        let after = opened_with(json!({ "integrations": word }));
+        assert!(after["guest"].is_string(), "{word}: {after}");
+    }
+}
+
+#[test]
+fn c65_a_client_role_open_naming_no_client_id_is_refused() {
+    let after = opened_with(json!({ "role": "client", "mount": false }));
+    assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("`clientId`")), "{after}");
+}
+
+#[test]
+fn control_c65_a_client_role_open_naming_its_client_id_opens() {
+    let after = opened_with(json!({ "role": "client", "mount": false, "clientId": "tab" }));
+    assert!(after["guest"].is_string(), "{after}");
 }
 
 #[test]
@@ -819,7 +869,7 @@ fn a_guest_opened_with_mocked_integrations_answers_its_store_bound_rows_from_its
 
 #[test]
 fn control_a_live_guest_keeps_its_store_driver() {
-    for options in [json!({ "rows": "@payload.rows" }), json!({ "rows": "@payload.rows", "integrations": "live" })] {
+    for options in [json!({ "rows": "@payload.rows", "integrations": "live" })] {
         let after = open_store_bound(options.clone(), false);
         assert!(
             !painted(&after["got"]).contains(&"Seeded note".to_string()),
@@ -1128,6 +1178,8 @@ fn shop_event(kernel: &RuntimeKernel, event: &str, payload: serde_json::Value) -
 
 fn open_shop(program: serde_json::Value, options: serde_json::Value) -> (Arc<RuntimeKernel>, serde_json::Value) {
     let kernel = shop_opener();
+    let mut options = options;
+    options["integrations"] = json!("live");
     let after = shop_event(&kernel, "GO", json!({ "program": program, "options": options }));
     (kernel, after)
 }
@@ -1715,7 +1767,7 @@ fn signing_opener() -> Arc<RuntimeKernel> {
 #[test]
 fn an_anonymous_guest_is_denied_an_authenticated_page_and_mounts_nothing() {
     let kernel = signing_opener();
-    shop_event(&kernel, "GO", json!({ "program": gated_shop(Some("/login")), "options": {} }));
+    shop_event(&kernel, "GO", json!({ "program": gated_shop(Some("/login")), "options": { "integrations": "live" } }));
     let after = shop_event(&kernel, "NAV", json!({ "route": "/other" }));
     assert_eq!(after["got"]["access"], json!({ "verdict": "denied", "signIn": "/login", "returnTo": "/other" }), "{after}");
     assert!(!painted(&after["got"]).contains(&"other ran".to_string()), "a denied page paints nothing: {after}");
@@ -1725,7 +1777,7 @@ fn an_anonymous_guest_is_denied_an_authenticated_page_and_mounts_nothing() {
 #[test]
 fn control_a_public_page_admits_an_anonymous_guest() {
     let kernel = signing_opener();
-    shop_event(&kernel, "GO", json!({ "program": gated_shop(Some("/login")), "options": {} }));
+    shop_event(&kernel, "GO", json!({ "program": gated_shop(Some("/login")), "options": { "integrations": "live" } }));
     let after = shop_event(&kernel, "NAV", json!({ "route": "/list" }));
     assert_eq!(after["got"]["access"], json!({ "verdict": "admitted" }), "{after}");
 }
@@ -1733,7 +1785,7 @@ fn control_a_public_page_admits_an_anonymous_guest() {
 #[test]
 fn a_signed_in_guest_is_admitted_to_the_authenticated_page_and_it_mounts() {
     let kernel = signing_opener();
-    shop_event(&kernel, "GO", json!({ "program": gated_shop(Some("/login")), "options": {} }));
+    shop_event(&kernel, "GO", json!({ "program": gated_shop(Some("/login")), "options": { "integrations": "live" } }));
     shop_event(&kernel, "SIGN", json!({ "token": crate::support::identity::token("u1", json!({})) }));
     let after = shop_event(&kernel, "NAV", json!({ "route": "/other" }));
     assert_eq!(after["got"]["access"], json!({ "verdict": "admitted", "viewer": "u1" }), "{after}");
@@ -1751,7 +1803,7 @@ fn opening_a_guest_on_an_authenticated_route_denies_it_and_still_runs_boot() {
 #[test]
 fn edge_an_app_with_no_sign_in_route_is_denied_with_none_named() {
     let kernel = signing_opener();
-    shop_event(&kernel, "GO", json!({ "program": gated_shop(None), "options": {} }));
+    shop_event(&kernel, "GO", json!({ "program": gated_shop(None), "options": { "integrations": "live" } }));
     let after = shop_event(&kernel, "NAV", json!({ "route": "/other" }));
     assert_eq!(after["got"]["access"], json!({ "verdict": "denied", "returnTo": "/other" }), "{after}");
 }
@@ -2153,7 +2205,7 @@ fn sealing_guest() -> serde_json::Value {
 fn sealing_opener() -> Arc<RuntimeKernel> {
     opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
-            ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]
         ] },
         { "from": "idle", "to": "idle", "event": "RELAY", "effects": [
             ["program/dispatch", "Gatehouse.Bearer.RELAY", { "token": "@payload.token", "keys": "@payload.keys" }, { "guest": "@entity.guest", "emit": emit() }]
@@ -2303,7 +2355,7 @@ mod host_ticks_unwatched_guests {
     fn hosted_opener(counts: &Arc<Counts>) -> Arc<RuntimeKernel> {
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "SHUT", "effects": [["program/close", "@entity.guest", { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]] }
         ]));
@@ -2463,7 +2515,8 @@ mod guest_draws {
     }
 
     /// What a guest opened with `options` drew at its mount and at one later ROLL.
-    fn drawn(options: serde_json::Value) -> Vec<serde_json::Value> {
+    fn drawn(mut options: serde_json::Value) -> Vec<serde_json::Value> {
+        options["integrations"] = json!("live");
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "ROLL", "effects": [["program/dispatch", "G.Dice.ROLL", {}, { "guest": "@entity.guest", "emit": emit() }]] }
@@ -2508,7 +2561,8 @@ mod guest_draws {
     }
 
     /// The bytes and the next math draw a guest opened with `options` made at one ROLL.
-    fn bytes_drawn(options: serde_json::Value) -> serde_json::Value {
+    fn bytes_drawn(mut options: serde_json::Value) -> serde_json::Value {
+        options["integrations"] = json!("live");
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "ROLL", "effects": [["program/dispatch", "G.Dice.ROLL", {}, { "guest": "@entity.guest", "emit": emit() }]] }
@@ -2545,7 +2599,7 @@ mod guest_draws {
     #[test]
     fn edge_a_draw_seed_is_non_empty_text() {
         for bad in [json!(7), json!(""), json!(["x"])] {
-            let after = opened_with(json!({ "drawSeed": bad }));
+            let after = opened_with(json!({ "drawSeed": bad, "integrations": "live" }));
             assert!(after["refused"]["error"].as_str().is_some_and(|e| e.contains("`drawSeed` is non-empty text")), "{after}");
         }
     }
@@ -3761,7 +3815,8 @@ mod kernel_step {
         })
     }
 
-    fn browser_read(open_options: serde_json::Value) -> serde_json::Value {
+    fn browser_read(mut open_options: serde_json::Value) -> serde_json::Value {
+        open_options["integrations"] = json!("live");
         let transitions = json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", open_options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "STEP_0", "effects": [["set", "@entity.got", ["kernel/index", "@entity.guest", { "want": ["browser"] }]]] }
@@ -4238,7 +4293,7 @@ mod kernel_step {
         let kernel = opener_granted(
             json!([
                 { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                    ["program/open", "@payload.program", { "mount": false }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                    ["program/open", "@payload.program", { "mount": false, "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                 ] },
                 { "from": "idle", "to": "idle", "event": "MOUNT", "effects": [
                     ["kernel/submit", "@entity.guest", [{ "mount": { "route": "/home" } }], { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]
@@ -4574,7 +4629,7 @@ mod hosted_step {
         let reads = Arc::new(AtomicUsize::new(0));
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", if hosted { json!({ "split": true }) } else { json!({}) }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", if hosted { json!({ "split": true, "integrations": "live" }) } else { json!({ "integrations": "live" }) }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [
                 ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Reader", "from": "idle", "event": "READ", "payload": {} }]]
@@ -4616,7 +4671,7 @@ mod hosted_step {
         };
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [step] },
             { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.answers.0.step"]] }
@@ -4633,7 +4688,7 @@ mod hosted_step {
     fn guarded_delivery(interposed: Option<(&'static str, &'static str)>) -> serde_json::Value {
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [
                 ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Bump", "from": "idle", "delivery": { "at": 0 }, "payload": {} }]]
@@ -4681,7 +4736,8 @@ mod hosted_step {
     }
 
     /// The answer of opening the faced guest with `options` on a reading host.
-    fn opened_faced(options: serde_json::Value) -> serde_json::Value {
+    fn opened_faced(mut options: serde_json::Value) -> serde_json::Value {
+        options["integrations"] = json!("live");
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -4696,7 +4752,10 @@ mod hosted_step {
 
     /// The kernel a hosted guest runs in after `program` is opened with `options` by an opener holding `held` and
     /// declaring `opener_egress`.
-    fn hosted_open(held: serde_json::Value, opener_egress: serde_json::Value, program: serde_json::Value, options: serde_json::Value) -> Arc<RuntimeKernel> {
+    fn hosted_open(held: serde_json::Value, opener_egress: serde_json::Value, program: serde_json::Value, mut options: serde_json::Value) -> Arc<RuntimeKernel> {
+        if options.get("integrations").is_none() {
+            options["integrations"] = json!("live");
+        }
         let kernel = opener_egressing(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -4973,7 +5032,7 @@ mod hosted_step {
         let reads = Arc::new(AtomicUsize::new(0));
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", if hosted { json!({ "split": true }) } else { json!({}) }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", if hosted { json!({ "split": true, "integrations": "live" }) } else { json!({ "integrations": "live" }) }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [
                 ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Asker", "from": "idle", "event": "ASK", "payload": {} }]]
@@ -5043,7 +5102,7 @@ mod hosted_step {
         std::thread::spawn(move || {
             let kernel = opener_granted(json!([
                 { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                    ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                    ["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                 ] },
                 { "from": "idle", "to": "idle", "event": "STEP", "effects": [["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
                 { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload.value.answers.0"]] }
@@ -5124,7 +5183,7 @@ mod hosted_step {
         std::thread::spawn(move || {
             let kernel = opener_granted(json!([
                 { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                    ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                    ["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                 ] },
                 { "from": "idle", "to": "idle", "event": "STEP", "effects": [
                     ["set", "@entity.got", ["kernel/step", "@entity.guest", { "trait": "Reader", "from": "idle", "event": "READ", "payload": {}, "entity": { "id": "stepped" } }]]
@@ -5152,7 +5211,8 @@ mod hosted_step {
 mod unmounted_open {
     use super::*;
 
-    fn opened(options: serde_json::Value) -> serde_json::Value {
+    fn opened(mut options: serde_json::Value) -> serde_json::Value {
+        options["integrations"] = json!("live");
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -5180,13 +5240,14 @@ mod unmounted_open {
     fn edge_a_mount_that_is_not_a_boolean_is_refused() {
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "mount": "no" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "mount": "no", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]));
         let refused = run(&kernel, "GO")["refused"].to_string();
         assert!(refused.contains("`mount` is true or false"), "{refused}");
     }
-    fn refused(options: serde_json::Value) -> String {
+    fn refused(mut options: serde_json::Value) -> String {
+        options["integrations"] = json!("live");
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -5347,11 +5408,64 @@ mod guest_named_session {
         for (event, effect) in effects {
             transitions.push(json!({ "from": "idle", "to": "idle", "event": event, "effects": [effect] }));
         }
+        let mut grants = match grants {
+            serde_json::Value::Null => json!({}),
+            held => held,
+        };
+        grants["proc"] = naming_grants(&["mailbox", "introspect"]);
         let kernel = opener_granted(serde_json::Value::Array(transitions), grants);
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
         kernel
+    }
+
+    fn naming_grants(targets: &[&str]) -> serde_json::Value {
+        targets
+            .iter()
+            .map(|target| json!({ "target": target, "kinds": [if *target == "mailbox" { "post" } else { "read" }] }))
+            .collect()
+    }
+
+    #[test]
+    fn q4_a_dispatch_naming_another_session_without_the_grant_is_refused() {
+        let inbound = json!(["program/dispatch", { "inbound": "h", "body": "{}", "headers": {}, "clientId": "s1" }, {}, { "guest": "@entity.guest", "emit": emit() }]);
+        for (held, event, effect, key) in [
+            ("introspect", "STOP_S1", dispatch("G.Ticker.STOP", json!({}), Some("s1")), "mailbox"),
+            ("introspect", "TICK_S1", tick(Some("s1")), "mailbox"),
+            ("introspect", "HOOK_S1", inbound, "mailbox"),
+            ("mailbox", "READ_S1", read(Some("s1")), "introspect"),
+        ] {
+            let transitions = json!([open_transition(), { "from": "idle", "to": "idle", "event": event, "effects": [effect] }]);
+            let kernel = opener_granted(transitions, json!({ "proc": naming_grants(&[held]) }));
+            let program: Value = from_json_value(&json!({ "program": session_guest() })).unwrap();
+            crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
+            let after = run(&kernel, event);
+            assert!(after["refused"].to_string().contains(key), "{event}: {after}");
+        }
+    }
+
+    #[test]
+    fn control_q4_the_granted_orbital_names_the_session() {
+        let kernel = named(serde_json::Value::Null, &[("STOP_S1", dispatch("G.Ticker.STOP", json!({}), Some("s1")))]);
+        let after = run(&kernel, "STOP_S1");
+        assert!(after["refused"].is_null(), "{after}");
+        assert_eq!(after["got"]["outcomes"][0]["to"], "stopped", "{after}");
+    }
+
+    #[test]
+    fn control_q4_naming_the_asking_session_needs_no_grant() {
+        let transitions = json!([
+            open_transition(),
+            { "from": "idle", "to": "idle", "event": "STOP_OWN", "effects": [dispatch("G.Ticker.STOP", json!({}), Some("tab-1"))] }
+        ]);
+        let kernel = opener(transitions);
+        let program: Value = from_json_value(&json!({ "program": session_guest() })).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("tab-1")), "Opener", None, "GO", program).unwrap();
+        crate::support::door::run(&kernel.host_turn(Some("tab-1")), "Opener", None, "STOP_OWN", Value::Null).unwrap();
+        let after = entity_in(&kernel, "tab-1");
+        assert!(after["refused"].is_null(), "{after}");
+        assert_eq!(after["got"]["outcomes"][0]["to"], "stopped", "{after}");
     }
 
     fn in_session(mut options: serde_json::Value, session: Option<&str>) -> serde_json::Value {
@@ -5513,6 +5627,25 @@ mod guest_named_session {
         assert_eq!(after["got"]["to"], "stopped", "{after}");
         assert_eq!(ticker(&kernel, "READ_S1")["state"], "stopped", "s1's instance moved");
         assert_eq!(ticker(&kernel, "READ")["state"], "idle", "the program session's instance did not");
+    }
+
+    #[test]
+    fn q4_a_commit_or_mount_naming_another_session_without_the_post_grant_is_refused() {
+        let mount = json!(["kernel/submit", "@entity.guest", [{ "mount": { "route": "/home", "session": "s1" } }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]);
+        for effect in [commit("STOP", "idle", Some("s1")), mount] {
+            let transitions = json!([
+                open_transition(),
+                { "from": "idle", "to": "idle", "event": "ASK", "effects": [effect] },
+                { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload"]] }
+            ]);
+            let mut grants = stepping();
+            grants["proc"] = naming_grants(&["introspect"]);
+            let kernel = opener_granted(transitions, grants);
+            let program: Value = from_json_value(&json!({ "program": session_guest() })).unwrap();
+            crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
+            let after = run(&kernel, "ASK");
+            assert!(after.to_string().contains("naming another session needs the grant"), "{after}");
+        }
     }
 
     #[test]
@@ -5755,7 +5888,7 @@ mod guest_step_budget {
     /// A guest opened with `budget` (none: its host's), whose `STEP` runs kernel/step of `listener`'s delivery with
     /// `n` items in its payload.
     fn stepped(budget: Option<u64>, listener: &str, n: usize) -> serde_json::Value {
-        let options = budget.map_or(json!({}), |budget| json!({ "stepBudget": budget }));
+        let options = budget.map_or(json!({ "integrations": "live" }), |budget| json!({ "stepBudget": budget, "integrations": "live" }));
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
                 ["program/open", "@payload.program", options, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
@@ -5807,7 +5940,7 @@ mod guest_step_budget {
     fn edge_a_step_budget_is_a_whole_number_above_zero() {
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "stepBudget": 0 }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "stepBudget": 0, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]));
         let program: Value = from_json_value(&json!({ "program": budgeted_guest() })).unwrap();
@@ -5875,12 +6008,12 @@ mod guest_anonymous_writes {
         all.extend(transitions.as_array().unwrap().iter().cloned());
         let schema: OrbitalSchema = from_json_value(&json!({
             "name": "Host", "typeContractVersion": 1,
-            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
             "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
-                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Opener" }] }]
+                "pages": [{ "name": "Bg","path": "", "protocol": "boot", "traits": [{ "ref": "Opener" }] }]
             }]
         }))
         .unwrap();
@@ -6117,6 +6250,7 @@ mod guest_anonymous_writes {
             "name": "Signer", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Main",
+                "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
                 "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }, { "name": "out" }, { "name": "refused" }],
@@ -6262,7 +6396,8 @@ mod served_guest {
 
     /// The guest opened with `options` under an opener on `config`, SEND { tag: "ra" } dispatched in s1 and then in s2,
     /// and its recorded schedule read: each SEND's answer, and `{ got, refused }` of the read.
-    fn two_sessions(options: serde_json::Value, config: KernelConfig) -> (Vec<serde_json::Value>, serde_json::Value) {
+    fn two_sessions(mut options: serde_json::Value, config: KernelConfig) -> (Vec<serde_json::Value>, serde_json::Value) {
+        options["integrations"] = json!("live");
         let send = |session: &str| json!(["program/dispatch", "G.Src.SEND", { "tag": "ra" }, { "guest": "@entity.guest", "session": session, "emit": emit() }]);
         let kernel = opener_configured(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
@@ -6273,7 +6408,7 @@ mod served_guest {
             { "from": "idle", "to": "idle", "event": "SCHEDULE", "effects": [
                 ["program/inputs", { "guest": "@entity.guest", "schedule": true, "emit": emit() }]
             ] }
-        ]), serde_json::Value::Null, config);
+        ]), json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] }), config);
         let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         assert!(entity(&kernel)["guest"].is_string(), "the guest opened: {}", entity(&kernel));
@@ -6337,7 +6472,7 @@ mod served_guest {
         let kernel = opener_configured(
             json!([
                 { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                    ["program/open", "@payload.program", { "serve": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                    ["program/open", "@payload.program", { "serve": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                 ] },
                 { "from": "idle", "to": "idle", "event": "SEAL", "effects": [
                     ["kernel/submit", "@entity.guest", [{ "snapshot": true }, { "restore": { "snapshot": "snapshot-1" } }], { "emit": emit() }]
@@ -6372,7 +6507,7 @@ mod served_guest {
         let kernel = opener_configured(
             json!([
                 { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                    ["program/open", "@payload.program", { "serve": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                    ["program/open", "@payload.program", { "serve": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                 ] },
                 { "from": "idle", "to": "idle", "event": "S1", "effects": [["program/dispatch", "G.Src.SEND", { "tag": "ra" }, { "guest": "@entity.guest", "session": "s1", "emit": emit() }]] },
                 { "from": "idle", "to": "idle", "event": "SEAL", "effects": [
@@ -6387,7 +6522,7 @@ mod served_guest {
                     ["program/inputs", { "guest": "@entity.guest", "schedule": true, "emit": emit() }]
                 ] }
             ]),
-            json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }], "clock": [{ "target": "deadline", "kinds": ["arm"] }] }),
+            json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }], "clock": [{ "target": "deadline", "kinds": ["arm"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] }),
             replay_config(),
         );
         let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
@@ -6526,7 +6661,7 @@ mod served_guest {
     fn edge_serve_is_refused_outside_a_replay_kernel() {
         let kernel = opener(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "serve": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "serve": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]));
         let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
@@ -6542,7 +6677,7 @@ mod served_guest {
         assert_eq!(answers.len(), 2);
         let kernel = opener_configured(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "serve": "yes" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "serve": "yes", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] }
         ]), serde_json::Value::Null, replay_config());
         let program: Value = from_json_value(&json!({ "program": shared_row_guest() })).unwrap();
@@ -6622,6 +6757,58 @@ fn edge_a_program_owned_guest_is_followed_by_the_programs_steps_only() {
     assert!(refused.as_ref().is_err_and(|e| e.contains("belongs to the session that opened it")), "{refused:?}");
 }
 
+/// `ana`'s guest, under an opener whose events step, list and hold it by the handle their payload names.
+fn handled_in_session() -> (Arc<RuntimeKernel>, String) {
+    let request = json!({ "trait": "DiaryList", "from": "ready", "event": "ADD", "payload": { "text": "hello" } });
+    let kernel = opener_granted(
+        json!([
+            open_transition(),
+            { "from": "idle", "to": "idle", "event": "STEP_BY_HANDLE", "effects": [["set", "@entity.got", ["kernel/step", "@payload.guest", request]]] },
+            { "from": "idle", "to": "idle", "event": "TABLE_BY_HANDLE", "effects": [["set", "@entity.got", ["proc/table", { "guest": "@payload.guest" }]]] },
+            { "from": "idle", "to": "idle", "event": "HOLD_BY_HANDLE", "effects": [["proc/submit",
+                [{ "hold": { "id": "program", "guest": "@payload.guest" } }, { "release": { "id": "program", "guest": "@payload.guest" } }],
+                { "emit": emit() }]] }
+        ]),
+        json!({ "kernel": [{ "target": "guest", "kinds": ["step"] }], "proc": [
+            { "target": "introspect", "kinds": ["read"] }, { "target": "mailbox", "kinds": ["hold", "release"] }] }),
+    );
+    let payload = from_json_value(&json!({ "program": guest() })).unwrap();
+    crate::support::door::run(&kernel.host_turn(Some("ana")), "Opener", None, "GO", payload).unwrap();
+    let handle = entity_in(&kernel, "ana")["guest"].as_str().unwrap_or_default().to_string();
+    assert!(!handle.is_empty(), "control: ana opened a guest");
+    (kernel, handle)
+}
+
+/// What `session` sees after `event` on `handle`: its opener row and the dispatch's failures.
+fn by_handle(kernel: &RuntimeKernel, session: &str, event: &str, handle: &str) -> (serde_json::Value, String) {
+    let payload = from_json_value(&json!({ "guest": handle })).unwrap();
+    let outcomes = crate::support::door::run(&kernel.host_turn(Some(session)), "Opener", None, event, payload).unwrap();
+    let failures = format!("{:?}", outcomes.iter().filter_map(|(_, hop)| hop.failure.clone()).collect::<Vec<_>>());
+    (entity_in(kernel, session), failures)
+}
+
+#[test]
+fn q5_another_session_cannot_step_submit_or_read_a_guest_by_its_handle() {
+    let (kernel, handle) = handled_in_session();
+    let (stepped, _) = by_handle(&kernel, "ben", "STEP_BY_HANDLE", &handle);
+    assert!(stepped["got"]["failure"].as_str().is_some_and(|e| e.contains("belongs to the session that opened it")), "{stepped}");
+    let (listed, failures) = by_handle(&kernel, "ben", "TABLE_BY_HANDLE", &handle);
+    assert!(failures.contains("belongs to the session that opened it"), "{listed} {failures}");
+    let (held, _) = by_handle(&kernel, "ben", "HOLD_BY_HANDLE", &handle);
+    assert_eq!(held["got"]["answers"][0]["failure"]["kind"], json!("denied"), "{held}");
+}
+
+#[test]
+fn control_q5_the_opener_steps_submits_and_reads_its_guest() {
+    let (kernel, handle) = handled_in_session();
+    let (stepped, _) = by_handle(&kernel, "ana", "STEP_BY_HANDLE", &handle);
+    assert!(stepped["got"]["failure"].is_null(), "{stepped}");
+    let (listed, failures) = by_handle(&kernel, "ana", "TABLE_BY_HANDLE", &handle);
+    assert!(listed["got"].is_array(), "{listed} {failures}");
+    let (held, _) = by_handle(&kernel, "ana", "HOLD_BY_HANDLE", &handle);
+    assert!(held["got"]["failed"].is_null(), "{held}");
+}
+
 // EXEC-CONC-14: `program/navigate` on a guest opened with `program: true` (its host posts as one that calls back into its
 // opener) is begun from the opener's running turn. The opener's turn parks on the guest's work as `program/open`'s does,
 // so the mount is answered, never refused as a self-wait; with a viewer's locale or none.
@@ -6694,7 +6881,7 @@ mod navigate_into_a_calling_back_guest {
         let (kernel, _sink, _handles) = served(opener_schema(shop_opener_transitions(), serde_json::Value::Null, serde_json::Value::Null));
         let guest_kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.set_guest_hosting(Arc::new(Hosting(Arc::new(CallingBackHost { kernel: guest_kernel, locale }))));
-        let opened = owner_event(&kernel, "GO", json!({ "program": shop(), "options": { "split": true } }));
+        let opened = owner_event(&kernel, "GO", json!({ "program": shop(), "options": { "split": true, "integrations": "live" } }));
         assert!(opened["guest"].as_str().is_some_and(|g| g.starts_with("guest-")), "the hosted guest opens: {opened}");
         owner_event(&kernel, "NAV", json!({ "route": "/list", "rows": [] }))
     }
@@ -6939,7 +7126,7 @@ fn control_a_guest_opened_with_grants_is_answered_by_those_grants() {
         let schema = opener_schema(
             json!([
                 { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                    ["program/open", "@payload.program", { "grants": { "fs": [{ "glob": guest_grant, "modes": ["read"] }] } }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                    ["program/open", "@payload.program", { "grants": { "fs": [{ "glob": guest_grant, "modes": ["read"] }] }, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                 ] },
                 { "from": "idle", "to": "idle", "event": "GRANTED", "effects": [tell("Reader.READ_GRANTED")] },
                 { "from": "idle", "to": "idle", "event": "OTHER", "effects": [tell("Reader.READ_OTHER")] }
@@ -7062,7 +7249,7 @@ mod guest_credential_read {
     fn inspected(read: Result<Option<String>, String>) -> serde_json::Value {
         let kernel = opener_granted(json!([
             { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                ["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
             ] },
             { "from": "idle", "to": "idle", "event": "INSPECT", "effects": [
                 ["program/inputs", { "guest": "@entity.guest", "credentials": true }, { "emit": emit() }]

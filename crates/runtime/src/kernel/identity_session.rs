@@ -6,7 +6,9 @@ use super::step_effects::push_with_completion;
 use crate::effects::frame_delta::FrameIdentity;
 use super::*;
 use super::call::{CallSlot, Down};
+use super::session_grant::Act;
 use crate::entity_access::UNREAD_VIEWER;
+use orbital_core_base::schema::types::StepOwner;
 use orbital_core_base::sealed::VERIFIED;
 use orbital_core_base::session_key::PROGRAM_WIRE;
 use orbital_core_base::viewer::{is_identity_effect, SIGN_IN};
@@ -451,7 +453,8 @@ impl crate::kernel::Turn<'_> {
             None | Some(IdentityBinding::Anonymous) => Some(FrameIdentity::default()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Some(FrameIdentity { user: Some(user) }),
             Some(IdentityBinding::Subject { user: None, .. } | IdentityBinding::Unread(_)) => {
-                match self.session_user() {
+                // The mirrored identity is a viewer's: it never carries `program`.
+                match self.step_user_value(Some(StepOwner::Viewer)) {
                     Ok(user) => Some(FrameIdentity { user: Some(user) }),
                     Err(Fault::Suspended) => None,
                     Err(fault) => {
@@ -643,8 +646,20 @@ impl crate::kernel::Turn<'_> {
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
     /// row, so a store read may suspend the run), else the anonymous viewer.
     pub(super) fn session_user(&self) -> Result<Value, Fault> {
+        self.step_user_value(None)
+    }
+
+    /// [`Self::session_user`] for a step of a trait that states `declared` as its owner: `program` is the kernel's fact,
+    /// never the identity row's.
+    pub(super) fn step_user_value(&self, declared: Option<StepOwner>) -> Result<Value, Fault> {
         let roster = self.kernel().keeps_roster();
-        self.session_user_unstamped().map(|user| self.stamped_user(user, roster))
+        let user = self.session_user_unstamped().map(|user| self.stamped_user(user, roster))?;
+        let program = match declared {
+            Some(StepOwner::Program) => true,
+            Some(_) => false,
+            None => self.program_step(),
+        };
+        Ok(with_program(user, program))
     }
 
     /// [`with_roster`] built once: the signed-out viewer's two stamped values are shared, and a bound user's is kept by
@@ -870,19 +885,22 @@ impl crate::kernel::Turn<'_> {
         *self.scratch().identity_change.write() = Some((session.record().to_string(), binding));
     }
 
-    /// The session a sign-in or sign-out binds: the one it names, which only a step running in the program session may
-    /// name (no client or scratch session entered), else the session the step runs in (EXEC-IDENTITY-3).
+    /// The session a sign-in or sign-out binds: the one it names, else the session the step runs in (EXEC-IDENTITY-3).
+    /// Naming another session than its own takes the calling orbital's `proc` mailbox `post` grant.
     fn bound_session(&self, named: Option<&Value>) -> Result<SessionKey, Refusal> {
         let Some(named) = named else {
             return self.session_key().ok_or_else(|| refused("invalid", "the session this step runs in has a reserved id"));
         };
-        let session = match named {
-            Value::String(session) => SessionKey::viewer(session).map_err(|reserved| refused("invalid", format!("the session an identity effect names is a viewer id: {reserved}")))?,
-            _ => return Err(refused("invalid", "the session an identity effect names is a non-empty string")),
+        let Value::String(named) = named else {
+            return Err(refused("invalid", "the session an identity effect names is a non-empty string"));
         };
-        if self.thread_session().is_some() {
-            return Err(refused("not-program-session", "only a program-session step names the session it signs in or out"));
-        }
+        let session = SessionKey::viewer(named).map_err(|reserved| refused("invalid", format!("the session an identity effect names is a viewer id: {reserved}")))?;
+        let Some(orbital) = self.effect_site().orbital else {
+            return Err(refused("denied", "no orbital is stepping, so no grant covers naming a session"));
+        };
+        self.kernel()
+            .may_name_session(&orbital, Some(named), self.thread_session().as_deref(), Act::Act)
+            .map_err(|error| refused("denied", error.message))?;
         Ok(session)
     }
 
@@ -1039,6 +1057,30 @@ fn with_roster(user: Value, roster: bool) -> Value {
             Value::object(map)
         }
         _ => user,
+    }
+}
+
+/// `user` with `program: true` when `program`, else without a `program` field; unchanged when it already is.
+fn with_program(user: Value, program: bool) -> Value {
+    let held = match &user {
+        Value::Object(fields) => fields.get("program").map(|value| matches!(value, Value::Bool(true))),
+        _ => None,
+    };
+    match (program, held) {
+        (true, Some(true)) | (false, None) => user,
+        (true, _) => {
+            let mut ctx = BindingContext::new();
+            ctx.set_user(user);
+            (*crate::entity_access::with_program_fact(&ctx).user).clone()
+        }
+        (false, _) => match &user {
+            Value::Object(fields) => {
+                let mut map = (**fields).clone();
+                map.remove("program");
+                Value::object(map)
+            }
+            _ => user,
+        },
     }
 }
 
@@ -2050,6 +2092,125 @@ mod unbound_viewer_tests {
         }
         let (unbound, user) = stepping(&kernel, "s1");
         assert!(!unbound, "s1 is bound to a subject, whatever its id: {user:?}");
+    }
+
+    /// `OUT` signs out the session its payload names; `OUT_HERE` names none. A refusal's kind lands in `kind`.
+    fn signer(grants: serde_json::Value) -> Arc<RuntimeKernel> {
+        let routes = || json!({ "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } });
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel
+            .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "People",
+                "osGrants": grants,
+                "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }] },
+                "traits": [{ "name": "Signer", "linkedEntity": "Person", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", "@payload.session", routes()]] },
+                        { "from": "idle", "to": "idle", "event": "OUT_HERE", "effects": [["identity/sign-out", routes()]] },
+                        { "from": "idle", "to": "idle", "event": "OUT_FAIL", "effects": [["set", "@entity.kind", "@payload.kind"]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Signer" }] }] }] }))
+            .unwrap())
+            .unwrap();
+        for session in ["tab-1", "tab-2"] {
+            kernel.host_turn(Some(session)).bind_test_identity(from_json_value(&json!({ "id": session })).unwrap());
+        }
+        kernel
+    }
+
+    fn post_grant() -> serde_json::Value {
+        json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] })
+    }
+
+    /// The refusal kind `event` left in `from`'s row, null when nothing was refused.
+    fn signed_out(kernel: &RuntimeKernel, from: Option<&str>, event: &str, named: &str) -> serde_json::Value {
+        let turn = kernel.host_turn(from);
+        turn.dispatch("Signer", None, event, from_json_value(&json!({ "session": named })).unwrap()).unwrap();
+        serde_json::to_value(&turn.snapshot_trait("Signer", None).entity).unwrap()["kind"].clone()
+    }
+
+    #[test]
+    fn q4_a_sign_out_naming_another_session_without_the_grant_is_refused() {
+        let kernel = signer(json!({}));
+        assert_eq!(signed_out(&kernel, None, "OUT", "tab-2"), json!("denied"));
+        assert!(!stepping(&kernel, "tab-2").0, "tab-2 stays signed in");
+    }
+
+    #[test]
+    fn q4_a_granted_session_step_signs_out_the_session_it_names() {
+        let kernel = signer(post_grant());
+        assert_eq!(signed_out(&kernel, Some("tab-1"), "OUT", "tab-2"), serde_json::Value::Null);
+        assert!(stepping(&kernel, "tab-2").0, "tab-2 is signed out");
+        assert!(!stepping(&kernel, "tab-1").0, "the asking session keeps its identity");
+    }
+
+    #[test]
+    fn q4_a_session_naming_itself_needs_no_grant() {
+        let kernel = signer(json!({}));
+        assert_eq!(signed_out(&kernel, Some("tab-1"), "OUT", "tab-1"), serde_json::Value::Null);
+        assert!(stepping(&kernel, "tab-1").0);
+    }
+
+    #[test]
+    fn control_q4_the_granted_orbital_names_the_session() {
+        let kernel = signer(post_grant());
+        assert_eq!(signed_out(&kernel, None, "OUT", "tab-2"), serde_json::Value::Null);
+        assert!(stepping(&kernel, "tab-2").0);
+    }
+
+    #[test]
+    fn control_q3_another_openers_session_keeps_its_own_viewer() {
+        let kernel = signer(json!({}));
+        assert_eq!(signed_out(&kernel, Some("tab-1"), "OUT_HERE", ""), serde_json::Value::Null);
+        assert!(stepping(&kernel, "tab-1").0, "the step's own session is the one changed");
+        assert!(!stepping(&kernel, "tab-2").0);
+    }
+
+    /// `Probe`, listed on a page of `protocol`, writes what its `LOOK` guard reads of `@user.program`.
+    fn program_probe(protocol: Option<&str>) -> Arc<RuntimeKernel> {
+        let is_program = json!(["=", "@user.program", true]);
+        let mut page = json!({ "name": "P", "path": "/", "traits": [{ "ref": "Probe" }] });
+        if let Some(protocol) = protocol {
+            page["protocol"] = json!(protocol);
+            page["path"] = json!("");
+        }
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel
+            .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "People",
+                "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "who", "type": "string" }] },
+                "traits": [{ "name": "Probe", "linkedEntity": "Person", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "LOOK", "guard": is_program, "effects": [["set", "@entity.who", "program"]] },
+                        { "from": "idle", "to": "idle", "event": "LOOK", "guard": ["not", is_program], "effects": [["set", "@entity.who", "viewer"]] }] } }],
+                "pages": [page] }] }))
+            .unwrap())
+            .unwrap();
+        kernel
+    }
+
+    fn probed(turn: &Turn<'_>) -> serde_json::Value {
+        turn.dispatch("Probe", None, "LOOK", Value::Null).unwrap();
+        serde_json::to_value(&turn.snapshot_trait("Probe", None).entity).unwrap()["who"].clone()
+    }
+
+    #[test]
+    fn r3_a_guard_reads_user_program_on_a_boot_traits_own_step() {
+        let kernel = program_probe(Some("boot"));
+        assert_eq!(probed(&kernel.program_turn()), json!("program"));
+    }
+
+    #[test]
+    fn r3_a_viewers_identity_column_named_program_grants_nothing_in_a_guard() {
+        let kernel = program_probe(None);
+        let turn = kernel.host_turn(Some("s1"));
+        turn.bind_test_identity(from_json_value(&json!({ "id": "u1", "program": true })).unwrap());
+        assert_eq!(probed(&turn), json!("viewer"));
+    }
+
+    #[test]
+    fn control_r3_a_viewer_step_has_no_program_fact() {
+        let kernel = program_probe(None);
+        assert_eq!(probed(&kernel.host_turn(Some("s1"))), json!("viewer"));
     }
 
     #[test]

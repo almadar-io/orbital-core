@@ -163,3 +163,44 @@ pub fn config_values(
     }
     Some(vec![value])
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::json_value::from_json_value;
+    use crate::os_grants::{OsRequirement, ProcKind};
+    use crate::schema::SExpression;
+    use serde_json::json;
+
+    fn uses(head: &str, args: serde_json::Value) -> Vec<OsRequirement> {
+        let args: Vec<SExpression> = from_json_value(&args).expect("args");
+        OsRequirement::named_session_uses(head, &args)
+    }
+
+    #[test]
+    fn a_named_session_argument_is_a_proc_use() {
+        let post = vec![OsRequirement::Proc { kind: ProcKind::Post }];
+        let read = vec![OsRequirement::Proc { kind: ProcKind::Read }];
+        assert_eq!(uses("program/tick", json!([{ "guest": "@entity.g", "session": "@entity.s" }])), post);
+        assert_eq!(uses("program/dispatch", json!(["A.B", {}, { "clientId": "@entity.c" }])), post);
+        assert_eq!(uses("kernel/submit", json!(["@entity.g", [{ "mount": { "route": "/", "session": "s" } }]])), post);
+        assert_eq!(uses("clock/submit", json!([[{ "take": { "now": 1, "session": "s" } }]])), post);
+        assert_eq!(uses("identity/sign-out", json!(["@payload.session"])), post);
+        assert_eq!(uses("program/inputs", json!([{ "session": "@entity.s" }])), read);
+        assert_eq!(uses("program/live", json!([{ "clientId": "@entity.c" }])), read);
+    }
+
+    #[test]
+    fn control_a_call_naming_no_session_is_no_proc_use() {
+        for (head, args) in [
+            ("program/tick", json!([{ "guest": "@entity.g" }])),
+            ("program/dispatch", json!(["A.B", {}])),
+            ("kernel/submit", json!(["@entity.g", [{ "mount": { "route": "/" } }]])),
+            ("clock/submit", json!([[{ "take": { "now": 1 } }]])),
+            ("identity/sign-out", json!([])),
+            ("program/live", json!([{ "kind": "guest" }])),
+            ("set", json!(["@entity.x", "s"])),
+        ] {
+            assert!(uses(head, args).is_empty(), "{head}");
+        }
+    }
+}

@@ -76,7 +76,7 @@ impl RuntimeKernel {
                 Ok(Value::record([("armed", Value::string(key.as_str())), ("replaced", Value::Bool(replaced))]))
             }
             ClockCommand::Cancel { key } => {
-                if self.cancel_event(key) {
+                if self.cancel_event(session, key) {
                     Ok(Value::record([("cancelled", Value::string(key.as_str()))]))
                 } else {
                     Err(ProcFailure::new("not-found", format!("cancel: no deadline armed under {key}")))

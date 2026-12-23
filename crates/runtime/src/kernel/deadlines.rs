@@ -659,24 +659,23 @@ impl RuntimeKernel {
     pub(crate) fn arm_event(&self, session: Option<&str>, key: &str, trait_name: &str, event: &str, at: f64) -> Result<bool, String> {
         let table = table_key(session).ok_or_else(|| "the session id is reserved".to_string())?;
         let watch = self.armed_watch();
-        let replaced = self.cancel_event(key);
+        let replaced = self.cancel_event(session, key);
         self.records.rearm_deadline(&table, trait_name, DeadlineKey::Armed(key.into()), DeadlineRow::Event(event.to_string()), Some(at));
         self.wake_moved();
         self.tell_armed_since(watch);
         Ok(replaced)
     }
 
-    /// Take `key`'s armed event off the table; answers whether one was armed.
-    pub(crate) fn cancel_event(&self, key: &str) -> bool {
+    /// Take off the table the event `session`'s process (`None`: the program's) armed under `key`; answers whether it had.
+    pub(crate) fn cancel_event(&self, session: Option<&str>, key: &str) -> bool {
+        let Some(table) = table_key(session) else { return false };
         let mut cancelled = false;
         for (process, (trait_name, name), row, _) in self.records.armed_table() {
-            if !matches!(&name, DeadlineKey::Armed(held) if held.as_str() == key) {
+            if process.session().as_ref() != Some(&table) || !matches!(&name, DeadlineKey::Armed(held) if held.as_str() == key) {
                 continue;
             }
-            if let Some(session) = process.session() {
-                self.records.rearm_deadline(&session, trait_name.as_str(), name, row, None);
-                cancelled = true;
-            }
+            self.records.rearm_deadline(&table, trait_name.as_str(), name, row, None);
+            cancelled = true;
         }
         if cancelled {
             self.wake_moved();
@@ -1241,7 +1240,7 @@ mod clock_tests {
         let table = table_key(None).unwrap();
         let row = ("Pulse".to_string(), "r1".to_string());
         kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::Declared("$armed:k".into()), row, Some(1.0));
-        assert!(!kernel.cancel_event("k"), "a declared tick was cancelled as the event armed under k");
+        assert!(!kernel.cancel_event(None, "k"), "a declared tick was cancelled as the event armed under k");
         let rows = kernel.clock_rows().unwrap();
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!((rows[0].kind, rows[0].fires.as_str()), (ClockKind::Tick, "$armed:k"));

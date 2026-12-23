@@ -181,17 +181,6 @@ pub(super) fn interpolate_filter_trait_refs(value: &Value, ctx: &BindingContext)
         Value::String(s) => {
             if s == "@entity" || s.starts_with("@entity.") {
                 ctx.resolve_binding(s).unwrap_or(Value::Null)
-            } else if s.starts_with("@config.") {
-                // A knob whose value IS an `@entity` binding (a list-detail pair's `initialFilterValue`)
-                // reads the issuing trait's entity, not the candidate row the filter runs over.
-                match ctx.resolve_binding(s) {
-                    Some(Value::String(inner))
-                        if inner == "@entity" || inner.starts_with("@entity.") =>
-                    {
-                        ctx.resolve_binding(&inner).unwrap_or(Value::Null)
-                    }
-                    _ => value.clone(),
-                }
             } else {
                 value.clone()
             }

@@ -2259,7 +2259,7 @@ mod own_legs {
                 "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "Opener", "linkedEntity": "Run",
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                         { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                         { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["clock/submit", "@payload.cmds", { "emit": { "success": "ANSWERED", "failure": "REFUSED" } }]] },
                         { "from": "idle", "to": "idle", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.value"]] },

@@ -74,6 +74,55 @@ impl OsRequirement {
     pub fn spawn_env(name: &str, inherits: bool) -> Option<Self> {
         (inherits || name == "PATH").then(|| Self::inherited_env(name))
     }
+
+    /// The `proc` grants a call may use by naming a session in an argument (EXEC-BOUND-7). Optional uses only: naming
+    /// the caller's own session needs none, so no requirement is derived from them. A computed argument may name one.
+    pub fn named_session_uses(head: &str, args: &[SExpression]) -> Vec<Self> {
+        let names = |at: usize, key: &str| match args.get(at) {
+            None | Some(SExpression::Null) => false,
+            Some(SExpression::Object(fields)) => !matches!(fields.get(key), None | Some(SExpression::Null)),
+            Some(_) => true,
+        };
+        let commands_name = |at: usize, keys: &[&str]| {
+            let list = args.get(at);
+            match list {
+                Some(SExpression::Array(entries)) if literal_commands(list) => entries.iter().any(|entry| {
+                    let SExpression::Object(command) = entry else { return false };
+                    keys.iter().any(|key| match command.get(*key) {
+                        None => false,
+                        Some(SExpression::Object(body)) => !matches!(body.get("session"), None | Some(SExpression::Null)),
+                        Some(_) => true,
+                    })
+                }),
+                None | Some(SExpression::Null) => false,
+                Some(_) => true,
+            }
+        };
+        let given = |at: usize| !matches!(args.get(at), None | Some(SExpression::Null));
+        let (acts, reads) = match head {
+            "program/dispatch" => (
+                names(2, "session")
+                    || names(2, "clientId")
+                    || matches!(args.first(), Some(SExpression::Object(form)) if form.contains_key("clientId")),
+                false,
+            ),
+            "program/tick" => (names(0, "session"), false),
+            "kernel/step" => (names(1, "session"), false),
+            "kernel/submit" => (commands_name(1, &["commit", "mount"]), false),
+            "clock/submit" => (commands_name(0, &["take"]), false),
+            "identity/sign-in" => (given(1), false),
+            "identity/sign-out" => (given(0), false),
+            "program/inputs" => (false, names(0, "session")),
+            "persist/read-named" => (false, names(1, "session")),
+            "program/resolve-rows" => (false, names(1, "clientId")),
+            "program/live" => (false, names(0, "clientId")),
+            _ => (false, false),
+        };
+        acts.then_some(OsRequirement::Proc { kind: ProcKind::Post })
+            .into_iter()
+            .chain(reads.then_some(OsRequirement::Proc { kind: ProcKind::Read }))
+            .collect()
+    }
 }
 
 impl OsGrants {

@@ -1,6 +1,4 @@
-// A fetch filter's `@config.<knob>` whose value is an `@entity` binding reads the ISSUING trait's entity
-// (a detail pane filtered to the conversation its sibling selected), while `["object/get", "@entity", …]`
-// stays the candidate row. JS twin: `interpolateFilterTraitRefs` + `chat-thread-opens-seeded-conversation`.
+// A fetch filter's `@config.<knob>` is its value: text that spells a binding is compared as text.
 
 use orbital_core_base::json_value::from_json_value;
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::kernel::RuntimeKernel};
@@ -83,11 +81,8 @@ fn thread_loads(initial_filter_value: &str, active_channel: &str) -> Vec<String>
 }
 
 #[test]
-fn a_knob_bound_to_the_issuing_traits_entity_filters_to_its_value() {
-    assert_eq!(
-        thread_loads("@entity.activeChannel", "room-a"),
-        ["m1", "m3"]
-    );
+fn c61_a_config_filter_string_is_compared_as_text() {
+    assert!(thread_loads("@entity.activeChannel", "room-a").is_empty());
 }
 
 #[test]

@@ -51,7 +51,8 @@ fn release_for_drop(id: &ProcessId, proc: &mut Proc) -> Result<Vec<ProcessId>, P
 #[derive(Debug, Clone)]
 pub(crate) enum ProcCommand {
     Create { kind: String, key: String },
-    Post { id: ProcessId, trait_name: Option<String>, event: String, payload: Value },
+    /// `poster` is the trait that posts, which the asking step fills in; the delivery record names it.
+    Post { id: ProcessId, trait_name: Option<String>, event: String, payload: Value, poster: BusEventSource },
     Take { id: ProcessId, kind: Option<String>, except: Vec<String> },
     Hold { id: ProcessId },
     Release { id: ProcessId },
@@ -109,7 +110,7 @@ impl ProcCommand {
                 if read.message.as_object().is_some_and(|fields| fields.keys().any(|key| key.as_str() != "event" && key.as_str() != "payload")) {
                     return Err("post: a message has `event` and `payload` only".to_string());
                 }
-                (ProcCommand::Post { id: process(&read.id)?, trait_name: read.r#trait, event, payload }, read.guest)
+                (ProcCommand::Post { id: process(&read.id)?, trait_name: read.r#trait, event, payload, poster: BusEventSource::default() }, read.guest)
             }
             "take" => {
                 let read = ProcSubmitTake::read(body).map_err(refused)?;
@@ -300,7 +301,7 @@ impl RuntimeKernel {
                 pool.procs.with_or_new(&id, |proc| proc.created = true);
                 Ok(Value::record([("id", Value::string(id.spelled().as_str()))]))
             }
-            ProcCommand::Post { id, trait_name, event, payload } => {
+            ProcCommand::Post { id, trait_name, event, payload, poster } => {
                 self.proc_missing(id)?;
                 let detached = || Arc::new(crate::kernel::viewer_dispatch::RunContext::detached());
                 let need_trait = || trait_name.as_deref().ok_or_else(|| ProcFailure::new("invalid", format!("post: {} needs a `trait` to deliver to", id.spelled())));
@@ -310,20 +311,20 @@ impl RuntimeKernel {
                         if trait_name.as_ref().is_some_and(|given| given.as_str() != &**owner) {
                             return Err(ProcFailure::new("invalid", format!("post: {} is a row of `{owner}`, not of `{}`", id.spelled(), trait_name.as_deref().unwrap_or_default())));
                         }
-                        let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(owner));
+                        let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
                         SentUnit::posted(owner, row, event, payload.clone(), delivery)
                     }
                     ProcessId::Program => {
                         let name = need_trait()?;
                         declared(name)?;
-                        let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(name));
+                        let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
                         SentUnit::posted_to(name, None, event, payload.clone(), delivery, detached())
                     }
                     ProcessId::Session(session) => {
                         let name = need_trait()?;
                         declared(name)?;
-                        let delivery = crate::effects::response::delivery_record_value(event, payload, &self.emit_source(name));
-                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true);
+                        let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
+                        let context =crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true);
                         SentUnit::posted_to(name, None, event, payload.clone(), delivery, Arc::new(context))
                     }
                     ProcessId::StoreCall(_) => {
@@ -581,7 +582,7 @@ mod tests {
     fn a_drop_of_a_process_with_mail_queued_is_refused_at_once() {
         let (kernel, id) = with_row();
         kernel.proc_command(&ProcCommand::Hold { id: id.clone() }, &ProcessId::Program).expect("held");
-        let post = ProcCommand::Post { id: id.clone(), trait_name: None, event: "PING".into(), payload: Value::Null };
+        let post = ProcCommand::Post { id: id.clone(), trait_name: None, event: "PING".into(), payload: Value::Null, poster: Default::default() };
         kernel.proc_command(&post, &ProcessId::Program).expect("posted");
         let (done, answered) = mpsc::channel();
         kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
@@ -597,7 +598,7 @@ mod tests {
         kernel.post_host_run(None, false, Box::new(move |_| {
             asking.begin_drop(&dropped, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
             if mail {
-                let post = ProcCommand::Post { id: dropped, trait_name: None, event: "PING".into(), payload: Value::Null };
+                let post = ProcCommand::Post { id: dropped, trait_name: None, event: "PING".into(), payload: Value::Null, poster: Default::default() };
                 asking.proc_command(&post, &ProcessId::Program).expect("posted behind the drop");
             }
         }));

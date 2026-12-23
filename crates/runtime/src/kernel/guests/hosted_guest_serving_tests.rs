@@ -72,7 +72,7 @@
             "name": "Main",
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                 { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                 { "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", "G.T.PING", {}, { "guest": "@entity.guest", "emit": emit }]] },
                 { "from": "idle", "to": "idle", "event": "ANSWERED" },

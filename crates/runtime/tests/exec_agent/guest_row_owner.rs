@@ -31,7 +31,7 @@ fn tiny_guest() -> serde_json::Value {
 }
 
 fn open_effect() -> serde_json::Value {
-    json!(["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "OPEN_FAILED" } }])
+    json!(["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "OPEN_FAILED" } }])
 }
 
 fn host() -> Arc<RuntimeKernel> {

@@ -582,6 +582,22 @@ pub fn apply_read_access(
     if policy.is_none() && filter.is_none() {
         return Ok(());
     }
+    let program_step = ctx.step_role().program_step;
+    let before = rows.len();
+    let judged = judge_rows(rows, policy, filter, &judged_as(program_step, ctx), entity_type);
+    if program_step && policy.is_some() && rows.len() < before {
+        tracing::warn!(entity = %entity_type, op = ?PersistOperation::Read, before, after = rows.len(), "access rules dropped rows from the program's read");
+    }
+    judged
+}
+
+fn judge_rows(
+    rows: &mut Vec<Value>,
+    policy: Option<&Policy>,
+    filter: Option<&Value>,
+    ctx: &BindingContext,
+    entity_type: &str,
+) -> Result<(), ReadFault> {
     if let Some(fault) = policy.and_then(|policy| unjudged_policy(policy, ctx)) {
         rows.clear();
         return Err(fault);
@@ -1123,13 +1139,7 @@ pub fn check_update_write(
         && program_step
         && (changed.is_empty() || changes_only_server_fields(&changed, &policies.field_updates));
     tracing::debug!(entity, program_step, server_only, ?changed, user = ?ctx.resolve("user.id"), "persist update access");
-    let stepped;
-    let ctx = if program_step {
-        stepped = with_program_fact(ctx);
-        &stepped
-    } else {
-        ctx
-    };
+    let ctx = &*judged_as(program_step, ctx);
     if policies.update.is_some() && !server_only {
         check_mutation_access(PersistOperation::Update, existing, policies.update.as_ref(), ctx, entity)?;
     }
@@ -1139,14 +1149,38 @@ pub fn check_update_write(
 /// EXEC-FIELD-1: the step owner travels in the step's context, so a write rule (`@create`, `@update`, `@delete`)
 /// reads whether the program acts as `@user.program`; a viewer's step carries no such fact (G-STD-686).
 pub(crate) fn write_context(operation: PersistOperation, ctx: &BindingContext) -> std::borrow::Cow<'_, BindingContext> {
-    if operation != PersistOperation::Read && ctx.step_role().program_step {
-        std::borrow::Cow::Owned(with_program_fact(ctx))
-    } else {
+    if operation == PersistOperation::Read {
         std::borrow::Cow::Borrowed(ctx)
+    } else {
+        judged_as(ctx.step_role().program_step, ctx)
     }
 }
 
-fn with_program_fact(ctx: &BindingContext) -> BindingContext {
+/// `@user.program` is the kernel's fact: present on a program step, and on no other, whatever the viewer's row holds.
+fn judged_as(program_step: bool, ctx: &BindingContext) -> std::borrow::Cow<'_, BindingContext> {
+    let fields = match &*ctx.user {
+        Value::Object(fields) => Some(fields),
+        _ => None,
+    };
+    if program_step {
+        return match fields.and_then(|fields| fields.get("program")) {
+            Some(Value::Bool(true)) => std::borrow::Cow::Borrowed(ctx),
+            _ => std::borrow::Cow::Owned(with_program_fact(ctx)),
+        };
+    }
+    match fields {
+        Some(fields) if fields.contains_key("program") => {
+            let mut map = (**fields).clone();
+            map.remove("program");
+            let mut stripped = ctx.clone();
+            stripped.set_user(Value::object(map));
+            std::borrow::Cow::Owned(stripped)
+        }
+        _ => std::borrow::Cow::Borrowed(ctx),
+    }
+}
+
+pub(crate) fn with_program_fact(ctx: &BindingContext) -> BindingContext {
     let mut stamped = ctx.clone();
     let user = match &*ctx.user {
         Value::Object(fields) => {
@@ -1181,6 +1215,15 @@ pub struct WritePlan<'a> {
 /// `@delete`). A persist, a batch op, `access-check` and a host's check all plan here. An entity the kernel does not
 /// know (`policies` none) has no rules: its data is the plan.
 pub fn plan_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Planned, Denied> {
+    let (entity, op, program_step) = (write.entity, write.op, write.actor.program_step);
+    let planned = plan_judged_write(write, ctx);
+    if let (true, Err(Denied::Access(denied) | Denied::Unjudged(denied))) = (program_step, &planned) {
+        tracing::warn!(entity, ?op, denied = %denied.0, "the program's write was denied");
+    }
+    planned
+}
+
+fn plan_judged_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Planned, Denied> {
     let WritePlan { policies, entity, op, data, existing, actor, mode } = write;
     let Some(policies) = policies else {
         return Ok(Planned { data: data.clone(), derived_row: None });
@@ -2175,6 +2218,60 @@ mod tests {
         assert!(step.is_ok(), "a boot or tick step is the program: {step:?}");
         let refused = check_update_write(&policies, &existing, &patch, false, WriteMode::Apply, &unbound, "Note");
         assert!(refused.is_err(), "control: an anonymous viewer's step carries no program fact");
+    }
+
+    #[test]
+    fn control_r3_a_boot_tick_write_carries_the_program_fact() {
+        let policies = EntityAccessPolicies {
+            persistent: true,
+            create: Some(program_arm_policy()),
+            update: Some(program_arm_policy()),
+            delete: Some(program_arm_policy()),
+            ..EntityAccessPolicies::default()
+        };
+        let boot = BindingContextBuilder::new()
+            .step_role(orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() })
+            .build();
+        let (existing, data) = (row("n1", "member-2"), row("n1", "member-3"));
+        for (op, row_at) in [
+            (PersistOperation::Create, Existing::Absent),
+            (PersistOperation::Update, Existing::Check(&existing)),
+            (PersistOperation::Delete, Existing::Check(&existing)),
+        ] {
+            let actor = WriteActor { program_step: true, ..WriteActor::default() };
+            let write = WritePlan { policies: Some(&policies), entity: "Note", op, data: &data, existing: row_at, actor, mode: WriteMode::Apply };
+            let step = plan_write(write, &boot);
+            assert!(step.is_ok(), "{op:?}: a boot or tick step is the program: {step:?}");
+        }
+    }
+
+    #[test]
+    fn r3_a_viewer_row_field_named_program_grants_nothing() {
+        let policies = EntityAccessPolicies {
+            persistent: true,
+            create: Some(program_arm_policy()),
+            update: Some(program_arm_policy()),
+            delete: Some(program_arm_policy()),
+            ..EntityAccessPolicies::default()
+        };
+        let mut fields = orbital_core_base::value::ValueMap::default();
+        fields.insert("id".into(), Value::String("member-2".to_string().into()));
+        fields.insert("program".into(), Value::Bool(true));
+        let forged = BindingContextBuilder::new().user(Value::object(fields)).build();
+        let (existing, data) = (row("n1", "member-2"), row("n1", "member-3"));
+        for (op, row_at) in [
+            (PersistOperation::Create, Existing::Absent),
+            (PersistOperation::Update, Existing::Check(&existing)),
+            (PersistOperation::Delete, Existing::Check(&existing)),
+        ] {
+            let actor = WriteActor::default();
+            let write = WritePlan { policies: Some(&policies), entity: "Note", op, data: &data, existing: row_at, actor, mode: WriteMode::Apply };
+            let refused = plan_write(write, &forged);
+            assert!(matches!(refused, Err(Denied::Access(_))), "{op:?}: {refused:?}");
+        }
+        let mut rows = vec![existing];
+        apply_read_access(&mut rows, Some(&program_arm_policy()), None, &forged, "Note").expect("every row is judged");
+        assert!(rows.is_empty(), "a forged field reads nothing: {rows:?}");
     }
 
     #[test]

@@ -629,6 +629,25 @@ mod tests {
     }
 
     #[test]
+    fn control_q9_a_declared_public_https_origin_is_posted() {
+        let egress = ["https://93.184.215.14".to_string()];
+        let target = target_of("https://93.184.215.14/token", &egress).unwrap();
+        assert_eq!(public_addresses(&target).unwrap(), vec![SocketAddr::from(([93, 184, 215, 14], 443))]);
+        let post = String::from_utf8(request_bytes(&target, &[], Some("a=b")).unwrap()).unwrap();
+        assert!(post.starts_with("POST /token HTTP/1.1\r\nHost: 93.184.215.14\r\n"), "{post}");
+    }
+
+    #[test]
+    fn control_q9_every_header_the_transport_owns_is_refused_in_any_case() {
+        let target = Target { host: "a.example".into(), port: 443, path: "/t".into() };
+        for name in ["HOST", "content-length", "Connection", "Transfer-Encoding"] {
+            let headers = [(name.to_string(), "x".to_string())];
+            let message = request_bytes(&target, &headers, Some("")).unwrap_err().0;
+            assert!(message.contains("belongs to the transport"), "{name}: {message}");
+        }
+    }
+
+    #[test]
     fn a_header_the_transport_owns_is_refused() {
         let target = Target {
             host: "a.example".into(),

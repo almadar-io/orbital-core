@@ -118,7 +118,9 @@ fn proc_program(grants: Json) -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }])) },
             { "name": "Line", "linkedEntity": "Cart",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
-              "stateMachine": sm(json!([{ "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.me", ["proc/self"]]] }])) }
+              "stateMachine": sm(json!([
+                  { "from": "idle", "to": "idle", "event": "WORK", "effects": [["set", "@entity.me", ["proc/self"]]] },
+                  { "from": "idle", "to": "idle", "event": "TOLD", "effects": [["set", "@entity.by", "@event.source.trait"]] }])) }
         ],
         "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] },
                   { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
@@ -399,6 +401,24 @@ fn proc_submit_post_to_the_program_delivers_to_its_program_wide_trait() {
     assert_eq!(got["value"]["failed"], Json::Null, "{got}");
     settle_until(&kernel, || held(&kernel, "Desk", None, "me") != Json::Null);
     assert_eq!(held(&kernel, "Desk", None, "me")["id"], json!("program"), "Desk ran the posted ME");
+}
+
+#[test]
+fn o5_a_posted_delivery_names_its_poster() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    submit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "TOLD" } } }]));
+    settle_until(&kernel, || held(&kernel, "Line", Some("r9"), "by") != Json::Null);
+    assert_eq!(held(&kernel, "Line", Some("r9"), "by"), json!("Desk"));
+}
+
+#[test]
+fn control_o5_the_recipient_steps_on_the_post() {
+    let kernel = proc_kernel(proc_all_granted());
+    submit(&kernel, json!([{ "create": { "kind": "row", "key": "Line#r9" } }]));
+    submit(&kernel, json!([{ "post": { "id": "Line#r9", "message": { "event": "WORK" } } }]));
+    settle_until(&kernel, || held(&kernel, "Line", Some("r9"), "me") != Json::Null);
+    assert_eq!(held(&kernel, "Line", Some("r9"), "me")["id"], json!("Line#r9"));
 }
 
 #[test]

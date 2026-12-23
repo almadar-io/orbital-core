@@ -14,8 +14,10 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use super::session_grant::Act;
 use super::RuntimeKernel;
 use crate::effects::executor::SubstrateHandler;
+use crate::entity_access::{apply_read_access, read_gate, ReadScope, ReadSite};
 use orbital_core_base::agent_ports::{
     inputs_reads, plan_dispatch, plan_inputs, read_named_result, read_named_target,
     store_sample_result, store_sample_target, AgentPortFailure, SampleMisfit, DispatchPlan, InputsReads,
@@ -25,7 +27,7 @@ use orbital_core_base::effect_types::{
 };
 use orbital_core_base::error::OrbitalError;
 use orbital_core_base::value::{Value, ValueMap};
-use orbital_core_eval::evaluator::context::BindingContext;
+use orbital_core_eval::evaluator::context::{BindingContext, StepRole};
 
 /// Every string of `value` that is, whole, one binding token (`@payload.x`): what the program wrote.
 fn binding_tokens(value: &Value, out: &mut std::collections::HashSet<String>) {
@@ -58,6 +60,19 @@ fn leaves_unresolved(
             .any(|item| leaves_unresolved(item, written, ctx)),
         _ => false,
     }
+}
+
+/// A guest's read for the asking step: the asker's step meter and islands, with the guest's own `@user`.
+fn guest_read_ctx(asker: &BindingContext, user: Value) -> BindingContext {
+    let mut ctx = BindingContext::new();
+    if let Some(meter) = asker.step_meter() {
+        ctx.set_step_meter(std::sync::Arc::clone(meter));
+    }
+    if let Some(islands) = asker.islands() {
+        ctx.set_islands(islands.clone());
+    }
+    ctx.set_user(user);
+    ctx
 }
 
 /// `program/inputs`'s options without `session`, and the client session it names: its `state` read lists that session's
@@ -165,13 +180,26 @@ impl RuntimeKernel {
     }
 
     /// The cells `store/sample` reads of this kernel's own store.
-    fn sample_cells(&self, effect: &Effect, args: &[Value], ctx: Option<&BindingContext>) -> EffectResult {
+    fn sample_cells(&self, effect: &Effect, args: &[Value], reader: &BindingContext, step: Option<&BindingContext>) -> EffectResult {
         let sample = match store_sample_target(args, &self.readable_entities()) {
             Ok(sample) => sample,
             Err(failure) => return failure_result(effect, failure),
         };
-        match self.effect_executor.sample_rows(&sample.entity, sample.limit, ctx) {
-            Ok(rows) => {
+        let policies = self.program().entity_policies.get(&sample.entity).cloned();
+        let scope = read_gate(policies.as_ref(), &sample.entity, ReadSite::of(reader));
+        if let ReadScope::Refused(message) = &scope {
+            return EffectResult::failed(effect.clone(), &format!("store/sample: {message}"));
+        }
+        match self.effect_executor.sample_rows(&sample.entity, sample.limit, step) {
+            Ok(mut rows) => {
+                if let ReadScope::Scoped(policy) = &scope {
+                    let judged = self
+                        .step_held_read_ctx(reader, &[policy.value()], reader)
+                        .and_then(|bound| apply_read_access(&mut rows, Some(policy), None, &bound, &sample.entity));
+                    if let Err(fault) = judged {
+                        return EffectResult::failed(effect.clone(), &format!("store/sample: {fault}"));
+                    }
+                }
                 let misfits: Vec<SampleMisfit> = rows
                     .iter()
                     .flat_map(|row| {
@@ -243,7 +271,7 @@ impl RuntimeKernel {
 
 impl crate::kernel::Turn<'_> {
     /// `persist/read-named entity { guest, session? }`: the guest's rows under the guest's own `@read`, read as the
-    /// asking viewer (`@user` of the asking step, carried in its context) or as the client session `session` names (G-STD-451).
+    /// guest's own viewer, or as the guest's viewer in the session `session` names (G-STD-451).
     fn read_named_of_guest(&self, effect: &Effect, args: &[Value], handle: &Value, asker: &BindingContext) -> EffectResult {
         let session = match self.guest(handle, "persist/read-named") {
             Ok(session) => session,
@@ -253,28 +281,26 @@ impl crate::kernel::Turn<'_> {
             Ok(viewer) => viewer,
             Err(failure) => return failure_result(effect, failure),
         };
+        if let Err(error) = self.kernel().may_name_session(
+            self.caller_position().0.as_deref().unwrap_or(""),
+            viewer.as_deref(),
+            self.thread_session().as_deref(),
+            Act::Read,
+        ) {
+            let refused = crate::agent_ports::guest_failure(error.kind, format!("persist/read-named: {}", error.message));
+            return failure_result(effect, AgentPortFailure { error: refused.message, errors: refused.errors });
+        }
         let guest = session.kernel.clone();
-        let user = match (&viewer, &*asker.user) {
-            (None, asking) if !matches!(asking, Value::Null) => asking.clone(),
-            _ => match guest.host_turn(viewer.as_deref()).session_user() {
-                Ok(user) => user,
-                Err(fault) => return EffectResult::failed(effect.clone(), &format!("persist/read-named: the guest's viewer could not be read: {}", fault.into_kernel())),
-            },
+        let user = match guest.host_turn(viewer.as_deref()).session_user() {
+            Ok(user) => user,
+            Err(fault) => return EffectResult::failed(effect.clone(), &format!("persist/read-named: the guest's viewer could not be read: {}", fault.into_kernel())),
         };
-        let mut ctx = BindingContext::new();
-        if let Some(meter) = asker.step_meter() {
-            ctx.set_step_meter(std::sync::Arc::clone(meter));
-        }
-        if let Some(islands) = asker.islands() {
-            ctx.set_islands(islands.clone());
-        }
-        ctx.set_user(user);
-        guest.run_read_named(effect, args.get(..1).unwrap_or(&[]), &ctx)
+        guest.run_read_named(effect, args.get(..1).unwrap_or(&[]), &guest_read_ctx(asker, user))
     }
 
     /// `store/sample { entity, fields, limit, guest? }`: up to `limit` raw rows of the entity through the store (the guest's when
-    /// `guest` names one), the named fields of each as cells, with no policy and no row-shape check. Only a program-session step
-    /// may ask; a client is refused.
+    /// `guest` names one), those the entity's read gate lets the asking step read, the named fields of each as cells, with no
+    /// row-shape check. Only a program-session step may ask; a client is refused.
     fn run_store_sample(&self, effect: &Effect, args: &[Value], ctx: &BindingContext) -> EffectResult {
         if self.thread_session().is_some() {
             return failure_result(
@@ -284,10 +310,28 @@ impl crate::kernel::Turn<'_> {
         }
         match super::guests::guest_option("store/sample", args) {
             Some(handle) => match self.guest(handle, "store/sample") {
-                Ok(session) => session.kernel.sample_cells(effect, args, None),
+                Ok(session) => {
+                    let user = match session.kernel.program_turn().session_user() {
+                        Ok(user) => user,
+                        Err(fault) => return EffectResult::failed(effect.clone(), &format!("store/sample: the guest's viewer could not be read: {}", fault.into_kernel())),
+                    };
+                    let asking = ctx.step_role();
+                    let mut viewer = match user {
+                        Value::Object(fields) => (*fields).clone(),
+                        _ => ValueMap::default(),
+                    };
+                    if asking.program_step {
+                        viewer.insert("program".into(), Value::Bool(true));
+                    } else {
+                        viewer.shift_remove("program");
+                    }
+                    let mut reader = guest_read_ctx(ctx, Value::object(viewer));
+                    reader.set_step_role(StepRole { program_step: asking.program_step, client_step: asking.client_step, ..StepRole::default() });
+                    session.kernel.sample_cells(effect, args, &reader, None)
+                }
                 Err(failure) => failure_result(effect, failure),
             },
-            None => self.kernel().sample_cells(effect, args, Some(ctx)),
+            None => self.kernel().sample_cells(effect, args, ctx, Some(ctx)),
         }
     }
 
@@ -368,6 +412,9 @@ impl crate::kernel::Turn<'_> {
                     Ok(taken) => taken,
                     Err(failure) => return failure_result(effect, failure),
                 };
+                if let Err(failure) = self.may_name_at_guest_door("program/inputs", viewer.as_deref(), Act::Read) {
+                    return failure_result(effect, failure);
+                }
                 let _viewer = viewer.as_deref().map(|name| self.enter_session(name));
                 match plan_inputs(
                     &resolved,
@@ -605,6 +652,9 @@ impl crate::kernel::Turn<'_> {
                 };
             }
             DispatchPlan::Request { payload, options } => {
+                if let Err(failure) = self.may_name_at_guest_door("program/dispatch", options.get("clientId").and_then(Value::as_str), Act::Act) {
+                    return failure_result(effect, failure);
+                }
                 if let Some(Value::Object(reply)) = options.get("reply") {
                     if !self.step_io().keyed_call() {
                         return failure_result(
@@ -622,15 +672,10 @@ impl crate::kernel::Turn<'_> {
                     Value::object(options),
                 ]
             }
-            DispatchPlan::Inbound { client_id: Some(_), .. } if self.thread_session().is_some() => {
-                return failure_result(
-                    effect,
-                    AgentPortFailure::plain(
-                        "program/dispatch: only a program-session step names the session an inbound delivery runs as (not-program-session)",
-                    ),
-                )
-            }
             DispatchPlan::Inbound { name, body, headers, client_id } => {
+                if let Err(failure) = self.may_name_at_guest_door("program/dispatch", client_id.as_deref(), Act::Act) {
+                    return failure_result(effect, failure);
+                }
                 return match self.dispatch_inbound(name, headers, body, client_id) {
                     Ok(answer) => EffectResult::executed_with_value(effect.clone(), answer),
                     Err(failure) => failure_result(effect, failure),

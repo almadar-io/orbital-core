@@ -4,6 +4,7 @@
 use std::prelude::v1::*;
 
 use super::*;
+use crate::kernel::session_grant::Act;
 
 /// Run `event` with `payload` to each of `targets` in the guest `session`, its asks answered in `scope`, and answer
 /// `done` with what it moved, painted and emitted: the host side of a guest dispatch. No thread waits on it.
@@ -485,6 +486,20 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// The session a guest operator names, checked against the calling orbital's grants.
+    pub(in crate::kernel) fn may_name_at_guest_door(&self, op: &str, named: Option<&str>, act: Act) -> Result<(), AgentPortFailure> {
+        if named.is_none() {
+            return Ok(());
+        }
+        let (orbital, _) = self.caller_position();
+        let own = self.thread_session();
+        // A step with no orbital holds only the app's grants.
+        let orbital = orbital.as_deref().map_or("", |name| name);
+        self.kernel()
+            .may_name_session(orbital, named, own.as_deref(), act)
+            .map_err(|refused| guest_refusal(refused.kind, format!("{op}: {}", refused.message)))
+    }
+
     /// Who this step begins or addresses a leg as.
     pub(in crate::kernel) fn leg_asker(&self) -> Option<Arc<str>> {
         self.thread_asker().or_else(|| self.thread_session())
@@ -501,6 +516,11 @@ impl crate::kernel::Turn<'_> {
         handle: &Value,
     ) -> Result<Value, AgentPortFailure> {
         let session = self.guest(handle, "program/dispatch")?;
+        let client_named = match args.get(2) {
+            Some(Value::Object(options)) => options.get("clientId").and_then(Value::as_str).filter(|client| !client.is_empty()),
+            _ => None,
+        };
+        self.may_name_at_guest_door("program/dispatch", client_named, Act::Act)?;
         if let Some(client) = &session.client {
             let work = self.kernel().client_guest_work(&session, client, args)?;
             return self.guest_work("program/dispatch", args, work);
@@ -519,11 +539,7 @@ impl crate::kernel::Turn<'_> {
             }
             if form.contains_key("inbound") {
                 let ask = orbital_core_base::agent_ports::inbound_ask(form).map_err(failure)?;
-                if ask.contains_key("clientId") && self.thread_session().is_some() {
-                    return Err(failure(
-                        "program/dispatch: only a program-session step names the session an inbound delivery runs as (not-program-session)",
-                    ));
-                }
+                self.may_name_at_guest_door("program/dispatch", ask.get("clientId").and_then(Value::as_str), Act::Act)?;
                 let delivery = GuestDelivery { targets: GuestTargets::Named(Vec::new()), event: "", payload: Value::Null, row: None, leg: Some(Value::object(ask)) };
                 return self.run_in_guest(&session, handle, delivery, args);
             }
@@ -714,6 +730,7 @@ impl crate::kernel::Turn<'_> {
                 "program/dispatch: session names the client session an unkeyed dispatch into a guest with no host runs in",
             ));
         }
+        self.may_name_at_guest_door("program/dispatch", viewer.as_deref(), Act::Act)?;
         let parks = !keyed && session.host.is_some() && viewer.is_none() && leg.is_none();
         if keyed || parks || session.grants.is_some() {
             if keyed {

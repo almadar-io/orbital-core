@@ -160,7 +160,7 @@ fn stepping_opener_of(program: OrbitalSchema, hosting: Option<Arc<dyn GuestHosti
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] },
@@ -586,7 +586,7 @@ fn g_orbital_core_366_a_parked_turns_guest_leg_answers_later_and_no_thread_waits
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     { "from": "idle", "to": "idle", "event": "LEG", "effects": [["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest", "orbital": "Back" }, { "emit": { "success": "LANDED", "failure": "REFUSED" } }]] },
@@ -721,7 +721,7 @@ fn g_orbital_core_366_a_hosted_guests_open_answers_when_its_mount_lands_and_no_t
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }] } }] }]
     }))
@@ -766,7 +766,7 @@ fn g_orbital_core_371_an_unkeyed_guest_dispatch_from_an_openers_turn_is_a_messag
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     { "from": "idle", "to": "idle", "event": "TELL", "effects": [["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest" }, { "emit": { "success": "TOLD", "failure": "REFUSED" } }]] },
@@ -812,7 +812,7 @@ fn a_calling_thread_turn_parks_on_later_guest_work() {
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }] } }] }]
     }))
@@ -929,10 +929,11 @@ fn acting_opener() -> OrbitalSchema {
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }], "sched": [{ "target": "introspect", "kinds": ["read"] }] },
         "orbitals": [{ "name": "Main",
+            "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    on("OPEN", json!([["program/open", "@payload.program", {}, routes("OPENED")]])),
+                    on("OPEN", json!([["program/open", "@payload.program", { "integrations": "live" },routes("OPENED")]])),
                     on("OPENED", json!([["set", "@entity.guest", "@payload.value.guest"]])),
                     on("REFUSED", json!([["set", "@entity.refused", "@payload"]])),
                     on("TELL", json!([["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest" }, routes("TOLD")]])),
@@ -944,7 +945,7 @@ fn acting_opener() -> OrbitalSchema {
                     on("END", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "end": true, "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
                     on("DONE", json!([["set", "@entity.done", true]])),
                     on("QUEUES", json!([["set", "@entity.own", ["sched/queues"]], ["set", "@entity.theirs", ["sched/queues", { "guest": "@entity.guest" }]]])),
-                    on("OPEN_CLIENT", json!([["program/open", "@payload.program", { "role": "client", "mount": false }, routes("OPENED")]])),
+                    on("OPEN_CLIENT", json!([["program/open", "@payload.program", { "role": "client", "mount": false, "clientId": "client" }, routes("OPENED")]])),
                     on("TELL_CLIENT", json!([["program/dispatch", "Walker.WALK", {}, { "guest": "@entity.guest", "emit": { "success": "CLIENT_TOLD", "failure": "REFUSED" } }]])),
                     on("CLIENT_TOLD", json!([["set", "@entity.answer", "@payload.value"]])),
                     on("NOOP", json!([]))
@@ -1257,7 +1258,7 @@ fn hosted_opener(hosting: Arc<dyn GuestHosting>) -> (Arc<RuntimeKernel>, Arc<Ker
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    on("OPEN", json!([["program/open", "@payload.program", {}, routes("OPENED")]])),
+                    on("OPEN", json!([["program/open", "@payload.program", { "integrations": "live" },routes("OPENED")]])),
                     on("OPENED", json!([["set", "@entity.guest", "@payload.value.guest"]])),
                     on("REFUSED", json!([["set", "@entity.refused", "@payload"]])),
                     on("NAVIGATE", json!([["program/navigate", { "guest": "@entity.guest", "route": "/home", "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
@@ -1437,10 +1438,11 @@ fn split_guest(viewer: Option<&'static str>) -> (Arc<LaterHost>, Arc<RuntimeKern
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn"] }] },
         "orbitals": [{ "name": "Main",
+            "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "split": true, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     { "from": "idle", "to": "idle", "event": "LEG", "effects": [["program/dispatch", "Back.Walker.WALK", {}, { "guest": "@entity.guest", "orbital": "Back", "clientId": "@payload.client" }, { "emit": { "success": "LANDED", "failure": "REFUSED" } }]] },
@@ -1742,7 +1744,7 @@ fn telling_opener_with(session: Option<&'static str>, viewer: Option<&str>, host
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    on("OPEN", json!([["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]])),
+                    on("OPEN", json!([["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]])),
                     on("OPENED", json!([["set", "@entity.guest", "@payload.value.guest"]])),
                     on("REFUSED", json!([["set", "@entity.refused", "@payload"]])),
                     on("SIGN", into("Back.Signer.SIGN", json!({ "token": "@payload.token" }), "DONE")),
@@ -2150,7 +2152,7 @@ fn asking_walker(walk: serde_json::Value) -> serde_json::Value {
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Walker", "linkedEntity": "Job",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN_INNER", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN_INNER", "effects": [["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.inner", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "WALK", "effects": [walk] },
                     { "from": "idle", "to": "idle", "event": "SUBMITTED", "effects": [["set", "@entity.heard", "@payload.value"], ["set", "@entity.seen", "@user.id"]] },
@@ -2169,10 +2171,11 @@ fn opener_of_host_less(program: serde_json::Value) -> (Arc<RuntimeKernel>, Arc<R
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
         "orbitals": [{ "name": "Main",
+            "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
             "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "grants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] } }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/open", "@payload.program", { "grants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] }, "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
                     { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]] },
@@ -2337,7 +2340,7 @@ fn a_contained_steps_unkeyed_os_wait_is_refused() {
 #[test]
 fn a_stepped_guest_atom_that_opens_its_own_guest_gets_it() {
     within_five_seconds(|| {
-        let walk = json!(["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]);
+        let walk = json!(["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]);
         let (opener, _guest) = opener_of_host_less(asking_walker(walk));
         let commit = from_json_value(&json!({ "commit": { "trait": "Walker", "from": "idle", "event": "WALK", "payload": { "program": serde_json::to_value(walking_program()).unwrap() } } })).unwrap();
         crate::support::door::run(&opener.program_turn(), "Opener", None, "SUBMIT", commit).unwrap();

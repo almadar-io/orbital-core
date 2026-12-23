@@ -1,5 +1,5 @@
 // G-STD-451 with EXEC-AGENT-1: `persist/read-named entity { guest }` reads the guest's persisted entity through the
-// guest's own `@read`, as the asking viewer (the signed-out viewer when the asker is one).
+// guest's own `@read`, as the guest's own viewer, or as the one in the session `session` names (EXEC-BOUND-7).
 
 use crate::support::door;
 use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -47,7 +47,7 @@ fn opener() -> Arc<RuntimeKernel> {
                 "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                        ["program/open", "@payload.program", { "rows": "@payload.rows" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                        ["program/open", "@payload.program", { "rows": "@payload.rows", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
                     ] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "READ", "effects": [["set", "@entity.got", "@payload.value"]] },
@@ -109,4 +109,92 @@ fn edge_a_guest_never_opened_is_refused_by_name() {
     let after = read("READ_STRANGER", "Claim");
     let error = after["refused"]["error"].as_str().unwrap_or_default();
     assert!(error.contains("persist/read-named") && error.contains("guest-never-opened"), "{after}");
+}
+
+/// An opener whose orbital holds `grants`; `READ_AS` reads the guest's entity as the payload's `session`, `READ_OWN` with none.
+fn granted_opener(grants: serde_json::Value) -> Arc<RuntimeKernel> {
+    let program = json!({
+        "name": "Host",
+        "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Main",
+            "osGrants": grants,
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Opener",
+                "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                        ["program/open", "@payload.program", { "rows": "@payload.rows", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+                    ] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "READ", "effects": [["set", "@entity.got", "@payload.value"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] },
+                    { "from": "idle", "to": "idle", "event": "READ_AS", "effects": [
+                        ["persist/read-named", "@payload.entity", { "guest": "@entity.guest", "session": "@payload.session", "emit": { "success": "READ", "failure": "REFUSED" } }]
+                    ] },
+                    { "from": "idle", "to": "idle", "event": "READ_OWN", "effects": [
+                        ["persist/read-named", "@payload.entity", { "guest": "@entity.guest", "emit": { "success": "READ", "failure": "REFUSED" } }]
+                    ] }
+                ] }
+            }]
+        }]
+    });
+    let schema: OrbitalSchema = from_json_value(&program).unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    kernel
+}
+
+fn opened_and_read(kernel: &Arc<RuntimeKernel>, session: Option<&str>, guest: serde_json::Value, event: &str, payload: serde_json::Value) -> serde_json::Value {
+    let turn = kernel.host_turn(session);
+    let rows = json!([{ "entity": "Claim", "rows": [{ "id": "c1", "title": "Flood" }] }]);
+    door::run(&turn, "Opener", None, "GO", from_json_value(&json!({ "program": guest, "rows": rows })).unwrap()).unwrap();
+    door::run(&turn, "Opener", None, event, from_json_value(&payload).unwrap()).unwrap();
+    serde_json::to_value(&turn.snapshot_trait("Opener", None).entity).unwrap()
+}
+
+fn introspect() -> serde_json::Value {
+    json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] })
+}
+
+#[test]
+fn q4_read_named_with_another_session_needs_the_grant() {
+    let after = opened_and_read(&granted_opener(json!({})), None, guest(), "READ_AS", json!({ "entity": "Claim", "session": "tab-2" }));
+    assert!(after["refused"]["error"].as_str().unwrap_or_default().contains("introspect"), "{after}");
+    assert!(titles(&after).is_empty(), "{after}");
+}
+
+#[test]
+fn control_q4_the_granted_orbital_names_the_session() {
+    let after = opened_and_read(&granted_opener(introspect()), None, guest(), "READ_AS", json!({ "entity": "Claim", "session": "tab-2" }));
+    assert_eq!(titles(&after), vec!["Flood".to_string()], "{after}");
+}
+
+#[test]
+fn control_q4_naming_the_asking_session_needs_no_grant() {
+    let after = opened_and_read(&granted_opener(json!({})), Some("tab-1"), guest(), "READ_AS", json!({ "entity": "Claim", "session": "tab-1" }));
+    assert_eq!(titles(&after), vec!["Flood".to_string()], "{after}");
+}
+
+/// A guest whose `Claim` is read only by a viewer of the red team.
+fn team_guest() -> serde_json::Value {
+    let mut program = guest();
+    program["orbitals"][0]["entity"]["read_policy"] = json!(["=", "@user.team", "red"]);
+    program
+}
+
+#[test]
+fn c40_read_named_without_session_is_not_judged_with_the_openers_row() {
+    let kernel = granted_opener(json!({}));
+    crate::support::identity::enable(&kernel, &["team"]);
+    crate::support::identity::sign_in_as(&kernel, "tab-1", "u1", json!({ "team": "red" }));
+    let after = opened_and_read(&kernel, Some("tab-1"), team_guest(), "READ_OWN", json!({ "entity": "Claim" }));
+    assert!(titles(&after).is_empty(), "{after}");
+}
+
+#[test]
+fn control_c40_named_session_reads_that_sessions_rows() {
+    let after = opened_and_read(&granted_opener(introspect()), Some("tab-1"), guest(), "READ_AS", json!({ "entity": "Claim", "session": "tab-2" }));
+    assert_eq!(titles(&after), vec!["Flood".to_string()], "{after}");
 }

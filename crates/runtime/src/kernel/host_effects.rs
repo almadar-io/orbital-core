@@ -115,9 +115,9 @@ impl RuntimeKernel {
             }
             write => {
                 // A null identity asks for the signed-out viewer: EXEC-FIELD-4 decides before its predicate, so the
-                // question is never the program's own step; `@create server` and the field rules read the step asking.
+                // question is never the program's own step, whichever step asks.
                 let actor = WriteActor {
-                    program_step: step.step_role().program_step,
+                    program_step: false,
                     seed_writer: false,
                     unbound: signed_out,
                     roster: self.keeps_roster(),
@@ -334,7 +334,7 @@ impl crate::kernel::Turn<'_> {
             );
         }
         let shaped = |failed: bool, payload: Value| super::keyed(crate::resumable::CompletionKind::Os, failed, payload, key);
-        let caller = ServiceCaller::of_user(&ctx.user);
+        let caller = ServiceCaller::of_user(&ctx.user).filter(|_| names_a_user_credential(*op, args));
         let principal = caller.as_ref().map(|caller| caller.principal.as_str());
         let (orbital, _) = self.caller_position();
         let host_key = key.map(|key| self.kernel().io.host_key_in(self.naming_session().as_deref(), &self.scratch(), key));
@@ -542,6 +542,18 @@ impl crate::kernel::Turn<'_> {
             Err(message) => failed(&message),
         }
     }
+}
+
+/// Whether an `os/` ask names a `scope: user` credential, the one case it carries the viewer's id.
+fn names_a_user_credential(op: orbital_core_base::os::OsOp, args: &[Value]) -> bool {
+    use orbital_core_base::os::{OsOp, SegmentScope};
+    let (OsOp::Send, Some(Value::Array(segments))) = (op, args.get(1)) else {
+        return false;
+    };
+    segments.view().iter().any(|segment| {
+        matches!(&*segment, Value::Object(fields) if matches!(fields.get("scope"),
+            Some(Value::String(scope)) if SegmentScope::from_name(scope.as_str()) == Some(SegmentScope::User)))
+    })
 }
 
 /// `value` with the call's `key` added when the call had one; an unkeyed call's payload has no `key`.

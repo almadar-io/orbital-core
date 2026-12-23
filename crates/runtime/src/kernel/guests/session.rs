@@ -5,6 +5,13 @@ use std::prelude::v1::*;
 
 use super::*;
 
+impl GuestSession {
+    /// Why `caller`'s session may not reach this guest by `name`; `None` when it opened it (EXEC-CONC-7).
+    pub(in crate::kernel) fn opener_refusal(&self, caller: Option<&str>, name: &str) -> Option<String> {
+        (caller != self.opener_session.as_deref()).then(|| format!("guest '{name}' belongs to the session that opened it (EXEC-CONC-7)"))
+    }
+}
+
 /// A guest unlinked from its opener ends as a process (EXEC-CONC-7): its reply waits, its clock, and the sockets it opened
 /// and still holds, closed through `host`, the opener's kernel's host. Every path that drops a guest kernel calls this.
 pub(in crate::kernel) fn end_guest_process(name: &str, guest: &GuestSession, host: Option<Arc<dyn super::SessionPending>>) {
@@ -117,12 +124,8 @@ impl crate::kernel::Turn<'_> {
                     format!("{op}: no open guest '{name}' (it was never opened or is closed)"),
                 )
             })?;
-        let caller = self.thread_session();
-        if caller.as_deref() != session.opener_session.as_deref() {
-            return Err(guest_refusal(
-                orbital_core_base::os::OsErrorKind::Denied,
-                format!("{op}: guest '{name}' belongs to the session that opened it (EXEC-CONC-7)"),
-            ));
+        if let Some(refused) = session.opener_refusal(self.thread_session().as_deref(), name) {
+            return Err(guest_refusal(orbital_core_base::os::OsErrorKind::Denied, format!("{op}: {refused}")));
         }
         Ok(session)
     }

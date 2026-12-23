@@ -533,7 +533,7 @@ impl crate::kernel::Turn<'_> {
             Value::clone(&payload)
         };
 
-        let user = self.session_user()?;
+        let user = self.step_user_value(trait_def.declared_step_owner())?;
         let mut ctx = self.step_context(self.step_facts(
             &trait_def,
             &current_state.current_state,

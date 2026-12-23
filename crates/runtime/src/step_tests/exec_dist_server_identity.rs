@@ -598,13 +598,17 @@ struct Counted {
 
 impl Counted {
     fn new() -> Counted {
+        Counted::of(held_identity_schema())
+    }
+
+    fn of(schema: OrbitalSchema) -> Counted {
         use orbital_core_runtime::entity_source::EntitySource;
         let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,
             orbital_core_runtime::config::KernelConfig::default(),
         );
-        kernel.register_schema(held_identity_schema()).unwrap();
+        kernel.register_schema(schema).unwrap();
         let rows = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
         rows.create("Person", &from_json_value(&person("user-1", "admin")).unwrap()).unwrap();
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -702,6 +706,40 @@ fn a_program_session_tick_reads_the_anonymous_viewer_though_the_program_session_
     assert_eq!(held.gate(None)["who"], json!("anonymous"), "a program-session tick belongs to no viewer");
 }
 
+/// `Probe` answers who `@user.program` says is stepping, from a guard (`LOOK`) and from a tick.
+fn program_fact_schema(step_owner: Option<&str>) -> OrbitalSchema {
+    let mut schema = serde_json::to_value(held_identity_schema()).unwrap();
+    let probe = &mut schema["orbitals"][1]["traits"][0];
+    if let Some(owner) = step_owner {
+        probe["config"] = json!({ "stepOwner": { "type": "string", "default": owner, "values": ["viewer", "program", "row"] } });
+    }
+    let is_program = json!(["=", "@user.program", true]);
+    probe["ticks"] = json!([{ "name": "beat", "interval": 1000,
+        "effects": [["set", "@entity.who", ["if", is_program, "program", "viewer"]]] }]);
+    probe["stateMachine"]["transitions"] = json!([
+        { "from": "idle", "to": "idle", "event": "LOOK", "guard": is_program, "effects": [["set", "@entity.who", "program"]] },
+        { "from": "idle", "to": "idle", "event": "LOOK", "guard": ["not", is_program], "effects": [["set", "@entity.who", "viewer"]] }]);
+    from_json_value(&schema).unwrap()
+}
+
+#[test]
+fn r3_a_step_owner_program_guard_reads_user_program() {
+    for (owner, expected) in [(Some("program"), "program"), (None, "viewer")] {
+        let held = Counted::of(program_fact_schema(owner));
+        held.run(Some("tab-a"), "LOOK", json!({}));
+        assert_eq!(held.gate(Some("tab-a"))["who"], json!(expected), "stepOwner {owner:?}");
+    }
+}
+
+#[test]
+fn r3_a_step_owner_program_tick_is_the_program() {
+    for (owner, expected) in [(Some("program"), "program"), (None, "viewer")] {
+        let held = Counted::of(program_fact_schema(owner));
+        held.tick(Some("tab-a"));
+        assert_eq!(held.gate(Some("tab-a"))["who"], json!(expected), "stepOwner {owner:?}");
+    }
+}
+
 #[test]
 fn control_a_program_session_event_reads_the_signed_in_identity() {
     let held = Counted::new();
@@ -733,6 +771,7 @@ fn boot_signer_schema() -> OrbitalSchema {
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Viewer" }] }]
         }, {
             "name": "Auth",
+            "osGrants": { "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
             "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "kind", "type": "string" }, { "name": "failedFor", "type": "string" }] },
             "traits": [{
                 "name": "Signer", "linkedEntity": "Person",
@@ -809,7 +848,7 @@ fn control_a_sign_in_naming_no_session_binds_the_session_the_step_runs_in_never_
 fn exec_identity_3_a_viewers_own_step_naming_a_session_is_refused() {
     let kernel = boot_signer();
     ask_in(&kernel, "tab-1", "SELF", "tab-2");
-    assert_eq!(refusal(&kernel, "Viewer", Some("tab-1")), json!("not-program-session"));
+    assert_eq!(refusal(&kernel, "Viewer", Some("tab-1")), json!("denied"));
     assert_eq!(who(&kernel, Some("tab-2")), json!("anonymous"));
     assert_eq!(who(&kernel, Some("tab-1")), json!("anonymous"));
 }

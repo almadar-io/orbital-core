@@ -604,16 +604,22 @@ impl EffectExecutor {
             for (name, _) in &policies.field_updates {
                 replacement.entry(name.clone().into()).or_insert(Value::Null);
             }
+            let program_step = ctx.step_role().program_step;
             check_update_write(
                 policies,
                 existing,
                 &Value::object(replacement),
-                ctx.step_role().program_step,
+                program_step,
                 WriteMode::Apply,
                 ctx,
                 entity_type,
             )
-            .map_err(|denied| Self::refused(denied, code))?;
+            .map_err(|denied| {
+                if let (true, Denied::Access(refusal) | Denied::Unjudged(refusal)) = (program_step, &denied) {
+                    tracing::warn!(entity = entity_type, op = ?PersistOperation::Upsert, denied = %refusal.0, "the program's write was denied");
+                }
+                Self::refused(denied, code)
+            })?;
         }
         let op = RowWriteOp::Upsert {
             entity_type: entity_type.to_string(),
@@ -724,7 +730,7 @@ impl EffectExecutor {
     }
 
     /// A `persist read`: the row, once the read gate (`@read server`, `@read`) lets this step see it. A row the entity's
-    /// `@read` hides is refused `denied`, as the fetch that returns no row for it.
+    /// `@read` hides is answered `not-found`, as an absent one, and as the by-id fetch.
     pub(super) fn read_row(
         &self,
         persistence: &dyn PersistenceHandler,
@@ -742,9 +748,16 @@ impl EffectExecutor {
             ReadScope::Scoped(policy) => Some(policy),
             ReadScope::Unscoped => None,
         };
-        // Absence is typed only by `find` (`Ok(None)`); `read` then words the miss.
+        let missed = || format!("{entity_type} {entity_id} not found");
+        // Absence is typed only by `find` (`Ok(None)`).
         let held = match &policy {
-            Some(_) => persistence.find(entity_type, entity_id).map_err(|cause| Self::row_unread(persistence, entity_type, cause))?,
+            Some(_) => match persistence.find(entity_type, entity_id).map_err(|cause| Self::row_unread(persistence, entity_type, cause))? {
+                Some(row) => Some(row),
+                None => {
+                    *code = RefusedAs::Code(ServerEffectCode::NotFound);
+                    return Err(missed());
+                }
+            },
             None => None,
         };
         let row = match held {
@@ -757,8 +770,8 @@ impl EffectExecutor {
             fault.to_string()
         })?;
         rows.pop().ok_or_else(|| {
-            *code = RefusedAs::Code(ServerEffectCode::Denied);
-            format!("@Read denied: the declared `@read` of `{entity_type}` hides this row")
+            *code = RefusedAs::Code(ServerEffectCode::NotFound);
+            missed()
         })
     }
 

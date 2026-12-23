@@ -11,6 +11,25 @@ fn findings(schema: &OrbitalSchema, pass: OsGrantPass) -> Vec<OsGrantFinding> {
 mod static_check {
     use super::*;
 
+    #[test]
+    fn a_proc_grant_used_only_to_name_a_session_is_not_unused() {
+        let grants = json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] });
+        let found = final_of(grants, None, json!([["program/tick", { "guest": "g", "session": "s" }]]), json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Unused), "{found:?}");
+    }
+
+    #[test]
+    fn control_a_proc_grant_with_no_proc_call_and_no_named_session_is_unused() {
+        let grants = json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] });
+        assert!(unused_final(grants, json!([["program/tick", { "guest": "g" }]])));
+    }
+
+    #[test]
+    fn control_naming_a_session_without_the_grant_raises_no_missing() {
+        let found = final_of(json!(null), None, json!([["program/tick", { "guest": "g", "session": "s" }]]), json!({}));
+        assert!(!has(&found, OsGrantFindingCode::Missing), "{found:?}");
+    }
+
     fn orbital(
         name: &str,
         grants: serde_json::Value,

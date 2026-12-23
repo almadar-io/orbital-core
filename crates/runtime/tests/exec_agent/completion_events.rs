@@ -922,6 +922,37 @@ mod agent_ports {
         assert!(host.asked.lock().is_empty());
     }
 
+    fn naming_a_session() -> [(Json, &'static str); 2] {
+        [
+            (json!(["program/dispatch", { "inbound": "github", "body": "{}", "headers": {}, "clientId": "tab-1" }, options()]), "mailbox"),
+            (json!(["program/inputs", { "state": "Desk", "session": "tab-1" }, options()]), "introspect"),
+        ]
+    }
+
+    /// EXEC-BOUND-7: only a grant line lets a step name another session, a program step included.
+    #[test]
+    fn q4_a_program_step_naming_a_session_without_the_grant_is_denied() {
+        let fixture: Json = from_json_str(VECTORS).unwrap();
+        for (effect, key) in naming_a_session() {
+            let (state, got) = run_hosted(&fixture, effect, None);
+            assert_eq!(state, "failed", "{got}");
+            assert!(got["error"].as_str().is_some_and(|error| error.contains(key)), "{got}");
+        }
+    }
+
+    #[test]
+    fn control_q4_the_granted_program_step_names_the_session() {
+        let mut fixture: Json = from_json_str(VECTORS).unwrap();
+        fixture["schema"]["orbitals"][0]["osGrants"] = json!({ "proc": [
+            { "target": "mailbox", "kinds": ["post"] },
+            { "target": "introspect", "kinds": ["read"] }
+        ] });
+        for (effect, _) in naming_a_session() {
+            let (state, got) = run_hosted(&fixture, effect, None);
+            assert_eq!(state, "done", "{got}");
+        }
+    }
+
     #[test]
     fn a_dispatch_event_request_asks_the_host_with_its_options_and_answers_what_it_answers() {
         let fixture: Json = from_json_str(VECTORS).unwrap();

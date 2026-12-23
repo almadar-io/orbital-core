@@ -313,9 +313,9 @@ fn a_persist_read_whose_row_cannot_be_judged_fails_through_its_failure_route() {
 }
 
 #[test]
-fn control_a_persist_read_of_a_judged_hidden_row_is_denied() {
+fn control_a_persist_read_of_a_judged_hidden_row_is_not_found() {
     let out = persist_read_of("plain");
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].0, "SAVE_FAILED");
-    assert_eq!(out[0].1["code"], json!("denied"), "{out:?}");
+    assert_eq!(out[0].1["code"], json!("not-found"), "{out:?}");
 }

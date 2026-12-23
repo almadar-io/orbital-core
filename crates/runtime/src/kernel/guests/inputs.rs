@@ -4,6 +4,7 @@
 use std::prelude::v1::*;
 
 use super::*;
+use crate::kernel::session_grant::Act;
 
 /// `program/inputs { guest, schedule: true }`: the schedule a served guest ran, as `schedule: [{ mailbox, kind, what, process }]`,
 /// one entry per mailbox message started, in order: the owner kernel's mailbox (`program`, `scheduler-<n>`), the
@@ -87,6 +88,7 @@ impl crate::kernel::Turn<'_> {
             })
             .collect();
         let (own, viewer) = super::agent_ports::inputs_session(&own)?;
+        self.may_name_at_guest_door("program/inputs", viewer.as_deref(), Act::Read)?;
         let reflection = orbital_core_base::agent_ports::plan_inputs(
             &own,
             &guest.external_inputs(),

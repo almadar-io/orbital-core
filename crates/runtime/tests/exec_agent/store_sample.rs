@@ -164,3 +164,104 @@ fn control_a_session_dispatch_of_a_route_trait_stays_a_viewer_step() {
     let state = sampled_from_s1(&paged_sampler(false));
     assert!(state["refused"]["error"].as_str().unwrap_or_default().contains("not-program-session"), "{state}");
 }
+
+/// `Note` is read only where `due` is "later"; the sampler's step is the viewer's when its trait says `stepOwner: viewer`.
+fn sampled_by(owner: &str) -> serde_json::Value {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "Sample", "typeContractVersion": 1,
+        "orbitals": [
+            { "name": "Notes",
+              "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["=", "@entity.due", "later"],
+                  "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
+              "traits": [{ "name": "NoteList", "linkedEntity": "Note",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
+            { "name": "Probe", "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Sampler", "linkedEntity": "Run",
+                  "config": { "stepOwner": { "type": "string", "default": owner, "values": ["viewer", "program", "row"] } },
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [
+                          ["store/sample", { "entity": "Note", "fields": ["due"], "limit": 3 }, { "emit": { "success": "SAMPLED", "failure": "REFUSED" } }]] },
+                      { "from": "idle", "to": "idle", "event": "SAMPLED", "effects": [["set", "@entity.got", "@payload.value"]] },
+                      { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }
+                  ] } }] }
+        ]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    for (id, due) in [("n1", "2026-12-01"), ("n2", "soon"), ("n3", "later")] {
+        cache.write("Note", id, &as_value(&json!({ "id": id, "due": due }))).unwrap();
+    }
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    let turn = kernel.program_turn();
+    crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
+    serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap()
+}
+
+fn sampled_dues(state: &serde_json::Value) -> Vec<&str> {
+    let mut dues: Vec<&str> = state["got"]["cells"].as_array().into_iter().flatten().filter_map(|cell| cell["value"].as_str()).collect();
+    dues.sort_unstable();
+    dues
+}
+
+#[test]
+fn q6_a_sample_of_a_read_scoped_entity_returns_only_rows_the_step_may_read() {
+    let state = sampled_by("viewer");
+    assert_eq!(sampled_dues(&state), ["later"], "{state}");
+}
+
+#[test]
+fn control_q6_a_program_owned_step_samples_every_row() {
+    let state = sampled_by("program");
+    assert_eq!(sampled_dues(&state), ["2026-12-01", "later", "soon"], "{state}");
+}
+
+/// A guest whose `Note` only the program reads, sampled through `store/sample { guest }` by a step `owner` owns.
+fn sampled_from_a_guest_by(owner: &str) -> serde_json::Value {
+    let program_only = json!(["=", "@user.program", true]);
+    let guest = json!({
+        "name": "Register", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Notes",
+            "entity": { "name": "Note", "persistence": "persistent", "read_policy": program_only, "create_policy": program_only,
+                "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
+            "traits": [{ "name": "NoteList", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }]
+    });
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "Host", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Probe", "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Sampler", "linkedEntity": "Run",
+                "config": { "stepOwner": { "type": "string", "default": owner, "values": ["viewer", "program", "row"] } },
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                        ["program/open", "@payload.program", { "rows": "@payload.rows", "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                    { "from": "idle", "to": "idle", "event": "SAMPLE", "effects": [
+                        ["store/sample", { "entity": "Note", "fields": ["due"], "limit": 3, "guest": "@entity.guest" }, { "emit": { "success": "SAMPLED", "failure": "REFUSED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "SAMPLED", "effects": [["set", "@entity.got", "@payload.value"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }
+                ] } }] }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    let rows = json!([{ "entity": "Note", "rows": [{ "id": "n1", "due": "later" }] }]);
+    let turn = kernel.program_turn();
+    crate::support::door::run(&turn, "Sampler", None, "GO", as_value(&json!({ "program": guest, "rows": rows }))).unwrap();
+    crate::support::door::run(&turn, "Sampler", None, "SAMPLE", Value::Null).unwrap();
+    serde_json::to_value(&turn.snapshot_trait("Sampler", None).entity).unwrap()
+}
+
+#[test]
+fn r3_a_program_steps_guest_sample_reads_as_the_program() {
+    let state = sampled_from_a_guest_by("program");
+    assert!(state.get("refused").is_none_or(serde_json::Value::is_null), "{state}");
+    assert_eq!(sampled_dues(&state), ["later"], "{state}");
+}
+
+#[test]
+fn control_r3_a_viewer_steps_guest_sample_is_not_the_program() {
+    let state = sampled_from_a_guest_by("viewer");
+    assert!(state.get("refused").is_none_or(serde_json::Value::is_null), "{state}");
+    assert!(state["got"]["cells"].as_array().is_some_and(Vec::is_empty), "{state}");
+}

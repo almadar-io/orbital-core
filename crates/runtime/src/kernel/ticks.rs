@@ -201,7 +201,8 @@ impl crate::kernel::Turn<'_> {
         now: f64,
     ) -> Result<(orbital_core_eval::evaluator::BindingContext, SharedEntity), Fault> {
         let trait_name = trait_def.name.as_str();
-        let user = self.session_user()?;
+        let program_owner = trait_def.declared_step_owner().filter(|owner| *owner == orbital_core_base::schema::types::StepOwner::Program);
+        let user = self.step_user_value(program_owner)?;
         let mut ctx = self.step_context(self.step_facts(
             trait_def,
             current_state,

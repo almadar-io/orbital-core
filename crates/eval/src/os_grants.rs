@@ -683,6 +683,7 @@ fn program_uses(expr: &SExpression, config: &IndexMap<String, ConfigField>, out:
             if let Some(SExpression::String(head)) = items.first() {
                 let kernel = |kind| OsRequirement::Kernel { kind, operator: None };
                 let option = |at: usize, key: &str| matches!(items.get(at), Some(SExpression::Object(fields)) if fields.get(key).is_some());
+                out.extend(OsRequirement::named_session_uses(head, &items[1..]));
                 match grant_head(head) {
                     GrantHead::ProgramOpen => {
                         let opaque = !matches!(items.get(2), None | Some(SExpression::Object(_)));
@@ -1334,7 +1335,7 @@ thread_local! {
 fn grant_relevant(expr: &SExpression) -> bool {
     match expr {
         SExpression::Array(items) => {
-            let head = matches!(items.first(), Some(SExpression::String(head)) if !matches!(grant_head(head), GrantHead::Plain));
+            let head = matches!(items.first(), Some(SExpression::String(head)) if !matches!(grant_head(head), GrantHead::Plain) || !OsRequirement::named_session_uses(head, &items[1..]).is_empty());
             head || items.iter().any(grant_relevant)
         }
         SExpression::Object(fields) => fields.iter().any(|(key, value)| grant_trigger_key(key) || grant_relevant(value)),

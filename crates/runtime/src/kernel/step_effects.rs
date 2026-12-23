@@ -32,10 +32,26 @@ impl crate::kernel::Turn<'_> {
             Some(_) => false,
             None => role.program_step || self.step_is_endpoint(),
         };
-        if role.client_step == client_step && role.seed_writer == seed_writer && role.program_step == program_step && role.owner == owner {
+        let fact_holds = match &*ctx.user {
+            Value::Object(fields) if program_step => fields.get("program") == Some(&Value::Bool(true)),
+            Value::Object(fields) => !fields.contains_key("program"),
+            _ => !program_step,
+        };
+        if role.client_step == client_step && role.seed_writer == seed_writer && role.program_step == program_step && role.owner == owner && fact_holds {
             return std::borrow::Cow::Borrowed(ctx);
         }
-        let mut stepped = ctx.clone();
+        let mut stepped = match &*ctx.user {
+            _ if fact_holds => ctx.clone(),
+            _ if program_step => crate::entity_access::with_program_fact(ctx),
+            Value::Object(fields) => {
+                let mut fields = (**fields).clone();
+                fields.remove("program");
+                let mut stripped = ctx.clone();
+                stripped.set_user(Value::object(fields));
+                stripped
+            }
+            _ => ctx.clone(),
+        };
         stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, seed_writer, program_step, owner, ..role.clone() });
         std::borrow::Cow::Owned(stepped)
     }
@@ -357,13 +373,12 @@ impl crate::kernel::Turn<'_> {
         !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.kernel().is_seed_writer(trait_name))
     }
 
-    /// The owner the running step's trait states by its `stepOwner` knob (EXEC-OWNER-1); a tick's step states none.
+    /// The owner the running step's trait states by its `stepOwner` knob (EXEC-OWNER-1); a tick's step states only `program`.
     fn step_declared_owner(&self) -> Option<orbital_core_base::schema::types::StepOwner> {
-        if self.step_is_tick() {
-            return None;
-        }
+        let tick = self.step_is_tick();
         let program = self.kernel().program();
-        self.scratch().step_site.read().as_ref().and_then(|(trait_name, _)| program.trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner()))
+        let declared = self.scratch().step_site.read().as_ref().and_then(|(trait_name, _)| program.trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner()));
+        declared.filter(|owner| !tick || *owner == orbital_core_base::schema::types::StepOwner::Program)
     }
 
     fn step_is_endpoint(&self) -> bool {
@@ -864,10 +879,26 @@ impl crate::kernel::Turn<'_> {
 
     /// Run `effect` unless the program's egress refuses the url it leaves for.
     fn execute_gated(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
-        match self.leaving_url_refusal(effect) {
+        match self.leaving_url_refusal(effect).or_else(|| self.substrate_session_refusal(effect)) {
             Some(refused) => refused,
             None => self.kernel().effect_executor.execute(effect, ctx),
         }
+    }
+
+    /// A substrate read for the `clientId` its options name: failed `denied` when this step may not name it.
+    fn substrate_session_refusal(&self, effect: &Effect) -> Option<EffectResult> {
+        let Effect::Custom { name, args, .. } = effect else { return None };
+        let options = match name.as_str() {
+            "program/resolve-rows" => args.get(1),
+            "program/live" => args.first(),
+            _ => return None,
+        };
+        let Some(Value::Object(options)) = options else { return None };
+        let named = options.get("clientId").and_then(Value::as_str)?;
+        let failure = self.may_name_at_guest_door(name, Some(named), super::session_grant::Act::Read).err()?;
+        let mut refused = EffectResult::failed(effect.clone(), &failure.error);
+        refused.return_value = Some(Value::array(failure.errors));
+        Some(refused)
     }
 
     /// A `browser/beacon` whose url the program's egress does not admit: failed `denied` before any host hears it.

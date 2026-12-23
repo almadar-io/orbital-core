@@ -182,7 +182,7 @@ fn a_persist_read_of_another_viewers_row_is_refused_and_returns_no_row() {
         step(&kernel, Some("s2"), "READ_Message", json!({ "id": "m1" }))
     };
     assert!(matches!(other.outcome, EffectOutcome::Failed), "{other:?}");
-    assert_eq!(other.code, Some(ServerEffectCode::Denied), "{other:?}");
+    assert_eq!(other.code, Some(ServerEffectCode::NotFound), "{other:?}");
     assert!(other.return_value.is_none(), "no row: {other:?}");
     let owner = {
         let turn = kernel.host_turn(Some("s1"));

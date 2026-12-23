@@ -555,7 +555,7 @@ mod guest_ticker {
             "traits": [{ "name": "Opener", "linkedEntity": "Run",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                     { "from": "idle", "to": "idle", "event": "GO", "effects": [
-                        ["program/open", "@payload.program", { "split": true }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                        ["program/open", "@payload.program", { "split": true, "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
                     { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
                     { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [] },
                     { "from": "idle", "to": "idle", "event": "SHUT", "effects": [["program/close", "@entity.guest", { "emit": { "success": "REFUSED", "failure": "REFUSED" } }]] }] } }] }] }))

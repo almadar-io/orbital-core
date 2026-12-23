@@ -385,7 +385,7 @@ fn embedded_stage_schema() -> OrbitalSchema {
                       "transitions": [
                           { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PAINTED", { "guest": "guest-1" }]] },
                           { "from": "idle", "to": "idle", "event": "OPEN", "effects": [
-                              ["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "OPEN_FAILED" } }]
+                              ["program/open", "@payload.program", { "integrations": "live" },{ "emit": { "success": "OPENED", "failure": "OPEN_FAILED" } }]
                           ] },
                           { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["emit", "PAINTED", { "guest": "@payload.value.guest" }]] },
                           { "from": "idle", "to": "idle", "event": "OPEN_FAILED" }

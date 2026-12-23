@@ -997,7 +997,53 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-625`
+- **G-ORBITAL-CORE-627** [architectural] — A browser refuses any server answer that writes the frame of a keyed trait instance (`<Trait>\u{1e}<row>`): `frame_home` (and `frame_is_kept_here`) in `crates/runtime/src/kernel/view_record.rs` look the frame name up without cutting the row key off, while `check_server_delta`'s state branch, `frame_of_pending_lazy_trait` and `paint_client` do cut it. The whole answer, the feed frame and the resync are dropped, so the server has saved and the screen stays stale until a reload. Owner: orbital-core runtime. Seen in the browser 2026-12-23 twice: Inventory (Rasm draft), an approved order is saved but its dashed load stays; Time Tracking (Rasm draft) with `TimeEntryShiftSaver` keyed `per @user.id`, the clock stays on OUT. Console: `server response refused: it writes frame ..., which this program does not declare`. Reproduce: a served program with a server trait that listens `per <key>` in a loaded (not lazy) orbital; deliver to it from the page. Not fixed, owner paused 2026-12-23. Prevention rung: (3) a kernel test where a client folds a keyed instance's frame.
+  Pillar: 1. Severity: high.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-628** [architectural] — The served host also runs `[client]` traits' non-background ticks for every open page, against EXEC-TICK-3 (the browser fires them). One open Rasm page: `RasmSettingsSurface` `$TICK_flush` fired 19,130 times in 38 s on the server (about 500 a second), and it went on after the tab was gone. Owner: orbital-core runtime (`crates/runtime/src/kernel/mount_ledger.rs` `tick_runs` accepts any mounted trait). Suspected start: route mounts hold unseeded traits since `adb6985b`; read in the code, not proven by a test. Reproduce: serve a program whose page holds a `[client]` trait with a tick, open it, count the trait's ticks in `--trace-file`. Not fixed, owner paused 2026-12-23. Prevention rung: (3) a kernel test that a server-role host never fires a client trait's tick, with a server trait as control.
+  Pillar: 2. Severity: high.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-629** [mechanical] — A page whose trait sends a delivery to a server trait of an orbital where the page mounted nothing is refused whole: `EmbeddedKernel::session_leg` (`embed.rs`) posts a mount of no seeds with event `""` and no route, and `EventRequest::from_dispatch` (`effects/response.rs`) refuses it ("missing field `event`", 400), which its own test pins. Owner: orbital-core runtime. Seen 2026-12-23 on a Rasm page calling `TimeTrackingAssistantOrbital`. Workaround: the page lists that orbital's server traits. Prevention rung: (3) a kernel test that posts the leg `session_leg` builds.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-630** [architectural] — In a golden replay, a `program/dispatch` into an input whose event continues in a keyed row of the same trait ends unrun: `a turn nobody posted asked a host that hears none; it ends`, then `a yielded cascade ended unrun what=called:TimeEntryShiftSaver:GIVEN_HOURS`. Owner: orbital-core runtime (step replay). Seen 2026-12-23 in `almadar-behaviors/.orbital/tt/time-gap-agent.replay.goldens.json`; whether a served host has the same fault is not known. Prevention rung: (3) a kernel test of a called input that relays to a `per` row whose step fetches.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-631** [mechanical] — A golden step cannot name the entity row it steps (`unknown step key: entityId`), so a defect that depends on the row a request names cannot be replayed (the lost Undo in G-BEHAVIORS-434). Owner: orbital-core step replay, with std's goldens runner. Reproduce: add `entityId` to a step. Prevention rung: none (missing test facility).
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+Next code: `G-ORBITAL-CORE-636`
+
+- **G-ORBITAL-CORE-632** [owner-decision] The Rust kernel client reads the target row id from `payload.entityId`, in `post_control` (`client/client_core.rs`) and `own_emit_job` (`client/client_kernel.rs`). Owner: orbital-core runtime. Symptom: the row a client event is meant for is decided by a payload field name, not by a typed fact. No typed carrier exists: `SlotContent` names a source trait but no row, and `BusEventSource.instance_key` is stamped only for `per`-keyed rows. The fix needs a typed row on the slot content and on the bus source, which is a new wire field and needs an owner ruling. Reproduction: none run; found by reading those functions. Prevention rung: none in validate; a kernel client twin test once the field exists.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-633** [mechanical] An island call fails on the local erlang box. Owner: orbital-core runtime. Symptom (2026-12-23): the warning `island did not run key=7fc628f0... error=island call failed: operator 1 gave no value`. Not diagnosed. Reproduction: seen in the box log; no steps recorded. Prevention rung: not known until diagnosed.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-634** [owner-decision] A wake failure is reported for the whole kernel, not for the orbital it belongs to, because `InboundWaits` holds no orbital (class C-86 of the Phase 8 audit). Owner: orbital-core runtime. Symptom: one orbital's failure cannot be told apart from another's. Two designs are recorded in `/private/tmp/claude-501/s/654625725214/scratchpad/explicit/PLAN-P8-W67-LOADER-SHELLS.md`. Reproduction: none run. Prevention rung: none in validate; a kernel test with two orbitals.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-635** [mechanical] Until Phase 8 commit 4, an endpoint-only trait with no `stepOwner` is stamped as the program for effects but not in its guards. Owner: orbital-core runtime. Symptom: a guard that names `@user.program` and the effects of the same step disagree about who is acting. Reproduction: none run. Prevention rung: none in validate; a kernel test through the endpoint door.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CORE-620** [mechanical] — No host test shows that a `program/dispatch { inbound }` delivery reaches viewers: the host's publish was replaced by the kernel's `publish_delivered`, and the new Node tests assert only the answer. Owner: orbital-core (`crates/runtime/src/kernel/inbound.rs`) with the Rust and Node hosts. Pillar: none. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
   Reproduction/prevention: on each host, subscribe a second client to live, run a hook through `program/dispatch` that persists and emits program-wide, and assert the items arrive (a host test).
@@ -1431,3 +1477,13 @@ Next code: `G-ORBITAL-CORE-625`
   Evidence: latent.
   Validate-preventable: no.
   2026-12-23 sweep: stale suspect, to confirm before work: Entry says refusal now withdraws; only a race remains; named red test exists unignored.
+- **G-ORBITAL-CORE-625** [architectural] — A step born in the program (no client) whose session trait emits has no live route to that session's tab. Owner: orbital-core runtime (`kernel/dispatch_own.rs` ~80-90, `kernel/inbound.rs` ~335-346, `here_runner.rs` ~511-521: the client is None on those doors). Symptom: the emit would not reach the tab; not seen in a run. Reproduction: none run; found by reading those doors. Prevention rung: (3) verifiers (a twin test: a program-born step emits from a session trait and the tab receives it).
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-626** [mechanical] — The test `a_unit_calling_another_unit_parks_and_resumes_through_its_mailbox` failed once under machine load above 30 and passed on the next full run; the cause is unproven (a timing assumption in the test, or a real race). Owner: orbital-core runtime. Reproduction: run the full suite on a heavily loaded machine; not reproduced on demand. Prevention rung: none in validate; the test itself.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.

@@ -241,7 +241,7 @@ fn a_browser_opens_a_local_mock_guest_itself_and_posts_no_leg() {
 
 #[test]
 fn control_a_browser_leaves_a_guest_without_local_to_the_host() {
-    let d = init(&kernel(json!([["program/open", ["quote", mock_guest_program().to_string()], {}]]), true));
+    let d = init(&kernel(json!([["program/open", ["quote", mock_guest_program().to_string()], { "integrations": "live" }]]), true));
     let opened = open_result(&d);
     assert!(opened.contains("Delegated(Server)"), "a server-site open is the host's: {opened}");
 }

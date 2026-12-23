@@ -24,7 +24,11 @@ fn clock_program(grants: Json) -> OrbitalSchema {
         "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "hits", "type": "number", "default": 0 }] },
         "traits": [
             { "name": "View", "linkedEntity": "Cart",
-              "stateMachine": sm(json!([{ "from": "idle", "to": "idle", "event": "NOTE", "effects": [["set", "@entity.noted", true]] }])) },
+              "stateMachine": sm(json!([
+                  { "from": "idle", "to": "idle", "event": "NOTE", "effects": [["set", "@entity.noted", true]] },
+                  { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["clock/submit", "@payload.cmds", { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                  { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", "@payload"]] },
+                  { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }])) },
             { "name": "Desk", "linkedEntity": "Cart",
               "stateMachine": sm(json!([
                   read("NEXT", "clock/next"),
@@ -235,6 +239,53 @@ fn control_clock_take_before_the_instant_answers_nothing() {
     assert!(take(&kernel, START + 99).is_empty());
 }
 
+/// [`submit`] from the session trait `View`, as `session`'s own process.
+fn submit_as(kernel: &RuntimeKernel, session: &str, cmds: Json) -> Json {
+    door::run(&kernel.host_turn(Some(session)), "View", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).expect("the submit runs");
+    serde_json::to_value(&kernel.host_turn(Some(session)).snapshot_trait("View", None).entity).unwrap()["got"].clone()
+}
+
+fn armed(kernel: &RuntimeKernel, key: &str) -> Vec<(Json, Json)> {
+    read(kernel, "TABLE").as_array().unwrap().iter().filter(|row| row["key"] == key).map(|row| (row["session"].clone(), row["at"].clone())).collect()
+}
+
+#[test]
+fn q5_a_session_cannot_cancel_or_move_another_sessions_clock_key() {
+    let (kernel, _) = clock_kernel(all_granted());
+    submit_as(&kernel, "s1", json!([arm("k", START + 100)]));
+    let cancelled = submit_as(&kernel, "s2", json!([{ "cancel": { "key": "k" } }]));
+    assert_eq!(failure_kind(&cancelled, 0), "not-found", "{cancelled}");
+    let own = submit_as(&kernel, "s2", json!([arm("k", START + 500)]));
+    assert_eq!(answers(&own)[0]["replaced"], false, "{own}");
+    let rows = armed(&kernel, "k");
+    assert!(rows.contains(&(json!("s1"), json!(START + 100))), "{rows:?}");
+}
+
+#[test]
+fn control_q5_a_key_armed_again_by_its_owner_moves_its_row() {
+    let (kernel, _) = clock_kernel(all_granted());
+    submit_as(&kernel, "s1", json!([arm("k", START + 100)]));
+    let moved = submit_as(&kernel, "s1", json!([arm("k", START + 500)]));
+    assert_eq!(answers(&moved)[0]["replaced"], true, "{moved}");
+    assert_eq!(armed(&kernel, "k"), vec![(json!("s1"), json!(START + 500))]);
+}
+
+#[test]
+fn q4_a_take_naming_another_session_needs_the_post_grant() {
+    let (kernel, _) = clock_kernel(all_granted());
+    let got = submit(&kernel, json!([{ "take": { "now": START, "session": "s1" } }]));
+    assert_eq!(failure_kind(&got, 0), "denied", "{got}");
+}
+
+#[test]
+fn control_q4_a_granted_take_names_the_session() {
+    let mut grants = all_granted();
+    grants["proc"] = json!([{ "target": "mailbox", "kinds": ["post"] }]);
+    let (kernel, _) = clock_kernel(grants);
+    let got = submit(&kernel, json!([{ "take": { "now": START, "session": "s1" } }]));
+    assert!(got["value"]["failed"].is_null(), "{got}");
+}
+
 #[test]
 fn a_due_armed_row_delivers_its_event_exactly_once_and_the_next_wake_moves_on() {
     let (kernel, now) = clock_kernel(all_granted());
@@ -286,7 +337,7 @@ mod guest_armed {
     fn opener_clocked(guest: Json, clock: orbital_core_runtime::config::DispatchClock) -> Arc<RuntimeKernel> {
         let emit: Json = serde_json::from_str(EMIT).unwrap();
         let transitions = json!([
-            { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", {}, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
             { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["clock/submit", "@payload.cmds", { "emit": emit.clone() }]] },
             { "from": "idle", "to": "idle", "event": "ENTER", "effects": [["program/dispatch", "G.Sink.GO", {}, { "guest": "@entity.guest", "emit": emit }]] },

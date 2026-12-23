@@ -559,7 +559,7 @@ fn over_an_unreadable_row(schema: OrbitalSchema, unreadable: bool, event: &str, 
 #[test]
 fn control_a_persist_read_of_an_absent_restricted_row_still_answers_not_found() {
     let (absent, _) = over_a_row_answer(schema(), Some(Ok(Value::Null)), "READ", json!({}));
-    assert!(matches!(absent.outcome, EffectOutcome::Failed) && absent.code.is_none() && !absent.unevaluated, "{absent:?}");
+    assert!(matches!(absent.outcome, EffectOutcome::Failed) && absent.code == Some(ServerEffectCode::NotFound) && !absent.unevaluated, "{absent:?}");
     let error = absent.error.as_deref().unwrap_or_default();
     assert!(error.contains("not found") && !error.contains("the row read failed"), "{absent:?}");
 }

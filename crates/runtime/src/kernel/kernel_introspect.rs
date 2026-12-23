@@ -8,6 +8,7 @@ use orbital_core_base::os::OsOp;
 use orbital_core_base::os_grants::{ClockKind, KernelKind, OsRequirement, ProcKind, SchedKind};
 use orbital_core_eval::evaluator::context::KernelIntrospect;
 use super::owners::{ClockCommand, ProcCommand, ProcFailure, SchedCommand};
+use super::session_grant::Act;
 
 #[derive(Debug, Clone)]
 struct WorklistEntry {
@@ -71,10 +72,12 @@ pub(super) struct StepKernel {
     asking: Option<crate::resumable::IoPort>,
     /// The mailbox message the step runs in.
     mailbox: Option<StepMailbox>,
-    /// Who the asking step begins or addresses a leg as.
-    asker: Option<Arc<str>>,
+    /// Who the asking step begins or addresses a leg as, when not its own session.
+    other_asker: Option<Box<Arc<str>>>,
     /// The asking step's run: who it steps as.
     run: Option<Arc<super::identity_session::RunIdentity>>,
+    /// The session the asking step runs in.
+    caller: Option<Arc<str>>,
 }
 
 /// The message a step runs in: the record itself for a read that ends with its message, or the pool and process it names
@@ -154,19 +157,40 @@ impl KernelState {
 }
 
 impl StepKernel {
-    /// The kernel a proc read or command names: the asking kernel (no guest, or "self") or the guest's own (EXEC-CONC-7).
-    fn proc_kernel_of(&self, op: &str, guest: Option<&str>) -> Result<Arc<RuntimeKernel>, String> {
-        match guest {
-            None | Some("self") => self.owner.get().and_then(std::sync::Weak::upgrade).ok_or_else(|| format!("{op}: this kernel is not shared")),
-            Some(handle) => {
-                let session = self
-                    .guests
-                    .upgrade()
-                    .and_then(|open| open.read().get(handle).cloned())
-                    .ok_or_else(|| format!("{op}: no open guest '{handle}' (it was never opened or is closed)"))?;
-                Ok(Arc::clone(&session.kernel))
-            }
+    /// The open guest `handle` names, reachable only by the session that opened it (EXEC-CONC-7).
+    fn asker(&self) -> Option<&str> {
+        self.other_asker.as_deref().or(self.caller.as_ref()).map(|asker| &**asker)
+    }
+
+    fn opened(&self, op: &str, handle: &str) -> Result<super::guests::GuestSession, ProcFailure> {
+        let session = self
+            .guests
+            .upgrade()
+            .and_then(|open| open.read().get(handle).cloned())
+            .ok_or_else(|| ProcFailure::new("not-found", format!("{op}: no open guest '{handle}' (it was never opened or is closed)")))?;
+        match session.opener_refusal(self.caller.as_deref(), handle) {
+            Some(refused) => Err(ProcFailure::new("denied", format!("{op}: denied: {refused}"))),
+            None => Ok(session),
         }
+    }
+
+    /// The kernel a proc read or command names: the asking kernel (no guest, or "self") or the guest's own (EXEC-CONC-7).
+    fn named_kernel(&self, op: &str, guest: Option<&str>) -> Result<Arc<RuntimeKernel>, ProcFailure> {
+        match guest {
+            None | Some("self") => self.owner.get().and_then(std::sync::Weak::upgrade).ok_or_else(|| ProcFailure::new("not-found", format!("{op}: this kernel is not shared"))),
+            Some(handle) => Ok(Arc::clone(&self.opened(op, handle)?.kernel)),
+        }
+    }
+
+    fn proc_kernel_of(&self, op: &str, guest: Option<&str>) -> Result<Arc<RuntimeKernel>, String> {
+        self.named_kernel(op, guest).map_err(|refused| refused.message)
+    }
+
+    /// Whether the asking step may name `session` in an operator argument (EXEC-BOUND-7).
+    fn may_name(&self, op: &str, orbital: Option<&str>, session: &str, act: Act) -> Result<(), String> {
+        self.proc_kernel_of(op, None)?
+            .may_name_session(orbital.unwrap_or(""), Some(session), self.caller.as_deref(), act)
+            .map_err(|refused| format!("{op}: denied: {}", refused.message))
     }
 
     /// The asking kernel and the process the running step belongs to.
@@ -553,11 +577,7 @@ impl StepKernel {
         if handle == "self" {
             return Err(format!("{op}: invalid: a kernel does not seal its own state; name an opened guest"));
         }
-        let session = self
-            .guests
-            .upgrade()
-            .and_then(|open| open.read().get(handle).cloned())
-            .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle))?;
+        let session = self.opened(&op, handle).map_err(|refused| refused.message)?;
         let source = match (&session.source, &session.host) {
             (Some(source), None) => Arc::clone(source),
             _ => return Err(format!("{op}: invalid: this guest's rows live in its host's store, not in memory; it cannot be sealed")),
@@ -622,11 +642,11 @@ impl StepKernel {
             Some(Value::String(name)) if !name.is_empty() => Some(name.to_string()),
             Some(_) => return Err(format!("{op}: `session` names a client session, as non-empty text")),
         };
-        let opened = self
-            .guests
-            .upgrade()
-            .and_then(|open| open.read().get(handle).cloned())
-            .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle))?;
+        let opened = self.opened(op, handle).map_err(|refused| refused.message)?;
+        if let Some(name) = &session {
+            let orbital = self.position(|position| position.orbital.clone());
+            self.may_name(op, orbital.as_deref(), name, Act::Act)?;
+        }
         let kernel = Arc::clone(&opened.kernel);
         Ok(GuestCommand::InGuest(kernel, session, Box::new(move |turn: &crate::kernel::Turn<'_>, written: Written| {
             written(turn.record_route_page(&route).map(|()| Value::object(ValueMap::default())).map_err(|error| format!("{op}: {error}")));
@@ -680,11 +700,7 @@ impl StepKernel {
         let (step_kernel, step_host, embedded, plain_legs, opener_session): (Arc<RuntimeKernel>, Option<Arc<dyn super::guest_hosting::GuestHost>>, _, _, _) = if stepping_self {
             (self.proc_kernel_of(op, Some("self"))?, None, Default::default(), Default::default(), None)
         } else {
-            let session = self
-                .guests
-                .upgrade()
-                .and_then(|open| open.read().get(handle).cloned())
-                .ok_or_else(|| format!("{op}: no open guest '{}' (it was never opened or is closed)", handle))?;
+            let session = self.opened(op, handle).map_err(|refused| refused.message)?;
             (Arc::clone(&session.kernel), session.host.clone(), session.embedded_traits(), session.plain_legs.clone(), session.opener_session.clone())
         };
         use orbital_core_base::operator_options::{KernelSubmitCommit, KernelStepRequest, OptionError};
@@ -726,7 +742,7 @@ impl StepKernel {
         // A plain leg steps as who the kernel fixed when it began, for its beginner only; a held completion's step
         // carries the run that asked (EXEC-FIELD-3).
         let leg_viewer = match &leg {
-            Some(leg) => plain_legs.admit(leg, self.asker.as_deref()).map_err(|refused| format!("{op}: {refused}"))?.flatten().filter(|_| held_run.is_none()),
+            Some(leg) => plain_legs.admit(leg, self.asker()).map_err(|refused| format!("{op}: {refused}"))?.flatten().filter(|_| held_run.is_none()),
             None => None,
         };
         // EXEC-DIST-9: the step runs in that client session, as a guest dispatch naming it does (G-ORBITAL-CORE-266).
@@ -738,9 +754,13 @@ impl StepKernel {
             Some(_) if stepping_self || step_host.is_some() => {
                 return Err(format!("{op}: `session` names the client session a step runs in on a guest with no host"))
             }
-            Some(name) => Some(name.clone()),
+            Some(name) => {
+                let orbital = self.position(|position| position.orbital.clone());
+                self.may_name(op, orbital.as_deref(), name, Act::Act)?;
+                Some(name.clone())
+            }
         };
-        let requested = match (request.request, &request.route) {
+        let requested =match (request.request, &request.route) {
             (None | Some(false), None) => None,
             (Some(true), None) if session.is_some() => Some(None),
             (Some(true), Some(route)) if session.is_some() => Some(Some(route.clone())),
@@ -846,9 +866,9 @@ impl StepKernel {
         let host = step_host;
         // A visitor's step on a guest, outside a leg and naming none of its sessions, is that viewer's, fixed here
         // (EXEC-FIELD-3); only a step no one asked for is the guest program's.
-        let visiting = leg.is_none() && session.is_none() && (self.asker.is_some() || self.run.as_ref().is_some_and(|run| run.for_host_viewer()));
+        let visiting = leg.is_none() && session.is_none() && (self.asker().is_some() || self.run.as_ref().is_some_and(|run| run.for_host_viewer()));
         let visitor = if visiting {
-            let asked = self.proc_kernel_of(op, None)?.asking_viewer(self.asker.as_deref(), self.run.as_deref(), opener_session.as_deref());
+            let asked = self.proc_kernel_of(op, None)?.asking_viewer(self.asker(), self.run.as_deref(), opener_session.as_deref());
             Some(kernel.program_turn().fixed_viewer(&asked))
         } else {
             None
@@ -2272,7 +2292,7 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
 impl crate::kernel::Turn<'_> {
     /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
     pub(super) fn step_kernel(&self) -> StepKernel {
-        StepKernel { state: Arc::clone(&self.kernel().introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message), asker: self.leg_asker(), run: self.run_identity() }
+        StepKernel { state: Arc::clone(&self.kernel().introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message), other_asker: self.thread_asker().map(Box::new), run: self.run_identity(), caller: self.thread_session() }
     }
 
     /// [`Self::step_kernel`] as a step's `kernel/*` operators read it: it asks through the step's own port.
@@ -2602,7 +2622,7 @@ impl crate::kernel::Turn<'_> {
             let outcome = if !self.kernel().program().os_grants.allows(orbital, &need) {
                 Err(ProcFailure::new("denied", format!("no sched grant covers {}", command.kind().name())))
             } else {
-                step.proc_kernel_of("sched/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| {
+                step.named_kernel("sched/submit", guest.as_deref()).and_then(|kernel| {
                     let answered = kernel.sched_command(command)?;
                     match command {
                         SchedCommand::Park { id } => track_holds(&mut held, &kernel, &ProcCommand::Hold { id: id.clone() }),
@@ -2647,10 +2667,14 @@ impl crate::kernel::Turn<'_> {
                 let another = guest.as_deref().is_some_and(|handle| handle != "self");
                 posted |= another;
                 let need = OsRequirement::Clock { kind: command.kind() };
+                let named = match &command {
+                    ClockCommand::Take { session: Some(name), .. } => step.may_name("clock/submit", orbital, name, Act::Act).map_err(|refused| ProcFailure::new("denied", refused)),
+                    _ => Ok(()),
+                };
                 let target = if !self.kernel().program().os_grants.allows(orbital, &need) {
                     Err(ProcFailure::new("denied", format!("no clock grant covers {}", command.kind().name())))
                 } else {
-                    step.proc_kernel_of("clock/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).map(|kernel| (kernel, another))
+                    named.and_then(|()| step.named_kernel("clock/submit", guest.as_deref())).map(|kernel| (kernel, another))
                 };
                 ClockItem { command, target }
             })
@@ -2698,9 +2722,17 @@ impl crate::kernel::Turn<'_> {
         let (asking, asker) = step.proc_actor("proc/submit").map_err(|message| OsError::new(OsErrorKind::Invalid, message))?;
         let unkeyed_row = asker == super::process::ProcessId::Program && step.position(|position| !position.entity_id.is_empty() && !asking.program_wide(&position.trait_name));
         let mut dropping = false;
+        let (_, posting) = self.caller_position();
+        let poster = match self.scratch().step_frame.read().clone() {
+            Some(row) => self.kernel().emit_source_on(&posting, &row),
+            None => self.kernel().emit_source(&posting),
+        };
         let rest = commands
             .into_iter()
-            .map(|(command, guest)| {
+            .map(|(mut command, guest)| {
+                if let ProcStep::Here(ProcCommand::Post { poster: from, .. }) = &mut command {
+                    *from = poster.clone();
+                }
                 let kind = match &command {
                     ProcStep::Here(command) => command.kind(),
                     ProcStep::Drop(_) => ProcKind::Drop,
@@ -2710,7 +2742,7 @@ impl crate::kernel::Turn<'_> {
                 let target = if !self.kernel().program().os_grants.allows(orbital, &need) {
                     Err(ProcFailure::new("denied", format!("no proc grant covers {}", kind.name())))
                 } else {
-                    step.proc_kernel_of("proc/submit", guest.as_deref()).map_err(|message| ProcFailure::new("not-found", message)).and_then(|kernel| {
+                    step.named_kernel("proc/submit", guest.as_deref()).and_then(|kernel| {
                         if matches!(command, ProcStep::Here(ProcCommand::Monitor { .. })) && unkeyed_row {
                             return Err(ProcFailure::new("invalid", "a monitor asked from an unkeyed trait's row would be heard by the program, not by this row: give the trait's $PROC_DOWN listen a key"));
                         }

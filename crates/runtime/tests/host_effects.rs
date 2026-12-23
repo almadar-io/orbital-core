@@ -941,6 +941,21 @@ mod os_effects {
         assert_eq!(serde_json::to_value(args).unwrap(), json!(["evil"]));
     }
 
+    #[test]
+    fn c63_an_os_ask_that_declares_no_principal_carries_none() {
+        let (_, seen) = run(json!(["os/read-file", "/data/a.txt", routes()]), go(signed_in()), |_| data("x"));
+        let [IoRequest::Os { principal, .. }] = &seen[..] else { panic!("one os ask, saw {seen:?}") };
+        assert_eq!(principal.as_deref(), None);
+    }
+
+    #[test]
+    fn control_c63_a_user_scoped_segment_send_carries_the_viewer() {
+        let send = json!(["os/send", 3, [{ "bytes": "", "credential": "KEY", "scope": "user" }], routes()]);
+        let (_, seen) = run_reported(send, go(signed_in()), |_| IoAnswer::Os(Err(OsError::new(OsErrorKind::Closed, "no socket"))));
+        let [IoRequest::Os { principal, .. }] = &seen[..] else { panic!("one os ask, saw {seen:?}") };
+        assert_eq!(principal.as_deref(), Some("u1"));
+    }
+
     fn fetch_server(effect: Json, egress: Json) -> EmbeddedServer {
         let mut schema = serde_json::to_value(schema_with(effect, json!({}))).unwrap();
         schema["egress"] = egress;
@@ -2915,10 +2930,10 @@ mod access_check_effects {
         );
     }
 
-    /// EXEC-FIELD-2 through `access-check`: an `@create server` entity is created only by a program-session step, so the
-    /// check answers what the persist that follows would find, for a viewer's step and for the program's.
+    /// EXEC-BOUND-7: the probe answers for the identity it names, so an `@create server` entity probes false whichever
+    /// step asks.
     #[test]
-    fn a_create_of_a_server_only_entity_is_refused_to_a_viewers_step_and_allowed_to_a_program_step() {
+    fn c57_access_check_from_a_program_step_answers_for_the_asked_viewer() {
         let program = |boot: bool| {
             let mut program = serde_json::to_value(schema(check("Locked", "create", "u1", json!({ "id": "u1" })))).unwrap();
             program["orbitals"][0]["auxiliaryEntities"] = json!([{
@@ -2936,7 +2951,13 @@ mod access_check_effects {
         let viewer = ask(false, signed_in());
         assert_eq!(payload_of(&viewer, "OK"), json!({ "allowed": false }), "a viewer's step is refused an @create server entity");
         let acting = ask(true, None);
-        assert_eq!(payload_of(&acting, "OK"), json!({ "allowed": true }), "control: a program-session step creates it");
+        assert_eq!(payload_of(&acting, "OK"), json!({ "allowed": false }), "the asking program step lends the asked identity nothing");
+    }
+
+    #[test]
+    fn control_c57_a_permitted_write_probes_true() {
+        let (allowed, _) = verdict(check("Note", "create", "u1", json!({ "id": "u1" })), None);
+        assert_eq!(payload_of(&allowed, "OK"), json!({ "allowed": true }));
     }
 
     #[test]
@@ -3472,8 +3493,8 @@ mod kernel_effects {
             ("BORROW_S", json!(["mem/submit", [{ "borrow": { "block": "@payload.block", "mode": "shared" } }]])),
             ("RELEASE_X", json!(["mem/submit", [{ "release": { "borrow": "@payload.xborrow" } }]])),
             ("WRITE", json!(["mem/submit", [{ "write": { "borrow": "@payload.xborrow", "offset": 0, "data": "@payload.data" } }]])),
-            ("OPEN", json!(["program/open", "@payload.program", { "grants": "@payload.grants", "arenas": "@payload.arenas" }])),
-            ("OPEN_BARE", json!(["program/open", "@payload.program", {}])),
+            ("OPEN", json!(["program/open", "@payload.program", { "grants": "@payload.grants", "arenas": "@payload.arenas", "integrations": "live" }])),
+            ("OPEN_BARE", json!(["program/open", "@payload.program", { "integrations": "live" }])),
         ]
     }
 

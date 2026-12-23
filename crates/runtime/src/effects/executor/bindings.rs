@@ -154,14 +154,16 @@ impl EffectExecutor {
         {
             Value::String(spec) if !spec.is_empty() => {
                 let (field, direction) = spec.split_once(':').unwrap_or((spec.as_str(), "asc"));
-                Ok(Some(RowOrder {
-                    field: field.to_string(),
-                    direction: if direction == "desc" {
-                        RowDirection::Desc
-                    } else {
-                        RowDirection::Asc
-                    },
-                }))
+                let direction = match direction {
+                    "asc" => RowDirection::Asc,
+                    "desc" => RowDirection::Desc,
+                    other => {
+                        return Err(ArgError::Refused(format!(
+                            "fetch orderBy direction `{other}` is invalid: `asc` or `desc` is required"
+                        )))
+                    }
+                };
+                Ok(Some(RowOrder { field: field.to_string(), direction }))
             }
             // Null and empty text choose no order.
             Value::Null | Value::String(_) => Ok(None),

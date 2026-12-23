@@ -117,7 +117,7 @@ fn a_client_role_guest_plans_the_legs_the_embedded_kernel_plans_for_the_client_l
         }
         for (topology, word) in [(HostTopology::CarriesCircuitState, "carries"), (HostTopology::HoldsCircuitState, "holds")] {
             let program = &case["program"];
-            let kernel = opened(program, json!({ "role": "client", "topology": word, "mount": false }));
+            let kernel = opened(program, json!({ "role": "client", "clientId": "client","topology": word, "mount": false }));
             let embedded = EmbeddedKernel::new(from_json_value::<OrbitalSchema>(program).unwrap(), "client").unwrap();
             for (at, step) in steps.iter().enumerate() {
                 let (guest, native) = if let Some(mount) = step.get("mount") {
@@ -172,7 +172,7 @@ fn a_client_role_guest_plans_the_legs_the_embedded_kernel_plans_for_the_client_l
 #[test]
 fn control_a_server_role_guest_answers_no_legs() {
     let case = cases().into_iter().find(|c| c["name"] == "notes-listener-retarget").unwrap();
-    let kernel = opened(&case["program"], json!({}));
+    let kernel = opened(&case["program"], json!({ "integrations": "live" }));
     let after = send(&kernel, "DISPATCH", json!({ "address": "Browse.EDIT_ROW", "payload": { "id": "n1" } }));
     assert!(after["refused"].is_null(), "the server-role guest ran it: {after}");
     assert!(after["got"].get("legs").is_none(), "a server-role guest runs its dispatch and posts nothing: {after}");
@@ -182,7 +182,7 @@ fn control_a_server_role_guest_answers_no_legs() {
 fn a_client_role_guests_kernel_answers_that_it_is_a_guest_and_its_openers_does_not() {
     let case = cases().into_iter().find(|c| c["name"] == "notes-listener-retarget").unwrap();
     let kernel = opener();
-    let after = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "mount": false } }));
+    let after = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "clientId": "client","mount": false } }));
     let guest = kernel.guest_kernel(after["guest"].as_str().expect("the guest opened")).expect("the handle names a guest");
     assert!(guest.is_guest());
     assert!(!kernel.is_guest());
@@ -192,11 +192,11 @@ fn a_client_role_guests_kernel_answers_that_it_is_a_guest_and_its_openers_does_n
 fn edge_a_client_role_guest_is_opened_unmounted_and_names_its_topology() {
     let case = cases().into_iter().find(|c| c["name"] == "notes-listener-retarget").unwrap();
     let kernel = opener();
-    let mounted = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "mount": true } }));
+    let mounted = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "clientId": "client","mount": true } }));
     assert!(mounted["refused"]["error"].as_str().unwrap_or_default().contains("mount false"), "{mounted}");
-    let topology = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "mount": false, "topology": "stateless" } }));
+    let topology = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "clientId": "client","mount": false, "topology": "stateless" } }));
     assert!(topology["refused"]["error"].as_str().unwrap_or_default().contains("`topology`"), "{topology}");
-    let split = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "mount": false, "split": true } }));
+    let split = send(&kernel, "OPEN", json!({ "program": case["program"], "options": { "role": "client", "clientId": "client","mount": false, "split": true } }));
     assert!(split["refused"]["error"].as_str().unwrap_or_default().contains("`split`"), "{split}");
 }
 
@@ -235,7 +235,7 @@ fn stepped(role: Json, event: &str, facts: bool) -> Json {
 
 #[test]
 fn a_client_role_step_reports_a_server_effect_as_delegated_to_a_server_leg() {
-    let got = stepped(json!({ "role": "client", "mount": false }), "SAVE", true);
+    let got = stepped(json!({ "role": "client", "clientId": "client","mount": false }), "SAVE", true);
     let effects = got["effects"].as_array().unwrap();
     let persist = effects.iter().find(|e| e["type"] == "persist").unwrap_or_else(|| panic!("the persist is answered: {got}"));
     assert_eq!(persist["outcome"], "delegated", "{got}");
@@ -252,7 +252,7 @@ fn a_client_role_step_reports_a_server_effect_as_delegated_to_a_server_leg() {
 
 #[test]
 fn a_client_role_step_reports_a_browser_stored_write_as_a_browser_leg() {
-    let got = stepped(json!({ "role": "client", "mount": false }), "DRAFT", true);
+    let got = stepped(json!({ "role": "client", "clientId": "client","mount": false }), "DRAFT", true);
     let persist = got["effects"].as_array().unwrap().iter().find(|e| e["type"] == "persist").cloned().unwrap_or_else(|| panic!("{got}"));
     assert_eq!(persist["outcome"], "delegated", "{got}");
     assert_eq!(persist["residence"], "browser", "{got}");
@@ -261,7 +261,7 @@ fn a_client_role_step_reports_a_browser_stored_write_as_a_browser_leg() {
 
 #[test]
 fn control_a_server_role_step_runs_the_same_effect_and_owes_nothing() {
-    let got = stepped(json!({}), "SAVE", true);
+    let got = stepped(json!({ "integrations": "live" }), "SAVE", true);
     let persist = got["effects"].as_array().unwrap().iter().find(|e| e["type"] == "persist").cloned().unwrap_or_else(|| panic!("{got}"));
     assert_eq!(persist["outcome"], "ran", "{got}");
     assert!(persist.get("residence").is_none(), "only a delegated effect names where it runs: {got}");
@@ -270,20 +270,20 @@ fn control_a_server_role_step_runs_the_same_effect_and_owes_nothing() {
 
 #[test]
 fn control_without_facts_a_step_answers_as_before() {
-    let got = stepped(json!({ "role": "client", "mount": false }), "SAVE", false);
+    let got = stepped(json!({ "role": "client", "clientId": "client","mount": false }), "SAVE", false);
     assert!(got["effects"].as_array().unwrap().iter().all(|e| e.get("outcome").is_none()), "{got}");
     assert!(got.get("owesHost").is_none() && got.get("entryBefore").is_none(), "{got}");
 }
 
 #[test]
 fn a_step_whose_guard_reads_the_viewer_is_reported_viewer_guarded() {
-    let got = stepped(json!({ "role": "client", "mount": false }), "MINE", true);
+    let got = stepped(json!({ "role": "client", "clientId": "client","mount": false }), "MINE", true);
     assert_eq!(got["viewerGuarded"], true, "only the host knows the viewer (EXEC-DIST-2b): {got}");
 }
 
 #[test]
 fn control_a_step_with_no_viewer_guard_is_not_viewer_guarded() {
-    let got = stepped(json!({ "role": "client", "mount": false }), "SAVE", true);
+    let got = stepped(json!({ "role": "client", "clientId": "client","mount": false }), "SAVE", true);
     assert_eq!(got["viewerGuarded"], false, "{got}");
 }
 
@@ -298,9 +298,9 @@ fn hashed_program(name: &str) -> (Json, String) {
 #[test]
 fn a_client_role_open_by_digest_boots_the_program_an_earlier_whole_open_held() {
     let (program, digest) = hashed_program("by-digest-held");
-    opened(&program, json!({ "role": "client", "mount": false }));
+    opened(&program, json!({ "role": "client", "clientId": "client","mount": false }));
     let kernel = opener();
-    let after = send(&kernel, "OPEN", json!({ "program": { "digest": digest }, "options": { "role": "client", "mount": false } }));
+    let after = send(&kernel, "OPEN", json!({ "program": { "digest": digest }, "options": { "role": "client", "clientId": "client","mount": false } }));
     assert!(after["guest"].is_string(), "the held program opened by its hash: {after}");
 }
 
@@ -308,7 +308,7 @@ fn a_client_role_open_by_digest_boots_the_program_an_earlier_whole_open_held() {
 fn edge_a_client_role_open_by_an_unheld_digest_is_refused_program_not_held() {
     let (_, digest) = hashed_program("by-digest-never-opened");
     let kernel = opener();
-    send(&kernel, "OPEN", json!({ "program": { "digest": digest }, "options": { "role": "client", "mount": false } }));
+    send(&kernel, "OPEN", json!({ "program": { "digest": digest }, "options": { "role": "client", "clientId": "client","mount": false } }));
     let refused = serde_json::to_string(&kernel.program_turn().snapshot_trait("Opener", None).entity).unwrap();
     assert!(refused.contains("program-not-held"), "the opener is told to send it whole: {refused}");
 }
@@ -316,5 +316,5 @@ fn edge_a_client_role_open_by_an_unheld_digest_is_refused_program_not_held() {
 #[test]
 fn control_a_whole_client_role_open_still_boots() {
     let (program, _) = hashed_program("by-digest-control");
-    opened(&program, json!({ "role": "client", "mount": false }));
+    opened(&program, json!({ "role": "client", "clientId": "client","mount": false }));
 }

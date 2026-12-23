@@ -464,13 +464,12 @@ pub fn is_identity_ask(operator: &str) -> bool {
 /// (`_metadata.operatorSites`) nor an installed operator table can place it: a client kernel then refuses the effect
 /// instead of guessing `Any`.
 pub fn runs_on_known(operator: &str, sites: &std::collections::BTreeMap<String, RunsOn>) -> Option<RunsOn> {
-    let registry = crate::language_data::operator_data()
-        .ok()
-        .map(|_| crate::language::registry::get_operator(operator).and_then(|op| op.runs_on.as_deref()));
+    let registry = crate::language::registry::try_get_operator(operator).map(|op| op.runs_on.as_deref());
     known_site(operator, sites, registry)
 }
 
-/// `registry`: `None` when no operator table is installed, else the operator's declared site if it has one.
+/// `registry`: `None` when no installed operator table lists the operator, else its declared site; a listed operator
+/// declaring none is pure.
 fn known_site(
     operator: &str,
     installed: &std::collections::BTreeMap<String, RunsOn>,
@@ -485,7 +484,10 @@ fn known_site(
     if let Some(site) = installed.get(operator) {
         return Some(*site);
     }
-    registry.map(|declared| declared.and_then(RunsOn::parse).unwrap_or(RunsOn::Any))
+    registry.and_then(|declared| match declared {
+        Some(site) => RunsOn::parse(site),
+        None => Some(RunsOn::Any),
+    })
 }
 
 /// The sites, from the installed operator table, of each effect operator in `operators` that the kernel's own
@@ -1397,6 +1399,24 @@ mod tests {
         sorted.dedup();
         assert_eq!(names, sorted);
         assert!(EFFECT_SITES.iter().all(|(_, s)| *s != RunsOn::Any));
+    }
+
+    #[test]
+    fn c31_every_operator_states_where_it_runs() {
+        let none = std::collections::BTreeMap::new();
+        assert_eq!(runs_on_known("no/such", &none), None, "an operator the table does not list has no site");
+        assert_eq!(known_site("x/y", &none, Some(Some("sideways"))), None, "an unreadable site is not `any`");
+        for (name, op) in crate::language::registry::operators() {
+            assert!(!op.has_side_effects || op.runs_on.as_deref().and_then(RunsOn::parse).is_some(), "{name}: no runsOn");
+        }
+    }
+
+    #[test]
+    fn control_c31_listed_placements_are_unchanged() {
+        let none = std::collections::BTreeMap::new();
+        assert_eq!(runs_on_known("persist", &none), Some(RunsOn::Server));
+        assert_eq!(runs_on_known("auth/sign-in", &none), Some(RunsOn::Client));
+        assert_eq!(runs_on_known("math/abs", &none), Some(RunsOn::Any));
     }
 
     #[test]

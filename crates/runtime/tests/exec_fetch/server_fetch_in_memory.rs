@@ -616,3 +616,53 @@ fn read_rows_gives_a_viewer_no_row_of_a_persistent_entity_with_no_read_rule() {
 fn control_read_rows_answers_a_persistent_entity_read_by_anyone() {
     assert_eq!(read_rows_door(json!({ "read_policy": true })).unwrap(), ["n1"]);
 }
+
+#[test]
+fn c61_an_unknown_order_direction_is_refused() {
+    let result = fetch_result(json!(true), json!({ "orderBy": "score:down", "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } }));
+    assert!(result.is_failed() && result.unevaluated, "{result:?}");
+    assert_eq!(result.routed_failure().as_deref(), Some("LOAD_FAILED"));
+}
+
+#[test]
+fn control_c61_desc_orders_descending() {
+    let ids = fetched_ids_by(tickets(), json!({ "orderBy": "score:desc", "emit": { "success": "L" } }), json!({}));
+    assert_eq!(ids, ["t4", "t3", "t2", "t1"]);
+}
+
+/// The persist read and the by-id fetch of the ticket `t0`, under `read_policy`.
+fn read_and_fetch(read_policy: serde_json::Value, id: &str) -> Vec<orbital_core_base::effect_types::EffectResult> {
+    let emit = json!({ "emit": { "success": "LOADED", "failure": "LOAD_FAILED" } });
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+            "entity": { "name": "Ticket", "persistence": "persistent", "read_policy": read_policy, "create_policy": true, "update_policy": true, "delete_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": [
+                    ["persist", "read", "Ticket", id, emit.clone()],
+                    ["fetch", "Ticket", { "id": id, "emit": emit["emit"].clone() }]] }] } }] }]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    k.register_schema(schema).unwrap();
+    cache.write("Ticket", "t0", &from_json_value::<Value>(&json!({ "id": "t0" })).unwrap()).unwrap();
+    let out = door::run(&k.host_turn(Some("s1")), "T", None, "OPEN", Value::Null).unwrap();
+    out.iter().flat_map(|(_, r)| r.effect_results.iter()).filter(|result| !result.completion).cloned().collect()
+}
+
+#[test]
+fn c61_hidden_and_absent_rows_answer_alike() {
+    let not_found = Some(orbital_core_base::bus_event::ServerEffectCode::NotFound);
+    for (policy, id) in [(json!(false), "t0"), (json!(true), "absent"), (json!(false), "absent")] {
+        let results = read_and_fetch(policy.clone(), id);
+        let codes: Vec<_> = results.iter().map(|result| result.code).collect();
+        assert_eq!(codes, [not_found, not_found], "{policy} {id}: {results:?}");
+    }
+}
+
+#[test]
+fn control_c61_a_readable_row_is_returned() {
+    let results = read_and_fetch(json!(true), "t0");
+    assert!(results.len() == 2 && results.iter().all(|result| result.is_executed()), "{results:?}");
+}

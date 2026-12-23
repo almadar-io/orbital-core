@@ -63,7 +63,7 @@ impl EffectExecutor {
                 Some(RunsOn::Any) => {}
                 None => {
                     let reason = format!(
-                        "{} cannot be placed: no operator table is installed and the program carries no operatorSites entry for it; recompile the client program",
+                        "{} cannot be placed: neither an operator table nor the program's operatorSites places it; recompile the client program",
                         effect.operator()
                     );
                     tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_EFFECTS, op = effect.operator(), "{reason}");
