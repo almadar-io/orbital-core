@@ -1171,7 +1171,7 @@ fn judged_as(program_step: bool, ctx: &BindingContext) -> std::borrow::Cow<'_, B
     match fields {
         Some(fields) if fields.contains_key("program") => {
             let mut map = (**fields).clone();
-            map.remove("program");
+            map.shift_remove("program");
             let mut stripped = ctx.clone();
             stripped.set_user(Value::object(map));
             std::borrow::Cow::Owned(stripped)
@@ -1182,7 +1182,13 @@ fn judged_as(program_step: bool, ctx: &BindingContext) -> std::borrow::Cow<'_, B
 
 pub(crate) fn with_program_fact(ctx: &BindingContext) -> BindingContext {
     let mut stamped = ctx.clone();
-    let user = match &*ctx.user {
+    stamped.set_user(user_with_program(&ctx.user));
+    stamped
+}
+
+/// `user` carrying the kernel's `program: true`.
+pub(crate) fn user_with_program(user: &Value) -> Value {
+    match user {
         Value::Object(fields) => {
             let mut map = (**fields).clone();
             map.insert("program".into(), Value::Bool(true));
@@ -1194,9 +1200,7 @@ pub(crate) fn with_program_fact(ctx: &BindingContext) -> BindingContext {
             map.insert("program".into(), Value::Bool(true));
             Value::object(map)
         }
-    };
-    stamped.set_user(user);
-    stamped
+    }
 }
 
 /// The write [`plan_write`] plans.
@@ -1309,6 +1313,13 @@ fn plan_judged_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Plann
         PersistOperation::Read => {}
     }
     Ok(Planned { data, derived_row })
+}
+
+/// Whom a row leaving the kernel is judged for; `program` is the kernel's fact, never read from `user`.
+#[derive(Clone, Copy)]
+pub(crate) struct Judge<'a> {
+    pub user: &'a Value,
+    pub program: bool,
 }
 
 /// Where a read runs: the program-session step (EXEC-FIELD-3: not scoped by `@read`), and `client_step`: its rows reach

@@ -201,7 +201,7 @@ fn client_dispatch_answer(
     let kernel = embedded.kernel();
     let orbitals = painter_orbitals(kernel, &ran);
     let embeds = step.route.read().embedded.clone();
-    let mut answer = guest_answer(kernel, &orbitals, &embeds, Stepped { outcomes: &ran, seed_trait: &step.trait_name, event: &step.event, ran_as: RanAs::ServerJudged }, AnswerContext::default())?;
+    let mut answer = guest_answer(kernel, &orbitals, &embeds, Stepped { outcomes: &ran, seed_trait: &step.trait_name, event: &step.event, ran_as: RanAs::PROGRAM }, AnswerContext::default())?;
     if let Value::Object(fields) = &mut answer {
         fields.insert("seedRow".into(), step.seed_row);
     }
@@ -498,7 +498,7 @@ impl crate::kernel::Turn<'_> {
                         &kernel,
                         &std::collections::HashMap::new(),
                         &embeds,
-                        Stepped { outcomes: &[], seed_trait: "", event: "INIT", ran_as: RanAs::ServerJudged },
+                        Stepped { outcomes: &[], seed_trait: "", event: "INIT", ran_as: RanAs::PROGRAM },
                         AnswerContext { guest: Some(&handle), page: Some((&page, resolved.as_deref())), access: Some(&access), ..Default::default() },
                     )?;
                     if let Value::Object(fields) = &mut answer {

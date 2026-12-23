@@ -7,13 +7,18 @@ fn kernel_with_program() -> Arc<RuntimeKernel> {
         Arc::new(crate::entity_source::InMemoryEntityCache::new()),
         KernelConfig::default(),
     );
-    let schema: OrbitalSchema = from_json_value(&(serde_json::json!({
-        "name": "Notes",
+    kernel.register_schema(program_of("Notes", "NoteView")).expect("registers");
+    kernel
+}
+
+fn program_of(program: &str, trait_name: &str) -> OrbitalSchema {
+    from_json_value(&(serde_json::json!({
+        "name": program,
         "typeContractVersion": 1, "orbitals": [{
             "name": "NotesOrbital",
             "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
             "traits": [{
-                "name": "NoteView", "linkedEntity": "Note",
+                "name": trait_name, "linkedEntity": "Note",
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "events": [{ "key": "INIT", "name": "INIT" }],
@@ -23,9 +28,7 @@ fn kernel_with_program() -> Arc<RuntimeKernel> {
             "pages": []
         }]
     })))
-    .expect("schema");
-    kernel.register_schema(schema).expect("registers");
-    kernel
+    .expect("schema")
 }
 
 fn fork_of(kernel: &RuntimeKernel) -> Arc<RuntimeKernel> {
@@ -64,11 +67,17 @@ fn a_fork_shares_the_registered_trait_definitions() {
 fn control_a_program_registered_on_a_fork_stays_on_that_fork() {
     let template = kernel_with_program();
     let fork = fork_of(&template);
-    let mut other = (*fork.program().schemas["Notes"]).clone();
-    other.name = "Other".to_string();
-    fork.register_schema(other).expect("registers on the fork");
+    fork.register_schema(program_of("Other", "OtherView")).expect("registers on the fork");
     assert!(fork.program().schemas.contains_key("Other"));
     assert!(!template.program().schemas.contains_key("Other"));
+}
+
+#[test]
+fn a_fork_refuses_a_program_declaring_a_trait_its_shared_program_declares() {
+    let fork = fork_of(&kernel_with_program());
+    let refused = fork.register_schema(program_of("Other", "NoteView")).expect_err("one trait name, two programs");
+    assert!(refused.to_string().contains("already declared by program 'Notes'"), "{refused}");
+    assert!(!fork.program().schemas.contains_key("Other"));
 }
 
 #[test]

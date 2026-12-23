@@ -135,8 +135,8 @@ pub(crate) struct RunIdentity {
     views: orbital_core_base::sync::Mutex<Fixed<SessionView>>,
     /// Entered for a host's viewer ([`Turn::enter_host_viewer`]): its program-session steps are that viewer's.
     host_viewer: core::sync::atomic::AtomicBool,
-    /// The last bound user this run read and its roster-stamped copy, so its steps share one stamped value.
-    stamped: orbital_core_base::sync::Mutex<Option<(Value, bool, Value)>>,
+    /// The last bound user this run read, the roster and `program` flags, and its stamped copy, so its steps share one value.
+    stamped: orbital_core_base::sync::Mutex<Option<(Value, bool, bool, Value)>>,
     /// The identity entity's write count when this identity was made (EXEC-IDENTITY-1).
     identity_writes: u32,
 }
@@ -259,16 +259,17 @@ impl RunIdentity {
         }
     }
 
-    /// [`with_roster`] of `user`, built once while `user` (the same allocation) and `roster` stay what this run read.
-    fn stamped(&self, user: Value, roster: bool) -> Value {
+    /// `user` with the roster and `program` facts, built once while `user` (the same allocation) and both flags stay what
+    /// this run read.
+    fn stamped(&self, user: Value, roster: bool, program: bool) -> Value {
         let mut held = self.stamped.lock();
-        if let Some((from, flag, stamped)) = &*held {
-            if *flag == roster && same_object(from, &user) {
+        if let Some((from, flag, by_program, stamped)) = &*held {
+            if *flag == roster && *by_program == program && same_object(from, &user) {
                 return stamped.clone();
             }
         }
-        let stamped = with_roster(user.clone(), roster);
-        *held = Some((user, roster, stamped.clone()));
+        let stamped = with_program(with_roster(user.clone(), roster), program);
+        *held = Some((user, roster, program, stamped.clone()));
         stamped
     }
 }
@@ -601,8 +602,7 @@ impl crate::kernel::Turn<'_> {
     /// Whether this turn is a server's signed-out program session with no viewer asking (EXEC-FIELD-1).
     pub(in crate::kernel) fn unasked_program_session(&self) -> bool {
         !self.kernel().effect_executor.environment().is_client()
-            && self.thread_session().is_none()
-            && self.thread_asker().is_none()
+            && self.step_viewer().is_none()
             && !self.steps_for_host_viewer()
             && self.session_identity().is_none()
     }
@@ -615,7 +615,7 @@ impl crate::kernel::Turn<'_> {
     /// Who a mount this turn asks of the guest `opener` opened runs as; `None` when no one asked it, so the guest's
     /// program acts (EXEC-FIELD-3).
     pub(in crate::kernel) fn visitor(&self, opener: Option<&str>) -> Option<HostViewer> {
-        let asked = self.thread_asker().is_some() || self.thread_session().is_some() || self.steps_for_host_viewer();
+        let asked = self.step_viewer().is_some() || self.steps_for_host_viewer();
         asked.then(|| self.host_viewer(opener))
     }
 
@@ -653,24 +653,25 @@ impl crate::kernel::Turn<'_> {
     /// never the identity row's.
     pub(super) fn step_user_value(&self, declared: Option<StepOwner>) -> Result<Value, Fault> {
         let roster = self.kernel().keeps_roster();
-        let user = self.session_user_unstamped().map(|user| self.stamped_user(user, roster))?;
+        let unstamped = self.session_user_unstamped()?;
         let program = match declared {
             Some(StepOwner::Program) => true,
             Some(_) => false,
             None => self.program_step(),
         };
-        Ok(with_program(user, program))
+        Ok(self.stamped_user(unstamped, roster, program))
     }
 
-    /// [`with_roster`] built once: the signed-out viewer's two stamped values are shared, and a bound user's is kept by
-    /// the run that reads it.
-    fn stamped_user(&self, user: Value, roster: bool) -> Value {
+    /// The stamped user built once: the signed-out viewer's values are shared, and a bound user's is kept by the run
+    /// that reads it.
+    fn stamped_user(&self, user: Value, roster: bool, program: bool) -> Value {
         if same_object(&user, &self.kernel().sessions.anonymous) {
-            return self.kernel().sessions.anonymous_stamped[usize::from(roster)].clone();
+            let shared = if program { &*PROGRAM_ANONYMOUS } else { &self.kernel().sessions.anonymous_stamped };
+            return shared[usize::from(roster)].clone();
         }
         match self.run_identity() {
-            Some(run) => run.stamped(user, roster),
-            None => with_roster(user, roster),
+            Some(run) => run.stamped(user, roster, program),
+            None => with_program(with_roster(user, roster), program),
         }
     }
 
@@ -1068,21 +1069,20 @@ fn with_program(user: Value, program: bool) -> Value {
     };
     match (program, held) {
         (true, Some(true)) | (false, None) => user,
-        (true, _) => {
-            let mut ctx = BindingContext::new();
-            ctx.set_user(user);
-            (*crate::entity_access::with_program_fact(&ctx).user).clone()
-        }
+        (true, _) => crate::entity_access::user_with_program(&user),
         (false, _) => match &user {
             Value::Object(fields) => {
                 let mut map = (**fields).clone();
-                map.remove("program");
+                map.shift_remove("program");
                 Value::object(map)
             }
             _ => user,
         },
     }
 }
+
+/// The program with no viewer, `roster` false and true: one value for every such step.
+static PROGRAM_ANONYMOUS: std::sync::LazyLock<[Value; 2]> = std::sync::LazyLock::new(|| anonymous_stamped().map(|user| with_program(user, true)));
 
 /// [`anonymous_user`] stamped with `roster` false and true.
 pub(super) fn anonymous_stamped() -> [Value; 2] {
@@ -2167,6 +2167,11 @@ mod unbound_viewer_tests {
 
     /// `Probe`, listed on a page of `protocol`, writes what its `LOOK` guard reads of `@user.program`.
     fn program_probe(protocol: Option<&str>) -> Arc<RuntimeKernel> {
+        owned_probe(protocol, None)
+    }
+
+    fn owned_probe(protocol: Option<&str>, step_owner: Option<&str>) -> Arc<RuntimeKernel> {
+        let config = step_owner.map_or_else(|| json!({}), |owner| json!({ "stepOwner": { "type": "string", "default": owner } }));
         let is_program = json!(["=", "@user.program", true]);
         let mut page = json!({ "name": "P", "path": "/", "traits": [{ "ref": "Probe" }] });
         if let Some(protocol) = protocol {
@@ -2178,7 +2183,7 @@ mod unbound_viewer_tests {
             .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
                 "name": "People",
                 "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "who", "type": "string" }] },
-                "traits": [{ "name": "Probe", "linkedEntity": "Person", "stateMachine": {
+                "traits": [{ "name": "Probe", "linkedEntity": "Person", "config": config, "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "LOOK", "guard": is_program, "effects": [["set", "@entity.who", "program"]] },
                         { "from": "idle", "to": "idle", "event": "LOOK", "guard": ["not", is_program], "effects": [["set", "@entity.who", "viewer"]] }] } }],
@@ -2194,8 +2199,14 @@ mod unbound_viewer_tests {
     }
 
     #[test]
-    fn r3_a_guard_reads_user_program_on_a_boot_traits_own_step() {
+    fn r3_a_guard_reads_no_program_fact_on_a_host_dispatch_into_a_boot_trait() {
         let kernel = program_probe(Some("boot"));
+        assert_eq!(probed(&kernel.program_turn()), json!("viewer"));
+    }
+
+    #[test]
+    fn control_r3_a_guard_reads_user_program_on_a_boot_trait_stating_program() {
+        let kernel = owned_probe(Some("boot"), Some("program"));
         assert_eq!(probed(&kernel.program_turn()), json!("program"));
     }
 
@@ -2317,6 +2328,8 @@ mod refusal_log_tests {
             .unwrap();
         let effect = Effect::Custom { name: SIGN_IN.to_string(), args: vec![Value::string("not a Verified")], key: None, emit };
         let levels = Arc::new(Mutex::new(Vec::new()));
+        // With one dispatcher registered, another test's thread can cache a callsite as never (tracing#2874).
+        let _second_dispatcher = tracing::Dispatch::new(Levels(Arc::default()));
         tracing::subscriber::with_default(Levels(levels.clone()), || {
             let turn = kernel.host_turn(Some("s1"));
             let mut results = Vec::new();

@@ -62,7 +62,8 @@ impl RuntimeKernel {
         names.into_iter().map(|name| schemas[name].clone()).collect()
     }
 
-    /// The `egress` origins every registered program declares, unioned: what a host's transport may reach.
+    /// The `egress` origins every registered program declares, unioned: what a host's transport may reach for a
+    /// request no program wrote. A program's own ask is never held to it.
     pub fn egress(&self) -> Vec<String> {
         self.program().egress.to_vec()
     }
@@ -238,6 +239,7 @@ impl RuntimeKernel {
         }
         orbital_core_eval::link::link(&mut schema).map_err(KernelError::LinkFailed)?;
         self.check_at_load(&schema)?;
+        refuse_conflicts_with_registered(next, &schema)?;
         if let Some(kernel) = &schema.dispatch_kernel {
             next.dispatch_kernel = Some(Arc::new(kernel.clone()));
         }
@@ -413,23 +415,28 @@ impl RuntimeKernel {
         for orbital in &schema.orbitals {
             let mut registered = Vec::new();
             for trait_ref in &orbital.traits {
-                if let Some(trait_def) = self.resolve_trait_definition(trait_ref, &schema) {
-                    let scan = match scanned.get(&Arc::as_ptr(&trait_def)) {
-                        Some((_, scan)) => Arc::clone(scan),
-                        None => Arc::new(super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?),
-                    };
-                    scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), Arc::clone(&scan)));
-                    let aliases = super::row_gate::Aliases {
-                        orbital: orbital.types.as_ref(),
-                        program: schema.types.as_ref(),
-                        expected: Some(&expected_entities),
-                    };
-                    Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan, aliases)?;
-                    if !super::lazy::holds_listeners_of(next, &trait_def.name) {
-                        Self::register_trait_listeners(next, &trait_def, &orbital.name);
-                    }
-                    registered.push((trait_def, scan));
+                let Some(trait_def) = self.resolve_trait_definition(trait_ref, &schema) else {
+                    return Err(KernelError::Internal(format!(
+                        "program '{schema_name}': orbital `{}` references trait `{}`, which the program does not hold",
+                        orbital.name,
+                        trait_ref.trait_name().unwrap_or("<unnamed>")
+                    )));
+                };
+                let scan = match scanned.get(&Arc::as_ptr(&trait_def)) {
+                    Some((_, scan)) => Arc::clone(scan),
+                    None => Arc::new(super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?),
+                };
+                scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), Arc::clone(&scan)));
+                let aliases = super::row_gate::Aliases {
+                    orbital: orbital.types.as_ref(),
+                    program: schema.types.as_ref(),
+                    expected: Some(&expected_entities),
+                };
+                Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan, aliases)?;
+                if !super::lazy::holds_listeners_of(next, &trait_def.name) {
+                    Self::register_trait_listeners(next, &trait_def, &orbital.name);
                 }
+                registered.push((trait_def, scan));
             }
             Arc::make_mut(&mut next.capture_children).extend(super::callsite_capture::capture_children_scanned(
                 &registered.iter().map(|(def, scan)| (def.name.as_str(), &**scan)).collect::<Vec<_>>(),
@@ -1025,14 +1032,14 @@ impl crate::kernel::Turn<'_> {
 
 impl RuntimeKernel {
     /// The kernel's policy for an `os/fetch`: the url must be text and its origin one the asking orbital's own program
-    /// declares in `egress`. An ask no orbital makes is held to the union the deployment unit declares.
+    /// declares in `egress`. An ask no orbital makes is refused.
     /// `None` lets the host perform the fetch.
     pub(super) fn fetch_refusal(&self, op: orbital_core_base::os::OsOp, args: &[Value], orbital: Option<&str>) -> Option<orbital_core_base::os::OsError> {
         self.egress_refusal(op.name(), args.get(1), orbital)
     }
 
     /// The one egress policy of a call that leaves for a url (`os/fetch`, `browser/beacon`): the url is text and its origin
-    /// one the asking orbital's program declares in `egress`, else the union the deployment unit declares.
+    /// one the asking orbital's program declares in `egress`.
     pub(super) fn egress_refusal(&self, op: &str, url: Option<&Value>, orbital: Option<&str>) -> Option<orbital_core_base::os::OsError> {
         let Some(Value::String(url)) = url else {
             return Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Invalid, format!("{op}: the url must be text")));
@@ -1041,11 +1048,7 @@ impl RuntimeKernel {
             let schemas = self.program().schemas.clone();
             schemas.values().find(|program| program.orbitals.iter().any(|o| o.name == name)).cloned()
         });
-        let allowed = match own {
-            Some(program) => orbital_core_base::http_wire::origin_allowed(url, program.egress.as_deref().unwrap_or(&[])),
-            None => orbital_core_base::http_wire::origin_allowed(url, &self.program().egress),
-        };
-        if allowed {
+        if own.is_some_and(|program| orbital_core_base::http_wire::origin_allowed(url, program.egress.as_deref().unwrap_or(&[]))) {
             return None;
         }
         Some(orbital_core_base::os::OsError::new(orbital_core_base::os::OsErrorKind::Denied, format!("{op}: {url} is not an origin the program declares in egress")))
@@ -1162,6 +1165,37 @@ mod re_registration_tests {
         let Value::Object(reply) = reply else { panic!("a record") };
         assert_eq!(crate::kernel::reply_wait::dispatch_reply(&reply, &payload).unwrap().events, vec!["DONE".to_string()]);
     }
+}
+
+/// A program may not change what another registered program declared: an entity of the same name with a different
+/// definition, a trait of the same name, or a different `signIn`. A program replacing itself is not another.
+fn refuse_conflicts_with_registered(next: &ProgramSnapshot, schema: &OrbitalSchema) -> Result<(), KernelError> {
+    let refuse = |reason: String| Err(KernelError::Internal(format!("program '{}': {reason}", schema.name)));
+    let sign_in = schema.site.as_ref().and_then(|site| site.sign_in.as_ref());
+    for (name, held) in next.schemas.iter().filter(|(name, _)| **name != schema.name) {
+        if let (Some(own), Some(other)) = (sign_in, held.site.as_ref().and_then(|site| site.sign_in.as_ref())) {
+            if own != other {
+                return refuse(format!("its signIn `{own}` differs from `{other}`, which program '{name}' names"));
+            }
+        }
+        for entity_ref in schema.orbitals.iter().flat_map(|orbital| orbital.entity_refs()) {
+            let EntityRef::Inline(def) = entity_ref else { continue };
+            let differs = held
+                .orbitals
+                .iter()
+                .flat_map(|orbital| orbital.entity_refs())
+                .any(|other| matches!(other, EntityRef::Inline(other) if other.name == def.name && other != def));
+            if differs {
+                return refuse(format!("entity `{}` differs from the one program '{name}' declares", def.name));
+            }
+        }
+    }
+    for trait_name in schema.orbitals.iter().flat_map(|orbital| orbital.traits.iter()).filter_map(|t| t.trait_name()) {
+        if let Some((home, _)) = next.trait_homes.get(trait_name).filter(|(home, _)| *home != schema.name) {
+            return refuse(format!("trait `{trait_name}` is already declared by program '{home}'"));
+        }
+    }
+    Ok(())
 }
 
 /// A trait whose body cannot be walked refuses the program: its call sites would be read as absent (EXEC-BOUND-2).

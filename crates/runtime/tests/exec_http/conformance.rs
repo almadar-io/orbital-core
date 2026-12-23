@@ -235,7 +235,10 @@ fn hooks_kernel() -> std::sync::Arc<RuntimeKernel> {
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
             "entity": { "name": "Req", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
-            "traits": [echo, shown, hidden, twin, guarded]
+            "traits": [echo, shown, hidden, twin, guarded],
+            "pages": [{ "name": "Hooks", "path": "", "protocol": "boot", "traits": [
+                { "ref": "Echo" }, { "ref": "Shown" }, { "ref": "Hidden" }, { "ref": "Twin" }, { "ref": "Guarded" }
+            ] }]
         }]
     }))
 }

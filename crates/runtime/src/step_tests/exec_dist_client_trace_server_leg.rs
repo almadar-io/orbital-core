@@ -54,6 +54,7 @@ fn program(tracer_dispatch: &str) -> serde_json::Value {
         "typeContractVersion": 1,
         "orbitals": [{
             "name": "Main",
+            "osGrants": { "proc": [{ "target": "introspect", "kinds": ["read"] }] },
             "entity": { "name": "Shell", "persistence": "runtime", "fields": [
                 { "name": "id", "type": "string" }, { "name": "error", "type": "string" },
                 { "name": "browser", "type": "array", "items": { "type": "string" } },

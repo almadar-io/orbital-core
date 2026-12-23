@@ -9,6 +9,7 @@
     "orbitals": [
       {
         "name": "Desk",
+        "osGrants": { "proc": [{ "target": "introspect", "kinds": ["read"] }] },
         "entity": {
           "name": "Note",
           "persistence": "persistent",

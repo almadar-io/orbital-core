@@ -703,7 +703,19 @@ pub fn replay_dispatch(
         None => kernel.program_turn(),
     };
     let turn = if cost { turn.measured() } else { turn };
-    let answer = |request: &IoRequest| step_answer(kernel, credentials, answers, request);
+    // The context each deferred ask was made in, read while its dispatch still holds it: its completion steps in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let asked = std::cell::RefCell::new(BTreeMap::new());
+    let answer = |request: &IoRequest| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let held = answers.deferred.lock().len();
+        let reply = step_answer(kernel, credentials, answers, request);
+        #[cfg(not(target_arch = "wasm32"))]
+        for (_, key, _) in answers.deferred.lock().iter().skip(held) {
+            asked.borrow_mut().insert(key.clone(), turn.ask_context(key));
+        }
+        reply
+    };
     let dispatched = post_fire(&turn, session, trait_name, None, fire, payload, &answer).map_err(|e| e.to_string())?;
     let mut completions = Vec::new();
     let mut asks = host_asks(&dispatched);
@@ -744,6 +756,10 @@ pub fn replay_dispatch(
                 }
             };
             let Some((event, payload, failed)) = routed else { continue };
+            #[cfg(not(target_arch = "wasm32"))]
+            let context = asked.borrow().get(&key).cloned();
+            #[cfg(not(target_arch = "wasm32"))]
+            let _asking = context.as_deref().map(|context| turn.enter_context(context));
             let delivered = turn.dispatch_route(&site, &key, event, payload, failed, &answer);
             if let Ok(hops) = &delivered.result {
                 asks.extend(host_asks(hops));
@@ -1440,13 +1456,26 @@ mod tests {
     }
 
     #[test]
-    fn a_step_naming_a_session_runs_as_a_served_request_and_its_boot_delivery_is_a_program_session_step() {
+    fn a_step_naming_a_session_runs_as_a_served_request_and_its_boot_delivery_is_not_a_program_step() {
         let report = play_refusable(SERVED, serde_json::json!([
             { "trait": "Viewer", "event": "ASK", "session": "s1", "identity": { "id": "u1", "role": "member" } }
         ]))
         .unwrap();
         let persist = claimer_persist(&report);
-        assert_eq!(persist["status"], "executed", "{report}");
+        assert_eq!(persist["status"], "failed", "{report}");
+        assert_eq!(persist["code"], "denied", "{report}");
+    }
+
+    #[test]
+    fn control_a_boot_delivery_into_a_step_owner_program_trait_writes() {
+        let stated = SERVED
+            .replace(r#"{"name":"Claimer","linkedEntity":"Invite","#, r#"{"name":"Claimer","linkedEntity":"Invite","config":{"stepOwner":{"type":"string","default":"program"}},"#)
+            .replace(r#"["str/concat","by-","@user.id"]"#, r#""by-program""#);
+        let report = play_refusable(&stated, serde_json::json!([
+            { "trait": "Viewer", "event": "ASK", "session": "s1", "identity": { "id": "u1", "role": "member" } }
+        ]))
+        .unwrap();
+        assert_eq!(claimer_persist(&report)["status"], "executed", "{report}");
     }
 
     #[test]

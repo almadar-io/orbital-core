@@ -10,7 +10,7 @@ use orbital_core_base::os::{split_envelope, OsOp};
 use orbital_core_base::os_grants::{
     anchored_sexpr, concat_static_prefix, config_env_findings, config_values, is_env_value, need_of, os_possible_uses,
     os_requirements_deferring, try_os_grant_needs, ConfigGatedUse, DevResource, KernelKind, MemKind, OsGrantFinding,
-    OsGrantFindingCode, OsGrantNeed, OsGrantPass, OsGrantVia, OsGrants, OsRequirement,
+    OsGrantFindingCode, OsGrantNeed, OsGrantPass, OsGrantVia, OsGrants, OsRequirement, ProcKind,
 };
 use orbital_core_base::schema::types::{ListenDefinition, ListenSource, TickDefinition, TransitionDefinition};
 use orbital_core_base::schema::{ConfigField, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
@@ -597,8 +597,8 @@ fn dev_grant_target(resource: &DevResource) -> String {
     }
 }
 
-/// The guest grants a `program/open` or `program/dispatch` whose options are written literally needs, each with the call
-/// that needs it. A call whose options are computed is left out: what it needs is not decidable here.
+/// The grants a `program/open`, `program/dispatch` or trace read whose options are written literally needs, each with the
+/// call that needs it. A call whose options are computed is left out: what it needs is not decidable here.
 fn guest_needs(expr: &SExpression, out: &mut Vec<(&'static str, OsRequirement)>) {
     let SExpression::Array(items) = expr else {
         if let SExpression::Object(fields) = expr {
@@ -629,6 +629,16 @@ fn guest_needs(expr: &SExpression, out: &mut Vec<(&'static str, OsRequirement)>)
         Some(SExpression::String(head)) if matches!(grant_head(head), GrantHead::ProgramDispatch) => {
             if literal(3).is_some_and(|options| options.get("guest").is_some()) {
                 out.push(("program/dispatch", kernel(KernelKind::Spawn)));
+            }
+        }
+        Some(SExpression::String(head)) if head.as_str() == "program/live" => {
+            if literal(1).and_then(|options| options.get("kind")).and_then(SExpression::as_str) == Some("trace") {
+                out.push(("program/live", OsRequirement::Proc { kind: ProcKind::Read }));
+            }
+        }
+        Some(SExpression::String(head)) if matches!(grant_head(head), GrantHead::ProgramInputs) => {
+            if literal(1).is_some_and(|options| !matches!(options.get("trace"), None | Some(SExpression::Null))) {
+                out.push(("program/inputs", OsRequirement::Proc { kind: ProcKind::Read }));
             }
         }
         _ => {}

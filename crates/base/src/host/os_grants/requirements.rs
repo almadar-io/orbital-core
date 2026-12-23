@@ -112,10 +112,14 @@ impl OsRequirement {
             "clock/submit" => (commands_name(0, &["take"]), false),
             "identity/sign-in" => (given(1), false),
             "identity/sign-out" => (given(0), false),
-            "program/inputs" => (false, names(0, "session")),
+            "program/inputs" => (false, names(0, "session") || names(0, "trace")),
             "persist/read-named" => (false, names(1, "session")),
             "program/resolve-rows" => (false, names(1, "clientId")),
-            "program/live" => (false, names(0, "clientId")),
+            "program/live" => (
+                false,
+                names(0, "clientId")
+                    || matches!(args.first(), Some(SExpression::Object(options)) if options.get("kind").and_then(SExpression::as_str) == Some("trace")),
+            ),
             _ => (false, false),
         };
         acts.then_some(OsRequirement::Proc { kind: ProcKind::Post })

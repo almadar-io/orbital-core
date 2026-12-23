@@ -158,6 +158,9 @@ struct SeedRun {
     tick: Option<TickSeed>,
     /// Whether this seed steps in the program session: the deliveries a viewer's dispatch made to the server's traits.
     program: bool,
+    /// Whether this seed's steps hold the program's authority (EXEC-FIELD-3): the kernel's own boot mount, or carried
+    /// from a program step. Stepping in the program session grants none.
+    authority: bool,
     /// The viewer whose session this seed steps in: the deliveries program-session steps made for that viewer to its
     /// per-session traits ([`AskerDeliveries`]).
     for_asker: Option<Arc<str>>,
@@ -249,9 +252,12 @@ pub(crate) struct DispatchRun {
     /// session asked. The driver is the store seam, with no viewer of its own: in the asking session its steps would read
     /// that session's `@user`, a store ask of its own when the identity is store-bound.
     program: bool,
-    /// The run's first seed continues a program-session step a viewer asked for (the completion of a keyed ask that
-    /// step made): it steps as that step did, for the same asker (EXEC-FIELD-3).
+    /// The run's first seed is the completion of an ask a program step made: it holds that step's authority
+    /// (EXEC-FIELD-3).
     continues_program_step: bool,
+    /// The run's first seed is another trait's delivery into a program-wide trait: it steps in the program session,
+    /// with no authority of its own (EXEC-DIST-9).
+    delivered_in: bool,
     /// One step and no cascade (`kernel/step` on a hosted guest, EXEC-METAL-7): the seed steps on its trait alone, its asks
     /// parking and resuming as any run's, and nothing it emits, releases or drops is queued.
     isolated: bool,

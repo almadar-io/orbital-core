@@ -234,18 +234,116 @@ fn renders<'e>(expr: &'e SExpression, out: &mut Vec<&'e SExpression>) {
     }
 }
 
-/// A `render-ui` whose tree is a binding (`@config.bodyContent`), directly or as an operand of an expression: its
-/// controls are not literal in the IR, so every event of its trait is reachable (EXEC-DIST-8).
-fn render_tree_is_bound(render: &SExpression) -> bool {
-    fn bound(tree: &SExpression) -> bool {
+/// A `render-ui` whose tree, config resolved, is still a binding, directly or as an operand of an expression.
+fn render_tree_is_bound(render: &serde_json::Value) -> bool {
+    fn bound(tree: &serde_json::Value) -> bool {
         match tree {
-            SExpression::Array(items) => items.iter().skip(1).any(bound),
+            serde_json::Value::Array(items) => items.iter().skip(1).any(bound),
             other => other.as_str().is_some_and(|text| text.starts_with('@')),
         }
     }
-    match render {
-        SExpression::Array(items) => items.get(2).is_some_and(bound),
-        _ => false,
+    render.get(2).is_some_and(bound)
+}
+
+/// The open default: a screen built at run time makes every event of its trait reachable (EXEC-DIST-8).
+fn screen_built_at_run_time(screen: &serde_json::Value, unnamed_event: bool) -> bool {
+    unnamed_event || render_tree_is_bound(screen)
+}
+
+/// The key of a `@config.<key>` forward to another knob.
+fn config_forward(value: &SExpression) -> Option<&str> {
+    crate::secrets::config_knob(value.as_str()?)
+}
+
+/// The program's config values: what `@config.<knob>` is in a trait's screen (EXEC-DIST-8).
+struct ConfigScope<'a> {
+    /// Sorted by name, the order a forward is resolved in.
+    traits: Vec<&'a TraitDefinition>,
+    /// The trait whose screen embeds each `@trait.<Name>` child.
+    composers: HashMap<String, &'a TraitDefinition>,
+}
+
+impl<'a> ConfigScope<'a> {
+    fn new(traits: &[&'a TraitDefinition]) -> Self {
+        let mut sorted = traits.to_vec();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut composers: HashMap<String, &'a TraitDefinition> = HashMap::new();
+        for &def in &sorted {
+            let mut found = Vec::new();
+            def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten()).for_each(|e| renders(e, &mut found));
+            def.ticks.iter().flatten().flat_map(|t| t.effects.iter()).for_each(|e| renders(e, &mut found));
+            let mut embedded = HashSet::new();
+            found.into_iter().for_each(|render| embedded_traits(render, &mut embedded));
+            for child in embedded {
+                composers.entry(child).or_insert(def);
+            }
+        }
+        Self { traits: sorted, composers }
+    }
+
+    fn substitute(&self, value: &SExpression, owner: &TraitDefinition, seen: &mut Vec<(String, String)>) -> SExpression {
+        match value {
+            SExpression::String(_) => value
+                .binding_path()
+                .and_then(|binding| {
+                    let mut path = binding.split('.');
+                    if path.next() != Some("config") {
+                        return None;
+                    }
+                    let mut held = self.knob(path.next()?, owner, seen)?;
+                    for segment in path {
+                        let SExpression::Object(fields) = &held else { return None };
+                        held = fields.get(segment)?.clone();
+                    }
+                    Some(held)
+                })
+                .unwrap_or_else(|| value.clone()),
+            SExpression::Array(items) => {
+                SExpression::Array(crate::value::Shared::new(items.iter().map(|item| self.substitute(item, owner, seen)).collect()))
+            }
+            SExpression::Object(fields) => SExpression::Object(crate::value::Shared::new(
+                fields.iter().map(|(key, item)| (key.clone(), self.substitute(item, owner, seen))).collect(),
+            )),
+            other => other.clone(),
+        }
+    }
+
+    /// `owner`'s value of `key`; a wired default reads its composer's knobs. `None` when no value is declared.
+    fn knob(&self, key: &str, owner: &TraitDefinition, seen: &mut Vec<(String, String)>) -> Option<SExpression> {
+        let held = (owner.name.clone(), key.to_string());
+        if seen.contains(&held) {
+            return None;
+        }
+        let field = owner.config.as_ref()?.get(key)?;
+        let default = field.default.as_ref()?;
+        let composer = self.composers.get(&owner.name).copied().filter(|_| field.wired);
+        seen.push(held);
+        let value = match (config_forward(default), composer) {
+            (Some(next), Some(composer)) => self.knob(next, composer, seen),
+            (Some(next), None) => self.declared(next, seen, &mut HashSet::new()),
+            (None, composer) => Some(self.substitute(default, composer.unwrap_or(owner), seen)),
+        };
+        seen.pop();
+        value
+    }
+
+    /// The first concrete default any trait declares for `key`, following forwards.
+    fn declared(&self, key: &str, seen: &mut Vec<(String, String)>, visited: &mut HashSet<String>) -> Option<SExpression> {
+        if !visited.insert(key.to_string()) {
+            return None;
+        }
+        let mut next: Option<String> = None;
+        for def in &self.traits {
+            let Some(default) = def.config.as_ref().and_then(|c| c.get(key)).and_then(|f| f.default.as_ref()) else { continue };
+            match config_forward(default) {
+                Some(forward) if forward != key => {
+                    next.get_or_insert_with(|| forward.to_string());
+                }
+                Some(_) => {}
+                None => return Some(self.substitute(default, def, seen)),
+            }
+        }
+        self.declared(&next?, seen, visited)
     }
 }
 
@@ -264,52 +362,161 @@ fn embedded_traits(expr: &SExpression, out: &mut HashSet<String>) {
 
 fn listen_source_matches(source: Option<&ListenSource>, emitter: &str) -> bool {
     match source {
-        None | Some(ListenSource::Any) => true,
+        None => false,
+        Some(ListenSource::Any) => true,
         Some(ListenSource::Trait { trait_name, .. }) | Some(ListenSource::Orbital { trait_name, .. }) => trait_name == emitter,
     }
 }
 
-/// The event names `value`'s pattern props name (registry kind `event`, `event-ref`, `event-listen`, `event-list`,
-/// `event-map`); `dynamic` is set when one names its event by an expression or a binding.
-pub fn pattern_event_props(value: &serde_json::Value, out: &mut HashSet<String>, dynamic: &mut bool) {
+/// Every event-naming pattern prop in `value` (registry kind `event`, `event-ref`, `event-listen`, `event-list`,
+/// `event-map`), as `(kind, event field, value)`.
+fn event_props(value: &serde_json::Value, each: &mut dyn FnMut(&str, &str, &serde_json::Value)) {
     use crate::language::pattern_props::PATTERN_EVENT_NAME_PROPS;
-    let mut name = |named: Option<&serde_json::Value>, out: &mut HashSet<String>| match named {
-        Some(serde_json::Value::String(event)) if !event.starts_with('@') => {
-            out.insert(event.clone());
-        }
-        None | Some(serde_json::Value::Null) => {}
-        Some(_) => *dynamic = true,
-    };
     match value {
         serde_json::Value::Object(map) => {
             let props = map.get("type").and_then(serde_json::Value::as_str).and_then(|pattern| PATTERN_EVENT_NAME_PROPS.get(pattern));
             for (prop, (kind, field)) in props.into_iter().flatten() {
-                let Some(named) = map.get(*prop) else { continue };
-                match (*kind, named) {
-                    ("event" | "event-ref" | "event-listen", named) => name(Some(named), out),
-                    ("event-list", serde_json::Value::Array(items)) if items.first().is_some_and(serde_json::Value::is_string) => name(Some(named), out),
-                    ("event-list", serde_json::Value::Array(items)) => items.iter().for_each(|item| name(item.get(*field), out)),
-                    ("event-map", serde_json::Value::Object(entries)) => entries.values().for_each(|entry| name(Some(entry), out)),
-                    _ => name(Some(named), out),
+                if let Some(named) = map.get(*prop) {
+                    each(kind, field, named);
                 }
             }
-            map.values().for_each(|v| pattern_event_props(v, out, dynamic));
+            map.values().for_each(|v| event_props(v, each));
         }
-        serde_json::Value::Array(items) => items.iter().for_each(|v| pattern_event_props(v, out, dynamic)),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| event_props(v, each)),
         _ => {}
+    }
+}
+
+/// The names written bare in a pattern prop.
+fn written_event_names(value: &serde_json::Value, out: &mut HashSet<String>) {
+    let mut name = |named: Option<&serde_json::Value>| {
+        if let Some(event) = named.and_then(serde_json::Value::as_str).filter(|event| !event.starts_with('@')) {
+            out.insert(event.to_string());
+        }
+    };
+    event_props(value, &mut |kind, field, named| match (kind, named) {
+        ("event-list", serde_json::Value::Array(items)) if !items.first().is_some_and(serde_json::Value::is_string) => {
+            items.iter().for_each(|item| name(item.get(field)));
+        }
+        ("event-map", serde_json::Value::Object(entries)) => entries.values().for_each(|entry| name(Some(entry))),
+        _ => name(Some(named)),
+    });
+}
+
+/// What an event prop's value stands for.
+#[derive(Clone, Copy)]
+enum Shape<'f> {
+    Name,
+    List(&'f str),
+    Item(&'f str),
+    Map,
+}
+
+/// The events a screen declares: a name is declared when every value the expression can yield names its event
+/// with a literal (EXEC-DIST-8). `unnamed` is set by a value computed at run time.
+struct Declared<'o> {
+    out: &'o mut HashSet<String>,
+    unnamed: bool,
+}
+
+impl Declared<'_> {
+    fn screen(&mut self, screen: &serde_json::Value) {
+        event_props(screen, &mut |kind, field, named| {
+            let shape = match kind {
+                "event-list" => Shape::List(field),
+                "event-map" => Shape::Map,
+                _ => Shape::Name,
+            };
+            self.read(shape, named, &[]);
+        });
+    }
+
+    fn read<'v>(&mut self, shape: Shape<'_>, value: &'v serde_json::Value, lets: &[(&'v str, &'v serde_json::Value)]) {
+        use serde_json::Value as Json;
+        match value {
+            Json::Null => {}
+            Json::String(text) => match text.strip_prefix('@') {
+                // A knob still unsubstituted here has no declared value, so it names nothing.
+                Some(binding) if binding.starts_with("config.") => {}
+                Some(binding) => match lets.iter().rposition(|(name, _)| *name == binding) {
+                    Some(at) => self.read(shape, lets[at].1, &lets[..at]),
+                    None => self.unnamed = true,
+                },
+                None if matches!(shape, Shape::Map) => self.unnamed = true,
+                None => {
+                    self.out.insert(text.clone());
+                }
+            },
+            Json::Object(fields) => match shape {
+                Shape::Item(field) => {
+                    if let Some(named) = fields.get(field) {
+                        self.read(Shape::Name, named, lets);
+                    }
+                }
+                Shape::Map => fields.values().for_each(|named| self.read(Shape::Name, named, lets)),
+                Shape::Name | Shape::List(_) => self.unnamed = true,
+            },
+            Json::Array(items) => self.expression(shape, items, lets),
+            Json::Bool(_) | Json::Number(_) => self.unnamed = true,
+        }
+    }
+
+    fn expression<'v>(&mut self, shape: Shape<'_>, items: &'v [serde_json::Value], lets: &[(&'v str, &'v serde_json::Value)]) {
+        let head = items.first().and_then(serde_json::Value::as_str);
+        let args = items.get(1..).unwrap_or(&[]);
+        match (head, shape) {
+            (Some("if"), _) => args.iter().skip(1).for_each(|arm| self.read(shape, arm, lets)),
+            (Some("default"), _) => args.iter().for_each(|arm| self.read(shape, arm, lets)),
+            (Some("let"), _) => {
+                let mut bound = lets.to_vec();
+                for pair in args.first().and_then(serde_json::Value::as_array).into_iter().flatten() {
+                    if let (Some(name), Some(held)) = (pair.get(0).and_then(serde_json::Value::as_str), pair.get(1)) {
+                        bound.push((name, held));
+                    }
+                }
+                match args.last() {
+                    Some(body) if args.len() > 1 => self.read(shape, body, &bound),
+                    _ => self.unnamed = true,
+                }
+            }
+            (Some("list"), Shape::List(field)) => args.iter().for_each(|item| self.read(Shape::Item(field), item, lets)),
+            (Some("array/filter" | "array/sort" | "array/reverse" | "array/take" | "array/drop" | "array/slice"), Shape::List(_)) => {
+                match args.first() {
+                    Some(source) => self.read(shape, source, lets),
+                    None => self.unnamed = true,
+                }
+            }
+            (Some("array/concat"), Shape::List(_)) => args.iter().for_each(|list| self.read(shape, list, lets)),
+            (Some("array/map"), Shape::List(field)) => match args.get(1).and_then(|lambda| lambda.get(2)) {
+                Some(body) => self.read(Shape::Item(field), body, lets),
+                None => self.unnamed = true,
+            },
+            (Some("object/merge"), Shape::Item(field)) => {
+                for operand in args.iter().rev() {
+                    if let Some(named) = operand.get(field) {
+                        self.read(Shape::Name, named, lets);
+                        return;
+                    }
+                    self.read(shape, operand, lets);
+                }
+            }
+            (head, Shape::List(field)) if head.and_then(crate::language::registry::try_get_operator).is_none() => {
+                items.iter().for_each(|item| self.read(Shape::Item(field), item, lets));
+            }
+            _ => self.unnamed = true,
+        }
     }
 }
 
 /// The events named by a pattern prop anywhere in a transition's or tick's effects.
 fn pattern_events_of(traits: &[&TraitDefinition]) -> HashSet<String> {
     let mut out = HashSet::new();
-    let mut dynamic = false;
     for def in traits {
         let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
         let ticks = def.ticks.iter().flatten().flat_map(|t| t.effects.iter());
         for effect in transitions.chain(ticks) {
             if let Ok(json) = serde_json::to_value(effect) {
-                pattern_event_props(&json, &mut out, &mut dynamic);
+                written_event_names(&json, &mut out);
             }
         }
     }
@@ -354,7 +561,7 @@ fn client_run(def: &TraitDefinition) -> bool {
     def.dispatch_mode(None, &Residence::none()) != DispatchMode::PersistedAwaited
 }
 
-/// A listen: `listener` hears `event` from `source` (`None` or any emitter) and runs `triggers`.
+/// A listen: `listener` hears `event` from `source` (`None` hears no trait) and runs `triggers`.
 struct Heard {
     source: Option<ListenSource>,
     event: String,
@@ -381,6 +588,7 @@ fn collect(traits: &[&TraitDefinition], residence: &Residence) -> Collected {
     let mut render_reads: HashMap<String, Part> = HashMap::new();
     let mut steps: HashMap<String, Vec<(String, Part)>> = HashMap::new();
     let mut listens: Vec<Heard> = Vec::new();
+    let config = ConfigScope::new(traits);
     for def in traits {
         let mut painted = Part::default();
         let mut dynamic_ui = false;
@@ -391,12 +599,11 @@ fn collect(traits: &[&TraitDefinition], residence: &Residence) -> Collected {
         def.ticks.iter().flatten().flat_map(|t| t.effects.iter()).for_each(|e| renders(e, &mut found));
         for render in found {
             painted.walk(render, residence);
-            if render_tree_is_bound(render) {
-                dynamic_ui = true;
-            }
             embedded_traits(render, embeds_of.entry(def.name.clone()).or_default());
-            if let Ok(json) = serde_json::to_value(render) {
-                pattern_event_props(&json, ui_of.entry(def.name.clone()).or_default(), &mut dynamic_ui);
+            if let Ok(screen) = serde_json::to_value(config.substitute(render, def, &mut Vec::new())) {
+                let mut declared = Declared { out: ui_of.entry(def.name.clone()).or_default(), unnamed: false };
+                declared.screen(&screen);
+                dynamic_ui |= screen_built_at_run_time(&screen, declared.unnamed);
             }
         }
         ui_events.extend(ui_of.get(&def.name).into_iter().flatten().cloned());
@@ -758,6 +965,42 @@ mod tests {
         assert_eq!(origin_of("Uploader", "REFRESH"), Some(Origin::Control));
     }
 
+    /// Whether a client may send SAVE and PURGE to a server trait with one `knob` rendering `tree`.
+    fn screen_origins(knob: serde_json::Value, tree: serde_json::Value) -> [Option<Origin>; 2] {
+        let traits = [def(serde_json::json!({ "name": "Menu", "config": { "menu": { "type": "[object]", "default": knob } },
+            "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", tree]] },
+                { "from": "idle", "to": "idle", "event": "SAVE", "effects": [] },
+                { "from": "idle", "to": "idle", "event": "PURGE", "effects": [] }])) }))];
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let table = client_origin(&refs, &Residence::none(), &HashSet::from(["Menu".to_string()]), []);
+        [table.origin("Menu", "SAVE"), table.origin("Menu", "PURGE")]
+    }
+
+    #[test]
+    fn q7_a_filtered_menu_admits_only_the_events_it_names() {
+        let tree = serde_json::json!({ "type": "dashboard-layout", "topBarActions": ["array/filter", "@config.menu", ["fn", "a", true]] });
+        assert_eq!(screen_origins(serde_json::json!([{ "label": "Save", "event": "SAVE" }]), tree), [Some(Origin::Control), None]);
+    }
+
+    #[test]
+    fn q7_a_config_resolved_button_is_sendable() {
+        let tree = serde_json::json!({ "type": "button", "label": "Save", "action": "@config.menu" });
+        assert_eq!(screen_origins(serde_json::json!("SAVE"), tree), [Some(Origin::Control), None]);
+    }
+
+    #[test]
+    fn q7_a_config_bound_screen_declares_what_the_config_value_names() {
+        let button = serde_json::json!({ "type": "button", "label": "Save", "action": "SAVE" });
+        assert_eq!(screen_origins(button, serde_json::json!("@config.menu")), [Some(Origin::Control), None]);
+    }
+
+    #[test]
+    fn control_q7_a_screen_built_at_run_time_is_still_open() {
+        let open = [Some(Origin::Control), Some(Origin::Control)];
+        assert_eq!(screen_origins(serde_json::json!([]), serde_json::json!("@entity.screen")), open);
+    }
+
     #[test]
     fn each_origin_names_why_a_client_may_send_it() {
         assert_eq!(origin_of("Uploader", "INIT"), Some(Origin::Lifecycle));
@@ -783,6 +1026,29 @@ mod tests {
         let table = client_origin(&refs, &Residence::none(), &HashSet::new(), []);
         assert_eq!(table.origin("Form", "SUBMIT"), None, "on a boot page the host runs it (EXEC-ENDPOINT-3a)");
         assert_eq!(table.origin("Uploader", "UPLOAD"), None, "so its emit is no leg either");
+    }
+
+    fn heard_upload(listen: serde_json::Value) -> Option<Origin> {
+        let traits = [
+            def(serde_json::json!({ "name": "Form", "dispatch": "client", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["emit", "PICKED", {}]] }])) })),
+            def(serde_json::json!({ "name": "Uploader", "listens": [listen], "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "UPLOAD", "effects": [] }])) })),
+        ];
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let routed: HashSet<String> = ["Form", "Uploader"].into_iter().map(str::to_string).collect();
+        client_origin(&refs, &Residence::none(), &routed, []).origin("Uploader", "UPLOAD")
+    }
+
+    #[test]
+    fn c72_a_listen_naming_no_source_is_no_leg() {
+        assert_eq!(heard_upload(serde_json::json!({ "event": "PICKED", "triggers": "UPLOAD" })), None);
+    }
+
+    #[test]
+    fn control_c72_a_wildcard_listen_is_a_leg() {
+        let listen = serde_json::json!({ "event": "PICKED", "triggers": "UPLOAD", "source": { "kind": "any" } });
+        assert_eq!(heard_upload(listen), Some(Origin::Leg));
     }
 
     fn signing_origin(upload: serde_json::Value, refresh: serde_json::Value, ping: serde_json::Value) -> [Option<Origin>; 3] {

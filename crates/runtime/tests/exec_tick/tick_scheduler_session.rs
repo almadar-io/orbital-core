@@ -1,11 +1,8 @@
 // G-CROSS-1142 (owner 2026-12-11): a tick no client asked for carries the sessions that mounted its trait, so what it emits
 // reaches the listeners those sessions hold, as any step's emit does.
 
-use orbital_core_base::bus_event::tick_event_key;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
-use orbital_core_runtime::effects::response::EventRequest;
-use orbital_core_runtime::effects::RunTick;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use serde_json::json;
 
@@ -47,12 +44,8 @@ fn schema() -> OrbitalSchema {
 }
 
 fn fire(server: &EmbeddedServer) {
-    let request = EventRequest {
-        event: tick_event_key("beat"),
-        run_tick: Some(RunTick { trait_name: "Ticker".to_string(), tick: "beat".to_string() }),
-        target_trait: Some("Ticker".to_string()),
-        ..Default::default()
-    };
+    server.drive_due(0);
+    let request = server.drive_due(10).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("the kernel mints the due beat");
     match server.start("Source", request).unwrap() {
         ServerProgress::Done(_) => {}
         _ => panic!("the fixture asks the host for nothing"),

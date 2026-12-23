@@ -433,22 +433,32 @@ fn next_other() -> EventRequest {
     EventRequest { event: "NEXT".to_string(), target_trait: Some("Other".to_string()), ..Default::default() }
 }
 
+/// `server` with the session `tab` set up: a named session holds its state from one request to the next.
+fn with_tab(server: EmbeddedServer, orbital: &str) -> EmbeddedServer {
+    crate::support::mount_session(&server, orbital, "tab");
+    server
+}
+
+fn in_tab(request: EventRequest) -> EventRequest {
+    EventRequest { client_id: Some("tab".to_string()), ..request }
+}
+
 #[test]
 fn a_fork_starts_every_trait_at_its_initial_state_whatever_its_template_ran() {
-    let template = EmbeddedServer::new(schema()).unwrap();
-    let (first, _) = drive(&template, next_other());
+    let template = with_tab(EmbeddedServer::new(schema()).unwrap(), "ChatOrbital");
+    let (first, _) = drive(&template, in_tab(next_other()));
     assert_eq!(first.states.get("Other").map(String::as_str), Some("done"));
-    let (forked, _) = drive(&template.fork_session().unwrap(), next_other());
+    let (forked, _) = drive(&with_tab(template.fork_session().unwrap(), "ChatOrbital"), in_tab(next_other()));
     assert!(forked.transitioned, "{forked:?}");
     assert_eq!(forked.states.get("Other").map(String::as_str), Some("done"));
 }
 
 #[test]
 fn control_a_fork_running_leaves_its_template_where_it_was() {
-    let template = EmbeddedServer::new(schema()).unwrap();
-    drive(&template, next_other());
-    drive(&template.fork_session().unwrap(), next_other());
-    let (again, _) = drive(&template, next_other());
+    let template = with_tab(EmbeddedServer::new(schema()).unwrap(), "ChatOrbital");
+    drive(&template, in_tab(next_other()));
+    drive(&with_tab(template.fork_session().unwrap(), "ChatOrbital"), in_tab(next_other()));
+    let (again, _) = drive(&template, in_tab(next_other()));
     assert!(!again.transitioned, "{again:?}");
 }
 
@@ -462,11 +472,12 @@ fn a_fork_delivers_the_programs_listens() {
 #[test]
 fn edge_two_forks_of_one_template_hold_separate_sessions() {
     let template = EmbeddedServer::new(schema()).unwrap();
-    let (a, b) = (template.fork_session().unwrap(), template.fork_session().unwrap());
-    drive(&a, next_other());
-    let (on_b, _) = drive(&b, next_other());
+    let fork = || with_tab(template.fork_session().unwrap(), "ChatOrbital");
+    let (a, b) = (fork(), fork());
+    drive(&a, in_tab(next_other()));
+    let (on_b, _) = drive(&b, in_tab(next_other()));
     assert!(on_b.transitioned, "{on_b:?}");
-    let (on_a_again, _) = drive(&a, next_other());
+    let (on_a_again, _) = drive(&a, in_tab(next_other()));
     assert!(!on_a_again.transitioned, "{on_a_again:?}");
 }
 
@@ -585,19 +596,20 @@ fn seen_after(server: &EmbeddedServer, request: EventRequest) -> Json {
 #[test]
 fn a_viewers_server_frame_is_not_overwritten_by_another_viewers_session() {
     let template = EmbeddedServer::new(topic_schema()).unwrap();
-    let (a, b) = (template.fork_session().unwrap(), template.fork_session().unwrap());
-    drive_rows(&a, "TopicOrbital", topic_request("SET_TOPIC", Some("app"), None));
-    drive_rows(&b, "TopicOrbital", topic_request("SET_TOPIC", Some("cli"), None));
-    assert_eq!(seen_after(&a, topic_request("READ_BACK", None, None)), json!("app"));
-    assert_eq!(seen_after(&b, topic_request("READ_BACK", None, None)), json!("cli"));
+    let fork = || with_tab(template.fork_session().unwrap(), "TopicOrbital");
+    let (a, b) = (fork(), fork());
+    drive_rows(&a, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("app"), None)));
+    drive_rows(&b, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("cli"), None)));
+    assert_eq!(seen_after(&a, in_tab(topic_request("READ_BACK", None, None))), json!("app"));
+    assert_eq!(seen_after(&b, in_tab(topic_request("READ_BACK", None, None))), json!("cli"));
 }
 
 #[test]
 fn control_one_viewer_reads_back_its_own_last_write() {
-    let server = EmbeddedServer::new(topic_schema()).unwrap().fork_session().unwrap();
-    drive_rows(&server, "TopicOrbital", topic_request("SET_TOPIC", Some("app"), None));
-    drive_rows(&server, "TopicOrbital", topic_request("SET_TOPIC", Some("cli"), None));
-    assert_eq!(seen_after(&server, topic_request("READ_BACK", None, None)), json!("cli"));
+    let server = with_tab(EmbeddedServer::new(topic_schema()).unwrap().fork_session().unwrap(), "TopicOrbital");
+    drive_rows(&server, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("app"), None)));
+    drive_rows(&server, "TopicOrbital", in_tab(topic_request("SET_TOPIC", Some("cli"), None)));
+    assert_eq!(seen_after(&server, in_tab(topic_request("READ_BACK", None, None))), json!("cli"));
 }
 
 #[test]

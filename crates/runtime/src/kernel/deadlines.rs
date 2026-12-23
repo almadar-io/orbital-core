@@ -286,7 +286,6 @@ pub(super) struct WakeWatch {
     /// Every-pass ticks that are due on the next pass: a held one names no wake.
     every_pass: usize,
     expiry_at: Option<i64>,
-    relay_unasked: bool,
     published: bool,
     reply_due: Option<f64>,
     sooner: u64,
@@ -304,7 +303,6 @@ impl WakeWatch {
         self.armed.is_some_and(|at| was.armed.is_none_or(|before| at < before))
             || self.every_pass > was.every_pass
             || self.expiry_at.is_some_and(|at| was.expiry_at.is_none_or(|before| at < before))
-            || (self.relay_unasked && !was.relay_unasked)
             || (self.published && !was.published)
             || self.reply_due.is_some_and(|at| was.reply_due.is_none_or(|before| at < before))
             || self.sooner != was.sooner
@@ -325,7 +323,6 @@ impl RuntimeKernel {
             armed: self.earliest_armed(),
             every_pass: self.every_pass_due(),
             expiry_at: self.session_lives.earliest_expiry_at_ms(),
-            relay_unasked: self.tick_relay.lock().unasked_window_ms().is_some(),
             published: self.has_published_live(),
             reply_due: self.earliest_host_reply_due_ms(),
             sooner: self.deadlines.sooner.load(std::sync::atomic::Ordering::Acquire),
@@ -374,17 +371,12 @@ impl RuntimeKernel {
         self.deadlines.wake.ring();
     }
 
-    /// The next wake may have moved earlier: the host's bell rings, a clock the kernel keeps is armed again, and a
-    /// calling-thread host is told of a relay window no ask has opened. No clock is read here: an armed row's instant is
-    /// compared where it is armed ([`Self::tell_armed_since`]).
+    /// The next wake may have moved earlier: the host's bell rings and a clock the kernel keeps is armed again. No
+    /// clock is read here: an armed row's instant is compared where it is armed ([`Self::tell_armed_since`]).
     pub(super) fn wake_moved(&self) {
         self.ring_host();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.arm_kept_clock();
-        let relay_waits = self.tick_relay.lock().unasked_window_ms().is_some();
-        if relay_waits {
-            self.tell_earlier_wake();
-        }
     }
 
     pub(super) fn tell_earlier_wake(&self) {
@@ -503,7 +495,6 @@ impl RuntimeKernel {
                         }
                     }
                 }
-                self.publish_relayed_ticks(self.monotonic_ms());
             });
             if let Err(cause) = ran {
                 tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "a pass of the kernel's clock crashed; the clock goes on");
@@ -547,7 +538,6 @@ impl RuntimeKernel {
         self.next_tick_in_ms(now_ms)
             .into_iter()
             .chain(self.session_lives.next_expiry_in_ms())
-            .chain(self.tick_relay_due_in_ms(now_ms))
             .min()
     }
 
@@ -994,24 +984,25 @@ mod clock_tests {
         crate::tick_clock::Calendar::at(43_200_000)
     }
 
-    /// Fire `beat` under `guard` and take the relay window at its opening, just before its close, at it and after.
-    fn relayed_windows(guard: bool) -> Vec<usize> {
+    /// Fire `beat` under `guard` and take what the kernel published.
+    fn published_by_a_fired_tick(guard: bool) -> usize {
         let kernel = registered(serde_json::json!([{ "name": "beat", "interval": 3600000, "runsInBackground": true, "guard": ["=", 1, if guard { 1 } else { 2 }], "effects": [["log", "tick"]] }]));
+        kernel.collect_published_live();
         let (sent, fired) = kernel.fire_due_tick("Pulse", "beat", None);
         assert_eq!(sent, crate::kernel::owners::DueTickSent::Sent);
         fired.expect("the firing answers").expect("the firing ends");
-        [0, 49, 50, 200].into_iter().map(|now| kernel.take_relayed_ticks(now).len()).collect()
+        kernel.take_published_live().len()
     }
 
-    // EXEC-TICK-7: a tick the program's mailbox fires is relayed by the kernel, with no host call.
+    // EXEC-TICK-7: a tick itself is not relayed; only what it emits is delivered.
     #[test]
-    fn a_server_tick_fired_in_process_is_relayed_once_at_the_windows_close() {
-        assert_eq!(relayed_windows(true), [0, 0, 1, 0]);
+    fn a_server_tick_fired_in_process_is_relayed_no_more() {
+        assert_eq!(published_by_a_fired_tick(true), 0);
     }
 
     #[test]
     fn a_server_tick_that_did_not_fire_relays_nothing() {
-        assert_eq!(relayed_windows(false), [0, 0, 0, 0]);
+        assert_eq!(published_by_a_fired_tick(false), 0);
     }
 
     // P-058 step 11 W7b: a registered program's declared ticks are on its kernel's one clock, which names the next wake

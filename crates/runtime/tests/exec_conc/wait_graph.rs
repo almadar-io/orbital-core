@@ -217,7 +217,7 @@ fn tells(peer: &str) -> Json {
 
 fn stored(entity: &str, store: &str) -> Json {
     json!({ "name": format!("{entity}s"),
-        "entity": { "name": entity, "persistence": "persistent", "store": store, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+        "entity": { "name": entity, "persistence": "persistent", "store": store, "read_policy": true, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
         "traits": [], "pages": [] })
 }
 

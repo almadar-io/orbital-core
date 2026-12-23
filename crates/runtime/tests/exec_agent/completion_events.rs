@@ -1036,6 +1036,15 @@ mod agent_ports {
                 json!("no substrate host configured for program/inputs")
             )
         );
+        let mut ungranted = fixture.clone();
+        ungranted["schema"]["orbitals"][0].as_object_mut().unwrap().remove("osGrants");
+        let unasked = Arc::new(Recording {
+            asked: Mutex::new(Vec::new()),
+            answer: |_, _| json!([{ "seq": 1 }]),
+        });
+        let (state, refused) = run_hosted(&ungranted, json!(["program/inputs", { "trace": 1 }, options()]), Some(unasked.clone()));
+        assert_eq!((state.as_str(), refused["kind"].clone()), ("failed", json!("denied")), "control: no introspect grant reads no trace: {refused}");
+        assert!(unasked.asked.lock().is_empty(), "a refused trace asks the host nothing");
     }
 
     /// `Desk.Chat` moves idle -> busy on `GO`, whose effect reads the running states; `STAY` fires nothing.

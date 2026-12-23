@@ -30,9 +30,23 @@ fn schema() -> OrbitalSchema {
 }
 
 fn run(server: &EmbeddedServer, event: &str, target: &str) -> EventResponse {
+    run_as(server, None, event, target)
+}
+
+/// [`run`] in the session `tab`, which the test has mounted: it holds a view record from one request to the next.
+fn run_tab(server: &EmbeddedServer, event: &str, target: &str) -> EventResponse {
+    run_as(server, Some("tab"), event, target)
+}
+
+fn in_tab(request: EventRequest) -> EventRequest {
+    EventRequest { client_id: Some("tab".to_string()), ..request }
+}
+
+fn run_as(server: &EmbeddedServer, client: Option<&str>, event: &str, target: &str) -> EventResponse {
     let request = EventRequest {
         event: event.to_string(),
         target_trait: Some(target.to_string()),
+        client_id: client.map(str::to_string),
         ..Default::default()
     };
     let mut progress = server.start("Main", request).unwrap();
@@ -155,7 +169,7 @@ fn bump_rows_bytes(server: &EmbeddedServer, requests: usize) -> (usize, Vec<Json
     let mut bytes = 0;
     let mut all = Vec::new();
     for _ in 0..requests {
-        let rows = rows(&run(server, "BUMP", "Holder"));
+        let rows = rows(&run_tab(server, "BUMP", "Holder"));
         bytes += serde_json::to_string(&rows).unwrap().len();
         all.push(rows);
     }
@@ -165,7 +179,7 @@ fn bump_rows_bytes(server: &EmbeddedServer, requests: usize) -> (usize, Vec<Json
 #[test]
 fn a_counter_only_request_carries_the_counter_and_never_the_held_list() {
     let server = EmbeddedServer::new(list_schema(false)).unwrap();
-    start(&server, mount_of("Holder"));
+    start(&server, in_tab(mount_of("Holder")));
     let (bytes, all) = bump_rows_bytes(&server, 50);
     for rows in &all {
         assert!(rows["Holder"].get("count").is_some(), "{rows}");
@@ -177,7 +191,7 @@ fn a_counter_only_request_carries_the_counter_and_never_the_held_list() {
 #[test]
 fn a_request_that_rewrites_the_list_with_the_value_it_holds_carries_no_list() {
     let server = EmbeddedServer::new(list_schema(true)).unwrap();
-    start(&server, mount_of("Holder"));
+    start(&server, in_tab(mount_of("Holder")));
     let (bytes, all) = bump_rows_bytes(&server, 50);
     assert!(all.iter().all(|rows| rows["Holder"].get("items").is_none()), "the record knows the client holds it");
     assert!(bytes < 50 * 300, "{bytes} bytes over 50 requests");
@@ -194,8 +208,8 @@ fn a_mount_request_returns_the_whole_row_with_the_list() {
 #[test]
 fn control_the_request_after_a_mount_returns_only_what_it_wrote() {
     let server = EmbeddedServer::new(list_schema(false)).unwrap();
-    start(&server, mount_of("Holder"));
-    let after = rows(&run(&server, "BUMP", "Holder"));
+    start(&server, in_tab(mount_of("Holder")));
+    let after = rows(&run_tab(&server, "BUMP", "Holder"));
     assert!(only_id_and(&after, "Holder", &["count"]), "{after}");
 }
 
@@ -301,7 +315,8 @@ fn quiet_schema() -> OrbitalSchema {
 #[test]
 fn a_step_that_wrote_nothing_still_has_its_row_with_no_fields() {
     let server = EmbeddedServer::new(quiet_schema()).unwrap();
-    let rows = rows(&run(&server, "PING", "Pinger"));
+    crate::support::mount_session(&server, "Main", "tab");
+    let rows = rows(&run_tab(&server, "PING", "Pinger"));
     assert!(rows.get("Pinger").is_some(), "the stepped trait has no row: {rows}");
     assert!(only_id_and(&rows, "Pinger", &[]), "{rows}");
 }
@@ -309,15 +324,17 @@ fn a_step_that_wrote_nothing_still_has_its_row_with_no_fields() {
 #[test]
 fn control_a_trait_that_did_not_step_and_whose_frame_was_not_written_has_no_row() {
     let server = EmbeddedServer::new(quiet_schema()).unwrap();
-    let rows = rows(&run(&server, "PING", "Pinger"));
+    crate::support::mount_session(&server, "Main", "tab");
+    let rows = rows(&run_tab(&server, "PING", "Pinger"));
     assert!(rows.get("Idle").is_none(), "{rows}");
 }
 
 #[test]
 fn a_request_that_changes_nothing_carries_no_earlier_fields() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    run(&server, "WRITE", "Writer");
-    let later = rows(&run(&server, "NOTHING_HANDLES_THIS", "Sibling"));
+    crate::support::mount_session(&server, "Main", "tab");
+    run_tab(&server, "WRITE", "Writer");
+    let later = rows(&run_tab(&server, "NOTHING_HANDLES_THIS", "Sibling"));
     assert!(later.as_object().is_some_and(|frames| frames.is_empty()), "{later}");
 }
 
@@ -404,7 +421,8 @@ fn emitted_names(response: &EventResponse) -> Vec<String> {
 }
 
 fn viewed(server: &EmbeddedServer, event: &str, target: &str) -> (EventResponse, EventResponse) {
-    let full = run(server, event, target);
+    crate::support::mount_session(server, "Main", "tab");
+    let full = run_tab(server, event, target);
     let view = server.kernel().client_view_for(full.clone(), None).unwrap();
     (full, view)
 }
@@ -847,4 +865,47 @@ fn control_a_client_listener_that_reads_the_whole_payload_gets_every_field() {
     let (_, view) = painted_payload(true);
     assert_eq!(view["reads"], json!("a-large-blob"), "{view}");
     assert_eq!(view["label"], json!("for-the-client"), "{view}");
+}
+
+fn live_candidates(emitter: &str) -> Vec<String> {
+    let trait_of = |name: &str| {
+        json!({ "name": name, "linkedEntity": "Job",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+            "emits": [{ "event": "SAID", "scope": "external" }] })
+    };
+    let mut painter = trait_of("Painter");
+    painter["dispatch"] = json!("client");
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [trait_of("Worker"), trait_of("Viewer"), painter],
+            "pages": [
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Viewer" }, { "ref": "Painter" }] },
+                { "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Worker" }] }
+            ]
+        }]
+    }))
+    .unwrap();
+    let server = EmbeddedServer::new(schema).unwrap();
+    let response: EventResponse = from_json_value(&json!({
+        "emittedEvents": [{ "event": "SAID", "source": { "orbital": "Main", "trait": emitter } }]
+    }))
+    .unwrap();
+    server.kernel().server_run_emits(&response).into_iter().map(|e| e.event).collect()
+}
+
+#[test]
+fn a_boot_traits_emit_no_browser_trait_listens_to_is_still_a_live_candidate() {
+    assert_eq!(live_candidates("Worker"), ["SAID"]);
+}
+
+#[test]
+fn a_server_route_traits_emit_is_a_live_candidate() {
+    assert_eq!(live_candidates("Viewer"), ["SAID"]);
+}
+
+#[test]
+fn control_a_browser_run_traits_emit_is_no_live_candidate() {
+    assert!(live_candidates("Painter").is_empty());
 }

@@ -292,13 +292,17 @@ impl Held {
     fn report(&self, kernel: Option<&RuntimeKernel>, reply: ReplyTo, result: Result<DispatchOutcomes, DispatchError>) {
         match reply {
             ReplyTo::Owned { site, event, waiter, due_tick, .. } => {
-                // Queued before anyone hears the firing ended.
-                if let (Some(tick), Ok(outcomes), Some(on)) = (&due_tick, &result, self.program.upgrade().as_deref().or(kernel)) {
-                    on.relay_fired_tick(&site.trait_name, tick, outcomes);
-                }
                 let due_tick = due_tick.is_some();
                 match waiter {
-                None => self.report_owned(kernel, &site, &event, due_tick, result),
+                None => {
+                    // A firing nobody asked for emits like any other step; a guest's goes to its outbox instead.
+                    if let (true, Ok(outcomes), Some(on)) = (due_tick, &result, self.program.upgrade().as_deref().or(kernel)) {
+                        if on.due_sink().is_none() {
+                            on.publish_asked_tick(&site, &event, outcomes);
+                        }
+                    }
+                    self.report_owned(kernel, &site, &event, due_tick, result)
+                }
                 Some(waiter) if !waiter.report => waiter.reply.send(result),
                 Some(waiter) => {
                     // A kernel error is not `Clone`: the waiter is the asker and keeps it, the runner hears a report of it.

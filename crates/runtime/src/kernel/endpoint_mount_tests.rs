@@ -911,7 +911,7 @@ fn control_an_unguarded_mount_listener_still_hears_every_route() {
 fn local_listen_kernel() -> Arc<RuntimeKernel> {
     let listener = |name: &str, id: &str| serde_json::json!({
         "name": name, "linkedEntity": "Note",
-        "listens": [{ "event": "PLACE", "guard": ["=", "@payload.id", id] }],
+        "listens": [{ "event": "PLACE", "guard": ["=", "@payload.id", id], "source": { "kind": "any" } }],
         "stateMachine": {
             "states": [{ "name": "idle", "isInitial": true }],
             "transitions": [{ "from": "idle", "to": "idle", "event": "PLACE" }]

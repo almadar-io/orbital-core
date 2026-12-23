@@ -233,11 +233,11 @@ impl RunContext {
     }
 
     /// This context as a host's turn for a viewer's dispatch enters it: the viewer, the sending thread's `detached` and who
-    /// it stepped as, on no seam and as no program step.
+    /// it stepped as, on no seam; what a program step posts stays a program step (EXEC-FIELD-3).
     pub(crate) fn viewer_entry(&self, detached: bool) -> Self {
         let carried = std::sync::OnceLock::new();
         let _ = carried.set(Carried { detached });
-        RunContext { carried, host: None, called: false, program_step: false, seam: false, step: None, ..self.apart() }
+        RunContext { carried, host: None, called: false, seam: false, step: None, ..self.apart() }
     }
 
     /// This context for the completion of an ask this thread's step makes, detachment included.
@@ -336,7 +336,7 @@ impl RunContext {
             asker_row,
             carried,
             host: None,
-            program_step: self.program_step || program_step,
+            program_step,
             seam: self.seam || seam,
             step: None,
             ..self.copied()
@@ -386,7 +386,7 @@ impl RunContext {
         if self.session == session && self.asker == asker && self.carried.get().is_some_and(|carried| carried.detached == detached) {
             return Arc::clone(self);
         }
-        let mut context = self.resumed_as(session, asker, false, false, detached);
+        let mut context = self.resumed_as(session, asker, self.program_step, false, detached);
         context.carried = std::sync::OnceLock::from(Carried { detached });
         Arc::new(context)
     }
@@ -463,11 +463,11 @@ impl RuntimeKernel {
         self.program().boot_traits.contains(trait_name)
     }
 
-    /// The context a completion of a program-wide row runs in when a program-session step asked for a viewer: the program
-    /// session, its asker kept (EXEC-FIELD-3); `None` when `context` stands.
+    /// The context a completion of a program-wide row runs in: the program session, its one instance's, the asker kept
+    /// (EXEC-DIST-9) and the asking step's own authority unchanged (EXEC-FIELD-3); `None` when `context` stands.
     pub(crate) fn program_wide_context(&self, site: &crate::resumable::CallSite, context: &Arc<RunContext>) -> Option<Arc<RunContext>> {
         let session = context.session_held()?;
-        if !context.program_step() || !self.program_wide(&site.trait_name) {
+        if !self.program_wide(&site.trait_name) {
             return None;
         }
         let asker = context.asker().unwrap_or(session);
@@ -750,7 +750,8 @@ impl RuntimeKernel {
     /// refused entity (and `@read server`) leaves none.
     ///
     /// Reuses `apply_read_access`, the one owner of read filtering, rather than re-deriving the predicate.
-    pub(super) fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, user: &Value) -> Result<(), crate::entity_access::ReadFault> {
+    pub(super) fn retain_readable_by(&self, entity_type: &str, rows: &mut Vec<Value>, viewer: crate::entity_access::Judge<'_>) -> Result<(), crate::entity_access::ReadFault> {
+        let user = viewer.user;
         let policy = match self.client_read_gate(entity_type) {
             crate::entity_access::ReadScope::Unscoped => return Ok(()),
             crate::entity_access::ReadScope::Scoped(policy) => policy,
@@ -766,7 +767,11 @@ impl RuntimeKernel {
         }
         let mut ctx = BindingContext::new();
         ctx.set_user(user.clone());
-        let ctx = self.held_read_ctx(&[policy.value()], &ctx)?;
+        let mut ctx = self.held_read_ctx(&[policy.value()], &ctx)?;
+        if viewer.program {
+            let role = orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() };
+            ctx.to_mut().set_step_role(role);
+        }
         apply_read_access(rows, Some(&policy), None, &ctx, entity_type)
     }
 }
@@ -902,6 +907,63 @@ mod program_step_tests {
     }
 
     #[test]
+    fn control_a_viewer_row_field_named_program_admits_nothing_on_a_read() {
+        let kernel = kernel();
+        let rule = orbital_core_base::json_value::from_json_value(&serde_json::json!(["=", "@user.program", true])).unwrap();
+        let policy = crate::entity_access::EntityAccessPolicies { read: Some(crate::entity_access::Policy::new(rule)), ..Default::default() };
+        kernel
+            .build_program(|next, _| {
+                Arc::make_mut(&mut next.entity_policies).insert("Hidden".into(), policy);
+                Ok(true)
+            })
+            .unwrap();
+        let viewer = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "id": "ana", "program": true })).unwrap();
+        let mut rows: Vec<Value> = vec![orbital_core_base::json_value::from_json_value(&serde_json::json!({ "id": "n1" })).unwrap()];
+        kernel.retain_readable_by("Hidden", &mut rows, crate::entity_access::Judge { user: &viewer, program: false }).expect("every row is judged");
+        assert!(rows.is_empty(), "a viewer's own column reads nothing: {rows:?}");
+    }
+
+    /// A viewer's completion on `trait_name` of a program with the boot trait `Boot` and the page trait `Page`.
+    fn placed_completion(trait_name: &str) -> Option<Arc<RunContext>> {
+        let kernel = kernel();
+        let trait_of = |name: &str| {
+            serde_json::json!({ "name": name, "linkedEntity": "Job",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } })
+        };
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "Placed", "typeContractVersion": 1, "orbitals": [{
+                "name": "Work",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [trait_of("Boot"), trait_of("Page")],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Boot" }] },
+                    { "name": "Home", "path": "/", "traits": [{ "ref": "Page" }] }] }]
+        }))
+        .expect("a program");
+        kernel.register_schema(schema).expect("registered");
+        let site = crate::resumable::CallSite {
+            orbital: None,
+            trait_name: trait_name.to_string(),
+            follow_on: false,
+            entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(),
+            emit: Default::default(),
+        };
+        let asked = Arc::new(RunContext::default().resumed_as(Some(Arc::from("ana")), None, false, false, false));
+        kernel.program_wide_context(&site, &asked)
+    }
+
+    #[test]
+    fn r3_a_viewers_completion_on_a_boot_trait_steps_the_one_program_wide_instance_as_the_viewer() {
+        let placed = placed_completion("Boot").expect("placed on the program-wide instance");
+        assert_eq!((placed.session(), placed.asker().map(|asker| &**asker)), (None, Some("ana")));
+        assert!(!placed.program_step(), "placement grants no authority");
+    }
+
+    #[test]
+    fn control_r3_a_viewers_completion_on_a_page_trait_stays_in_the_viewers_session() {
+        assert!(placed_completion("Page").is_none());
+    }
+
+    #[test]
     fn a_unit_nested_in_the_programs_step_inherits_no_program_step() {
         let kernel = kernel();
         let turn = kernel.program_turn();
@@ -936,6 +998,19 @@ mod program_step_tests {
         assert!(!turn.starting_context().program_step(), "a fresh nested dispatch is a viewer's step");
         let recorded = turn.ask_context("k");
         assert!(recorded.program_step(), "control: the context recorded for a completion of this step is the program's");
+    }
+
+    #[test]
+    fn r3_a_resumed_context_is_the_programs_only_when_the_asking_step_was() {
+        let source = RunContext::unit(None, None, None, true, false);
+        assert!(!source.resumed_as(Some(Arc::from("s1")), None, false, false, false).program_step());
+    }
+
+    #[test]
+    fn control_r3_a_program_steps_context_stays_the_programs_when_resumed_or_restepped() {
+        assert!(RunContext::default().resumed_as(None, None, true, false, false).program_step());
+        let source = Arc::new(RunContext::unit(None, None, None, true, false));
+        assert!(source.stepping_as(Some(Arc::from("s1")), None, true).program_step());
     }
 
     #[test]
@@ -1160,6 +1235,13 @@ impl crate::kernel::Turn<'_> {
         let scratch = self.scratch();
         *scratch.dispatch_locale.write() = locale.map(str::to_string);
         Ok(LocaleGuard { scratch })
+    }
+
+    /// A request naming no locale: the session's last request entered none (EXEC-SEED-1).
+    pub(crate) fn enter_no_locale(&self) {
+        if let Some(session) = self.thread_session() {
+            self.kernel().session_lives.forget_request_locale(&session);
+        }
     }
 
     /// The instant and locale the work this turn steps carries: the dispatch's one `now` (the kernel's clock before it

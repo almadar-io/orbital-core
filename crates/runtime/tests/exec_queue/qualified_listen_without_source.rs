@@ -56,8 +56,8 @@ fn control_a_listen_qualified_to_another_trait_hears_nothing() {
 }
 
 #[test]
-fn control_a_bare_listen_still_hears_any_source() {
-    assert!(steered("TURN"));
+fn a_bare_listen_hears_no_trait() {
+    assert!(!steered("TURN"));
 }
 
 fn guarded(sent_key: &str, guard: serde_json::Value) -> bool {

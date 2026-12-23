@@ -290,6 +290,9 @@ pub struct CallSiteWire {
     /// Names the run that made a streaming call; the host echoes it with each of the call's live messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_as_ref: Option<String>,
+    /// The kernel's reference to its own record of a keyless call; the host echoes the site back as it got it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_ref: Option<u64>,
 }
 
 /// The tab and locale a deferred ask's outcome returns to (EXEC-QUEUE-10).

@@ -97,12 +97,12 @@ pub struct RequestRun {
 }
 
 impl RequestRun {
-    /// The client's session the request runs in; `None` for the program session and a scratch one.
+    /// The client's session the request runs in; `None` for a running step's own dispatch and a scratch one.
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }
 
-    /// The session the request's run steps in: the client's, or the scratch one it was given; `None` the program session.
+    /// The session the request's run steps in: the client's, or the scratch one it was given; `None` leaves it where it was posted.
     pub fn runs_in(&self) -> Option<&str> {
         match &self._admitted {
             RequestSession::Scratch(entry) => entry.scratch_id(),
@@ -153,6 +153,22 @@ impl LegRecord {
 }
 
 impl RuntimeKernel {
+    /// Whether the keyed ask `host_key` of `trait_name` was a program step's: the deferred record, else the parked
+    /// context of an ask whose completion came before its flight resumed, read only under a key that names the trait.
+    pub(crate) fn completion_is_programs(&self, trait_name: &str, host_key: &str) -> bool {
+        self.deferred_ask_is_programs(trait_name, host_key)
+            || (crate::resumable::host_call_parts(host_key).is_some_and(|([_, asker, _], _)| asker == trait_name)
+                && self.session_lives.ask_identities.read().get(host_key).is_some_and(|asked| asked.program_step()))
+    }
+
+    /// Whether a keyless call of `trait_name` is the program's: its declared `stepOwner` decides, else whether the
+    /// dispatch that asked was admitted as the program's.
+    pub(crate) fn keyless_call_is_programs(&self, trait_name: &str, programs_dispatch: bool) -> bool {
+        use orbital_core_base::schema::types::StepOwner;
+        let declared = self.program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
+        declared.map_or(programs_dispatch, |owner| owner == StepOwner::Program)
+    }
+
     /// The browser-run seeds the browser posted with the state it stepped them from, because their step owes this host
     /// (EXEC-DIST-2).
     pub(super) fn owed_mount_seeds(&self, seeds: &[MountSeed], traits: Option<&[crate::effects::response::TraitFrom]>) -> Vec<crate::effects::response::TraitFrom> {
@@ -345,7 +361,12 @@ impl crate::kernel::Turn<'_> {
             RequestSession::Client { restored, active } => (restored.clone(), Some(active.session().to_string())),
             _ => (Default::default(), None),
         };
-        let _in_session = session.as_deref().map(|session| self.enter_session(session));
+        // Carried states and rows are seeded where the run steps.
+        let _in_session = match &admitted {
+            RequestSession::Scratch(entry) => entry.scratch_id(),
+            _ => session.as_deref(),
+        }
+        .map(|session| self.enter_session(session));
         if let Some(answer) = self.answer_frames_since(request) {
             return Ok(Opened::Answered(Box::new(answer)));
         }
@@ -436,7 +457,6 @@ impl crate::kernel::Turn<'_> {
         }
         self.kernel().stamp_hops(&mut response, outcomes);
         self.kernel().stamp_emitted_sources(&mut response);
-        self.kernel().relay_admitted(run, outcomes);
         response
     }
 

@@ -524,7 +524,7 @@ mod tests {
                 "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
                 "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD", "effects": [] }]
             },
-            "listens": [{ "event": "PING", "triggers": "HEARD" }]
+            "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }]
         });
         if ticks {
             def["ticks"] = serde_json::json!([{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [["log", "tick"]] }]);
@@ -554,7 +554,7 @@ mod tests {
     }
 
     fn late_page(ticks: bool) -> serde_json::Value {
-        let listens = serde_json::json!([{ "event": "PING", "triggers": "HEARD" }]);
+        let listens = serde_json::json!([{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }]);
         serde_json::json!([{
             "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb",
             "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": listens, "backgroundTicks": ticks }]
@@ -723,7 +723,7 @@ mod tests {
         );
         let lazy_pages = serde_json::json!([{
             "path": "/items/:id", "orbital": "Late", "orbRef": "lazy/Late.orb",
-            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD" }], "backgroundTicks": false }]
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }], "backgroundTicks": false }]
         }]);
         kernel.register_schema(program(vec![main], lazy_pages)).unwrap();
         kernel.ensure_route_loaded("/items/new").unwrap();
@@ -1148,6 +1148,99 @@ mod tests {
         assert_eq!(kernel.registered_schema("App").unwrap().orbitals.len(), 1, "the first program stays");
     }
 
+    fn main_app() -> OrbitalSchema {
+        program(vec![orbital("Main", "Note", emitter(), serde_json::json!([]))], serde_json::json!([]))
+    }
+
+    fn second_app(entity: &str, trait_name: &str) -> OrbitalSchema {
+        let mut schema = program(vec![listener_orbital("Side", trait_name)], serde_json::json!([]));
+        schema.name = "Other".into();
+        let EntityRef::Inline(def) = &mut schema.orbitals[0].entity else { panic!("inline entity") };
+        def.name = entity.into();
+        schema
+    }
+
+    fn registered_main() -> Arc<RuntimeKernel> {
+        let kernel = bare_kernel();
+        kernel.register_schema(main_app()).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn c47_a_later_program_cannot_replace_an_entitys_policies() {
+        let kernel = bare_kernel();
+        let mut first = main_app();
+        let EntityRef::Inline(def) = &mut first.orbitals[0].entity else { panic!("inline entity") };
+        def.read_policy = Some(from_json_value(&serde_json::json!(["=", "@entity.id", "@user.id"])).unwrap());
+        kernel.register_schema(first).unwrap();
+        let refused = kernel.register_schema(second_app("Note", "Pre")).unwrap_err().to_string();
+        assert!(refused.contains("Note") && refused.contains("App"), "{refused}");
+        assert!(kernel.registered_schema("Other").is_none());
+    }
+
+    #[test]
+    fn c82_two_programs_sharing_a_trait_name_refuse() {
+        let kernel = registered_main();
+        let refused = kernel.register_schema(second_app("Memo", "Emitter")).unwrap_err().to_string();
+        assert!(refused.contains("Emitter"), "{refused}");
+        assert!(kernel.registered_schema("Other").is_none());
+    }
+
+    #[test]
+    fn control_c82_two_distinct_programs_register() {
+        let kernel = registered_main();
+        kernel.register_schema(second_app("Memo", "Pre")).unwrap();
+        assert!(kernel.registered_schema("Other").is_some());
+    }
+
+    #[test]
+    fn c82_an_unresolved_trait_reference_refuses() {
+        let mut schema = main_app();
+        schema.orbitals[0].traits.push(from_json_value(&serde_json::json!({ "ref": "Ghost" })).unwrap());
+        let refused = bare_kernel().register_schema(schema).unwrap_err().to_string();
+        assert!(refused.contains("Ghost"), "{refused}");
+    }
+
+    fn egress_app() -> Arc<RuntimeKernel> {
+        let kernel = bare_kernel();
+        let mut schema = main_app();
+        schema.egress = Some(vec!["https://a.example".to_string()]);
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn c82_an_ask_with_no_orbital_reaches_no_origin() {
+        let url = Value::string("https://a.example/x");
+        assert!(egress_app().egress_refusal("browser/beacon", Some(&url), None).is_some());
+    }
+
+    #[test]
+    fn control_c82_an_orbitals_own_egress_is_allowed() {
+        let url = Value::string("https://a.example/x");
+        assert!(egress_app().egress_refusal("browser/beacon", Some(&url), Some("Main")).is_none());
+    }
+
+    fn signing_in_at(mut schema: OrbitalSchema, route: &str) -> OrbitalSchema {
+        schema.site = Some(from_json_value(&serde_json::json!({ "signIn": route })).unwrap());
+        schema
+    }
+
+    #[test]
+    fn c32_two_programs_naming_different_sign_in_routes_refuse() {
+        let kernel = bare_kernel();
+        kernel.register_schema(signing_in_at(main_app(), "/login")).unwrap();
+        let refused = kernel.register_schema(signing_in_at(second_app("Memo", "Pre"), "/enter")).unwrap_err().to_string();
+        assert!(refused.contains("/enter") && refused.contains("/login"), "{refused}");
+    }
+
+    #[test]
+    fn control_c32_two_programs_naming_one_sign_in_route_register() {
+        let kernel = bare_kernel();
+        kernel.register_schema(signing_in_at(main_app(), "/login")).unwrap();
+        kernel.register_schema(signing_in_at(second_app("Memo", "Pre"), "/login")).unwrap();
+    }
+
     /// A source or observer whose destructor records whether its slot could be read while it ran.
     struct DropProbe {
         kernel: Arc<RuntimeKernel>,
@@ -1251,7 +1344,7 @@ mod tests {
         let stub = serde_json::json!({ "name": "X", "entity": { "name": "E2", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] });
         let lazy = serde_json::json!([{
             "path": "/x", "orbital": "X", "orbRef": "lazy/X.orb",
-            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD" }] }]
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }] }]
         }]);
         kernel.register_schema(program(vec![entry, stub], lazy)).unwrap();
         kernel
@@ -1353,7 +1446,7 @@ mod tests {
             lazy.push(serde_json::json!({
                 "path": format!("/{name}"), "orbital": name, "orbRef": format!("lazy/{name}.orb"),
                 "traits": [{ "name": format!("Hear{name}"), "dispatchMode": "persistedAwaited",
-                    "listens": [{ "event": "PING", "triggers": "HEARD", "guard": g }] }]
+                    "listens": [{ "event": "PING", "triggers": "HEARD", "guard": g, "source": { "kind": "any" } }] }]
             }));
         }
         kernel.register_schema(program(orbitals, serde_json::json!(lazy))).unwrap();

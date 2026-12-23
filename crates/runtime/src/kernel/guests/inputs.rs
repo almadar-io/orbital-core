@@ -99,6 +99,9 @@ impl crate::kernel::Turn<'_> {
         // What is read of the guest's processes is read in the owning process's turn, the asking turn parked on it; the
         // program's facts, its host's and the scheduler's record are not theirs.
         let reads = orbital_core_base::agent_ports::inputs_reads(&own).map_err(AgentPortFailure::plain)?;
+        if reads.trace.is_some() {
+            self.may_read_traces_here("program/inputs")?;
+        }
         let mut answer = if reads == Default::default() {
             reflection
         } else {

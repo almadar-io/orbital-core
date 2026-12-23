@@ -144,8 +144,8 @@ pub struct HostDispatch {
 }
 
 impl LiveBroadcastItem {
-    /// The emits of program-wide traits a browser listens to ([`crate::kernel::RuntimeKernel::program_wide_emits`]): each
-    /// goes to every connection but the request's own (EXEC-DIST-9).
+    /// The emits a server step made ([`crate::kernel::RuntimeKernel::server_run_emits`]): each goes to every connection
+    /// but the request's own (EXEC-DIST-9).
     pub fn program_wide(emitted: Vec<EmittedEvent>, client_id: Option<&str>) -> Vec<Self> {
         emitted
             .into_iter()

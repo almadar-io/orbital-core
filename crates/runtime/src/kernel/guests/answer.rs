@@ -193,14 +193,13 @@ fn judge_emitted(
                 continue;
             }
             kernel
-                .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, &user)
+                .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, crate::entity_access::Judge { user: &user, program: false })
                 .map_err(|fault| failure(fault.to_string()))?;
             at += 1;
         }
         Ok(())
     };
     match ran_as {
-        RanAs::ServerJudged => Ok(()),
         RanAs::Session { entered, held, session } => strip(emitted, Receiver::Causing, entered, held, session),
         RanAs::Each(sessions) => {
             let mut rest = std::mem::take(emitted).into_iter();

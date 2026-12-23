@@ -310,14 +310,6 @@ impl RuntimeKernel {
         }
     }
 
-    /// EXEC-FIELD-2: a step of a trait only the server's own request endpoints mount is the program acting, in whatever
-    /// session it runs; a `boot` trait keeps EXEC-FIELD-3.
-    pub(in crate::kernel) fn endpoint_step(&self, trait_name: &str) -> bool {
-        !self.effect_executor.environment().is_client()
-            && !self.program_wide(trait_name)
-            && self.program().server_endpoint_traits.contains(trait_name)
-    }
-
     /// One step's firing of `tick_name` on `row` (the singleton for none): its state on the row for a keyed trait and
     /// on the singleton otherwise, as the row it covers in a tick's run (EXEC-TICK-5, [`RuntimeKernel::tick_rows`]).
     fn step_tick_plan(&self, trait_name: &str, row: Option<&str>, tick_name: &str) -> SeedPlan {
@@ -467,8 +459,7 @@ impl crate::kernel::Turn<'_> {
         self.host_entry()?.event(target, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch(&trait_name, entity_id.as_deref(), &event_name, payload, delivery.as_ref(), log.as_ref()))
     }
 
-    /// A dispatch the program answers for and no viewer asked: an inbound hook's delivery. Its steps are program-session
-    /// steps (EXEC-FIELD-3): they read the anonymous viewer, read rows unscoped and may make `server` writes.
+    #[cfg(test)]
     pub(crate) fn dispatch_program(
         &self,
         trait_name: &str,
@@ -478,6 +469,7 @@ impl crate::kernel::Turn<'_> {
         self.contain_dispatch(move || self.dispatch_program_uncontained(trait_name, event_name, payload))
     }
 
+    #[cfg(test)]
     fn dispatch_program_uncontained(
         &self,
         trait_name: &str,
@@ -488,21 +480,15 @@ impl crate::kernel::Turn<'_> {
         self.host_entry()?.event(None, trait_name, event_name, move |kernel, trait_name, event_name| kernel.start_dispatch_program(&trait_name, &event_name, payload))
     }
 
-    /// [`Self::dispatch_program`] as a resumable dispatch.
+    /// An inbound delivery's dispatch: it holds the program's authority only when this turn is a program step
+    /// (EXEC-FIELD-3).
     pub(crate) fn start_dispatch_program(
         &self,
         trait_name: &str,
         event_name: &str,
-        mut payload: Value,
+        payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.admit_entry()?;
-        let hold = self.hold_host_run(trait_name, None)?;
-        self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
-        let mut run = self.run_of_dispatch(trait_name, None, event_name, payload, None, None);
-        run.program = true;
-        let mut continuation = RuntimeKernel::continuation_of(run);
-        continuation.host_hold = hold.map(Box::new);
-        self.drive_entry(continuation)
+        self.start_dispatch(trait_name, None, event_name, payload, None, None)
     }
 
     /// The traits of `candidates` whose held state has an arm for `event`, in the order given: who a
@@ -701,7 +687,8 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::start_dispatch`] for the completion of a keyed ask: `program_step` is whether the step that made the ask
-    /// was the program's, and the completion then runs as one (EXEC-FIELD-3). A fresh dispatch never inherits it.
+    /// was the program's, and the completion then runs as one (EXEC-FIELD-3). So does a dispatch a program step makes in
+    /// the program session.
     pub(crate) fn start_dispatch_as(
         &self,
         trait_name: &str,
@@ -715,12 +702,11 @@ impl crate::kernel::Turn<'_> {
         self.admit_entry()?;
         let hold = self.hold_host_run(trait_name, entity_id)?;
         self.kernel().require_payload([(trait_name, event_name)], &mut payload)?;
-        // EXEC-DIST-9: a viewer's delivery from another trait into a program-wide trait is the program session's step;
-        // only the trait's own input dispatched by a viewer is a viewer step.
-        let delivered_in = delivery.is_some_and(|d| d.source.r#trait.as_deref().is_some_and(|from| from != trait_name))
-            && self.kernel().program().boot_traits.contains(trait_name);
+        // EXEC-DIST-9: every delivery into a program-wide trait steps its one instance; placement grants no authority.
+        let delivered_in = self.kernel().program_wide(trait_name);
         let mut run = self.run_of_dispatch(trait_name, entity_id, event_name, payload, delivery, log);
-        run.continues_program_step |= program_step || delivered_in;
+        run.continues_program_step |= program_step || (self.program_step() && self.thread_session().is_none());
+        run.delivered_in = delivered_in;
         let mut continuation = RuntimeKernel::continuation_of(run);
         continuation.host_hold = hold.map(Box::new);
         self.drive_entry(continuation)
@@ -1027,9 +1013,9 @@ impl crate::kernel::Turn<'_> {
                 if let Some(asks) = continuation.run.context.take_asks() {
                     asks.resumed();
                 }
-                let viewerless_tick = continuation.run.seed.as_ref().is_some_and(|seed| seed.tick.is_some()) && continuation.run.context.session().is_none();
+                let viewerless_tick = crate::kernel::Turn::viewerless_tick(continuation.run.seed.as_ref().is_some_and(|seed| seed.tick.is_some()), continuation.run.context.session_held());
                 let seam = continuation.run.program || viewerless_tick;
-                let program_step = seam || continuation.run.seed.as_ref().is_some_and(|seed| seed.program);
+                let program_step = seam || continuation.run.seed.as_ref().is_some_and(|seed| seed.authority);
                 let asks = self.hold_ask_context(&continuation.run.context, program_step, seam, &requests);
                 continuation.run.context.hold_asks(asks);
                 Ok(Progress::Await {
@@ -1050,20 +1036,19 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// Whether a dispatch to `trait_name` from this thread is the program acting, and whether it continues a
-    /// program-session step an asker asked for.
-    pub(in crate::kernel) fn program_session_step(&self, trait_name: &str) -> (bool, bool) {
-        // EXEC-FIELD-1: the signed-out program session's own dispatch or mount of one of its `boot` traits is the program
-        // acting.
-        // A viewer session's dispatch, a signed-in program session's own, or one run for a host's viewer (signed in or
-        // not) stays a viewer step.
-        let in_program_session = !self.kernel().effect_executor.environment().is_client() && self.thread_session().is_none() && self.kernel().program_wide(trait_name);
-        let program_acting = in_program_session && self.unasked_program_session();
-        // EXEC-FIELD-3: a dispatch to a `boot` trait in the program session for an asker is the continuation of a
-        // program-session step that viewer asked for (the completion of a keyed ask the step made). It comes from the
-        // host, never from a client, and steps as the step that asked did, for the same asker.
-        let continues_program_step = in_program_session && self.thread_asker().is_some();
-        (program_acting, continues_program_step)
+    /// Whether a step is a tick no session owns: a program-wide trait's tick, which is the program's.
+    pub(in crate::kernel) fn viewerless_tick(tick: bool, session: Option<&std::sync::Arc<str>>) -> bool {
+        tick && session.is_none()
+    }
+
+    /// Whether a mount of `trait_name` from this thread is the kernel's own boot mount: the program acting.
+    pub(in crate::kernel) fn program_session_step(&self, trait_name: &str) -> bool {
+        // EXEC-FIELD-1: the signed-out program session's own mount of one of its `boot` traits. A mount run for a viewer
+        // (signed in or not) or by a signed-in program session stays a viewer step.
+        !self.kernel().effect_executor.environment().is_client()
+            && self.thread_session().is_none()
+            && self.kernel().program_wide(trait_name)
+            && self.unasked_program_session()
     }
 
     pub(super) fn run_of_dispatch(
@@ -1096,8 +1081,7 @@ impl crate::kernel::Turn<'_> {
                 return run;
             }
         }
-        let (program_acting, continues_program_step) = self.program_session_step(trait_name);
-        let mut run = self.run_of(vec![SeedPlan {
+        self.run_of(vec![SeedPlan {
             trait_name: trait_name.to_string(),
             entity_id: entity_id.map(str::to_string),
             event_name,
@@ -1107,10 +1091,7 @@ impl crate::kernel::Turn<'_> {
             lifecycle_targets,
             tick: None,
             program: false,
-        }]);
-        run.program |= program_acting;
-        run.continues_program_step = continues_program_step;
-        run
+        }])
     }
 
     /// One firing of `tick_name` on `trait_name` as a resumable dispatch. With no `entity_id` it runs over
@@ -1334,6 +1315,7 @@ impl crate::kernel::Turn<'_> {
             None => self.run_of_dispatch(trait_name, row, event_name, payload, None, None),
         };
         run.isolated = true;
+        run.continues_program_step |= self.program_step() && self.thread_session().is_none();
         let continuation = RuntimeKernel::continuation_of(run);
         if let Some(restore) = restore {
             self.kernel().introspect.step_restores.lock().insert(continuation.dispatch_id(), restore);
@@ -1471,7 +1453,7 @@ impl crate::kernel::Turn<'_> {
                 lifecycle_targets: targets.clone(),
                 tick: None,
                 // EXEC-FIELD-1: a mount of a `boot` trait in the signed-out program session (a host start) is the program acting.
-                program: self.program_session_step(&seed.r#trait).0,
+                program: self.program_session_step(&seed.r#trait),
             });
         }
         Ok(self.run_of(plans))
@@ -1513,6 +1495,7 @@ impl crate::kernel::Turn<'_> {
             asker_deliveries: None,
             program: false,
             continues_program_step: false,
+            delivered_in: false,
             isolated: false,
             contained: None,
             span,

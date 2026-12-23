@@ -44,7 +44,7 @@ fn writes(name: &str) -> Vec<serde_json::Value> {
 }
 
 /// `Message` is owner-scoped by a predicate, `Inquiry` is open to anyone, `Note` states nothing and `Open` states
-/// `true` for every write. `Composer` is a page trait (a viewer's step); `Writer` is a `boot` trait (the program's step).
+/// `true` for every write. `Composer` is a page trait (a viewer's step); `Writer` is a `boot` trait stating `stepOwner: program` (the program's step).
 fn schema() -> OrbitalSchema {
     let entities = [
         entity("Message", "messages", json!({ "read_policy": owner_rule(), "create_policy": owner_rule(), "update_policy": owner_rule(), "delete_policy": owner_rule() })),
@@ -67,6 +67,7 @@ fn schema() -> OrbitalSchema {
             "name": "Jobs",
             "entity": entities[0].clone(),
             "traits": [{ "name": "Writer", "linkedEntity": "Message",
+                "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": writes("Message") } }],
             "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }]
         }]

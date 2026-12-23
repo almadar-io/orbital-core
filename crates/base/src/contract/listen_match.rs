@@ -9,7 +9,9 @@ pub fn matches_listen_source(
     source: &BusEventSource,
 ) -> bool {
     match declared {
-        None | Some(ListenSource::Any) => true,
+        // A listen naming no source hears no trait, only what the kernel delivers itself (`$MOUNT`, `$PROC_DOWN`).
+        None => source.r#trait.is_none() && source.trait_id.is_none(),
+        Some(ListenSource::Any) => true,
         Some(ListenSource::Trait {
             trait_name,
             trait_id,

@@ -105,7 +105,20 @@ pub struct GuestDispatch<'a> {
     pub payload: Value,
     pub viewer: Option<&'a super::HostViewer>,
     pub cost: bool,
+    /// The asking step holds program authority (EXEC-BOUND-7).
+    pub program: bool,
     pub done: DispatchDone,
+}
+
+/// `start` as a program step when its dispatch holds program authority.
+pub fn under_authority(start: super::viewer_dispatch::DispatchStart, program: bool) -> super::viewer_dispatch::DispatchStart {
+    if !program {
+        return start;
+    }
+    start.around(|turn, run| {
+        let _program_step = turn.enter_program_step(true);
+        run(turn)
+    })
 }
 
 /// What [`GuestHost::step_later`] is asked.
@@ -131,6 +144,8 @@ pub enum StepAsker {
     Viewer(super::HostViewer),
     /// The open leg's, fixed when it began; the host posts the step in that leg.
     Leg,
+    /// A step of an asking step that holds program authority, as the viewer it names when there is one.
+    Authority(Option<super::HostViewer>),
 }
 
 impl GuestStepLater<'_> {
@@ -146,6 +161,13 @@ impl GuestStepLater<'_> {
                 });
             }
             StepAsker::Program | StepAsker::Leg => {}
+            StepAsker::Authority(viewer) => {
+                start = start.around(move |turn, run| {
+                    let _as_viewer = viewer.as_ref().map(|viewer| turn.enter_host_viewer(viewer));
+                    let _program_step = turn.enter_program_step(true);
+                    run(turn)
+                });
+            }
         }
         (start, done)
     }

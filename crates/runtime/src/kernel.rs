@@ -640,8 +640,6 @@ pub struct RuntimeKernel {
     pub(crate) keyed_parks: Arc<keyed_parks::KeyedParks>,
     /// The armed rows of the deadline ticks (EXEC-TICK-9).
     deadlines: Arc<deadlines::Deadlines>,
-    /// The coalesced peer relay of tick-stamped requests (EXEC-TICK-7).
-    tick_relay: orbital_core_base::sync::Mutex<crate::embed::tick_relay::TickRelay>,
     /// The run identities wire items and answers name by reference (EXEC-FIELD-3).
     run_refs: deleted_rows::Kept<identity_session::RunIdentity>,
     /// The scheduler kernels that run program-wide rows (EXEC-CONC-10), made the first time a row needs one; shared by
@@ -977,7 +975,6 @@ impl RuntimeKernel {
             inbound_views: Arc::default(),
             keyed_parks: Arc::default(),
             deadlines,
-            tick_relay: Default::default(),
             run_refs: Default::default(),
             owners: owners::OwnerPool::new(std::sync::Weak::new()),
             #[cfg(feature = "std")]

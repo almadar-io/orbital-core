@@ -517,12 +517,16 @@ fn seeds(list: &[(&str, &str)]) -> Vec<MountSeed> {
 }
 
 fn blocking_step(kernel: &RuntimeKernel, step: &Step) -> DispatchOutcomes {
+    blocking_step_in(kernel, None, step)
+}
+
+fn blocking_step_in(kernel: &RuntimeKernel, session: Option<&str>, step: &Step) -> DispatchOutcomes {
     match step {
         Step::Dispatch { trait_name, event } => kernel
-            .program_turn().dispatch_continuing(trait_name, None, event, Value::Null, None, None)
+            .host_turn(session).dispatch_continuing(trait_name, None, event, Value::Null, None, None)
             .unwrap(),
         Step::Mount(list) => kernel
-            .program_turn().dispatch_mount(&seeds(list), None, Value::Null)
+            .host_turn(session).dispatch_mount(&seeds(list), None, Value::Null)
             .unwrap(),
     }
 }
@@ -1093,12 +1097,16 @@ fn orbital_of(setup: &Setup) -> String {
         .to_string()
 }
 
+/// The session both the blocking reference and the embedded server open every step in.
+const SESSION: &str = "tab";
+
 fn request_of(step: &Step) -> Json {
     match step {
         Step::Dispatch { trait_name, event } => {
-            json!({ "event": event, "targetTrait": trait_name })
+            json!({ "event": event, "targetTrait": trait_name, "clientId": SESSION })
         }
         Step::Mount(list) => json!({
+            "clientId": SESSION,
             "event": list[0].1,
             "mount": list.iter().map(|(t, e)| json!({ "trait": t, "event": e })).collect::<Vec<_>>(),
         }),
@@ -1108,18 +1116,19 @@ fn request_of(step: &Step) -> Json {
 /// The response the blocking kernel gives each step: the reference an embedded server must equal.
 fn blocking_responses(setup: &Setup) -> Vec<Json> {
     let (kernel, _) = build(setup, false);
+    blocking_step_in(&kernel, Some(SESSION), &Step::Mount(Vec::new()));
     setup
         .steps
         .iter()
         .map(|step| {
-            let outcomes = blocking_step(&kernel, step);
+            let outcomes = blocking_step_in(&kernel, Some(SESSION), step);
             let (t, e) = match step {
                 Step::Dispatch { trait_name, event } => (*trait_name, *event),
                 Step::Mount(list) => list[0],
             };
             // A mount carries whole rows (EXEC-DIST-7); every other dispatch carries only what it wrote.
             let mut response = orbital_core_runtime::effects::response::EventResponse::from_process_results(&outcomes, t, e);
-            kernel.program_turn().seal_outcomes(&mut response, &outcomes, None, matches!(step, Step::Mount(_)));
+            kernel.host_turn(Some(SESSION)).seal_outcomes(&mut response, &outcomes, None, matches!(step, Step::Mount(_)));
             serde_json::to_value(response).unwrap()
         })
         .collect()
@@ -1139,6 +1148,7 @@ fn embedded_server(setup: &Setup) -> (EmbeddedServer, Arc<dyn EntitySource>) {
     let schema: OrbitalSchema = from_json_value(&setup.schema).unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
     server.mount(setup.mounted.iter().map(|t| t.to_string()).collect());
+    crate::support::mount_session(&server, &orbital_of(setup), SESSION);
     (server, store)
 }
 
@@ -1174,9 +1184,12 @@ fn wire_of(text: &str) -> Wire {
     match value["status"].as_str().unwrap() {
         "done" => {
             // The blocking responses carry no hop trace and no emitter ids: both are the server role's
-            // additions (`tests/server_transitions.rs`, `tests/server_emit_stamp.rs`).
+            // additions (`tests/server_transitions.rs`, `tests/server_emit_stamp.rs`). So are the run
+            // reference and browser view of a request that names a client (`embed/server.rs` `done`).
             let mut response = value["response"].clone();
-            response.as_object_mut().unwrap().remove("transitions");
+            for key in ["transitions", "ranAsRef", "clientView"] {
+                response.as_object_mut().unwrap().remove(key);
+            }
             for emitted in response["emittedEvents"].as_array_mut().unwrap() {
                 if let Some(source) = emitted["source"].as_object_mut() {
                     for key in ["orbitalId", "traitId", "eventId"] {

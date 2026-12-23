@@ -30,8 +30,12 @@ fn schema_of(traits: Vec<Json>) -> OrbitalSchema {
     .unwrap()
 }
 
+const TAB: &str = "tab";
+
 fn app(traits: Vec<Json>) -> EmbeddedServer {
-    EmbeddedServer::new(schema_of(traits)).unwrap()
+    let server = EmbeddedServer::new(schema_of(traits)).unwrap();
+    crate::support::mount_session(&server, "Main", TAB);
+    server
 }
 
 fn client_traits(traits: Vec<Json>) -> Vec<Json> {
@@ -56,6 +60,7 @@ fn send(server: &EmbeddedServer, target: &str, event: &str, payload: Json) -> Ev
     let request = EventRequest {
         event: event.to_string(),
         target_trait: Some(target.to_string()),
+        client_id: Some(TAB.to_string()),
         payload: Some(from_json_value(&payload).unwrap()),
         ..Default::default()
     };

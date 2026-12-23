@@ -202,6 +202,33 @@ fn control_without_a_key_clause_both_deliveries_share_the_singleton_frame() {
     assert_eq!(state(&k, Some("A")), None);
 }
 
+fn kernel_with_send_source(source: Option<Json>) -> std::sync::Arc<RuntimeKernel> {
+    let mut program = schema(per_payload_key(), false);
+    let edge = program["orbitals"][1]["traits"][0]["listens"][0].as_object_mut().unwrap();
+    match source {
+        Some(source) => edge.insert("source".to_string(), source),
+        None => edge.remove("source"),
+    };
+    crate::support::TestKernel::server()
+        .source(Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>)
+        .build(program)
+}
+
+#[test]
+fn c72_a_listen_naming_no_source_hears_nothing() {
+    let k = kernel_with_send_source(None);
+    let emitted = go(&k, json!("A"), 1);
+    assert!(named(&emitted, "SENT").is_empty(), "{emitted:?}");
+    assert_eq!(state(&k, Some("A")), None);
+}
+
+#[test]
+fn control_c72_a_wildcard_listen_hears_any_trait() {
+    let k = kernel_with_send_source(Some(json!({ "kind": "any" })));
+    let emitted = go(&k, json!("A"), 1);
+    assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 1 })]);
+}
+
 #[test]
 fn the_same_key_is_fifo_on_one_row() {
     let (k, _) = kernel(per_payload_key(), false);
@@ -463,6 +490,14 @@ mod keyed_completion {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 
+    const TAB: &str = "tab-a";
+
+    fn mounted(program: Json) -> EmbeddedServer {
+        let server = EmbeddedServer::new(support_schema(program)).unwrap();
+        crate::support::mount_session(&server, "CallerOrbital", TAB);
+        server
+    }
+
     fn program() -> Json {
         let mut program = schema(per_payload_key(), false);
         let call = json!(["call-service", "svc", "work", {}, { "key": "@payload.key", "emit": { "success": "DONE", "failure": "FAILED" } }]);
@@ -555,13 +590,8 @@ mod keyed_completion {
             { "from": "idle", "to": "idle", "event": "SEND", "effects": [call] },
             { "from": "idle", "to": "idle", "event": "DONE", "effects": [["emit", "DONE_SEEN", { "key": "@entity.id" }]] }
         ]);
-        let server = EmbeddedServer::new(support_schema(p)).unwrap();
-        let go = orbital_core_runtime::effects::response::EventRequest {
-            event: "GO".to_string(),
-            target_trait: Some("Caller".to_string()),
-            payload: Some(val(json!({ "key": "A", "n": 1 }))),
-            ..Default::default()
-        };
+        let server = mounted(p);
+        let go = caller_request("GO", json!({ "key": "A", "n": 1 }));
         let mut progress = server.start("CallerOrbital", go).unwrap();
         loop {
             match progress {
@@ -579,12 +609,7 @@ mod keyed_completion {
                 ServerProgress::Queued { ticket } => panic!("queued {ticket}"),
             }
         }
-        let held = |server: &EmbeddedServer| {
-            server
-                .kernel()
-                .program_turn().get_state("PerKey", Some("A"))
-                .map(|s| s.current_state)
-        };
+        let held = |server: &EmbeddedServer| held(server, "A");
         assert_eq!(
             held(&server).as_deref(),
             Some("idle"),
@@ -595,6 +620,7 @@ mod keyed_completion {
             target_trait: Some("PerKey".to_string()),
             entity_id: Some("A".to_string()),
             payload: Some(val(json!({ "key": "A" }))),
+            client_id: Some(TAB.to_string()),
             ..Default::default()
         };
         match server.start("SlotOrbital", done).unwrap() {
@@ -629,6 +655,7 @@ mod keyed_completion {
                 tick: "beat".to_string(),
             }),
             target_trait: Some("PerKey".to_string()),
+            client_id: Some(TAB.to_string()),
             ..Default::default()
         }
     }
@@ -686,7 +713,7 @@ mod keyed_completion {
     }
 
     fn one_busy_one_idle(applies_to: Json) -> EmbeddedServer {
-        let server = EmbeddedServer::new(support_schema(gated_ticking_program(applies_to))).unwrap();
+        let server = mounted(gated_ticking_program(applies_to));
         run_deferring(&server, "GO", json!({ "key": "A", "n": 7 }));
         run_deferring(&server, "BACK", json!({ "key": "A" }));
         run_deferring(&server, "GO", json!({ "key": "B", "n": 9 }));
@@ -715,7 +742,7 @@ mod keyed_completion {
 
     #[test]
     fn a_keyed_tick_with_no_rows_does_not_fire_on_the_singleton() {
-        let server = EmbeddedServer::new(support_schema(ticking_program())).unwrap();
+        let server = mounted(ticking_program());
         assert!(slot_rows(&server).is_empty());
         let emitted = tick_emissions(&server, 0);
         assert!(emitted.is_empty(), "no rows, no tick: {emitted:?}");
@@ -726,7 +753,7 @@ mod keyed_completion {
         let mut p = schema(None, false);
         p["orbitals"][1]["traits"][0]["ticks"] = json!([{ "name": "beat", "interval": 10, "runsInBackground": true,
             "effects": [["emit", "TICKED", { "key": "@entity.id" }]] }]);
-        let server = EmbeddedServer::new(support_schema(p)).unwrap();
+        let server = mounted(p);
         let emitted = tick_emissions(&server, 0);
         assert_eq!(emitted.len(), 1, "EXEC-TICK-5 singleton tick: {emitted:?}");
     }
@@ -751,7 +778,7 @@ mod keyed_completion {
 
     #[test]
     fn a_ticking_keyed_row_whose_run_ended_is_dropped_and_its_tick_never_fires_again() {
-        let server = EmbeddedServer::new(support_schema(ticking_program())).unwrap();
+        let server = mounted(ticking_program());
         let keys = ["k0", "k1", "k2", "k3", "k4"];
         for key in keys {
             done(
@@ -797,7 +824,7 @@ mod keyed_completion {
             { "from": "idle", "to": "idle", "event": "SEND", "effects": [call] },
             { "from": "idle", "to": "idle", "event": "DONE", "effects": [["emit", "DONE_SEEN", { "key": "@entity.id" }]] }
         ]);
-        let server = EmbeddedServer::new(support_schema(p)).unwrap();
+        let server = mounted(p);
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         assert_eq!(
             held(&server, "A").as_deref(),
@@ -811,6 +838,7 @@ mod keyed_completion {
             target_trait: Some("PerKey".to_string()),
             entity_id: Some("A".to_string()),
             payload: Some(val(json!({ "key": "A" }))),
+            client_id: Some(TAB.to_string()),
             ..Default::default()
         };
         done(server.start("SlotOrbital", done_request).unwrap());
@@ -828,7 +856,7 @@ mod keyed_completion {
 
     #[test]
     fn a_key_reused_after_its_ticking_row_dropped_starts_fresh_with_init_once_and_one_new_tick() {
-        let server = EmbeddedServer::new(support_schema(ticking_program())).unwrap();
+        let server = mounted(ticking_program());
         let inited = |response: &orbital_core_runtime::effects::response::EventResponse| {
             response
                 .emitted_events
@@ -918,13 +946,13 @@ mod keyed_completion {
     fn held(server: &EmbeddedServer, row: &str) -> Option<String> {
         server
             .kernel()
-            .program_turn().get_state("PerKey", Some(row))
+            .host_turn(Some(TAB)).get_state("PerKey", Some(row))
             .map(|s| s.current_state)
     }
 
     #[test]
     fn a_cancel_call_of_the_rows_own_key_ends_its_pending_ask_and_the_quiet_row_drops() {
-        let server = EmbeddedServer::new(support_schema(cancelling_program())).unwrap();
+        let server = mounted(cancelling_program());
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         assert_eq!(
             held(&server, "A").as_deref(),
@@ -941,7 +969,7 @@ mod keyed_completion {
 
     #[test]
     fn control_a_cancel_of_another_key_leaves_the_pending_ask_and_its_row() {
-        let server = EmbeddedServer::new(support_schema(cancelling_program())).unwrap();
+        let server = mounted(cancelling_program());
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         run_deferring(&server, "STOP", json!({ "key": "B" }));
         assert_eq!(
@@ -963,7 +991,7 @@ mod keyed_completion {
             .as_array_mut()
             .unwrap();
         arms[1] = json!({ "from": "idle", "to": "idle", "event": "CANCEL", "effects": [["cancel-call", "A"]] });
-        let server = EmbeddedServer::new(support_schema(p)).unwrap();
+        let server = mounted(p);
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         run_deferring(&server, "STOP", json!({ "key": "B" }));
         assert_eq!(
@@ -975,14 +1003,14 @@ mod keyed_completion {
 
     #[test]
     fn the_end_of_a_rows_stream_ends_its_pending_ask_and_the_quiet_row_drops() {
-        let server = EmbeddedServer::new(support_schema(cancelling_program())).unwrap();
+        let server = mounted(cancelling_program());
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         assert_eq!(
             held(&server, "A").as_deref(),
             Some("idle"),
             "the open stream keeps the row"
         );
-        server.kernel().program_turn().end_keyed_ask("PerKey", "A", "A").unwrap();
+        server.kernel().host_turn(Some(TAB)).end_keyed_ask("PerKey", "A", "A").unwrap();
         assert_eq!(
             held(&server, "A"),
             None,
@@ -992,13 +1020,13 @@ mod keyed_completion {
 
     #[test]
     fn control_the_end_of_another_key_leaves_the_rows_pending_ask() {
-        let server = EmbeddedServer::new(support_schema(cancelling_program())).unwrap();
+        let server = mounted(cancelling_program());
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         server
             .kernel()
-            .program_turn().end_keyed_ask("PerKey", "A", "other")
+            .host_turn(Some(TAB)).end_keyed_ask("PerKey", "A", "other")
             .unwrap();
-        server.kernel().program_turn().end_keyed_ask("PerKey", "B", "A").unwrap();
+        server.kernel().host_turn(Some(TAB)).end_keyed_ask("PerKey", "B", "A").unwrap();
         assert_eq!(
             held(&server, "A").as_deref(),
             Some("idle"),
@@ -1054,6 +1082,7 @@ mod keyed_completion {
             event: event.to_string(),
             target_trait: Some("Caller".to_string()),
             payload: Some(val(payload)),
+            client_id: Some(TAB.to_string()),
             ..Default::default()
         }
     }
@@ -1061,7 +1090,7 @@ mod keyed_completion {
     #[test]
     fn a_keyed_rows_emit_carries_its_row_in_the_stamp_and_its_drop_is_reported_as_a_frame_removal()
     {
-        let server = EmbeddedServer::new(support_schema(schema(per_payload_key(), false))).unwrap();
+        let server = mounted(schema(per_payload_key(), false));
         let sent = done(
             server
                 .start(

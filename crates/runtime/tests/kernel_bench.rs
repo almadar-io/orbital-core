@@ -308,7 +308,7 @@ fn mid_size_program() -> OrbitalSchema {
     .unwrap()
 }
 
-/// Registration of `mid_size_program` in a fresh kernel, with the check at load off and on (`BENCH` lines in the same
+/// Registration of `mid_size_program` in a fresh kernel, with the check at load reporting (`BENCH` lines in the same
 /// format; fewer operations, a registration being far costlier than a step), and the walk alone.
 #[test]
 #[ignore = "G-ORBITAL-CORE-259: benchmark, run by name"]
@@ -346,7 +346,6 @@ fn load_check_register() {
             kernel.register_schema(program.clone()).unwrap();
         }
     };
-    time("load_check_register_off", &register(LoadCheck::Off));
     time("load_check_register_report", &register(LoadCheck::Report));
     time("load_check_walk", &|| assert!(orbital_core_runtime::kernel::load_check::check(&program).is_empty()));
 }

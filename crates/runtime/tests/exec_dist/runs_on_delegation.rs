@@ -406,7 +406,15 @@ fn control_a_server_kernel_lists_no_host_ask_for_a_routed_auth_consent() {
 }
 
 // EXEC-DIST-14: a trace subscription runs on the site of the traits it observes.
+fn trace_grant() -> serde_json::Value {
+    serde_json::json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] })
+}
+
 fn trace_kernel(env_client: bool, watched: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
+    trace_kernel_granting(env_client, watched, trace_grant())
+}
+
+fn trace_kernel_granting(env_client: bool, watched: serde_json::Value, grants: serde_json::Value) -> std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel> {
     let subscribe = serde_json::json!(["program/live", { "kind": "trace", "traits": watched }, { "key": "watch", "emit": { "onMessage": "MOVED", "failure": "WATCH_FAILED" } }]);
     let machine = |name: &str, dispatch: Option<&str>, effects: serde_json::Value| {
         let mut t = serde_json::json!({ "name": name, "linkedEntity": "Shell",
@@ -419,6 +427,7 @@ fn trace_kernel(env_client: bool, watched: serde_json::Value) -> std::sync::Arc<
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
+            "osGrants": grants,
             "entity": { "name": "Shell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 machine("Watcher", env_client.then_some("client"), serde_json::json!([subscribe, ["cancel-call", "watch"]])),
@@ -477,12 +486,20 @@ fn a_server_trace_of_browser_traits_is_refused_and_lists_no_host_ask() {
 }
 
 #[test]
+fn control_a_trace_by_an_orbital_without_the_introspect_grant_is_refused_by_name() {
+    let (asks, errors) = watch(&trace_kernel_granting(true, serde_json::json!(["Board"]), serde_json::json!({})));
+    assert!(asks.iter().all(|ask| !matches!(ask, orbital_core_base::client_effect::ClientEffect::HostAsk { op, .. } if op == "program/live")), "{asks:?}");
+    assert!(errors.iter().flatten().any(|e| e.contains("reading a trace needs the grant proc")), "{errors:?}");
+}
+
+#[test]
 fn a_client_trace_opened_inside_an_if_still_streams_to_its_on_message_route() {
     use orbital_core_base::client_effect::ClientEffect;
     let subscribe = serde_json::json!(["program/live", { "kind": "trace", "traits": ["Board"] }, { "key": "watch", "emit": { "onMessage": "MOVED", "failure": "WATCH_FAILED" } }]);
     let schema = serde_json::json!({
         "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
+            "osGrants": trace_grant(),
             "entity": { "name": "Shell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
                 { "name": "Watcher", "linkedEntity": "Shell", "dispatch": "client",

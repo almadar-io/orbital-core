@@ -435,7 +435,7 @@ impl crate::kernel::Turn<'_> {
             let _program = (c.run.program || seed_program).then(|| self.enter_program_session());
             let _asker = (c.run.program || seed_program).then(|| self.enter_asker(asker));
             let _seam = c.run.program.then(|| self.enter_store_seam());
-            let _program_step = (c.run.program || c.run.seed.as_ref().is_some_and(|seed| seed.program))
+            let _program_step = (c.run.program || c.run.seed.as_ref().is_some_and(|seed| seed.authority))
                 .then(|| self.enter_program_step(true));
             // A store ask the asker's seed made is answered in that viewer's session (EXEC-DIST-9).
             let _for_asker = c.run.seed.as_ref().and_then(|seed| seed.for_asker.as_ref()).map(|asker| self.enter_session(asker));
@@ -779,7 +779,8 @@ impl crate::kernel::Turn<'_> {
             Err(items) => run.program_deliveries = items,
             Ok((groups, rest)) => {
                 run.program_deliveries = rest;
-                self.push_row_children(c, groups);
+                let authority = run.program;
+                self.push_row_children(c, groups, authority);
             }
         }
         Ok(())
@@ -797,6 +798,7 @@ impl crate::kernel::Turn<'_> {
         if !(seed.program || program) || seed.tick.is_some() || seed.for_asker.is_some() {
             return;
         }
+        let authority = program || seed.authority || c.run.context.program_step();
         let cascade = match &mut seed.stage {
             Stage::Released(cascade) | Stage::Main(cascade) if cascade.called.is_none() => cascade,
             _ => return,
@@ -811,7 +813,7 @@ impl crate::kernel::Turn<'_> {
                 groups
             }
         };
-        self.push_row_children(c, groups);
+        self.push_row_children(c, groups, authority);
     }
 
     /// `items` grouped by the distinct keyed row of a `boot` trait each delivery steps, in delivery order, and the
@@ -878,12 +880,13 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// One child run per row group, in order, stepping its deliveries in the program session (EXEC-CONC-1a).
-    fn push_row_children(&self, c: &mut DispatchContinuation, groups: Vec<VecDeque<CascadeItem>>) {
+    fn push_row_children(&self, c: &mut DispatchContinuation, groups: Vec<VecDeque<CascadeItem>>, authority: bool) {
         let locale = c.run.locale.clone();
         for items in groups {
             let mut child_run = self.run_of(Vec::new());
             child_run.locale = locale.clone();
             child_run.program_deliveries = items;
+            child_run.continues_program_step = authority;
             c.children.push_back(RuntimeKernel::continuation_of(child_run));
         }
     }
@@ -907,6 +910,7 @@ impl crate::kernel::Turn<'_> {
                 asker_deliveries: None,
                 program: false,
                 continues_program_step: false,
+                delivered_in: false,
                 isolated: true,
                 contained: None,
                 span: tracing::Span::none(),

@@ -2927,10 +2927,11 @@ mod tests {
         ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched")
     }
 
-    // EXEC-FIELD-3: a completion routed to a program-wide trait is the program's own step, like the delivery that asked for it.
+    // EXEC-FIELD-3: a completion is the program's only when the step that asked was; the trait it lands on grants nothing.
     #[test]
-    fn a_completion_routed_to_a_boot_trait_is_a_program_step_whoever_asked() {
-        assert_eq!(completion_failures(true), Vec::<String>::new());
+    fn a_viewers_completion_routed_to_a_boot_trait_is_not_a_program_step() {
+        let failures = completion_failures(true);
+        assert!(failures.iter().any(|f| f.contains("denied") || f.contains("Denied")), "a viewer's ask may not create a server row: {failures:?}");
     }
 
     #[test]
@@ -3143,6 +3144,7 @@ mod tests {
                 "name": "Jobs",
                 "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "stamp", "type": "string", "default": "", "update": { "server": "stamped by the writer" } }] },
                 "traits": [{ "name": "Bg", "linkedEntity": "Job",
+                    "config": { "stepOwner": { "type": "string", "default": "program" } },
                     "listens": [{ "event": "FWD", "triggers": "WORK", "source": { "kind": "orbital", "orbital": "Main", "trait": "Panel" } }],
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "WORK", "effects": work },
@@ -3202,7 +3204,7 @@ mod tests {
         bg_refusals(&outcomes)
     }
 
-    // G-CROSS-892: a program-wide trait's step is a program-session step before and after its keyed ask.
+    // G-CROSS-892: a `stepOwner: program` trait's step is the program's before and after its keyed ask.
     #[test]
     fn a_program_wide_traits_completion_may_write_a_server_only_field() {
         let (sink, kernel, ran, deferred) = stamping_sink(stamping_program(true));
@@ -3280,10 +3282,10 @@ mod tests {
         assert_eq!(client.as_deref(), Some("tab-1"), "the result is still delivered for the client");
     }
 
-    // EXEC-DIST-9 (G-ORBITAL-CORE-236): a viewer's own step's ask on a boot trait completes in that viewer's session, so its
-    // continuation reads what the step set; only an ask a program-session step made completes in the program session.
+    // EXEC-DIST-9: a boot trait is one program-wide process, so a viewer's own step's ask on it completes on that instance,
+    // working for the viewer.
     #[test]
-    fn a_viewers_own_deferred_ask_on_a_boot_trait_completes_in_the_viewers_session() {
+    fn a_viewers_own_deferred_ask_on_a_boot_trait_completes_on_the_program_wide_instance_as_the_viewer() {
         let (sink, kernel, ran) = session_sink();
         kernel.register_schema(boot_only_program()).expect("registered");
         let key = crate::resumable::host_call_key(Some("tab-1"), "Bg", "", "load-1");
@@ -3292,10 +3294,13 @@ mod tests {
             let scope = sink.begin_dispatch_for(Some("tab-1"));
             assert!(matches!(scope.answer(&deferred, &substrate_ask(key.clone(), "Bg")), IoAnswer::ServiceDeferred));
         }
-        let session = ran_in(&sink, &kernel, &key, "Bg");
+        let booked = sink.requesters.lock().get(&key).map(|(requester, _, _)| Arc::clone(requester)).expect("the ask booked a requester");
+        let mut at = site(Some("DONE"), None);
+        at.trait_name = "Bg".to_string();
+        let completing = program_wide_requester(&kernel, &at, booked);
         settle_on_a_thread(&sink, key, "Bg");
         let (_, client) = ran.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
-        assert_eq!((client.as_deref(), session.as_deref()), (Some("tab-1"), Some("tab-1")));
+        assert_eq!((client.as_deref(), completing.session(), completing.asker()), (Some("tab-1"), None, Some("tab-1")));
     }
 
     #[test]
@@ -4290,7 +4295,9 @@ mod tests {
                 }
                 scope.answer(&|request| sink.answer.answer(ask, request), request)
             };
-            let started = kernel.program_turn().start_inbound(&route, [], "", None).expect("delivered");
+            let turn = kernel.program_turn();
+            let _chain = turn.in_lineage(Some(wait.lineage()));
+            let started = turn.start_inbound(&route, [], "", None).expect("delivered");
             crate::resumable::drive_asked(kernel, started, &answer).expect("the delivering dispatch ran")
         };
         assert!(!RuntimeKernel::inbound_answered(&route, &outcomes), "the handler asked and did not answer");

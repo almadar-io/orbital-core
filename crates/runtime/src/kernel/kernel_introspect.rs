@@ -47,6 +47,8 @@ pub(super) struct KernelState {
     /// What each dry isolated run puts back when it ends, by dispatch.
     pub(super) step_restores: orbital_core_base::sync::Mutex<HashMap<u64, StepRestore>>,
     pub(super) step_ends: orbital_core_base::sync::Mutex<HashMap<u64, super::guest_hosting::StepEnd>>,
+    /// The ask of every program step with no other asker, shared so such a step allocates none.
+    program_ask: Arc<StepAsk>,
 }
 
 /// What a dry step's trait held before the step was framed.
@@ -72,12 +74,20 @@ pub(super) struct StepKernel {
     asking: Option<crate::resumable::IoPort>,
     /// The mailbox message the step runs in.
     mailbox: Option<StepMailbox>,
-    /// Who the asking step begins or addresses a leg as, when not its own session.
-    other_asker: Option<Box<Arc<str>>>,
+    /// `None`: the step asks as its own session, with no program authority.
+    ask: Option<Arc<StepAsk>>,
     /// The asking step's run: who it steps as.
     run: Option<Arc<super::identity_session::RunIdentity>>,
     /// The session the asking step runs in.
     caller: Option<Arc<str>>,
+}
+
+/// What a step asks with beyond its own session.
+struct StepAsk {
+    /// Who the asking step begins or addresses a leg as, when not its own session.
+    asker: Option<Arc<str>>,
+    /// Whether the asking step holds program authority.
+    authority: bool,
 }
 
 /// The message a step runs in: the record itself for a read that ends with its message, or the pool and process it names
@@ -116,7 +126,7 @@ impl KernelState {
         program: super::program_snapshot::ProgramSlot,
         guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
     ) -> Self {
-        Self { io, program, guests, owner: std::sync::OnceLock::new(), live: orbital_core_base::sync::Mutex::new(Vec::new()), step_restores: Default::default(), step_ends: Default::default() }
+        Self { io, program, guests, owner: std::sync::OnceLock::new(), live: orbital_core_base::sync::Mutex::new(Vec::new()), step_restores: Default::default(), step_ends: Default::default(), program_ask: Arc::new(StepAsk { asker: None, authority: true }) }
     }
 
     pub(super) fn set_owner(&self, owner: std::sync::Weak<RuntimeKernel>) {
@@ -159,7 +169,11 @@ impl KernelState {
 impl StepKernel {
     /// The open guest `handle` names, reachable only by the session that opened it (EXEC-CONC-7).
     fn asker(&self) -> Option<&str> {
-        self.other_asker.as_deref().or(self.caller.as_ref()).map(|asker| &**asker)
+        self.ask.as_deref().and_then(|ask| ask.asker.as_ref()).or(self.caller.as_ref()).map(|asker| &**asker)
+    }
+
+    fn holds_authority(&self) -> bool {
+        self.ask.as_ref().is_some_and(|ask| ask.authority)
     }
 
     fn opened(&self, op: &str, handle: &str) -> Result<super::guests::GuestSession, ProcFailure> {
@@ -873,7 +887,10 @@ impl StepKernel {
         } else {
             None
         };
+        // A step naming a client session is that client's.
+        let authority = session.is_none() && self.holds_authority();
         let step_asker = match (leg_viewer, &visitor) {
+            (leg_viewer, visitor) if authority => super::guest_hosting::StepAsker::Authority(leg_viewer.or_else(|| visitor.clone())),
             (Some(viewer), _) => super::guest_hosting::StepAsker::Viewer(viewer),
             (None, Some(viewer)) => super::guest_hosting::StepAsker::Viewer(viewer.clone()),
             (None, None) if leg.is_some() => super::guest_hosting::StepAsker::Leg,
@@ -900,6 +917,7 @@ impl StepKernel {
             });
             let step = move|process: &crate::kernel::Turn<'_>, later: Option<LaterStep>, run_out: Option<&mut Option<SelfRun>>| -> Result<_, KernelError> {
                 let _session = session.as_deref().map(|name| process.enter_session(name));
+                let _authority = authority.then(|| process.enter_program_step(true));
                 // A client request's lifecycle step runs with the payload the host's request runs with (EXEC-DIST-18): the
                 // params of the `route` its mount opens, which the session keeps; with none, those of the session's page.
                 let payload = match &requested {
@@ -1834,10 +1852,7 @@ impl crate::kernel::Turn<'_> {
         // kernel's own, never those of the run that asked for it on this thread.
         let program = match input.tick {
             Some(_) => self.thread_session().is_none() && !self.steps_for_host_viewer(),
-            None => {
-                let (acting, continues) = self.program_session_step(input.trait_name);
-                acting || continues
-            }
+            None => self.program_step(),
         };
         let _program_step = self.enter_program_step(program);
         let identity = self
@@ -2292,7 +2307,13 @@ fn moved(queue: VecDeque<CascadeItem>, event: &str, front: bool) -> VecDeque<Cas
 impl crate::kernel::Turn<'_> {
     /// What this turn's pure `kernel/*` reads see: the shared kernel state over its own run's scratch.
     pub(super) fn step_kernel(&self) -> StepKernel {
-        StepKernel { state: Arc::clone(&self.kernel().introspect), scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message), other_asker: self.thread_asker().map(Box::new), run: self.run_identity(), caller: self.thread_session() }
+        let state = Arc::clone(&self.kernel().introspect);
+        let ask = match (self.thread_asker(), self.step_holds_authority()) {
+            (None, false) => None,
+            (None, true) => Some(Arc::clone(&state.program_ask)),
+            (asker, authority) => Some(Arc::new(StepAsk { asker, authority })),
+        };
+        StepKernel { state, scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message), ask, run: self.run_identity(), caller: self.thread_session() }
     }
 
     /// [`Self::step_kernel`] as a step's `kernel/*` operators read it: it asks through the step's own port.

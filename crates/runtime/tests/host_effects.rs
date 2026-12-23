@@ -1460,8 +1460,11 @@ mod os_deferred {
     /// G-ORBITAL-CORE-327: a keyed ask names the trait and row of the step that made it, so a step and its replay key it alike.
     #[test]
     fn a_keyed_os_ask_carries_the_step_site_of_the_step_that_made_it() {
-        let (_, seen) = run(keyed_wait(), go(None), |_| IoAnswer::ServiceDeferred);
-        assert_eq!(host_key_of(&seen), orbital_core_runtime::resumable::host_call_key(None, "Host", "", "k"));
+        let server = EmbeddedServer::new(schema(keyed_wait())).unwrap();
+        support::mount_session(&server, "Main", "tab");
+        let request = EventRequest { client_id: Some("tab".to_string()), ..go(None) };
+        let (_, seen) = run_on(server, request, |_| IoAnswer::ServiceDeferred);
+        assert_eq!(host_key_of(&seen), orbital_core_runtime::resumable::host_call_key(Some("tab"), "Host", "", "k"));
     }
 
     /// G-ORBITAL-CORE-327: the same step run twice (recorded, then replayed) keys its ask identically, with a site.
@@ -3170,7 +3173,9 @@ mod mem_effects {
 
     impl Session {
         fn new() -> Self {
-            Self { server: server(), held: ValueMap::default() }
+            let server = server();
+            support::mount_session(&server, "Main", "owner");
+            Self { server, held: ValueMap::default() }
         }
 
         fn request(&self, event: &str) -> EventRequest {
@@ -3178,6 +3183,7 @@ mod mem_effects {
                 event: event.to_string(),
                 target_trait: Some("Host".to_string()),
                 payload: Some(Value::object(self.held.clone())),
+                client_id: Some("owner".to_string()),
                 ..Default::default()
             }
         }
@@ -3579,14 +3585,20 @@ mod kernel_effects {
             }]
         }))
         .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+        let server = EmbeddedServer::new(schema).unwrap();
+        support::mount_session(&server, "Main", SESSION);
+        server
     }
+
+    /// One mounted session for every request: the arenas, borrows and guests a test holds end with their session.
+    const SESSION: &str = "kernel-effects";
 
     fn request(event: &str, held: &ValueMap) -> EventRequest {
         EventRequest {
             event: event.to_string(),
             target_trait: Some("Host".to_string()),
             payload: Some(Value::object(held.clone())),
+            client_id: Some(SESSION.to_string()),
             ..Default::default()
         }
     }
@@ -4267,7 +4279,18 @@ mod gpu_effects {
         }
 
         fn on(server: EmbeddedServer) -> Self {
+            support::mount_session(&server, "Main", "owner");
             Self { server, held: ValueMap::default(), fake: Fake::default() }
+        }
+
+        fn request(&self, event: &str) -> EventRequest {
+            EventRequest {
+                event: event.to_string(),
+                target_trait: Some("Host".to_string()),
+                payload: Some(Value::object(self.held.clone())),
+                client_id: Some("owner".to_string()),
+                ..Default::default()
+            }
         }
 
         fn put(&mut self, key: &str, value: Value) {
@@ -4279,12 +4302,7 @@ mod gpu_effects {
         }
 
         fn call(&mut self, event: &str) -> Answer {
-            let request = EventRequest {
-                event: event.to_string(),
-                target_trait: Some("Host".to_string()),
-                payload: Some(Value::object(self.held.clone())),
-                ..Default::default()
-            };
+            let request = self.request(event);
             let fake = &mut self.fake;
             let (response, _) = drive(&self.server, request, |request| fake.answer(request));
             let find = |name: &str| response.emitted_events.iter().find(|e| e.event == name);
@@ -4393,12 +4411,7 @@ mod gpu_effects {
             let mut session = Session::on(server_with_extra(grants(32, &["open"]), false, [vec![two.clone()], routes.clone()].concat()));
             session.open();
             session.put("desc", j(json!({ "size": 16, "usage": ["storage"] })));
-            let request = EventRequest {
-                event: "TWO".to_string(),
-                target_trait: Some("Host".to_string()),
-                payload: Some(Value::object(session.held.clone())),
-                ..Default::default()
-            };
+            let request = session.request("TWO");
             let fake = &mut session.fake;
             let (response, _) = drive(&session.server, request, |request| fake.answer(request));
             let minted: Vec<Value> = ["FIRST", "SECOND"]
@@ -4460,12 +4473,7 @@ mod gpu_effects {
             let os_grants = server.kernel().os_grants();
             let mut session = Session::on(server);
             session.put("desc", j(json!({})));
-            let request = EventRequest {
-                event: "OPEN".to_string(),
-                target_trait: Some("Host".to_string()),
-                payload: Some(Value::object(session.held.clone())),
-                ..Default::default()
-            };
+            let request = session.request("OPEN");
             let (response, _) = drive(&session.server, request, |request| {
                 answer_os(Some(&OsHost { grants: &os_grants, handles, secrets: None }), request)
             });

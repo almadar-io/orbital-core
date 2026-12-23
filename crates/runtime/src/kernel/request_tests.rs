@@ -85,6 +85,89 @@ fn a_finished_request_echoes_the_whole_orbitals_held_states() {
     assert!(untouched.states.is_empty(), "control: a trait of no orbital echoes nothing");
 }
 
+fn unnamed_add() -> EventRequest {
+    EventRequest { event: "ADD".to_string(), target_trait: Some("Notes".to_string()), ..Default::default() }
+}
+
+#[test]
+fn q1_an_unnamed_request_from_outside_runs_in_a_scratch_session() {
+    let kernel = desk();
+    let run = opened(&kernel, &unnamed_add());
+    assert!(run.runs_in().is_some(), "an unnamed outside request ran in the program session");
+    assert_eq!(run.session(), None);
+}
+
+#[test]
+fn control_q1_a_program_steps_own_dispatch_runs_in_the_program_session() {
+    let kernel = desk();
+    let turn = kernel.program_turn();
+    let _step = turn.enter_program_step(true);
+    let Ok(Opened::Run(run)) = turn.open_request("Desk", &unnamed_add(), caller()) else { panic!("the request opens a run") };
+    assert_eq!(run.runs_in(), None);
+}
+
+#[test]
+fn a_viewer_steps_own_post_keeps_its_viewer() {
+    let kernel = desk();
+    let asked = kernel.program_turn();
+    let _asker = asked.enter_asker(Some(Arc::from("alice")));
+    for turn in [&asked, &kernel.host_turn(Some("s1"))] {
+        let Ok(Opened::Run(run)) = turn.open_request("Desk", &unnamed_add(), caller()) else { panic!("the request opens a run") };
+        assert_eq!(run.runs_in(), None, "a viewer step's post was moved to a visitor's session");
+    }
+}
+
+#[test]
+fn control_a_viewer_steps_own_post_gains_no_program_authority() {
+    let kernel = desk();
+    let turn = kernel.program_turn();
+    let _asker = turn.enter_asker(Some(Arc::from("alice")));
+    let Ok(Opened::Run(_run)) = turn.open_request("Desk", &unnamed_add(), caller()) else { panic!("the request opens a run") };
+    assert!(!turn.program_step());
+    assert_eq!(turn.asking_session().as_deref(), Some("alice"));
+}
+
+/// Whether a `boot` trait's `server` create lands when its event is posted as a step's own `program/dispatch` posts
+/// it: in the asking step's context.
+fn posted_claim_creates(session: Option<&str>, program_step: bool) -> bool {
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Jobs",
+            "entity": { "name": "Invite", "persistence": "persistent", "collection": "invites",
+                "access_waivers": { "create_server": "created after the server checks it" }, "read_policy": true, "update_policy": true, "delete_policy": true,
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Claimer", "linkedEntity": "Invite",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "CLAIMED", "effects": [["persist", "create", "Invite", { "id": "i-posted" }]] }] }
+            }],
+            "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Claimer" }] }]
+        }]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    let asking = kernel.host_turn(session);
+    let _step = asking.enter_program_step(program_step);
+    let asker = crate::resumable::Asker::new(session.map(Arc::from)).in_context(asking.thread_context());
+    let start = super::viewer_dispatch::event_start("Claimer".to_string(), None, "CLAIMED".to_string(), Value::Null, None, None, None);
+    let dispatch = super::viewer_dispatch::ViewerDispatch::new(session.map(str::to_string), None, start);
+    let reply = kernel.asked_turn(&asker).post_dispatch(dispatch, super::viewer_dispatch::PostTo::Viewer);
+    reply.wait().expect("the posted dispatch is answered");
+    cache.find("Invite", "i-posted").unwrap().is_some()
+}
+
+#[test]
+fn r3_a_program_steps_own_dispatch_is_a_program_step() {
+    assert!(posted_claim_creates(None, true));
+}
+
+#[test]
+fn control_r3_a_viewers_dispatch_into_the_same_trait_is_not() {
+    assert!(!posted_claim_creates(Some("s1"), false));
+}
+
 fn add(client: &str) -> EventRequest {
     EventRequest { event: "ADD".to_string(), client_id: Some(client.to_string()), target_trait: Some("Notes".to_string()), ..Default::default() }
 }

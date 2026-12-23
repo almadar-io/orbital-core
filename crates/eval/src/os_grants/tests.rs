@@ -1081,6 +1081,37 @@ mod static_check {
         assert!(!has(&run_final(json!(null), computed, json!({})), OsGrantFindingCode::Missing), "control: computed options are not decided here");
     }
 
+    fn trace_reads() -> [(&'static str, serde_json::Value); 2] {
+        [
+            ("program/live", json!([["program/live", { "kind": "trace", "traits": ["OrdersRunner"] }, { "key": "t" }]])),
+            ("program/inputs", json!([["program/inputs", { "trace": 1 }]])),
+        ]
+    }
+
+    // EXEC-BOUND-7: a literal trace read needs the proc introspect read grant.
+    #[test]
+    fn a_trace_read_without_the_introspect_grant_is_missing() {
+        for (call, effects) in trace_reads() {
+            let found = final_of(json!(null), None, effects, json!({}));
+            assert!(
+                found.iter().any(|f| f.code == OsGrantFindingCode::Missing && f.call.as_deref() == Some(call) && f.grant.as_deref() == Some("proc: { \"introspect\": [read] }")),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_a_granted_trace_read_or_a_read_of_no_trace_misses_no_grant() {
+        let grants = json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] });
+        for (_, effects) in trace_reads() {
+            let found = final_of(grants.clone(), None, effects, json!({}));
+            assert!(!has(&found, OsGrantFindingCode::Missing) && !has(&found, OsGrantFindingCode::Unused), "{found:?}");
+        }
+        let other = json!([["program/live", { "kind": "guest" }, { "key": "t" }], ["program/inputs", { "stats": true }]]);
+        let found = final_of(json!(null), None, other, json!({}));
+        assert!(!found.iter().any(|f| f.grant.as_deref() == Some("proc: { \"introspect\": [read] }")), "{found:?}");
+    }
+
     #[test]
     fn an_env_grant_a_credential_names_is_not_unused() {
         let grant = json!({"env": ["OPEN_ROUTER_API_KEY"]});

@@ -97,7 +97,7 @@ impl HostPort {
                 let boot = self.tickets.mint();
                 for (orbital, request) in self.server.boot_requests(side, entity_id.as_deref()) {
                     let ticket = self.tickets.mint();
-                    let progress = self.server.start(&orbital, request);
+                    let progress = self.server.start_boot(&orbital, request);
                     self.settle(ticket, Origin::Boot { orbital }, progress);
                 }
                 // The tick clock starts at boot on every host: the first pass captures the instant.
@@ -106,9 +106,10 @@ impl HostPort {
             }
             PortIn::Completion { site, key, outcome } => {
                 let ticket = self.tickets.mint();
+                let program = self.server.kernel().deferred_ask_is_programs(&site.trait_name, &key);
                 match self.server.completion_request(super::server::CompletionWire::Os { site: (&site).into(), key: key.clone(), outcome: outcome.into() }) {
                     Ok(Some((orbital, request))) => {
-                        let progress = self.server.start(&orbital, request);
+                        let progress = self.server.start_released(&orbital, request, program);
                         self.settle(ticket, Origin::Completion { key }, progress);
                     }
                     Ok(None) => tracing::debug!(key = %key, trait_name = %site.trait_name, "a completion whose call site routes no event for its outcome"),
@@ -127,9 +128,9 @@ impl HostPort {
                 let pass = self.tickets.mint();
                 self.tick_pass(now_ms);
                 self.server.wake_guests();
-                for (key, orbital, request) in self.server.released_completions() {
+                for (key, orbital, request, program) in self.server.released_completions() {
                     let ticket = self.tickets.mint();
-                    let progress = self.server.start(&orbital, request);
+                    let progress = self.server.start_released(&orbital, request, program);
                     self.settle(ticket, Origin::Completion { key }, progress);
                 }
                 pass
@@ -147,7 +148,7 @@ impl HostPort {
                 None => tracing::error!(queued, "the kernel started queued work no port ticket holds"),
             }
         }
-        let items = self.server.take_relayed(now_ms);
+        let items = self.server.take_relayed();
         if !items.is_empty() {
             self.tickets.out.push_back(PortOut::Relayed { items });
         }
@@ -162,7 +163,8 @@ impl HostPort {
             for fired in fired {
                 let ticket = self.tickets.mint();
                 let request = super::server::tick_request(&fired);
-                let progress = self.server.start(&orbital, request);
+                // The program's own firing, opened as the kernel's other own requests are.
+                let progress = self.server.start_boot(&orbital, request);
                 let origin = Origin::Tick { orbital: orbital.clone(), trait_name: fired.trait_name, tick: fired.tick };
                 self.settle(ticket, origin, progress);
             }
@@ -273,6 +275,101 @@ mod tests {
     fn control_a_dispatch_with_no_live_items_relays_nothing_from_the_port() {
         let mut port = own_dispatch(serde_json::json!(["log", "go"]));
         assert_eq!(go_and_wake(&mut port), (Vec::new(), None));
+    }
+
+    #[test]
+    fn r3_a_boot_the_port_posted_is_the_kernels_own_mount() {
+        let mut port = port();
+        port.post(PortIn::Boot { side: ProtocolSide::Start, entity_id: None }, 0);
+        assert_eq!(port.server().get_state("Waiter", None), "on");
+    }
+
+    #[test]
+    fn control_r3_a_request_posted_on_the_port_naming_no_session_is_not_the_program() {
+        let mut port = own_dispatch(serde_json::json!(["persist", "create", "Note", { "title": "x" }, { "emit": { "success": "DONE", "failure": "REFUSED" } }]));
+        let request = EventRequest { event: "GO".to_string(), target_trait: Some("Asker".to_string()), ..Default::default() };
+        port.post(PortIn::Request { orbital: "Desk".to_string(), request: Box::new(request), caller: RequestCaller::default() }, 0);
+        let out = port.take();
+        assert!(matches!(&out, Some(PortOut::Reply { result: Ok(response), .. }) if format!("{response:?}").contains("denied")), "{out:?}");
+    }
+
+    /// A boot-only `Writer` whose `INIT` and `GO` defer a keyed call, whose `DONE` writes a row only the program may
+    /// create, and whose background tick writes one too.
+    fn program_writer() -> HostPort {
+        let call = serde_json::json!(["call-service", "svc", "work", {}, { "key": "k1", "emit": { "success": "DONE", "failure": "FAILED" } }]);
+        let write = serde_json::json!(["persist", "create", "Note", { "title": "x" }, { "emit": { "success": "SAVED", "failure": "DENIED" } }]);
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "create_policy": ["=", "@user.program", true],
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+                "traits": [{ "name": "Writer", "linkedEntity": "Note",
+                    "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": [write.clone()] }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "saved" }, { "name": "denied" }],
+                        "events": [{ "key": "INIT", "name": "INIT" }, { "key": "GO", "name": "GO" }, { "key": "DONE", "name": "DONE" }, { "key": "FAILED", "name": "FAILED" }, { "key": "SAVED", "name": "SAVED" }, { "key": "DENIED", "name": "DENIED" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "INIT", "effects": [call.clone()] },
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": [call] },
+                            { "from": "idle", "to": "idle", "event": "DONE", "effects": [write] },
+                            { "from": "idle", "to": "saved", "event": "SAVED" },
+                            { "from": "idle", "to": "denied", "event": "DENIED" }] } }],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
+        .unwrap();
+        HostPort::new(EmbeddedServer::new(schema).unwrap())
+    }
+
+    /// Answer the one deferred call the port asks for, then post its completion.
+    fn defer_and_complete(port: &mut HostPort) {
+        let mut deferred = 0;
+        while let Some(out) = port.take() {
+            if let PortOut::Asks { flight, requests, .. } = out {
+                deferred += requests.len();
+                let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: crate::resumable::IoAnswer::ServiceDeferred }).collect();
+                port.post(PortIn::Answer { flight, replies }, 0);
+            }
+        }
+        assert_eq!(deferred, 1);
+        let site = CallSite {
+            orbital: None,
+            trait_name: "Writer".to_string(),
+            follow_on: false,
+            entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(),
+            emit: crate::resumable::CallRoutes { success: Some("DONE".to_string()), ..Default::default() },
+        };
+        port.post(PortIn::Completion { site, key: "k1".to_string(), outcome: Ok(Value::Null) }, 0);
+    }
+
+    #[test]
+    fn r3_a_port_completion_of_a_programs_deferred_ask_runs_as_the_program() {
+        let mut port = program_writer();
+        port.post(PortIn::Boot { side: ProtocolSide::Start, entity_id: None }, 0);
+        defer_and_complete(&mut port);
+        assert_eq!(port.server().get_state("Writer", None), "saved");
+    }
+
+    #[test]
+    fn control_r3_a_port_completion_of_a_viewers_deferred_ask_is_not_the_program() {
+        let mut port = program_writer();
+        let request = EventRequest { event: "GO".to_string(), target_trait: Some("Writer".to_string()), ..Default::default() };
+        port.post(PortIn::Request { orbital: "Main".to_string(), request: Box::new(request), caller: RequestCaller::default() }, 0);
+        defer_and_complete(&mut port);
+        assert_ne!(port.server().get_state("Writer", None), "saved");
+    }
+
+    #[test]
+    fn r3_a_tick_the_port_fired_runs_as_the_program() {
+        let mut port = program_writer();
+        port.post(PortIn::Wake, 0);
+        port.post(PortIn::Wake, 1000);
+        assert_eq!(port.server().get_state("Writer", None), "saved");
+    }
+
+    #[test]
+    fn control_r3_a_tick_not_yet_due_on_the_port_writes_nothing() {
+        let mut port = program_writer();
+        port.post(PortIn::Wake, 0);
+        port.post(PortIn::Wake, 500);
+        assert_eq!(port.server().get_state("Writer", None), "idle");
     }
 
     #[test]

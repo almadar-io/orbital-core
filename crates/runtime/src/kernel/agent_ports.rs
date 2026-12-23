@@ -300,9 +300,9 @@ impl crate::kernel::Turn<'_> {
 
     /// `store/sample { entity, fields, limit, guest? }`: up to `limit` raw rows of the entity through the store (the guest's when
     /// `guest` names one), those the entity's read gate lets the asking step read, the named fields of each as cells, with no
-    /// row-shape check. Only a program-session step may ask; a client is refused.
+    /// row-shape check. A viewer's step without program authority is refused.
     fn run_store_sample(&self, effect: &Effect, args: &[Value], ctx: &BindingContext) -> EffectResult {
-        if self.thread_session().is_some() {
+        if !self.step_holds_authority() && ctx.step_role().viewer.is_some() {
             return failure_result(
                 effect,
                 AgentPortFailure::plain("store/sample: only a program-session step may sample the store (not-program-session)"),
@@ -415,6 +415,15 @@ impl crate::kernel::Turn<'_> {
                 if let Err(failure) = self.may_name_at_guest_door("program/inputs", viewer.as_deref(), Act::Read) {
                     return failure_result(effect, failure);
                 }
+                match inputs_reads(&resolved) {
+                    Ok(reads) if reads.trace.is_some() => {
+                        if let Err(failure) = self.may_read_traces_here("program/inputs") {
+                            return failure_result(effect, failure);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => return failure_result(effect, AgentPortFailure::plain(error)),
+                }
                 let _viewer = viewer.as_deref().map(|name| self.enter_session(name));
                 match plan_inputs(
                     &resolved,
@@ -479,6 +488,17 @@ impl crate::kernel::Turn<'_> {
                 &format!("{other} is not an agent-port effect"),
             ),
         }
+    }
+
+    /// `op` reads a trace: failed `denied` unless the calling orbital may (EXEC-BOUND-7).
+    pub(super) fn may_read_traces_here(&self, op: &str) -> Result<(), AgentPortFailure> {
+        let (orbital, _) = self.caller_position();
+        // A step with no orbital holds only the app's grants.
+        let orbital = orbital.as_deref().map_or("", |name| name);
+        self.kernel().may_read_traces(orbital).map_err(|refused| {
+            let failure = crate::agent_ports::guest_failure(refused.kind, format!("{op}: {}", refused.message));
+            AgentPortFailure { error: failure.message, errors: failure.errors }
+        })
     }
 
     /// `reflection` with the runtime reads the options ask for: `state` (each running instance of the orbital's traits,

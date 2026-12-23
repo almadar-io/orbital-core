@@ -26,6 +26,7 @@ impl From<&CallSite> for CallSiteWire {
             },
             asker: None,
             ran_as_ref: None,
+            ask_ref: None,
         }
     }
 }

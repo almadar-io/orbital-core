@@ -337,36 +337,22 @@ impl RuntimeKernel {
         heard.then_some(true)
     }
 
-    /// The emits of `response` whose emitter is program-wide (mounted only on `boot`, EXEC-DIST-9) and that a client-run
-    /// trait listens to: such work belongs to no client, so the host sends them to every browser, which delivers each
-    /// to its own listeners. A boot-only trait never runs in a browser, so its listen is not one a browser hears
-    /// (EXEC-DIST-8).
-    pub fn program_wide_emits(
+    /// The emits of `response` a server step made, session traits included (EXEC-DIST-9): each is a live candidate,
+    /// and which client receives it is decided per client by what its page mounts a listen for. A browser-run trait's
+    /// emit stays in its browser.
+    pub fn server_run_emits(
         &self,
         response: &EventResponse,
     ) -> Vec<orbital_core_base::bus_event::EmittedEvent> {
-        if response.emitted_events.is_empty() {
-            return Vec::new();
-        }
-        let browser_run_traits = self.browser_run_traits();
-        let browser_run = |name: &str| browser_run_traits.contains(name);
         response
             .emitted_events
             .iter()
             .filter(|emitted| {
-                let Some(source) = emitted.source.as_ref() else {
-                    return false;
-                };
-                source
-                    .r#trait
-                    .as_deref()
-                    .is_some_and(|emitter| self.program_wide(emitter))
-                    && self
-                        .program()
-                        .listeners
-                        .matching(&emitted.event, source)
-                        .iter()
-                        .any(|l| browser_run(&l.trait_name))
+                emitted.source.as_ref().is_some_and(|source| {
+                    source.r#trait.as_deref().is_some_and(|emitter| {
+                        self.program().trait_definitions.contains_key(emitter) && !self.listens_in_browser(emitter)
+                    })
+                })
             })
             .cloned()
             .collect()
@@ -432,8 +418,9 @@ impl RuntimeKernel {
         if !self.a_browser_takes(completing, &response) {
             return None;
         }
-        let program_wide = self.program_wide_emits(&response);
-        response.emitted_events.retain(|emitted| !program_wide.contains(emitted));
+        response.emitted_events.retain(|emitted| {
+            !emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()).is_some_and(|emitter| self.program_wide(emitter))
+        });
         Some(response)
     }
 

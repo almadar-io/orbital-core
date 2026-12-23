@@ -408,10 +408,12 @@ fn a_single_persist_read_with_a_membership_fault_fails_the_same_way_as_one_in_a_
 }
 
 /// `ChatMessage` created only by the program (`@create server` beside a `@create` that reads `@held`), `Chat` a `boot`
-/// trait, so its own dispatch is a program-session step.
+/// trait stating `stepOwner: program`, so its step is the program's.
 fn program_created_schema() -> OrbitalSchema {
     let mut program = serde_json::to_value(schema_creating_under(held())).unwrap();
     program["orbitals"][0]["entity"]["access_waivers"] = json!({ "create_server": "the program creates it" });
+    program["orbitals"][0]["traits"][0]["config"] =
+        json!({ "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } });
     program["orbitals"][0]["pages"] = json!([{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Chat" }] }]);
     from_json_value(&program).unwrap()
 }

@@ -20,18 +20,14 @@ pub(super) enum RunTrace {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// `ctx` as the running step's effects read it: where the step runs, whether its trait is the guest's declared seed
-    /// writer, and whether only the server's own endpoints mount it (EXEC-FIELD-2), on top of the program-step flag and run
-    /// its context already carries.
+    /// `ctx` as the running step's effects read it: where the step runs and whether its trait is the guest's declared seed
+    /// writer, on top of the program-step flag and run its context already carries. A trait's declared `stepOwner` decides
+    /// the flag first.
     fn step_effects_context<'a>(&self, ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
         let (client_step, seed_writer) = (self.step_runs_in_client(), self.step_is_seed_writer());
         let role = ctx.step_role();
         let owner = self.step_declared_owner();
-        let program_step = match owner {
-            Some(orbital_core_base::schema::types::StepOwner::Program) => true,
-            Some(_) => false,
-            None => role.program_step || self.step_is_endpoint(),
-        };
+        let program_step = self.authority_or(role.program_step);
         let fact_holds = match &*ctx.user {
             Value::Object(fields) if program_step => fields.get("program") == Some(&Value::Bool(true)),
             Value::Object(fields) => !fields.contains_key("program"),
@@ -45,7 +41,7 @@ impl crate::kernel::Turn<'_> {
             _ if program_step => crate::entity_access::with_program_fact(ctx),
             Value::Object(fields) => {
                 let mut fields = (**fields).clone();
-                fields.remove("program");
+                fields.shift_remove("program");
                 let mut stripped = ctx.clone();
                 stripped.set_user(Value::object(fields));
                 stripped
@@ -381,8 +377,14 @@ impl crate::kernel::Turn<'_> {
         declared.filter(|owner| !tick || *owner == orbital_core_base::schema::types::StepOwner::Program)
     }
 
-    fn step_is_endpoint(&self) -> bool {
-        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.kernel().endpoint_step(trait_name))
+    /// Whether the running step holds program authority: its trait's declared `stepOwner` decides, else the turn's
+    /// recorded program step. Authority only; never a choice of placement.
+    pub(crate) fn step_holds_authority(&self) -> bool {
+        self.authority_or(self.program_step())
+    }
+
+    fn authority_or(&self, recorded: bool) -> bool {
+        self.step_declared_owner().map_or(recorded, |owner| owner == orbital_core_base::schema::types::StepOwner::Program)
     }
 
     /// Whether the running step's trait runs in the client (`[client]`): the step the read gate refuses an `@read server` entity (`entity_access::read_gate`).
@@ -885,7 +887,7 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// A substrate read for the `clientId` its options name: failed `denied` when this step may not name it.
+    /// A substrate trace read, or a read for the `clientId` its options name: failed `denied` when this step may not.
     fn substrate_session_refusal(&self, effect: &Effect) -> Option<EffectResult> {
         let Effect::Custom { name, args, .. } = effect else { return None };
         let options = match name.as_str() {
@@ -894,8 +896,12 @@ impl crate::kernel::Turn<'_> {
             _ => return None,
         };
         let Some(Value::Object(options)) = options else { return None };
-        let named = options.get("clientId").and_then(Value::as_str)?;
-        let failure = self.may_name_at_guest_door(name, Some(named), super::session_grant::Act::Read).err()?;
+        let traced = name == "program/live" && options.get("kind").and_then(Value::as_str) == Some("trace");
+        let named = options.get("clientId").and_then(Value::as_str);
+        let failure = traced
+            .then(|| self.may_read_traces_here(name).err())
+            .flatten()
+            .or_else(|| self.may_name_at_guest_door(name, named, super::session_grant::Act::Read).err())?;
         let mut refused = EffectResult::failed(effect.clone(), &failure.error);
         refused.return_value = Some(Value::array(failure.errors));
         Some(refused)

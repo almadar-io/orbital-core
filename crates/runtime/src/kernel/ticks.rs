@@ -278,6 +278,12 @@ impl crate::kernel::Turn<'_> {
             .and_then(|ticks| ticks.iter().find(|t| t.name == tick_name))
             .ok_or_else(|| KernelError::TickNotFound { trait_name: trait_name.to_string(), tick: tick_name.to_string() })?;
 
+        // A tick no session owns belongs to no viewer, and is the program's unless its trait states another owner.
+        let program_owned = trait_def.declared_step_owner().is_none_or(|owner| owner == orbital_core_base::schema::types::StepOwner::Program);
+        let viewerless = crate::kernel::Turn::viewerless_tick(true, self.thread_context().session_held());
+        let entered = (viewerless && (self.program_step() != program_owned || !self.on_seam()))
+            .then(|| self.enter_viewerless_tick_step(program_owned));
+
         let (current_state, entered_at) = self
             .create_instance_then(trait_name, state_entity, stamp.now as i64, |state| (state.current_state.clone(), state.entered_at))
             .map_err(|e| KernelError::Internal(e.to_string()))?;
@@ -373,7 +379,7 @@ impl crate::kernel::Turn<'_> {
         }
 
         let site = super::dispatch::StepSite::enter_unframed(self, &ctx, trait_name, entity_id, false);
-        let tick_step = self.enter_tick_step();
+        let tick_step = entered.is_none().then(|| self.enter_tick_step());
         let executed = self.execute_effects_traced(&tick.effects, &ctx, None, super::step_effects::RunTrace::Dropped);
         drop(tick_step);
         drop(site);
@@ -1185,6 +1191,32 @@ mod tests {
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || done.send(run()));
         result.recv_timeout(std::time::Duration::from_secs(5)).expect("the run did not end")
+    }
+
+    /// What a tick of a `boot` trait whose `stepOwner` defaults to `owner` reads of `@user.program`.
+    fn ticked_as_program(owner: &str) -> serde_json::Value {
+        let program = json!({ "name": "ticked", "typeContractVersion": 1, "orbitals": [{
+            "name": "Clock",
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "boolean" }] },
+            "traits": [{ "name": "Pulse", "linkedEntity": "Beat", "config": { "stepOwner": { "type": "string", "default": owner } },
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] },
+                "ticks": [{ "name": "beat", "interval": 3_600_000, "runsInBackground": true, "effects": [["set", "@entity.seen", ["=", "@user.program", true]]] }] }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Pulse" }] }] }] });
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.serve_here();
+        kernel.register_schema(from_json_value(&program).expect("the program reads")).expect("the program registers");
+        let ran = kernel.program_turn().process_tick("Pulse", None, "beat").expect("the tick runs");
+        value_to_json(&ran.entity_data.to_value())["seen"].clone()
+    }
+
+    #[test]
+    fn a_viewerless_tick_of_a_trait_stating_the_viewer_is_no_program_step() {
+        assert_eq!(bounded(|| ticked_as_program("viewer")), json!(false));
+    }
+
+    #[test]
+    fn control_a_viewerless_tick_of_a_trait_stating_program_is_a_program_step() {
+        assert_eq!(bounded(|| ticked_as_program("program")), json!(true));
     }
 
     /// `GO` posted by a host that answers every ask until the dispatch replies: the service asks it saw, and whether

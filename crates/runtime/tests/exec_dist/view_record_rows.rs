@@ -67,6 +67,13 @@ fn send(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
     }
 }
 
+/// The program's own step, sealed into its record: an unnamed host request is a visitor's, whose rows end with it.
+fn program_send(server: &EmbeddedServer, event: &str, key: &str) {
+    let payload: Value = from_json_value(&json!({ "key": key, "n": 1 })).unwrap();
+    let outcomes = crate::support::door::run(&server.kernel().program_turn(), "Caller", None, event, payload).unwrap();
+    let _ = server.kernel().program_turn().response_for(&outcomes, "Caller", event);
+}
+
 fn record_frames(server: &EmbeddedServer) -> u64 {
     let tables = value_to_json(&server.kernel().tables_fact());
     tables
@@ -96,7 +103,7 @@ fn a_row_dropped_before_its_dispatch_seals_leaves_no_frame_in_the_program_record
     let server = EmbeddedServer::new(schema()).unwrap();
     for n in 0..ROWS {
         let key = format!("conn-{n}");
-        send(&server, request("GO", &key, None));
+        program_send(&server, "GO", &key);
         let payload: Value = from_json_value(&json!({ "key": key.as_str() })).unwrap();
         let outcomes = crate::support::door::run(&server.kernel().program_turn(), "Caller", None, "BACK", payload).unwrap();
         assert!(server.kernel().program_turn().get_state("PerKey", Some(key.as_str())).is_none(), "control: the quiet row was dropped");
@@ -113,8 +120,8 @@ fn control_rows_sealed_by_their_own_dispatch_leave_no_frame_in_the_program_recor
     let server = EmbeddedServer::new(schema()).unwrap();
     for n in 0..ROWS {
         let key = format!("conn-{n}");
-        send(&server, request("GO", &key, None));
-        send(&server, request("BACK", &key, None));
+        program_send(&server, "GO", &key);
+        program_send(&server, "BACK", &key);
     }
     assert_eq!(held_row_frames(&server), Vec::<String>::new());
     assert!(record_frames(&server) < ROWS as u64, "{}", record_frames(&server));

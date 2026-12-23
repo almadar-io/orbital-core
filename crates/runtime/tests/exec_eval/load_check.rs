@@ -98,10 +98,13 @@ fn a_report_mode_registration_counts_one_finding_and_still_registers() {
 }
 
 #[test]
-fn an_off_kernel_runs_no_check() {
-    let kernel = kernel(LoadCheck::Off);
-    kernel.register_schema(program(id_only(), on_go(json!([["emit"]])))).expect("off registers");
-    assert_eq!(table(&kernel, "loadCheckFindings"), 0.0);
+fn a_report_kernel_registers_a_flawed_program_and_counts_it() {
+    let flawed = kernel(LoadCheck::Report);
+    flawed.register_schema(program(id_only(), on_go(json!([["emit"]])))).expect("report registers");
+    assert_eq!(table(&flawed, "loadCheckFindings"), 1.0);
+    let clean = kernel(LoadCheck::Report);
+    clean.register_schema(program(id_only(), on_go(json!([["emit", "DONE"]])))).expect("a clean program registers");
+    assert_eq!(table(&clean, "loadCheckFindings"), 0.0, "control: a clean program counts none");
 }
 
 #[test]

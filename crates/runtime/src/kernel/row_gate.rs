@@ -5,7 +5,7 @@ use super::*;
 use crate::effects::live_push::StreamItem;
 use crate::effects::response::{response_entry, EventResponse, ServerEffectKind};
 use crate::process_result::ProcessEventResult;
-use crate::entity_access::{ReadFault, ReadScope};
+use crate::entity_access::{Judge, ReadFault, ReadScope};
 use orbital_core_base::bus_event::RowTag;
 use orbital_core_base::ir::types::{payload_tuple_slots, payload_type_shape, OirType};
 use orbital_core_base::language::program_types::program_type_field;
@@ -356,11 +356,6 @@ fn is_keyed_tombstone(value: &Value) -> bool {
     value.get("deletedRef").is_some() && is_tombstone(value)
 }
 
-/// A client's post relayed to peers: the embedded server's relay alone marks a source this way.
-fn relayed_post(source: &BusEventSource) -> bool {
-    source.from_bridge == Some(true) && source.tick.is_some()
-}
-
 impl RuntimeKernel {
     /// Record every entity's own row positions, once per registration, over all registered entities.
     pub(super) fn register_entity_row_sites(next: &mut super::program_snapshot::ProgramSnapshot) -> Result<(), KernelError> {
@@ -420,14 +415,14 @@ impl RuntimeKernel {
 
     /// THE filter: keep only what `viewer` may read of `value`, rows of `entity`. A list loses its refused rows; a
     /// refused single row becomes `Value::Null`. A row that cannot be judged is the fault.
-    pub(crate) fn retain_rows(&self, entity: &str, value: &mut Value, viewer: &Value) -> Result<(), ReadFault> {
+    pub(crate) fn retain_rows(&self, entity: &str, value: &mut Value, viewer: Judge<'_>) -> Result<(), ReadFault> {
         self.strip_value(value, &[], entity, &Holds::One, viewer, false)?;
         Ok(())
     }
 
     /// `rows` without the refused ones, each kept row's own nested rows judged; `None` when nothing changes. A
     /// non-object (a relation's id) is no row.
-    fn rows_kept(&self, entity: &str, rows: &[Value], viewer: &Value) -> Result<Option<Vec<Value>>, ReadFault> {
+    fn rows_kept(&self, entity: &str, rows: &[Value], viewer: Judge<'_>) -> Result<Option<Vec<Value>>, ReadFault> {
         let objects: Vec<Value> = rows.iter().filter(|row| row.is_object()).cloned().collect();
         if objects.is_empty() {
             return Ok(None);
@@ -467,7 +462,7 @@ impl RuntimeKernel {
 
     /// The rows a kept row of `entity` holds, at the positions its declared fields give. Ends because each site
     /// descends at least one field of a finite value.
-    fn strip_nested(&self, entity: &str, row: &mut Value, viewer: &Value) -> Result<bool, ReadFault> {
+    fn strip_nested(&self, entity: &str, row: &mut Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
         let program = self.program();
         let sites = program.row_emit_sites.get(ENTITY_SITES).and_then(|by_entity| by_entity.get(entity));
         let mut changed = false;
@@ -507,7 +502,7 @@ impl RuntimeKernel {
         path: &[Step],
         entity: &str,
         holds: &Holds,
-        viewer: &Value,
+        viewer: Judge<'_>,
         drop_field: bool,
     ) -> Result<bool, ReadFault> {
         let Some((head, rest)) = path.split_first() else { return self.strip_held(value, entity, holds, viewer) };
@@ -562,7 +557,7 @@ impl RuntimeKernel {
     }
 
     /// The end of a site's path: the container `holds` names, whose rows are judged.
-    fn strip_held(&self, value: &mut Value, entity: &str, holds: &Holds, viewer: &Value) -> Result<bool, ReadFault> {
+    fn strip_held(&self, value: &mut Value, entity: &str, holds: &Holds, viewer: Judge<'_>) -> Result<bool, ReadFault> {
         if let Some(rows) = value.as_boxed_list() {
             let Some(kept) = self.rows_kept(entity, rows, viewer)? else { return Ok(false) };
             *value = Value::array(kept);
@@ -605,7 +600,7 @@ impl RuntimeKernel {
     }
 
     /// Whether `viewer` may not read the object `row` of `entity`.
-    fn row_unreadable(&self, entity: &str, row: &Value, viewer: &Value) -> Result<bool, ReadFault> {
+    fn row_unreadable(&self, entity: &str, row: &Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
         if is_keyed_tombstone(row) {
             return self.notice_unreadable(entity, row, viewer);
         }
@@ -616,7 +611,7 @@ impl RuntimeKernel {
 
     /// Whether `viewer` could not read the row a delete notice of `entity` stands for. A row no longer held, or a key
     /// this kernel did not mint, withholds the notice.
-    fn notice_unreadable(&self, entity: &str, notice: &Value, viewer: &Value) -> Result<bool, ReadFault> {
+    fn notice_unreadable(&self, entity: &str, notice: &Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
         let scope = self.client_read_gate(entity);
         if matches!(scope, ReadScope::Refused(_)) {
             return Ok(true);
@@ -632,7 +627,7 @@ impl RuntimeKernel {
     }
 
     /// Keep the ids of `reference` whose rows `viewer` may read now. Answers whether any was dropped.
-    fn retain_ids(&self, entity: &str, reference: &mut orbital_core_base::row_set::RowSetRef, viewer: &Value) -> Result<bool, ReadFault> {
+    fn retain_ids(&self, entity: &str, reference: &mut orbital_core_base::row_set::RowSetRef, viewer: Judge<'_>) -> Result<bool, ReadFault> {
         let before = reference.ids.len();
         match self.client_read_gate(entity) {
             ReadScope::Unscoped => return Ok(false),
@@ -665,7 +660,7 @@ impl RuntimeKernel {
     }
 
     /// One persisted row or delete notice. Answers whether it was refused.
-    fn row_refused(&self, entity: &str, row: &Value, viewer: &Value) -> Result<bool, ReadFault> {
+    fn row_refused(&self, entity: &str, row: &Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
         if is_tombstone(row) {
             return self.notice_unreadable(entity, row, viewer);
         }
@@ -673,7 +668,7 @@ impl RuntimeKernel {
     }
 
     /// A `{ data, before }` envelope: each is one row, a refused one is removed.
-    fn strip_before_envelope(&self, entity: &str, envelope: &mut Value, viewer: &Value) -> Result<(), ReadFault> {
+    fn strip_before_envelope(&self, entity: &str, envelope: &mut Value, viewer: Judge<'_>) -> Result<(), ReadFault> {
         for key in ["data", "before"] {
             let Some(row) = envelope.get(key) else { continue };
             if self.row_refused(entity, row, viewer)? {
@@ -693,7 +688,7 @@ impl RuntimeKernel {
     }
 
     /// A batch summary loses each refused operation; its counts stay.
-    fn strip_batch(&self, summary: &mut Value, viewer: &Value) -> Result<(), ReadFault> {
+    fn strip_batch(&self, summary: &mut Value, viewer: Judge<'_>) -> Result<(), ReadFault> {
         let Some(operations) = summary.get("operations").and_then(Value::as_boxed_list) else { return Ok(()) };
         let mut kept = Vec::with_capacity(operations.len());
         let mut changed = false;
@@ -723,7 +718,7 @@ impl RuntimeKernel {
         source: Option<&BusEventSource>,
         event: &str,
         payload: &mut Option<Value>,
-        viewer: &Value,
+        viewer: Judge<'_>,
     ) -> Result<(), ReadFault> {
         let Some(value) = payload.as_mut() else { return Ok(()) };
         let Some(source) = source else { return Ok(()) };
@@ -743,24 +738,13 @@ impl RuntimeKernel {
                 for site in sites.into_iter().flatten() {
                     self.strip_value(value, &site.path, &site.entity, &site.holds, viewer, true)?;
                 }
-                if let Some(stamped) = source.r#trait.as_deref().filter(|_| relayed_post(source)) {
-                    for (other, events) in program.row_emit_sites.iter() {
-                        let Some(sites) = events.get(event).filter(|_| other != stamped) else { continue };
-                        if !self.heard_beside(stamped, other, event) {
-                            continue;
-                        }
-                        for site in sites {
-                            self.strip_value(value, &site.path, &site.entity, &site.holds, viewer, true)?;
-                        }
-                    }
-                }
             }
         }
         Ok(())
     }
 
     /// Strip every row `response` carries to a client viewing as `viewer`.
-    pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: &Value, receiver: Receiver) -> Result<(), ReadFault> {
+    pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: Judge<'_>, receiver: Receiver) -> Result<(), ReadFault> {
         for (entity, rows) in response.data.iter_mut().flatten() {
             if let Some(kept) = self.rows_kept(entity, rows, viewer)? {
                 *rows = kept;
@@ -832,8 +816,7 @@ impl RuntimeKernel {
     /// The entity-level door of an item pushed or answered to a client. A source naming no registered trait is the
     /// fault. The causing client keeps its own row-less items; to any other, an item holding no row (no [`RowTag`]
     /// and no declared site, or no payload) is withheld when its emitter's entity, or for a tick that of any trait declaring it, is `@read none` or `@read server`. No row is
-    /// built and no rule runs. A relayed post is also withheld for any other emitter it may be that holds no row and
-    /// is closed.
+    /// built and no rule runs. The closed-entity gate waits for lint.
     pub(crate) fn item_admitted(
         &self,
         source: Option<&BusEventSource>,
@@ -860,13 +843,6 @@ impl RuntimeKernel {
                 .and_then(|entity| program.entity_policies.get(entity))
                 .is_some_and(|p| p.read_server.is_some() || p.waives(PersistOperation::Read))
         };
-        let beside_closed = relayed_post(source)
-            && program.trait_definitions.iter().any(|(other, def)| {
-                other != name && closed(def) && !holds_row(other) && self.heard_beside(name, other, event)
-            });
-        if beside_closed {
-            return Ok(false);
-        }
         if holds_row(name) {
             return Ok(true);
         }
@@ -967,13 +943,17 @@ mod tests {
         value(json!({ "id": "ana" }))
     }
 
+    fn viewing(user: &Value) -> Judge<'_> {
+        Judge { user, program: false }
+    }
+
     fn two_rows() -> serde_json::Value {
         json!([{ "id": "1", "owner": "ana" }, { "id": "2", "owner": "bo" }])
     }
 
     fn filtered(entity: &str, json: serde_json::Value) -> Value {
         let mut held = value(json);
-        kernel().retain_rows(entity, &mut held, &ana()).unwrap();
+        kernel().retain_rows(entity, &mut held, viewing(&ana())).unwrap();
         held
     }
 
@@ -1029,12 +1009,12 @@ mod tests {
     #[test]
     fn a_row_that_cannot_be_judged_is_the_fault() {
         let mut held = value(two_rows());
-        assert!(kernel().retain_rows("Broken", &mut held, &ana()).is_err());
+        assert!(kernel().retain_rows("Broken", &mut held, viewing(&ana())).is_err());
     }
 
     fn stripped(source: BusEventSource, json: serde_json::Value) -> Option<Value> {
         let mut payload = Some(value(json));
-        kernel().strip_payload(Some(&source), "SENT", &mut payload, &ana()).unwrap();
+        kernel().strip_payload(Some(&source), "SENT", &mut payload, viewing(&ana())).unwrap();
         payload
     }
 
@@ -1069,7 +1049,7 @@ mod tests {
         let notice = value(json!({ "id": "9", "deleted": true, "deletedRef": &*key }));
         let wire = serde_json::to_string(&notice).unwrap();
         let mut payload = Some(orbital_core_base::json_value::parse_deep_json(&wire, "item").unwrap());
-        kernel.strip_payload(Some(&tagged(RowTag::Entity("Secret".into()), false)), "SENT", &mut payload, &ana()).unwrap();
+        kernel.strip_payload(Some(&tagged(RowTag::Entity("Secret".into()), false)), "SENT", &mut payload, viewing(&ana())).unwrap();
         payload
     }
 
@@ -1100,7 +1080,7 @@ mod tests {
         };
         let (mine, theirs) = (entry("1", "ana"), entry("2", "bo"));
         let mut payload = Some(value(json!({ "operations": [mine.clone(), theirs] })));
-        kernel.strip_payload(Some(&tagged(RowTag::Batch, false)), "SENT", &mut payload, &ana()).unwrap();
+        kernel.strip_payload(Some(&tagged(RowTag::Batch, false)), "SENT", &mut payload, viewing(&ana())).unwrap();
         assert_eq!(payload, Some(value(json!({ "operations": [mine] }))));
     }
 
@@ -1138,7 +1118,7 @@ mod tests {
             let wire = serde_json::to_string(&response).unwrap();
             response = orbital_core_base::json_value::parse_deep_json(&wire, "response_json").unwrap();
         }
-        kernel.strip_response(&mut response, &ana(), Receiver::Causing).unwrap();
+        kernel.strip_response(&mut response, viewing(&ana()), Receiver::Causing).unwrap();
         response.effect_results.and_then(|mut results| results.pop()).and_then(|result| result.data)
     }
 
@@ -1188,7 +1168,7 @@ mod tests {
         let fields = || ValueMap::from_iter([("secrets".into(), value(two_rows())), ("other".into(), value(two_rows()))]);
         let ops = vec![FrameOp::Put { frame: "Boarding".into(), fields: fields() }];
         let mut response = EventResponse { frames: Some(FrameDelta { ops, ..Default::default() }), ..Default::default() };
-        kernel().strip_response(&mut response, &ana(), Receiver::Causing).unwrap();
+        kernel().strip_response(&mut response, viewing(&ana()), Receiver::Causing).unwrap();
         let Some(FrameOp::Put { fields, .. }) = response.frames.as_ref().and_then(|d| d.ops.first()) else { panic!("the op stays") };
         assert_eq!(fields.get("secrets"), Some(&value(json!([{ "id": "1", "owner": "ana" }]))));
         assert_eq!(fields.get("other"), Some(&value(two_rows())), "control: a field that is no site");
@@ -1232,7 +1212,7 @@ mod tests {
     fn typed(payload: serde_json::Value, aliases: serde_json::Value, sent: serde_json::Value) -> Value {
         let mut held = Some(value(sent));
         let kernel = typed_kernel(payload, aliases).unwrap();
-        kernel.strip_payload(Some(&BusEventSource::from_trait("Typed")), "SENT", &mut held, &ana()).unwrap();
+        kernel.strip_payload(Some(&BusEventSource::from_trait("Typed")), "SENT", &mut held, viewing(&ana())).unwrap();
         held.unwrap()
     }
 
@@ -1381,7 +1361,7 @@ mod tests {
         let kernel = atom_alone("TimeEntry").unwrap();
         let sent = json!({ "data": [{ "id": "1" }], "before": { "id": "1" } });
         let mut payload = Some(value(sent.clone()));
-        kernel.strip_payload(Some(&BusEventSource::from_trait("Logger")), "SENT", &mut payload, &ana()).unwrap();
+        kernel.strip_payload(Some(&BusEventSource::from_trait("Logger")), "SENT", &mut payload, viewing(&ana())).unwrap();
         assert_eq!(payload, Some(value(sent)));
     }
 

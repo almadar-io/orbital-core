@@ -1331,6 +1331,58 @@ fn control_a_client_only_route_nobody_listens_to_posts_nothing() {
     assert!(mount.legs.is_empty() && mount.stateful_legs.is_empty());
 }
 
+fn board_schema(watcher_listens: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "board",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Watcher", "dispatch": "client", "listens": watcher_listens,
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT" },
+                        { "from": "idle", "to": "idle", "event": "SAVED" }] } },
+                { "name": "Feed", "linkedEntity": "Note", "emits": [{ "event": "SAVED", "scope": "external" }],
+                  "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["fetch", "Note", {}]] }] } }
+            ],
+            "pages": [{ "name": "Wall", "path": "/wall", "traits": [{ "ref": "Watcher" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn wall_mount(watcher_listens: serde_json::Value) -> orbital_core_runtime::embed::wire::MountWire {
+    let k = EmbeddedKernel::new(board_schema(watcher_listens), "c1").unwrap();
+    k.mount(vec!["Watcher".to_string()]).unwrap();
+    k.dispatch_route_mount(Some("/wall"), &[seed("Watcher")], None, Value::Null).unwrap()
+}
+
+#[test]
+fn a_split_page_with_no_server_trait_still_records_its_mount_and_hears_a_server_emit() {
+    let listens = json!([{ "event": "SAVED", "triggers": "SAVED", "source": { "kind": "trait", "trait": "Feed" } }]);
+    let mount = wall_mount(listens.clone());
+    assert_eq!(mount.legs.len(), 1, "one route-only leg");
+    assert_eq!(mount.stateful_legs.len(), 1);
+    assert_eq!(mount.legs[0].leg.mount.as_ref().map(Vec::len), Some(0));
+    assert_eq!(mount.legs[0].leg.route.as_deref(), Some("/wall"));
+
+    let server = orbital_core_runtime::embed::EmbeddedServer::new(board_schema(listens)).unwrap();
+    server.start("Board", mount.legs[0].leg.clone()).unwrap();
+    let item = json!({ "event": "SAVED", "payload": {}, "source": { "orbital": "Board", "trait": "Feed" } }).to_string();
+    assert!(server.live_item_for_client(&item, Some("c1")).unwrap().is_some(), "the client mounted a listener of Feed");
+}
+
+#[test]
+fn control_a_page_whose_browser_traits_listen_to_nothing_posts_no_extra_leg() {
+    let mount = wall_mount(json!([]));
+    assert!(mount.legs.is_empty() && mount.stateful_legs.is_empty());
+}
+
 fn focus_schema(display_effects: serde_json::Value) -> OrbitalSchema {
     from_json_value(&json!({
         "name": "plan",

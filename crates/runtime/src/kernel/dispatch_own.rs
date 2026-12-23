@@ -80,7 +80,8 @@ fn own_answer(kernel: &Arc<RuntimeKernel>, asker: &Asker, own: OwnDispatch, row:
     let session = turn.thread_session();
     let mut pushed = response.clone();
     turn.seal_pushed(&own.trait_name, &mut pushed, &outcomes, session.as_deref());
-    let tab = asker.client().or(session.as_deref());
+    // A program-wide asker steps in the program session; its live items still come from who asked.
+    let tab = asker.client().or(asker.session());
     let mut items = kernel.live_items_of(&pushed, tab);
     let ran = HostRan { orbital: None, trait_name: &own.trait_name, event: &own.event, payload: &own.payload, entity_id: Some(row) };
     items.extend(kernel.host_dispatch_item(&ran, pushed, tab));
@@ -458,7 +459,7 @@ mod tests {
         let served = served_keyed(vec![keyed("Desk.Target.HIT", "k1")]);
         let scope = served.sink.begin_dispatch_for(Some("tab-1"));
         scope.turn(&served.kernel, Some("s1")).dispatch("Asker", None, "GO", Value::Null).expect("GO dispatches");
-        completed(&served, Some("s1"));
+        completed(&served, None);
         let origins: Vec<_> = served.live.lock().iter().flatten().filter(|item| item.event == "NOTE_SAVED").map(|item| item.origin_client_id.clone()).collect();
         assert_eq!(origins, [Some("tab-1".to_string())]);
     }
@@ -738,9 +739,12 @@ mod tests {
     }
 
     #[test]
-    fn control_a_delivery_that_writes_nothing_publishes_no_live_item() {
+    fn a_deliverys_emit_with_no_write_reaches_no_client_that_mounted_no_listen() {
         let served = served_inbound(deliver_who(None), says_who(), true);
         go(&served, None);
-        assert!(served.live.lock().iter().all(|batch| batch.is_empty()));
+        let items: Vec<_> = served.live.lock().iter().flatten().cloned().collect();
+        let handed: Vec<_> = items.iter().map(|item| (item.event.as_str(), item.target)).collect();
+        assert_eq!(handed, [("ANSWERED", crate::effects::LiveTarget::Peers)]);
+        assert!(items.iter().all(|item| served.kernel.live_item_for(item, "tab-1").is_none()));
     }
 }

@@ -165,8 +165,8 @@ fn a_record_the_head_holds_many_times_is_written_once_and_decodes_to_the_plain_a
 #[test]
 fn control_a_head_that_repeats_nothing_has_no_definition() {
     let server = server();
-    let response = go(&server);
-    let body = server.kernel().framed_answer(response.clone()).unwrap().1;
+    let told = *go(&server).client_view.expect("an answer carries what its caller is told");
+    let body = server.kernel().framed_answer(told).unwrap().1;
     let (head, _) = unframe(&body).unwrap();
     assert!(!String::from_utf8_lossy(head).contains("$def"), "{}", String::from_utf8_lossy(head));
 }

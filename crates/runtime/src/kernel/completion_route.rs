@@ -121,7 +121,7 @@ impl crate::kernel::Turn<'_> {
         let kernel = self.kernel();
         // G-CROSS-1073: a browser-run trait's completion, landing in the program session for a viewer, steps in that viewer's session.
         let viewer = self.thread_asker().filter(|asker| self.thread_session().is_none() && kernel.browser_runs(&site.trait_name) && !kernel.session_ended(asker));
-        let program_step = viewer.is_none() && self.route_program_step(site);
+        let program_step = viewer.is_none() && self.program_step();
         let (start_site, event, payload) = (site.clone(), route.event.clone(), route.payload.clone());
         let name = DispatchName::Event { trait_name: site.trait_name.clone(), event: route.event.clone() };
         let start = DispatchStart::new(name, move |turn| turn.start_route_as(&start_site, &event, payload, program_step));
@@ -176,17 +176,7 @@ impl crate::kernel::Turn<'_> {
 
     /// Start the run of `route`'s event on its site's row.
     pub(crate) fn start_route(&self, site: &CallSite, route: &RouteRun) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_route_as(site, &route.event, route.payload.clone(), self.route_program_step(site))
-    }
-
-    // EXEC-OWNER-1, EXEC-FIELD-3: a completion steps as the step that asked did; a viewer's step, signed in or not, is
-    // never made the program's by the trait it lands on (G-ORBITAL-CORE-236, G-ORBITAL-CORE-611).
-    fn route_program_step(&self, site: &CallSite) -> bool {
-        if self.program_step() {
-            return true;
-        }
-        let (acting, continues) = self.program_session_step(&site.trait_name);
-        acting || continues
+        self.start_route_as(site, &route.event, route.payload.clone(), self.program_step())
     }
 
     fn start_route_as(&self, site: &CallSite, event: &str, payload: Value, program_step: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
@@ -332,7 +322,7 @@ pub(crate) enum RouteEnd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity_source::InMemoryEntityCache;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::resumable::CallRoutes;
     use orbital_core_base::json_value::from_json_value;
     use orbital_core_base::schema::types::OrbitalSchema;
@@ -524,19 +514,19 @@ mod tests {
     }
 
     /// A kernel whose boot page's `Booter` creates `@create server` rows.
-    fn booting_kernel() -> Arc<RuntimeKernel> {
+    fn booting_kernel(store: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
         let schema: OrbitalSchema = from_json_value(&serde_json::json!({
             "name": "App",
             "typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Note", "persistence": "runtime", "access_waivers": { "create_server": "the program's own rows" }, "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [{ "name": "Booter", "linkedEntity": "Note", "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "DONE" }] } }],
+                    "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "DONE", "effects": [["persist", "create", "Note", { "id": "n1" }]] }] } }],
                 "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Booter" }] }]
             }]
         }))
         .unwrap();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, KernelConfig::default());
         kernel.register_schema(schema).unwrap();
         kernel
     }
@@ -545,18 +535,72 @@ mod tests {
         CallSite { trait_name: "Booter".to_string(), ..site(None) }
     }
 
+    /// `Booter`'s completion, started on `turn`: its row write parks on the store.
+    fn booter_completion(turn: &crate::kernel::Turn<'_>) -> Progress<DispatchOutcomes> {
+        let route = turn.begin_route(&booter_site(), "DONE".to_string(), Value::Null, false).expect("Booter's route begins");
+        turn.start_route(&booter_site(), &route).expect("Booter's route starts")
+    }
+
+    /// Whether the started completion was refused its `@create server` row, the store answering its asks.
+    fn booter_completion_denied(kernel: &RuntimeKernel, store: Arc<dyn EntitySource>, started: Progress<DispatchOutcomes>) -> bool {
+        let host = crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            Arc::new(crate::os_host::OsHandles::default()),
+        );
+        let outcomes = crate::resumable::drive_blocking(kernel, started, &|request| host.answer(&crate::kernel::Answering::outside(), request))
+            .expect("Booter's route runs to its end");
+        let ran: Vec<_> = outcomes.iter().flat_map(|(_, result)| result.effect_results.iter()).collect();
+        assert!(!ran.is_empty(), "DONE ran no effect: {outcomes:?}");
+        ran.iter().any(|effect| effect.code == Some(crate::effects::response::ServerEffectCode::Denied))
+    }
+
+    /// `Booter`'s completion resumed in the program session for the asker `tab-1`.
+    fn asked_completion_denied(program_step: bool) -> bool {
+        let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
+        let kernel = booting_kernel(store.clone());
+        let turn = kernel.program_turn();
+        let started = {
+            let asked = turn.thread_context().resumed_as(None, Some(Arc::from("tab-1")), program_step, false, false);
+            let _resumed = turn.enter_context(&asked);
+            booter_completion(&turn)
+        };
+        booter_completion_denied(&kernel, store, started)
+    }
+
+    #[test]
+    fn r3_a_completion_for_an_asker_is_not_a_program_step() {
+        assert!(asked_completion_denied(false));
+    }
+
+    #[test]
+    fn control_a_program_steps_completion_for_an_asker_is_a_program_step() {
+        assert!(!asked_completion_denied(true));
+    }
+
     #[test]
     fn a_signed_out_visitors_keyed_completion_on_a_guest_boot_trait_is_not_a_program_step() {
-        let kernel = booting_kernel();
+        let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
+        let kernel = booting_kernel(store.clone());
         let turn = kernel.program_turn();
-        let viewer = turn.host_viewer(None);
-        let _visitor = turn.enter_host_viewer(&viewer);
-        assert!(!turn.route_program_step(&booter_site()));
+        let started = {
+            let viewer = turn.host_viewer(None);
+            let _visitor = turn.enter_host_viewer(&viewer);
+            booter_completion(&turn)
+        };
+        assert!(booter_completion_denied(&kernel, store, started));
     }
 
     #[test]
     fn control_a_program_steps_keyed_completion_on_a_guest_boot_trait_is_a_program_step() {
-        let kernel = booting_kernel();
-        assert!(kernel.program_turn().route_program_step(&booter_site()));
+        let store: Arc<dyn EntitySource> = Arc::new(InMemoryEntityCache::new());
+        let kernel = booting_kernel(store.clone());
+        let turn = kernel.program_turn();
+        let started = {
+            let _program = turn.enter_program_step(true);
+            booter_completion(&turn)
+        };
+        assert!(!booter_completion_denied(&kernel, store, started));
     }
 }

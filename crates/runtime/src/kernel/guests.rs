@@ -106,6 +106,7 @@ pub struct GuestSession {
     /// Who a dispatch steps as and its answer is judged for, hosted or not: set on the per-dispatch copy of the session,
     /// never on the stored one (G-CROSS-939).
     host_viewer: Option<super::HostViewer>,
+    program: bool,
     /// The open plain `.lolo` legs, shared by every copy of the session.
     pub(crate) plain_legs: PlainLegs,
 }
@@ -181,6 +182,7 @@ impl GuestSession {
             snapshots: Arc::default(),
             client,
             host_viewer: None,
+            program: false,
             plain_legs: PlainLegs::default(),
         }
     }
@@ -327,6 +329,7 @@ struct HostScope {
 /// One unkeyed dispatch into a guest with no host, run turn by turn on the guest's process: each step posts one dispatch
 /// and goes on when it lands.
 struct GuestRun {
+    program: bool,
     session: GuestSession,
     viewer: Option<Arc<str>>,
     /// A run in a named guest session: that session's identity when its first step is posted, after any end it waits
@@ -407,8 +410,6 @@ struct Stepped<'a> {
 
 /// Who a guest's step ran as: whom its answer's rows are judged for.
 enum RanAs<'a> {
-    /// A client-role guest: a server already judged its rows for its own client.
-    ServerJudged,
     /// The guest session `session` (`None`: the program session): the identity the run `held` from its start, else
     /// entered with the host's viewer when `entered`.
     Session { entered: Option<&'a super::HostViewer>, held: Option<&'a Arc<super::identity_session::RunIdentity>>, session: Option<&'a str> },

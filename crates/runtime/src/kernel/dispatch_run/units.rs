@@ -151,6 +151,7 @@ impl RuntimeKernel {
             })),
             tick: None,
             program,
+            authority: program,
             for_asker: None,
             span,
         });
@@ -234,6 +235,7 @@ impl crate::kernel::Turn<'_> {
             asker_deliveries,
             program,
             continues_program_step,
+            delivered_in,
             isolated,
             contained,
             context,
@@ -251,7 +253,7 @@ impl crate::kernel::Turn<'_> {
                 Some(plan) => {
                     // EXEC-DIST-9: a committed step of a boot-only trait taken from a viewer's session steps its one
                     // program-wide instance, as a native delivery to it does.
-                    let program_step = *isolated && !*program && context.session().is_some() && self.kernel().program_wide(&plan.trait_name);
+                    let placed = *isolated && !*program && context.session().is_some() && self.kernel().program_wide(&plan.trait_name);
                     let step_seed = plan.tick.is_none().then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
                     let mut begun = self.begin_seed(plan)?;
                     if let Some((trait_name, entity_id)) = step_seed {
@@ -260,7 +262,9 @@ impl crate::kernel::Turn<'_> {
                     if *isolated {
                         begun.seed_scopes.truncate(1);
                     }
-                    begun.program |= program_step || std::mem::take(continues_program_step);
+                    let asked_by_program = std::mem::take(continues_program_step);
+                    begun.program |= placed || std::mem::take(delivered_in) || asked_by_program;
+                    begun.authority |= asked_by_program;
                     if let Some(deliveries) = preamble.take().map(|preamble| preamble.deliveries) {
                         begun.stage = match begun.stage {
                             Stage::Released(mut released) => {
@@ -282,7 +286,9 @@ impl crate::kernel::Turn<'_> {
                         Ok(Flow::More)
                     }
                     None if !program_deliveries.is_empty() => {
-                        *seed = Some(self.begin_program_deliveries(std::mem::take(program_deliveries)));
+                        let mut begun = self.begin_program_deliveries(std::mem::take(program_deliveries));
+                        begun.authority = std::mem::take(continues_program_step);
+                        *seed = Some(begun);
                         Ok(Flow::More)
                     }
                     None if asker_deliveries.as_ref().is_some_and(|held| !held.groups.is_empty()) => {
@@ -323,10 +329,10 @@ impl crate::kernel::Turn<'_> {
             None if program_scope => None,
             None => context.session_held().cloned(),
         };
-        let viewerless_tick = in_flight.tick.is_some() && session.is_none();
+        let viewerless_tick = crate::kernel::Turn::viewerless_tick(in_flight.tick.is_some(), session.as_ref());
         let asker = if in_flight.program { context.viewer() } else { context.asker().cloned() };
         let unit_asker = if program_scope || viewerless_tick { asker } else { context.asker().cloned() };
-        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.program || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned()).asking_from_row(context.asker().and(context.asker_row().cloned())).of_chain(context.lineage().cloned())) };
+        let scope = UnitScope { context: Arc::new(self.unit_context(session, unit_asker, context.identity().cloned(), in_flight.authority || *program || viewerless_tick || context.program_step(), *program || viewerless_tick).in_step(io.step_handle().cloned()).serving(context.host().cloned()).asking_from_row(context.asker().and(context.asker_row().cloned())).of_chain(context.lineage().cloned())) };
         let _unit = self.enter_unit(Arc::clone(&scope.context));
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.schedule_point("unit-begin");
@@ -412,6 +418,7 @@ impl crate::kernel::Turn<'_> {
             stage: Stage::Released(Cascade::new(deliveries)),
             tick: None,
             program: false,
+            authority: false,
             for_asker: None,
             span,
         }
@@ -494,6 +501,7 @@ impl crate::kernel::Turn<'_> {
             stage,
             tick,
             program,
+            authority: program,
             for_asker: None,
             span,
         })
@@ -1097,6 +1105,7 @@ impl crate::kernel::Turn<'_> {
             memory,
             stage: Stage::Released(Cascade { steps, ..Cascade::new(VecDeque::from([item])) }),
             program: context.program_step(),
+            authority: context.program_step(),
             ..self.begin_announce(None, VecDeque::new())
         }
     }

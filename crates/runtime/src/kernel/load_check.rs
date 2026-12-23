@@ -116,7 +116,7 @@ pub(super) struct LoadTally {
 }
 
 impl RuntimeKernel {
-    /// The check at load of `schema`, as `KernelConfig::load_check` says: off, reported (counted, logged at debug in
+    /// The check at load of `schema`, as `KernelConfig::load_check` says: reported (counted, logged at debug in
     /// [`LOG_NS`], the program registers) or enforced (a program with a finding is refused and nothing of it is loaded).
     pub(super) fn check_at_load(&self, schema: &OrbitalSchema) -> Result<(), KernelError> {
         let mut refused = id_findings(schema);
@@ -125,9 +125,6 @@ impl RuntimeKernel {
             return Err(KernelError::LoadRefused(Box::new(LoadRefusal { program: schema.name.clone(), findings: refused })));
         }
         let mode = self.config.load_check;
-        if mode == LoadCheck::Off {
-            return Ok(());
-        }
         let started = clock_ns();
         let findings = check(schema);
         let micros = clock_ns().saturating_sub(started) / 1_000;
@@ -736,7 +733,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let config = crate::config::KernelConfig { load_check: LoadCheck::Off, ..Default::default() };
+        let config = crate::config::KernelConfig { load_check: LoadCheck::Report, ..Default::default() };
         RuntimeKernel::new(
             RuntimeEnvironment::Server,
             std::sync::Arc::new(InMemoryEntityCache::new()) as std::sync::Arc<dyn EntitySource>,

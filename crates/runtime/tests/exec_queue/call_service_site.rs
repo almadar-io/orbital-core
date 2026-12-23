@@ -365,8 +365,24 @@ fn overlap_schema() -> OrbitalSchema {
     .unwrap()
 }
 
+const TAB: &str = "tab-1";
+
+fn mounted(schema: OrbitalSchema) -> EmbeddedServer {
+    let server = EmbeddedServer::new(schema).unwrap();
+    crate::support::mount_session(&server, "Main", TAB);
+    server
+}
+
+fn in_tab(event: &str, target: &str) -> EventRequest {
+    EventRequest { client_id: Some(TAB.to_string()), ..request(event, target) }
+}
+
 fn judge(event: &str) -> EventRequest {
-    request(event, "Judge")
+    in_tab(event, "Judge")
+}
+
+fn judge_state(server: &EmbeddedServer) -> Option<String> {
+    server.kernel().host_turn(Some(TAB)).get_state("Judge", None).map(|s| s.current_state)
 }
 
 /// Answer every ask of `progress` that is not a `call-service` (a cancel of another flight's call is acknowledged).
@@ -420,9 +436,9 @@ fn within<T: Send + 'static>(what: &str, body: impl FnOnce() -> T + Send + 'stat
 #[test]
 fn a_suspended_step_shows_its_target_state_to_an_overlapping_dispatch() {
     within("overlapping dispatch", || {
-        let server = EmbeddedServer::new(overlap_schema()).unwrap();
+        let server = mounted(overlap_schema());
         let (_flight, _) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
-        assert_eq!(server.get_state("Judge", None), "busy");
+        assert_eq!(judge_state(&server).as_deref(), Some("busy"));
         let ping = settle_other_asks(&server, server.start("Main", judge("PING")).unwrap());
         assert!(ping.transitioned, "PING has an arm only from busy");
     });
@@ -430,7 +446,7 @@ fn a_suspended_step_shows_its_target_state_to_an_overlapping_dispatch() {
 
 #[test]
 fn control_an_unmoved_call_finishes_from_the_state_it_entered() {
-    let server = EmbeddedServer::new(overlap_schema()).unwrap();
+    let server = mounted(overlap_schema());
     let (flight, requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
     let replies = requests
         .into_iter()
@@ -441,17 +457,17 @@ fn control_an_unmoved_call_finishes_from_the_state_it_entered() {
         .collect();
     let done = settle_other_asks(&server, server.resume(flight, replies).unwrap());
     assert!(done.emitted_events.iter().any(|e| e.event == "DONE"));
-    assert_eq!(server.get_state("Judge", None), "idle");
+    assert_eq!(judge_state(&server).as_deref(), Some("idle"));
 }
 
 #[test]
 fn a_call_result_after_another_dispatch_moved_the_trait_is_handled_from_the_moved_state() {
     within("call result after a move", || {
-        let server = EmbeddedServer::new(overlap_schema()).unwrap();
+        let server = mounted(overlap_schema());
         let (flight, requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
         let stop = settle_other_asks(&server, server.start("Main", judge("STOP")).unwrap());
         assert!(stop.transitioned, "STOP has an arm only from busy");
-        assert_eq!(server.get_state("Judge", None), "idle");
+        assert_eq!(judge_state(&server).as_deref(), Some("idle"));
         let replies = requests
             .into_iter()
             .map(|p| IoReply {
@@ -461,8 +477,8 @@ fn a_call_result_after_another_dispatch_moved_the_trait_is_handled_from_the_move
             .collect();
         settle_other_asks(&server, server.resume(flight, replies).unwrap());
         assert_eq!(
-            server.get_state("Judge", None),
-            "idle",
+            judge_state(&server).as_deref(),
+            Some("idle"),
             "the replayed CALL must not put the trait back to busy"
         );
         awaiting_call(server.start("Main", judge("CALL")).unwrap());
@@ -505,8 +521,8 @@ fn answer_calls(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) 
 #[test]
 fn control_an_unkeyed_parked_ask_holds_its_process_until_its_dispatch_commits() {
     within("unkeyed hold control", || {
-        let server = EmbeddedServer::new(held_schema()).unwrap();
-        let (flight, requests) = awaiting_call(server.start("Main", request("SLOW", "Slow")).unwrap());
+        let server = mounted(held_schema());
+        let (flight, requests) = awaiting_call(server.start("Main", in_tab("SLOW", "Slow")).unwrap());
         let ServerProgress::Queued { ticket } = server.start("Main", judge("CALL")).unwrap() else {
             panic!("a dispatch entered while an unkeyed ask held its process");
         };
@@ -522,27 +538,27 @@ fn control_an_unkeyed_parked_ask_holds_its_process_until_its_dispatch_commits() 
 #[test]
 fn a_keyed_calls_answer_waits_its_turn_behind_a_dispatch_that_holds_the_process() {
     within("keyed answer behind the process holder", || {
-        let server = EmbeddedServer::new(held_schema()).unwrap();
+        let server = mounted(held_schema());
         let (keyed_flight, keyed_requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
-        let (slow_flight, slow_requests) = awaiting_call(server.start("Main", request("SLOW", "Slow")).unwrap());
+        let (slow_flight, slow_requests) = awaiting_call(server.start("Main", in_tab("SLOW", "Slow")).unwrap());
         let ServerProgress::Queued { ticket } = server.resume(keyed_flight, answer_calls(keyed_requests)).unwrap() else {
             panic!("the keyed answer ran while an unkeyed ask held the process");
         };
-        assert_eq!(server.get_state("Judge", None), "busy", "the queued answer has not run");
+        assert_eq!(judge_state(&server).as_deref(), Some("busy"), "the queued answer has not run");
         assert!(matches!(server.resume(slow_flight, answer_calls(slow_requests)).unwrap(), ServerProgress::Done(_)));
         let (resumed, progress) = server.next().expect("the keyed answer runs once the process is free");
         assert_eq!(resumed, ticket);
         assert!(matches!(progress.unwrap(), ServerProgress::Done(_)));
-        assert_eq!(server.get_state("Judge", None), "idle");
+        assert_eq!(judge_state(&server).as_deref(), Some("idle"));
     });
 }
 
 #[test]
 fn a_keyed_call_leaves_the_process_free_for_an_unkeyed_dispatch() {
     within("keyed call frees the process", || {
-        let server = EmbeddedServer::new(held_schema()).unwrap();
+        let server = mounted(held_schema());
         awaiting_call(server.start("Main", judge("CALL")).unwrap());
-        awaiting_call(server.start("Main", request("SLOW", "Slow")).unwrap());
+        awaiting_call(server.start("Main", in_tab("SLOW", "Slow")).unwrap());
     });
 }
 
@@ -571,14 +587,14 @@ fn frame_overlap_schema() -> OrbitalSchema {
 }
 
 fn entity_field(server: &EmbeddedServer, field: &str) -> serde_json::Value {
-    let entity = serde_json::to_value(server.kernel().program_turn().snapshot_trait("Judge", None).entity).unwrap();
+    let entity = serde_json::to_value(server.kernel().host_turn(Some(TAB)).snapshot_trait("Judge", None).entity).unwrap();
     entity[field].clone()
 }
 
 #[test]
 fn g_cross_1146_a_step_replayed_after_another_dispatch_wrote_its_entity_asks_what_it_first_asked() {
     within("replay after a frame write", || {
-        let server = EmbeddedServer::new(frame_overlap_schema()).unwrap();
+        let server = mounted(frame_overlap_schema());
         let (flight, requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
         let mut scope = judge("SCOPE");
         scope.payload = Some(from_json_value(&json!({ "id": "c1" })).unwrap());
@@ -597,7 +613,7 @@ fn g_cross_1146_a_step_replayed_after_another_dispatch_wrote_its_entity_asks_wha
 
 #[test]
 fn control_g_cross_1146_a_step_replayed_with_no_write_between_commits_what_it_set() {
-    let server = EmbeddedServer::new(frame_overlap_schema()).unwrap();
+    let server = mounted(frame_overlap_schema());
     let (flight, requests) = awaiting_call(server.start("Main", judge("CALL")).unwrap());
     let replies = requests
         .into_iter()

@@ -1261,9 +1261,9 @@ mod tests {
         )
     }
 
-    /// The host key the `Host` trait's keyed ask carries from the singleton frame of the program session.
+    /// The host key the `Host` trait's keyed ask carries from the singleton frame of the session `ana`.
     fn host_key(key: &str) -> String {
-        crate::resumable::host_call_key(None, "Host", "", key)
+        crate::resumable::host_call_key(Some("ana"), "Host", "", key)
     }
 
     fn schema_chain(
@@ -1777,43 +1777,15 @@ mod tests {
         ))
         .expect("server");
         let mut wire = Wire::new(7);
+        in_session(&mut wire, Some("ana"));
         let mut deferred_ask = None;
-        let request = EventRequest {
-            event: "GO".to_string(),
-            target_trait: Some("Host".to_string()),
-            ..Default::default()
-        };
-        let mut progress = server.start("Main", request).expect("start");
-        let response = loop {
-            match progress {
-                ServerProgress::Done(response) => break response,
-                ServerProgress::Await { flight, requests } => {
-                    let replies = requests
-                        .into_iter()
-                        .map(|pending| IoReply {
-                            id: pending.id,
-                            answer: match &pending.request {
-                                IoRequest::ReadRow { .. } => {
-                                    IoAnswer::Row(Err("no row".to_string()))
-                                }
-                                IoRequest::Os {
-                                    op: OsOp::Recv,
-                                    key: Some(key),
-                                    site: Some(_),
-                                    args, principal: None, ..
-                                } => {
-                                    deferred_ask = Some((key.clone(), args.clone()));
-                                    IoAnswer::ServiceDeferred
-                                }
-                                other => wire.answer(other),
-                            },
-                        })
-                        .collect();
-                    progress = server.resume(flight, replies).expect("resume");
-                }
-                ServerProgress::Queued { ticket } => panic!("queued {ticket}"),
+        let response = run_intercepting(&server, &mut wire, "Host", "GO", &mut |request| match request {
+            IoRequest::Os { op: OsOp::Recv, key: Some(key), site: Some(_), args, principal: None, .. } => {
+                deferred_ask = Some((key.clone(), args.clone()));
+                Some(IoAnswer::ServiceDeferred)
             }
-        };
+            _ => None,
+        });
         let (key, _) =
             deferred_ask.expect("the host was asked to defer the raw recv under the program's key");
         assert_eq!(key, host_key("r1"));
@@ -1862,39 +1834,11 @@ mod tests {
         ))
         .expect("server");
         let mut wire = Wire::new(7);
-        let request = EventRequest {
-            event: "GO".to_string(),
-            target_trait: Some("Host".to_string()),
-            ..Default::default()
-        };
-        let mut progress = server.start("Main", request).expect("start");
-        loop {
-            match progress {
-                ServerProgress::Done(_) => break,
-                ServerProgress::Await { flight, requests } => {
-                    let replies = requests
-                        .into_iter()
-                        .map(|pending| IoReply {
-                            id: pending.id,
-                            answer: match &pending.request {
-                                IoRequest::ReadRow { .. } => {
-                                    IoAnswer::Row(Err("no row".to_string()))
-                                }
-                                IoRequest::Os {
-                                    op: OsOp::Recv,
-                                    key: Some(_),
-                                    site: Some(_),
-                                    ..
-                                } => IoAnswer::ServiceDeferred,
-                                other => wire.answer(other),
-                            },
-                        })
-                        .collect();
-                    progress = server.resume(flight, replies).expect("resume");
-                }
-                ServerProgress::Queued { ticket } => panic!("queued {ticket}"),
-            }
-        }
+        in_session(&mut wire, Some("ana"));
+        run_intercepting(&server, &mut wire, "Host", "GO", &mut |request| {
+            matches!(request, IoRequest::Os { op: OsOp::Recv, key: Some(_), site: Some(_), .. })
+                .then_some(IoAnswer::ServiceDeferred)
+        });
         let Ok(Value::Object(full)) =
             wire.os(OsOp::Recv, &[Value::Number(5.0), Value::Number(16384.0)])
         else {
@@ -1973,6 +1917,7 @@ mod tests {
         ))
         .expect("server");
         let mut wire = Wire::new(7);
+        in_session(&mut wire, Some("ana"));
         wire.defer_recv = true;
         let response = run(&server, &mut wire);
         assert_eq!(
@@ -2037,6 +1982,7 @@ mod tests {
         ))
         .expect("server");
         let mut wire = Wire::new(7);
+        in_session(&mut wire, Some("ana"));
         wire.defer_recv = true;
         run(&server, &mut wire);
         let before = wire.sent.len();
@@ -2221,6 +2167,7 @@ mod tests {
         .expect("server");
         let mut wire = Wire::new(7);
         wire.server = FakeServer::new(9).answering(body.clone());
+        in_session(&mut wire, Some("ana"));
         wire.defer_recv = true;
         let response = run(&server, &mut wire);
         assert!(payload(&response, "BAD").is_none());
@@ -2303,6 +2250,7 @@ mod tests {
     fn two_owners_on_one_tls_socket_at_once_are_refused_naming_both() {
         let server = EmbeddedServer::new(two_owner_schema()).expect("server");
         let mut wire = Wire::new(7);
+        in_session(&mut wire, Some("ana"));
         wire.defer_recv = true;
         let _ = run(&server, &mut wire);
         assert!(server.kernel().tls_pending(&host_key("r1")), "Host's receive is parked on the socket");
@@ -2312,7 +2260,7 @@ mod tests {
         assert_eq!(bad["kind"], json!("invalid"), "{bad}");
         assert_eq!(
             bad["error"],
-            json!("os/send: socket 5 is in use by Host row singleton in the program session (os/recv key r1, parked); asked by Other row singleton in the program session"),
+            json!("os/send: socket 5 is in use by Host row singleton in session ana (os/recv key r1, parked); asked by Other row singleton in session ana"),
             "{bad}"
         );
         assert_eq!(wire.server.app_received(), b"ping", "no second request reached the peer");
@@ -2710,10 +2658,15 @@ mod tests {
         let server = EmbeddedServer::new(two_owner_schema()).expect("server");
         let mut wire = Wire::new(7);
         let host = hosted(&server, &wire);
+        in_session(&mut wire, Some("ana"));
         wire.defer_recv = true;
         let _ = run(&server, &mut wire);
         assert!(server.kernel().tls_pending(&host_key("r1")));
-        let _ = server.kernel().program_turn().drop_keyed_row("Host", crate::process_result::RUNTIME_SINGLETON);
+        {
+            let turn = server.kernel().program_turn();
+            let _in_session = turn.enter_session("ana");
+            let _ = turn.drop_keyed_row("Host", crate::process_result::RUNTIME_SINGLETON);
+        }
         assert_eq!(*host.closes.lock(), vec![5], "the kernel closed the raw socket of the row that was dropped");
         assert_eq!(server.kernel().tls.open_count(), 0);
         assert!(server.kernel().tls_pending(&host_key("r1")), "the parked receive waits for the completion the close brings");
@@ -2748,6 +2701,7 @@ mod tests {
         let server = EmbeddedServer::new(plain_owner_schema()).expect("server");
         let mut wire = Wire::new(7);
         wire.plain = true;
+        in_session(&mut wire, Some("ana"));
         wire.defer_recv = true;
         let _ = run(&server, &mut wire);
         assert!(server.kernel().tls_pending(&host_key("r1")), "Host's receive is parked on the plain socket");
@@ -2758,7 +2712,7 @@ mod tests {
         assert_eq!(bad["kind"], json!("invalid"), "{bad}");
         assert_eq!(
             bad["error"],
-            json!("os/send: socket 5 is in use by Host row singleton in the program session (os/recv key r1, parked); asked by Other row singleton in the program session"),
+            json!("os/send: socket 5 is in use by Host row singleton in session ana (os/recv key r1, parked); asked by Other row singleton in session ana"),
             "{bad}"
         );
         assert_eq!(wire.sent, vec![b"ping".to_vec()], "no second request reached the host");

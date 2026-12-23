@@ -231,6 +231,31 @@ fn opening_a_guest_mounts_its_page_and_its_fetch_answers_from_the_guests_own_row
     );
 }
 
+/// What an opener holding `grants` was refused when it read its guest's trace.
+fn guest_trace_read_refusal(grants: serde_json::Value) -> String {
+    let kernel = opener_granted(json!([
+        open_transition(),
+        { "from": "idle", "to": "idle", "event": "TRACE", "effects": [
+            ["program/inputs", { "guest": "@entity.guest", "trace": 1 }, { "emit": emit() }]
+        ] }
+    ]), grants);
+    let opened = run(&kernel, "GO");
+    assert!(opened["guest"].is_string(), "the guest opened: {opened}");
+    run(&kernel, "TRACE")["refused"]["error"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_guest_trace_read_without_the_introspect_grant_is_denied() {
+    let refused = guest_trace_read_refusal(serde_json::Value::Null);
+    assert!(refused.contains("reading a trace needs the grant") && refused.contains("introspect"), "{refused}");
+}
+
+#[test]
+fn control_a_granted_opener_reads_its_guests_trace() {
+    let refused = guest_trace_read_refusal(json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] }));
+    assert!(!refused.contains("needs the grant"), "{refused}");
+}
+
 #[test]
 fn an_opened_guests_kernel_answers_that_it_is_a_guest_and_its_openers_does_not() {
     let (kernel, handle, _) = opened();
@@ -795,6 +820,59 @@ fn c65_a_client_role_open_naming_no_client_id_is_refused() {
 fn control_c65_a_client_role_open_naming_its_client_id_opens() {
     let after = opened_with(json!({ "role": "client", "mount": false, "clientId": "tab" }));
     assert!(after["guest"].is_string(), "{after}");
+}
+
+fn client_role_emit_under_read(read: serde_json::Value) -> serde_json::Value {
+    let program = json!({
+        "name": "Shelf",
+        "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shelf",
+            "entity": { "name": "Slip", "persistence": "runtime", "read_policy": read,
+                        "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+            "traits": [{
+                "name": "Shelver",
+                "linkedEntity": "Slip",
+                "dispatch": "client",
+                "emits": [{ "event": "SHOWN", "payloadSchema": [{ "name": "one", "type": "object", "entity": "Slip" }] }],
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "SHOW", "effects": [
+                        ["emit", "SHOWN", { "one": { "id": "s1", "title": "held" } }],
+                        ["render-ui", "main", { "type": "typography", "content": "shown" }]
+                    ] }]
+                }
+            }],
+            "pages": [{ "name": "ShelfPage", "path": "/shelf", "traits": [{ "ref": "Shelver" }] }]
+        }]
+    });
+    let kernel = opener(json!([
+        { "from": "idle", "to": "idle", "event": "GO", "effects": [
+            ["program/open", "@payload.program", { "role": "client", "mount": false, "clientId": "tab" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+        ] },
+        { "from": "idle", "to": "idle", "event": "SHOW", "effects": [
+            ["program/dispatch", "Shelver.SHOW", {}, { "guest": "@entity.guest", "emit": emit() }]
+        ] }
+    ]));
+    let payload = from_json_value(&json!({ "program": program })).unwrap();
+    crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", payload).unwrap();
+    run(&kernel, "SHOW")
+}
+
+#[test]
+fn c48_a_client_role_guest_answer_loses_refused_rows() {
+    let after = client_role_emit_under_read(json!(["=", "@user.role", "manager"]));
+    let shown = &after["got"]["emitted"][0];
+    assert_eq!(shown["event"], "SHOWN", "{after}");
+    assert!(shown["payload"].get("one").is_none_or(serde_json::Value::is_null), "{after}");
+}
+
+#[test]
+fn control_c48_readable_rows_stay() {
+    let after = client_role_emit_under_read(json!(true));
+    let shown = &after["got"]["emitted"][0];
+    assert_eq!(shown["event"], "SHOWN", "{after}");
+    assert_eq!(shown["payload"]["one"]["id"], "s1", "{after}");
 }
 
 #[test]
@@ -5993,12 +6071,17 @@ mod guest_anonymous_writes {
         })
     }
 
-    /// An opener whose trait is a `boot` trait, so each of its steps is the opener's program acting.
-    fn boot_opener(transitions: serde_json::Value) -> Arc<RuntimeKernel> {
-        boot_opener_over(roster_guest(), transitions)
+    /// An opener whose trait is a `boot` trait, stepped in the program session.
+    fn boot_opener_over(guest: serde_json::Value, transitions: serde_json::Value) -> Arc<RuntimeKernel> {
+        boot_opener_stating(guest, transitions, false)
     }
 
-    fn boot_opener_over(guest: serde_json::Value, transitions: serde_json::Value) -> Arc<RuntimeKernel> {
+    fn stated_program(trait_def: &mut serde_json::Value) {
+        trait_def["config"] = json!({ "stepOwner": { "type": "string", "default": "program" } });
+    }
+
+    /// [`boot_opener_over`] whose opener, with `program`, states `stepOwner: program`, so its steps are the program's.
+    fn boot_opener_stating(guest: serde_json::Value, transitions: serde_json::Value, program: bool) -> Arc<RuntimeKernel> {
         let mut all = vec![
             open_transition(),
             json!({ "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] }),
@@ -6006,7 +6089,7 @@ mod guest_anonymous_writes {
             json!({ "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.refused", "@payload"]] }),
         ];
         all.extend(transitions.as_array().unwrap().iter().cloned());
-        let schema: OrbitalSchema = from_json_value(&json!({
+        let mut host = json!({
             "name": "Host", "typeContractVersion": 1,
             "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }], "proc": [{ "target": "mailbox", "kinds": ["post"] }] },
             "orbitals": [{
@@ -6015,11 +6098,14 @@ mod guest_anonymous_writes {
                 "traits": [{ "name": "Opener", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": all } }],
                 "pages": [{ "name": "Bg","path": "", "protocol": "boot", "traits": [{ "ref": "Opener" }] }]
             }]
-        }))
-        .unwrap();
+        });
+        if program {
+            stated_program(&mut host["orbitals"][0]["traits"][0]);
+        }
+        let schema: OrbitalSchema = from_json_value(&host).unwrap();
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), KernelConfig::default());
         kernel.register_schema(schema).unwrap();
-        assert!(kernel.program_wide("Opener"), "the opener steps as its program");
+        assert!(kernel.program_wide("Opener"), "the opener steps in the program session");
         let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
         kernel
@@ -6027,11 +6113,16 @@ mod guest_anonymous_writes {
 
     /// `trait.event` dispatched into the guest (in `session`, else its program session): the state the guest's trait ends in.
     fn native(address: &str, session: Option<&str>) -> serde_json::Value {
+        native_stating(address, session, false)
+    }
+
+    fn native_stating(address: &str, session: Option<&str>, program: bool) -> serde_json::Value {
         let mut options = json!({ "guest": "@entity.guest", "emit": emit() });
         if let Some(session) = session {
             options["session"] = json!(session);
         }
-        let kernel = boot_opener(json!([{ "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", address, {}, options]] }]));
+        let asks = json!([{ "from": "idle", "to": "idle", "event": "ASK", "effects": [["program/dispatch", address, {}, options]] }]);
+        let kernel = boot_opener_stating(roster_guest(), asks, program);
         crate::support::door::run(&kernel.program_turn(), "Opener", None, "ASK", Value::Null).unwrap();
         let after = entity(&kernel);
         let trait_name = address.split('.').nth(1).unwrap_or_default();
@@ -6143,10 +6234,10 @@ mod guest_anonymous_writes {
         assert_eq!(state_in(&guest, "Poster"), "wrote");
     }
 
-    // EXEC-FIELD-1: the signed-out host program's own dispatch into its guest's `boot` trait is a program-session step.
+    // EXEC-FIELD-1: a host program step's own dispatch into its guest's `boot` trait is a program-session step.
     #[test]
     fn a_signed_out_host_programs_dispatch_into_its_guests_boot_trait_is_a_program_step() {
-        assert_eq!(native("Main.Booter.SEED", None), "wrote");
+        assert_eq!(native_stating("Main.Booter.SEED", None, true), "wrote");
     }
 
     /// [`roster_guest`] whose `Note` rows only a program-session step creates.
@@ -6165,7 +6256,8 @@ mod guest_anonymous_writes {
     /// `Booter`'s state after the boot opener's `ASK` steps in the program session, signed in as `program_subject` when
     /// one is named.
     fn booter_seeded_by_boot_opener(program_subject: Option<&str>) -> serde_json::Value {
-        let kernel = boot_opener_over(server_create_guest(), json!([seed_booter("ASK")]));
+        // Signed out, the opener states it is the program; signed in, it states nothing and acts as its viewer.
+        let kernel = boot_opener_stating(server_create_guest(), json!([seed_booter("ASK")]), program_subject.is_none());
         if let Some(subject) = program_subject {
             kernel.program_turn().bind_test_identity(from_json_value(&json!({ "id": subject })).unwrap());
         }
@@ -6292,11 +6384,15 @@ mod guest_anonymous_writes {
 
     /// The answer of a `kernel/submit` commit stepping the guest's `trait` on `event` in `session` (else its program session).
     fn committed(trait_name: &str, event: &str, session: Option<&str>) -> serde_json::Value {
+        committed_over(roster_guest(), trait_name, event, session)
+    }
+
+    fn committed_over(guest: serde_json::Value, trait_name: &str, event: &str, session: Option<&str>) -> serde_json::Value {
         let mut request = json!({ "trait": trait_name, "from": "idle", "event": event, "payload": {} });
         if let Some(session) = session {
             request["session"] = json!(session);
         }
-        let kernel = boot_opener(json!([
+        let kernel = boot_opener_over(guest, json!([
             { "from": "idle", "to": "idle", "event": "ASK", "effects": [["kernel/submit", "@entity.guest", [{ "commit": request }], { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
             { "from": "idle", "to": "idle", "event": "KEPT", "effects": [["set", "@entity.got", "@payload"]] }
         ]));
@@ -6349,7 +6445,9 @@ mod guest_anonymous_writes {
 
     #[test]
     fn control_a_committed_guest_program_step_writes() {
-        let answer = committed("Booter", "SEED", None);
+        let mut guest = roster_guest();
+        stated_program(&mut guest["orbitals"][0]["traits"][1]);
+        let answer = committed_over(guest, "Booter", "SEED", None);
         assert!(!answer.to_string().contains(REFUSAL), "{answer}");
         assert_eq!(answer["value"]["answers"][0]["step"]["fired"], true, "{answer}");
     }

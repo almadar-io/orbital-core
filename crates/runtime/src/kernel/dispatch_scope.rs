@@ -1263,8 +1263,10 @@ impl ProcessRecords {
     pub(super) fn note_deferred(&self, process: &ProcessId, trait_name: String, row: String, ask: impl FnOnce() -> super::keyed_rows::DeferredAsk, key: &str, routes: &[String]) {
         self.write_key(process, |record| {
             let list = record.deferred_asks.entry((trait_name, row)).or_default();
-            if !list.iter().any(|held| held.key == key && held.routes == routes) {
-                list.push(ask());
+            let ask = ask();
+            match list.iter_mut().find(|held| held.key == key && held.routes == routes) {
+                Some(held) => held.program &= ask.program,
+                None => list.push(ask),
             }
         });
     }
@@ -1643,6 +1645,7 @@ mod session_end_tests {
         kernel.records.postpone(session, row(), Box::new(super::super::owners::SentUnit::resting_at("T", "r1")));
         kernel.records.rearm_deadline(session, "T", "tick", row(), Some(1.0));
         let ask = super::super::keyed_rows::DeferredAsk {
+            program: false,
             key: "k1".to_string(),
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
@@ -2379,6 +2382,7 @@ mod whole_table_read_tests {
 
     fn ask(key: &str) -> super::super::keyed_rows::DeferredAsk {
         super::super::keyed_rows::DeferredAsk {
+            program: false,
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
@@ -2426,6 +2430,7 @@ mod fact_index_tests {
 
     fn ask(key: &str) -> super::super::keyed_rows::DeferredAsk {
         super::super::keyed_rows::DeferredAsk {
+            program: false,
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },

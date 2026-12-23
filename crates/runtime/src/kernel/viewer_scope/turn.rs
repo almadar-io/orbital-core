@@ -499,6 +499,14 @@ impl<'k> Turn<'k> {
         self.enter_changed(true, |_| {})
     }
 
+    /// Step as the run of a tick no session owns until the guard drops (EXEC-DIST-9).
+    pub(crate) fn enter_viewerless_tick_step(&self, program_step: bool) -> TurnFrame<'_> {
+        self.enter_changed(true, |context| {
+            context.program_step = program_step;
+            context.seam = true;
+        })
+    }
+
     /// Step in `session` until the guard drops (EXEC-DIST-9).
     pub fn enter_session(&self, session: &str) -> TurnFrame<'_> {
         let session: Arc<str> = Arc::from(session);

@@ -9,7 +9,6 @@ pub mod eval_wire;
 mod client_gpu;
 mod fold_order;
 pub mod host_port;
-pub(crate) mod tick_relay;
 pub mod memory;
 pub mod server;
 pub mod wire;
@@ -928,8 +927,12 @@ impl EmbeddedKernel {
         }
         if let Some(route) = route {
             if legs.is_empty() || stateful_legs.is_empty() {
-                if let Some(listener) = self.kernel.route_server_mount_listener(route).map_err(|e| e.to_string())? {
-                    let orbital = self.owning_orbital(&listener)?;
+                let heard = match self.kernel.route_server_mount_listener(route).map_err(|e| e.to_string())? {
+                    Some(listener) => Some(listener),
+                    None => self.kernel.route_heard_server_emitter(route)?,
+                };
+                if let Some(server_trait) = heard {
+                    let orbital = self.owning_orbital(&server_trait)?;
                     for posted in [&mut legs, &mut stateful_legs] {
                         if posted.is_empty() {
                             posted.push(self.route_only_leg(&orbital, route, crumb, entity_id));
@@ -1003,7 +1006,8 @@ impl EmbeddedKernel {
     }
 
     /// The leg a route posts when its page mounts no trait the server runs but a server trait listens for its `$MOUNT`
-    /// (EXEC-SEED-7): a mount of no traits that names the route, which the server announces and never opens a session for.
+    /// (EXEC-SEED-7) or a browser trait of the page listens to a server trait (EXEC-DIST-9): a mount of no traits that
+    /// names the route, which records what the client mounted.
     fn route_only_leg(&self, orbital: &str, route: &str, crumb: Option<&str>, entity_id: Option<&str>) -> MountLegWire {
         let mut leg = mount_leg_request(Vec::new(), &[], None, entity_id.map(str::to_string), &self.client_id);
         leg.route = Some(route.to_string());

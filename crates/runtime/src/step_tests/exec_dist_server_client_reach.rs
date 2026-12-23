@@ -26,6 +26,7 @@ fn schema() -> OrbitalSchema {
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [{ "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["emit", "PICKED", {}]] }] } },
                 { "name": "Uploader", "linkedEntity": "Obj",
+                  "config": { "openEvent": { "type": "string", "default": "OPEN" } },
                   "listens": [{ "event": "PICKED", "triggers": "UPLOAD", "source": { "kind": "trait", "trait": "Form" } }],
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                       "transitions": [

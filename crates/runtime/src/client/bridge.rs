@@ -523,7 +523,15 @@ pub(crate) fn seed_trait_into(
     from: &str,
     entity: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<(), String> {
-    let turn = kernel.program_turn();
+    seed_trait_in(&kernel.program_turn(), trait_name, from, entity)
+}
+
+fn seed_trait_in(
+    turn: &crate::kernel::Turn<'_>,
+    trait_name: &str,
+    from: &str,
+    entity: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<(), String> {
     let snapshot = crate::step_replay::seeded_snapshot(turn.snapshot_trait(trait_name, None), Some(from), entity)?;
     turn.restore_trait(trait_name, None, snapshot);
     turn.seeded_past_lifecycle(trait_name);
@@ -533,6 +541,8 @@ pub(crate) fn seed_trait_into(
 /// In-process bridge: registers a schema in `crate::RuntimeKernel` and answers
 /// events directly (no HTTP). Used by the headless verifier (Layer 2) and embedded runs.
 pub struct KernelBridge {
+    /// The signed-out visitor every call of this bridge runs as; declared first, so it ends before the kernel drops.
+    visitor: crate::kernel::SessionEntry,
     kernel: std::sync::Arc<crate::kernel::RuntimeKernel>,
     schema: orbital_core_base::schema::types::OrbitalSchema,
     /// Typed handle to the same cache the kernel reads through `Arc<dyn EntitySource>`.
@@ -564,6 +574,7 @@ impl KernelBridge {
             .register_schema(schema.clone())
             .map_err(crate::kernel::EntryError::Register)?;
         Ok(Self {
+            visitor: kernel.enter_scratch_session(),
             kernel,
             schema,
             entities,
@@ -595,26 +606,42 @@ impl KernelBridge {
         self
     }
 
-    /// Run a dispatch: posted to the program's process with its host asks answered by the native host when there is one,
-    /// else straight through with no host.
+    fn visitor_turn(&self) -> crate::kernel::Turn<'_> {
+        self.kernel.host_turn(self.visitor.scratch_id())
+    }
+
+    /// The turn that holds `trait_name`'s state: a program-wide trait's is the program's, any other the visitor's.
+    fn turn_holding(&self, trait_name: &str) -> crate::kernel::Turn<'_> {
+        if self.kernel.program_wide(trait_name) {
+            self.kernel.program_turn()
+        } else {
+            self.visitor_turn()
+        }
+    }
+
+    /// Run a dispatch as the visitor: posted to its process with its host asks answered by the native host when there
+    /// is one, else straight through with no host.
     fn run(
         &self,
         locale: Option<&str>,
         hosted: impl FnOnce() -> crate::kernel::viewer_dispatch::DispatchStart,
         bare: impl FnOnce(&crate::kernel::Turn<'_>) -> Result<crate::resumable::DispatchOutcomes, crate::kernel::KernelError>,
     ) -> Result<crate::resumable::DispatchOutcomes, BridgeError> {
+        if locale.is_none() {
+            self.visitor_turn().enter_no_locale();
+        }
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if let Some(host) = &self.host {
             return self.post_hosted(host, hosted(), locale).map_err(|e| BridgeError::Server(e.to_string()));
         }
         #[cfg(target_arch = "wasm32")]
         let _ = hosted;
-        let turn = self.kernel.program_turn();
+        let turn = self.visitor_turn();
         let _locale = locale.map(|locale| turn.enter_locale(Some(locale))).transpose().map_err(|e| BridgeError::Server(e.to_string()))?;
         bare(&turn).map_err(|e| BridgeError::Server(e.to_string()))
     }
 
-    /// One dispatch posted to the program's mailbox as its process's message; each ask its turn parks on is answered by
+    /// One dispatch posted to the visitor's mailbox as its process's message; each ask its turn parks on is answered by
     /// `host`, as the embedded server's host answers its flights.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn post_hosted(
@@ -631,7 +658,7 @@ impl KernelBridge {
             .ok_or_else(|| crate::kernel::KernelError::Internal("the bridge's kernel has no host runner to park a dispatch's host asks under".to_string()))?;
         let dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token).in_locale(locale);
         refuse_in_turn()?;
-        let reply = kernel.program_turn().post_dispatch(dispatch, PostTo::Program);
+        let reply = self.visitor_turn().post_dispatch(dispatch, PostTo::Viewer);
         let driven = drive(kernel, token, &reply, &mut |asked| {
             let requests = kernel.posted_requests(asked);
             let replies = crate::resumable::answer_batch(&requests, &|request| host.answer(&crate::kernel::Answering::outside(), request));
@@ -681,7 +708,7 @@ impl KernelBridge {
         payload: Value,
         locale: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.kernel.program_turn();
+        let turn = self.visitor_turn();
         let Some(trait_name) = trait_name.map(str::to_string) else {
             return self.send_discovered_event(orbital, event, entity_id, payload, locale);
         };
@@ -723,7 +750,7 @@ impl KernelBridge {
         payload: Value,
         locale: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
-        let turn = self.kernel.program_turn();
+        let turn = self.visitor_turn();
         let candidates = self.orbital_traits(orbital);
         let handlers = turn.discover_handlers(&candidates, entity_id, event);
         let held = turn.held_states(&candidates, entity_id);
@@ -755,14 +782,14 @@ impl ServerBridge for KernelBridge {
 
     fn hold_replay_identity(&self, user: Value) -> Result<(), String> {
         let _call = self.kernel.host_drain();
-        let held = self.kernel.program_turn().hold_replay_identity(user)?;
+        let held = self.visitor_turn().hold_replay_identity(user)?;
         *self.replay_identity.lock().map_err(|_| "the replay identity lock is poisoned".to_string())? = Some(held);
         Ok(())
     }
 
     fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, BridgeError> {
         let _call = self.kernel.host_drain();
-        let turn = self.kernel.program_turn();
+        let turn = self.visitor_turn();
         turn.resolve_rows(reference).map_err(BridgeError::Server)
     }
 
@@ -774,7 +801,7 @@ impl ServerBridge for KernelBridge {
         request: &EventRequest,
     ) -> Result<EventResponse, BridgeError> {
         let _call = self.kernel.host_drain();
-        let turn = self.kernel.program_turn();
+        let turn = self.visitor_turn();
         let Some(seeds) = request.mount.as_ref().filter(|seeds| !seeds.is_empty() || request.route.is_some()) else {
             return self.send_event_in(
                 orbital,
@@ -824,7 +851,7 @@ impl ServerBridge for KernelBridge {
         entity: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> Result<(), BridgeError> {
         let _call = self.kernel.host_drain();
-        seed_trait_into(&self.kernel, trait_name, from, entity).map_err(BridgeError::Server)
+        seed_trait_in(&self.turn_holding(trait_name), trait_name, from, entity).map_err(BridgeError::Server)
     }
 
     fn seed_rows(&self, entity_type: &str, rows: Vec<Value>) -> Result<(), BridgeError> {
@@ -839,7 +866,7 @@ impl ServerBridge for KernelBridge {
         entity_id: Option<&str>,
     ) -> Result<EventResponse, BridgeError> {
         let _call = self.kernel.host_drain();
-        let turn = self.kernel.program_turn();
+        let turn = self.turn_holding(trait_name);
         let result = turn
             .process_tick(trait_name, entity_id, tick_name)
             .map_err(|e| BridgeError::Server(e.to_string()))?;
@@ -896,7 +923,66 @@ mod tests {
 
     fn read(b: &KernelBridge) -> (String, String) {
         let response = b.send_event_with_options("Main", "READ", None, Some("Read"), Value::Null).unwrap();
-        (b.kernel.program_turn().held_states(&["Read".to_string()], None)["Read"].clone(), format!("{response:?}"))
+        (b.visitor_turn().held_states(&["Read".to_string()], None)["Read"].clone(), format!("{response:?}"))
+    }
+
+    /// `Writer`, mounted only on `boot`, creates an `Invite` on `SAVE` and on its tick.
+    fn boot_writer(create: serde_json::Value) -> KernelBridge {
+        let writes = |id: &str| json!([["persist", "create", "Invite", { "id": id, "name": "Ada" }]]);
+        let mut entity = json!({ "name": "Invite", "persistence": "persistent", "collection": "invites",
+            "read_policy": true, "update_policy": true, "delete_policy": true,
+            "fields": [{ "name": "id", "type": "string" }, { "name": "name", "type": "string" }] });
+        for (key, value) in create.as_object().unwrap() {
+            entity[key.as_str()] = value.clone();
+        }
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": entity,
+                "traits": [{
+                    "name": "Writer", "linkedEntity": "Invite",
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE", "effects": writes("sent") }]
+                    },
+                    "ticks": [{ "name": "t", "interval": 1000, "effects": writes("ticked") }]
+                }],
+                "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }]
+            }]
+        }))
+        .unwrap();
+        KernelBridge::new(schema).unwrap()
+    }
+
+    fn server_only() -> serde_json::Value {
+        json!({ "access_waivers": { "create_server": "the program makes invites" } })
+    }
+
+    fn holds_invite(b: &KernelBridge, id: &str) -> bool {
+        use crate::entity_source::EntitySource;
+        b.entities.find("Invite", id).unwrap().is_some()
+    }
+
+    #[test]
+    fn q1_a_bridge_call_with_no_session_is_the_visitor_not_the_program() {
+        let b = boot_writer(server_only());
+        let _ = b.send_event_with_options("Main", "SAVE", None, Some("Writer"), Value::Null);
+        assert!(!holds_invite(&b, "sent"));
+    }
+
+    #[test]
+    fn control_q1_a_boot_tick_is_the_program() {
+        let b = boot_writer(server_only());
+        ServerBridge::tick(&b, "Main", "Writer", "t", None).unwrap();
+        assert!(holds_invite(&b, "ticked"));
+    }
+
+    #[test]
+    fn control_q1_a_bridge_call_writes_an_entity_anyone_may_create() {
+        let b = boot_writer(json!({ "create_policy": true }));
+        b.send_event_with_options("Main", "SAVE", None, Some("Writer"), Value::Null).unwrap();
+        assert!(holds_invite(&b, "sent"));
     }
 
     #[test]
@@ -976,7 +1062,7 @@ mod tests {
                 queue.offer(turn);
                 queue.settle();
             });
-            let state = b.kernel.program_turn().held_states(&["Read".to_string()], None)["Read"].clone();
+            let state = b.visitor_turn().held_states(&["Read".to_string()], None)["Read"].clone();
             finished.send((sent.try_recv(), state))
         });
         let (sent, state) = done.recv_timeout(std::time::Duration::from_secs(5)).expect("the send did not end");

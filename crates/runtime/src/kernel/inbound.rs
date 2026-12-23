@@ -55,7 +55,16 @@ impl RuntimeKernel {
             Err(failed) => return failed,
         };
         let payload = inbound_payload(&route, headers, raw_body, credential.as_deref());
-        match self.program_turn().dispatch_program(&route.trait_name, &route.event, payload) {
+        let visitor = self.enter_scratch_session();
+        let turn = self.host_turn(visitor.scratch_id());
+        #[cfg(feature = "std")]
+        let lineage = Arc::new(super::mount_barrier::MountLineage::default());
+        #[cfg(feature = "std")]
+        let _chain = turn.in_lineage(Some(Arc::clone(&lineage)));
+        let dispatched = turn.dispatch(&route.trait_name, None, &route.event, payload);
+        #[cfg(feature = "std")]
+        end_when_settled(&lineage, visitor);
+        match dispatched {
             Ok(outcomes) => Self::inbound_answer(&route, &outcomes),
             Err(error) => dispatch_failed(&error.to_string()),
         }
@@ -201,8 +210,8 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// Deliver a request to its handler as a resumable dispatch begun on this turn, so the delivery runs in the delivery chain this turn steps in
-    /// (EXEC-INBOUND-1).
+    /// Deliver a request that names no session: the signed-out visitor's dispatch, in a throwaway session that lives
+    /// until the delivery's chain settles, in the delivery chain this turn steps in (EXEC-INBOUND-1).
     pub(crate) fn start_inbound<'a>(
         &self,
         route: &InboundRoute,
@@ -210,7 +219,22 @@ impl crate::kernel::Turn<'_> {
         raw_body: &str,
         credential: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
+        let visitor = self.kernel().enter_scratch_session();
+        let session = visitor.scratch_id().map(Arc::<str>::from);
+        let context = self.thread_context().stepping_as(session, None, self.thread_detached());
+        #[cfg(feature = "std")]
+        let lineage = context.lineage().cloned().unwrap_or_default();
+        #[cfg(feature = "std")]
+        let context = Arc::new(context.in_lineage(Some(Arc::clone(&lineage))));
+        #[cfg(feature = "std")]
+        let starting = lineage.ticket();
+        let progress = self.sibling(context).start_inbound_in_session(route, headers, raw_body, credential);
+        #[cfg(feature = "std")]
+        {
+            end_when_settled(&lineage, visitor);
+            drop(starting);
+        }
+        progress
     }
 
     /// [`Self::start_inbound`] for a delivery its session's own process runs ([`RuntimeKernel::inbound_session`]):
@@ -303,12 +327,26 @@ fn deliver_posted(
 ) {
     let InboundDelivery { route, headers, body, credential, session } = delivery;
     let wait = kernel.await_inbound(&route);
+    let visitor = session.is_none().then(|| kernel.enter_scratch_session());
+    // A visitor's delivery leaves no trace of the sending step's context, so it inherits no program authority.
+    let turn = match &visitor {
+        Some(_) => turn.carrying(kernel.program_turn()),
+        None => turn,
+    };
+    let session = match &visitor {
+        Some(visitor) => visitor.scratch_id().map(str::to_string),
+        None => session,
+    };
     let turn = match kernel.inbound_session(&route, session.as_deref()) {
         Some(session) => turn.carrying(kernel.host_turn(Some(session))),
         None => turn,
     };
     let start = inbound_start(Arc::clone(&kernel), route.clone(), headers, body, credential, session);
     let dispatch = super::viewer_dispatch::ViewerDispatch::new(post.client, Some(wait.lineage()), start).in_locale(post.locale.as_deref());
+    // Registered after the dispatch holds its ticket, so it cannot fire before the run.
+    if let Some(visitor) = visitor {
+        end_when_settled(&wait.lineage(), visitor);
+    }
     let dispatch = match &sent {
         Some((sender, origin)) => dispatch.sent_by(*sender, origin),
         None => dispatch,
@@ -328,6 +366,12 @@ fn deliver_posted(
             }
         }
     });
+}
+
+/// Hold a visitor's session until nothing its delivery started is still open.
+#[cfg(feature = "std")]
+fn end_when_settled(lineage: &Arc<super::mount_barrier::MountLineage>, visitor: super::viewer_scope::SessionEntry) {
+    lineage.when_settled(Box::new(move || drop(visitor)));
 }
 
 /// The live items of a delivery a program's own step sent, published through the host port.
@@ -592,10 +636,69 @@ mod tests {
         }
     }
 
-    // EXEC-FIELD-3: an inbound hook's delivery is a program-session step.
+    // EXEC-FIELD-3: a delivery naming no session is the signed-out visitor's step, never the program's.
     #[test]
-    fn an_inbound_hooks_delivery_may_create_a_server_created_row() {
+    fn q1_an_unnamed_inbound_delivery_writes_nothing_a_signed_out_visitor_may_not() {
         let (cache, kernel) = ledger_kernel();
+        let _ = kernel.deliver_inbound("billing", [], "{}", &NoSecrets);
+        assert!(cache.find("Plan", "p1").unwrap().is_none());
+    }
+
+    fn open_plan_kernel(writer_is_program: bool) -> (Arc<InMemoryEntityCache>, Arc<RuntimeKernel>) {
+        let cache = Arc::new(InMemoryEntityCache::new());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+        let access = if writer_is_program {
+            json!({ "access_waivers": { "create_server": "written by the program trait" } })
+        } else {
+            json!({ "create_policy": true })
+        };
+        let mut entity = json!({ "name": "Plan", "persistence": "persistent", "collection": "plans",
+            "fields": [{ "name": "id", "type": "string" }] });
+        entity.as_object_mut().unwrap().extend(access.as_object().unwrap().clone());
+        let create = json!(["persist", "create", "Plan", { "id": "p1" }]);
+        let answered = json!(["emit", "HOOK_ANSWERED", { "status": 200, "body": "{}" }]);
+        let hook_effects = if writer_is_program { json!([["emit", "WRITE", {}], answered]) } else { json!([create, answered]) };
+        let mut traits = vec![json!({
+            "name": "Hook", "linkedEntity": "Plan",
+            "emits": [{ "event": "HOOK_ANSWERED" }, { "event": "WRITE" }],
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "CALLED", "inbound": { "name": "billing", "answers": "HOOK_ANSWERED" } }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "CALLED", "effects": hook_effects }]
+            }
+        })];
+        if writer_is_program {
+            traits.push(json!({
+                "name": "Writer", "linkedEntity": "Plan",
+                "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
+                "listens": [{ "event": "WRITE", "triggers": "STORE", "source": { "kind": "trait", "trait": "Hook" } }],
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "STORE" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "STORE", "effects": [create] }]
+                }
+            }));
+        }
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "OpenApp", "inbound": ["billing"], "typeContractVersion": 1,
+            "orbitals": [{ "name": "Bills", "entity": entity, "traits": traits }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        (cache, kernel)
+    }
+
+    #[test]
+    fn control_q1_a_hook_writes_an_anyone_entity() {
+        let (cache, kernel) = open_plan_kernel(false);
+        let answer = kernel.deliver_inbound("billing", [], "{}", &NoSecrets);
+        assert_eq!(answer.status, 200, "{answer:?}");
+        assert!(cache.find("Plan", "p1").unwrap().is_some());
+    }
+
+    #[test]
+    fn control_q1_a_hooks_send_to_a_program_trait_writes() {
+        let (cache, kernel) = open_plan_kernel(true);
         let answer = kernel.deliver_inbound("billing", [], "{}", &NoSecrets);
         assert_eq!(answer.status, 200, "{answer:?}");
         assert!(cache.find("Plan", "p1").unwrap().is_some());

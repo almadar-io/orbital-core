@@ -48,25 +48,29 @@ fn tick(trait_name: &str) -> EventRequest {
 }
 
 fn emitted(server: &EmbeddedServer, trait_name: &str) -> Vec<String> {
-    let response: EventResponse = match server.start("Main", tick(trait_name)).unwrap() {
+    answered(server, tick(trait_name))
+}
+
+fn answered(server: &EmbeddedServer, request: EventRequest) -> Vec<String> {
+    let response: EventResponse = match server.start("Main", request).unwrap() {
         ServerProgress::Done(response) => response,
         other => panic!("the fixture asks the host for nothing: {}", matches!(other, ServerProgress::Await { .. })),
     };
     response.emitted_events.iter().map(|e| e.event.clone()).collect()
 }
 
-fn fired(server: &EmbeddedServer) -> Vec<String> {
-    server.tick_pass(0);
-    let mut names: Vec<String> = server.tick_pass(1_000).into_values().flatten().map(|t| t.trait_name).collect();
-    names.sort();
-    names
+fn minted(server: &EmbeddedServer) -> Vec<EventRequest> {
+    server.drive_due(0);
+    server.drive_due(1_000).requests.into_values().flatten().collect()
 }
 
 #[test]
 fn a_boot_trait_s_tick_fires_with_no_client_mounted() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    assert_eq!(emitted(&server, "Booted"), ["Booted_PULSE"]);
-    assert_eq!(fired(&server), ["Booted"]);
+    let due = minted(&server);
+    let names: Vec<&str> = due.iter().filter_map(|r| r.run_tick.as_ref()).map(|t| t.trait_name.as_str()).collect();
+    assert_eq!(names, ["Booted"]);
+    assert_eq!(answered(&server, due[0].clone()), ["Booted_PULSE"]);
 }
 
 #[test]
@@ -75,7 +79,66 @@ fn control_a_route_trait_s_tick_waits_for_a_client_and_a_trait_on_no_page_never_
     assert!(emitted(&server, "Routed").is_empty());
     assert!(emitted(&server, "Orphan").is_empty());
     server.mount_client("tab", "Main", vec!["Routed".to_string()]);
-    assert_eq!(emitted(&server, "Routed"), ["Routed_PULSE"]);
+    let due = minted(&server).into_iter().find(|r| r.run_tick.as_ref().is_some_and(|t| t.trait_name == "Routed")).expect("a mounted route trait's tick is minted");
+    assert_eq!(answered(&server, due), ["Routed_PULSE"]);
+}
+
+/// One `http` endpoint trait creating a row whose `@create` admits only the program, stepped for the viewer `tab`.
+fn endpoint_create(step_owner: Option<&str>) -> (EventResponse, bool) {
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    let mut writer = json!({
+        "name": "Writer", "linkedEntity": "Note",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "events": [{ "key": "ADD", "name": "ADD" }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "ADD", "effects": [
+                ["persist", "create", "Note", { "id": "n1" }, { "emit": { "success": "SAVED", "failure": "SAVE_FAILED" } }]
+            ] }]
+        }
+    });
+    if let Some(owner) = step_owner {
+        writer["config"] = json!({ "stepOwner": { "type": "string", "default": owner, "values": ["viewer", "program", "row"] } });
+    }
+    let program = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                "create_policy": ["=", "@user.program", true], "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [writer],
+            "pages": [{ "name": "Api", "path": "", "protocol": "http", "traits": [{ "ref": "Writer" }] }]
+        }]
+    }))
+    .unwrap();
+    let cache = std::sync::Arc::new(InMemoryEntityCache::new());
+    let server = EmbeddedServer::with_source(program, cache.clone() as std::sync::Arc<dyn EntitySource>).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
+    let request = EventRequest {
+        event: "ADD".to_string(),
+        target_trait: Some("Writer".to_string()),
+        client_id: Some("tab".to_string()),
+        ..Default::default()
+    };
+    let response = match server.start("Main", request).unwrap() {
+        ServerProgress::Done(response) => response,
+        other => panic!("the fixture asks the host for nothing: {}", matches!(other, ServerProgress::Await { .. })),
+    };
+    let written = cache.find("Note", "n1").unwrap().is_some();
+    (response, written)
+}
+
+#[test]
+fn r3_an_endpoint_trait_stepped_for_a_viewer_is_not_the_program() {
+    let (response, written) = endpoint_create(None);
+    let results = response.effect_results.expect("the refused create is reported");
+    assert!(results.iter().any(|r| !r.success && r.denied == Some(true)), "{results:?}");
+    assert!(!written, "no row");
+}
+
+#[test]
+fn control_r3_a_step_owner_program_trait_is_the_program() {
+    let (_, written) = endpoint_create(Some("program"));
+    assert!(written);
 }
 
 // P-058 step 11 W7, one clock: the server names how long its host may sleep; a pass at that instant fires the tick, and a

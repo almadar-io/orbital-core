@@ -143,6 +143,7 @@ fn exec_conc_2_each_answer_that_waited_for_its_process_reads_its_own_dispatch_st
     traits[1]["stateMachine"]["transitions"][0]["effects"] = serde_json::json!([["emit", "ONE", {}]]);
     traits[1]["stateMachine"]["transitions"][1]["effects"] = serde_json::json!([["emit", "TWO", {}]]);
     let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    crate::support::mount_session(&server, "Main", SESSION);
     let emitted = |server: &EmbeddedServer| -> Vec<String> {
         let items: serde_json::Value = from_json_str(&server.dispatch_stream_json().unwrap()).unwrap();
         items.as_array().unwrap().iter().filter_map(|item| item["data"]["event"].as_str().map(str::to_string)).collect()
@@ -196,8 +197,15 @@ fn targeted(event: &str, target: &str) -> orbital_core_runtime::effects::respons
     orbital_core_runtime::effects::response::EventRequest {
         event: event.to_string(),
         target_trait: Some(target.to_string()),
+        client_id: Some(SESSION.to_string()),
         ..Default::default()
     }
+}
+
+const SESSION: &str = "tab";
+
+fn held(server: &orbital_core_runtime::embed::EmbeddedServer, trait_name: &str) -> String {
+    server.kernel().host_turn(Some(SESSION)).held_states(&[trait_name.to_string()], None).remove(trait_name).expect("a declared trait")
 }
 
 fn answered(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) -> Vec<orbital_core_runtime::resumable::IoReply> {
@@ -215,6 +223,7 @@ fn answered(requests: Vec<orbital_core_runtime::resumable::PendingRequest>) -> V
 fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeyed_ask() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
@@ -226,11 +235,11 @@ fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeye
         panic!("a second request queues behind the first");
     };
     assert!(server.next().is_none(), "nothing starts while the parked dispatch holds its process");
-    assert_eq!(server.get_state("Counter", None), "zero", "a queued request has not run");
+    assert_eq!(held(&server, "Counter"), "zero", "a queued request has not run");
     let ServerProgress::Done(_) = server.resume(flight, answered(requests)).unwrap() else {
         panic!("the answered dispatch commits");
     };
-    assert_eq!(server.get_state("Counter", None), "two", "once its process is free the kernel ran both waiting requests (P-058 W19b-3)");
+    assert_eq!(held(&server, "Counter"), "two", "once its process is free the kernel ran both waiting requests (P-058 W19b-3)");
     let (ticket, started) = server.next().expect("the oldest waiting request's answer");
     assert_eq!(ticket, first);
     assert!(matches!(started, Ok(ServerProgress::Done(_))));
@@ -243,6 +252,7 @@ fn exec_conc_2_the_kernel_queues_a_request_behind_a_dispatch_parked_on_an_unkeye
 fn exec_conc_2_control_a_request_with_its_process_free_starts_at_once() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", SESSION);
     assert!(matches!(server.start("Main", targeted("TOUCH", "Counter")).unwrap(), ServerProgress::Done(_)));
     assert!(server.next().is_none());
 }
@@ -251,6 +261,7 @@ fn exec_conc_2_control_a_request_with_its_process_free_starts_at_once() {
 fn exec_conc_2_control_an_abandoned_dispatch_frees_its_process_for_the_queue() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, .. } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
@@ -267,6 +278,7 @@ fn exec_conc_2_control_an_abandoned_dispatch_frees_its_process_for_the_queue() {
 fn exec_conc_2_a_request_made_under_the_dispatch_that_holds_its_process_is_refused_as_a_wait_on_itself() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
@@ -275,7 +287,7 @@ fn exec_conc_2_a_request_made_under_the_dispatch_that_holds_its_process_is_refus
     assert_eq!((refused.code, refused.status), ("DISPATCH_NO_REPLY", 500), "{refused}");
     assert_eq!(refused.message, format!("a dispatch made while answering dispatch #{flight}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)"));
     assert!(server.next().is_none(), "the refused request was not queued");
-    assert_eq!(server.get_state("Counter", None), "zero");
+    assert_eq!(held(&server, "Counter"), "zero");
     assert!(matches!(server.resume(flight, answered(requests)).unwrap(), ServerProgress::Done(_)), "the asking dispatch goes on");
 }
 
@@ -283,6 +295,7 @@ fn exec_conc_2_a_request_made_under_the_dispatch_that_holds_its_process_is_refus
 fn exec_conc_2_control_the_same_request_with_no_asking_dispatch_queues_and_once_it_ended_starts() {
     use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
     let server = EmbeddedServer::new(held_schema()).unwrap();
+    crate::support::mount_session(&server, "Main", SESSION);
     let ServerProgress::Await { flight, requests } = server.start("Main", targeted("ASK", "Asker")).unwrap() else {
         panic!("the unkeyed call parks its dispatch");
     };
@@ -291,11 +304,11 @@ fn exec_conc_2_control_the_same_request_with_no_asking_dispatch_queues_and_once_
     assert!(server.next().is_some());
     let after = orbital_core_runtime::effects::response::EventRequest { asked_under: Some(flight), ..targeted("TOUCH", "Counter") };
     assert!(matches!(server.start("Main", after).unwrap(), ServerProgress::Done(_)), "an ended dispatch holds nothing");
-    assert_eq!(server.get_state("Counter", None), "two");
+    assert_eq!(held(&server, "Counter"), "two");
 }
 
 mod host_port {
-    use super::{answered, held_schema, targeted};
+    use super::{answered, held, held_schema, targeted, SESSION};
     use orbital_core_runtime::embed::host_port::{HostPort, Origin, PortIn, PortOut};
     use orbital_core_runtime::embed::EmbeddedServer;
     use orbital_core_runtime::kernel::request::RequestCaller;
@@ -313,6 +326,7 @@ mod host_port {
     #[test]
     fn a_host_on_the_port_answers_asks_and_takes_queued_replies_without_sequencing_anything() {
         let mut port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        crate::support::mount_session(port.server(), "Main", SESSION);
         let asker = port.post(request("ASK", "Asker"), 0);
         let touch = port.post(request("TOUCH", "Counter"), 0);
         let out = drain(&mut port);
@@ -331,13 +345,14 @@ mod host_port {
             })
             .collect();
         assert_eq!(replies, [(asker, true), (touch, true)]);
-        assert_eq!(port.server().get_state("Counter", None), "one");
+        assert_eq!(held(port.server(), "Counter"), "one");
     }
 
     // Control: with nothing parked, a request is replied at once and nothing else comes out but the wake.
     #[test]
     fn control_a_request_with_its_process_free_is_replied_at_once() {
         let mut port = HostPort::new(EmbeddedServer::new(held_schema()).unwrap());
+        crate::support::mount_session(port.server(), "Main", SESSION);
         let touch = port.post(request("TOUCH", "Counter"), 0);
         let out = drain(&mut port);
         assert!(matches!(out.as_slice(), [PortOut::Reply { ticket, result: Ok(_), .. }, PortOut::NextWake { in_ms: None }] if *ticket == touch), "{out:?}");

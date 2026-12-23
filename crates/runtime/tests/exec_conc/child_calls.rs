@@ -47,7 +47,7 @@ fn program_with(desk_boot: bool) -> OrbitalSchema {
     };
     from_json_value(&json!({ "name": "child-calls", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows",
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows", "read_policy": true,
               "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Work",
@@ -126,7 +126,7 @@ fn reader(name: &str, trigger: &str, entity: &str) -> serde_json::Value {
 fn ordered_program(at_once: bool) -> OrbitalSchema {
     let key = json!([{ "name": "key", "type": "string" }]);
     let stored = |entity: &str, store: &str| json!({ "name": format!("{entity}s"),
-        "entity": { "name": entity, "persistence": "persistent", "store": store, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
+        "entity": { "name": entity, "persistence": "persistent", "store": store, "read_policy": true, "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
         "traits": [], "pages": [] });
     from_json_value(&json!({ "name": "child-order", "typeContractVersion": 1, "orbitals": [
         stored("Ticket", "Rows"),

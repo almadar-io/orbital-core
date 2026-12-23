@@ -20,6 +20,15 @@ impl RuntimeKernel {
         if own == Some(named) {
             return Ok(());
         }
+        self.needs_proc(orbital, act, "naming another session")
+    }
+
+    /// A trace or activity stream is read only under `orbital`'s `proc` introspect `read` grant.
+    pub(crate) fn may_read_traces(&self, orbital: &str) -> Result<(), OsError> {
+        self.needs_proc(orbital, Act::Read, "reading a trace")
+    }
+
+    fn needs_proc(&self, orbital: &str, act: Act, what: &str) -> Result<(), OsError> {
         let (kind, key) = match act {
             Act::Read => (ProcKind::Read, "proc: { \"introspect\": [read] }"),
             Act::Act => (ProcKind::Post, "proc: { \"mailbox\": [post] }"),
@@ -29,7 +38,7 @@ impl RuntimeKernel {
         }
         Err(OsError::new(
             OsErrorKind::Denied,
-            format!("naming another session needs the grant {key} on orbital {orbital}"),
+            format!("{what} needs the grant {key} on orbital {orbital}"),
         ))
     }
 }
@@ -85,6 +94,61 @@ mod tests {
         let kernel = kernel();
         assert!(kernel.may_name_session("Poster", Some("theirs"), Some("mine"), Act::Act).is_ok());
         assert!(kernel.may_name_session("Reader", Some("theirs"), None, Act::Read).is_ok());
+    }
+
+    /// Why each of the two trace reads of `orbital` was refused, as its own failure arms heard it.
+    fn trace_read_refusals(grants: serde_json::Value) -> Vec<String> {
+        let read = |event: &str, effect: serde_json::Value| {
+            json!({ "from": "idle", "to": "idle", "event": event, "effects": [effect] })
+        };
+        let heard = |event: &str| {
+            json!({ "from": "idle", "to": "idle", "event": event, "effects": [["set", "@entity.why", "@payload.error"]] })
+        };
+        let schema = json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{
+            "name": "Watch",
+            "osGrants": grants,
+            "entity": { "name": "WatchRow", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "why", "type": "string" }] },
+            "pages": [],
+            "traits": [{ "name": "Watcher", "linkedEntity": "WatchRow", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [
+                    read("INPUTS", json!(["program/inputs", { "trace": 1 }, { "emit": { "success": "ANSWERED", "failure": "INPUTS_REFUSED" } }])),
+                    read("LIVE", json!(["program/live", { "kind": "trace", "traits": ["Watcher"] }, { "key": "t", "emit": { "onMessage": "ITEM", "failure": "LIVE_REFUSED" } }])),
+                    heard("INPUTS_REFUSED"),
+                    heard("LIVE_REFUSED")
+                ]
+            } }]
+        }] });
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig::default(),
+        );
+        kernel.register_schema(from_json_value(&schema).unwrap()).unwrap();
+        ["INPUTS", "LIVE"]
+            .into_iter()
+            .flat_map(|event| {
+                let outcomes = kernel.program_turn().dispatch("Watcher", None, event, orbital_core_base::value::Value::Null).expect("dispatched");
+                outcomes
+                    .iter()
+                    .filter(|(_, outcome)| outcome.event.as_deref().is_some_and(|heard| heard.ends_with("_REFUSED")))
+                    .filter_map(|(_, outcome)| outcome.entity_data.to_value().get("why").and_then(|why| why.as_str()).map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn q6_a_trace_read_without_the_introspect_grant_is_denied() {
+        let refusals = trace_read_refusals(json!({}));
+        assert_eq!(refusals.len(), 2, "{refusals:?}");
+        assert!(refusals.iter().all(|why| why.contains("reading a trace needs the grant") && why.contains("introspect")), "{refusals:?}");
+    }
+
+    #[test]
+    fn control_q6_the_granted_orbital_reads_its_trace() {
+        let refusals = trace_read_refusals(json!({ "proc": [{ "target": "introspect", "kinds": ["read"] }] }));
+        assert!(refusals.iter().all(|why| !why.contains("needs the grant")), "{refusals:?}");
     }
 
     #[test]

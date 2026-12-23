@@ -942,6 +942,7 @@ fn acting_opener() -> OrbitalSchema {
                     on("TICKED", json!([["set", "@entity.ran", "@payload.value.ran"]])),
                     on("STEP", json!([["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]])),
                     on("MOUNT", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "request": true, "mount": [], "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
+                    on("MOUNT_HOME", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "request": true, "mount": [], "route": "/home", "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
                     on("END", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "end": true, "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
                     on("DONE", json!([["set", "@entity.done", true]])),
                     on("QUEUES", json!([["set", "@entity.own", ["sched/queues"]], ["set", "@entity.theirs", ["sched/queues", { "guest": "@entity.guest" }]]])),
@@ -1080,6 +1081,24 @@ fn a_guests_turns_run_on_its_openers_queue() {
     assert!(landed.load(std::sync::atomic::Ordering::SeqCst), "the opener's drain did not run the guest's message");
 }
 
+#[test]
+fn a_route_only_leg_into_a_guest_records_its_mount() {
+    let opener = calling_opener();
+    let guest = opened_guest(&opener);
+    act(&opener, "MOUNT_HOME", Value::Null);
+    assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
+    assert!(guest.trait_mounted("Shown"), "the routed page's traits are mounted for the session");
+}
+
+#[test]
+fn control_a_mount_leg_naming_no_route_records_no_page() {
+    let opener = calling_opener();
+    let guest = opened_guest(&opener);
+    act(&opener, "MOUNT", Value::Null);
+    assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
+    assert!(!guest.trait_mounted("Shown"), "no route, so no routed page is mounted");
+}
+
 /// The processes `rows` (a `sched/queues` answer) lists on the calling-thread queue.
 fn here_processes(rows: &serde_json::Value) -> Vec<String> {
     rows.as_array()
@@ -1149,15 +1168,17 @@ fn a_flight_host_is_never_handed_later_guest_work() {
         // The kernel answers the opener's own rows, so every ask the host is handed is a failure.
         let rows = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let server = EmbeddedServer::with_source(acting_opener(), rows).unwrap();
+        // A named session: a request naming none keeps nothing for the next one.
+        crate::support::mount_session(&server, "Main", "tab");
         for (event, payload) in [("OPEN", open_payload()), ("TELL", Value::Null)] {
-            let request = EventRequest { event: event.to_string(), target_trait: Some("Opener".to_string()), payload: Some(payload), ..Default::default() };
+            let request = EventRequest { event: event.to_string(), target_trait: Some("Opener".to_string()), payload: Some(payload), client_id: Some("tab".to_string()), ..Default::default() };
             match server.start("Main", request).unwrap_or_else(|why| panic!("{event}: {why:?}")) {
                 ServerProgress::Done(_) => {}
                 ServerProgress::Await { requests, .. } => panic!("{event} handed its host asks: {requests:?}"),
                 ServerProgress::Queued { ticket } => panic!("{event} queued behind nothing (ticket {ticket})"),
             }
         }
-        opener_entity(server.kernel())
+        serde_json::to_value(&server.kernel().host_turn(Some("tab")).snapshot_trait("Opener", None).entity).unwrap()
     });
     assert!(entity["guest"].is_string() && entity["told"] == true, "{entity}");
 }
@@ -1424,13 +1445,18 @@ fn owned_program() -> OrbitalSchema {
           ],
           "traits": [
               { "name": "Walker", "linkedEntity": "Note",
-                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WALK" }] } }],
-          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }] }] }
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WALK" }] } },
+              { "name": "Screen", "linkedEntity": "Note", "dispatch": "client",
+                "listens": [{ "event": "SAVED", "source": { "kind": "trait", "trait": "Walker" } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+          "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Walker" }] },
+                    { "name": "Home", "path": "/", "traits": [{ "ref": "Screen" }] }] }
     ] }))
     .unwrap()
 }
 
-/// A split guest of [`owned_program`] and its opener; with `viewer`, one wire leg of that client has been asked.
+/// A split guest of [`owned_program`] and its opener; with `viewer`, that client has mounted the page whose `Screen`
+/// listens for `SAVED` and one wire leg of it has been asked.
 fn split_guest(viewer: Option<&'static str>) -> (Arc<LaterHost>, Arc<RuntimeKernel>, String, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>) {
     let (kernel, _guest_sink, guest_handles) = served(owned_program());
     let host = Arc::new(LaterHost { kernel, held: Default::default(), dispatched: Default::default(), passes: Default::default(), items: Default::default() });
@@ -1456,6 +1482,7 @@ fn split_guest(viewer: Option<&'static str>) -> (Arc<LaterHost>, Arc<RuntimeKern
     let handle = opener_entity(&opener)["guest"].as_str().unwrap_or_else(|| panic!("the split guest opened: {}", opener_entity(&opener))).to_string();
     if let Some(viewer) = viewer {
         host.kernel.host_turn(Some(viewer)).bind_test_identity(from_json_value(&json!({ "id": viewer })).unwrap());
+        host.kernel.mount_client(viewer, "Back", ["Screen"]);
         let asking = Arc::clone(&opener);
         let asked = std::thread::spawn(move || crate::support::door::run(&asking.program_turn(), "Opener", None, "LEG", from_json_value(&json!({ "client": viewer })).unwrap()).map(|_| ()).map_err(|e| e.to_string()));
         taken_within(&host.held, Duration::from_secs(5)).expect("the leg reached the guest's host")(Ok(Value::Null));
@@ -1524,13 +1551,30 @@ fn an_origin_item_leaves_only_for_the_split_guests_viewer() {
 }
 
 #[test]
-fn with_no_leg_yet_a_split_guests_items_carry_only_what_anyone_reads() {
+fn with_no_leg_yet_a_split_guests_stream_receives_no_pushed_item() {
     let (host, opener, handle, _handles) = split_guest(None);
     let open = json!({ "id": "o", "ownerId": "bo", "open": true });
     *host.items.lock().unwrap() = vec![
         Some(row_item("Note", note("ana"), LiveTarget::Peers, "bo")),
         Some(row_item("Note", open.clone(), LiveTarget::Peers, "bo")),
-        Some(row_item("Note", open.clone(), LiveTarget::Origin, "ana")),
+        Some(row_item("Note", open, LiveTarget::Origin, "ana")),
+        None,
+    ];
+    let dispatches = next_pass(&opener, &handle).expect("the pass painted");
+    let entries = dispatches.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{dispatches}");
+    assert_eq!(entries[0]["kind"], "resync", "control: the resync still arrives: {dispatches}");
+}
+
+#[test]
+fn control_a_mounted_signed_out_viewers_items_carry_only_what_anyone_reads() {
+    let (host, opener, handle, _handles) = split_guest(Some("ana"));
+    host.kernel.host_turn(Some("ana")).mirror_identity(&orbital_core_runtime::effects::frame_delta::FrameIdentity::default());
+    let open = json!({ "id": "o", "ownerId": "bo", "open": true });
+    *host.items.lock().unwrap() = vec![
+        Some(row_item("Note", note("ana"), LiveTarget::Peers, "bo")),
+        Some(row_item("Note", open.clone(), LiveTarget::Peers, "bo")),
+        Some(row_item("Note", open.clone(), LiveTarget::Origin, "bo")),
     ];
     let dispatches = next_pass(&opener, &handle).expect("the pass painted");
     assert_eq!(pushed_rows(&dispatches), vec![serde_json::Value::Null, open], "{dispatches}");
@@ -1733,11 +1777,20 @@ fn telling_opener_in(session: Option<&'static str>, viewer: Option<&str>, hosted
 }
 
 fn telling_opener_with(session: Option<&'static str>, viewer: Option<&str>, hosted: bool, ghost: bool) -> (Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>, Option<Arc<RunningHost>>) {
-    let on = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    telling_opener_of(telling_program(), false, session, viewer, hosted, ghost)
+}
+
+fn stated_program(trait_def: &mut serde_json::Value) {
+    trait_def["config"] = json!({ "stepOwner": { "type": "string", "default": "program" } });
+}
+
+/// [`telling_opener_with`] over `guest`, its opener stating `stepOwner: program` with `program_opener`.
+fn telling_opener_of(guest: OrbitalSchema, program_opener: bool, session: Option<&'static str>, viewer: Option<&str>, hosted: bool, ghost: bool) -> (Arc<RuntimeKernel>, Vec<Arc<orbital_core_runtime::os_host::OsHandles>>, Option<Arc<RunningHost>>) {
+    let on= |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
     let into = |address: &str, payload: serde_json::Value, success: &str| {
         json!([["program/dispatch", address, payload, { "guest": "@entity.guest" }, { "emit": { "success": success, "failure": "REFUSED" } }]])
     };
-    let program: OrbitalSchema = from_json_value(&json!({
+    let mut program = json!({
         "name": "Opener", "typeContractVersion": 1,
         "osGrants": { "kernel": [{ "target": "guest", "kinds": ["spawn", "step"] }] },
         "orbitals": [{ "name": "Main",
@@ -1764,13 +1817,17 @@ fn telling_opener_with(session: Option<&'static str>, viewer: Option<&str>, host
                     on("DONE", json!([["set", "@entity.done", true]])),
                     on("TOLD", json!([["set", "@entity.got", "@payload.value"]]))
                 ] } }] }]
-    }))
-    .unwrap();
+    });
+    if program_opener {
+        stated_program(&mut program["orbitals"][0]["traits"][0]);
+    }
+    let program: OrbitalSchema = from_json_value(&program).unwrap();
     let (opener, _sink, opener_handles) = served(program);
     let mut handles = vec![opener_handles];
     let mut host = None;
+    let guest_payload = serde_json::to_value(&guest).unwrap();
     if hosted {
-        let (kernel, _guest_sink, guest_handles) = served(telling_program());
+        let (kernel, _guest_sink, guest_handles) = served(guest);
         handles.push(guest_handles);
         let running = Arc::new(RunningHost { kernel, ghost, legs: Default::default() });
         host = Some(Arc::clone(&running));
@@ -1779,8 +1836,7 @@ fn telling_opener_with(session: Option<&'static str>, viewer: Option<&str>, host
     if let Some(id) = viewer {
         opener.host_turn(session).bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
     }
-    let guest = serde_json::to_value(telling_program()).unwrap();
-    act_from(&opener, Caller::session(session), "OPEN", from_json_value(&json!({ "program": guest })).unwrap());
+    act_from(&opener, Caller::session(session), "OPEN", from_json_value(&json!({ "program": guest_payload })).unwrap());
     (opener, handles, host)
 }
 
@@ -1823,10 +1879,6 @@ fn act_refusable(opener: &Arc<RuntimeKernel>, event: &'static str) {
 /// The opener instance `caller`'s completions step: its session's, else its asker's (EXEC-DIST-9).
 fn answered_entity(opener: &RuntimeKernel, caller: Caller) -> serde_json::Value {
     serde_json::to_value(&opener.host_turn(caller.session.or(caller.asker)).snapshot_trait("Opener", None).entity).unwrap()
-}
-
-fn persona(opener: &Arc<RuntimeKernel>, event: &'static str, id: &str) {
-    persona_from(opener, Caller::default(), event, id);
 }
 
 fn persona_from(opener: &Arc<RuntimeKernel>, caller: Caller, event: &'static str, id: &str) {
@@ -1936,7 +1988,18 @@ fn control_a_signed_in_visitors_host_less_step_writes() {
 
 /// The events a leg-less `kernel/commit` of `Writer.WRITE` into a hosted guest emitted for `caller`, the viewer signed out.
 fn bare_commit(caller: Caller) -> Vec<serde_json::Value> {
-    let (opener, _handles) = telling_opener_in(caller.session, None, true);
+    bare_commit_into(telling_program(), caller)
+}
+
+/// [`telling_program`] whose `Writer` states `stepOwner: program`.
+fn program_writer() -> OrbitalSchema {
+    let mut guest = serde_json::to_value(telling_program()).unwrap();
+    stated_program(&mut guest["orbitals"][0]["traits"][0]);
+    from_json_value(&guest).unwrap()
+}
+
+fn bare_commit_into(guest: OrbitalSchema, caller: Caller) -> Vec<serde_json::Value> {
+    let (opener, _handles, _) = telling_opener_of(guest, false, caller.session, None, true, false);
     act_from(&opener, caller, "STEP_BARE", Value::Null);
     let until = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1958,7 +2021,7 @@ fn a_signed_out_visitors_leg_less_commit_into_a_hosted_guest_is_refused_the_writ
 
 #[test]
 fn control_the_guest_programs_own_leg_less_commit_still_writes() {
-    assert_eq!(bare_commit(Caller::default()), [json!("WROTE")]);
+    assert_eq!(bare_commit_into(program_writer(), Caller::default()), [json!("WROTE")]);
 }
 
 /// The write's completion the guest answers when its `.lolo` kernel runs `WRITE` as one plain leg.
@@ -2063,10 +2126,10 @@ fn a_host_less_step_that_signs_out_is_judged_as_the_identity_it_started_with() {
     assert_eq!(rows_told_by_a_step_that_signs_out(false), ["bo", "cy"]);
 }
 
-// The plain-leg door of EXEC-FIELD-1: a leg the signed-out program session begins itself runs as the guest's program.
+// The plain-leg door of EXEC-FIELD-1: a leg a host program step begins itself runs as the guest's program.
 #[test]
 fn a_signed_out_host_programs_plain_leg_into_its_guest_is_a_program_step() {
-    let (opener, _handles) = telling_opener(None, true);
+    let (opener, _handles, _) = telling_opener_of(telling_program(), true, None, None, true, false);
     act(&opener, "BEGIN", Value::Null);
     act(&opener, "STEP", Value::Null);
     let until = std::time::Instant::now() + Duration::from_secs(5);
@@ -2090,7 +2153,7 @@ fn a_guest_answer_whose_emitting_trait_does_not_resolve_is_not_delivered_and_rep
 
 #[test]
 fn control_the_guest_programs_own_step_still_acts_as_the_program() {
-    let (guest, _sink, _handles) = served(telling_program());
+    let (guest, _sink, _handles) = served(program_writer());
     let outcomes = crate::support::door::run(&guest.program_turn(), "Writer", None, "WRITE", Value::Null).unwrap();
     let last = outcomes.iter().rev().find(|(name, _)| name == "Writer").map(|(_, result)| result.new_state.to_string());
     assert_eq!(last.as_deref(), Some("wrote"));
@@ -2270,6 +2333,10 @@ fn created_by_a_host_less_keyed_completion(session: Option<&'static str>) -> ser
         json!({ "from": "idle", "to": "idle", "event": "WROTE", "effects": [["set", "@entity.heard", "wrote"]] }),
         json!({ "from": "idle", "to": "idle", "event": "NOT_WRITTEN", "effects": [["set", "@entity.heard", "refused"]] }),
     ]);
+    // With no viewer's session the guest's asking trait states it is the program.
+    if session.is_none() {
+        stated_program(&mut program["orbitals"][0]["traits"][0]);
+    }
     let (opener, mut guest) = opener_of_host_less(program.clone());
     let turn = || match session {
         Some(session) => opener.host_turn(Some(session)),
@@ -2375,6 +2442,6 @@ fn a_parked_guest_commits_completion_runs_as_the_asking_runs_viewer() {
         let (opener, guest, _inner, handle) = guest_with_inner();
         guest.host_turn(Some("visitor")).bind_test_identity(from_json_value(&json!({ "id": "ana" })).unwrap());
         crate::support::door::run(&opener.program_turn(), "Opener", None, "SUBMIT", walk_commit(&handle, Some("visitor"))).unwrap();
-        assert_eq!(walker_hears(&guest, Some("visitor"), "seen"), json!("ana"));
+        assert_eq!(walker_hears(&guest, None, "seen"), json!("ana"));
     });
 }

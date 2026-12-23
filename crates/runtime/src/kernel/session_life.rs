@@ -87,6 +87,8 @@ pub(super) struct SessionLives {
     /// The scratch sessions whose guard dropped, and when: the kind is recorded at the drop, never read from the id.
     /// Kept as long as an ended mark.
     dropped_scratch: Mutex<HashMap<String, i64>>,
+    /// The scratch sessions whose guard dropped while work they started had not settled: freed as a quiet session is.
+    held_scratch: Mutex<std::collections::HashSet<String>>,
     /// The locale each session's last request entered, the one work that session starts with no request in hand (a tick, a
     /// completion, a repaint) reads when no `locale/set` bound one (G-CROSS-992).
     request_locales: Mutex<HashMap<String, Arc<str>>>,
@@ -131,7 +133,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process `owner` that opened it.
@@ -209,6 +211,10 @@ impl SessionLives {
         }
     }
 
+    pub(super) fn forget_request_locale(&self, session: &str) {
+        self.request_locales.lock().remove(session);
+    }
+
     pub(super) fn request_locale(&self, session: &str) -> Option<Arc<str>> {
         self.request_locales.lock().get(session).cloned()
     }
@@ -272,12 +278,28 @@ impl SessionLives {
     /// Free `session` and mark it ended: a request but a mount to it is refused until a mount revives it. A session
     /// freed again keeps every trait it held in its mark.
     pub(super) fn free(&self, session: &str) {
+        let held = self.held_scratch.lock().remove(session);
+        if held {
+            return self.retire_scratch(session);
+        }
         self.end(session, true);
     }
 
-    /// The guard of the scratch session `session` dropped: recorded first, so a message checked from here on is
-    /// dropped, then ended with no ended mark (a scratch id is never reused, so no mount revives it).
+    /// The guard of the scratch session `session` dropped: it ends now, or, while work it started has not settled,
+    /// once it is quiet (EXEC-DIST-9).
     pub(super) fn end_scratch(&self, session: &str) {
+        if !self.working()(session) {
+            return self.retire_scratch(session);
+        }
+        self.held_scratch.lock().insert(session.to_string());
+        self.lives.lock().entry(session.to_string()).or_default().dropped = true;
+        // The work may have settled between the check and the mark.
+        self.free_quiet();
+    }
+
+    /// Recorded first, so a message checked from here on is dropped, then ended with no ended mark (a scratch id is
+    /// never reused, so no mount revives it).
+    fn retire_scratch(&self, session: &str) {
         self.dropped_scratch.lock().insert(session.to_string(), orbital_core_base::time_util::now_millis());
         self.end(session, false);
     }
@@ -413,6 +435,13 @@ impl SessionLives {
         if !self.lives.lock().values().any(over) {
             return None;
         }
+        let working = self.working();
+        Some(move |session: &str, life: &Life| over(life) && !working(session))
+    }
+
+    /// Whether work of a session's own has not settled: what its host reports pending, a guest it opened that works,
+    /// or mail for one of its owners.
+    fn working(&self) -> impl Fn(&str) -> bool {
         let pending = self.pending.get();
         let guest_busy: std::collections::HashSet<String> = self
             .guests
@@ -425,7 +454,7 @@ impl SessionLives {
             .kernel()
             .map(|kernel| kernel.sessions_with_owner_mail())
             .unwrap_or_default();
-        Some(move |session: &str, life: &Life| over(life) && !pending.as_ref().is_some_and(|p| p.pending(session)) && !guest_busy.contains(session) && !mailed.contains(session))
+        move |session: &str| pending.as_ref().is_some_and(|p| p.pending(session)) || guest_busy.contains(session) || mailed.contains(session)
     }
 
     /// The instant of the earliest session expiry that names a wake: [`Self::next_expiry_in_ms`]'s own input.
@@ -613,9 +642,9 @@ impl Drop for SessionActive {
 
 /// A request's session as the kernel admits it (EXEC-DIST-9).
 pub enum RequestSession {
-    /// The program session: the request names no client.
+    /// No session of its own: a running step's own dispatch naming no client, run as that step. It grants no authority.
     Program,
-    /// A scratch session of its own, dropped when the guard drops (a client request naming no client).
+    /// A scratch session of its own for the signed-out visitor (any other request naming no client).
     Scratch(SessionEntry),
     /// The client's session, held active while the request runs. `restored`: when the request is a mount reviving an
     /// ended session, the traits whose state that session held; the mount's carried copy restores only those.
@@ -765,11 +794,16 @@ impl crate::kernel::Turn<'_> {
     /// Admit a request into its session (EXEC-DIST-19): a request naming `client` runs in that client's session, held
     /// active until the returned hold drops. `mounting` is [`Self::request_mounts`]: a mount sets the session up and
     /// revives an ended one; any other request to an ended session, or to one this kernel never set up, is refused.
-    /// A request from a client (`wire`) naming none gets a scratch session; any other runs in the program session.
+    /// A request naming no client is the signed-out visitor's, in a scratch session, unless a running step posted it
+    /// (no `wire`): that one keeps the step's own session, asker and authority.
     pub fn admit_request(&self, client: Option<&str>, mounting: bool, wire: bool) -> Result<RequestSession, SessionEnded> {
         self.kernel().bind_session_ends();
         let Some(client) = client else {
-            return Ok(if wire { RequestSession::Scratch(self.kernel().enter_scratch_session()) } else { RequestSession::Program });
+            return Ok(if !wire && (self.program_step() || self.asking_session().is_some()) {
+                RequestSession::Program
+            } else {
+                RequestSession::Scratch(self.kernel().enter_scratch_session())
+            });
         };
         if let Err(reserved) = SessionKey::viewer(client) {
             return Err(SessionEnded::reserved(&reserved));
@@ -1721,6 +1755,42 @@ mod tests {
         assert_eq!(host.told.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(tombstone(&kernel, "ana"), Some(vec!["Ask".to_string()]));
         assert_eq!(kernel.dispatches_crashed(), 0);
+    }
+
+    struct Unsettled(std::sync::atomic::AtomicBool);
+
+    impl crate::kernel::session_life::SessionPending for Unsettled {
+        fn pending(&self, _: &str) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn dropped_scratch(unsettled: bool) -> (Arc<RuntimeKernel>, Arc<Unsettled>, String) {
+        let kernel = program();
+        let host = Arc::new(Unsettled(unsettled.into()));
+        kernel.set_session_pending(Arc::clone(&host) as Arc<dyn crate::kernel::session_life::SessionPending>);
+        let scratch = kernel.enter_scratch_session();
+        let id = scratch.scratch_id().expect("a scratch id").to_string();
+        drop(scratch);
+        (kernel, host, id)
+    }
+
+    #[test]
+    fn q1_a_scratch_session_lives_until_the_work_it_started_settles() {
+        let (kernel, host, id) = dropped_scratch(true);
+        assert!(!kernel.session_ended(&id), "the scratch session went with its work still pending");
+        host.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        kernel.free_quiet_sessions();
+        assert!(kernel.session_ended(&id));
+        assert_eq!(tombstone(&kernel, &id), None, "a scratch session leaves no ended mark");
+        assert_eq!(kernel.session_lives.life_count(), 0);
+    }
+
+    #[test]
+    fn control_q1_a_scratch_session_with_nothing_pending_ends_with_its_guard() {
+        let (kernel, _host, id) = dropped_scratch(false);
+        assert!(kernel.session_ended(&id));
+        assert_eq!(kernel.session_lives.life_count(), 0);
     }
 
     /// Control: one free on the routine path marks the session ended with the traits it held, as the host's free does.

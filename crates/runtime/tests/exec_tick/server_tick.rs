@@ -106,6 +106,23 @@ fn tick(trait_name: &str, entity_id: Option<&str>) -> EventRequest {
     }
 }
 
+fn minted_ticks(server: &EmbeddedServer) -> Vec<EventRequest> {
+    server.drive_due(0);
+    server.drive_due(10).requests.into_values().flatten().collect()
+}
+
+fn named_tick(ticks: &[EventRequest], trait_name: &str) -> EventRequest {
+    ticks
+        .iter()
+        .find(|request| request.run_tick.as_ref().is_some_and(|tick| tick.trait_name == trait_name))
+        .cloned()
+        .unwrap_or_else(|| panic!("the kernel minted no tick for {trait_name}: {ticks:?}"))
+}
+
+fn minted_tick(server: &EmbeddedServer, trait_name: &str) -> EventRequest {
+    named_tick(&minted_ticks(server), trait_name)
+}
+
 fn start(trait_name: &str) -> EventRequest {
     EventRequest {
         event: "START".to_string(),
@@ -117,9 +134,13 @@ fn start(trait_name: &str) -> EventRequest {
 #[test]
 fn runtime_singleton_and_literal_singleton_row_keep_distinct_frames() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    assert!(matches!(server.start("Board", start("Scoped")).unwrap(), ServerProgress::Done(_)));
-    assert_eq!(server.get_state("Scoped", None), "running");
-    assert_eq!(server.get_state("Scoped", Some("singleton")), "idle");
+    support::mount_session(&server, "Board", "tab-1");
+    start_done(&server, EventRequest { client_id: Some("tab-1".to_string()), ..start("Scoped") });
+    let held = |entity: Option<&str>| {
+        server.kernel().host_turn(Some("tab-1")).held_states(&["Scoped".to_string()], entity).remove("Scoped")
+    };
+    assert_eq!(held(None).as_deref(), Some("running"));
+    assert_eq!(held(Some("singleton")).as_deref(), Some("idle"));
 }
 
 fn emitted(response: &EventResponse) -> Vec<&str> {
@@ -133,7 +154,7 @@ fn emitted(response: &EventResponse) -> Vec<&str> {
 #[test]
 fn a_background_tick_fires_with_no_client_mounted() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    let response = drive(&server, tick("Background", None), &["a"]);
+    let response = drive(&server, minted_tick(&server, "Background"), &["a"]);
     assert_eq!(emitted(&response), ["BG_PULSE"]);
 }
 
@@ -179,7 +200,7 @@ fn mounting_the_trait_starts_its_tick_and_unmounting_pauses_it_again() {
     let server = EmbeddedServer::new(schema()).unwrap();
     server.mount_client("tab-1", "Board", vec!["Scoped".to_string()]);
     assert_eq!(
-        emitted(&drive(&server, tick("Scoped", None), &["a"])),
+        emitted(&drive(&server, minted_tick(&server, "Scoped"), &["a"])),
         ["SCOPED_PULSE"]
     );
     server.unmount_client("tab-1", "Board", vec!["Scoped".to_string()]);
@@ -197,7 +218,7 @@ fn control_mounting_another_trait_does_not_start_this_tick() {
 fn a_mount_request_enters_the_ledger_and_an_unmount_request_leaves_it() {
     let server = EmbeddedServer::new(schema()).unwrap();
     start_done(&server, mount_request("tab-1", "Scoped"));
-    assert_eq!(emitted(&drive(&server, tick("Scoped", None), &["a"])), ["SCOPED_PULSE"]);
+    assert_eq!(emitted(&drive(&server, minted_tick(&server, "Scoped"), &["a"])), ["SCOPED_PULSE"]);
     let left = start_done(&server, unmount_request("tab-1", "Scoped"));
     assert!(left.success && !left.transitioned);
     assert!(emitted(&drive(&server, tick("Scoped", None), &["a"])).is_empty());
@@ -247,7 +268,7 @@ fn a_trait_two_clients_mounted_ticks_until_the_last_one_leaves() {
     start_done(&server, mount_request("tab-1", "Scoped"));
     start_done(&server, mount_request("tab-2", "Scoped"));
     start_done(&server, unmount_request("tab-1", "Scoped"));
-    assert_eq!(emitted(&drive(&server, tick("Scoped", None), &["a"])), ["SCOPED_PULSE"]);
+    assert_eq!(emitted(&drive(&server, minted_tick(&server, "Scoped"), &["a"])), ["SCOPED_PULSE"]);
     start_done(&server, unmount_request("tab-2", "Scoped"));
     assert!(emitted(&drive(&server, tick("Scoped", None), &["a"])).is_empty());
 }
@@ -335,7 +356,7 @@ fn post(server: &EmbeddedServer, request: EventRequest) {
     assert!(matches!(progress, ServerProgress::Done(_)), "{progress:?}");
 }
 
-/// The emitter of each item the post's relay window holds.
+/// The emitter of each live item the post leaves, past the old 50 ms relay window.
 fn relayed_from(server: &EmbeddedServer, request: EventRequest) -> Vec<Option<String>> {
     server.tick_pause();
     post(server, request);
@@ -343,25 +364,26 @@ fn relayed_from(server: &EmbeddedServer, request: EventRequest) -> Vec<Option<St
     server.wake(1_000).relayed.into_iter().map(|item| item.source.r#trait).collect()
 }
 
+// EXEC-TICK-7: a tick-stamped post reaches no peer on its own; only an emit a peer listens for does.
 #[test]
-fn a_relayed_post_takes_its_source_from_the_program_not_the_sender() {
-    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "MOVED", "Loose")), [Some("Mover".to_string())]);
+fn c50_a_tick_stamped_post_reaches_no_peer_unless_an_emit_does() {
+    assert_eq!(relayed_from(&relay_server(), posted("Watcher", "MOVED", "Loose")), Vec::<Option<String>>::new());
 }
 
 #[test]
-fn a_post_of_an_emission_its_target_does_not_hear_is_not_relayed() {
+fn a_post_of_an_emission_its_target_does_not_hear_leaves_no_live_item() {
     assert_eq!(relayed_from(&relay_server(), posted("Loose", "MOVED", "Mover")), Vec::<Option<String>>::new());
 }
 
 #[test]
-fn among_several_declared_emitters_the_post_says_which_of_them_fired() {
+fn a_post_naming_one_of_several_declared_emitters_leaves_no_live_item() {
     for named in ["Right", "Left"] {
-        assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", named)), [Some(named.to_string())]);
+        assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", named)), Vec::<Option<String>>::new());
     }
 }
 
 #[test]
-fn among_several_declared_emitters_a_post_naming_none_of_them_is_not_relayed() {
+fn among_several_declared_emitters_a_post_naming_none_of_them_leaves_no_live_item() {
     assert_eq!(relayed_from(&relay_server(), posted("Watcher", "TURNED", "Mover")), Vec::<Option<String>>::new());
     let unnamed = EventRequest { source_trait: None, ..posted("Watcher", "TURNED", "Left") };
     assert_eq!(relayed_from(&relay_server(), unnamed), Vec::<Option<String>>::new());
@@ -389,18 +411,17 @@ fn due_tick_relayed_when_only(admitted: &str) -> usize {
         assert!(signed.success, "{:?}", signed.error);
         start_done(&server, mount_request(client, "Pulse"));
     }
+    let due = minted_tick(&server, "Pulse");
     server.tick_pause();
-    post(&server, tick("Pulse", None));
+    post(&server, due);
     server.next_wake_in_ms(0);
     server.wake(1_000).relayed.len()
 }
 
-// EXEC-TICK-7: one item per fired tick, when any of its runs stepped. Each session is the rejected one once, so
-// whichever runs first, one of the two bodies has a rejected run ahead of the stepped one.
 #[test]
-fn a_due_tick_whose_first_session_is_guard_rejected_still_relays_when_another_stepped() {
+fn a_due_tick_a_session_stepped_leaves_no_live_item_for_an_unlistened_emit() {
     for admitted in ["ana", "bo"] {
-        assert_eq!(due_tick_relayed_when_only(admitted), 1, "only {admitted}'s run stepped");
+        assert_eq!(due_tick_relayed_when_only(admitted), 0, "only {admitted}'s run stepped");
     }
 }
 
@@ -427,16 +448,17 @@ fn due_tick_relayed_over_rows(admitted: &str) -> usize {
     .unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
     server.seed_rows("Cell", &[row("a"), row("b")]).unwrap();
+    let due = minted_tick(&server, "Pulse");
     server.tick_pause();
-    post(&server, tick("Pulse", None));
+    post(&server, due);
     server.next_wake_in_ms(0);
     server.wake(1_000).relayed.len()
 }
 
 #[test]
-fn a_due_tick_over_rows_relays_once_when_any_row_stepped() {
+fn a_due_tick_over_rows_leaves_no_live_item_for_an_unlistened_emit() {
     for admitted in ["a", "b"] {
-        assert_eq!(due_tick_relayed_over_rows(admitted), 1, "only row {admitted} stepped");
+        assert_eq!(due_tick_relayed_over_rows(admitted), 0, "only row {admitted} stepped");
     }
 }
 
@@ -446,43 +468,49 @@ fn control_a_due_tick_no_row_could_step_relays_nothing() {
 }
 
 #[test]
-fn the_server_relays_tick_stamped_dispatches_coalesced() {
+fn a_tick_stamped_post_from_a_client_leaves_no_live_item() {
     let server = relay_server();
-    let stamped = |x: f64| EventRequest {
-        payload: Some(Value::Number(x)),
-        client_id: Some("tab-1".to_string()),
-        ..posted("Watcher", "MOVED", "Mover")
-    };
     start_done(&server, mount_request("tab-1", "Watcher"));
-    post(&server, stamped(1.0));
+    post(&server, EventRequest { client_id: Some("tab-1".to_string()), ..posted("Watcher", "MOVED", "Mover") });
     server.next_wake_in_ms(1_000);
-    post(&server, stamped(2.0));
-    assert!(server.wake(1_049).relayed.is_empty(), "the window is still open");
-    let items = server.wake(1_050).relayed;
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].payload, Some(Value::Number(2.0)));
-    server.set_tick_relay_interval(20);
-    post(&server, stamped(3.0));
-    server.next_wake_in_ms(2_000);
-    assert_eq!(server.wake(2_020).relayed.len(), 1);
-    post(&server, EventRequest { tick: None, ..stamped(4.0) });
-    server.next_wake_in_ms(3_000);
-    assert!(server.wake(3_050).relayed.is_empty(), "control: no tick, no relay");
+    assert!(server.wake(1_050).relayed.is_empty());
 }
 
-// P-058 step 11 W10: the relay window's close is an instant on the kernel's clock, so the next wake names it and a
-// host keeps no relay timer.
 #[test]
-fn the_next_wake_names_the_relay_windows_close() {
+fn a_tick_stamped_post_opens_no_window_and_names_no_wake() {
     let server = relay_server();
     server.tick_pause();
-    assert_eq!(server.next_wake_in_ms(1_000), None, "a paused clock with no window open names no wake");
     post(&server, posted("Watcher", "MOVED", "Mover"));
-    assert_eq!(server.next_wake_in_ms(1_000), Some(50));
-    assert_eq!(server.next_wake_in_ms(1_030), Some(20));
-    let woke = server.wake(1_050);
-    assert_eq!(woke.relayed.len(), 1);
-    assert_eq!(woke.next_wake_in_ms, None, "the window closed with the wake");
+    assert_eq!(server.next_wake_in_ms(1_000), None);
+}
+
+#[test]
+fn control_c50_a_ticks_listened_emit_reaches_the_peer() {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                trait_with_tick("Mover", "MOVED", true, None),
+                { "name": "Watcher", "linkedEntity": "Cell", "dispatch": "client",
+                  "listens": [{ "event": "MOVED", "source": { "kind": "trait", "trait": "Mover" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }
+            ],
+            "pages": [
+                { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Mover" }] },
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Watcher" }] }
+            ]
+        }]
+    }))
+    .unwrap();
+    let server = EmbeddedServer::new(schema).unwrap();
+    start_done(&server, mount_request("peer", "Watcher"));
+    let response = drive(&server, minted_tick(&server, "Mover"), &[]);
+    let items = server.kernel().live_items_of(&response, None);
+    let moved = items.iter().find(|item| item.event == "MOVED").expect("a boot trait's emit is a live item");
+    let item = serde_json::to_string(moved).unwrap();
+    assert!(server.live_item_for_client(&item, Some("peer")).unwrap().is_some());
+    assert!(server.live_item_for_client(&item, Some("stranger")).unwrap().is_none(), "control: a client that mounted no listener hears nothing");
 }
 
 // Control: a request with no tick opens no window and names no wake.
@@ -497,14 +525,14 @@ fn control_an_unstamped_request_names_no_wake() {
 #[test]
 fn a_tick_over_a_runtime_entity_with_no_rows_runs_once_on_the_singleton_frame() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    let response = drive(&server, tick("Background", None), &[]);
+    let response = drive(&server, minted_tick(&server, "Background"), &[]);
     assert_eq!(emitted(&response), ["BG_PULSE"]);
 }
 
 #[test]
 fn control_a_runtime_entity_with_rows_ticks_once_per_row_and_not_also_on_the_singleton() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    let response = drive(&server, tick("Background", None), &["a", "b"]);
+    let response = drive(&server, minted_tick(&server, "Background"), &["a", "b"]);
     assert_eq!(emitted(&response), ["BG_PULSE", "BG_PULSE"]);
 }
 
@@ -517,7 +545,7 @@ fn control_an_unmounted_trait_s_tick_stays_paused_when_the_entity_has_no_rows() 
 #[test]
 fn a_tick_runs_over_every_row_of_its_entity() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    let response = drive(&server, tick("Background", None), &["a", "b", "c"]);
+    let response = drive(&server, minted_tick(&server, "Background"), &["a", "b", "c"]);
     assert_eq!(emitted(&response), ["BG_PULSE", "BG_PULSE", "BG_PULSE"]);
 }
 
@@ -540,25 +568,24 @@ fn edge_a_tick_over_a_persistent_entity_with_no_rows_fires_nothing() {
     }))
     .unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
-    assert!(emitted(&drive(&server, tick("Background", None), &[])).is_empty());
+    assert!(emitted(&drive(&server, minted_tick(&server, "Background"), &[])).is_empty());
 }
 
 #[test]
 fn a_tick_runs_only_in_a_listed_state() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    assert!(emitted(&drive(&server, tick("InRunning", None), &["a"])).is_empty());
-    drive(&server, start("InRunning"), &["a"]);
-    assert_eq!(
-        emitted(&drive(&server, tick("InRunning", None), &["a"])),
-        ["RUNNING_PULSE"]
-    );
+    assert!(emitted(&drive(&server, minted_tick(&server, "InRunning"), &["a"])).is_empty());
+    start_done(&server, mount_request("tab-1", "InRunning"));
+    drive(&server, EventRequest { client_id: Some("tab-1".to_string()), ..start("InRunning") }, &["a"]);
+    let held = EventRequest { client_id: Some("tab-1".to_string()), ..tick("InRunning", None) };
+    assert_eq!(emitted(&drive(&server, held, &["a"])), ["RUNNING_PULSE"]);
 }
 
 #[test]
 fn control_an_empty_applies_to_list_runs_in_every_state() {
     let server = EmbeddedServer::new(schema()).unwrap();
     assert_eq!(
-        emitted(&drive(&server, tick("EmptyList", None), &["a"])),
+        emitted(&drive(&server, minted_tick(&server, "EmptyList"), &["a"])),
         ["EMPTY_PULSE"]
     );
 }
@@ -614,10 +641,17 @@ mod unfired_step_render {
             EventRequest {
                 event: event.to_string(),
                 target_trait: Some("Painter".to_string()),
+                client_id: Some("tab-1".to_string()),
                 ..Default::default()
             },
             &[],
         )
+    }
+
+    fn mounted() -> EmbeddedServer {
+        let server = EmbeddedServer::new(painter()).unwrap();
+        support::mount_session(&server, "Board", "tab-1");
+        server
     }
 
     fn painted(response: &EventResponse) -> Vec<String> {
@@ -635,7 +669,7 @@ mod unfired_step_render {
 
     #[test]
     fn an_unfired_step_repaints_what_the_slot_holds_not_the_first_arm_that_enters_the_state() {
-        let server = EmbeddedServer::new(painter()).unwrap();
+        let server = mounted();
         assert_eq!(painted(&send(&server, "INIT")), ["first"]);
         assert_eq!(painted(&send(&server, "GO")), ["second"]);
         let unfired = send(&server, "NOPE");
@@ -646,13 +680,13 @@ mod unfired_step_render {
     #[test]
     fn control_an_unfired_step_on_a_trait_that_has_painted_nothing_shows_the_state_s_entering_render(
     ) {
-        let server = EmbeddedServer::new(painter()).unwrap();
+        let server = mounted();
         assert_eq!(painted(&send(&server, "NOPE")), ["first"]);
     }
 
     #[test]
     fn control_a_later_fired_arm_replaces_what_an_unfired_step_repaints() {
-        let server = EmbeddedServer::new(painter()).unwrap();
+        let server = mounted();
         send(&server, "GO");
         send(&server, "INIT");
         assert_eq!(painted(&send(&server, "NOPE")), ["first"]);
@@ -725,14 +759,8 @@ mod guarded_on_a_client_set_field {
         };
         drive_rows(&server, started);
         assert!(server.tick_pass(0).is_empty(), "the first pass only captures the phase");
-        let fired = server.tick_pass(10);
-        assert!(fired.values().flatten().any(|f| f.trait_name == "Meter"), "{fired:?}");
-        assert_eq!(emitted(&drive_rows(&server, EventRequest {
-            event: tick_event_key("sampleDue"),
-            run_tick: Some(RunTick { trait_name: "Meter".to_string(), tick: "sampleDue".to_string() }),
-            target_trait: Some("Meter".to_string()),
-            ..Default::default()
-        })), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
+        let due = super::named_tick(&server.drive_due(10).requests.into_values().flatten().collect::<Vec<_>>(), "Meter");
+        assert_eq!(emitted(&drive_rows(&server, due)), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
     }
 
     #[test]
@@ -745,14 +773,8 @@ mod guarded_on_a_client_set_field {
         };
         drive_rows(&server, started);
         assert!(server.tick_pass(0).is_empty(), "the first pass only captures the phase");
-        let fired = server.tick_pass(10);
-        assert!(fired.values().flatten().any(|f| f.trait_name == "Meter"), "{fired:?}");
-        assert_eq!(emitted(&drive_rows(&server, EventRequest {
-            event: tick_event_key("sampleDue"),
-            run_tick: Some(RunTick { trait_name: "Meter".to_string(), tick: "sampleDue".to_string() }),
-            target_trait: Some("Meter".to_string()),
-            ..Default::default()
-        })), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
+        let due = super::named_tick(&server.drive_due(10).requests.into_values().flatten().collect::<Vec<_>>(), "Meter");
+        assert_eq!(emitted(&drive_rows(&server, due)), ["STATS_SAMPLE"], "the tick sees the field the client's event set");
     }
 }
 
@@ -769,8 +791,9 @@ fn a_shared_trait_use_ticks_as_its_flat_twin_does() {
     }))
     .unwrap();
     let server = EmbeddedServer::new(schema).unwrap();
+    let ticks = minted_ticks(&server);
     for used in ["First", "Second"] {
-        assert_eq!(emitted(&drive(&server, tick(used, None), &["a"])), ["BG_PULSE"], "{used}");
+        assert_eq!(emitted(&drive(&server, named_tick(&ticks, used), &["a"])), ["BG_PULSE"], "{used}");
     }
 }
 

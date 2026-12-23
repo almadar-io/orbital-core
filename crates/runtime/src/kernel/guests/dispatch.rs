@@ -68,6 +68,7 @@ pub(crate) fn run_session_later(
         now: None,
         outcomes: Vec::new(),
         admitted: None,
+        program: session.program,
         host: Some(HostScope { answering: *asked, scope }),
     }
     .step(done)
@@ -81,7 +82,7 @@ impl HostedDispatch {
             return done(moved_answer(&self.session, None, None, &self.outcomes, &self.seed_trait, &self.event).map_err(guest_failed));
         };
         let host = Arc::clone(&self.host);
-        let (row, event, payload, viewer) = (self.row.clone(), self.event.clone(), self.payload.clone(), self.session.host_viewer.clone());
+        let (row, event, payload, viewer, program) = (self.row.clone(), self.event.clone(), self.payload.clone(), self.session.host_viewer.clone(), self.session.program);
         let ran: super::guest_hosting::DispatchDone = Box::new(move |ran| match ran {
             Ok(ran) => {
                 self.outcomes.extend(ran);
@@ -89,7 +90,7 @@ impl HostedDispatch {
             }
             Err(e) => done(Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Io, format!("program/dispatch: {e}")))),
         });
-        host.dispatch_later(super::guest_hosting::GuestDispatch { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, viewer: viewer.as_ref(), cost: false, done: ran });
+        host.dispatch_later(super::guest_hosting::GuestDispatch { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, viewer: viewer.as_ref(), cost: false, program, done: ran });
     }
 }
 
@@ -215,6 +216,14 @@ impl GuestRun {
         let (start_trait, start_row, start_event, payload) = (trait_name.clone(), self.row.clone(), self.event.clone(), self.payload.clone());
         let start = DispatchStart::event(start_trait, start_event, move |turn, trait_name, event| turn.start_dispatch(&trait_name, start_row.as_deref(), &event, payload, None, None));
         let start = if self.cost { super::viewer_dispatch::measured_start(start) } else { start };
+        let start = if self.program {
+            start.around(|turn, run| {
+                let _program_step = turn.enter_program_step(true);
+                run(turn)
+            })
+        } else {
+            start
+        };
         // The one door of a visitor's step (EXEC-FIELD-3): a run naming no guest session steps as its `host_viewer`.
         let start = match self.session.host_viewer.clone().filter(|_| viewer.is_none()) {
             Some(as_viewer) => start.around(move |turn, run| {
@@ -359,10 +368,47 @@ fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects
             ])],
         })?;
     let named = request.mount.iter().flatten().map(|seed| seed.r#trait.as_str()).chain(request.target_trait.as_deref()).next();
-    if let Some(orbital) = named.and_then(|name| guest.kernel().orbital_of_trait(name)) {
+    let orbital = named
+        .and_then(|name| guest.kernel().orbital_of_trait(name))
+        .or_else(|| guest.page_of_mount(request).and_then(|page| page.orbital));
+    if let Some(orbital) = orbital {
         guest.kernel().record_request_mount(&orbital, request);
     }
     Ok(admitted)
+}
+
+impl RuntimeKernel {
+    /// A server-run trait that a browser-run trait of `route`'s page listens to (EXEC-DIST-9): such a page posts its
+    /// mount though it owes the server no seed.
+    pub(crate) fn route_heard_server_emitter(&self, route: &str) -> Result<Option<String>, String> {
+        let page = self.program_turn().page_circuit(None, Some(route))?;
+        let program = self.program();
+        let heard = |emitter: &str| {
+            let source = orbital_core_base::bus_event::BusEventSource {
+                orbital: self.orbital_of_trait(emitter),
+                ..orbital_core_base::bus_event::BusEventSource::from_trait(emitter)
+            };
+            program.trait_definitions.get(emitter).and_then(|def| def.emits.as_ref()).is_some_and(|contracts| {
+                contracts.iter().any(|contract| {
+                    program.listeners.any_matching(&contract.event, &source, |l| {
+                        page.orbital_by_trait.contains_key(&l.trait_name) && self.listens_in_browser(&l.trait_name)
+                    }) || page.orbital_by_trait.keys().any(|name| {
+                        self.listens_in_browser(name)
+                            && program.trait_definitions.get(name).is_some_and(|def| crate::kernel::live::subscribes_by_prop(def, &contract.event))
+                    })
+                })
+            })
+        };
+        Ok(program
+            .trait_definitions
+            .keys()
+            .filter(|name| {
+                self.program_wide(name) || self.trait_dispatch_mode(name) != Some(orbital_core_base::dispatch_mode::DispatchMode::HybridClientOnly)
+            })
+            .filter(|name| heard(name))
+            .min()
+            .cloned())
+    }
 }
 
 /// `options.reply` of a `program/dispatch` into a guest: `{ match, timeoutMs, events? }` ([`super::reply_wait::dispatch_reply`]). Only a keyed call may wait: an unkeyed one would hold its caller's dispatch.
@@ -719,12 +765,14 @@ impl crate::kernel::Turn<'_> {
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         // Who this run's steps are, fixed where the dispatch is asked, hosted or not (EXEC-FIELD-3).
         let asker = self.guest_run_viewer(session.opener_session.as_deref());
-        let carried = GuestSession { host_viewer: asker.map(|asker| session.kernel.program_turn().fixed_viewer(&asker)), ..session.clone() };
+        let viewer = session_option(args.get(2), "program/dispatch")?;
+        // Naming a client session makes the dispatch that client's request.
+        let program = viewer.is_none() && self.step_holds_authority();
+        let carried = GuestSession { host_viewer: asker.map(|asker| session.kernel.program_turn().fixed_viewer(&asker)), program, ..session.clone() };
         let session = &carried;
         let guest = &session.kernel;
         let keyed = self.step_io().keyed_call();
         let reply = guest_reply(args, &payload, keyed)?;
-        let viewer = session_option(args.get(2), "program/dispatch")?;
         if viewer.is_some() && (keyed || session.grants.is_some() || session.host.is_some() || leg.is_some()) {
             return Err(failure(
                 "program/dispatch: session names the client session an unkeyed dispatch into a guest with no host runs in",
@@ -783,6 +831,7 @@ impl crate::kernel::Turn<'_> {
             now: self.guest_now(false),
             outcomes: Vec::new(),
             admitted: None,
+            program,
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             host: None,
         };

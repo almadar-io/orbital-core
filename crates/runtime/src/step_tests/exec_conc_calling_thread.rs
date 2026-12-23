@@ -40,7 +40,16 @@ fn program_json() -> serde_json::Value {
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "twice" }], "transitions": [
                   { "from": "idle", "to": "done", "event": "WORK" },
                   { "from": "done", "to": "twice", "event": "WORK" }] } }],
-        "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] })
+        "pages": [
+            { "name": "Front", "path": "/", "traits": [{ "ref": "Desk" }] },
+            { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }] }] })
+}
+
+/// [`program`] with `Desk` on the `boot` page too: one program-wide instance.
+fn boot_desk_program() -> OrbitalSchema {
+    let mut program = program_json();
+    program["orbitals"][0]["pages"] = json!([{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }]);
+    from_json_value(&program).unwrap()
 }
 
 fn joined<T>(what: &str, handle: std::thread::JoinHandle<T>) -> T {
@@ -181,6 +190,10 @@ fn both_asks_out(calling_thread: bool) -> bool {
     for thread in threads {
         joined("both dispatches ended", thread);
     }
+    until("both rows stepped", || {
+        kernel.settle_host_work();
+        ["a", "b"].into_iter().all(|key| state(&kernel, None, "Line", Some(key)) == "done") && !kernel.owner_work_in_flight()
+    });
     together.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -204,7 +217,7 @@ fn settle(kernel: &RuntimeKernel) {
 // and a thread waits (a send only enqueues; on a calling-thread kernel the next waiter runs it).
 #[test]
 fn a_detached_delivery_is_a_message_on_both() {
-    for kernel in [served_with(program()), served_here_with(program())] {
+    for kernel in [served_with(boot_desk_program()), served_here_with(boot_desk_program())] {
         let schedule = Schedule::new();
         schedule.run_free();
         kernel.follow_schedule(schedule.clone(), "program");
@@ -426,7 +439,7 @@ fn dispatches_under_a_schedule(kernel: &Arc<RuntimeKernel>) -> Vec<String> {
 // mailbox, its caller waiting on the reply, never a run in place on the host's thread.
 #[test]
 fn a_host_entry_on_a_threaded_kernel_is_a_program_mailbox_message() {
-    let sent = dispatches_under_a_schedule(&served_with(program()));
+    let sent = dispatches_under_a_schedule(&served_with(boot_desk_program()));
     assert!(sent.iter().any(|point| point.starts_with("program:")), "the host's entry was not a Program-mailbox message: {sent:?}");
 }
 

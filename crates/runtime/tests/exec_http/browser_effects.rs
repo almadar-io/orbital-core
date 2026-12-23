@@ -45,8 +45,12 @@ fn run(effect: Json, host: impl FnMut(&IoRequest) -> IoAnswer) -> (EventResponse
     run_with(effect, go(), host)
 }
 
-fn run_with(effect: Json, request: EventRequest, mut host: impl FnMut(&IoRequest) -> IoAnswer) -> (EventResponse, Vec<IoRequest>) {
+const TAB: &str = "tab";
+
+fn run_with(effect: Json, mut request: EventRequest, mut host: impl FnMut(&IoRequest) -> IoAnswer) -> (EventResponse, Vec<IoRequest>) {
     let server = EmbeddedServer::new(schema(effect)).unwrap();
+    crate::support::mount_session(&server, "Main", TAB);
+    request.client_id = Some(TAB.to_string());
     let mut seen = Vec::new();
     let mut progress = server.start("Main", request).unwrap();
     loop {
@@ -219,9 +223,9 @@ fn failure(kind: ModelFailureKind, message: &str) -> ModelFailure {
     ModelFailure::new(kind, message)
 }
 
-/// The host key the `Probe` trait's keyed ask carries from the singleton frame of the program session.
+/// The host key the `Probe` trait's keyed ask carries from the singleton frame of the asking session.
 fn host_key(key: &str) -> String {
-    orbital_core_runtime::resumable::host_call_key(None, "Probe", "", key)
+    orbital_core_runtime::resumable::host_call_key(Some(TAB), "Probe", "", key)
 }
 
 // EXEC-HTTP-3

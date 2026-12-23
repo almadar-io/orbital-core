@@ -30,6 +30,7 @@ pub(super) struct DeferredAsk {
     pub(super) routes: Vec<String>,
     pub(super) call: DeferredCall,
     pub(super) seq: u64,
+    pub(super) program: bool,
 }
 
 /// A drop a delivery owes after its step: `row` of `trait_name`, checked for quiet when it runs. `settled` marks a row
@@ -135,6 +136,13 @@ impl RuntimeKernel {
     /// The keyed asks the host deferred and no event has ended yet, in the order they were recorded.
     pub fn pending_asks(&self) -> Vec<PendingAsk> {
         self.pending_asks_since(0)
+    }
+
+    /// Whether a program step deferred every pending ask `host_key` names on `trait_name`; false when none is pending.
+    pub(crate) fn deferred_ask_is_programs(&self, trait_name: &str, host_key: &str) -> bool {
+        let key = super::resumable::program_call_key(host_key);
+        let mut asks = self.records.all_deferred().into_iter().filter(|(owner, ask)| owner == trait_name && ask.key == key).peekable();
+        asks.peek().is_some() && asks.all(|(_, ask)| ask.program)
     }
 
     /// The position the next deferred ask will take; asks recorded from here on are [`Self::pending_asks_since`] it.
@@ -557,6 +565,7 @@ impl crate::kernel::Turn<'_> {
         };
         let Some(process) = self.row_process(&trait_name, &row) else { return };
         let held = routes.clone();
+        let program = self.step_holds_authority();
         self.kernel().records.note_deferred(
             &process,
             trait_name,
@@ -566,6 +575,7 @@ impl crate::kernel::Turn<'_> {
                 routes,
                 call,
                 seq: self.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                program,
             },
             key,
             &held,
@@ -697,6 +707,7 @@ mod session_end_tests {
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            program: false,
         };
         let session = kernel.session_key().expect("a session is entered");
         kernel.kernel().records.push_deferred_ask(&session, ("Fetch".to_string(), "row-1".to_string()), ask);
@@ -1017,6 +1028,7 @@ mod session_end_tests {
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            program: false,
         };
         let routes = ask.routes.clone();
         kernel.records.note_deferred(&kernel.program_turn().row_process("Driver", "store-1").expect("the frame"), "Driver".to_string(), "store-1".to_string(), || ask, "k1", &routes);

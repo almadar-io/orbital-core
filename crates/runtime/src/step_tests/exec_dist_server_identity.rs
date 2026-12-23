@@ -558,16 +558,18 @@ fn control_a_boot_mounted_driver_answers_the_same_identity_read() {
     assert_eq!(read["Gate"]["who"], json!("user-1"), "{read}");
 }
 
-// A guest is signed in through `program/dispatch` with no client session, so its identity is the program session's
-// own: the store driver answering its identity read must still read no viewer (the launchpad crash of 07:27).
+// A request naming no session is a visit of its own: the identity it signs in is read by the store driver with no
+// viewer (the launchpad crash of 07:27) and is gone for the next one.
 #[test]
-fn a_program_session_identity_bound_to_a_store_is_read_by_a_driver_that_reads_no_viewer() {
+fn a_request_naming_no_session_binds_a_store_identity_for_its_own_visit_alone() {
     let server = EmbeddedServer::new(store_bound_identity_schema(None)).unwrap();
-    let programwide = |event: &str, payload: serde_json::Value| EventRequest { client_id: None, ..request(event, "unused", payload) };
-    let outcome = frames(&finish(&server, programwide("SIGN_IN", credential("rs256_valid")), &[]))["Sink"]["outcome"].clone();
+    let unnamed = |event: &str, payload: serde_json::Value| EventRequest { client_id: None, ..request(event, "unused", payload) };
+    let outcome = frames(&finish(&server, unnamed("SIGN_IN", credential("rs256_valid")), &[]))["Sink"]["outcome"].clone();
     assert_eq!(outcome, json!("user-1"), "the driver answered the sign-in's identity read");
-    let read = frames(&finish(&server, programwide("READ", json!({})), &[]));
-    assert_eq!(read["Gate"]["who"], json!("user-1"), "{read}");
+    let read = frames(&finish(&server, unnamed("READ", json!({})), &[]));
+    assert_eq!(read["Gate"]["who"], json!("anonymous"), "{read}");
+    let named = signed_in_read(None);
+    assert_eq!(named["Gate"]["who"], json!("user-1"), "control: a named session keeps its sign-in: {named}");
 }
 
 // EXEC-IDENTITY-1: a persistent identity's row is read once and held in the session's binding, read again only after
@@ -724,10 +726,14 @@ fn program_fact_schema(step_owner: Option<&str>) -> OrbitalSchema {
 
 #[test]
 fn r3_a_step_owner_program_guard_reads_user_program() {
-    for (owner, expected) in [(Some("program"), "program"), (None, "viewer")] {
+    // `stepOwner: program` also places the trait: one program process, whichever session the delivery came from.
+    for (owner, stepped, expected) in [(Some("program"), None, "program"), (None, Some("tab-a"), "viewer")] {
         let held = Counted::of(program_fact_schema(owner));
         held.run(Some("tab-a"), "LOOK", json!({}));
-        assert_eq!(held.gate(Some("tab-a"))["who"], json!(expected), "stepOwner {owner:?}");
+        assert_eq!(held.gate(stepped)["who"], json!(expected), "stepOwner {owner:?}");
+        if stepped.is_none() {
+            assert_eq!(held.gate(Some("tab-a"))["who"], serde_json::Value::Null, "control: the session holds no stepped instance");
+        }
     }
 }
 
@@ -738,6 +744,57 @@ fn r3_a_step_owner_program_tick_is_the_program() {
         held.tick(Some("tab-a"));
         assert_eq!(held.gate(Some("tab-a"))["who"], json!(expected), "stepOwner {owner:?}");
     }
+}
+
+/// A viewer's `ASK` is delivered to the boot-only `Claimer`, which records who `@user.program` says is stepping.
+fn delivered_claim_schema(step_owner: Option<&str>) -> OrbitalSchema {
+    let is_program = json!(["=", "@user.program", true]);
+    let mut claimer = json!({ "name": "Claimer", "linkedEntity": "Job",
+        "listens": [{ "event": "CLAIM", "triggers": "CLAIMED", "source": { "kind": "orbital", "orbital": "Ui", "trait": "Viewer" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "CLAIMED", "effects": [["set", "@entity.who", ["if", is_program, "program", "viewer"]]] }] } });
+    if let Some(owner) = step_owner {
+        claimer["config"] = json!({ "stepOwner": { "type": "string", "default": owner, "values": ["viewer", "program", "row"] } });
+    }
+    from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Ui",
+            "entity": { "name": "Seen", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Viewer", "linkedEntity": "Seen",
+                "emits": [{ "event": "CLAIM", "scope": "external" }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "ASK", "effects": [["emit", "CLAIM", {}]] }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Viewer" }] }]
+        }, {
+            "name": "Jobs",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "who", "type": "string" }] },
+            "traits": [claimer],
+            "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Claimer" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn claimed_as(step_owner: Option<&str>) -> serde_json::Value {
+    let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
+        orbital_core_base::effect_types::RuntimeEnvironment::Server,
+        std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new()),
+        Default::default(),
+    );
+    kernel.register_schema(delivered_claim_schema(step_owner)).unwrap();
+    crate::support::door::run(&kernel.host_turn(Some("tab-1")), "Viewer", None, "ASK", Value::Null).unwrap();
+    serde_json::to_value(&kernel.host_turn(None).snapshot_trait("Claimer", None).entity).unwrap()["who"].clone()
+}
+
+#[test]
+fn r3_a_viewers_delivery_into_a_boot_trait_is_not_a_program_step() {
+    assert_eq!(claimed_as(None), json!("viewer"));
+}
+
+#[test]
+fn control_r3_a_step_owner_program_trait_is_the_program() {
+    assert_eq!(claimed_as(Some("program")), json!("program"));
 }
 
 #[test]

@@ -48,8 +48,15 @@ fn run(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
     }
 }
 
+/// The program with the session `tab` mounted: what `INIT` sets is that session's, so its ticks name it too.
+fn mounted(guard: Json) -> EmbeddedServer {
+    let server = EmbeddedServer::new(schema(guard)).unwrap();
+    crate::support::mount_session(&server, "Boot", "tab");
+    server
+}
+
 fn init() -> EventRequest {
-    EventRequest { event: "INIT".to_string(), target_trait: Some("Starter".to_string()), ..Default::default() }
+    EventRequest { event: "INIT".to_string(), target_trait: Some("Starter".to_string()), client_id: Some("tab".to_string()), ..Default::default() }
 }
 
 fn tick() -> EventRequest {
@@ -57,6 +64,7 @@ fn tick() -> EventRequest {
         event: tick_event_key("beat"),
         run_tick: Some(RunTick { trait_name: "Starter".to_string(), tick: "beat".to_string() }),
         target_trait: Some("Starter".to_string()),
+        client_id: Some("tab".to_string()),
         ..Default::default()
     }
 }
@@ -68,7 +76,7 @@ fn emitted(response: &EventResponse) -> Vec<&str> {
 
 #[test]
 fn a_tick_emit_reaches_the_emitter_s_own_arm() {
-    let server = EmbeddedServer::new(schema(json!(["!=", "@entity.dueAt", null]))).unwrap();
+    let server = mounted(json!(["!=", "@entity.dueAt", null]));
     run(&server, init());
     let response = run(&server, tick());
     assert_eq!(emitted(&response), ["DUE", "STARTED"]);
@@ -78,7 +86,7 @@ fn a_tick_emit_reaches_the_emitter_s_own_arm() {
 #[test]
 fn a_tick_guarded_on_a_due_instant_reaches_its_own_arm() {
     let guard = json!(["and", ["!=", "@entity.dueAt", null], ["not", ["time/isBefore", "@now", ["default", "@entity.dueAt", "@now"]]]]);
-    let server = EmbeddedServer::new(schema(guard)).unwrap();
+    let server = mounted(guard);
     run(&server, init());
     let response = run(&server, tick());
     assert_eq!(emitted(&response), ["DUE", "STARTED"]);
@@ -87,14 +95,14 @@ fn a_tick_guarded_on_a_due_instant_reaches_its_own_arm() {
 
 #[test]
 fn control_a_tick_whose_guard_fails_emits_nothing() {
-    let server = EmbeddedServer::new(schema(json!(["!=", "@entity.dueAt", null]))).unwrap();
+    let server = mounted(json!(["!=", "@entity.dueAt", null]));
     let response = run(&server, tick());
     assert!(emitted(&response).is_empty());
 }
 
 #[test]
 fn a_tick_runs_its_parsed_effects_the_same_every_time() {
-    let server = EmbeddedServer::new(schema(json!(["==", 1, 1]))).unwrap();
+    let server = mounted(json!(["==", 1, 1]));
     for _ in 0..4 {
         let response = run(&server, tick());
         assert_eq!(emitted(&response), ["DUE", "STARTED"]);
