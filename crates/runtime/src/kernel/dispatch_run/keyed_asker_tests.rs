@@ -282,3 +282,15 @@ fn control_the_same_delivery_into_a_signed_out_session_is_refused() {
     frame(&kernel, "FRAME", "k1");
     assert_eq!(asker_in(&kernel, Some("tab-1")).0, "waiting");
 }
+
+#[test]
+fn a_run_born_in_the_program_session_does_not_change_who_a_session_step_ran_as() {
+    let kernel = kernel_guarded();
+    let user = from_json_value(&serde_json::json!({ "id": "u1", "role": "member" })).expect("a user");
+    kernel.host_turn(Some("tab-1")).bind_test_identity(user);
+    ask_as(&kernel, "tab-1", "k1");
+    let outcomes = kernel.program_turn().dispatch("Svc", None, "FRAME", keyed("k1")).expect("the frame was stepped");
+    let (_, step) = outcomes.iter().find(|(name, _)| &**name == "Asker").expect("Asker stepped");
+    let viewer = kernel.direct_viewer(&step.ran_as, Some("tab-1"), &kernel).expect("the judge's viewer");
+    assert_eq!(viewer.get("id"), Some(&Value::string("u1".to_string())));
+}

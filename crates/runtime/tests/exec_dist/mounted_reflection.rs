@@ -120,7 +120,7 @@ fn rows(tree: &Value) -> Vec<Row> {
 }
 
 fn mounted(kernel: &std::sync::Arc<RuntimeKernel>, route: &str) -> Value {
-    let mount = RouteMount { route: Some(route.to_string()), crumb: None, seeds: vec![seed("Frame")], entity_id: None, payload: Value::Null, locale: None, viewer: None };
+    let mount = RouteMount { owed: Default::default(), route: Some(route.to_string()), crumb: None, seeds: vec![seed("Frame")], entity_id: None, payload: Value::Null, locale: None, viewer: None };
     RuntimeKernel::post_route_mount(kernel, &kernel.program_turn(), mount, None, None, PostTo::Viewer)
         .wait()
         .unwrap();

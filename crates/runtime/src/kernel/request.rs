@@ -153,6 +153,19 @@ impl LegRecord {
 }
 
 impl RuntimeKernel {
+    /// The browser-run seeds the browser posted with the state it stepped them from, because their step owes this host
+    /// (EXEC-DIST-2).
+    pub(super) fn owed_mount_seeds(&self, seeds: &[MountSeed], traits: Option<&[crate::effects::response::TraitFrom]>) -> Vec<crate::effects::response::TraitFrom> {
+        let program = self.program();
+        traits
+            .into_iter()
+            .flatten()
+            .filter(|t| seeds.iter().any(|seed| seed.r#trait == t.r#trait))
+            .filter(|t| program.trait_definitions.get(&t.r#trait).is_some_and(|d| self.dispatch_mode_of(d) != crate::kernel::DispatchMode::PersistedAwaited))
+            .cloned()
+            .collect()
+    }
+
     /// The seeds of `unseeded` a server answers: a declared trait's, unless the browser keeps its mount (EXEC-ENDPOINT-3a).
     pub(super) fn answered_mount_seeds(&self, unseeded: &[MountSeed], owed: &std::collections::HashSet<String>) -> Vec<MountSeed> {
         let left = self.mount_seeds_left_to_browser(owed);

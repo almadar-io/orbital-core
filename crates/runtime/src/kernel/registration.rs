@@ -261,13 +261,14 @@ impl RuntimeKernel {
             let parsed = orbital_core_base::runs_on::parse_operator_sites(sites).map_err(KernelError::Internal)?;
             Arc::make_mut(&mut next.operator_sites).extend(parsed);
         }
-        if let Some(listens) = schema.metadata.as_ref().and_then(|m| m.server_listens.as_ref()) {
-            Arc::make_mut(&mut next.server_listens).extend(listens.iter().cloned());
-        }
         // An orbital this program carries is no longer left out of the client: a lazy page's record of its listens is
         // replaced by its own listeners, or the host would run a delivery its leg already carries (EXEC-DIST-2).
+        // The listens this program states itself are of traits it left out, its carried orbitals' included: they join after.
         if next.server_listens.iter().any(|server| schema.orbitals.iter().any(|o| o.name == server.orbital)) {
             Arc::make_mut(&mut next.server_listens).retain(|server| !schema.orbitals.iter().any(|o| o.name == server.orbital));
+        }
+        if let Some(listens) = schema.metadata.as_ref().and_then(|m| m.server_listens.as_ref()) {
+            Arc::make_mut(&mut next.server_listens).extend(listens.iter().cloned());
         }
         match schema.metadata.as_ref().and_then(|m| m.protocols.clone()) {
             Some(rows) => orbital_core_base::protocols::install_program_protocols(rows).map_err(KernelError::Internal)?,

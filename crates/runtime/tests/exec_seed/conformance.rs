@@ -16,7 +16,7 @@ fn step(kernel: &RuntimeKernel, trait_name: &str, event: &str, payload: Value) -
 }
 
 fn mount(kernel: &std::sync::Arc<RuntimeKernel>, list: &[(&str, &str)], payload: Value) -> Outcomes {
-    let mount = RouteMount { route: None, crumb: None, seeds: seeds(list), entity_id: None, payload, locale: None, viewer: None };
+    let mount = RouteMount { owed: Default::default(), route: None, crumb: None, seeds: seeds(list), entity_id: None, payload, locale: None, viewer: None };
     kernel.post_route_mount(&kernel.program_turn(), mount, None, None, PostTo::Program).wait().unwrap()
 }
 

@@ -384,8 +384,8 @@ impl Default for BindingContext {
 
 /// The run a step belongs to, as the write rule of a persist reads it (EXEC-FIELD-4).
 pub trait StepRun: Send + Sync + std::fmt::Debug {
-    /// Whether no identity is bound for the session the run steps for, so its `@user` is the anonymous viewer.
-    fn unbound(&self) -> bool;
+    /// Whether no identity is bound for the step's `viewer` (`None`: the program), so its `@user` is the anonymous viewer.
+    fn unbound(&self, viewer: Option<&str>) -> bool;
 }
 
 /// The ledger of the step a context belongs to: the journal its asks to the host are recorded in. The kernel that minted it
@@ -405,13 +405,15 @@ pub struct StepRole {
     pub seed_writer: bool,
     pub client_step: bool,
     pub run: Option<Arc<dyn StepRun>>,
+    /// Who the step runs as; `None` is the program.
+    pub viewer: Option<Arc<str>>,
     pub ledger: Option<Arc<dyn StepLedgerRef>>,
 }
 
 impl StepRole {
     /// Whether the run this step belongs to has no identity bound; `false` when it belongs to no run.
     pub fn run_unbound(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| run.unbound())
+        self.run.as_ref().is_some_and(|run| run.unbound(self.viewer.as_deref()))
     }
 }
 

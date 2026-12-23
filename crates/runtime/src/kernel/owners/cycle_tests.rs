@@ -705,7 +705,7 @@ fn seeding_left_queued(sender: &'static str) -> usize {
         let kernel = super::store_call_tests::served_on(true, desk_program());
         let pool = Arc::clone(kernel.owner_pool());
         let seed = crate::effects::MountSeed { r#trait: "Page".to_string(), event: crate::effects::LifecycleEvent::Init };
-        let mount = crate::kernel::viewer_dispatch::RouteMount { route: Some("/desk".to_string()), crumb: None, seeds: vec![seed], entity_id: None, payload: Value::Null, locale: None, viewer: None };
+        let mount = crate::kernel::viewer_dispatch::RouteMount { owed: Default::default(), route: Some("/desk".to_string()), crumb: None, seeds: vec![seed], entity_id: None, payload: Value::Null, locale: None, viewer: None };
         let turn = kernel.mailbox_turn(mailbox(&pool, frame(sender), None, None));
         let _reply = kernel.post_route_mount(&turn, mount, None, None, PostTo::Program);
         let (done, got) = std::sync::mpsc::channel();

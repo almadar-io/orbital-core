@@ -424,6 +424,9 @@ pub struct RouteMount {
     pub route: Option<String>,
     pub crumb: Option<String>,
     pub seeds: Vec<crate::effects::MountSeed>,
+    /// The browser-run seeds the browser posted because their step owes this host (EXEC-DIST-2): those run here, every
+    /// other browser-run seed is left to the browser (EXEC-ENDPOINT-3a).
+    pub owed: std::collections::HashSet<String>,
     pub entity_id: Option<String>,
     pub payload: orbital_core_base::value::Value,
     /// The locale the viewer's request carried: both dispatches of the mount (the announce and the seeds) read it.

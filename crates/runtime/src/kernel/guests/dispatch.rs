@@ -257,6 +257,7 @@ impl GuestRun {
                     route: request.route.clone(),
                     crumb: request.crumb.clone(),
                     seeds: seeds.clone(),
+                    owed: posting.kernel().owed_mount_seeds(seeds, request.traits.as_deref()).into_iter().map(|t| t.r#trait).collect(),
                     entity_id: None,
                     payload,
                     locale: request.locale.clone(),

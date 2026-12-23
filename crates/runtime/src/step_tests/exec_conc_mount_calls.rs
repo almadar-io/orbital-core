@@ -275,7 +275,7 @@ type Mounted = Result<DispatchOutcomes, DispatchError>;
 /// `/desk` posted to the program's mailbox; its one reply arrives on the channel.
 fn mount_desk(served: &Served) -> std::sync::mpsc::Receiver<Mounted> {
     let seed = MountSeed { r#trait: "Page".to_string(), event: LifecycleEvent::Init };
-    let mount = RouteMount { route: Some("/desk".to_string()), crumb: None, seeds: vec![seed], entity_id: None, payload: Value::Null, locale: None, viewer: None };
+    let mount = RouteMount { owed: Default::default(), route: Some("/desk".to_string()), crumb: None, seeds: vec![seed], entity_id: None, payload: Value::Null, locale: None, viewer: None };
     let (sent, reply) = std::sync::mpsc::channel();
     served.kernel.post_route_mount(&served.kernel.program_turn(), mount, None, None, PostTo::Program).when_ready(move |mounted| {
         let _ = sent.send(mounted);

@@ -1551,12 +1551,12 @@ fn hosted_dispatch_of_ana(change: impl FnOnce(&RuntimeKernel)) -> serde_json::Va
 }
 
 #[test]
-fn control_a_split_guests_dispatch_item_for_a_signed_out_viewer_is_its_frame_span_alone() {
+fn a_split_guests_dispatch_item_for_a_signed_out_viewer_holds_no_row_of_the_old_one() {
     let dispatches = hosted_dispatch_of_ana(|host| {
         host.host_turn(Some("ana")).mirror_identity(&orbital_core_runtime::effects::frame_delta::FrameIdentity::default());
     });
     let response = &dispatches[0]["response"];
-    assert!(response["data"].is_null(), "{dispatches}");
+    assert!(response["data"]["Note"].as_array().is_none_or(Vec::is_empty), "{dispatches}");
     assert_eq!((&response["frames"]["from"], &response["frames"]["to"]), (&json!(3), &json!(4)), "{dispatches}");
 }
 

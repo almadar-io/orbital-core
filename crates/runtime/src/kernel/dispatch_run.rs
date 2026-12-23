@@ -305,7 +305,7 @@ impl DispatchRun {
 
     /// [`crate::kernel::Turn::run_viewer`] of a run no thread is stepping.
     pub(crate) fn run_viewer(&self) -> crate::kernel::RunViewer {
-        crate::kernel::RunViewer::of(self.context.asked_identity())
+        crate::kernel::RunViewer::of(self.context.step_viewer().and(self.context.identity().cloned()))
     }
 
     /// The reply slot of the call to another owner the run's seed in flight is parked on (P5-4).

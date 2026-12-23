@@ -295,6 +295,12 @@ impl RuntimeKernel {
         }
     }
 
+    /// Whether a browser runs `trait_name`'s own steps, so its `listens` is one a browser hears (EXEC-DIST-8).
+    pub(super) fn listens_in_browser(&self, trait_name: &str) -> bool {
+        !self.program_wide(trait_name)
+            && self.program().trait_definitions.get(trait_name).is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
+    }
+
     /// `Some(true)` when the browser hears `emitted` by a rule that needs no program scan, `None` when only a pattern
     /// prop could name it.
     pub(super) fn browser_hears(
@@ -311,12 +317,7 @@ impl RuntimeKernel {
             return Some(true);
         };
         let defs = self.program().trait_definitions.clone();
-        let browser_run = |name: &str| {
-            !self.program_wide(name)
-                && defs
-                    .get(name)
-                    .is_some_and(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
-        };
+        let browser_run = |name: &str| self.listens_in_browser(name);
         let external = defs
             .get(emitter)
             .and_then(|d| d.emits.as_ref())
@@ -1615,22 +1616,8 @@ impl crate::kernel::Turn<'_> {
         // A browser-run seed's host copy is stale once the browser took its own steps, so its lifecycle event runs from
         // the state and row the mount carries, the browser's (EXEC-DIST-9).
         let registered = self.kernel().program();
-        let browser_seeds: Vec<TraitFrom> = {
-            let defs = &registered.trait_definitions;
-            traits
-                .into_iter()
-                .flatten()
-                .filter(|t| {
-                    !carried.contains(&t.r#trait)
-                        && seeds.iter().any(|seed| seed.r#trait == t.r#trait)
-                })
-                .filter(|t| {
-                    defs.get(&t.r#trait)
-                        .is_some_and(|d| self.kernel().dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
-                })
-                .cloned()
-                .collect()
-        };
+        let browser_seeds: Vec<TraitFrom> =
+            self.kernel().owed_mount_seeds(seeds, traits).into_iter().filter(|t| !carried.contains(&t.r#trait)).collect();
         if !browser_seeds.is_empty() {
             let rows: ValueMap = entity_by_trait
                 .iter()

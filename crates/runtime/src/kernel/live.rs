@@ -1,6 +1,7 @@
 //! The live stream's items and frames (EXEC-QUEUE-10, EXEC-DIST-9): which items a response makes, and how a client's
 //! items are numbered and replayed after a reopen. A host holds the socket and sends what this hands it.
 
+use orbital_core_base::bus_event::BusEventSource;
 use super::request::RequestCaller;
 use super::row_gate::Receiver;
 use super::*;
@@ -11,8 +12,7 @@ use std::collections::VecDeque;
 /// Frames a connection was already sent that stay for a reopen naming an earlier one: what a dying socket swallowed.
 pub const SENT_KEPT: u64 = 256;
 
-/// Who the run behind a direct answer stepped as (EXEC-FIELD-3): the identity the run fixed, when a session asked for
-/// it. The kernel's own record, never on the wire, which names it by reference ([`RuntimeKernel::run_ref`]).
+/// The rows the run behind a direct answer fixed (EXEC-FIELD-3), when its step had a viewer. The kernel's own record, never on the wire, which names it by reference ([`RuntimeKernel::run_ref`]).
 #[derive(Clone, Default)]
 pub struct RunViewer(Option<Arc<super::identity_session::RunIdentity>>);
 
@@ -42,7 +42,7 @@ impl RunViewer {
 impl super::Turn<'_> {
     /// Who the step this turn runs answers as: none for the program's own step, which no session asked for.
     pub(crate) fn run_viewer(&self) -> RunViewer {
-        RunViewer(self.asking_session().and_then(|_| self.run_identity()))
+        RunViewer(self.step_viewer().and_then(|_| self.run_identity()))
     }
 }
 
@@ -238,12 +238,6 @@ impl RuntimeKernel {
         let payload = self.browser_completion_payload(ran.trait_name, ran.payload);
         Some(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, crate::process_result::public_entity_id(ran.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), response, client_id))
     }
-}
-
-/// `response` as the version span it advances: no effects, rows, emits, frame operations or session mirror.
-fn version_span(response: &mut EventResponse) -> EventResponse {
-    let frames = response.frames.take().map(|delta| crate::effects::FrameDelta { ops: Vec::new(), identity: None, theme: None, locale: None, ..delta });
-    EventResponse { success: response.success, frames, ..EventResponse::default() }
 }
 
 /// Frames a client's window keeps unsent before the oldest is dropped.
@@ -468,44 +462,30 @@ impl RuntimeKernel {
         ran_as.0.as_ref().and_then(|run| self.run_refs.hold_once(Arc::clone(run))).map(String::from)
     }
 
-    /// Whether `client`'s session is, now, who the run `ran_as` stepped as; a run nobody can name is nobody's.
-    fn still_who_ran(&self, ran_as: &RunViewer, client: &str) -> bool {
-        ran_as.0.as_ref().is_some_and(|run| run.is_identity_of(dispatch_scope::table_key(Some(client)).and_then(|key| self.records.identity(&key))))
-    }
-
-    /// Forgets the runs that stepped for an ended `session`; an item naming one is judged as not causing.
+    /// Forgets the runs holding a binding of an ended `session`.
     pub(super) fn release_runs(&self, session: &orbital_core_base::session_key::SessionKey) {
-        self.run_refs.release(|run| run.steps_for(session));
+        self.run_refs.release(|run| run.holds(session));
     }
 
     fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
         let unjudged = |fault: crate::entity_access::ReadFault| KernelError::Internal(fault.to_string());
         let ran_as = RunViewer(item.ran_as_ref.as_deref().and_then(|key| minter.run_refs.get(key)));
         let receiver = match client {
-            Some(client) if item.origin_client_id.as_deref() == Some(client) && minter.still_who_ran(&ran_as, client) => Receiver::Causing,
+            Some(client) if item.origin_client_id.as_deref() == Some(client) => Receiver::Causing,
             _ => Receiver::Other,
         };
         let admitted = self.item_admitted(Some(&item.source), &item.event, item.payload.as_ref(), receiver).map_err(unjudged)?;
-        // A dispatch item still goes out for its version span; its response's emits are judged one by one.
+        // A dispatch item still goes out for its frame span; its response's emits are judged one by one.
         if !admitted && item.dispatch.is_none() {
             return Ok(None);
         }
         let viewer = match receiver {
-            Receiver::Causing => self.direct_viewer(&ran_as, client)?,
+            Receiver::Causing => self.direct_viewer(&ran_as, client, minter)?,
             Receiver::Other => self.connection_viewer(client)?,
         };
         if let Some(dispatch) = item.dispatch.as_mut() {
-            match receiver {
-                Receiver::Causing => {
-                    self.strip_response(&mut dispatch.response, &viewer, receiver).map_err(unjudged)?;
-                    self.strip_payload(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, &viewer).map_err(unjudged)?;
-                }
-                // A dispatch goes to its asking tab only, so this is another identity's run: its version span alone.
-                Receiver::Other => {
-                    dispatch.request.payload = None;
-                    dispatch.response = Box::new(version_span(&mut dispatch.response));
-                }
-            }
+            self.strip_response(&mut dispatch.response, &viewer, receiver).map_err(unjudged)?;
+            self.strip_payload(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, &viewer).map_err(unjudged)?;
         }
         self.strip_payload(Some(&item.source), &item.event, &mut item.payload, &viewer).map_err(unjudged)?;
         Ok(Some(item))
@@ -619,8 +599,23 @@ impl RuntimeKernel {
             && self.browser_runs(trait_name)
     }
 
-    /// `response` as the page of `client` can use it: [`Self::client_view`] with the emits and frame entries of traits that
-    /// page does not mount dropped (G-ORBITAL-SHELL-TYPESCRIPT-162).
+    /// Whether a browser-run trait the page of `client` mounts declares a listen matching `event` from `source`: the
+    /// program's statement that this client hears it, wherever its emitter is mounted.
+    fn page_hears(&self, client: &str, event: &str, source: &BusEventSource) -> bool {
+        let Some(process) = dispatch_scope::table_key(Some(client)) else { return false };
+        let program = self.program();
+        let ledger = self.mount_ledger.read();
+        program.listeners.any_matching(event, source, |l| ledger.mounted_by(&process, &l.trait_name) && self.listens_in_browser(&l.trait_name))
+    }
+
+    /// Whether the page of `client` has no use for an emit of `event` from `source`: it lacks the emitter and mounts no
+    /// listener of it.
+    fn page_drops(&self, client: &str, event: &str, source: &BusEventSource) -> bool {
+        source.r#trait.as_deref().is_some_and(|emitter| self.page_lacks(client, emitter)) && !self.page_hears(client, event, source)
+    }
+
+    /// `response` as the page of `client` can use it: [`Self::client_view`] with the frame entries of traits that page does
+    /// not mount dropped (G-ORBITAL-SHELL-TYPESCRIPT-162), and the emits of those traits no mounted trait listens to.
     /// Only the rows the viewer of the answered run may read stay ([`Self::direct_viewer`]); a row that cannot be judged
     /// is the error.
     pub fn client_view_for(&self, response: EventResponse, client: Option<&str>) -> Result<EventResponse, KernelError> {
@@ -653,25 +648,28 @@ impl RuntimeKernel {
         caller.wire || client_door || client.is_some()
     }
 
-    /// The one rule of a run's direct answer and of each of its stream entries (EXEC-FIELD-3): judged for the identity
-    /// the run was fixed with, and, when the tab is no longer that identity, what a receiver that caused nothing gets
-    /// ([`Self::judged_item`]): the version span alone.
+    /// The one rule of a run's direct answer and of each of its stream entries (EXEC-FIELD-3): everything is sent, each
+    /// row judged by its `@read` for the receiving client ([`Self::direct_viewer`]).
     pub(super) fn judged_answer(&self, mut response: EventResponse, client: Option<&str>) -> Result<EventResponse, KernelError> {
-        if !response.ran_as.is_none() && client.is_some_and(|client| !self.still_who_ran(&response.ran_as, client)) {
-            return Ok(version_span(&mut response));
-        }
-        let viewer = self.direct_viewer(&response.ran_as, client)?;
+        let viewer = self.direct_viewer(&response.ran_as, client, self)?;
         self.strip_response(&mut response, &viewer, Receiver::Causing).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }
 
-    /// The `@user` a run's direct answer is judged for (EXEC-FIELD-3): the identity the run was fixed with, whatever its
-    /// session signed in or out since. An answer that carries none is its connection's ([`Self::connection_viewer`]).
-    pub(super) fn direct_viewer(&self, ran_as: &RunViewer, client: Option<&str>) -> Result<Value, KernelError> {
-        let Some(identity) = &ran_as.0 else { return self.connection_viewer(client) };
-        let turn = self.program_turn();
-        let _as_run = turn.enter_run_identity(Arc::clone(identity));
-        turn.judging_viewer()
+    /// The `@user` the receiving `client`'s rows are judged for: the row the run fixed for that client while the client is
+    /// still that subject in `signed_in`'s record (EXEC-FIELD-3), else what the client is bound to now.
+    pub(super) fn direct_viewer(&self, ran_as: &RunViewer, client: Option<&str>, signed_in: &RuntimeKernel) -> Result<Value, KernelError> {
+        if let (Some(run), Some(key)) = (&ran_as.0, client.and_then(|client| dispatch_scope::table_key(Some(client)))) {
+            if let Some(receiver) = key.viewer_arc() {
+                if run.is_identity_of(&key, signed_in.records.identity(&key)) {
+                    let turn = self.program_turn();
+                    let _as_run = turn.enter_run_identity(Arc::clone(run));
+                    let _as_receiver = turn.enter_asker(Some(Arc::clone(receiver)));
+                    return turn.judging_viewer();
+                }
+            }
+        }
+        self.connection_viewer(client)
     }
 
     /// The `@user` a connection's rows are judged for. One naming no client is the anonymous viewer, whatever the
@@ -696,20 +694,25 @@ impl RuntimeKernel {
                 FrameOp::Clear => true,
             });
         }
-        response.emitted_events.retain(|emitted| !emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()).is_some_and(|emitter| self.page_lacks(client, emitter)));
+        response.emitted_events.retain(|emitted| !emitted.source.as_ref().is_some_and(|source| self.page_drops(client, &emitted.event, source)));
     }
 
     /// `item` cut to the page of `client`, its rows not yet judged ([`Self::live_item_to`]): `None` when its emitter or
-    /// the trait it dispatched is not on that page, else the item with its response's emits and frames cut to it.
+    /// the trait it dispatched is not on that page and it carries no emit a trait of that page listens to, else the item
+    /// with its response's emits and frames cut to it.
     pub fn live_item_for(&self, item: &LiveBroadcastItem, client: &str) -> Option<LiveBroadcastItem> {
-        if item.source.r#trait.as_deref().is_some_and(|emitter| self.page_lacks(client, emitter)) {
+        let lacks = |name: Option<&str>| name.is_some_and(|name| self.page_lacks(client, name));
+        let off_page = lacks(item.source.r#trait.as_deref())
+            || item.dispatch.as_ref().is_some_and(|dispatch| lacks(dispatch.request.target_trait.as_deref()));
+        let heard = || match item.dispatch.as_ref() {
+            Some(dispatch) => dispatch.response.emitted_events.iter().any(|e| e.source.as_ref().is_some_and(|source| self.page_hears(client, &e.event, source))),
+            None => self.page_hears(client, &item.event, &item.source),
+        };
+        if off_page && !heard() {
             return None;
         }
         let mut item = item.clone();
         if let Some(dispatch) = item.dispatch.as_mut() {
-            if dispatch.request.target_trait.as_deref().is_some_and(|target| self.page_lacks(client, target)) {
-                return None;
-            }
             self.drop_unmounted(&mut dispatch.response, client);
         }
         Some(item)
@@ -1459,19 +1462,19 @@ mod tests {
         for item in kernel.completion_publish(&ran, &outcomes, Some("tab-a")) {
             kernel.live_release(door(item));
         }
-        let item = stream.next(&kernel).unwrap().expect("the dispatch still arrives for its version span").item;
+        let item = stream.next(&kernel).unwrap().expect("the dispatch arrives").item;
         item.dispatch.expect("a dispatch item")
     }
 
     #[test]
-    fn after_sign_out_the_tabs_next_user_is_not_the_causing_identity_through_the_json_door() {
+    fn after_sign_out_the_tabs_next_user_is_still_sent_the_dispatch_through_the_json_door() {
         let next_user = |kernel: &RuntimeKernel| {
             kernel.host_turn(Some("tab-a")).mirror_identity(&crate::effects::frame_delta::FrameIdentity::default());
             kernel.host_turn(Some("tab-a")).bind_test_identity(identity("bea"));
         };
         let dispatch = delivered_through(next_user, through_json);
-        assert_eq!(dispatch.request.payload, None);
-        assert_eq!(dispatch.response.client_effects_by_trait, None, "Ana's effects are not Bea's");
+        assert_eq!(dispatch.request.payload, Some(identity("ana's note")));
+        assert_eq!(dispatch.response.client_effects_by_trait.map(|effects| effects.len()), Some(1));
     }
 
     #[test]
@@ -1497,12 +1500,12 @@ mod tests {
     }
 
     #[test]
-    fn an_item_whose_identity_reference_is_unknown_is_judged_as_not_causing() {
+    fn an_item_whose_identity_reference_is_unknown_is_still_sent_to_its_causing_client() {
         for unknown in [None, Some("0000000000000000-0".to_string())] {
             let renamed = |item: LiveBroadcastItem| LiveBroadcastItem { ran_as_ref: unknown.clone(), ..through_json(item) };
             let dispatch = delivered_through(|_| {}, renamed);
-            assert_eq!(dispatch.request.payload, None, "{unknown:?}");
-            assert_eq!(dispatch.response.client_effects_by_trait, None, "{unknown:?}");
+            assert_eq!(dispatch.request.payload, Some(identity("ana's note")), "{unknown:?}");
+            assert_eq!(dispatch.response.client_effects_by_trait.map(|effects| effects.len()), Some(1), "{unknown:?}");
         }
     }
 
@@ -1510,16 +1513,16 @@ mod tests {
         Value::object(orbital_core_base::value::ValueMap::from_iter([("id".into(), Value::string(id.to_string()))]))
     }
 
-    // EXEC-FIELD-3: a deferred push is its causing client's only while the connection is still who started the step.
+    // EXEC-FIELD-3: a deferred push reaches its causing client whoever it is signed in as now; only rows are judged.
     #[test]
-    fn a_completion_delivered_after_a_sign_out_is_not_the_connections_own() {
+    fn a_completion_delivered_after_a_sign_out_still_reaches_its_causing_client() {
         let signed_out = |kernel: &RuntimeKernel| kernel.host_turn(Some("tab-a")).mirror_identity(&crate::effects::frame_delta::FrameIdentity::default());
-        assert_eq!(delivered_after(signed_out), None);
+        assert_eq!(delivered_after(signed_out), Some(identity("ana's note")));
     }
 
     #[test]
-    fn a_completion_delivered_after_another_identity_bound_is_not_the_connections_own() {
-        assert_eq!(delivered_after(|kernel| kernel.host_turn(Some("tab-a")).bind_test_identity(identity("bea"))), None);
+    fn a_completion_delivered_after_another_identity_bound_still_reaches_its_causing_client() {
+        assert_eq!(delivered_after(|kernel| kernel.host_turn(Some("tab-a")).bind_test_identity(identity("bea"))), Some(identity("ana's note")));
     }
 
     #[test]

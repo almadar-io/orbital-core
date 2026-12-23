@@ -6655,7 +6655,7 @@ mod navigate_into_a_calling_back_guest {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
         fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core_runtime::effects::response::MountSeed], payload: Value, viewer: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
-            let mount = RouteMount { route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: self.locale.map(str::to_string), viewer: viewer.cloned() };
+            let mount = RouteMount { owed: Default::default(), route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: self.locale.map(str::to_string), viewer: viewer.cloned() };
             self.kernel
                 .post_route_mount(&self.kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: true })
                 .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));

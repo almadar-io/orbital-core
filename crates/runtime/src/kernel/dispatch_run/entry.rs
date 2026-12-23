@@ -145,7 +145,7 @@ impl RuntimeKernel {
         to: crate::kernel::viewer_dispatch::PostTo,
     ) -> crate::kernel::viewer_dispatch::ViewerReply {
         use crate::kernel::viewer_dispatch::{DispatchStart, ViewerDispatch, ViewerReply};
-        let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, entity_id, payload, locale, viewer } = mount;
+        let crate::kernel::viewer_dispatch::RouteMount { route, crumb, seeds, owed, entity_id, payload, locale, viewer } = mount;
         // The one door of a visitor's mount (EXEC-FIELD-3), worn by the start so a resent one keeps it.
         let as_asked = |start: DispatchStart| match viewer.clone() {
             Some(viewer) => start.around(move |turn, run| {
@@ -173,8 +173,8 @@ impl RuntimeKernel {
                 None => DispatchName::Seeds,
             };
             as_asked(DispatchStart::new(name, move |turn| match routed {
-                true => turn.start_dispatch_routed_seeds(&seeds, row.as_deref(), payload),
-                false => turn.start_dispatch_mount(&seeds, row.as_deref(), payload),
+                true => turn.start_dispatch_routed_seeds(&seeds, &owed, row.as_deref(), payload),
+                false => turn.start_dispatch_route_mount_owed(None, None, &seeds, &owed, row.as_deref(), payload),
             }))
         };
         let post = |start: DispatchStart, lineage: Option<Arc<super::mount_barrier::MountLineage>>| {
@@ -727,27 +727,17 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// [`Self::dispatch_mount`] as a resumable dispatch.
+    #[cfg(test)]
     pub(crate) fn start_dispatch_mount(
         &self,
         seeds: &[MountSeed],
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch_route_mount(None, seeds, entity_id, payload)
+        self.start_dispatch_route_mount_crumbed(None, None, seeds, entity_id, payload)
     }
 
-    /// [`Self::dispatch_route_mount`] as a resumable dispatch.
-    pub(crate) fn start_dispatch_route_mount(
-        &self,
-        route: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-    ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
-        self.start_dispatch_route_mount_crumbed(route, None, seeds, entity_id, payload)
-    }
-
-    /// [`Self::start_dispatch_route_mount`] for a route a `(navigate path payload { crumb })` opened: `$MOUNT` carries `crumb`.
+    /// [`Self::dispatch_route_mount`] as a resumable dispatch, for a route a `(navigate path payload { crumb })` opened: `$MOUNT` carries `crumb`.
     pub(crate) fn start_dispatch_route_mount_crumbed(
         &self,
         route: Option<&str>,
@@ -785,13 +775,14 @@ impl crate::kernel::Turn<'_> {
     pub(in crate::kernel) fn start_dispatch_routed_seeds(
         &self,
         seeds: &[MountSeed],
+        owed: &HashSet<String>,
         entity_id: Option<&str>,
         payload: Value,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let mut payload = self.mount_payload(None, seeds, payload);
         self.admit_entry()?;
         self.kernel().require_payload(seeds.iter().map(|s| (s.r#trait.as_str(), s.event.as_str())), &mut payload)?;
-        let run = self.run_of_mount(seeds, &HashSet::new(), entity_id, payload)?;
+        let run = self.run_of_mount(seeds, owed, entity_id, payload)?;
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 

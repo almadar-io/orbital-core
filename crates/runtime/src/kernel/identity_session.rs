@@ -8,6 +8,7 @@ use super::*;
 use super::call::{CallSlot, Down};
 use crate::entity_access::UNREAD_VIEWER;
 use orbital_core_base::sealed::VERIFIED;
+use orbital_core_base::session_key::PROGRAM_WIRE;
 use orbital_core_base::viewer::{is_identity_effect, SIGN_IN};
 use serde::Serialize;
 
@@ -130,9 +131,6 @@ pub(crate) struct RunIdentity {
     /// The locale and theme the run reads, fixed like its identity; only the run's own committed `locale/set` and
     /// `theme/set` change them.
     views: orbital_core_base::sync::Mutex<Fixed<SessionView>>,
-    /// The session the run steps for: who asked for it, else its own session. `None` when that id is reserved: the run
-    /// steps as the anonymous viewer and binds nothing.
-    viewer: Option<SessionKey>,
     /// Entered for a host's viewer ([`Turn::enter_host_viewer`]): its program-session steps are that viewer's.
     host_viewer: core::sync::atomic::AtomicBool,
     /// The last bound user this run read and its roster-stamped copy, so its steps share one stamped value.
@@ -185,14 +183,10 @@ impl RunIdentity {
         }
     }
 
-    /// Whether `session` (`None`: the run's own) is bound to a subject with no row held; `None` when the run holds no
-    /// binding for it yet. It copies no key.
-    fn row_missing(&self, session: Option<&str>) -> Option<bool> {
+    /// Whether `session` is bound to a subject with no row held; `None` when the run holds no binding for it yet.
+    fn row_missing(&self, session: &SessionKey) -> Option<bool> {
         let held = self.bindings.lock();
-        let (_, binding) = held.first.iter().chain(held.more.iter()).find(|(key, _)| match session {
-            Some(session) => key.wire() == session,
-            None => self.viewer.as_ref() == Some(key),
-        })?;
+        let (_, binding) = held.first.iter().chain(held.more.iter()).find(|(key, _)| key == session)?;
         Some(matches!(binding, Some(IdentityBinding::Subject { user: None, .. })))
     }
 
@@ -205,24 +199,28 @@ impl RunIdentity {
         }
     }
 
-    /// EXEC-FIELD-4: whether no identity is bound for the session the run steps for, so its `@user` is the anonymous
-    /// viewer. The binding the run holds decides (its own committed sign-in or sign-out included), never `@user`.
-    pub(crate) fn unbound(&self) -> bool {
+    /// EXEC-FIELD-4: whether no identity is bound for the step's viewer (`None`: the program), so its `@user` is the
+    /// anonymous viewer. The binding the run holds decides (its own committed sign-in or sign-out included), never `@user`.
+    pub(crate) fn unbound(&self, viewer: Option<&str>) -> bool {
+        if viewer == Some(PROGRAM_WIRE) {
+            return true;
+        }
+        let wire = viewer.unwrap_or(PROGRAM_WIRE);
         let held = self.bindings.lock();
-        let Some(viewer) = &self.viewer else { return true };
-        let binding = held.first.iter().chain(held.more.iter()).find(|(session, _)| session == viewer);
+        let binding = held.first.iter().chain(held.more.iter()).find(|(session, _)| session.wire() == wire);
         binding.and_then(|(_, binding)| binding.as_ref()?.subject()).is_none()
     }
 
-    /// Whether the run steps for `session`.
-    pub(super) fn steps_for(&self, session: &SessionKey) -> bool {
-        self.viewer.as_ref() == Some(session)
+    /// Whether the run holds a binding of `session`.
+    pub(super) fn holds(&self, session: &SessionKey) -> bool {
+        let held = self.bindings.lock();
+        held.first.iter().chain(held.more.iter()).any(|(held, _)| held == session)
     }
 
-    /// Whether a session bound as `now` is the identity the run holds for the session it steps for.
-    pub(super) fn is_identity_of(&self, now: Option<IdentityBinding>) -> bool {
+    /// Whether a session bound as `now` is the identity the run holds for `session`.
+    pub(super) fn is_identity_of(&self, session: &SessionKey, now: Option<IdentityBinding>) -> bool {
         let held = self.bindings.lock();
-        let own = self.viewer.as_ref().and_then(|viewer| held.first.iter().chain(held.more.iter()).find(|(session, _)| session == viewer));
+        let own = held.first.iter().chain(held.more.iter()).find(|(held, _)| held == session);
         own.and_then(|(_, binding)| binding.as_ref()?.subject()) == now.as_ref().and_then(IdentityBinding::subject)
     }
 
@@ -364,8 +362,8 @@ fn ask_key(request: &crate::resumable::IoRequest) -> Option<&str> {
 }
 
 impl orbital_core_eval::evaluator::context::StepRun for RunIdentity {
-    fn unbound(&self) -> bool {
-        RunIdentity::unbound(self)
+    fn unbound(&self, viewer: Option<&str>) -> bool {
+        RunIdentity::unbound(self, viewer)
     }
 }
 
@@ -413,6 +411,19 @@ impl RuntimeKernel {
         row.insert("id".into(), Value::string(subject));
         let defaults = self.program().entity_defaults.get(&decl.name).cloned().unwrap_or_default();
         defaults.merged(&SharedEntity::from_value_ref(&Value::object(row))).to_value()
+    }
+}
+
+impl RuntimeKernel {
+    /// Holds in `run` the binding of the step's `viewer` (`None`: the program) from this step on (EXEC-FIELD-3).
+    pub(super) fn hold_binding(&self, run: &RunIdentity, viewer: Option<&Arc<str>>) {
+        let key = match viewer {
+            Some(viewer) => table_key_shared(Arc::clone(viewer)),
+            None => table_key(None),
+        };
+        if let Some(key) = key {
+            run.fixed(&key, || self.records.identity(&key));
+        }
     }
 }
 
@@ -505,12 +516,12 @@ impl crate::kernel::Turn<'_> {
         self.kernel().effect_executor.environment().is_client() && self.session_key().is_none_or(|session| self.kernel().records.identity_with(&session, |_| ()).is_none())
     }
 
-    /// Whose step this thread runs: who it asks for, else its own session; `None` is a program step no viewer asked for.
-    fn step_viewer(&self) -> Option<Arc<str>> {
-        self.thread_asker().or_else(|| self.thread_session())
+    /// Whose step this thread runs ([`super::viewer_scope::RunContext::step_viewer`]).
+    pub(super) fn step_viewer(&self) -> Option<Arc<str>> {
+        self.thread_context().step_viewer().cloned()
     }
 
-    /// The session whose identity `@user` reads for a host that reads on this thread with no run entered.
+    /// The key of who the step runs as: its viewer's, else the program's.
     fn user_key(&self) -> Option<SessionKey> {
         match self.step_viewer() {
             Some(viewer) => table_key_shared(viewer),
@@ -569,7 +580,7 @@ impl crate::kernel::Turn<'_> {
         }
         let identity_writes = outer.as_ref().map_or_else(|| self.kernel().records.identity_writes(), |outer| outer.identity_writes);
         let host_viewer = core::sync::atomic::AtomicBool::new(outer.is_some_and(|outer| outer.host_viewer.load(core::sync::atomic::Ordering::Relaxed)));
-        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), viewer: key, host_viewer, stamped: Default::default(), identity_writes })
+        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), host_viewer, stamped: Default::default(), identity_writes })
     }
 
     /// The write count a row read now is held against: its run's, else the count before the read.
@@ -650,22 +661,16 @@ impl crate::kernel::Turn<'_> {
 
     /// The identity `@user` is read from here, with the session key it is held under.
     fn session_binding(&self) -> (Option<SessionKey>, Option<IdentityBinding>) {
-        // The seam is a step for no viewer (a store driver's own run, a program tick): a session's own step is not one.
+        // A store driver's own run and a program tick step for no viewer and read the anonymous one (EXEC-FIELD-3).
         if self.step_viewer().is_none() && self.on_seam() {
             return (None, None);
         }
-        let Some(run) = self.run_identity() else {
-            let key = self.user_key();
-            let binding = key.as_ref().and_then(|key| self.kernel().records.identity(key));
-            return (key, binding);
-        };
-        // The step's viewer (EXEC-DIST-9), whoever the run was born for; the run's own only for a step that has none.
-        let key = match self.step_viewer() {
-            Some(viewer) => table_key_shared(viewer),
-            None => run.viewer.clone(),
-        };
+        let key = self.user_key();
         // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
-        let binding = key.as_ref().and_then(|key| run.fixed(key, || self.kernel().records.identity(key)));
+        let binding = match self.run_identity() {
+            Some(run) => key.as_ref().and_then(|key| run.fixed(key, || self.kernel().records.identity(key))),
+            None => key.as_ref().and_then(|key| self.kernel().records.identity(key)),
+        };
         (key, binding)
     }
 
@@ -717,8 +722,8 @@ impl crate::kernel::Turn<'_> {
         if self.step_viewer().is_none() && self.on_seam() {
             return false;
         }
-        let Some(run) = self.run_identity() else { return false };
-        run.row_missing(self.step_viewer().as_deref())
+        let (Some(run), Some(key)) = (self.run_identity(), self.user_key()) else { return false };
+        run.row_missing(&key)
             .unwrap_or_else(|| matches!(self.session_binding().1, Some(IdentityBinding::Subject { user: None, .. })))
     }
 
@@ -1454,7 +1459,7 @@ mod run_identity_tests {
         }
 
         fn judged_role(server: &EmbeddedServer, response: &EventResponse) -> Option<Value> {
-            server.kernel().direct_viewer(&response.ran_as, Some("ana")).expect("the judge's viewer").get("role").cloned()
+            server.kernel().direct_viewer(&response.ran_as, Some("ana"), server.kernel()).expect("the judge's viewer").get("role").cloned()
         }
 
         #[test]
@@ -2020,7 +2025,7 @@ mod unbound_viewer_tests {
         let turn = kernel.host_turn(Some(session));
         let run = turn.starting_identity(Some(&Arc::from(session)));
         let _entered = turn.enter_run_identity(run.clone());
-        (run.unbound(), turn.session_viewer().expect("a user"))
+        (run.unbound(Some(session)), turn.session_viewer().expect("a user"))
     }
 
     /// EXEC-FIELD-4: the signed-out viewer is the run's declared fact; the `@user` value it reads is a copy (stamped with

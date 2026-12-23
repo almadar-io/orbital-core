@@ -117,9 +117,10 @@ impl RunContext {
         self.asker.as_ref()
     }
 
-    /// Who the run steps as, when a session asked for it.
-    pub(crate) fn asked_identity(&self) -> Option<Arc<super::identity_session::RunIdentity>> {
-        self.session.as_ref().or(self.asker.as_ref()).and(self.identity.clone())
+    /// Who a step in this context runs as (EXEC-DIST-9, EXEC-FIELD-3): the viewer it works for, else the session that owns
+    /// the stepping instance; `None` is the program. The one read of it.
+    pub(crate) fn step_viewer(&self) -> Option<&Arc<str>> {
+        self.asker.as_ref().or(self.session.as_ref())
     }
 
     /// The row that viewer's own step ran in; `None` outside a program-session step a viewer asked for.
@@ -257,7 +258,9 @@ impl RunContext {
     /// This context as a store driver's run starts in it (EXEC-STORE-4): the store's own process, holding no viewer's
     /// session, asker or row, so none of its steps has a viewer row to read through the store again.
     pub(super) fn of_store_driver(&self) -> Self {
-        let mut context = RunContext { session: None, asker: None, asker_row: None, ..self.copied() };
+        // A host viewer's identity holds that viewer as the program's binding, which the store's process is not.
+        let identity = self.identity.clone().filter(|run| !run.for_host_viewer());
+        let mut context = RunContext { session: None, asker: None, asker_row: None, identity, ..self.copied() };
         context.with_own_scratch();
         context
     }
@@ -802,9 +805,14 @@ impl crate::kernel::Turn<'_> {
     /// read rules read them from the context, EXEC-FIELD-1, EXEC-FIELD-4).
     pub(super) fn with_viewer_i18n(&self, builder: BindingContextBuilder) -> BindingContextBuilder {
         use orbital_core_eval::evaluator::context::{StepRole, StepRun};
+        let (run, viewer) = (self.run_identity(), self.step_viewer());
+        if let Some(run) = &run {
+            self.kernel().hold_binding(run, viewer.as_ref());
+        }
         let builder = builder.step_role(StepRole {
             program_step: self.program_step(),
-            run: self.run_identity().map(|run| run as Arc<dyn StepRun>),
+            run: run.map(|run| run as Arc<dyn StepRun>),
+            viewer,
             ledger: self
                 .step_handle()
                 .map(|step| Arc::new(step) as Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>)

@@ -3927,19 +3927,21 @@ fn received(kernel: &RuntimeKernel, outcomes: &[(String, ProcessEventResult)], f
     [text_of(&view), serde_json::to_string(&stream).unwrap()]
 }
 
-// EXEC-FIELD-3: a tab that is no longer the run's identity is answered with the version span alone.
+// EXEC-FIELD-3: a tab that changed user is sent the whole answer, each row judged for who it is now.
 #[test]
-fn a_parked_runs_answer_after_its_session_signed_out_holds_no_rows() {
+fn a_parked_runs_answer_after_its_session_signed_out_holds_its_events_and_no_rows() {
     let (kernel, outcomes, full) = parked_read(|kernel| sign_out(kernel, "ana"));
     for heard in received(&kernel, &outcomes, full) {
+        assert!(heard.contains("LOADED"), "{heard}");
         assert!(!heard.contains("doc-ana") && !heard.contains("doc-bo"), "{heard}");
     }
 }
 
 #[test]
-fn a_parked_runs_answer_after_its_session_switched_user_holds_no_rows() {
+fn a_parked_runs_answer_after_its_session_switched_user_holds_its_events_and_no_rows_of_the_old_one() {
     let (kernel, outcomes, full) = parked_read(|kernel| sign_in(kernel, "ana", "bo"));
     for heard in received(&kernel, &outcomes, full) {
+        assert!(heard.contains("LOADED"), "{heard}");
         assert!(!heard.contains("doc-ana") && !heard.contains("doc-bo"), "{heard}");
     }
 }
@@ -3953,10 +3955,10 @@ fn control_a_parked_runs_answer_holds_its_rows_when_nobody_signed_out() {
 }
 
 #[test]
-fn an_answer_naming_no_client_is_judged_as_the_session_that_asked() {
+fn an_answer_naming_no_client_is_judged_as_anonymous_whoever_asked() {
     let (kernel, _, full) = parked_read(|_| {});
     let view = text_of(&kernel.client_view_for(full, None).unwrap());
-    assert!(view.contains("doc-ana"), "{view}");
+    assert!(!view.contains("doc-ana"), "{view}");
 }
 
 #[test]

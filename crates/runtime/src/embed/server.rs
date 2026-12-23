@@ -2843,12 +2843,12 @@ mod program_context_tests {
     }
 
     #[test]
-    fn control_a_running_calls_message_is_withheld_after_that_tab_signs_in_as_someone_else() {
+    fn a_running_calls_message_reaches_the_tab_after_it_signs_in_as_someone_else() {
         let next_user = |kernel: &RuntimeKernel| {
             kernel.host_turn(Some("tab-a")).mirror_identity(&crate::effects::frame_delta::FrameIdentity::default());
             kernel.host_turn(Some("tab-a")).bind_test_identity(from_json_value(&json!({ "id": "bea" })).unwrap());
         };
-        assert_eq!(running_call_message(next_user), None);
+        assert_eq!(running_call_message(next_user), Some("STEP".to_string()));
     }
 
     fn never_done(id: u64) -> PendingRequest {
@@ -3225,13 +3225,14 @@ mod program_context_tests {
     }
 
     #[test]
-    fn a_wire_answer_built_after_the_tab_signed_in_as_someone_else_is_the_version_span_alone() {
+    fn a_tab_whose_user_changed_gets_the_events_and_only_rows_its_new_viewer_may_read() {
         bounded(|| {
             let response = parked_answer(true, |server| sign_in_as(server, "bo"));
             let view = response.client_view.expect("a wire answer carries its view");
-            assert!(view.effect_results.is_none() && view.emitted_events.is_empty(), "{view:?}");
+            assert!(view.effect_results.is_some(), "{view:?}");
             let view = serde_json::to_string(&view).unwrap();
-            assert!(!view.contains("doc-ana") && !view.contains("doc-bo"), "{view}");
+            assert!(view.contains("doc-peer"), "bo reads bo's row: {view}");
+            assert!(!view.contains("doc-ana"), "{view}");
         });
     }
 

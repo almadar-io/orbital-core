@@ -133,6 +133,11 @@ impl ListenerTable {
         self.by_event().get(event).into_iter().flatten().filter(|l| l.matches_source(source)).cloned().collect()
     }
 
+    /// Whether a listener [`Self::matching`] would answer satisfies `test`, copying none.
+    pub fn any_matching(&self, event: &str, source: &BusEventSource, mut test: impl FnMut(&ListenerInfo) -> bool) -> bool {
+        self.by_event().get(event).into_iter().flatten().any(|l| l.matches_source(source) && test(l))
+    }
+
     fn by_event(&self) -> &Arc<ListenersByEvent> {
         self.by_event.get_or_init(|| {
             let mut index = ListenersByEvent::new();

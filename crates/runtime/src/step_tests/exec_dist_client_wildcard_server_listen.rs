@@ -754,3 +754,39 @@ fn a_registered_lazy_pages_client_send_leaves_once_as_its_persistors_leg() {
     assert_eq!(lazy_chat_send_legs(), vec![("DO_CREATE".to_string(), Some("Persistor".to_string()))]);
 }
 
+/// `schema` with the orbital its server listens name still carried, for its entity, with none of its traits.
+fn with_the_listening_orbital_as_a_shell(mut schema: OrbitalSchema) -> OrbitalSchema {
+    let shell: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Paths", "entity": { "name": "Path", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] }]
+    }))
+    .unwrap();
+    schema.orbitals.extend(shell.orbitals.iter().cloned());
+    schema
+}
+
+fn mounted_board_legs(asker: &str) -> Vec<String> {
+    let mut schema = held_schema(any());
+    let stated: OrbitalSchema = from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [],
+        "_metadata": { "serverListens": [{ "orbital": "Paths", "listen": { "event": "ASK_MAP", "triggers": "MAP", "source": { "kind": "orbital", "orbital": "Dash", "trait": asker } } }] }
+    }))
+    .unwrap();
+    schema.metadata = stated.metadata;
+    let k = orbital_core_runtime::embed::EmbeddedKernel::new(with_the_listening_orbital_as_a_shell(schema), "c1").unwrap();
+    k.mount(vec!["Board".to_string()]).unwrap();
+    let mount = k.dispatch_mount(&[mount_seed("Board")], None, Value::Null).unwrap();
+    mount.legs.iter().flat_map(|l| l.leg.mount.iter().flatten().map(|s| s.r#trait.clone())).chain(mount.hops.iter().filter_map(|h| h.leg.target_trait.clone())).collect()
+}
+
+/// EXEC-DIST-2 (G-CROSS-1316): a dev sign-in list asks from its INIT, and the people orbital that hears it is carried
+/// without its boot traits. The program states those listens itself, so carrying the orbital does not take them away.
+#[test]
+fn a_mount_posts_an_ask_heard_by_a_server_trait_of_an_orbital_carried_as_a_shell() {
+    assert_eq!(mounted_board_legs("Board"), ["Board"]);
+}
+
+#[test]
+fn control_an_ask_no_trait_of_the_carried_shell_hears_posts_nothing() {
+    assert!(mounted_board_legs("Elsewhere").is_empty());
+}
