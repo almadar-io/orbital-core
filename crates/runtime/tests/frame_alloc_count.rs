@@ -146,9 +146,9 @@ fn measure(ticking: usize, frames: u64) -> (usize, f64) {
 // (G-ORBITAL-CORE-225); 15778 / 157115.
 // expected after G-ORBITAL-CORE-002 cut: about 9 fewer per ticking trait (pre-tick row held shared, row id borrowed, no
 // emit source without an emit), about 14878 / 148115; coordinator to re-pin from the run.
-// 2026-12-22, public door (owner ruling): 13801 / 137431, the same by the removed side door.
-const PINNED_100: usize = 13801;
-const PINNED_1000: usize = 137431;
+// 2026-12-23: 13606 / 135439 (a tick dispatch hands its two names in, no copy per tick).
+const PINNED_100: usize = 13606;
+const PINNED_1000: usize = 135439;
 
 #[test]
 fn frame_allocation_count_is_pinned() {

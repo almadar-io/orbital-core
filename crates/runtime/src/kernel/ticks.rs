@@ -538,8 +538,7 @@ impl crate::kernel::Turn<'_> {
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
         let (trait_name, entity_id, tick_name, client_id) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string));
-        let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
-        self.host_entry()?.value(name, move |kernel| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
+        self.host_entry()?.value_tick(trait_name, tick_name, move |kernel, trait_name, tick_name| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
     }
 
     fn dispatch_tick_own_in_turn(

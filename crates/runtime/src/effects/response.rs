@@ -511,7 +511,8 @@ pub struct EventResponse {
     /// browser view keeps only the rows a browser can use (EXEC-DIST-8).
     #[serde(skip)]
     #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]
-    pub fetched_by: HashMap<String, Vec<String>>,
+    // Boxed to hold the `ServerProgress` layout pin.
+    pub fetched_by: Option<Box<HashMap<String, Vec<String>>>>,
     /// What this response changes in the frames the client holds, against the kernel's view record (EXEC-DIST-7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames: Option<crate::effects::frame_delta::FrameDelta>,
@@ -1172,7 +1173,7 @@ impl EventResponse {
                             data.entry(entity_type.clone())
                                 .or_default()
                                 .extend(rows.iter().map(std::borrow::Cow::into_owned));
-                            let fetchers = merged.fetched_by.entry(entity_type.clone()).or_default();
+                            let fetchers = merged.fetched_by.get_or_insert_with(Default::default).entry(entity_type.clone()).or_default();
                             if !fetchers.iter().any(|t| t == trait_name) {
                                 fetchers.push(trait_name.to_string());
                             }

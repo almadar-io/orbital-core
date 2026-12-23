@@ -254,9 +254,9 @@ impl RuntimeKernel {
     /// that entity; the rows only server-run traits fetched are the host's, dropped from `data` and from their fetch
     /// results. Rows of an entity with no recorded fetcher stay.
     fn browser_rows(&self, response: &mut EventResponse) {
-        if response.fetched_by.is_empty() {
+        let Some(fetched_by) = response.fetched_by.as_deref() else {
             return;
-        }
+        };
         let defs = self.program().trait_definitions.clone();
         let client_run = |name: &str| {
             defs.get(name)
@@ -267,8 +267,7 @@ impl RuntimeKernel {
             .filter(|d| self.dispatch_mode_of(d) != DispatchMode::PersistedAwaited)
             .filter_map(|d| d.linked_entity.as_deref())
             .collect();
-        let held: HashSet<String> = response
-            .fetched_by
+        let held: HashSet<String> = fetched_by
             .iter()
             .filter(|(entity, fetchers)| {
                 !bound.contains(entity.as_str()) && !fetchers.iter().any(|t| client_run(t))

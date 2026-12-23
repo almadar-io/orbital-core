@@ -79,12 +79,13 @@ impl DispatchName {
     }
 }
 
-/// An event's work, handed the trait and event its start is named by.
-type EventFn = Box<dyn for<'k> FnOnce(&super::Turn<'k>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
+/// An event's or tick's work, handed the two names its start is named by.
+type NamesFn = Box<dyn for<'k> FnOnce(&super::Turn<'k>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send>;
 
 /// A start's work beside exactly what it takes back.
 enum Work {
-    Event { trait_name: String, event: String, run: EventFn },
+    Event { trait_name: String, event: String, run: NamesFn },
+    Tick { trait_name: String, tick: String, run: NamesFn },
     Named { name: DispatchName, run: StartFn },
 }
 
@@ -103,9 +104,15 @@ impl DispatchStart {
         DispatchStart { work: Work::Event { trait_name, event, run: Box::new(run) } }
     }
 
+    /// A [`DispatchName::Tick`] start whose work takes the trait and tick back instead of holding copies of them.
+    pub(crate) fn tick(trait_name: String, tick: String, run: impl for<'k> FnOnce(&super::Turn<'k>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static) -> Self {
+        DispatchStart { work: Work::Tick { trait_name, tick, run: Box::new(run) } }
+    }
+
     pub fn name(&self) -> DispatchNameRef<'_> {
         match &self.work {
             Work::Event { trait_name, event, .. } => DispatchNameRef::Event { trait_name, event },
+            Work::Tick { trait_name, tick, .. } => DispatchNameRef::Tick { trait_name, tick },
             Work::Named { name, .. } => name.borrowed(),
         }
     }
@@ -113,6 +120,7 @@ impl DispatchStart {
     pub fn run(self, turn: &super::Turn<'_>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         match self.work {
             Work::Event { trait_name, event, run } => run(turn, trait_name, event),
+            Work::Tick { trait_name, tick, run } => run(turn, trait_name, tick),
             Work::Named { run, .. } => run(turn),
         }
     }
@@ -124,6 +132,11 @@ impl DispatchStart {
                 trait_name,
                 event,
                 run: Box::new(move |turn: &super::Turn<'_>, trait_name, event| wrap(turn, Box::new(move |turn: &super::Turn<'_>| run(turn, trait_name, event)))),
+            },
+            Work::Tick { trait_name, tick, run } => Work::Tick {
+                trait_name,
+                tick,
+                run: Box::new(move |turn: &super::Turn<'_>, trait_name, tick| wrap(turn, Box::new(move |turn: &super::Turn<'_>| run(turn, trait_name, tick)))),
             },
             Work::Named { name, run } => Work::Named { name, run: Box::new(move |turn: &super::Turn<'_>| wrap(turn, run)) },
         };
@@ -140,6 +153,14 @@ pub fn measured_start(start: DispatchStart) -> DispatchStart {
             run: Box::new(move |turn: &super::Turn<'_>, trait_name, event| {
                 turn.measure();
                 run(turn, trait_name, event)
+            }),
+        },
+        Work::Tick { trait_name, tick, run } => Work::Tick {
+            trait_name,
+            tick,
+            run: Box::new(move |turn: &super::Turn<'_>, trait_name, tick| {
+                turn.measure();
+                run(turn, trait_name, tick)
             }),
         },
         Work::Named { name, run } => Work::Named {

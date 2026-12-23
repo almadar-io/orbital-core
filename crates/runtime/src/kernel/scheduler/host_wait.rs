@@ -258,6 +258,19 @@ impl HostEntry<'_, '_> {
         await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error)
     }
 
+    /// [`Self::run`] for a tick whose work takes the trait and tick back ([`DispatchStart::tick`]).
+    fn tick(
+        &self,
+        trait_name: String,
+        tick: String,
+        start: impl for<'t> FnOnce(&Turn<'t>, String, String) -> Result<Progress<DispatchOutcomes>, DispatchError> + Send + 'static,
+    ) -> Result<DispatchOutcomes, KernelError> {
+        let (program, reply) = self.turn.send_entry_to(None, |prologue| {
+            DispatchStart::tick(trait_name, tick, move |turn, trait_name, tick| prologue.enter(turn, move |entered| start(entered, trait_name, tick)))
+        })?;
+        await_served_entry(&program, reply).map_err(RuntimeKernel::kernel_error)
+    }
+
     /// Run `body`, one step of the program that ends with its value, as a message of the program's mailbox like
     /// [`Self::run`] and give that value back: a process event, a tick, the first or last part of a client leg.
     pub(in crate::kernel) fn value<R: Send + 'static>(
@@ -285,6 +298,22 @@ impl HostEntry<'_, '_> {
         let put = Arc::clone(&slot);
         self.event(None, trait_name, event, move |turn, trait_name, event| {
             let value = body(turn, trait_name, event)?;
+            Ok(keep_value(&put, value))
+        })?;
+        take_value(&slot)
+    }
+
+    /// [`Self::value`] for a tick's body that takes the trait and tick back.
+    pub(in crate::kernel) fn value_tick<R: Send + 'static>(
+        &self,
+        trait_name: String,
+        tick: String,
+        body: impl for<'t> FnOnce(&Turn<'t>, String, String) -> Result<R, KernelError> + Send + 'static,
+    ) -> Result<R, KernelError> {
+        let slot: EntryValue<R> = Arc::default();
+        let put = Arc::clone(&slot);
+        self.tick(trait_name, tick, move |turn, trait_name, tick| {
+            let value = body(turn, trait_name, tick)?;
             Ok(keep_value(&put, value))
         })?;
         take_value(&slot)
