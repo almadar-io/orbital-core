@@ -51,11 +51,13 @@ const ENTITY_SITES: &str = "";
 
 type TypeAliases = std::collections::BTreeMap<String, Vec<PayloadField>>;
 
-/// The type aliases a trait's declarations may name: its orbital's, then its program's.
+/// The names a trait's declarations may use: its orbital's type aliases, then its program's, and the entities the
+/// programs `expects`.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Aliases<'a> {
     pub orbital: Option<&'a TypeAliases>,
     pub program: Option<&'a TypeAliases>,
+    pub expected: Option<&'a HashSet<String>>,
 }
 
 struct SiteWalk<'a> {
@@ -238,7 +240,8 @@ impl<'a> SiteWalk<'a> {
             }
             return Ok(());
         }
-        if self.entities.contains_key(name) || self.policies.contains_key(name) {
+        let expected = self.aliases.expected.is_some_and(|names| names.contains(name));
+        if expected || self.entities.contains_key(name) || self.policies.contains_key(name) {
             self.push(name);
             return Ok(());
         }
@@ -1220,7 +1223,7 @@ mod tests {
                 Arc::make_mut(&mut next.entity_definitions).insert(definition.name.clone(), Arc::new(definition));
             }
             RuntimeKernel::register_entity_row_sites(next)?;
-            RuntimeKernel::register_row_sites(next, &trait_def, Aliases { orbital: Some(&aliases), program: None })?;
+            RuntimeKernel::register_row_sites(next, &trait_def, Aliases { orbital: Some(&aliases), ..Default::default() })?;
             Ok(true)
         })?;
         Ok(kernel)
@@ -1331,6 +1334,55 @@ mod tests {
         assert!(admitted("Ghost", "SAID").is_err());
         assert!(kernel().item_admitted(None, "SAID", None, Receiver::Other).is_err());
         assert!(kernel().item_admitted(None, "SAID", None, Receiver::Causing).is_err());
+    }
+
+    /// An atom alone: `TimeEntry` is only expected, and `before` is typed with `named`.
+    fn atom_alone(named: &str) -> Result<Arc<RuntimeKernel>, KernelError> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let schema = from_json_value(&json!({
+            "name": "Alone", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Logs",
+                "entity": { "name": "Log", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "expects": [{ "kind": "entity", "name": "TimeEntry" }],
+                "traits": [{
+                    "name": "Logger", "linkedEntity": "Log",
+                    "emits": [{ "event": "SENT", "payloadSchema": [
+                        { "name": "data", "type": "[TimeEntry]", "entity": "TimeEntry" },
+                        { "name": "before", "type": format!("{named}?") }
+                    ] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] }
+                }],
+                "pages": []
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema)?;
+        Ok(kernel)
+    }
+
+    #[test]
+    fn an_emit_field_typed_with_an_expected_entity_registers() {
+        let kernel = atom_alone("TimeEntry").unwrap();
+        let program = kernel.program();
+        let sites = &program.row_emit_sites["Logger"]["SENT"];
+        assert_eq!(sites.len(), 2);
+        assert!(sites.iter().all(|site| &*site.entity == "TimeEntry"));
+    }
+
+    #[test]
+    fn control_an_emit_field_typed_with_an_unknown_name_is_refused() {
+        let refused = atom_alone("Nothing").err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(refused.contains("`Nothing` is no entity, type alias or built-in type"), "{refused}");
+    }
+
+    #[test]
+    fn an_expected_entity_row_in_a_typed_emit_field_is_judged_like_its_list_field() {
+        let kernel = atom_alone("TimeEntry").unwrap();
+        let sent = json!({ "data": [{ "id": "1" }], "before": { "id": "1" } });
+        let mut payload = Some(value(sent.clone()));
+        kernel.strip_payload(Some(&BusEventSource::from_trait("Logger")), "SENT", &mut payload, &ana()).unwrap();
+        assert_eq!(payload, Some(value(sent)));
     }
 
     #[test]

@@ -377,6 +377,14 @@ impl RuntimeKernel {
             .chain(next.schemas.values().flat_map(|registered| registered.orbitals.iter()))
             .flat_map(|orbital| orbital.expects.iter().flatten())
             .collect();
+        let expected_entities: HashSet<String> = expected
+            .iter()
+            .filter_map(|declared| match declared {
+                orbital_core_base::schema::ExpectDeclaration::Entity { name, .. } => Some(name.clone()),
+                orbital_core_base::schema::ExpectDeclaration::Identity { name, .. } => name.clone(),
+                _ => None,
+            })
+            .collect();
         next.identity_fields = Arc::new(crate::entity_access::identity_fields_expecting(
             next.entity_definitions.values().map(|def| &**def),
             expected.iter().copied(),
@@ -410,7 +418,11 @@ impl RuntimeKernel {
                         None => Arc::new(super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?),
                     };
                     scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), Arc::clone(&scan)));
-                    let aliases = super::row_gate::Aliases { orbital: orbital.types.as_ref(), program: schema.types.as_ref() };
+                    let aliases = super::row_gate::Aliases {
+                        orbital: orbital.types.as_ref(),
+                        program: schema.types.as_ref(),
+                        expected: Some(&expected_entities),
+                    };
                     Self::register_trait_scanned(next, Arc::clone(&trait_def), &scan, aliases)?;
                     if !super::lazy::holds_listeners_of(next, &trait_def.name) {
                         Self::register_trait_listeners(next, &trait_def, &orbital.name);
