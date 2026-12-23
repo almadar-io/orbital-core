@@ -996,7 +996,10 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-619`
+Next code: `G-ORBITAL-CORE-622`
+
+- **G-ORBITAL-CORE-620** [mechanical] — No host test shows that a `program/dispatch { inbound }` delivery reaches viewers: the host's publish was replaced by the kernel's `publish_delivered`, and the new Node tests assert only the answer. Owner: orbital-core (`crates/runtime/src/kernel/inbound.rs`) with the Rust and Node hosts. Pillar: none. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
+  Reproduction/prevention: on each host, subscribe a second client to live, run a hook through `program/dispatch` that persists and emits program-wide, and assert the items arrive (a host test).
 
 - **G-ORBITAL-CORE-612** [architectural] — A store driver's run carried its asker's session, so a driver step that read `@user` asked the driver again without end (hosted hooks spun, 2026-12-23 06:04 build). Fixed by `RunContext::of_store_driver` (no session, asker or asker row). Tests: a_viewer_row_read_through_a_lolo_store_driver_is_asked_once_and_the_run_ends, a_store_drivers_own_run_has_no_viewer_row_due. Left: a `.lolo` store driver can no longer answer per viewer; no std driver does. Delete at the fixing commit. Owner: orbital-core runtime.
   Pillar: 2. Severity: medium.
@@ -1041,6 +1044,11 @@ Next code: `G-ORBITAL-CORE-619`
   Evidence: finding.
   Validate-preventable: no.
 
+- **G-ORBITAL-CORE-621** [mechanical] — `PlayedStep` still holds `event: String` plus `tick: Option<String>` (review finding R149); the request side carries `enum Play` and a mismatched pair is refused on read, but the recorded step is not a closed shape. Owner: `orbital-core` (`crates/runtime/src/kernel/program_machine.rs`). Pillar: none. Severity: low. Root cause: one-off. Evidence: finding. Validate-preventable: no.
+  Tests that hold the refusal: `a_play_request_with_both_event_and_tick_is_refused`, `a_played_step_naming_an_event_and_an_unrelated_tick_is_refused`. Prevention rung: the type (one `Play` enum on both sides).
+- **G-ORBITAL-CORE-619** [architectural] — The embedded server's web-hook door (node and browser hosts) answers a delivery `inbound-unanswered` (HTTP 500) when its handler answers after a deferred keyed host ask, while the work still runs; the Rust shell's door waits on the delivery's lineage and answers correctly. Owner: `orbital-core` (`crates/runtime/src/embed/server.rs`, the embedded hold rule). Pillar: 2. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
+  Reproduction: `hosts/node/test/runtime-parity/external-input-dispatch.test.ts`, "a hook answered by the success event of a keyed host ask is answered on a runtime with no sink" (pinned `it.fails`; answers `{status: 500}`, expected `{status: 200, body: 'done'}`). Workaround: serve the hook from the Rust host (`orb serve`, the box).
+  2026-12-23: a fix was written three times and backed out before commit by the owner's word (fix after v20). Design input from those attempts and reviews 18 and 19: a kernel-minted delivery ticket returned by `inboundBegin` and echoed on the delivering request and hold; the ticket carried on each host ask's call site (never found by key text); one deferred-ask record per call; every end of a completion (routed, unrouted, refused by `open_request`, cancel, session end) releases the record and tells the host a wake is owed; only the kernel decides which delivery an emit answers (unticketed emits reach a held delivery only from a background tick); the ticket must be a 4-byte niche type placed in padding or the warm-fetch allocation pin rises. Prevention rung: a host-twin test that runs the same hooked program on the Rust door and the embedded door.
 - **G-ORBITAL-CORE-617** [architectural] — The kernel's inbound delivery waits for its handler with no time limit (`kernel/inbound.rs` `post_inbound`, `answer_then(.., || false, ..)`): a handler whose I/O never ends is never answered and the request stays open. Older than the 2026-12-23 change. A limit needs a declared knob on the hook (a `.lolo` line), so it is an owner call. Owner: orbital-core + std-http-server.
   Pillar: 2. Severity: medium.
   Root cause: one-off.
@@ -1098,6 +1106,7 @@ Next code: `G-ORBITAL-CORE-619`
   Validate-preventable: no.
   2026-12-23 sweep: stale suspect, to confirm before work: kernel/inbound.rs post_inbound runs program delivery; only outside HTTP/CLI doors left.
   2026-12-23 severity re-judged by one rubric, high to medium: Program inbound deadlock fixed; remainder is shell-side outside doors, architecture only.
+  2026-12-23 review 17: the outside doors still differ from the kernel's one delivery (`orbital-shell-rust/runtime/src/runtime.rs:2082-2153` `deliver_inbound` never waits for a later completion; TS `client/inbound-dispatch.ts:43-65` holds only for a tick; neither calls `publish_delivered`), provable by a twin test sending one later-answering hook through the HTTP door and through `program/dispatch { inbound }`.
 
 - **G-ORBITAL-CORE-603** [mechanical] — The request form of `program/dispatch` with no key, sent from inside a turn into the asker's own lane on a host that passes no `askedUnder`, queues forever. Owner: orbital-core runtime (`kernel/agent_ports.rs` `DispatchPlan::Request`), seen from node `substrateInPlace`. Reproduction: by reading, not run. Prevention rung: a test that such a request is run or refused as a self-wait.
   Pillar: 2. Severity: medium.
