@@ -996,7 +996,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-622`
+Next code: `G-ORBITAL-CORE-623`
 
 - **G-ORBITAL-CORE-620** [mechanical] — No host test shows that a `program/dispatch { inbound }` delivery reaches viewers: the host's publish was replaced by the kernel's `publish_delivered`, and the new Node tests assert only the answer. Owner: orbital-core (`crates/runtime/src/kernel/inbound.rs`) with the Rust and Node hosts. Pillar: none. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
   Reproduction/prevention: on each host, subscribe a second client to live, run a hook through `program/dispatch` that persists and emits program-wide, and assert the items arrive (a host test).
@@ -1044,6 +1044,8 @@ Next code: `G-ORBITAL-CORE-622`
   Evidence: finding.
   Validate-preventable: no.
 
+- **G-ORBITAL-CORE-622** [mechanical] — The browser kernel's trace stream carries no step a clock makes: with `program/live { kind: "trace", traits }` open, a dispatch started by a click or a bus event yields a trace item, while a dispatch started by a tick or a `state x for <ms>` TIMEOUT yields none (`takeTraceViews()` answers `[]`), so a page that watches its own machines misses every timed step (EXEC-DIST-14). Owner: orbital-core (timer dispatch to the trace views). Seen 2026-12-20 building `std-rasm-pipes`; not traced in source. Reproduction: in `docs/outreach/video-content/00-water-works/water-works.lolo`, count trace items on page "/practice": a press on the Filter's gate yields one, the Spring's `drip` tick yields none. Workaround in place: the machines report their own timed steps with `PIPES_STEP`. Prevention rung: (3) a kernel test that a tick and a TIMEOUT dispatch each yield a trace view on an open stream. Pillar: 3. Severity: medium. Root cause: one-off. Evidence: observed. Validate-preventable: no.
+  2026-12-23: recorded on main as G-ORBITAL-CORE-305 (97f12e35); that code is already taken on erlang, renumbered at the merge of main into erlang.
 - **G-ORBITAL-CORE-621** [mechanical] — `PlayedStep` still holds `event: String` plus `tick: Option<String>` (review finding R149); the request side carries `enum Play` and a mismatched pair is refused on read, but the recorded step is not a closed shape. Owner: `orbital-core` (`crates/runtime/src/kernel/program_machine.rs`). Pillar: none. Severity: low. Root cause: one-off. Evidence: finding. Validate-preventable: no.
   Tests that hold the refusal: `a_play_request_with_both_event_and_tick_is_refused`, `a_played_step_naming_an_event_and_an_unrelated_tick_is_refused`. Prevention rung: the type (one `Play` enum on both sides).
 - **G-ORBITAL-CORE-619** [architectural] — The embedded server's web-hook door (node and browser hosts) answers a delivery `inbound-unanswered` (HTTP 500) when its handler answers after a deferred keyed host ask, while the work still runs; the Rust shell's door waits on the delivery's lineage and answers correctly. Owner: `orbital-core` (`crates/runtime/src/embed/server.rs`, the embedded hold rule). Pillar: 2. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
