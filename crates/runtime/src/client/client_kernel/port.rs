@@ -648,6 +648,9 @@ struct FeedState {
     /// Live items waiting for the answer of an earlier dispatch, in stream order.
     held: VecDeque<(u64, FeedItem)>,
     wanted: bool,
+    /// The host accepted a leg of this client, so it has the session a stream belongs to (EXEC-DIST-19). Until then a
+    /// stream waits for what the opening page still has on its way.
+    joined: bool,
     stream: Stream,
     seen: Seen,
     /// The armed deadline to ask for the stream again.
@@ -662,7 +665,7 @@ struct FeedState {
 
 impl Default for FeedState {
     fn default() -> Self {
-        Self { held: VecDeque::new(), wanted: false, stream: Stream::Closed, seen: Seen::default(), reopen: None, refused_delay: FEED_REOPEN_MS, away: None, paused: false }
+        Self { held: VecDeque::new(), wanted: false, joined: false, stream: Stream::Closed, seen: Seen::default(), reopen: None, refused_delay: FEED_REOPEN_MS, away: None, paused: false }
     }
 }
 
@@ -881,6 +884,7 @@ impl ClientPort {
             self.feed_due(now_ms);
             self.keep();
             self.reenter_on_locale();
+            self.open_feed();
             self.name_next_wake(now_ms);
             self.draining.store(false, Ordering::Release);
             if !self.has_runnable_input() {
@@ -1592,9 +1596,7 @@ impl ClientPort {
                     self.kernel.embedded.frame_pause();
                 }
                 if feed {
-                    let mut state = self.state.lock();
-                    state.feed.wanted = true;
-                    Self::open_feed(&mut state);
+                    self.state.lock().feed.wanted = true;
                 } else {
                     self.feed_stop();
                 }
@@ -1874,10 +1876,7 @@ impl ClientPort {
             if let Some(id) = state.feed.away.take() {
                 state.due.cancel(id);
             }
-            if state.feed.paused {
-                state.feed.paused = false;
-                Self::open_feed(&mut state);
-            }
+            state.feed.paused = false;
         }
     }
 
@@ -1988,6 +1987,7 @@ impl ClientPort {
         };
         match parked {
             Parked::Job { input: owner, number, mut job } => {
+                self.joined_by(&answer);
                 let advance = job.answered(&self.kernel, answer);
                 self.stepped(owner, number, job, advance);
             }
@@ -2123,10 +2123,23 @@ impl ClientPort {
         }
     }
 
-    /// Ask for the stream when the host wants one and none is open, opening or waiting to reopen.
-    fn open_feed(state: &mut PortState) {
+    /// What a leg's answer says of the session: an accepted one means the host has it, `SESSION_ENDED` that it does not.
+    fn joined_by(&self, answer: &Result<EventResponse, BridgeError>) {
+        let mut state = self.state.lock();
+        match answer {
+            Ok(_) => state.feed.joined = true,
+            Err(BridgeError::SessionEnded(_)) => state.feed.joined = false,
+            Err(_) => {}
+        }
+    }
+
+    /// Ask for the stream when the page wants one, none is open, opening or waiting to reopen, and no first leg is on its way.
+    fn open_feed(&self) {
+        let mut state = self.state.lock();
+        let registering = state.asked && !state.registered;
+        let on_its_way = registering || state.kept_wait.is_some() || !state.parked.is_empty() || state.inputs.any(|_| true);
         let feed = &mut state.feed;
-        if !feed.wanted || feed.paused || feed.stream != Stream::Closed || feed.reopen.is_some() {
+        if !feed.wanted || feed.paused || (!feed.joined && on_its_way) || feed.stream != Stream::Closed || feed.reopen.is_some() {
             return;
         }
         feed.stream = Stream::Opening;
@@ -2148,8 +2161,6 @@ impl ClientPort {
     /// The stream's deadlines that came by `now_ms`: close it for a page away too long, ask for it again after a drop.
     fn feed_due(&self, now_ms: u64) {
         let mut state = self.state.lock();
-        // Opened after every due entry: an away close due in the same pass forbids the reopen.
-        let mut reopen = false;
         while let Some(due) = state.due.take_due(now_ms) {
             match due {
                 FeedDue::Away => {
@@ -2161,14 +2172,8 @@ impl ClientPort {
                         state.outbox.push_back(ClientOut::CloseFeed);
                     }
                 }
-                FeedDue::Reopen => {
-                    state.feed.reopen = None;
-                    reopen = true;
-                }
+                FeedDue::Reopen => state.feed.reopen = None,
             }
-        }
-        if reopen {
-            Self::open_feed(&mut state);
         }
     }
 
@@ -2260,6 +2265,7 @@ mod tests {
     #[test]
     fn feed_reopen_is_named_as_the_next_wake() {
         let port = port();
+        port.state.lock().registered = true;
         let outs = |port: &ClientPort| std::iter::from_fn(|| port.take()).collect::<Vec<_>>();
         port.post(ClientIn::Views { frames: true, feed: true });
         port.run(0);

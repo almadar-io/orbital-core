@@ -1566,6 +1566,26 @@ fn registered_port() -> ClientPort {
     port
 }
 
+/// A registered port whose first leg the host accepted, so the host has its session.
+fn joined_port() -> ClientPort {
+    let port = registered_port();
+    join(&port);
+    taken(&port);
+    port
+}
+
+fn post_leg(port: &ClientPort) -> u64 {
+    port.post(add_invoice());
+    port.run(0);
+    taken(port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap()
+}
+
+fn join(port: &ClientPort) {
+    let ask = post_leg(port);
+    port.post(ClientIn::Answer { ask, answer: ok_answer() });
+    port.run(0);
+}
+
 fn opens(outs: &[ClientOut]) -> Vec<Option<String>> {
     outs.iter().filter_map(|out| if let ClientOut::OpenFeed { since } = out { Some(since.clone()) } else { None }).collect()
 }
@@ -1737,6 +1757,70 @@ fn control_views_holding_a_stream_open_one() {
     let port = registered_port();
     port.post(ClientIn::Views { frames: true, feed: true });
     port.run(0);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+/// G-ORBITAL-CORE-624: a host refuses a stream for a session it never set up (EXEC-DIST-19), so while the first leg of a
+/// client is on its way the stream waits for it. A page that posts none opens its stream at once
+/// ([`control_views_holding_a_stream_open_one`]).
+#[test]
+fn a_stream_wanted_while_the_first_leg_is_on_its_way_opens_when_the_host_accepts_it() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Views { frames: true, feed: true });
+    port.post(add_invoice());
+    port.run(0);
+    assert!(opens(&taken(&port)).is_empty(), "the host has not registered the program yet");
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    let outs = taken(&port);
+    let ask = outs.iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).unwrap();
+    assert!(opens(&outs).is_empty(), "{outs:?}");
+    port.run(10);
+    assert!(opens(&taken(&port)).is_empty(), "the leg is not answered yet");
+    port.post(ClientIn::Answer { ask, answer: ok_answer() });
+    port.run(0);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+#[test]
+fn a_first_leg_the_network_lost_does_not_hold_the_stream_back() {
+    let port = registered_port();
+    let ask = post_leg(&port);
+    port.post(ClientIn::Views { frames: true, feed: true });
+    port.run(0);
+    assert!(opens(&taken(&port)).is_empty(), "the leg is not answered yet");
+    port.post(ClientIn::Answer { ask, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+/// A register the host refused is asked again on the next run, and the stream's reopen is what brings that run.
+#[test]
+fn a_refused_register_does_not_hold_the_stream_back() {
+    let port = ClientPort::new(books_schema(), "port-test").unwrap();
+    port.post(ClientIn::Views { frames: true, feed: true });
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::Registered { answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.run(0);
+    assert_eq!(opens(&taken(&port)), vec![None]);
+}
+
+#[test]
+fn a_stream_dropped_with_its_session_waits_for_the_page_to_join_again() {
+    let port = joined_port();
+    port.post(ClientIn::Views { frames: true, feed: true });
+    port.post(ClientIn::FeedOpened);
+    port.run(0);
+    let ask = post_leg(&port);
+    port.post(ClientIn::FeedClosed { refused: false });
+    port.post(ClientIn::Answer { ask, answer: as_http(Err(BridgeError::SessionEnded("freed".into()))) });
+    port.run(0);
+    let again = taken(&port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap();
+    port.run(1_000);
+    assert!(opens(&taken(&port)).is_empty(), "the host freed the session");
+    port.post(ClientIn::Answer { ask: again, answer: ok_answer() });
+    port.run(1_000);
     assert_eq!(opens(&taken(&port)), vec![None]);
 }
 

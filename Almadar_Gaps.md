@@ -996,7 +996,12 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-624`
+- **G-ORBITAL-CORE-624** [mechanical] — The client kernel asks for the live stream before its page has joined the server, so the stream's ticket can reach the host first and is refused. `client/client_kernel/port.rs` `open_feed` runs as soon as `ClientIn::Views { feed: true }` arrives, in the same turn as the first mount leg. The two requests race; when the ticket wins, EXEC-DIST-19 refuses it (`409 SESSION_ENDED`: a session the kernel never set up), the page logs `push:open-failed` as an error and has no live updates until the retry 1 s later. Seen 2026-12-23 on the local box in one of four signed-in page openings of the review e2e (`sign-in-and-open` step 15), and on 2026-12-22 in the `phone` scenario. Fix: the port keeps the wanted stream back until the host has accepted the client's first leg, and again after `SESSION_ENDED` until the page mounted anew; the stream tests in `client_kernel/tests.rs` and `port.rs` that open one with no page then need a mount first. Check before: a page with no server trait posts no leg, so it would open no stream (EXEC-DIST-19 refuses its ticket today as well). Prevention: none in types or `orb validate` (an order between two requests); a port test that no `OpenFeed` leaves before the first accepted leg.
+  Pillar: 2. Severity: low.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+Next code: `G-ORBITAL-CORE-625`
 
 - **G-ORBITAL-CORE-620** [mechanical] — No host test shows that a `program/dispatch { inbound }` delivery reaches viewers: the host's publish was replaced by the kernel's `publish_delivered`, and the new Node tests assert only the answer. Owner: orbital-core (`crates/runtime/src/kernel/inbound.rs`) with the Rust and Node hosts. Pillar: none. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
   Reproduction/prevention: on each host, subscribe a second client to live, run a hook through `program/dispatch` that persists and emits program-wide, and assert the items arrive (a host test).
