@@ -25,14 +25,20 @@ fn key_field() -> serde_json::Value {
 
 /// `answered` is the listener edge `Asker` hears ANSWERED on: from the keyed `Calls` (the fix) or straight from `Svc`.
 fn kernel_with(answered_from: &str) -> Arc<RuntimeKernel> {
+    let heard = serde_json::json!({ "from": "waiting", "to": "done", "event": "ANSWERED",
+        "effects": [["set", "@entity.got", "@payload.key"], ["emit", "ASK", { "key": "again" }]] });
+    kernel_hearing(answered_from, heard)
+}
+
+/// [`kernel_with`], `Asker` hearing its first ANSWERED by the transition `heard`.
+fn kernel_hearing(answered_from: &str, heard: serde_json::Value) -> Arc<RuntimeKernel> {
     let asker = trait_def(
         "Asker",
         "Question",
         &["idle", "waiting", "done", "twice"],
         serde_json::json!([
             { "from": "idle", "to": "waiting", "event": "GO", "effects": [["emit", "ASK", { "key": "@payload.key" }]] },
-            { "from": "waiting", "to": "done", "event": "ANSWERED",
-              "effects": [["set", "@entity.got", "@payload.key"], ["emit", "ASK", { "key": "again" }]] },
+            heard,
             { "from": "done", "to": "twice", "event": "ANSWERED", "effects": [["set", "@entity.got", "@payload.key"]] }
         ]),
         serde_json::json!([{ "event": "ASK", "scope": "external", "payloadSchema": key_field() }]),
@@ -247,4 +253,32 @@ fn control_a_reply_for_a_row_no_one_opened_answers_nothing() {
     }
     let emitted = frame_emits(&kernel, "k2");
     assert!(!emitted.iter().any(|e| e == "ANSWERED"), "{emitted:?}");
+}
+
+/// `Asker` hears ANSWERED only signed in, keeping who it read.
+fn kernel_guarded() -> Arc<RuntimeKernel> {
+    let heard = serde_json::json!({ "from": "waiting", "to": "done", "event": "ANSWERED",
+        "guard": ["!=", "@user.role", "anonymous"], "effects": [["set", "@entity.got", "@user.id"]] });
+    kernel_hearing("Calls", heard)
+}
+
+/// The frame's run is born in the program session, and its delivery into tab-1's Asker carries no asker (G-STD-828).
+#[test]
+fn a_session_traits_step_inside_a_program_born_run_reads_its_own_sessions_viewer() {
+    let kernel = kernel_guarded();
+    let user = from_json_value(&serde_json::json!({ "id": "u1", "role": "member" })).expect("a user");
+    kernel.host_turn(Some("tab-1")).bind_test_identity(user);
+    ask_as(&kernel, "tab-1", "k1");
+    frame(&kernel, "FRAME", "k1");
+    let (state, entity) = asker_in(&kernel, Some("tab-1"));
+    assert_eq!(state, "done", "tab-1 is signed in: {entity}");
+    assert_eq!(entity["got"], serde_json::json!("u1"));
+}
+
+#[test]
+fn control_the_same_delivery_into_a_signed_out_session_is_refused() {
+    let kernel = kernel_guarded();
+    ask_as(&kernel, "tab-1", "k1");
+    frame(&kernel, "FRAME", "k1");
+    assert_eq!(asker_in(&kernel, Some("tab-1")).0, "waiting");
 }

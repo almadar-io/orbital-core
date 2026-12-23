@@ -47,6 +47,17 @@ pub(super) fn table_key(session: Option<&str>) -> Option<SessionKey> {
     }
 }
 
+/// [`table_key`] of a viewer's id already held shared: no copy.
+pub(super) fn table_key_shared(viewer: Arc<str>) -> Option<SessionKey> {
+    match SessionKey::viewer_shared(viewer) {
+        Ok(key) => Some(key),
+        Err(reserved) => {
+            tracing::error!(session = %reserved.0, "kernel: a reserved session id reached a session table; no record is read or written for it");
+            None
+        }
+    }
+}
+
 impl crate::kernel::Turn<'_> {
     /// This thread's session as the tables key it.
     pub(super) fn session_key(&self) -> Option<SessionKey> {

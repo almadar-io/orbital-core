@@ -505,12 +505,16 @@ impl crate::kernel::Turn<'_> {
         self.kernel().effect_executor.environment().is_client() && self.session_key().is_none_or(|session| self.kernel().records.identity_with(&session, |_| ()).is_none())
     }
 
-    /// The session whose identity `@user` reads for a host that reads on this thread with no run entered: who it asks
-    /// for, else its own session. A run reads the viewer its identity was fixed for instead (EXEC-FIELD-3).
+    /// Whose step this thread runs: who it asks for, else its own session; `None` is a program step no viewer asked for.
+    fn step_viewer(&self) -> Option<Arc<str>> {
+        self.thread_asker().or_else(|| self.thread_session())
+    }
+
+    /// The session whose identity `@user` reads for a host that reads on this thread with no run entered.
     fn user_key(&self) -> Option<SessionKey> {
-        match self.thread_asker() {
-            Some(asker) => table_key(Some(&asker)),
-            None => self.session_key(),
+        match self.step_viewer() {
+            Some(viewer) => table_key_shared(viewer),
+            None => table_key(None),
         }
     }
 
@@ -576,7 +580,7 @@ impl crate::kernel::Turn<'_> {
     /// Who a hosted guest's run steps as when this turn dispatches into a guest `opener` opened: the identity this
     /// step's asker holds (the run's fixed binding, else the session's now), anonymous when it holds none.
     pub fn host_viewer(&self, opener: Option<&str>) -> HostViewer {
-        let who = self.thread_asker().or_else(|| self.thread_session());
+        let who = self.step_viewer();
         self.kernel().asking_viewer(who.as_deref(), self.run_identity().as_deref(), opener)
     }
 
@@ -646,7 +650,8 @@ impl crate::kernel::Turn<'_> {
 
     /// The identity `@user` is read from here, with the session key it is held under.
     fn session_binding(&self) -> (Option<SessionKey>, Option<IdentityBinding>) {
-        if self.thread_asker().is_none() && self.on_seam() {
+        // The seam is a step for no viewer (a store driver's own run, a program tick): a session's own step is not one.
+        if self.step_viewer().is_none() && self.on_seam() {
             return (None, None);
         }
         let Some(run) = self.run_identity() else {
@@ -654,8 +659,11 @@ impl crate::kernel::Turn<'_> {
             let binding = key.as_ref().and_then(|key| self.kernel().records.identity(key));
             return (key, binding);
         };
-        // A step working for a viewer (a keyed row that viewer opened, EXEC-DIST-9) reads that viewer, not the run's own.
-        let key = self.thread_asker().and_then(|asker| table_key(Some(&asker))).or_else(|| run.viewer.clone());
+        // The step's viewer (EXEC-DIST-9), whoever the run was born for; the run's own only for a step that has none.
+        let key = match self.step_viewer() {
+            Some(viewer) => table_key_shared(viewer),
+            None => run.viewer.clone(),
+        };
         // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
         let binding = key.as_ref().and_then(|key| run.fixed(key, || self.kernel().records.identity(key)));
         (key, binding)
@@ -706,12 +714,11 @@ impl crate::kernel::Turn<'_> {
     /// Whether the viewer this run's next step reads is bound to a subject whose row nothing holds (after a kernel
     /// write of the identity entity), so the run reads it before that step (EXEC-FIELD-3). The store seam has none.
     pub(super) fn viewer_row_due(&self) -> bool {
-        let asker = self.thread_asker();
-        if asker.is_none() && self.on_seam() {
+        if self.step_viewer().is_none() && self.on_seam() {
             return false;
         }
         let Some(run) = self.run_identity() else { return false };
-        run.row_missing(asker.as_deref())
+        run.row_missing(self.step_viewer().as_deref())
             .unwrap_or_else(|| matches!(self.session_binding().1, Some(IdentityBinding::Subject { user: None, .. })))
     }
 
