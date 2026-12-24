@@ -527,9 +527,7 @@ impl Policy {
     }
 }
 
-/// The key a judge's `@user` carries when the run could not read the viewer's row: the store's fault. No field name can
-/// spell it.
-pub(crate) const UNREAD_VIEWER: &str = "\u{1}unread";
+pub(crate) use orbital_core_eval::evaluator::context::UNREAD_VIEWER;
 
 impl PartialEq for Policy {
     fn eq(&self, other: &Self) -> bool {
@@ -551,7 +549,8 @@ fn row_check<'a>(
     role: crate::row_query::PredicateRole,
     ctx: &BindingContext,
 ) -> Result<RowCheck<'a>, String> {
-    if matches!(value, Value::Array(_) | Value::Bool(_)) {
+    // A compiled test reads an unread viewer as null; the walk refuses it.
+    if matches!(value, Value::Array(_) | Value::Bool(_)) && !ctx.viewer_unread() {
         use crate::row_query::NotExpressible;
         match crate::row_query::compile_predicate(value, ctx, role, &|field| field == "id") {
             Ok(predicate) => return Ok(RowCheck::Compiled(predicate)),

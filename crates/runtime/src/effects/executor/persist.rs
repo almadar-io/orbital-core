@@ -72,6 +72,9 @@ impl EffectExecutor {
         if let Some(fault) = crate::entity_access::unjudged_value(&body, ctx) {
             return Err(ArgError::Unevaluated(fault.to_string()));
         }
+        if ctx.viewer_unread() && crate::entity_access::Policy::new(body.clone()).needs_viewer_row() {
+            return Err(ArgError::Unevaluated("persist `where:` failed to evaluate: @user cannot be read: the row read failed".to_string()));
+        }
         compile_predicate(&body, ctx, PredicateRole::Filter, &|f| f == "id" || declared_required.iter().any(|r| r == f))
             .map(Some)
             .map_err(|why| match why {
@@ -379,6 +382,7 @@ impl EffectExecutor {
             None => Ok(None),
             // A carried membership fault is judged on the read path, never compiled over an unbound `@held`.
             Some(policy) if crate::entity_access::unjudged_policy(policy, ctx).is_some() => Err(()),
+            Some(policy) if ctx.viewer_unread() && policy.needs_viewer_row() => Err(()),
             Some(policy) => compile_predicate(policy.value(), ctx, PredicateRole::Filter, &|f| {
                 f == "id" || declared_required.iter().any(|r| r == f)
             })

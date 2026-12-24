@@ -2,6 +2,25 @@
 
 use super::*;
 
+/// What a mailed tick is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TickMail {
+    /// A session's interval beat: no rows, it steps every row in that session.
+    Beat,
+    /// A one-shot armed event already off the table, owed to the session that armed it.
+    Armed,
+    /// A tick on the rows named.
+    Rows,
+}
+
+type Closer = Box<dyn FnOnce() + Send>;
+
+/// What an asked pass's firing still waits for before its answer: its program-wide part and each session it mailed.
+struct Join {
+    left: usize,
+    closers: Vec<Closer>,
+}
+
 /// Who waits on a due tick a host's own pass sent: its program session's outcomes, and the route mount it holds open.
 pub(crate) struct DueWaiter {
     pub(crate) reply: super::viewer_dispatch::ViewerReplyTo,
@@ -44,11 +63,12 @@ pub(super) struct DueTicks {
 
 #[derive(Default)]
 pub(super) struct DueTickBook {
-    /// Each `(trait, tick)` queued or running, with how many of its firing's chains have not ended: the program's own and
-    /// one per process its firing sent rows to.
+    /// Each `(trait, tick)` queued or running, with how many of its firing's program-wide chains have not ended: the
+    /// program's own and one per row process it sent. A session's mail is never one (EXEC-TICK-10: per session).
     pub(super) open: std::collections::HashMap<(String, String), usize>,
-    /// The tick whose dispatch a yielded or parked rest goes on, by that dispatch's id, and whether it is a sent part.
-    rests: std::collections::HashMap<u64, ((String, String), bool)>,
+    /// The tick whose dispatch a yielded or parked rest goes on, by that dispatch's id, whether it is a sent part, and
+    /// the asked firing's join it belongs to.
+    rests: std::collections::HashMap<u64, ((String, String), bool, Option<u64>)>,
     /// The recent crashes of each tick, oldest first (Erlang's restart intensity, [`over_intensity`]).
     crashes: std::collections::HashMap<Restarted, VecDeque<orbital_core_base::time_util::Instant>>,
     /// What crashed past the limit: never sent again.
@@ -60,6 +80,13 @@ pub(super) struct DueTickBook {
     armed: std::collections::HashMap<(String, String), std::sync::Weak<super::mount_barrier::MountLineage>>,
     /// The asked passes' firings queued behind each open one, mailed one at a time as it ends.
     pub(super) next: std::collections::HashMap<(String, String), VecDeque<OwnerMessage>>,
+    /// The join of each open firing an asked pass sent.
+    current: std::collections::HashMap<(String, String), u64>,
+    /// The asked firings not yet ended, by join.
+    joins: std::collections::HashMap<u64, Join>,
+    last_join: u64,
+    /// The answers of ended firings, run off the book's lock.
+    ready: Vec<Closer>,
 }
 
 /// How a posted due tick is waited on.
@@ -87,13 +114,47 @@ impl DueTickBook {
         if *chains > 0 {
             return FiringStep::Open;
         }
+        if let Some(join) = self.current.remove(tick) {
+            self.join_ended(join);
+        }
         if let Some(next) = self.next.get_mut(tick).and_then(VecDeque::pop_front) {
-            *chains = 1;
+            self.open.insert(tick.clone(), 1);
+            if let OwnerMessage::DueTick { join: Some(join), .. } = &next {
+                self.opens(tick.clone(), *join);
+            }
             return FiringStep::Next(next);
         }
         self.next.remove(tick);
         self.open.remove(tick);
         FiringStep::Done
+    }
+
+    /// The asked firing of `tick` under `join` is now the open one.
+    fn opens(&mut self, tick: (String, String), join: u64) {
+        self.current.insert(tick, join);
+        self.joins.insert(join, Join { left: 1, closers: Vec::new() });
+    }
+
+    /// One part of the asked firing `join` ended; true with its last.
+    fn join_ended(&mut self, join: u64) -> bool {
+        let Some(waited) = self.joins.get_mut(&join) else { return false };
+        waited.left = waited.left.saturating_sub(1);
+        if waited.left > 0 {
+            return false;
+        }
+        if let Some(waited) = self.joins.remove(&join) {
+            self.ready.extend(waited.closers);
+        }
+        true
+    }
+
+    /// A part sent to another process ended: a session's counts on its firing's join, a row's on the open firing.
+    pub(super) fn part_ended(&mut self, tick: &(String, String), join: Option<u64>) -> FiringStep {
+        match join {
+            Some(join) if self.join_ended(join) => FiringStep::Done,
+            Some(_) => FiringStep::Open,
+            None => self.chain_ended(tick),
+        }
     }
 }
 
@@ -103,6 +164,8 @@ pub(super) struct Firing {
     /// The rest of the chain's dispatch this message resumes.
     pub(super) resumed: Option<u64>,
     pub(super) part: bool,
+    /// The asked firing a session's part belongs to.
+    pub(super) join: Option<u64>,
 }
 
 /// What a pool re-sends after a crash: a program's due tick.
@@ -130,6 +193,29 @@ fn over_intensity(_crashes: &mut VecDeque<orbital_core_base::time_util::Instant>
 }
 
 impl DueTicks {
+    fn new_join(&self) -> u64 {
+        let mut book = self.book.lock();
+        book.last_join += 1;
+        book.last_join
+    }
+
+    /// The join of the open firing of `tick`, when an asked pass sent it.
+    fn current_join(&self, tick: &(String, String)) -> Option<u64> {
+        self.book.lock().current.get(tick).copied()
+    }
+
+    /// An asked send's program run ended with `result`: everything its firing mails is mailed, so `reply` hears it once
+    /// the last part of that firing ends.
+    fn answer_when_closed(&self, join: u64, reply: super::viewer_dispatch::ViewerReplyTo, result: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>) {
+        let mut book = self.book.lock();
+        if let Some(waited) = book.joins.get_mut(&join) {
+            waited.closers.push(Box::new(move || reply.send(result)));
+            return;
+        }
+        drop(book);
+        reply.send(result);
+    }
+
     /// `what` crashed: `true` when that was once too often and it is given up on.
     pub(super) fn crashed(&self, what: &Restarted) -> bool {
         let mut book = self.book.lock();
@@ -150,19 +236,27 @@ impl DueTicks {
     /// The chain of a due tick's firing `message`, about to run, starts or goes on.
     pub(super) fn of(&self, message: &OwnerMessage) -> Option<Firing> {
         match message {
-            OwnerMessage::DueTick { trait_name, tick, .. } => Some(Firing { tick: (trait_name.clone(), tick.clone()), resumed: None, part: false }),
-            OwnerMessage::Tick { trait_name, tick, due: true, .. } => Some(Firing { tick: (trait_name.clone(), tick.clone()), resumed: None, part: true }),
+            OwnerMessage::DueTick { trait_name, tick, .. } => Some(Firing { tick: (trait_name.clone(), tick.clone()), resumed: None, part: false, join: None }),
+            OwnerMessage::Tick { trait_name, tick, due: true, join, .. } => Some(Firing { tick: (trait_name.clone(), tick.clone()), resumed: None, part: true, join: *join }),
             OwnerMessage::Continue(turn, _) => {
                 let id = turn.continuation.dispatch_id();
-                self.book.lock().rests.get(&id).map(|(tick, part)| Firing { tick: tick.clone(), resumed: Some(id), part: *part })
+                self.book.lock().rests.get(&id).map(|(tick, part, join)| Firing { tick: tick.clone(), resumed: Some(id), part: *part, join: *join })
             }
             _ => None,
         }
     }
 
     /// A chain of `firing` was sent to another process.
-    fn part_sent(&self, tick: &(String, String)) {
-        *self.book.lock().open.entry(tick.clone()).or_default() += 1;
+    fn part_sent(&self, tick: &(String, String), join: Option<u64>) {
+        let mut book = self.book.lock();
+        match join {
+            Some(join) => {
+                if let Some(waited) = book.joins.get_mut(&join) {
+                    waited.left += 1;
+                }
+            }
+            None => *book.open.entry(tick.clone()).or_default() += 1,
+        }
     }
 
     /// Book `tick` open for a host that hands it to another kernel to run: false while its last firing is still open.
@@ -187,17 +281,17 @@ impl DueTicks {
     /// A chain of `firing`'s message ended: it goes on as the rest `rest` names, or it ended, and with its last chain the
     /// tick may be sent again.
     pub(super) fn ended(&self, firing: Option<Firing>, rest: Option<u64>) -> FiringStep {
-        let Some(Firing { tick, resumed, part }) = firing else { return FiringStep::Open };
+        let Some(Firing { tick, resumed, part, join }) = firing else { return FiringStep::Open };
         let mut book = self.book.lock();
         if let Some(id) = resumed {
             book.rests.remove(&id);
         }
         match rest {
             Some(id) => {
-                book.rests.insert(id, (tick, part));
+                book.rests.insert(id, (tick, part, join));
                 FiringStep::Open
             }
-            None => book.chain_ended(&tick),
+            None => book.part_ended(&tick, join),
         }
     }
 
@@ -288,6 +382,12 @@ impl OwnerPool {
 
     /// Whether a firing ended with none queued behind it; a queued one goes to the program's mailbox.
     pub(super) fn firing_moved(self: &Arc<Self>, step: FiringStep) -> bool {
+        if !matches!(step, FiringStep::Open) {
+            let ready = std::mem::take(&mut self.due_ticks.book.lock().ready);
+            for answer in ready {
+                answer();
+            }
+        }
         match step {
             FiringStep::Open => false,
             FiringStep::Done => true,
@@ -303,16 +403,21 @@ impl OwnerPool {
     /// Mail a tick's firing on rows `id` owns; one a due tick's firing sends is a chain of that firing until it ends.
     fn mail_tick(self: &Arc<Self>, id: ProcessId, message: OwnerMessage) {
         let part = match &message {
-            OwnerMessage::Tick { trait_name, tick, due: true, .. } => Some((trait_name.clone(), tick.clone())),
+            OwnerMessage::Tick { trait_name, tick, due: true, join, .. } => Some(((trait_name.clone(), tick.clone()), *join)),
             _ => None,
         };
-        if let Some(tick) = &part {
-            self.due_ticks.part_sent(tick);
+        if let Some((tick, join)) = &part {
+            self.due_ticks.part_sent(tick, *join);
         }
+        // An armed event is off the table already, so its mail is kernel-owed: never refused by the bound.
+        let how = match &message {
+            OwnerMessage::Tick { mail: TickMail::Armed, .. } => Deposit::PastBound,
+            _ => Deposit::Bounded,
+        };
         // A part refused as a wait cycle has already had its chain ended ([`Self::refuse_all`]).
-        if let Err(Turned::Full) = self.mail_as(id, message, Deposit::Bounded) {
-            if let Some(tick) = part {
-                let step = self.due_ticks.book.lock().chain_ended(&tick);
+        if let Err(Turned::Full) = self.mail_as(id, message, how) {
+            if let Some((tick, join)) = part {
+                let step = self.due_ticks.book.lock().part_ended(&tick, join);
                 self.firing_moved(step);
             }
         }
@@ -358,9 +463,16 @@ impl RuntimeKernel {
     fn post_waited_tick(&self, trait_name: &str, tick: &str, waited: WaitedTick) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
         let WaitedTick { lineage, for_ask, asked_by_host, report, origin } = waited;
         let pool = self.owner_pool();
-        let (reply, waiting) = pool.viewer_dispatches_reply_to();
+        let (reply, run_ended) = pool.viewer_dispatches_reply_to();
+        let (answer, waiting) = pool.viewer_dispatches_reply_to();
+        let join = pool.due_ticks.new_join();
+        let held = Arc::downgrade(pool);
+        run_ended.when_ready(move |result| match held.upgrade() {
+            Some(pool) => pool.due_ticks.answer_when_closed(join, answer, result),
+            None => answer.send(result),
+        });
         let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()), for_ask, report, origin });
-        match self.send_due_tick_asked(trait_name, tick, Some(waiter), asked_by_host, Deposit::Bounded) {
+        match self.send_due_tick_asked(trait_name, tick, Some(waiter), asked_by_host, Deposit::Bounded, Some(join)) {
             DueTickSent::Sent => (DueTickSent::Sent, Some(waiting)),
             sent => (sent, None),
         }
@@ -373,17 +485,17 @@ impl RuntimeKernel {
         let (reply, waiting) = pool.viewer_dispatches_reply_to();
         let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin: from.map_or_else(Origin::root, |turn| turn.origin().for_unwaited_send()) });
         let how = from.map_or(Deposit::Bounded, |turn| turn.deposit_for(pool, &ProcessId::Program));
-        match self.send_due_tick_asked(trait_name, tick, Some(waiter), Some(token), how) {
+        match self.send_due_tick_asked(trait_name, tick, Some(waiter), Some(token), how, None) {
             DueTickSent::Sent => (DueTickSent::Sent, Some(waiting)),
             sent => (sent, None),
         }
     }
 
     fn send_due_tick_waited(&self, trait_name: &str, tick: &str, waiter: Option<Box<DueWaiter>>) -> DueTickSent {
-        self.send_due_tick_asked(trait_name, tick, waiter, None, Deposit::Bounded)
+        self.send_due_tick_asked(trait_name, tick, waiter, None, Deposit::Bounded, None)
     }
 
-    fn send_due_tick_asked(&self, trait_name: &str, tick: &str, waiter: Option<Box<DueWaiter>>, asked_by_host: Option<u64>, how: Deposit) -> DueTickSent {
+    fn send_due_tick_asked(&self, trait_name: &str, tick: &str, waiter: Option<Box<DueWaiter>>, asked_by_host: Option<u64>, how: Deposit, join: Option<u64>) -> DueTickSent {
         let pool = self.owner_pool();
         let key = (trait_name.to_string(), tick.to_string());
         if pool.due_ticks.is_given_up(&Restarted::Tick(key.0.clone(), key.1.clone())) {
@@ -394,7 +506,7 @@ impl RuntimeKernel {
         let context = Arc::new(super::viewer_dispatch::RunContext::default().in_lineage(armed));
         // Only an asked pass's waiter reports: its tick runs after an open firing instead of being coalesced into it.
         let follows = waiter.as_ref().is_some_and(|waiter| waiter.report);
-        let message = OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host, context };
+        let message = OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host, context, join };
         // An open firing keeps its chain count: only a tick with none open is booked.
         {
             let mut book = pool.due_ticks.book.lock();
@@ -408,6 +520,9 @@ impl RuntimeKernel {
                 return DueTickSent::Coalesced;
             }
             book.open.insert(key.clone(), 1);
+            if let Some(join) = join {
+                book.opens(key.clone(), join);
+            }
         }
         let sent = pool.mail_as(pool.process_of(None, &message), message, how);
         if let Err(Turned::Cycle) = sent {
@@ -417,15 +532,20 @@ impl RuntimeKernel {
             // A host holding a token serves through its own drive.
             if asked_by_host.is_none() {
                 // The tick was sent whether or not the drain ran it: `Sent` is all this answers.
-                super::scheduler::drain_if_outside_turn(pool, || !pool.due_ticks.book.lock().open.contains_key(&key));
+                super::scheduler::drain_if_outside_turn(pool, || {
+                    let book = pool.due_ticks.book.lock();
+                    !book.open.contains_key(&key) && !join.is_some_and(|join| book.joins.contains_key(&join))
+                });
             }
             return DueTickSent::Sent;
         }
-        let followers = {
+        let (followers, _unheard) = {
             let mut book = pool.due_ticks.book.lock();
             book.open.remove(&key);
+            book.current.remove(&key);
+            let unheard = join.and_then(|join| book.joins.remove(&join));
             book.held_back.insert(key.clone());
-            book.next.remove(&key).unwrap_or_default()
+            (book.next.remove(&key).unwrap_or_default(), unheard)
         };
         // Queued behind the refused firing meanwhile: they hear the refusal too.
         for message in followers {
@@ -444,7 +564,7 @@ impl RuntimeKernel {
         self.owners.runner().is_some_and(|runner| runner.hold_due_tick_for_driver(trait_name, tick))
     }
 
-    /// The sessions with a turn parked: their own work is in flight.
+    /// The sessions with a turn parked, on their own process or on another working for them: their work is in flight.
     pub(in crate::kernel) fn sessions_with_parked_turns(&self) -> std::collections::HashSet<String> {
         self.owners
             .parked
@@ -452,7 +572,7 @@ impl RuntimeKernel {
             .turns
             .iter()
             .filter(|parked| !parked.turn.abandoned)
-            .filter_map(|parked| parked.who.viewer_id().map(str::to_string))
+            .filter_map(|parked| parked.who.viewer_id().or_else(|| parked.turn.continuation.run.step_viewer().map(|viewer| &**viewer)).map(str::to_string))
             .collect()
     }
 
@@ -496,14 +616,29 @@ impl crate::kernel::Turn<'_> {
     /// Hand the rows of a tick this kernel does not own to their schedulers; answers the rows it keeps. A viewer's rows
     /// are always sent to that viewer's own process, which steps them in its session.
     pub(in crate::kernel) fn send_tick_rows(&self, trait_name: &str, tick: &str, session: Option<Arc<str>>, rows: Vec<(String, String)>, due: bool) -> Vec<(String, String)> {
+        let armed = self.kernel().is_armed_tick(tick);
         if let Some(session) = session {
             let pool = self.kernel().owner_pool();
-            // A session's beat whose last one is still queued or parked there is coalesced, for that session alone.
-            if rows.is_empty() && pool.session_tick_open(&session, &(trait_name.to_string(), tick.to_string())) {
+            let key = (trait_name.to_string(), tick.to_string());
+            let mail = if armed {
+                TickMail::Armed
+            } else if rows.is_empty() {
+                TickMail::Beat
+            } else {
+                TickMail::Rows
+            };
+            // A session's beat whose last one is still queued or parked there is coalesced, for that session alone; a
+            // dropped session is owed no new beat, only what it already holds (EXEC-DIST-9).
+            if mail == TickMail::Beat && (pool.session_tick_open(&session, &key) || self.kernel().session_lives.streams_dropped(&session)) {
                 pool.due_ticks.coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Vec::new();
             }
-            pool.mail_tick(ProcessId::viewer(&session), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due, context: self.envelope_in(Some(session)) });
+            // A session's mail is part of its firing only for the answer of the asked pass that sent it; it never holds
+            // the tick for another session or the program (EXEC-TICK-10).
+            let join = if due { pool.due_ticks.current_join(&key) } else { None };
+            // EXEC-DIST-9: a session's tick steps as that session's viewer, never with its sender's program authority.
+            let _viewer = self.enter_program_step(false);
+            pool.mail_tick(ProcessId::viewer(&session), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due: join.is_some(), mail, join, context: self.envelope_in(Some(session)) });
             return Vec::new();
         }
         if !self.kernel().scheduled_rows(trait_name) {
@@ -520,10 +655,11 @@ impl crate::kernel::Turn<'_> {
                 sent.entry(owner).or_default().push((state_entity, row));
             }
         }
+        let mail = if armed { TickMail::Armed } else { TickMail::Rows };
         for rows in sent.into_values() {
             for row in rows {
                 let process = pool.row_id(trait_name, &row.1);
-                pool.mail_tick(process, OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows: vec![row], due, context: self.envelope_in(None) });
+                pool.mail_tick(process, OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows: vec![row], due, mail, join: None, context: self.envelope_in(None) });
             }
         }
         kept

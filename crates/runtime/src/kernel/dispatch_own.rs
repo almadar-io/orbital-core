@@ -302,7 +302,7 @@ mod tests {
                 assert_eq!(target.process, resume.process, "the target runs beside its parked asker");
                 processes.push(target.process);
             }
-            assert_ne!(processes[0], processes[1], "a session's self dispatch runs on the session's process");
+            assert_eq!(processes, ["program", "program"], "a boot trait is stepped by its owner, the program, whoever asks");
         }
     }
 

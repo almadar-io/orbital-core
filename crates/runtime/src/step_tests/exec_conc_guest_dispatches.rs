@@ -1131,10 +1131,9 @@ fn a_guests_sched_queues_never_lists_its_openers_processes() {
     .expect("the queues were read");
     let entity = opener_entity(&opener);
     let (own, theirs) = (here_processes(&entity["own"]), here_processes(&entity["theirs"]));
-    assert!(theirs.iter().any(|p| p.contains("guest-viewer")), "the guest's waiting message is not listed: {entity}");
-    assert!(!theirs.iter().any(|p| p.contains("opener-viewer")), "the guest's queues list its opener's process: {theirs:?}");
-    assert!(own.iter().any(|p| p.contains("opener-viewer")), "control: the opener's waiting message is listed: {entity}");
-    assert!(!own.iter().any(|p| p.contains("guest-viewer")), "control: the opener's queues list its guest's process: {own:?}");
+    // `Walker` is a boot trait, so its owner, the guest's program, holds the viewer's message.
+    assert_eq!(theirs, ["program"], "the guest's queues list its own waiting message and nothing of its opener: {entity}");
+    assert_eq!(own, ["session:opener-viewer"], "control: the opener's queues list its own waiting message and nothing of its guest: {entity}");
 }
 
 #[test]

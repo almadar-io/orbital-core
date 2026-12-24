@@ -3,7 +3,8 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::{Carried, RunContext, SelfSteps};
+use super::{Carried, PostedTo, RunContext, SelfSteps};
+use orbital_core_base::schema::types::StepOwner;
 use crate::kernel::viewer_dispatch::ViewerThread;
 use crate::kernel::resumable::StepHandle;
 use crate::kernel::run_scratch::RunScratch;
@@ -166,6 +167,20 @@ impl RuntimeKernel {
     }
 }
 
+/// Whether the outside request `posted_to` records addressed `trait_name`.
+pub(crate) fn addresses(posted_to: Option<&Arc<[String]>>, trait_name: &str) -> bool {
+    posted_to.is_some_and(|traits| traits.iter().any(|named| named == trait_name))
+}
+
+/// Program authority of a step of `trait_name`, the one rule every reader calls: a trait an outside request addressed is
+/// judged as that caller; else its declared `stepOwner` decides; else what the turn recorded.
+pub(crate) fn step_authority_of(posted_to: Option<&Arc<[String]>>, trait_name: Option<&str>, declared: Option<StepOwner>, recorded: bool) -> bool {
+    if trait_name.is_some_and(|trait_name| addresses(posted_to, trait_name)) {
+        return false;
+    }
+    declared.map_or(recorded, |owner| owner == StepOwner::Program)
+}
+
 impl<'k> Turn<'k> {
     /// This turn with its work detached: nobody awaits its cascade, so its deliveries to other owners are sent (EXEC-CONC-11).
     pub fn detached(mut self) -> Self {
@@ -227,7 +242,7 @@ impl<'k> Turn<'k> {
     /// A turn of the same message and answer stepping in `context` when it carries one, else in the program session.
     pub(crate) fn message_context_sibling(&self, context: &Arc<RunContext>) -> Turn<'k> {
         *context.run_scratch().dispatch_now.write() = Some(context.now);
-        *context.run_scratch().dispatch_locale.write() = context.locale.clone();
+        *context.run_scratch().dispatch_locale.write() = context.locale().cloned();
         self.sibling(Arc::clone(context))
     }
 
@@ -368,7 +383,30 @@ impl<'k> Turn<'k> {
     /// The context of a unit this turn is about to enter ([`RunContext::unit`]), holding the scratch of the run it steps in.
     pub(crate) fn unit_context(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<RunIdentity>>, program_step: bool, seam: bool) -> RunContext {
         let (now, locale) = self.stamp();
-        RunContext { session, asker, identity, program_step, seam, now, locale, dispatch: self.thread_dispatch(), self_steps: self.thread_self_steps(), ..RunContext::with_scratch(self.scratch()) }
+        RunContext { session, asker, identity, program_step, seam, now, locale: locale.map(Arc::new), dispatch: self.thread_dispatch(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), ..RunContext::with_scratch(self.scratch()) }
+    }
+
+    /// The traits the outside request this work serves addressed.
+    pub(crate) fn thread_posted_to(&self) -> PostedTo {
+        self.innermost(|frame| frame.context.posted_to.clone())
+    }
+
+    /// This turn as the work of an outside caller's request addressed to `posted_to`; `None` leaves it as it is.
+    pub fn posted_to(mut self, posted_to: Option<Arc<[String]>>) -> Self {
+        if posted_to.is_some() {
+            self.first.context = Arc::new(RunContext { posted_to, ..self.first.context.copied() });
+        }
+        self
+    }
+
+    /// [`Self::posted_to`] until the guard drops.
+    pub(crate) fn enter_posted_to(&self, posted_to: Arc<[String]>) -> TurnFrame<'_> {
+        self.enter_changed(false, |context| context.posted_to = Some(posted_to))
+    }
+
+    /// Whether a step of `trait_name` holds program authority ([`step_authority_of`]).
+    pub(crate) fn step_authority(&self, trait_name: Option<&str>, declared: Option<StepOwner>, recorded: bool) -> bool {
+        step_authority_of(self.thread_posted_to().as_ref(), trait_name, declared, recorded)
     }
 
     /// The context this turn steps in now.

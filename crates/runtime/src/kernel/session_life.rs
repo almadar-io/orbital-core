@@ -429,6 +429,13 @@ impl SessionLives {
         self.lives.lock().get(session).is_some_and(|life| life.dropped)
     }
 
+    /// Work `session` was owed ended: a dropped session with nothing else owed ends now, with no timer.
+    pub(super) fn owed_work_ended(&self, session: &str) {
+        if self.streams_dropped(session) {
+            self.free_quiet();
+        }
+    }
+
     /// Whether a session is quiet now: its streams have all dropped, or it never opened one and has been quiet past the
     /// host's expiry, and nothing of its own runs or is pending. `None` while no lifetime is over, so a pass with nothing
     /// to free collects nothing.
@@ -1797,6 +1804,86 @@ mod tests {
         let (kernel, _host, id) = dropped_scratch(false);
         assert!(kernel.session_ended(&id));
         assert_eq!(kernel.session_lives.life_count(), 0);
+    }
+
+    fn sends_refused(kernel: &RuntimeKernel) -> Option<usize> {
+        kernel.due_tick_tables().into_iter().find(|(name, _)| *name == "sendsRefused").map(|(_, count)| count)
+    }
+
+    /// EXEC-TICK-9: an armed event is off the table when it is mailed, so a full mailbox never drops it.
+    #[test]
+    fn an_armed_event_is_mailed_past_a_full_mailbox_while_a_row_tick_is_refused() {
+        let (kernel, _store) = beat_program();
+        let row = crate::process_result::RUNTIME_SINGLETON.to_string();
+        let send = |tick: &str, rows: Vec<(String, String)>| {
+            kernel.program_turn().send_tick_rows("Beat", tick, Some(Arc::from("ana")), rows, false);
+        };
+        for _ in 0..crate::kernel::owners::MAILBOX_BOUND {
+            send("pulse", vec![(row.clone(), row.clone())]);
+        }
+        assert_eq!(sends_refused(&kernel), Some(0));
+        let armed = crate::kernel::deadlines::DeadlineKey::Armed("WORK".into()).spelled();
+        send(armed.as_str(), vec![("WORK".to_string(), String::new())]);
+        assert_eq!(sends_refused(&kernel), Some(0), "the armed event was refused and lost");
+        send("pulse", vec![(row.clone(), row.clone())]);
+        assert_eq!(sends_refused(&kernel), Some(1), "control: ordinary mail is still bounded");
+    }
+
+    /// What a monitor of `Line#r9` holds after `tick` runs on that row.
+    fn heard_after_row_tick(tick: &str) -> serde_json::Value {
+        let sm = |transitions: serde_json::Value| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions });
+        let schema = from_json_value(&json!({ "name": "row-tick-monitor", "typeContractVersion": 1,
+            "osGrants": { "proc": [
+                { "target": "lifecycle", "kinds": ["create", "drop"] },
+                { "target": "mailbox", "kinds": ["post", "take", "hold", "release", "monitor"] }] },
+            "orbitals": [{
+                "name": "Shop",
+                "entity": { "name": "Cart", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [
+                    { "name": "Desk", "linkedEntity": "Cart", "stateMachine": sm(json!([
+                        { "from": "idle", "to": "idle", "event": "SUBMIT", "effects": [["proc/submit", "@payload.cmds", { "emit": { "success": "DONE", "failure": "FAILED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "DONE", "effects": [["set", "@entity.got", "@payload"]] },
+                        { "from": "idle", "to": "idle", "event": "FAILED", "effects": [["set", "@entity.got", "@payload"]] }])) },
+                    { "name": "Watch", "linkedEntity": "Cart",
+                      "listens": [{ "event": "$PROC_DOWN", "triggers": "DOWN", "key": "@payload.id" }],
+                      "stateMachine": sm(json!([
+                        { "from": "idle", "to": "idle", "event": "MON", "effects": [["proc/submit", [{ "monitor": { "id": "Line#r9" } }], { "emit": { "success": "MONITORED", "failure": "MONITORED" } }]] },
+                        { "from": "idle", "to": "idle", "event": "MONITORED" },
+                        { "from": "idle", "to": "idle", "event": "DOWN" }])) },
+                    { "name": "Line", "linkedEntity": "Cart",
+                      "emits": [{ "event": "TALLY", "scope": "external", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+                      "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+                      "stateMachine": sm(json!([{ "from": "idle", "to": "idle", "event": "WORK" }])),
+                      "ticks": [
+                        { "name": "boom", "interval": 100, "effects": [["emit", "TALLY", { "n": "not a number" }]] },
+                        { "name": "calm", "interval": 100, "effects": [["log", "tick"]] }] }
+                ],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Watch" }, { "ref": "Line" }] }] }] }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.register_schema(schema).unwrap();
+        kernel.serve_here();
+        let submit = |cmds: serde_json::Value| {
+            kernel.program_turn().dispatch("Desk", None, "SUBMIT", from_json_value::<Value>(&json!({ "cmds": cmds })).unwrap()).unwrap();
+            serde_json::to_value(&kernel.program_turn().snapshot_trait("Desk", None).entity).unwrap()["got"].clone()
+        };
+        submit(json!([{ "create": { "kind": "row", "key": "Line#r9" } }, { "create": { "kind": "row", "key": "Watch#w1" } }]));
+        kernel.program_turn().dispatch("Watch", Some("w1"), "MON", Value::Null).unwrap();
+        submit(json!([{ "hold": { "id": "Watch#w1" } }]));
+        kernel.program_turn().send_tick_rows("Line", tick, None, vec![("r9".to_string(), "r9".to_string())], false);
+        kernel.settle_host_work();
+        submit(json!([{ "take": { "id": "Watch#w1" } }]))["value"]["answers"][0].clone()
+    }
+
+    #[test]
+    fn a_failed_row_tick_tells_its_monitors() {
+        let heard = heard_after_row_tick("boom");
+        assert_eq!(heard["payload"]["reason"], json!("crashed"), "{heard}");
+    }
+
+    #[test]
+    fn control_a_row_tick_that_ran_tells_no_monitor() {
+        assert_eq!(heard_after_row_tick("calm"), serde_json::Value::Null);
     }
 
     /// Control: one free on the routine path marks the session ended with the traits it held, as the host's free does.

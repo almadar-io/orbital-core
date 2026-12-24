@@ -402,7 +402,8 @@ pub(crate) fn answer(
     ctx: &BindingContext,
 ) -> Option<Value> {
     let islands = ctx.islands()?;
-    if ctx.walk_only() {
+    // Compiled code cannot refuse a read, so an unread viewer is walked (EXEC-EVAL-14).
+    if ctx.walk_only() || ctx.viewer_unread() {
         return None;
     }
     let installed = &*islands.table;

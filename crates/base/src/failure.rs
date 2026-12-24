@@ -82,6 +82,8 @@ impl Refusal {
     /// A request malformed at its own protocol: the caller's fault.
     pub const INVALID_REQUEST: Refusal = Refusal::new("INVALID_REQUEST", 400);
     pub const SESSION_ENDED: Refusal = Refusal::new("SESSION_ENDED", 409);
+    /// An access policy refused the request's own write.
+    pub const DENIED: Refusal = Refusal::new("DENIED", 403);
     pub const PROGRAM_UNRESOLVED: Refusal = Refusal::new("PROGRAM_UNRESOLVED", 500);
     pub const LAZY_LOAD_FAILED: Refusal = Refusal::new("LAZY_LOAD_FAILED", 500);
     pub const LANGUAGE_DATA_UNAVAILABLE: Refusal = Refusal::new("LANGUAGE_DATA_UNAVAILABLE", 500);

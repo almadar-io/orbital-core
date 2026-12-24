@@ -31,6 +31,8 @@ pub(super) struct DeferredAsk {
     pub(super) call: DeferredCall,
     pub(super) seq: u64,
     pub(super) program: bool,
+    /// The outside request the asking step served addressed these traits; its completion is judged the same.
+    pub(super) posted_to: Option<std::sync::Arc<[String]>>,
 }
 
 /// A drop a delivery owes after its step: `row` of `trait_name`, checked for quiet when it runs. `settled` marks a row
@@ -143,6 +145,16 @@ impl RuntimeKernel {
         let key = super::resumable::program_call_key(host_key);
         let mut asks = self.records.all_deferred().into_iter().filter(|(owner, ask)| owner == trait_name && ask.key == key).peekable();
         asks.peek().is_some() && asks.all(|(_, ask)| ask.program)
+    }
+
+    /// Whether the keyed ask `host_key` of `trait_name` was made by a step of a trait an outside request addressed: the
+    /// deferred record, else the parked context of an ask whose completion came before its flight resumed.
+    pub(crate) fn completion_is_outside(&self, trait_name: &str, host_key: &str) -> bool {
+        use super::viewer_scope::addresses;
+        let key = super::resumable::program_call_key(host_key);
+        self.records.all_deferred().iter().any(|(owner, ask)| owner == trait_name && ask.key == key && addresses(ask.posted_to.as_ref(), trait_name))
+            || (crate::resumable::host_call_parts(host_key).is_some_and(|([_, asker, _], _)| asker == trait_name)
+                && self.session_lives.ask_identities.read().get(host_key).is_some_and(|asked| addresses(asked.posted_to(), trait_name)))
     }
 
     /// The position the next deferred ask will take; asks recorded from here on are [`Self::pending_asks_since`] it.
@@ -279,7 +291,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn create_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
         match self.made_keyed_row(trait_name, row)? {
             None => Ok(()),
-            Some(refusal) => Err(KernelError::Internal(refusal).into()),
+            Some(refusal) => Err(KernelError::Denied(refusal).into()),
         }
     }
 
@@ -331,7 +343,6 @@ impl crate::kernel::Turn<'_> {
     fn admitted_keyed_row(&self, trait_name: &str, entity_type: &str, made: Value) -> Result<Result<Value, String>, Fault> {
         use crate::entity_access::{directives_of, held_rules_of, plan_write, Existing, WriteActor, WriteMode, WritePlan};
         use orbital_core_base::effect_types::PersistOperation;
-        use orbital_core_base::schema::types::StepOwner;
         use orbital_core_eval::evaluator::context::{BindingContextBuilder, StepRole};
 
         let table = self.kernel().program().entity_policies.clone();
@@ -339,11 +350,8 @@ impl crate::kernel::Turn<'_> {
             return Ok(Ok(made));
         };
         let declared = self.kernel().program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
-        let program_step = match &declared {
-            Some(owner) => *owner == StepOwner::Program,
-            None => self.program_step(),
-        };
-        let user = self.step_user_value(declared)?;
+        let program_step = self.step_authority(Some(trait_name), declared, self.program_step());
+        let user = self.step_user_value(Some(trait_name), declared)?;
         let mut ctx = self.with_viewer_i18n(BindingContextBuilder::new()).build();
         ctx.set_user(user);
         ctx.now = Some(self.stamp_now());
@@ -634,6 +642,7 @@ impl crate::kernel::Turn<'_> {
         let Some(process) = self.row_process(&trait_name, &row) else { return };
         let held = routes.clone();
         let program = self.step_holds_authority();
+        let posted_to = self.thread_posted_to();
         self.kernel().records.note_deferred(
             &process,
             trait_name,
@@ -644,6 +653,7 @@ impl crate::kernel::Turn<'_> {
                 call,
                 seq: self.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 program,
+                posted_to,
             },
             key,
             &held,
@@ -776,6 +786,7 @@ mod session_end_tests {
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             program: false,
+            posted_to: None,
         };
         let session = kernel.session_key().expect("a session is entered");
         kernel.kernel().records.push_deferred_ask(&session, ("Fetch".to_string(), "row-1".to_string()), ask);
@@ -1097,6 +1108,7 @@ mod session_end_tests {
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             program: false,
+            posted_to: None,
         };
         let routes = ask.routes.clone();
         kernel.records.note_deferred(&kernel.program_turn().row_process("Driver", "store-1").expect("the frame"), "Driver".to_string(), "store-1".to_string(), || ask, "k1", &routes);

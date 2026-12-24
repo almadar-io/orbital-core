@@ -186,6 +186,7 @@ impl BindingContext {
             Root::Payload => &self.payload,
             Root::State => &self.state,
             Root::Config => &self.config,
+            Root::User if rest.map(Rest::text) != Some("id") && self.viewer_unread() => return None,
             Root::User => &self.user,
             Root::CurrentTheme => &self.current_theme,
             Root::Pages if self.pages.is_null() => return None,
@@ -229,6 +230,7 @@ impl BindingContext {
             Root::Payload => &self.payload,
             Root::State => &self.state,
             Root::Config => &self.config,
+            Root::User if rest.map(Rest::text) != Some("id") && self.viewer_unread() => return None,
             Root::User => &self.user,
             Root::CurrentTheme => &self.current_theme,
             Root::Pages if self.pages.is_null() => return None,
@@ -472,6 +474,16 @@ impl BindingContext {
         use std::borrow::Cow;
         match value {
             Value::String(s) => {
+                if self.viewer_unread() {
+                    let refused = s.match_indices('@').find_map(|(at, _)| {
+                        let end = Self::binding_token_end(s, at)?;
+                        self.refuse_unread(&s[at..end]).err()
+                    });
+                    if let Some(refused) = refused {
+                        walk.fault.get_or_insert(refused);
+                        return Cow::Owned(Value::Null);
+                    }
+                }
                 // Pure binding (the WHOLE string is one `@`-token, matching the JS
                 // `isPureBinding`) → typed value (a number stays a number). A string
                 // that merely starts with `@` but carries trailing text (e.g.

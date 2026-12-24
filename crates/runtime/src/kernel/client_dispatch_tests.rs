@@ -2565,6 +2565,37 @@ fn a_trait_that_states_the_row_as_its_step_owner_is_a_row_owner() {
     assert!(!kernel.program_wide("Claimer"));
 }
 
+// EXEC-BOUND-9
+#[test]
+fn the_stored_owner_class_is_the_declared_placement() {
+    use crate::kernel::owners::OwnerClass;
+    let stored = |schema: OrbitalSchema| {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        kernel.program().owner_classes.get("Claimer").copied()
+    };
+    let mut keyed = serde_json::to_value(server_create_schema()).unwrap();
+    keyed["orbitals"][1]["traits"][0]["listens"][0]["key"] = serde_json::json!("@payload.id");
+    let mut endpoint = serde_json::to_value(server_create_schema()).unwrap();
+    endpoint["orbitals"][1]["pages"][0]["protocol"] = serde_json::json!("http");
+
+    assert_eq!(stored(server_create_schema()), Some(OwnerClass::Shared), "boot page");
+    assert_eq!(stored(from_json_value(&keyed).unwrap()), Some(OwnerClass::Row), "keyed");
+    assert_eq!(stored(from_json_value(&endpoint).unwrap()), Some(OwnerClass::Session), "http endpoint page");
+    let route = server_create_schema_owned("viewer", None);
+    assert_eq!(stored(route), Some(OwnerClass::Session), "route page");
+}
+
+#[test]
+fn registering_a_program_again_replaces_the_stored_owner_class() {
+    use crate::kernel::owners::OwnerClass;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(server_create_schema_owned("program", None)).unwrap();
+    assert_eq!(kernel.owner_class("Claimer"), OwnerClass::Shared);
+    kernel.reregister_schema(server_create_schema_owned("row", None)).unwrap();
+    assert_eq!(kernel.owner_class("Claimer"), OwnerClass::Row);
+}
+
 /// `Viewer` (a server-run route trait) hands `MADE`'s payload to `Claimer` (mounted only on `boot`), which creates the
 /// `Invite` it names. `MADE` is meant to arrive only as the success route of `Viewer`'s own persist.
 fn handover_schema() -> OrbitalSchema {
@@ -2620,6 +2651,45 @@ fn control_a_session_dispatching_a_boot_only_trait_itself_is_not_a_program_sessi
     let direct: Value = from_json_value(&(serde_json::json!({ "teamId": "direct" }))).unwrap();
     let outcomes = turn.dispatch("Claimer", None, "CLAIMED", direct).unwrap();
     assert!(cache.find("Invite", "direct").unwrap().is_none(), "a session's own dispatch of the boot trait created a server-created row: {outcomes:?}");
+}
+
+/// Whether `trait_name`'s `event` from a session creates the `Invite` `id`, posted by an outside caller to `posted_to`.
+fn created_when_posted(schema: OrbitalSchema, posted_to: Option<&str>, (trait_name, event): (&str, &str), payload: serde_json::Value, id: &str) -> bool {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    let turn = kernel.host_turn(Some("s1")).posted_to(posted_to.map(|name| [name.to_string()].into()));
+    let _ = turn.dispatch(trait_name, None, event, from_json_value(&payload).unwrap()).unwrap();
+    cache.find("Invite", id).unwrap().is_some()
+}
+
+#[test]
+fn an_outside_request_addressed_to_a_program_owned_trait_runs_it_as_the_caller() {
+    let posted = |to| created_when_posted(program_claimer(handover_schema()), to, ("Claimer", "CLAIMED"), serde_json::json!({ "teamId": "direct" }), "direct");
+    assert!(!posted(Some("Claimer")), "a client's event on a `stepOwner: program` trait created a server-created row");
+    assert!(posted(None), "control: the program's own dispatch of it does");
+}
+
+#[test]
+fn a_trait_an_outside_request_addressed_gains_no_authority_through_its_own_emit() {
+    let bouncing = || {
+        let mut schema = serde_json::to_value(program_claimer(handover_schema())).unwrap();
+        let claimer = &mut schema["orbitals"][1]["traits"][0];
+        claimer["emits"] = serde_json::json!([{ "event": "AGAIN", "scope": "external" }]);
+        claimer["listens"].as_array_mut().unwrap().push(serde_json::json!({ "event": "AGAIN", "triggers": "AGAINED", "source": { "kind": "orbital", "orbital": "Jobs", "trait": "Claimer" } }));
+        claimer["stateMachine"]["transitions"] = serde_json::json!([
+            { "from": "idle", "to": "idle", "event": "CLAIMED", "effects": [["emit", "AGAIN", {}]] },
+            { "from": "idle", "to": "idle", "event": "AGAINED", "effects": [["persist", "create", "Invite", { "id": "bounced", "name": "x" }]] }]);
+        from_json_value::<OrbitalSchema>(&schema).unwrap()
+    };
+    let posted = |to| created_when_posted(bouncing(), to, ("Claimer", "CLAIMED"), serde_json::json!({ "teamId": "t" }), "bounced");
+    assert!(!posted(Some("Claimer")));
+    assert!(posted(None), "control: the program's own dispatch reaches the create");
+}
+
+#[test]
+fn control_an_entry_trait_an_outside_request_addressed_still_sends_to_the_program_owned_writer() {
+    assert!(created_when_posted(program_claimer(handover_schema()), Some("Viewer"), ("Viewer", "MADE"), serde_json::json!({ "id": "sent" }), "sent"));
 }
 
 /// `Viewer` (server-run) hands `MADE`'s team id to `Claimer` (boot only), whose step fetches the `Team` and creates an

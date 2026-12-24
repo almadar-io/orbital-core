@@ -209,7 +209,7 @@ impl RuntimeKernel {
 
     /// The instance ended: its postponed deliveries go with it.
     pub(crate) fn forget_postponed(&self, session: Option<&str>, trait_name: &str, row: &str) {
-        if let Some(session) = table_key(session) {
+        if let Some(session) = table_key(self.record_session(trait_name, row, session)) {
             self.records.forget_postponed(&session, &(trait_name.to_string(), row.to_string()));
         }
     }
@@ -1394,8 +1394,8 @@ impl crate::kernel::Turn<'_> {
     /// Keep `item` for its instance until its next state change, as a message of who sent it: its chain stays open while it
     /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted. Only the owner's turn that judged it calls this.
     fn postpone_message(&self, item: CascadeItem, steps: usize, memory: DispatchMemory) {
-        let Some(session) = self.session_key() else { return };
         let instance = (item.trait_name.clone(), item.row.clone().unwrap_or_default());
+        let Some(session) = self.postponed_key(&instance.0, &instance.1) else { return };
         let context = self.carrier_for_item(&self.envelope(), item.asker.as_ref(), item.asker_row.as_ref());
         let ticket = context.lineage().and_then(|lineage| lineage.postponed_ticket());
         let sent = super::owners::SentUnit {
@@ -1415,21 +1415,30 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// The deliveries postponed for `trait_name`'s instance `row` in this thread's session, in arrival order, now that it
-    /// changed state. One of another delivery chain is mailed to its process as its sender's own run, so what it answers
-    /// reaches the request that sent it and not the one whose step released it (EXEC-QUEUE-14, EXEC-INBOUND-1).
+    /// Where `trait_name`'s instance `row`, as this turn steps it, keeps its postponed deliveries: with its record.
+    fn postponed_key(&self, trait_name: &str, row: &str) -> Option<SessionKey> {
+        table_key(self.kernel().record_session(trait_name, row, self.thread_session().as_deref()))
+    }
+
+    /// The deliveries postponed for `trait_name`'s instance `row`, in arrival order, now that it changed state. One of
+    /// another session or delivery chain is mailed to its process as its sender's own run, so it steps as its sender and
+    /// what it answers reaches the request that sent it (EXEC-QUEUE-14, EXEC-INBOUND-1).
     fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
-        let Some(session) = self.session_key() else { return Vec::new() };
+        let Some(session) = self.postponed_key(trait_name, row) else { return Vec::new() };
         let released = self.kernel().records.take_postponed(&session, &(trait_name.to_string(), row.to_string()));
         if released.is_empty() {
             return Vec::new();
         }
         let chain = self.thread_lineage();
+        let stepping = self.thread_session();
         // A delivery a mount's announce postponed belongs to the mount that sent it (EXEC-INBOUND-1), so it replays inline there.
-        let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| match (sent.context.lineage().and_then(|lineage| lineage.request_lineage()), &chain) {
-            (None, None) => true,
-            (Some(of_sender), Some(of_run)) => Arc::ptr_eq(&of_sender, of_run),
-            _ => false,
+        let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| {
+            sent.context.session() == stepping.as_deref()
+                && match (sent.context.lineage().and_then(|lineage| lineage.request_lineage()), &chain) {
+                    (None, None) => true,
+                    (Some(of_sender), Some(of_run)) => Arc::ptr_eq(&of_sender, of_run),
+                    _ => false,
+                }
         });
         if !apart.is_empty() {
             let (pool, to, (now, _)) = (self.kernel().owner_pool(), self.owner_index(), self.stamp());
@@ -1441,9 +1450,9 @@ impl crate::kernel::Turn<'_> {
         here.into_iter().map(|sent| sent.item).collect()
     }
 
-    /// Whether `trait_name`'s instance `row` in this thread's session holds postponed deliveries: it is no quiet row.
+    /// Whether `trait_name`'s instance `row`, as this turn steps it, holds postponed deliveries: it is no quiet row.
     pub(in crate::kernel) fn postponed_holds(&self, trait_name: &str, row: &str) -> bool {
-        self.session_key().is_some_and(|session| self.kernel().records.postponed_holds(&session, &(trait_name.to_string(), row.to_string())))
+        self.postponed_key(trait_name, row).is_some_and(|session| self.kernel().records.postponed_holds(&session, &(trait_name.to_string(), row.to_string())))
     }
 
     /// Apply what stepping one delivery produced to the dispatch that popped it, in the order the step's effects on

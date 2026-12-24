@@ -587,8 +587,58 @@ impl RuntimeKernel {
         }
     }
 
-    pub(super) fn bind_program_rows(&self, schema: &OrbitalSchema) {
+    /// The driver `schema` declares for `def`'s rows. A client kernel never runs one: its rows are the copy the server
+    /// sent (EXEC-STORE-4).
+    fn declared_store_driver<'a>(&self, schema: &'a OrbitalSchema, def: &'a EntityDefinition) -> Option<&'a str> {
         let client = self.effect_executor.environment() == RuntimeEnvironment::Client;
+        if def.persistence == Some(Persistence::Runtime) || def.browser || client {
+            return None;
+        }
+        def.store.as_deref().or(schema.store.as_deref())
+    }
+
+    /// Each trait's owner class as `next` declares it (EXEC-BOUND-9): a declared or keyed row, else one shared
+    /// instance for a program-owned trait or a store driver's, else a session's. Read once, when `next` is published.
+    pub(super) fn owner_classes_of(&self, next: &ProgramSnapshot) -> HashMap<String, super::owners::OwnerClass> {
+        use super::owners::OwnerClass;
+        use orbital_core_base::schema::types::StepOwner;
+        let mut drivers: HashSet<&str> = HashSet::new();
+        for schema in next.schemas.values() {
+            for orbital in &schema.orbitals {
+                for entity_ref in orbital.entity_refs() {
+                    if let EntityRef::Inline(def) = entity_ref {
+                        drivers.extend(self.declared_store_driver(schema, def));
+                    }
+                }
+            }
+        }
+        // A binding outlives the registration that declared it.
+        let driven = |name: &str| {
+            next.trait_homes
+                .get(name)
+                .and_then(|(schema, index)| next.schemas.get(schema)?.orbitals.get(*index))
+                .is_some_and(|orbital| drivers.contains(orbital.name.as_str()) || self.io.is_store_driver(&orbital.name))
+        };
+        next.trait_definitions
+            .keys()
+            .chain(next.trait_homes.keys())
+            .chain(next.listeners.all().keys())
+            .chain(next.boot_traits.iter())
+            .map(|name| {
+                let declared = next.trait_definitions.get(name).and_then(|def| def.declared_step_owner());
+                let class = if declared == Some(StepOwner::Row) || (declared.is_none() && next.listeners.is_keyed(name)) {
+                    OwnerClass::Row
+                } else if next.boot_traits.contains(name) || driven(name) {
+                    OwnerClass::Shared
+                } else {
+                    OwnerClass::Session
+                };
+                (name.clone(), class)
+            })
+            .collect()
+    }
+
+    pub(super) fn bind_program_rows(&self, schema: &OrbitalSchema) {
         for orbital in &schema.orbitals {
             for entity_ref in orbital.entity_refs() {
                 if let EntityRef::Inline(def) = entity_ref {
@@ -601,28 +651,25 @@ impl RuntimeKernel {
                     if def.persistence == Some(Persistence::Runtime) {
                         self.io.claim_runtime(&def.name);
                     }
-                    // A client kernel never runs a store driver: its rows are the copy the server sent (EXEC-STORE-4).
-                    if def.persistence != Some(Persistence::Runtime) && !def.browser && !client {
-                        if let Some(driver) = def.store.as_deref().or(schema.store.as_deref()) {
-                            self.io.bind_store(&def.name, driver);
-                            self.declare_store_capabilities(schema, &def.name, driver);
-                            let capabilities = self.io.query_capabilities_of(&def.name);
-                            let wants = capabilities
-                                .as_ref()
-                                .and_then(|c| c.indexes)
-                                .is_some_and(|realization| realization.wants_paths());
-                            let indexes = def.indexes.as_deref().filter(|_| wants).unwrap_or_default();
-                            let schema_flag = capabilities.as_ref().and_then(|c| c.schema);
-                            let fields = if capabilities.is_some_and(|c| c.schema == Some(true)) {
-                                crate::store_driver::stored_columns(def)
-                            } else {
-                                Vec::new()
-                            };
-                            tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %def.name, driver, schema = ?schema_flag, indexes = indexes.len(), fields = fields.len(), "kernel: store ensure");
-                            if !indexes.is_empty() || !fields.is_empty() {
-                                if let Some(ensure) = self.io.store_ensure(&def.name, indexes.to_vec(), fields) {
-                                    self.store_seeds.lock().push_back(ensure);
-                                }
+                    if let Some(driver) = self.declared_store_driver(schema, def) {
+                        self.io.bind_store(&def.name, driver);
+                        self.declare_store_capabilities(schema, &def.name, driver);
+                        let capabilities = self.io.query_capabilities_of(&def.name);
+                        let wants = capabilities
+                            .as_ref()
+                            .and_then(|c| c.indexes)
+                            .is_some_and(|realization| realization.wants_paths());
+                        let indexes = def.indexes.as_deref().filter(|_| wants).unwrap_or_default();
+                        let schema_flag = capabilities.as_ref().and_then(|c| c.schema);
+                        let fields = if capabilities.is_some_and(|c| c.schema == Some(true)) {
+                            crate::store_driver::stored_columns(def)
+                        } else {
+                            Vec::new()
+                        };
+                        tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_FETCH, entity = %def.name, driver, schema = ?schema_flag, indexes = indexes.len(), fields = fields.len(), "kernel: store ensure");
+                        if !indexes.is_empty() || !fields.is_empty() {
+                            if let Some(ensure) = self.io.store_ensure(&def.name, indexes.to_vec(), fields) {
+                                self.store_seeds.lock().push_back(ensure);
                             }
                         }
                     }

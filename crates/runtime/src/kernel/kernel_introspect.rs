@@ -835,43 +835,84 @@ impl StepKernel {
         let payload = request.payload.clone().unwrap_or(Value::Null);
         let entity = request.entity.clone();
         if stepping_self {
+            let own_kernel = step_kernel;
             let own: OwnStep = Box::new(move |turn: &crate::kernel::Turn<'_>| {
-                let from = match from {
-                    Some(from) => from,
-                    None => match turn.current_state_of(&trait_name, entity_id.as_deref()) {
-                        Some(state) => state,
-                        None => return Isolated::Answered(Err(format!("{op}: {}", no_guest_trait(&trait_name)))),
-                    },
+                // EXEC-BOUND-9: the step is its instance's owner's; only the owner's own turn runs it here.
+                let session = turn.thread_session();
+                let here = match turn.unit_owner_in(&trait_name, entity_id.as_deref(), true, session.as_deref()) {
+                    Ok(owner) => matches!(owner, super::owners::UnitOwner::Here),
+                    Err(error) => return Isolated::Answered(Err(format!("{op}: {error}"))),
                 };
-                let mut suspended = None;
-                let answer = turn.step_isolated(IsolatedStep {
-                    own: true,
-                    run_out: Some(&mut suspended),
-                    contained: false,
-                    host: None,
-                    embedded,
-                    delivery,
-                    entry,
-                    facts,
-                    mount,
-                    tick: tick.as_deref(),
-                    guards_only,
-                    emitter: emitter.as_deref(),
-                    commit,
-                    trait_name: &trait_name,
-                    entity_id: entity_id.as_deref(),
-                    from: &from,
-                    event: &event,
-                    payload,
-                    entity,
-                    now,
-                    session: None,
-                    later: None,
-                });
-                match suspended {
-                    Some((run, tail)) => Isolated::Run(run, Box::new(move |turn: &crate::kernel::Turn<'_>, ran| tail(turn, ran).map_err(|error| format!("{op}: {error}")))),
-                    None => Isolated::Answered(answer.map_err(|error| format!("{op}: {error}"))),
+                let target = (trait_name.clone(), entity_id.clone().unwrap_or_else(|| crate::process_result::RUNTIME_SINGLETON.to_string()));
+                let step_name = match &tick {
+                    Some(tick) => DispatchName::Tick { trait_name: trait_name.clone(), tick: tick.clone() },
+                    None => DispatchName::Event { trait_name: trait_name.clone(), event: event.clone() },
+                };
+                let step = move |turn: &crate::kernel::Turn<'_>| -> Result<SelfRun, Result<Value, String>> {
+                    let from = match from {
+                        Some(from) => from,
+                        None => match turn.current_state_of(&trait_name, entity_id.as_deref()) {
+                            Some(state) => state,
+                            None => return Err(Err(format!("{op}: {}", no_guest_trait(&trait_name)))),
+                        },
+                    };
+                    let mut suspended: Option<SelfRun> = None;
+                    let answer = turn.step_isolated(IsolatedStep {
+                        own: true,
+                        run_out: Some(&mut suspended),
+                        contained: false,
+                        host: None,
+                        embedded,
+                        delivery,
+                        entry,
+                        facts,
+                        mount,
+                        tick: tick.as_deref(),
+                        guards_only,
+                        emitter: emitter.as_deref(),
+                        commit,
+                        trait_name: &trait_name,
+                        entity_id: entity_id.as_deref(),
+                        from: &from,
+                        event: &event,
+                        payload,
+                        entity,
+                        now,
+                        session: None,
+                        later: None,
+                    });
+                    match suspended {
+                        Some((run, tail)) => {
+                            let tail: IsolatedRunTail = Box::new(move |turn: &crate::kernel::Turn<'_>, ran| tail(turn, ran).map_err(|error| format!("{op}: {error}")));
+                            Ok((run, tail))
+                        }
+                        None => Err(answer.map_err(|error| format!("{op}: {error}"))),
+                    }
+                };
+                if here {
+                    return match step(turn) {
+                        Ok((run, tail)) => Isolated::Run(run, tail),
+                        Err(answer) => Isolated::Answered(answer),
+                    };
                 }
+                // The asker's facts travel in the message: who the step runs as is not decided by where it runs.
+                let (asker, asker_row) = (turn.thread_asker(), turn.thread_asker_row());
+                let (program, identity, steps) = (turn.program_step(), turn.run_identity(), turn.thread_self_steps());
+                Isolated::Elsewhere(crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
+                    let start: crate::kernel::dispatch_run::OwnStart = Box::new(move |turn: &crate::kernel::Turn<'_>| {
+                        let _session = session.as_deref().map(|name| turn.enter_session(name));
+                        let _asker = turn.enter_asker(asker);
+                        let _asker_row = turn.enter_asker_row(asker_row);
+                        let _program_step = turn.enter_program_step(program);
+                        let _identity = identity.map(|identity| turn.enter_run_identity(identity));
+                        let _collecting = steps.map(|steps| turn.enter_collecting(steps));
+                        match step(turn) {
+                            Ok((run, tail)) => OwnNext::Run(run, Box::new(move |turn: &crate::kernel::Turn<'_>, ran| OwnNext::Done(tail(turn, ran).map_err(submit_failure)))),
+                            Err(answer) => OwnNext::Done(answer.map_err(submit_failure)),
+                        }
+                    });
+                    own_kernel.program_turn().post_own_at(None, Some((&target.0, &target.1)), step_name, start, done);
+                })))
             });
             let unrun = Box::new(move |done: StepDone| done(Err(format!("{op}: a step of \"self\" is a leg of the asking dispatch"))));
             return Ok(PreparedStep { guest: false, own: Some(own), run: unrun });
@@ -1306,6 +1347,8 @@ type IsolatedRunTail = Box<dyn FnOnce(&crate::kernel::Turn<'_>, Result<crate::re
 enum Isolated {
     Answered(Result<Value, String>),
     Run(Box<crate::resumable::DispatchContinuation>, IsolatedRunTail),
+    /// Another process owns the instance: the step is that process's message, and the asker parks on its answer.
+    Elsewhere(crate::resumable::GuestWorkOnce),
 }
 
 /// One command of a `kernel/submit`, read and checked in the asking step.
@@ -1382,6 +1425,7 @@ impl SubmitChain {
             SubmitAdvance::Done(answer) => OwnNext::Done(Ok(answer)),
             SubmitAdvance::Own(step, chain) => match step(turn) {
                 Isolated::Answered(answer) => chain.took(turn, answer, true),
+                Isolated::Elsewhere(work) => OwnNext::Wait(work, Box::new(move |turn: &crate::kernel::Turn<'_>, answer: Result<Value, crate::effects::executor::SubstrateFailure>| chain.took(turn, answer.map_err(|failure| failure.message), true))),
                 Isolated::Run(run, tail) => OwnNext::Run(run, Box::new(move |turn: &crate::kernel::Turn<'_>, ran| {
                     let answer = tail(turn, ran);
                     chain.took(turn, answer, true)

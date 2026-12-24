@@ -113,13 +113,16 @@ impl OwnerMessage {
         }
     }
 
-    /// The viewer session this message works for (G-CROSS-1074): its sender's, so the session is not freed while the
-    /// message waits. `None` for the program session and for messages that carry no sender context.
-    pub(super) fn requesting_session(&self) -> Option<&str> {
+    /// The viewer this message works for (G-CROSS-1074), as its session or its asker, whatever process holds it: that
+    /// session is not freed while the message waits or runs. `None` for the program's own and for messages that carry no
+    /// sender context.
+    pub(super) fn requesting_session(&self) -> Option<&Arc<str>> {
         match self {
-            OwnerMessage::Deliver(unit) => unit.context.session(),
-            OwnerMessage::Tick { context, .. } | OwnerMessage::DueTick { context, .. } | OwnerMessage::HostRun { context, .. } | OwnerMessage::Answer { context, .. } => context.session(),
-            OwnerMessage::Completion(completion) => completion.context.session(),
+            OwnerMessage::Deliver(unit) => unit.context.step_viewer(),
+            OwnerMessage::Tick { context, .. } | OwnerMessage::DueTick { context, .. } | OwnerMessage::HostRun { context, .. } | OwnerMessage::Answer { context, .. } => context.step_viewer(),
+            OwnerMessage::Completion(completion) => completion.context.step_viewer(),
+            OwnerMessage::Continue(turn, _) => turn.continuation.run.step_viewer(),
+            OwnerMessage::Dispatch(message) => message.thread.context.step_viewer(),
             _ => None,
         }
     }
@@ -188,7 +191,7 @@ impl OwnerMessage {
             OwnerMessage::Continue(turn, _) => turn.origin.clone(),
             OwnerMessage::DueTick { trait_name, tick, waiter, .. } => waiter.as_ref().map_or_else(Origin::root, |waiter| waiter.origin.clone()).also(Work::Tick(trait_name.clone(), tick.clone())),
             OwnerMessage::Tick { trait_name, tick, due: true, .. } => Origin::root().also(Work::Tick(trait_name.clone(), tick.clone())),
-            OwnerMessage::Tick { trait_name, tick, rows, context, .. } if rows.is_empty() && context.session().is_some() => Origin::root().also(Work::Tick(trait_name.clone(), tick.clone())),
+            OwnerMessage::Tick { trait_name, tick, mail: TickMail::Beat, .. } => Origin::root().also(Work::Tick(trait_name.clone(), tick.clone())),
             OwnerMessage::Pass(pass) => pass.origin.clone(),
             OwnerMessage::Answer { answer, .. } => answer.origin.clone(),
             OwnerMessage::HostRun { origin, .. } => origin.clone(),
@@ -248,7 +251,7 @@ pub struct OwnerCompletion {
     pub kind: CompletionKind,
     /// What the sender holds until the completion has run or is dropped unrun.
     pub receipt: Option<Receipt>,
-    /// The process whose mailbox takes it, as the ask booked it (`RuntimeKernel::completion_receiver`).
+    /// The process whose mailbox takes it, as the ask booked it (`RuntimeKernel::completion_receiver_for`).
     pub(crate) receiver: ProcessId,
     /// What the answered ask's step stepped in, held for it when the wait began.
     pub(crate) context: Arc<super::viewer_dispatch::RunContext>,
@@ -336,6 +339,8 @@ pub(super) struct Proc {
     pub(super) answering: Vec<super::process_drive::AskId>,
     /// Its turns parked on host asks the I/O pool answers: nothing but their rest runs meanwhile.
     pub(super) asking: usize,
+    /// The viewer the message running on this process works for, when the process is not that viewer's own.
+    pub(super) serving: Option<Arc<str>>,
     /// Host starts that found the process free and have not yet parked their dispatch on it: a start arriving meanwhile waits.
     pub(super) starting: usize,
     /// Made by a `proc/submit` create: the process stays until a drop, though nothing is queued.
@@ -365,7 +370,7 @@ pub(super) struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), completions: false, held: 0, held_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0 }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), completions: false, held: 0, held_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, serving: None, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0 }
     }
 
     /// Put `message` in the mailbox where `how` says.

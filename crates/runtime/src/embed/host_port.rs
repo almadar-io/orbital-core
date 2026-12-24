@@ -107,9 +107,10 @@ impl HostPort {
             PortIn::Completion { site, key, outcome } => {
                 let ticket = self.tickets.mint();
                 let program = self.server.kernel().deferred_ask_is_programs(&site.trait_name, &key);
+                let authority = super::server::Minted::completion(self.server.kernel().completion_is_outside(&site.trait_name, &key), program);
                 match self.server.completion_request(super::server::CompletionWire::Os { site: (&site).into(), key: key.clone(), outcome: outcome.into() }) {
                     Ok(Some((orbital, request))) => {
-                        let progress = self.server.start_released(&orbital, request, program);
+                        let progress = self.server.start_released(&orbital, request, authority);
                         self.settle(ticket, Origin::Completion { key }, progress);
                     }
                     Ok(None) => tracing::debug!(key = %key, trait_name = %site.trait_name, "a completion whose call site routes no event for its outcome"),
@@ -128,9 +129,9 @@ impl HostPort {
                 let pass = self.tickets.mint();
                 self.tick_pass(now_ms);
                 self.server.wake_guests();
-                for (key, orbital, request, program) in self.server.released_completions() {
+                for (key, orbital, request, authority) in self.server.released_completions() {
                     let ticket = self.tickets.mint();
-                    let progress = self.server.start_released(&orbital, request, program);
+                    let progress = self.server.start_released(&orbital, request, authority);
                     self.settle(ticket, Origin::Completion { key }, progress);
                 }
                 pass

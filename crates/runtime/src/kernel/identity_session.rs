@@ -32,6 +32,8 @@ pub(super) struct UnreadRow {
     entity: String,
     subject: Arc<str>,
     error: String,
+    /// The store answered and holds no row: a step runs and fails only where it reads `@user` beyond its id.
+    missing: bool,
 }
 
 impl IdentityBinding {
@@ -177,10 +179,10 @@ impl RunIdentity {
     }
 
     /// Holds, in place of `session`'s unread binding of `subject`, why the run's start could not read its row.
-    fn hold_unread(&self, session: &SessionKey, subject: &Arc<str>, entity: &str, error: String) {
+    fn hold_unread(&self, session: &SessionKey, subject: &Arc<str>, entity: &str, error: String, missing: bool) {
         if let Some(Some(binding)) = self.bindings.lock().slot(session) {
             if matches!(binding, IdentityBinding::Subject { subject: held, user: None } if held == subject) {
-                *binding = IdentityBinding::Unread(Arc::new(UnreadRow { entity: entity.to_string(), subject: Arc::clone(subject), error }));
+                *binding = IdentityBinding::Unread(Arc::new(UnreadRow { entity: entity.to_string(), subject: Arc::clone(subject), error, missing }));
             }
         }
     }
@@ -455,7 +457,7 @@ impl crate::kernel::Turn<'_> {
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Some(FrameIdentity { user: Some(user) }),
             Some(IdentityBinding::Subject { user: None, .. } | IdentityBinding::Unread(_)) => {
                 // The mirrored identity is a viewer's: it never carries `program`.
-                match self.step_user_value(Some(StepOwner::Viewer)) {
+                match self.step_user_value(None, Some(StepOwner::Viewer)) {
                     Ok(user) => Some(FrameIdentity { user: Some(user) }),
                     Err(Fault::Suspended) => None,
                     Err(fault) => {
@@ -656,19 +658,26 @@ impl crate::kernel::Turn<'_> {
     /// The `@user` of the session this thread dispatches in (EXEC-IDENTITY-1): its bound `[identity]` row (read like any
     /// row, so a store read may suspend the run), else the anonymous viewer.
     pub(super) fn session_user(&self) -> Result<Value, Fault> {
-        self.step_user_value(None)
+        self.step_user_value(None, None)
     }
 
     /// [`Self::session_user`] for a step of a trait that states `declared` as its owner: `program` is the kernel's fact,
     /// never the identity row's.
-    pub(super) fn step_user_value(&self, declared: Option<StepOwner>) -> Result<Value, Fault> {
+    pub(super) fn step_user_value(&self, trait_name: Option<&str>, declared: Option<StepOwner>) -> Result<Value, Fault> {
+        let user = self.arm_user_value(trait_name, declared)?;
+        let Some(error) = user.get(UNREAD_VIEWER).and_then(Value::as_str) else { return Ok(user) };
+        let program = self.kernel().program();
+        let entity = RuntimeKernel::identity_def(&program).map(|decl| decl.name.as_str()).unwrap_or_default();
+        let fault = unread_viewer_row(self.session_binding().0.as_ref(), user.get("id").and_then(Value::as_str).unwrap_or_default(), entity, error);
+        Err(Fault::Kernel(KernelError::Internal(fault.to_string())))
+    }
+
+    /// [`Self::step_user_value`] for the step of a dispatched event: a subject with no row steps as its id alone,
+    /// marked [`UNREAD_VIEWER`], so an arm that reads nothing more of `@user` (sign-out) runs.
+    pub(super) fn arm_user_value(&self, trait_name: Option<&str>, declared: Option<StepOwner>) -> Result<Value, Fault> {
         let roster = self.kernel().keeps_roster();
         let unstamped = self.session_user_unstamped()?;
-        let program = match declared {
-            Some(StepOwner::Program) => true,
-            Some(_) => false,
-            None => self.program_step(),
-        };
+        let program = self.step_authority(trait_name, declared, self.program_step());
         Ok(self.stamped_user(unstamped, roster, program))
     }
 
@@ -701,6 +710,7 @@ impl crate::kernel::Turn<'_> {
         match binding {
             None | Some(IdentityBinding::Anonymous) => Ok(self.kernel().sessions.anonymous.clone()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Ok(user),
+            Some(IdentityBinding::Unread(row)) if row.missing => Ok(unread_user(&row.subject, &row.error)),
             Some(IdentityBinding::Unread(row)) => {
                 let fault = unread_viewer_row(key.as_ref(), &row.subject, &row.entity, &row.error);
                 Err(Fault::Kernel(KernelError::Internal(fault.to_string())))
@@ -716,9 +726,12 @@ impl crate::kernel::Turn<'_> {
                 if io.suspended() {
                     return Err(Fault::Suspended);
                 }
-                let row = found
-                    .and_then(|row| roster_row(decl, row))
+                let found = found
                     .map_err(|error| Fault::Kernel(KernelError::Internal(unread_viewer_row(key.as_ref(), &subject, &decl.name, &error).to_string())))?;
+                let row = match roster_row(decl, found) {
+                    Ok(row) => row,
+                    Err(error) => return Ok(unread_user(&subject, &error)),
+                };
                 let user = subject_user(&subject, row.as_deref());
                 if let Some(key) = key {
                     // A step that suspends replays reading what it read the first time: the row is held once it commits.
@@ -764,12 +777,16 @@ impl crate::kernel::Turn<'_> {
                 if io.suspended() {
                     return Err(Fault::Suspended);
                 }
-                match found.and_then(|row| roster_row(decl, row)) {
+                let read = match found {
+                    Ok(row) => roster_row(decl, row).map_err(|error| (error, true)),
+                    Err(error) => Err((error, false)),
+                };
+                match read {
                     Ok(row) => row,
-                    Err(error) => {
+                    Err((error, missing)) => {
                         tracing::error!(session = ?key.wire(), error = %error, "kernel: the identity row could not be read; a step of this run that reads it fails");
                         if let Some(run) = self.run_identity() {
-                            run.hold_unread(&key, &subject, &decl.name, error);
+                            run.hold_unread(&key, &subject, &decl.name, error, missing);
                         }
                         return Ok(());
                     }
@@ -795,8 +812,8 @@ impl crate::kernel::Turn<'_> {
     /// The viewer rows are judged for: [`Self::session_viewer`], except that a run whose start read failed is judged as
     /// its subject alone, carrying why ([`UNREAD_VIEWER`]), so only a rule that needs the viewer's row fails.
     pub(super) fn judging_viewer(&self) -> Result<Value, KernelError> {
-        self.session_viewer().or_else(|error| match self.session_binding().1 {
-            Some(IdentityBinding::Unread(row)) => Ok(object_of([("id", Value::string(&*row.subject)), (UNREAD_VIEWER, Value::string(row.error.as_str()))])),
+        self.arm_user_value(None, None).map_err(Fault::into_kernel).or_else(|error| match self.session_binding().1 {
+            Some(IdentityBinding::Unread(row)) => Ok(unread_user(&row.subject, &row.error)),
             _ => Err(error),
         })
     }
@@ -1061,6 +1078,11 @@ fn subject_user(subject: &str, row: Option<&Value>) -> Value {
     };
     user.insert("id".into(), Value::string(subject));
     Value::object(user)
+}
+
+/// `@user` for a subject whose row could not be read: the id, and why ([`UNREAD_VIEWER`]).
+fn unread_user(subject: &str, error: &str) -> Value {
+    object_of([("id", Value::string(subject)), (UNREAD_VIEWER, Value::string(error))])
 }
 
 /// `user` with the kernel's `roster` fact: whether the program keeps an `[identity]` roster.
@@ -1807,6 +1829,74 @@ mod run_identity_tests {
         viewer.expect_err("the run-start read holds the failure");
     }
 
+    /// `ana` bound to `u1` over `store`: `OUT` signs out, `LOOK_UNLESS` is guarded by a negated read of the role, and
+    /// `MAKE` creates a `Note` whose `@create` is that same negation.
+    fn doors(store: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
+        let open = |name: &str, fields: serde_json::Value| json!({ "name": name, "persistence": "persistent", "read_policy": true,
+            "create_policy": true, "update_policy": true, "delete_policy": true, "fields": fields });
+        let mut person = open("Person", json!([{ "name": "id", "type": "string" }, { "name": "role", "type": "string" }]));
+        person["identity"] = json!(true);
+        let mut note = open("Note", json!([{ "name": "id", "type": "string" }]));
+        note["create_policy"] = json!(["!=", "@user.role", "x"]);
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+        kernel
+            .register_schema(from_json_value(&json!({ "name": "doors", "typeContractVersion": 1, "orbitals": [
+                { "name": "Home",
+                  "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
+                  "traits": [{ "name": "Door", "linkedEntity": "View", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
+                      { "from": "idle", "to": "idle", "event": "LOOK_UNLESS", "guard": ["!=", "@user.role", "x"], "effects": [["set", "@entity.seen", "@user.id"]] },
+                      { "from": "idle", "to": "idle", "event": "MAKE", "effects": [["persist", "create", "Note", { "id": "n1" }]] }] } }],
+                  "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Door" }] }] },
+                { "name": "People", "entity": person, "traits": [], "pages": [] },
+                { "name": "Notes", "entity": note, "traits": [], "pages": [] }] }))
+            .unwrap())
+            .unwrap();
+        let session = kernel.host_turn(Some("ana")).session_key().expect("not reserved");
+        kernel.records.set_identity(&session, super::IdentityBinding::Subject { subject: Arc::from("u1"), user: None });
+        kernel
+    }
+
+    fn through_the_door(kernel: &RuntimeKernel, event: &str) -> Option<String> {
+        let turn = kernel.host_turn(Some("ana"));
+        turn.dispatch("Door", None, event, Value::Null).ok().and_then(|outcomes| field(&outcomes, "Door", "seen"))
+    }
+
+    fn with_ana() -> Arc<InMemoryEntityCache> {
+        let store = Arc::new(InMemoryEntityCache::new());
+        store.create("Person", &from_json_value(&json!({ "id": "u1", "role": "admin" })).unwrap()).unwrap();
+        store
+    }
+
+    #[test]
+    fn c35_a_subject_whose_row_is_deleted_signs_out() {
+        let store = with_ana();
+        let kernel = doors(store.clone());
+        store.delete("Person", "u1").unwrap();
+        let turn = kernel.host_turn(Some("ana"));
+        turn.dispatch("Door", None, "OUT", Value::Null).expect("sign-out reads no row");
+        let user = kernel.host_turn(Some("ana")).session_viewer().map_err(|error| error.to_string()).expect("signed out");
+        assert_eq!(user.get("id"), Some(&Value::string(orbital_core_base::viewer::ANONYMOUS)));
+    }
+
+    #[test]
+    fn c35_negated_rules_refuse_a_subject_with_no_row() {
+        let store = Arc::new(InMemoryEntityCache::new());
+        let kernel = doors(store.clone());
+        assert_eq!(through_the_door(&kernel, "LOOK_UNLESS"), None, "a negated guard does not pass on the fault");
+        through_the_door(&kernel, "MAKE");
+        assert!(store.list("Note").unwrap().is_empty(), "a negated @create does not pass on the fault");
+    }
+
+    #[test]
+    fn control_c35_negated_rules_pass_with_the_row() {
+        let store = with_ana();
+        let kernel = doors(store.clone());
+        assert_eq!(through_the_door(&kernel, "LOOK_UNLESS"), Some("u1".to_string()));
+        through_the_door(&kernel, "MAKE");
+        assert_eq!(store.list("Note").unwrap().len(), 1);
+    }
+
     #[test]
     fn control_c35_a_runtime_identity_row_is_built_from_claims() {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
@@ -2539,5 +2629,79 @@ mod view_tests {
 
         assert_eq!(run.fixed_view(ViewField::Locale, Some(&key), || None).as_deref(), Some("ar"));
         assert_eq!(run.fixed_view(ViewField::Theme, Some(&key), || Some("dark".into())).as_deref(), Some("dark"));
+    }
+}
+
+#[cfg(test)]
+mod session_beat_authority_tests {
+    use crate::embed::{EmbeddedServer, ServerProgress};
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::process_result::RUNTIME_SINGLETON;
+    use crate::resumable::{BlockingHost, IoReply};
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// Whether the beat a program step mails to the session `ana` creates a row only the program may create.
+    fn written_by_a_mailed_beat(step_owner: Option<&str>) -> bool {
+        let mut writer = json!({
+            "name": "Writer", "linkedEntity": "Clock",
+            "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": "INIT", "name": "INIT" }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }]
+            },
+            "ticks": [{ "name": "beat", "interval": 10, "effects": [["persist", "create", "Beaten", { "id": "b1" }], ["persist", "create", "Note", { "id": "n1" }]] }]
+        });
+        if let Some(owner) = step_owner {
+            writer["config"] = json!({ "stepOwner": { "type": "string", "default": owner, "values": ["viewer", "program", "row"] } });
+        }
+        let program = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [
+                { "name": "Main",
+                  "entity": { "name": "Clock", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [writer],
+                  "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Writer" }] }] },
+                { "name": "Store",
+                  "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                      "create_policy": ["=", "@user.program", true], "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [] },
+                { "name": "Trail",
+                  "entity": { "name": "Beaten", "persistence": "persistent", "collection": "beaten",
+                      "create_policy": true, "fields": [{ "name": "id", "type": "string" }] },
+                  "traits": [] }
+            ]
+        }))
+        .unwrap();
+        let cache = Arc::new(InMemoryEntityCache::new());
+        let server = EmbeddedServer::with_source(program, cache.clone() as Arc<dyn EntitySource>).unwrap();
+        server.mount_client("ana", "Main", vec!["Writer".to_string()]);
+        {
+            let turn = server.kernel().program_turn();
+            let _program = turn.enter_program_step(true);
+            let row = RUNTIME_SINGLETON.to_string();
+            assert!(turn.send_tick_rows("Writer", "beat", Some(Arc::from("ana")), vec![(row.clone(), row)], false).is_empty());
+        }
+        let host = BlockingHost { source: cache.as_ref(), service: None, substrate: None };
+        while let Some((_, mut progress)) = server.next() {
+            while let Ok(ServerProgress::Await { flight, requests }) = progress {
+                let replies = requests.iter().map(|pending| IoReply { id: pending.id, answer: host.answer(&pending.request) }).collect();
+                progress = server.resume(flight, replies);
+            }
+            progress.unwrap();
+        }
+        assert!(cache.find("Beaten", "b1").unwrap().is_some(), "the mailed beat never stepped");
+        cache.find("Note", "n1").unwrap().is_some()
+    }
+
+    #[test]
+    fn a_session_beat_mailed_by_a_program_step_is_not_the_program() {
+        assert!(!written_by_a_mailed_beat(None));
+    }
+
+    #[test]
+    fn control_a_mailed_beat_of_a_trait_stating_program_is_the_program() {
+        assert!(written_by_a_mailed_beat(Some("program")));
     }
 }

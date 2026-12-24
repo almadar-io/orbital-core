@@ -208,15 +208,33 @@ struct Released {
     request: EventRequest,
     /// The step that asked was the program's, as the kernel held it at the ask.
     program: bool,
+    /// The step that asked served an outside request, as the kernel held it at the ask.
+    outside: bool,
 }
 
 /// The authority the kernel gives a request it made itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Minted {
+pub(super) enum Minted {
     /// A boot mount batch or a due tick: admitted as the program's own.
     Boot,
     /// The completion of an ask a program step made: admitted and run as a program step.
     ProgramCompletion,
+    /// The completion of an ask made while serving an outside request: judged as that caller.
+    OutsideCompletion,
+}
+
+impl Minted {
+    /// The authority of a completion: an ask made for an outside caller never regains the program's.
+    pub(super) fn completion(outside: bool, program: bool) -> Option<Minted> {
+        match outside {
+            true => Some(Minted::OutsideCompletion),
+            false => program.then_some(Minted::ProgramCompletion),
+        }
+    }
+
+    fn steps_as_program(self) -> bool {
+        self != Minted::OutsideCompletion
+    }
 }
 
 /// The requests the kernel made and handed its host, by the ticket each names as `heldPayload`, and the keyless calls
@@ -232,6 +250,8 @@ struct Tickets {
 struct AskedCall {
     site: CallSiteWire,
     program: bool,
+    /// The asking step served an outside request.
+    outside: bool,
 }
 
 struct MintedRequest {
@@ -478,14 +498,17 @@ impl Core {
         }
         let turn = in_message(message, self.kernel.host_turn(request.client_id.as_deref()));
         let opened = {
-            let _program = minted.map(|_| turn.enter_program_step(true));
+            let _program = minted.filter(|minted| minted.steps_as_program()).map(|_| turn.enter_program_step(true));
             turn.open_request(orbital, &request, caller)
         };
-        let run = match opened.map_err(Core::refused)? {
+        let mut run = match opened.map_err(Core::refused)? {
             Opened::Answered(answer) => return Ok((self.done(*answer, request.client_id.as_deref(), caller)?, Stream::new())),
             Opened::Run(run) => run,
         };
-        let turn_a = in_message(message, self.kernel.host_turn(run.runs_in()));
+        if minted == Some(Minted::OutsideCompletion) {
+            run.posted_to = run.request.target_trait.clone().map(|trait_name| Arc::<[String]>::from([trait_name]));
+        }
+        let turn_a = in_message(message, self.kernel.host_turn(run.runs_in())).posted_to(run.posted_to());
         let _locale = turn_a.enter_locale(run.locale()).map_err(|e| e.to_string())?;
         if run.locale().is_none() && request.run_tick.is_none() {
             turn_a.enter_no_locale();
@@ -679,6 +702,7 @@ impl Core {
         let program = self.kernel.program_turn().ask_context(&key).program_step();
         #[cfg(target_arch = "wasm32")]
         let program = false;
+        let outside = self.kernel.completion_is_outside(&site.trait_name, &key);
         let kernel_work = Arc::new(KernelWork { token, scope: scope.clone(), ended: Mutex::default() });
         if let Err(error) = self.watch_kernel_work(&kernel_work) {
             self.kernel.keyed_parks.leases.remove(&key);
@@ -709,7 +733,7 @@ impl Core {
             let release = move |outcome: Result<Value, Value>| {
                 if let Some((event, payload)) = crate::resumable::substrate_completion_event(&CallSite::from(at.clone()), &call, outcome) {
                     let (orbital, request) = site_request(orbital, at, event, payload);
-                    released.lock().push(Released { key: call, orbital, request, program });
+                    released.lock().push(Released { key: call, orbital, request, program, outside });
                     if let Some(kernel) = kernel.upgrade() {
                         kernel.owe_host();
                     }
@@ -1230,8 +1254,8 @@ impl EmbeddedServer {
         let completions = self
             .released_completions()
             .into_iter()
-            .map(|(_, orbital, mut request, program)| {
-                self.mint(&orbital, &mut request, program.then_some(Minted::ProgramCompletion));
+            .map(|(_, orbital, mut request, minted)| {
+                self.mint(&orbital, &mut request, minted);
                 CompletionRequestWire { orbital, request }
             })
             .collect();
@@ -1356,14 +1380,16 @@ impl EmbeddedServer {
         std::mem::take(&mut *self.released.lock())
     }
 
-    /// The released completions as `(key, orbital, request, program)`, for a port that starts them itself.
-    pub(super) fn released_completions(&self) -> Vec<(String, String, EventRequest, bool)> {
+    /// The released completions as `(key, orbital, request, authority)`, for a port that starts them itself.
+    pub(super) fn released_completions(&self) -> Vec<(String, String, EventRequest, Option<Minted>)> {
         self.take_released()
             .into_iter()
             .map(|released| {
-                let program = released.program
-                    || released.request.target_trait.as_deref().is_some_and(|trait_name| self.kernel.completion_is_programs(trait_name, &released.key));
-                (released.key, released.orbital, released.request, program)
+                let target = released.request.target_trait.as_deref();
+                let program = released.program || target.is_some_and(|trait_name| self.kernel.completion_is_programs(trait_name, &released.key));
+                let outside = released.outside || target.is_some_and(|trait_name| self.kernel.completion_is_outside(trait_name, &released.key));
+                let minted = Minted::completion(outside, program);
+                (released.key, released.orbital, released.request, minted)
             })
             .collect()
     }
@@ -1655,8 +1681,8 @@ impl EmbeddedServer {
     }
 
     /// [`Self::start`] for one of [`Self::released_completions`], with the authority the kernel recorded for its ask.
-    pub(super) fn start_released(&self, orbital: &str, request: EventRequest, program: bool) -> Result<ServerProgress, ServerRefusal> {
-        self.start_minted(orbital, request, RequestCaller::default(), program.then_some(Minted::ProgramCompletion))
+    pub(super) fn start_released(&self, orbital: &str, request: EventRequest, minted: Option<Minted>) -> Result<ServerProgress, ServerRefusal> {
+        self.start_minted(orbital, request, RequestCaller::default(), minted)
     }
 
     fn start_minted(&self, orbital: &str, mut request: EventRequest, caller: RequestCaller, mut minted: Option<Minted>) -> Result<ServerProgress, ServerRefusal> {
@@ -1698,7 +1724,7 @@ impl EmbeddedServer {
             let (request, caller) = pending.take().expect("a start is prepared once");
             let turn = self.kernel.host_turn(process.as_deref());
             let admitted = {
-                let _program = minted.map(|_| turn.enter_program_step(true));
+                let _program = minted.filter(|minted| minted.steps_as_program()).map(|_| turn.enter_program_step(true));
                 turn.admit_or_refuse(process.as_deref(), RuntimeKernel::request_mounts(&request), caller.wire).map_err(Core::refused)?
             };
             ticket.set(self.next_id());
@@ -1752,12 +1778,14 @@ impl EmbeddedServer {
         let _call = self.kernel.host_drain();
         let mut completion = completion;
         let mut program = completion.asked().is_some_and(|(trait_name, key)| self.kernel.completion_is_programs(trait_name, key));
+        let mut outside = completion.asked().is_some_and(|(trait_name, key)| self.kernel.completion_is_outside(trait_name, key));
         // A keyless call is the kernel's record, never what the host echoes beside the reference.
         if let CompletionWire::Call { site, key: None, .. } = &mut completion {
             if let Some(ask_ref) = site.ask_ref {
                 let kept = self.tickets.lock().asked.remove(&ask_ref).ok_or_else(|| format!("no keyless call is asked as askRef {ask_ref}"))?;
                 *site = kept.site;
                 program = kept.program;
+                outside = kept.outside;
             }
         }
         let waited = match &completion {
@@ -1771,7 +1799,7 @@ impl EmbeddedServer {
             None => completion.fired()?.and_then(|(site, (event, payload))| self.fired_request(site, event, payload)),
         };
         Ok(made.map(|(orbital, mut request)| {
-            self.mint(&orbital, &mut request, program.then_some(Minted::ProgramCompletion));
+            self.mint(&orbital, &mut request, Minted::completion(outside, program));
             (orbital, request)
         }))
     }
@@ -1790,11 +1818,12 @@ impl EmbeddedServer {
         let outcome = outcome.map_err(|failure| crate::agent_ports::failure_payload(&crate::effects::executor::SubstrateFailure { message: failure.message, errors: failure.errors }));
         let orbital = site.orbital.clone().or_else(|| self.kernel.orbital_of_trait(&site.trait_name))?;
         let released = Arc::clone(&self.released);
+        let outside = self.kernel.completion_is_outside(&site.trait_name, key);
         let (at, to, call, asked, given) = (site.clone(), orbital.clone(), key.to_string(), op.to_string(), args.to_vec());
         let kernel = Arc::downgrade(&self.kernel);
         let resume = Box::new(move |outcome: Result<Value, Value>| {
             if let Some((orbital, request)) = replied_request(to, at, &call, &asked, &given, outcome) {
-                released.lock().push(Released { key: call, orbital, request, program: false });
+                released.lock().push(Released { key: call, orbital, request, program: false, outside });
                 if let Some(kernel) = kernel.upgrade() {
                     kernel.owe_host();
                 }
@@ -2154,12 +2183,16 @@ impl EmbeddedServer {
     /// Stamp on each call site of flight `flight`'s asks the tab and locale its dispatch serves, so a deferred
     /// outcome returns to them without the host keeping who asked.
     fn stamp_askers(&self, flight: u64, requests: &mut [PendingRequestWire]) {
-        let (asker, kernel_run, ran_as_ref, programs_dispatch) = match self.flights.lock().get(&flight) {
+        let (asker, kernel_run, ran_as_ref, programs_dispatch, posted_to) = match self.flights.lock().get(&flight) {
             Some(held) => (
                 held.owed.scope().asker,
                 matches!(held.owed, Owed::Work(_) | Owed::Unposted(_)),
                 held.ran_as_ref.clone(),
                 matches!(&held.owed, Owed::Request { run, .. } if run.runs_in().is_none()),
+                match &held.owed {
+                    Owed::Request { run, .. } => run.posted_to(),
+                    Owed::Work(_) | Owed::Unposted(_) => None,
+                },
             ),
             None => return,
         };
@@ -2176,10 +2209,11 @@ impl EmbeddedServer {
                     site.orbital = self.kernel.orbital_of_trait(&site.trait_name);
                 }
                 if keyless_call {
-                    let program = self.kernel.keyless_call_is_programs(&site.trait_name, programs_dispatch);
+                    let program = self.kernel.keyless_call_is_programs(&site.trait_name, programs_dispatch, posted_to.as_ref());
+                    let outside = crate::kernel::addresses(posted_to.as_ref(), &site.trait_name);
                     let mut tickets = self.tickets.lock();
                     let ask_ref = tickets.next_id();
-                    tickets.asked.insert(ask_ref, AskedCall { site: site.clone(), program });
+                    tickets.asked.insert(ask_ref, AskedCall { site: site.clone(), program, outside });
                     site.ask_ref = Some(ask_ref);
                     asked.push((pending.id, ask_ref));
                 }
@@ -2234,7 +2268,8 @@ impl EmbeddedServer {
         let payload = self.held.lock().payloads.remove(&done.held_payload);
         let (orbital, mut request) = self.fired_request(site, done.event, Value::Null)?;
         request.payload = Some(payload?);
-        self.mint(&orbital, &mut request, program.then_some(Minted::ProgramCompletion));
+        let outside = ask.key.as_deref().zip(request.target_trait.as_deref()).is_some_and(|(key, trait_name)| self.kernel.completion_is_outside(trait_name, key));
+        self.mint(&orbital, &mut request, Minted::completion(outside, program));
         request.payload = None;
         Some(CompletionRequestWire { orbital, request })
     }
@@ -3528,7 +3563,32 @@ mod program_context_tests {
 
     /// A boot-only `Writer` whose `GO` writes a row only the program may create.
     fn program_writer() -> EmbeddedServer {
-        let schema = from_json_value(&json!({
+        writer_with(json!({}))
+    }
+
+    // An ask made for an outside caller never regains authority, `stepOwner: program` included.
+    #[test]
+    fn a_released_completion_of_an_outside_callers_ask_is_judged_as_that_caller() {
+        bounded(|| {
+            let server = writer_with(json!({ "stepOwner": { "type": "string", "default": "program" } }));
+            let answered = server.start_released("Main", released_go(), Some(Minted::OutsideCompletion));
+            assert!(matches!(answered, Ok(ServerProgress::Done(_))), "the refusal is answered");
+            assert_ne!(server.get_state("Writer", None), "saved");
+        });
+    }
+
+    #[test]
+    fn control_a_released_completion_of_a_program_owned_traits_own_ask_runs_as_the_program() {
+        bounded(|| {
+            let server = writer_with(json!({ "stepOwner": { "type": "string", "default": "program" } }));
+            let answered = server.start_released("Main", released_go(), None);
+            assert!(matches!(answered, Ok(ServerProgress::Done(_))), "the write needs no host");
+            assert_eq!(server.get_state("Writer", None), "saved");
+        });
+    }
+
+    fn writer_with(config: serde_json::Value) -> EmbeddedServer {
+        let mut json = json!({
             "name": "App", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
                 "entity": { "name": "Note", "persistence": "runtime", "create_policy": ["=", "@user.program", true],
                     "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }] },
@@ -3539,9 +3599,9 @@ mod program_context_tests {
                         { "from": "idle", "to": "idle", "event": "GO", "effects": [["persist", "create", "Note", { "title": "x" }, { "emit": { "success": "SAVED", "failure": "DENIED" } }]] },
                         { "from": "idle", "to": "saved", "event": "SAVED" },
                         { "from": "idle", "to": "denied", "event": "DENIED" }] } }],
-                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] }))
-        .unwrap();
-        EmbeddedServer::new(schema).unwrap()
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }] }] });
+        json["orbitals"][0]["traits"][0]["config"] = config;
+        EmbeddedServer::new(from_json_value(&json).unwrap()).unwrap()
     }
 
     fn released_go() -> EventRequest {
@@ -3552,7 +3612,7 @@ mod program_context_tests {
     fn r3_a_released_completion_of_a_programs_ask_runs_as_the_program() {
         bounded(|| {
             let server = program_writer();
-            let answered = server.start_released("Main", released_go(), true);
+            let answered = server.start_released("Main", released_go(), Some(Minted::ProgramCompletion));
             assert!(matches!(answered, Ok(ServerProgress::Done(_))), "the write needs no host");
             assert_eq!(server.get_state("Writer", None), "saved");
         });
@@ -3562,7 +3622,7 @@ mod program_context_tests {
     fn control_r3_a_released_completion_of_a_viewers_ask_is_not_the_program() {
         bounded(|| {
             let server = program_writer();
-            let answered = server.start_released("Main", released_go(), false);
+            let answered = server.start_released("Main", released_go(), None);
             assert!(matches!(answered, Ok(ServerProgress::Done(_))), "the refusal is answered");
             assert_ne!(server.get_state("Writer", None), "saved");
         });
@@ -3690,7 +3750,7 @@ mod program_context_tests {
 
     /// The completion a JSON host posts for the call it deferred, echoing the site as it got it.
     fn deferred_keyless(server: &EmbeddedServer) -> CompletionWire {
-        let progress = server.start_released("Main", released_go(), true).unwrap();
+        let progress = server.start_released("Main", released_go(), Some(Minted::ProgramCompletion)).unwrap();
         let ServerProgressWire::Await { flight, mut requests } = server.started_wire(&progress) else { panic!("an await") };
         let site = requests[0].request.site_mut().expect("a call has a site").clone();
         server.resume(flight, vec![IoReply { id: RequestId::from_raw(requests[0].id), answer: IoAnswer::ServiceDeferred }]).unwrap();

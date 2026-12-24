@@ -157,6 +157,10 @@ pub enum KernelError {
     /// A message for a session that ended (EXEC-DIST-19): refused as a request to it is.
     #[error("session {session} ended")]
     SessionEnded { session: String },
+
+    /// The entity's `@create` refused a row the request itself needs; the text is the policy refusal's.
+    #[error("{0}")]
+    Denied(String),
 }
 
 impl KernelError {
@@ -179,6 +183,7 @@ impl KernelError {
             KernelError::ProcessBusy { .. } => Refusal::DISPATCH_REFUSED,
             KernelError::Down(down) => down.refusal(),
             KernelError::SessionEnded { .. } => Refusal::SESSION_ENDED,
+            KernelError::Denied(_) => Refusal::DENIED,
         }
     }
 
@@ -191,6 +196,7 @@ impl KernelError {
             KernelError::LazyLoad { .. } | KernelError::ProcessBusy { .. } => FailureKind::Unavailable,
             KernelError::Down(down) => down.failure(),
             KernelError::SessionEnded { .. } => FailureKind::Ended,
+            KernelError::Denied(_) => FailureKind::Denied,
             KernelError::Internal(_)
             | KernelError::UnresolvedProgram { .. }
             | KernelError::LanguageData(_)
@@ -1518,6 +1524,7 @@ pub use identity_session::HostViewer;
 pub use identity_session::SessionViewerWire;
 pub(crate) use identity_session::ReplayIdentity;
 pub use viewer_scope::{SessionEntry, Turn, TurnFrame};
+pub(crate) use viewer_scope::addresses;
 pub use values::already_delivered_from;
 pub(crate) use values::sexpr_to_value;
 

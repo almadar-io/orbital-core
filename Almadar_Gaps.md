@@ -1022,7 +1022,38 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-643`
+Next code: `G-ORBITAL-CORE-649`
+
+- **G-ORBITAL-CORE-643** [architectural] — Owner class is recomputed per call and about nineteen kernel sites decide which process steps an instance from run-time context instead of one lookup computed at load (`owners/calls.rs`, `owners/mailbox.rs` `process_of`, `dispatch_run/units.rs`, `owners/due_ticks.rs`, `mount_ledger.rs`, `dispatch_run/entry.rs`, `deadlines.rs`, `keyed_parks.rs`, guests `session.rs`). Owner: orbital-core runtime. Symptom: a completion of a program-wide instance was stepped in the asking session's process since commit a316199c (2026-12-06). Reproduction: `os_host::completion::tests::a_request_whose_message_waits_behind_a_running_one_gets_its_own_answer` failed 4 runs in 20. Prevention rung: (3) verifiers, kernel parity compares the stepping process. P-097 item 8.11a.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: yes (verifier: parity compares the stepping process).
+- **G-ORBITAL-CORE-644** [architectural] — Kernel parity does not compare which process stepped an instance, its scripts hold no deferred ask, completion or postponed delivery, and the `.lolo` kernel takes the owner class from the native kernel. Owner: orbital-core runtime and the `std-kernel-*` atoms. Symptom: a placement decision baked in Rust passes parity. Reproduction: found by reading the parity gate and the `.lolo` kernel; nothing run. Prevention rung: (3) verifiers, parity compares `process` and scripts those steps. P-097 items 8.11b to 8.11d.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: yes (verifier: parity compares the stepping process).
+- **G-ORBITAL-CORE-645** [mechanical] — A signed-in user whose identity row was deleted cannot sign out, because every dispatch reads `@user` up front and the viewer fault is raised on any read but the id. Owner: orbital-core eval. Symptom: the sign-out event is refused. Reproduction: sign in, delete the identity row, send the sign-out event; found by reading, not run. Prevention rung: (3) verifiers, a golden for that sequence. P-097 item 8.3k.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-646** [architectural] — `kernel/step "self"` and a contained continuation can still step a program-wide trait inside a viewer's turn, and `run_cascade` and a non-parking `drive_resumable` wait in place when they must call across to a viewer. Owner: orbital-core runtime. Symptom: a step runs outside the owning process, or a thread waits in place. Reproduction: found by reading; none run. Prevention rung: (3) verifiers, parity compares the stepping process. P-097 item 8.3l.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-647** [mechanical] — The `behavior/` path gate does not cover `program/read`, `program/validate`, `program/open {path}`, `program/os-grants`, nor a granted file's own `uses` imports (older hole; review 3 P3 M1). Owner: orbital-core runtime (`kernel/step_effects.rs`). Symptom: these operators reach files the `behavior/` operators would refuse. Reproduction: found by reading; none run. Prevention rung: (3) verifiers, a kernel test per door with a control.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-648** [owner-decision] — Page access is unstated: about 2,370 pages state no `access:` line, the page-access lint is unmounted, and a silent page is not the same as `access: public` in six places (a restoring client holds a silent page `Pending` but mounts a public one; only public pages get hreflang alternates; routes.json carries `access` only when stated; only public routes get a static HTML document and so enter the sitemap list; a silent unbuilt page with no head fields gets no head handling; `indexing: index` without `access: public` is a validate error). Owner: orbital-core (`kernel/page_circuit.rs`) and the page-access std lint. Symptom: the meaning of a silent page is chosen by hosts and build. Reproduction: by reading, scratch `explicit/PAGE-ACCESS-FACTS.md`; nothing run. Prevention rung: (2) `orb validate`, the page-access lint (`ORB_P_ACCESS_UNDECLARED`).
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: yes (orb validate rule).
 
 - **G-ORBITAL-CORE-640** [mechanical] — A test-only step `config` cannot reach a trait that sits behind an orbital reference. Owner: orbital-core runtime (`kernel/step_replay.rs` `with_step_config`, which looks only at inline traits in the program text). Symptom: the step is refused as "declares no knob", so a golden cannot set that knob on a composed orbital. Reproduction: by reading, not run: give a step `config` for a trait of `orbital X = Y.orbitals.Z`. Prevention rung: (3) a step-replay test with a referenced orbital.
   Pillar: none. Severity: medium.

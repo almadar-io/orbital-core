@@ -302,18 +302,25 @@ impl crate::kernel::Turn<'_> {
     }
 
     fn send_viewer_dispatch_in(&self, mut dispatch: super::viewer_dispatch::ViewerDispatch) -> Result<super::viewer_dispatch::ViewerReply, super::viewer_dispatch::ViewerDispatch> {
-        let (session, asker) = (self.thread_session(), self.thread_asker());
-        dispatch.for_ask = self.answers_a_parked_ask().or_else(|| session.clone().or_else(|| asker.clone()).and_then(|viewer| self.answering_for(&self.kernel().owners, &ProcessId::viewer(&viewer))));
+        let Some(viewer) = self.thread_session().or_else(|| self.thread_asker()) else { return Err(dispatch) };
+        let pool = self.kernel().owner_pool();
+        let own = ProcessId::viewer(&viewer);
+        // A program-wide instance is stepped by its owner, as the viewer the thread context names.
+        let named = match dispatch.start.name() {
+            super::viewer_dispatch::DispatchNameRef::Event { trait_name, .. } | super::viewer_dispatch::DispatchNameRef::Tick { trait_name, .. } => Some(trait_name),
+            _ => None,
+        };
+        let row = dispatch.target.as_ref().map_or(crate::process_result::RUNTIME_SINGLETON, |(_, row)| row.as_str());
+        let programs = named.is_some_and(|name| self.kernel().program_wide(name) && self.kernel().owner_of_instance(name, row, Some(&viewer)) == ProcessId::Program);
+        let to = if programs { ProcessId::Program } else { own.clone() };
+        dispatch.for_ask = self.answers_a_parked_ask().or_else(|| self.answering_for(pool, &to));
         dispatch.asked_by_host = dispatch.asked_by_host.or_else(|| self.parked_asker_host());
-        if let Some(viewer) = session.clone().or_else(|| asker.clone()).filter(|_| dispatch.for_ask.is_none()) {
-            if let Some(refused) = self.refuse_wait_on_answering(&self.kernel().owners, &ProcessId::viewer(&viewer)) {
+        if dispatch.for_ask.is_none() {
+            if let Some(refused) = self.refuse_wait_on_answering(pool, &to) {
                 return Ok(refused);
             }
         }
-        let Some(viewer) = session.clone().or_else(|| asker.clone()) else { return Err(dispatch) };
-        let pool = self.kernel().owner_pool();
-        let to = ProcessId::viewer(&viewer);
-        if self.waits_on_itself(&to) {
+        if self.waits_on_itself(&own) || self.waits_on_itself(&to) {
             return Err(dispatch);
         }
         let thread = super::viewer_dispatch::ViewerThread::of_turn(self);

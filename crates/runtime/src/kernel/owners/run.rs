@@ -434,6 +434,11 @@ impl OwnerPool {
         let records = next.records();
         let budgeted = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. });
         let due = self.due_ticks.of(&next);
+        // Who another process runs this message for: held while it runs, looked at again once it has.
+        let owed = match id {
+            ProcessId::Session(_) => None,
+            _ => next.requesting_session().cloned(),
+        };
         let kind = match &next {
             OwnerMessage::Completion(_) => MessageKind::Completion,
             OwnerMessage::Continue(turn, _) if turn.completion => MessageKind::Completion,
@@ -450,6 +455,7 @@ impl OwnerPool {
         let turn_began = super::scheduler::clock_ns();
         let mailbox = self.tagged_mailbox_turn(to, kind, id.clone(), &next);
         let message_turn = kernel.mailbox_turn(Arc::clone(&mailbox));
+        let outer = owed.as_ref().and_then(|session| self.procs.with(id, |proc| proc.serving.replace(Arc::clone(session))).flatten());
         // A message that panics is dropped, a call's caller answered with the crash, and the mailbox goes on (R3).
         let ran = contained(|| {
             // The rest of a dispatch that was running when its session's end was asked ends whole (owner 2026-12-01); one
@@ -492,6 +498,9 @@ impl OwnerPool {
         if let Some(began) = began {
             self.parks.store_call_pass_run.since(began);
         }
+        if owed.is_some() {
+            self.procs.with(id, |proc| proc.serving = outer);
+        }
         let (rest, parked) = message_turn.rest();
         drop(message_turn);
         self.spare_mailbox_turn(mailbox);
@@ -505,9 +514,16 @@ impl OwnerPool {
         // expiry stays while its own work runs: the clock looks again once that ends (G-ORBITAL-CORE-366).
         let firing_ended = self.firing_moved(self.due_ticks.ended(due, rest));
         let room = self.due_ticks.release_held_back();
-        let session_quiet = matches!(id, ProcessId::Session(session) if kernel.session_lives.expired_unfreed(session));
+        let session_quiet = matches!(id, ProcessId::Session(session) if kernel.session_lives.expired_unfreed(session))
+            || owed.as_ref().is_some_and(|session| kernel.session_lives.expired_unfreed(session));
         if firing_ended || room || session_quiet {
             kernel.wake_moved();
+        }
+        // The end of this turn is the event a dropped session waited for (EXEC-DIST-9).
+        match (id, &owed) {
+            (ProcessId::Session(session), _) => kernel.session_lives.owed_work_ended(session),
+            (_, Some(session)) => kernel.session_lives.owed_work_ended(session),
+            _ => {}
         }
         self.note_turn(to, turn_began);
     }
@@ -655,7 +671,7 @@ impl OwnerPool {
             }
             // A due tick runs as the pass ran it, not detached and not in place, in bounded turns that park on a call it
             // must wait for (P-058 L4).
-            OwnerMessage::DueTick { trait_name, tick, waiter, asked_by_host, context } => {
+            OwnerMessage::DueTick { trait_name, tick, waiter, asked_by_host, context, .. } => {
                 match in_turn.sibling(Arc::clone(&context)).start_due_tick(&trait_name, &tick) {
                     Ok(progress) => kernel.drive_due_tick(in_turn, runner, (&trait_name, &tick), progress, waiter, asked_by_host),
                     Err(error) => {
@@ -707,7 +723,7 @@ impl OwnerPool {
             };
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
             let mut chain = None;
-            let mut beat = None;
+            let mut fired = None;
             let started = match next {
                 OwnerMessage::Continue(mut turn, _) => {
                     if let Some(resume) = turn.resume.take() {
@@ -741,8 +757,9 @@ impl OwnerPool {
                     chain = sent.ticket.take();
                     (first, entered.start_crossing(*sent))
                 }
-                OwnerMessage::Tick { trait_name, tick, rows, context, .. } => {
-                    beat = Some(context.session_held().cloned());
+                OwnerMessage::Tick { trait_name, tick, rows, mail, context, .. } => {
+                    let failure_is_a_crash = mail == TickMail::Rows;
+                    fired = Some(super::process_drive::MailedTick { session: context.session_held().cloned(), failure_is_a_crash });
                     let first = (trait_name.clone(), rows.first().map(|r| r.1.clone()).unwrap_or_default(), orbital_core_base::bus_event::tick_event_key(&tick));
                     let started = entered.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
@@ -756,7 +773,7 @@ impl OwnerPool {
                 }
             };
             match started {
-                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain, beat),
+                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain, fired),
                 ((trait_name, _, event), Err(error)) => tracing::error!(trait_name, event, error = %error, "an owner could not start a message it was sent"),
             }
         }

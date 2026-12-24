@@ -169,7 +169,7 @@
     }
 
     fn tick_message() -> OwnerMessage {
-        OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: Vec::new(), due: false, context: Arc::default() }
+        OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: Vec::new(), due: false, mail: TickMail::Rows, join: None, context: Arc::default() }
     }
 
     fn line(row: &str) -> ProcessId {
@@ -240,7 +240,7 @@
     }
 
     fn tick_at(trait_name: &str, row: &str) -> OwnerMessage {
-        OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: "t".to_string(), rows: vec![(row.to_string(), row.to_string())], due: false, context: Arc::default() }
+        OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: "t".to_string(), rows: vec![(row.to_string(), row.to_string())], due: false, mail: TickMail::Rows, join: None, context: Arc::default() }
     }
 
     #[test]
@@ -296,7 +296,7 @@
         let pool = Arc::clone(kernel.owner_pool());
         let to = Some(pool.sessions);
         fill_mailbox(&pool, &line(""));
-        let other = OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: vec![("other".to_string(), "other".to_string())], due: false, context: Arc::default() };
+        let other = OwnerMessage::Tick { trait_name: "Line".to_string(), tick: "t".to_string(), rows: vec![("other".to_string(), "other".to_string())], due: false, mail: TickMail::Rows, join: None, context: Arc::default() };
         let held = pool.mail(pool.process_of(to, &other), other);
         assert!(held, "another row's mailbox was refused");
         empty_mailbox(&pool, &line(""));
@@ -1082,18 +1082,117 @@
     }
 
     /// `Line` is mounted on `boot` only (one program-wide instance), `Tab` on a page (one instance per session).
-    fn receiver_of(trait_name: &str) -> ProcessId {
-        let kernel = served_with(json!({ "name": "placed", "typeContractVersion": 1, "orbitals": [{
+    fn placed() -> Arc<RuntimeKernel> {
+        served_with(json!({ "name": "placed", "typeContractVersion": 1, "orbitals": [{
             "name": "Work",
             "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [
-                { "name": "Line", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
-                { "name": "Tab", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+                { "name": "Line", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO" }] } },
+                { "name": "Tab", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO" }] } }],
             "pages": [
                 { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] },
-                { "name": "Front", "path": "/", "traits": [{ "ref": "Tab" }] }] }] }));
+                { "name": "Front", "path": "/", "traits": [{ "ref": "Tab" }] }] }] }))
+    }
+
+    fn receiver_of(trait_name: &str) -> ProcessId {
         let site = crate::resumable::CallSite { orbital: None, trait_name: trait_name.into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
-        kernel.completion_receiver(Some(&site), None, Some("scratch-0"))
+        let context = crate::kernel::viewer_dispatch::RunContext::at_boundary(Some(Arc::from("scratch-0")));
+        placed().completion_receiver_for(Some(&site), None, &context)
+    }
+
+    /// The process that stepped `ana`'s posted `GO` to `trait_name`, and whether its transition ran.
+    fn stepped_by(trait_name: &str) -> (ProcessId, bool) {
+        use crate::kernel::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
+        let kernel = placed();
+        let ran_in = Arc::new(std::sync::Mutex::new(None));
+        let seen = Arc::clone(&ran_in);
+        let start = event_start(trait_name.to_string(), None, "GO".to_string(), Value::Null, None, None, None).around(move |turn, run| {
+            *seen.lock().unwrap() = turn.mailbox().map(|mailbox| mailbox.process.clone());
+            run(turn)
+        });
+        let outcomes = kernel.host_turn(Some("ana")).post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap();
+        let executed = outcomes.iter().any(|(name, result)| name == trait_name && result.executed);
+        let process = ran_in.lock().unwrap().clone().expect("the dispatch was a mailbox message");
+        (process, executed)
+    }
+
+    #[test]
+    fn a_viewers_event_to_a_boot_page_trait_is_stepped_in_the_program_process() {
+        assert_eq!(stepped_by("Line"), (ProcessId::Program, true));
+    }
+
+    #[test]
+    fn control_a_viewers_event_to_a_route_page_trait_is_stepped_in_the_viewers_process() {
+        assert_eq!(stepped_by("Tab"), (ProcessId::viewer("ana"), true));
+    }
+
+    /// Where `ana`'s session trait `K` had `trait_name`'s `GO` stepped by `kernel/submit "self"`: whether the program
+    /// process ran it, and the self steps the dispatch collected.
+    fn self_stepped(trait_name: &str) -> (bool, Vec<String>) {
+        use crate::kernel::viewer_dispatch::{event_start, PostTo, ViewerDispatch};
+        let kernel = served_with(json!({ "name": "selves", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "osGrants": { "kernel": [{ "target": "guest", "kinds": ["step"] }] },
+            "traits": [
+                { "name": "Line", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO" }] } },
+                { "name": "Tab", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "GO" }] } },
+                { "name": "K", "linkedEntity": "Job", "stateMachine": {
+                    "states": [{ "name": "ready", "isInitial": true }],
+                    "events": [{ "key": "KERNEL_DISPATCH", "name": "Kernel dispatch", "payloadSchema": [{ "name": "trait", "type": "string", "required": true }] }],
+                    "transitions": [{ "from": "ready", "to": "ready", "event": "KERNEL_DISPATCH", "effects": [
+                        ["kernel/submit", "self", [{ "commit": { "trait": "@payload.trait", "event": "GO", "payload": {} } }], {}]] }] } }],
+            "pages": [
+                { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] },
+                { "name": "Front", "path": "/", "traits": [{ "ref": "Tab" }, { "ref": "K" }] }] }] }));
+        let steps = crate::kernel::viewer_scope::SelfSteps::new(orbital_core_base::sync::Mutex::new(Some(Vec::new())));
+        let collecting = crate::kernel::viewer_scope::SelfSteps::clone(&steps);
+        let payload = from_json_value::<Value>(&json!({ "trait": trait_name })).unwrap();
+        let start = event_start("K".to_string(), None, "KERNEL_DISPATCH".to_string(), payload, None, None, None).around(move |turn, run| {
+            let _collecting = turn.enter_collecting(collecting);
+            run(turn)
+        });
+        kernel.host_turn(Some("ana")).post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait().unwrap();
+        let in_program = kernel.step_costs().iter().any(|(owner, stepped, event, ..)| owner == "program" && stepped == trait_name && event == "GO");
+        let collected = steps.lock().take().unwrap_or_default().into_iter().filter(|(_, result)| result.executed).map(|(name, _)| name).collect();
+        (in_program, collected)
+    }
+
+    #[test]
+    fn a_self_step_of_a_boot_page_trait_from_a_viewers_turn_is_stepped_in_the_program_process() {
+        assert_eq!(self_stepped("Line"), (true, vec!["Line".to_string()]));
+    }
+
+    #[test]
+    fn control_a_self_step_of_a_route_page_trait_is_stepped_in_the_viewers_process() {
+        assert_eq!(self_stepped("Tab"), (false, vec!["Tab".to_string()]));
+    }
+
+    // A program turn working in a viewer's session (a keyed row's completion) mails that session's instance its step.
+    #[test]
+    fn a_program_turns_delivery_to_a_viewers_session_trait_is_sent_to_that_viewers_process() {
+        let kernel = placed();
+        let turn = kernel.message_turn(ProcessId::Program).detached();
+        let owner = turn.unit_owner_in("Tab", None, false, Some("ana")).unwrap();
+        assert!(matches!(owner, UnitOwner::Send(_, to) if to == ProcessId::viewer("ana")));
+    }
+
+    #[test]
+    fn control_a_program_turns_delivery_in_the_program_session_steps_in_the_program() {
+        let kernel = placed();
+        let turn = kernel.message_turn(ProcessId::Program).detached();
+        assert!(matches!(turn.unit_owner_in("Tab", None, false, None).unwrap(), UnitOwner::Here));
+    }
+
+    #[test]
+    fn a_program_wide_or_scheduled_instance_keeps_one_record_for_every_session() {
+        assert_eq!(placed().record_session("Line", crate::process_result::RUNTIME_SINGLETON, Some("ana")), None);
+        assert_eq!(keyed_rows().record_session("Line", "k1", Some("ana")), None);
+    }
+
+    #[test]
+    fn control_a_session_placed_instance_keeps_its_record_in_its_session() {
+        assert_eq!(placed().record_session("Tab", crate::process_result::RUNTIME_SINGLETON, Some("ana")), Some("ana"));
     }
 
     #[test]
@@ -1180,7 +1279,7 @@
         kernel.owners.due_ticks.book.lock().open.insert(driver_tick(), chains);
         let message = kernel.message_turn(ProcessId::Program);
         let parked = kernel.park_for_host(&message, parked_turn(kernel.program_turn().idle_continuation()), None, true);
-        let firing = Firing { tick: driver_tick(), resumed: None, part: false };
+        let firing = Firing { tick: driver_tick(), resumed: None, part: false, join: None };
         assert!(!matches!(kernel.owners.due_ticks.ended(Some(firing), message.rest().0), FiringStep::Done), "control: a parked chain keeps the firing open");
         drop(message);
         (kernel, parked)

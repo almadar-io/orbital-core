@@ -5,6 +5,7 @@ mod armed_event_sessions;
 mod frame_browser_leg;
 mod frame_mounted_ticks;
 mod server_tick;
+mod session_tick_authority;
 mod tick_after_entry;
 mod tick_own_arm;
 mod tick_endpoint_mount;

@@ -994,7 +994,7 @@ impl crate::kernel::Turn<'_> {
                     let keys = requests
                         .iter()
                         .filter_map(|pending| match &pending.request {
-                            IoRequest::CallService { key: Some(key), site, .. } => Some((self.kernel().completion_receiver(site.as_ref(), None, None), key.clone())),
+                            IoRequest::CallService { key: Some(key), site, .. } => Some((self.kernel().completion_receiver_for(site.as_ref(), None, &continuation.run.context), key.clone())),
                             _ => None,
                         })
                         .collect();
@@ -1120,7 +1120,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         if self.kernel().is_armed_tick(tick_name) {
-            return self.start_armed_events(trait_name, tick_name);
+            return self.start_armed_events(trait_name, tick_name, firing);
         }
         self.kernel().ensure_trait_loaded(trait_name)?;
         let defs = self.kernel().program().trait_definitions.clone();
@@ -1149,7 +1149,7 @@ impl crate::kernel::Turn<'_> {
             for session in &sessions {
                 match session.viewer_arc() {
                     Some(viewer) => {
-                        self.send_tick_rows(trait_name, tick_name, Some(Arc::clone(viewer)), Vec::new(), false);
+                        self.send_tick_rows(trait_name, tick_name, Some(Arc::clone(viewer)), Vec::new(), firing);
                     }
                     None => program = true,
                 }
@@ -1192,7 +1192,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The armed events (`clock/submit` `arm`) of `tick_name` that are due, each delivered as an ordinary dispatch of its
     /// event to `trait_name` in the session that armed it; they left the table as they were taken, so each fires once.
-    fn start_armed_events(&self, trait_name: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+    fn start_armed_events(&self, trait_name: &str, tick_name: &str, firing: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let (events, failed) = self.kernel().take_due_events(trait_name, tick_name, self.kernel().clock_now());
         for message in &failed {
             self.kernel().note_take_failed(trait_name, tick_name, message);
@@ -1200,22 +1200,22 @@ impl crate::kernel::Turn<'_> {
         if events.is_empty() && !failed.is_empty() {
             return Err(DispatchError::Kernel(KernelError::Internal(failed.join("; "))));
         }
-        self.run_armed_events(trait_name, events)
+        self.run_armed_events(trait_name, events, firing)
     }
 
     /// Deliver armed events already taken off the table ([`RuntimeKernel::take_due_ticks`]), each in the session that armed it.
     pub(crate) fn start_taken_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
-        self.contain_dispatch(move || self.run_armed_events(trait_name, events))
+        self.contain_dispatch(move || self.run_armed_events(trait_name, events, false))
     }
 
-    pub(super) fn run_armed_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+    pub(super) fn run_armed_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>, firing: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.kernel().ensure_trait_loaded(trait_name)?;
         let mail = self.thread_session().is_none() && self.kernel().tick_sessions(trait_name).is_some();
         let mut runs: Vec<DispatchRun> = Vec::new();
         for (session, event) in events {
             if let Some(viewer) = session.as_ref().filter(|_| mail) {
-                self.mail_armed_event(trait_name, viewer, event);
+                self.mail_armed_event(trait_name, viewer, event, firing);
                 continue;
             }
             let _owner = match &session {

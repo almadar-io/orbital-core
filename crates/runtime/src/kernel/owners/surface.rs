@@ -135,10 +135,12 @@ impl OwnerPool {
         held || self.parked.lock().turns.iter().any(|parked| parked.who == who && !parked.turn.abandoned)
     }
 
-    /// The viewer sessions with an owner message waiting in some mailbox.
+    /// The viewer sessions with an owner message waiting in some mailbox, running on another process, or a turn of their
+    /// own process parked on host asks.
     fn sessions_with_mail(&self) -> std::collections::HashSet<String> {
         let mut sessions = std::collections::HashSet::new();
-        self.procs.each(|_, proc| sessions.extend(proc.queue.iter().filter_map(|message| message.requesting_session().map(str::to_string))));
+        self.procs.each(|_, proc| sessions.extend(proc.queue.iter().filter_map(OwnerMessage::requesting_session).chain(proc.serving.as_ref()).map(|session| session.to_string())));
+        sessions.extend(self.askers.lock().iter().filter_map(|asker| asker.process.viewer_id().map(str::to_string)));
         sessions
     }
 

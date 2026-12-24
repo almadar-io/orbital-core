@@ -36,6 +36,9 @@ fn rows_program() -> serde_json::Value {
             { "name": "Line", "linkedEntity": "Job",
               "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "WORK" }] } },
+            { "name": "Own", "linkedEntity": "Job",
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                   { "from": "idle", "to": "idle", "event": "WORK" }] } }],
         "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] })
 }
@@ -355,7 +358,16 @@ fn control_an_untagged_follower_adds_nothing_to_the_frame() {
 }
 
 fn never_run() -> ViewerDispatch {
-    let name = DispatchName::Event { trait_name: "Line".into(), event: "WORK".into() };
+    never_run_of("Line")
+}
+
+/// A dispatch to `Own`, on no boot page: the session's own instance, so its mailbox takes it.
+fn session_dispatch() -> ViewerDispatch {
+    never_run_of("Own")
+}
+
+fn never_run_of(trait_name: &str) -> ViewerDispatch {
+    let name = DispatchName::Event { trait_name: trait_name.into(), event: "WORK".into() };
     let start = DispatchStart::new(name, |_| unreachable!("a held mailbox runs nothing"));
     ViewerDispatch::new(None, None, start)
 }
@@ -379,7 +391,7 @@ fn guest_dispatch_from_frame(sender: &'static str) -> Reached {
         pool.procs.with(&viewer(), |proc| proc.held = 1);
         waits_on_frame(&pool, &viewer(), "f");
         let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, frame(sender), None, None)));
-        let told = reply_told(turn.post_dispatch(never_run(), PostTo::Guest { calls_back: false }));
+        let told = reply_told(turn.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false }));
         Reached { queued: queue_len(&pool, &viewer()), told }
     })
 }
@@ -416,6 +428,32 @@ fn route_post_from_frame(sender: &'static str) -> String {
     })
 }
 
+/// A viewer's dispatch to the boot-page trait `Line`, by the work of frame `sender`, the program held and waiting on `f`.
+fn boot_page_dispatch_from_frame(sender: &'static str) -> Reached {
+    bounded(move || {
+        let kernel = keyed_rows();
+        kernel.viewer_owner("v").expect("a served program has session kernels");
+        let pool = Arc::clone(kernel.owner_pool());
+        hold_mailbox(&pool, &ProcessId::Program);
+        pool.procs.with(&ProcessId::Program, |proc| proc.held = 1);
+        waits_on_frame(&pool, &ProcessId::Program, "f");
+        let before = queue_len(&pool, &ProcessId::Program);
+        let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, frame(sender), None, None)));
+        let told = reply_told(turn.post_dispatch(never_run(), PostTo::Viewer));
+        Reached { queued: queue_len(&pool, &ProcessId::Program) - before, told }
+    })
+}
+
+#[test]
+fn a_viewers_dispatch_to_a_boot_page_trait_is_refused_where_the_program_waits_on_its_frame() {
+    boot_page_dispatch_from_frame("f").assert_refused();
+}
+
+#[test]
+fn control_a_viewers_dispatch_to_a_boot_page_trait_is_queued_at_the_program() {
+    boot_page_dispatch_from_frame("g").assert_queued();
+}
+
 // H2, hop 4 (completion route). A queued post ends "nothing is runnable"; a refused one never enters the mailbox.
 #[test]
 fn a_completion_route_dispatch_of_a_frames_work_carries_the_frame() {
@@ -442,7 +480,7 @@ fn call_from_v(kernel: &RuntimeKernel) -> (crate::kernel::Turn<'_>, DispatchCont
 
 fn post_to_v(kernel: &RuntimeKernel, from: Mailbox, sender: Sender) -> Reached {
     let turn = kernel.host_turn(Some("v")).in_message(Some(from));
-    let told = reply_told(turn.post_dispatch(never_run().sent_by(sender, &Origin::root()), PostTo::Viewer));
+    let told = reply_told(turn.post_dispatch(session_dispatch().sent_by(sender, &Origin::root()), PostTo::Viewer));
     Reached { queued: queue_len(kernel.owner_pool(), &viewer()), told }
 }
 
@@ -477,7 +515,7 @@ fn guest_work_post_to_a_parked_caller(answered: fn(crate::kernel::Answering) -> 
         let _entry = pool.note_asking(&kernel.mailbox_turn(called), ProcessId::viewer("probe"), ask);
         let answering = answered(crate::kernel::Answering::of(ask, 1, Some(pool.id()), true));
         let posting = kernel.host_turn(Some("v")).answering(&answering);
-        let told = reply_told(posting.post_dispatch(never_run(), PostTo::Guest { calls_back: false }));
+        let told = reply_told(posting.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false }));
         Reached { queued: queue_len(&pool, &viewer()), told }
     })
 }
@@ -519,7 +557,7 @@ fn unwaited_post_serving(serves: &'static str) -> Reached {
         pool.procs.with(&viewer(), |proc| proc.held = 1);
         waits_on_frame(&pool, &viewer(), "f");
         let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, line("k1"), None, None)));
-        let dispatch = never_run().sent_by(Sender::DoesNotWait, &Origin::root().also(frame_work(serves)));
+        let dispatch = session_dispatch().sent_by(Sender::DoesNotWait, &Origin::root().also(frame_work(serves)));
         let told = reply_told(turn.post_dispatch(dispatch, PostTo::Viewer));
         Reached { queued: queue_len(&pool, &viewer()), told }
     })
@@ -663,7 +701,7 @@ fn may_await_with_a_queued_tick(due: bool) -> bool {
         waits_on_frame(&pool, &line("k1"), "f");
         pool.procs.with(&line("k1"), |proc| {
             proc.held = 1;
-            proc.queue.push_back(OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, context: Arc::default() });
+            proc.queue.push_back(OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() });
         });
         let ask = super::super::process_drive::AskId::mint();
         let _entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, frame("f"), None, None)), viewer(), ask);
@@ -788,8 +826,8 @@ fn every_message_kind_has_one_origin() {
             let (reply, _waiting) = pool.viewer_dispatches_reply_to();
             Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin })
         };
-        let tick_message = |due: bool| OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, context: Arc::default() };
-        let due_tick = |waiter| OwnerMessage::DueTick { trait_name: "Driver".to_string(), tick: "t".to_string(), waiter, asked_by_host: None, context: Arc::default() };
+        let tick_message = |due: bool| OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() };
+        let due_tick = |waiter| OwnerMessage::DueTick { trait_name: "Driver".to_string(), tick: "t".to_string(), waiter, asked_by_host: None, context: Arc::default(), join: None };
 
         assert_origin(&OwnerMessage::Deliver(Box::new(SentUnit::resting_at("Line", "k1"))), &[]);
         assert_origin(&tick_message(true), &[tick_work()]);

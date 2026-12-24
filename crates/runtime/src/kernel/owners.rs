@@ -54,7 +54,7 @@ use run::{owner_label, Unrun};
 use parked::{ParkCounts, ParkedTurns};
 use host_asks::{Asked, Asker};
 use calls::{CallCounts, Called};
-use due_ticks::{DueTicks, Restarted};
+use due_ticks::{DueTicks, Restarted, TickMail};
 // test-only names
 #[cfg(test)]
 use host_asks::AskingHold;
@@ -101,16 +101,10 @@ impl OwnerClass {
 }
 
 impl RuntimeKernel {
-    /// The owner class of `trait_name`'s state. A keyed trait is a row owner wherever it is mounted.
+    /// The owner class of `trait_name`'s state, as the registration stored it; a name no program holds has no
+    /// declaration and is a session's.
     pub fn owner_class(&self, trait_name: &str) -> OwnerClass {
-        let declared = self.program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
-        if declared == Some(orbital_core_base::schema::types::StepOwner::Row) || (declared.is_none() && self.program().listeners.is_keyed(trait_name)) {
-            OwnerClass::Row
-        } else if self.program_wide(trait_name) || self.orbital_of_trait(trait_name).is_some_and(|orbital| self.io.is_store_driver(&orbital)) {
-            OwnerClass::Shared
-        } else {
-            OwnerClass::Session
-        }
+        self.program().owner_classes.get(trait_name).copied().unwrap_or(OwnerClass::Session)
     }
 
     /// `{ traits: [{ trait, owner }], edges: [{ event, from?, to, triggers, keyed, crossing }] }`, each list in name
@@ -227,8 +221,9 @@ pub(crate) enum OwnerMessage {
     /// A delivery along a crossing edge: a call nobody waits on. It carries what a call carries but the reply (P-058 W3).
     Deliver(Box<SentUnit>),
     /// `due`: sent by a due tick's firing, which stays open until this firing on the receiver ends. `context` is the sender's,
-    /// in the session that armed the rows (`None` for the program session).
-    Tick { trait_name: String, tick: String, rows: Vec<(String, String)>, due: bool, context: Arc<super::viewer_dispatch::RunContext> },
+    /// in the session that armed the rows (`None` for the program session). `join` names the asked firing a session's
+    /// tick answers.
+    Tick { trait_name: String, tick: String, rows: Vec<(String, String)>, due: bool, mail: TickMail, join: Option<u64>, context: Arc<super::viewer_dispatch::RunContext> },
     /// A host's answer to a keyed ask one of this owner's rows made, run by the sink that booked the ask.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Completion(OwnerCompletion),
@@ -237,7 +232,7 @@ pub(crate) enum OwnerMessage {
     /// One tick a tick pass found due (P-058 L4): fired over its trait's rows in the program session, as a message of
     /// its own. The one door of every due tick: the timer's and a host's own pass alike; a pass that wants what the
     /// tick moved waits on `waiter`.
-    DueTick { trait_name: String, tick: String, waiter: Option<Box<DueWaiter>>, asked_by_host: Option<u64>, context: Arc<super::viewer_dispatch::RunContext> },
+    DueTick { trait_name: String, tick: String, waiter: Option<Box<DueWaiter>>, asked_by_host: Option<u64>, context: Arc<super::viewer_dispatch::RunContext>, join: Option<u64> },
     /// The rest of a cascade this owner's turn yielded (P5-1b): at the front of its mailbox, never refused by the bound.
     /// The ask is the one its message was admitted for ([`OwnerMessage::for_ask`]): every later piece of that message
     /// is admitted as its first was.

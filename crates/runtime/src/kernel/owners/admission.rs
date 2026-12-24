@@ -134,10 +134,10 @@ impl OwnerPool {
                     let step = self.due_ticks.book.lock().chain_ended(&(trait_name, tick));
                     self.firing_moved(step);
                 }
-                OwnerMessage::Tick { trait_name, tick, due: true, .. } => {
+                OwnerMessage::Tick { trait_name, tick, due: true, join, .. } => {
                     tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), trait_name = %trait_name, tick = %tick, why = WAIT_CYCLE, "owner:tick-part-refused");
                     self.sends_refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let step = self.due_ticks.book.lock().chain_ended(&(trait_name, tick));
+                    let step = self.due_ticks.book.lock().part_ended(&(trait_name, tick), join);
                     self.firing_moved(step);
                 }
                 OwnerMessage::Pass(pass) => self.refuse_call_of(pass.call.key(), WAIT_CYCLE.to_string()),

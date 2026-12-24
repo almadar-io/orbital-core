@@ -27,6 +27,8 @@ pub(crate) struct ProgramSnapshot {
     /// The traits the program session steps: `stepOwner` where a trait states it, else the traits mounted on a `boot` endpoint
     /// and on no other page (EXEC-DIST-9, EXEC-OWNER-1).
     pub(crate) boot_traits: Arc<HashSet<String>>,
+    /// Each trait's owner class (EXEC-BOUND-9), set at publish.
+    pub(crate) owner_classes: Arc<HashMap<String, super::owners::OwnerClass>>,
     /// The traits mounted on a server endpoint and on no client page (EXEC-CONC-10).
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
     /// The traits listed on, or embedded by a trait listed on, any protocol endpoint page (EXEC-ENDPOINT-3).
@@ -138,6 +140,7 @@ impl ProgramSnapshot {
             trait_homes: Arc::clone(&self.trait_homes),
             endpoint_traits: Arc::clone(&self.endpoint_traits),
             boot_traits: Arc::clone(&self.boot_traits),
+            owner_classes: Arc::clone(&self.owner_classes),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
             endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
             page_listed_traits: Arc::clone(&self.page_listed_traits),
@@ -400,6 +403,7 @@ impl RuntimeKernel {
             );
         }
         next.keeps_roster = next.schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some());
+        next.owner_classes = Arc::new(self.owner_classes_of(&next));
         *self.registry.program.write() = Arc::new(next);
         self.program_memo.forget_plans();
     }
@@ -423,6 +427,7 @@ mod next_copy_tests {
             trait_homes,
             endpoint_traits,
             boot_traits,
+            owner_classes,
             server_endpoint_traits,
             endpoint_mounted_traits,
             page_listed_traits,
@@ -472,6 +477,7 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&trait_homes, &held.trait_homes));
         assert!(Arc::ptr_eq(&endpoint_traits, &held.endpoint_traits));
         assert!(Arc::ptr_eq(&boot_traits, &held.boot_traits));
+        assert!(Arc::ptr_eq(&owner_classes, &held.owner_classes));
         assert!(Arc::ptr_eq(&server_endpoint_traits, &held.server_endpoint_traits));
         assert!(Arc::ptr_eq(&endpoint_mounted_traits, &held.endpoint_mounted_traits));
         assert!(Arc::ptr_eq(&page_listed_traits, &held.page_listed_traits));

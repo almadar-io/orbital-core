@@ -92,11 +92,18 @@ pub struct RequestRun {
     pub payload: Value,
     pub plan: RequestPlan,
     session: Option<String>,
+    /// The traits this request addressed, when an outside caller posted it.
+    pub(crate) posted_to: Option<Arc<[String]>>,
     /// The admitted session, held for the run's life: a scratch session's frames go when it drops.
     _admitted: RequestSession,
 }
 
 impl RequestRun {
+    /// What the turn that steps this run is told of its caller ([`crate::kernel::Turn::posted_to`]).
+    pub fn posted_to(&self) -> Option<Arc<[String]>> {
+        self.posted_to.clone()
+    }
+
     /// The client's session the request runs in; `None` for a running step's own dispatch and a scratch one.
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
@@ -161,12 +168,11 @@ impl RuntimeKernel {
                 && self.session_lives.ask_identities.read().get(host_key).is_some_and(|asked| asked.program_step()))
     }
 
-    /// Whether a keyless call of `trait_name` is the program's: its declared `stepOwner` decides, else whether the
-    /// dispatch that asked was admitted as the program's.
-    pub(crate) fn keyless_call_is_programs(&self, trait_name: &str, programs_dispatch: bool) -> bool {
-        use orbital_core_base::schema::types::StepOwner;
+    /// Whether a keyless call of `trait_name` is the program's ([`super::viewer_scope::step_authority_of`]), for the
+    /// dispatch that asked: what `posted_to` it serves, and whether it was admitted as the program's.
+    pub(crate) fn keyless_call_is_programs(&self, trait_name: &str, programs_dispatch: bool, posted_to: Option<&Arc<[String]>>) -> bool {
         let declared = self.program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
-        declared.map_or(programs_dispatch, |owner| owner == StepOwner::Program)
+        super::viewer_scope::step_authority_of(posted_to, Some(trait_name), declared, programs_dispatch)
     }
 
     /// The browser-run seeds the browser posted with the state it stepped them from, because their step owes this host
@@ -422,7 +428,15 @@ impl crate::kernel::Turn<'_> {
             }
             RequestPlan::Discover { handlers, held }
         };
-        Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, _admitted: admitted })))
+        use crate::effects::response::RequestChannel;
+        let posted_to = matches!(caller.channel(), RequestChannel::Client | RequestChannel::ClientInput).then(|| -> Arc<[String]> {
+            match &plan {
+                RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => [trait_name.clone()].into(),
+                RequestPlan::Mount { seeds, .. } => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
+                RequestPlan::Discover { handlers, .. } => handlers.iter().cloned().collect(),
+            }
+        });
+        Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, posted_to, _admitted: admitted })))
     }
 
     /// The answer to an opened request, from the outcomes its dispatch made: the response folded from them, the frames

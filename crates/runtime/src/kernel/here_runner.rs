@@ -608,8 +608,7 @@ impl super::Turn<'_> {
             return Some((IoAnswer::Substrate(Err(pending)), None));
         };
         let pool = Arc::clone(kernel.owner_pool());
-        let viewer = context.session().or_else(|| context.asker().map(|asker| &**asker));
-        let receiver = kernel.completion_receiver(Some(site), None, viewer);
+        let receiver = kernel.completion_receiver_for(Some(site), None, context);
         let landing = super::scheduler::here::Landing::on(runner, |runner| runner.here_queue());
         let ticket = context.lineage().map(|lineage| lineage.ticket());
         let asked = super::Answering::of(super::AskId::mint(), dispatch, Some(pool.id()), false).unwaited();

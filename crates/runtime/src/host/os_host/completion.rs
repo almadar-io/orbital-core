@@ -979,10 +979,7 @@ impl DispatchScope {
         let frame = self.store_call(request);
         // Booked before the host answers, so work the host starts for the ask is begun in the asker's lineage.
         let requester = self.requester_of_ask(key, frame.clone());
-        let receiver = kernel.as_ref().map(|kernel| {
-            let viewer = requester.session_held().or_else(|| requester.asker_held());
-            kernel.completion_receiver(site_of(request), frame.as_deref(), viewer.as_deref())
-        });
+        let receiver = kernel.as_ref().map(|kernel| kernel.completion_receiver_for(site_of(request), frame.as_deref(), &requester.context));
         let mut hold = match (&frame, &kernel, &receiver) {
             (None, Some(kernel), Some(receiver)) => Some(kernel.hold_keys(vec![(receiver.clone(), key.clone())])),
             _ => None,
@@ -1973,8 +1970,11 @@ mod tests {
             "name": "Rows",
             "entity": { "name": "Ask", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "RowsHttp", "linkedEntity": "Ask",
+                "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } },
+                { "name": "RowsPage", "linkedEntity": "Ask",
                 "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [] } }],
-            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsHttp" }] }] }] }))
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "RowsHttp" }] },
+                { "name": "Front", "path": "/", "traits": [{ "ref": "RowsPage" }] }] }] }))
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default());
@@ -2004,6 +2004,28 @@ mod tests {
             entity_id: "store-9".to_string(),
             emit: CallRoutes::default(),
         }
+    }
+
+    fn page_site() -> CallSite {
+        CallSite { trait_name: "RowsPage".to_string(), ..rows_site() }
+    }
+
+    fn receiver_booked_for(sink: &KernelCompletionSink, asking: Requester, site: CallSite) -> Option<crate::kernel::process::ProcessId> {
+        let scope = sink.scope(Arc::new(asking));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(site)));
+        sink.requesters.lock().get("k").and_then(|(requester, _, _)| requester.receiver.clone())
+    }
+
+    #[test]
+    fn a_program_session_step_for_a_viewer_keeps_its_session_trait_completion_in_the_program() {
+        let (sink, _kernel) = served_sink();
+        assert_eq!(receiver_booked_for(&sink, requester(None, Some("tab-a")), page_site()), Some(crate::kernel::process::ProcessId::Program));
+    }
+
+    #[test]
+    fn control_a_viewers_session_trait_completion_goes_to_that_viewer() {
+        let (sink, kernel) = served_sink();
+        assert_eq!(receiver_booked_for(&sink, requester(Some("tab-a"), None), page_site()), kernel.viewer_owner("tab-a"));
     }
 
     fn recv_ask(key: &str) -> IoRequest {
@@ -2117,9 +2139,10 @@ mod tests {
     }
 
     // The ask is booked before the host sees it, so an answer the host mails resolves its owner from the booked requester:
-    // a viewer's ask completes on that viewer's session owner, never on the program's.
+    // a viewer's ask on its session's instance completes on that viewer's process. `RowsHttp` is boot-only, one
+    // program-wide instance, so its completion is the program's whoever asked.
     #[test]
-    fn a_completion_mailed_while_its_ask_is_being_answered_resolves_to_the_asking_viewers_owner() {
+    fn a_completion_mailed_while_its_ask_is_being_answered_resolves_to_the_instances_owner() {
         let (sink, kernel) = served_sink();
         let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         let scope = sink.scope(Arc::new(viewer));
@@ -2129,10 +2152,11 @@ mod tests {
                 *seen.borrow_mut() = Some(sink.owner_kernel("k"));
                 IoAnswer::ServiceDeferred
             },
-            &recv_ask_at("k", Some(rows_site())),
+            &recv_ask_at("k", Some(page_site())),
         );
         let during = seen.into_inner().expect("the host answered").expect("an owner resolved");
         assert_eq!(Some(during), kernel.viewer_owner("tab-a"));
+        assert_eq!(receiver_booked_for(&sink, requester(Some("tab-a"), None), rows_site()), Some(crate::kernel::process::ProcessId::Program));
     }
 
     // G-ORBITAL-CORE-307: a completion whose ask was never booked is refused and counted, never delivered to a receiver
@@ -2171,11 +2195,11 @@ mod tests {
         let (sink, kernel) = served_sink();
         let viewer = Requester { client_id: Some("tab".to_string()), ..requester(Some("tab-a"), None) };
         let scope = sink.scope(Arc::new(viewer));
-        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
+        let _ = scope.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(page_site())));
         let first = sink.requesters.lock().get("k").map(|(requester, _, _)| requester.receiver.clone()).expect("the ask is booked");
         assert_eq!(first, kernel.viewer_owner("tab-a"));
         let program = sink.scope(Arc::new(Requester::default()));
-        let _ = program.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(rows_site())));
+        let _ = program.answer(&|_: &IoRequest| IoAnswer::ServiceDeferred, &recv_ask_at("k", Some(page_site())));
         let second = sink.requesters.lock().get("k").map(|(requester, _, _)| requester.receiver.clone()).expect("the ask is booked");
         assert_eq!(second, Some(crate::kernel::process::ProcessId::Program), "the key's one entry names the latest booking's receiver");
     }
@@ -3445,7 +3469,7 @@ mod tests {
     /// Books `key` as an ask made at `site` does: its completion goes to the receiver the kernel names for that site.
     fn book(sink: &KernelCompletionSink, key: &str, site: &CallSite, viewer: Option<&str>) {
         let kernel = sink.kernel.upgrade().expect("the sink's kernel is alive");
-        let booked = Requester { receiver: Some(kernel.completion_receiver(Some(site), None, viewer)), ..Requester::default() };
+        let booked = Requester { receiver: Some(kernel.completion_receiver_for(Some(site), None, &crate::kernel::viewer_dispatch::RunContext::at_boundary(viewer.map(Arc::from)))), ..Requester::default() };
         sink.requesters.lock().insert(key.to_string(), (Arc::new(booked), false, None));
     }
 
@@ -3585,8 +3609,8 @@ mod tests {
         use crate::kernel::process::ProcessId;
         let (_sink, kernel, _ran) = lone_sink();
         let site = site(None, None);
-        assert_eq!(kernel.completion_receiver(Some(&site), None, Some("ana")), ProcessId::viewer("ana"));
-        assert_eq!(kernel.completion_receiver(Some(&site), None, None), ProcessId::Program);
+        assert_eq!(kernel.completion_receiver_for(Some(&site), None, &crate::kernel::viewer_dispatch::RunContext::at_boundary(Some(Arc::from("ana")))), ProcessId::viewer("ana"));
+        assert_eq!(kernel.completion_receiver_for(Some(&site), None, &crate::kernel::viewer_dispatch::RunContext::at_boundary(None)), ProcessId::Program);
     }
 
     #[test]

@@ -118,6 +118,94 @@ fn one_sessions_parked_tick_does_not_delay_another_sessions_tick() {
     }
 }
 
+/// Two tabs with a live stream each, and the beat parked on its ask in both.
+fn parked_beats() -> (EmbeddedServer, [u64; 2], Vec<(u64, ServerProgress)>) {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["ticks"][0]["effects"] = json!([["emit", "PULSED", {}], ["call-service", "svc", "work", {}]]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    let streams = ["tab-1", "tab-2"].map(|tab| {
+        server.mount_client(tab, "Source", vec!["Ticker".to_string()]);
+        server.open_live_stream(tab, None).expect("the client opens its stream")
+    });
+    fire(&server);
+    let parked: Vec<_> = std::iter::from_fn(|| server.next()).map(|(ticket, progress)| (ticket, progress.unwrap())).collect();
+    assert_eq!(parked.len(), 2);
+    (server, streams, parked)
+}
+
+fn answer_all(server: &EmbeddedServer, parked: Vec<(u64, ServerProgress)>) {
+    for (_, progress) in parked {
+        let ServerProgress::Await { flight, requests } = progress else { panic!("each session's beat asks the host") };
+        let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
+        assert!(matches!(server.resume(flight, replies).unwrap(), ServerProgress::Done(_)));
+    }
+    while server.next().is_some() {}
+}
+
+// EXEC-DIST-9: the end of the last turn a dropped session is owed ends it, with no tick pass and no timer.
+#[test]
+fn a_dropped_session_ends_when_its_parked_beat_ends() {
+    let (server, streams, parked) = parked_beats();
+    assert!(server.close_live_stream(streams[0]));
+    assert!(!server.kernel().session_ended("tab-1"), "a session with a parked turn was ended under it");
+    answer_all(&server, parked);
+    assert!(server.kernel().session_ended("tab-1"));
+}
+
+#[test]
+fn control_a_session_with_its_stream_open_outlives_its_parked_beat() {
+    let (server, _streams, parked) = parked_beats();
+    answer_all(&server, parked);
+    assert!(!server.kernel().session_ended("tab-1"));
+}
+
+#[test]
+fn an_asked_firing_answers_after_every_sessions_beat_ran() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    let (sent, result) = server.kernel().fire_due_tick("Ticker", "beat", None);
+    assert_eq!(sent, DueTickSent::Sent);
+    result.expect("a sent tick is answered").expect("the tick ran");
+    assert_eq!(stage_in(&server, Some("tab-1")), "seen");
+    assert_eq!(stage_in(&server, Some("tab-2")), "seen");
+}
+
+#[test]
+fn control_an_unasked_firing_is_not_held_open_by_a_parked_beat() {
+    let (server, _streams, _parked) = parked_beats();
+    assert_eq!(server.kernel().send_due_tick("Ticker", "beat"), DueTickSent::Sent);
+}
+
+fn asks(server: &EmbeddedServer) -> Vec<(u64, ServerProgress)> {
+    std::iter::from_fn(|| server.next()).map(|(ticket, progress)| (ticket, progress.unwrap())).collect()
+}
+
+// EXEC-TICK-10: a session's parked beat coalesces only that session's next beat.
+#[test]
+fn one_sessions_parked_beat_under_an_asked_pass_does_not_hold_another_sessions_next_beat() {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["ticks"][0]["effects"] = json!([["emit", "PULSED", {}], ["call-service", "svc", "work", {}]]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    server.drive_due(0);
+    let (sent, reply) = server.kernel().post_fired_tick("Ticker", "beat", None);
+    assert_eq!(sent, DueTickSent::Sent);
+    let mut first = asks(&server);
+    assert_eq!(first.len(), 2);
+    answer_all(&server, vec![first.pop().expect("one session's ask")]);
+
+    let request = server.drive_due(10).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("a parked session holds no other session's beat");
+    assert!(matches!(server.start("Source", request).unwrap(), ServerProgress::Done(_)));
+    let next = asks(&server);
+    assert_eq!(next.len(), 1, "control: the parked session's own next beat coalesces, the other's runs");
+
+    // The later firing's beat is still parked: the asked pass waits for its own firing's beats only.
+    answer_all(&server, first);
+    reply.expect("a sent tick is answered").wait().expect("the asked tick ran");
+}
+
 #[test]
 fn control_each_holding_session_steps_once_per_beat() {
     let mut program = serde_json::to_value(schema()).unwrap();
@@ -288,5 +376,34 @@ fn control_a_program_wide_ticks_emit_reaches_its_listener() {
     server.mount_client("tab-2", "Source", Vec::new());
     server.drive_due(0);
     assert_eq!(server.kernel().send_due_tick("Ticker", "beat"), DueTickSent::Sent);
+    assert_eq!(acted_frames(&server, ["tab-1", "tab-2"]), [1, 0]);
+}
+
+/// [`schema`] with `Ticker` on a deadline tick each session arms for its own row.
+fn deadline_schema() -> OrbitalSchema {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["entity"]["fields"] = json!([{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }]);
+    let ticker = &mut program["orbitals"][0]["traits"][0];
+    ticker["stateMachine"] = json!({
+        "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+        "events": [{ "key": "ARM", "name": "ARM" }, { "key": "PULSED", "name": "PULSED" }],
+        "transitions": [
+            { "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 0, "ms"]]] },
+            { "from": "armed", "to": "idle", "event": "PULSED", "effects": [["emit", "ACTED", {}]] }
+        ]
+    });
+    ticker["ticks"] = json!([{ "name": "fire", "at": "@entity.dueAt", "appliesTo": ["armed"], "effects": [["emit", "PULSED", {}]] }]);
+    from_json_value(&program).unwrap()
+}
+
+#[test]
+fn a_session_armed_deadline_row_ticks_emit_reaches_that_sessions_client() {
+    let server = EmbeddedServer::new(deadline_schema()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    crate::support::door::run(&server.kernel().host_turn(Some("tab-1")), "Ticker", None, "ARM", Value::Null).unwrap();
+    let (sent, result) = server.kernel().fire_due_tick("Ticker", "fire", None);
+    assert_eq!(sent, DueTickSent::Sent);
+    result.expect("a sent tick is answered").expect("the tick ran");
     assert_eq!(acted_frames(&server, ["tab-1", "tab-2"]), [1, 0]);
 }

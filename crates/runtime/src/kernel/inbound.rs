@@ -58,7 +58,7 @@ impl RuntimeKernel {
         };
         let payload = inbound_payload(&route, headers, raw_body, credential.as_deref());
         let visitor = self.enter_scratch_session();
-        let turn = self.host_turn(visitor.scratch_id());
+        let turn = self.host_turn(visitor.scratch_id()).posted_to(Some([route.trait_name.clone()].into()));
         #[cfg(feature = "std")]
         let lineage = Arc::new(super::mount_barrier::MountLineage::default());
         #[cfg(feature = "std")]
@@ -248,6 +248,8 @@ impl crate::kernel::Turn<'_> {
         raw_body: &str,
         credential: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        // A delivery is an outside caller's request to its hook's handler.
+        let _posted = self.enter_posted_to([route.trait_name.clone()].into());
         self.start_dispatch(&route.trait_name, None, &route.event, inbound_payload(route, headers, raw_body, credential), None, None)
     }
 
@@ -263,6 +265,7 @@ impl crate::kernel::Turn<'_> {
         credential: Option<&str>,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         let _asker = self.enter_asker(Some(Arc::from(session)));
+        let _posted = self.enter_posted_to([route.trait_name.clone()].into());
         self.start_dispatch_program(&route.trait_name, &route.event, inbound_payload(route, headers, raw_body, credential))
     }
 }
@@ -688,6 +691,35 @@ mod tests {
         .unwrap();
         kernel.register_schema(schema).unwrap();
         (cache, kernel)
+    }
+
+    // A hook's caller is outside the program, whatever its handler's `stepOwner` says.
+    #[test]
+    fn a_program_owned_hook_handler_has_no_authority_for_an_unnamed_delivery() {
+        let cache = Arc::new(InMemoryEntityCache::new());
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, KernelConfig::default());
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "OwnedApp", "inbound": ["billing"], "typeContractVersion": 1, "orbitals": [{
+                "name": "Bills",
+                "entity": { "name": "Plan", "persistence": "persistent", "collection": "plans",
+                    "access_waivers": { "create_server": "written by the program trait" }, "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "Hook", "linkedEntity": "Plan",
+                    "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
+                    "emits": [{ "event": "HOOK_ANSWERED" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "CALLED", "inbound": { "name": "billing", "answers": "HOOK_ANSWERED" } }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "CALLED", "effects": [
+                            ["persist", "create", "Plan", { "id": "p1" }], ["emit", "HOOK_ANSWERED", { "status": 200, "body": "{}" }]] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        let _ = kernel.deliver_inbound("billing", [], "{}", &NoSecrets);
+        assert!(cache.find("Plan", "p1").unwrap().is_none());
     }
 
     #[test]

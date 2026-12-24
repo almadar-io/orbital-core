@@ -212,9 +212,15 @@ impl RuntimeKernel {
         self.owner_pool().row_id(trait_name, row)
     }
 
-    /// The process that owns `trait_name`'s instance on `row` for work of `session`, decided by the trait's placement and
-    /// never by who asked: a scheduled row's own, the session's for a trait with one instance per session, else the
-    /// program's.
+    /// The session whose record holds `trait_name`'s instance `row` for a step in `session`: none for a program-wide trait
+    /// or a scheduled row, which are one instance for every session.
+    pub(in crate::kernel) fn record_session<'s>(&self, trait_name: &str, row: &str, session: Option<&'s str>) -> Option<&'s str> {
+        session.filter(|_| !self.program_wide(trait_name) && self.owner_of_site(trait_name, row) == ProcessId::Program)
+    }
+
+    /// The process that owns `trait_name`'s instance on `row`: a scheduled row's own, `session`'s for a trait with one
+    /// instance per session, else the program's. `session` is the one whose record holds the instance (the step's own),
+    /// never the asker's.
     pub(crate) fn owner_of_instance(&self, trait_name: &str, row: &str, session: Option<&str>) -> ProcessId {
         match (self.owner_of_site(trait_name, row), session) {
             (ProcessId::Program, Some(session)) if self.owner_class(trait_name) == OwnerClass::Session => ProcessId::viewer(session),
@@ -261,7 +267,8 @@ impl crate::kernel::Turn<'_> {
         let store_call_work = self.mailbox().is_some_and(|mailbox| mailbox.process.is_store_call());
         let here = if store_call_work { None } else { self.owner_index() };
         let row_name = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
-        let owner = self.kernel().owner_of_instance(trait_name, row_name, session.filter(|_| self.owner_index().is_some()));
+        // A turn of no process (a host's own thread) has no mailbox to cross from; every process, the program included, does.
+        let owner = self.kernel().owner_of_instance(trait_name, row_name, session.filter(|_| self.acting().is_some()));
         if store_call_work {
             return self.crossing(pool, trait_name, row, owner, parks, true);
         }

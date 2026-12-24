@@ -490,6 +490,34 @@ fn c44_a_keyed_row_is_created_only_where_create_admits() {
     assert_eq!(rows_after_keyed_on_guarded_slot("ok"), ["ok"]);
 }
 
+/// A request addressed to the unmade row `key` of `Slot`, whose `@create` admits only `ok`.
+fn host_entry_to_a_guarded_slot(key: &str) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, orbital_core_runtime::resumable::DispatchError> {
+    let mut program = schema(per_payload_key(), false);
+    let slot = &mut program["orbitals"][1]["entity"];
+    slot["persistence"] = json!("persistent");
+    slot["read_policy"] = json!(true);
+    slot["create_policy"] = json!(["=", "@entity.id", "ok"]);
+    slot["update_policy"] = json!(true);
+    slot["delete_policy"] = json!(true);
+    let k = crate::support::TestKernel::server().build(program);
+    run(&k.program_turn(), "PerKey", Some(key), "SEND", val(json!({ "n": 1 })))
+}
+
+#[test]
+fn a_direct_request_for_a_row_create_refuses_is_answered_as_denied() {
+    use orbital_core_base::failure::{FailureKind, Refusal};
+    let Err(orbital_core_runtime::resumable::DispatchError::Kernel(error)) = host_entry_to_a_guarded_slot("no") else {
+        panic!("the refused create must end the request with a kernel error");
+    };
+    assert_eq!((error.refusal(), error.failure()), (Refusal::DENIED, FailureKind::Denied), "{error}");
+}
+
+#[test]
+fn control_a_direct_request_for_a_row_create_admits_is_answered() {
+    let emitted = emits(&host_entry_to_a_guarded_slot("ok").unwrap());
+    assert_eq!(named(&emitted, "SENT").len(), 1, "{emitted:?}");
+}
+
 #[test]
 fn a_runtime_keyed_row_with_no_create_rule_is_refused_for_a_visitor() {
     let (k, _) = kernel(per_payload_key(), false);

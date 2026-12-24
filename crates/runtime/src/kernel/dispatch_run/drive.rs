@@ -272,6 +272,11 @@ impl crate::kernel::Turn<'_> {
     /// Post asker-turn work as a new entry of this kernel, a message of `session`'s process when one is named
     /// (EXEC-DIST-9), answering `done` when it ends.
     pub(in crate::kernel) fn post_own(&self, session: Option<String>, name: crate::kernel::viewer_dispatch::DispatchName, start: OwnStart, done: crate::kernel::guest_hosting::GuestLegDone) {
+        self.post_own_at(session, None, name, start, done)
+    }
+
+    /// [`Self::post_own`], addressed to the instance `target` names, so a scheduled row's work is that row's message.
+    pub(in crate::kernel) fn post_own_at(&self, session: Option<String>, target: Option<(&str, &str)>, name: crate::kernel::viewer_dispatch::DispatchName, start: OwnStart, done: crate::kernel::guest_hosting::GuestLegDone) {
         let done = crate::kernel::guests::owed(done);
         let entry = move |turn: &crate::kernel::Turn<'_>| -> Result<Progress<DispatchOutcomes>, DispatchError> {
             let mut continuation = RuntimeKernel::continuation_of(turn.run_of(Vec::new()));
@@ -282,7 +287,7 @@ impl crate::kernel::Turn<'_> {
         // The send reads its mailbox from the posting turn's session, not from the dispatch.
         let _session = session.as_deref().map(|name| self.enter_session(name));
         // A refused entry drops `done`, which answers.
-        let posted = self.post_entry_to(session, None, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, entry)));
+        let posted = self.post_entry_to(session, target, |prologue| DispatchStart::new(name, move |turn| prologue.enter(turn, entry)));
         if let Entry::Sent { reply, .. } = posted {
             reply.when_ready(|_| ());
         }

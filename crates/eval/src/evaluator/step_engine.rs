@@ -237,11 +237,14 @@ impl Prepared {
                     Code::Bool(value) => Value::Bool(*value),
                     Code::Number(value) => orbital_core_base::value::literal_number(*value),
                     Code::Text(value) => value.clone(),
-                    Code::Read(binding) => match ctx.resolve_binding(binding) {
-                        Some(value) => value,
-                        None if binding.starts_with("@trait.") => Value::string(binding.clone()),
-                        None => Value::Null,
-                    },
+                    Code::Read(binding) => {
+                        ctx.refuse_unread(binding)?;
+                        match ctx.resolve_binding(binding) {
+                            Some(value) => value,
+                            None if binding.starts_with("@trait.") => Value::string(binding.clone()),
+                            None => Value::Null,
+                        }
+                    }
                     Code::Path { base, segments } => registers[*base as usize]
                         .get_segments_owned(segments)
                         .unwrap_or(Value::Null),

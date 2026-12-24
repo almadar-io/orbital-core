@@ -4,6 +4,7 @@ use super::*;
 
 mod turn;
 pub use turn::{Turn, TurnFrame};
+pub(crate) use turn::{addresses, step_authority_of};
 
 const SCRATCH_PREFIX: &str = "scratch-";
 
@@ -48,7 +49,7 @@ pub(crate) struct RunContext {
     /// The dispatch's one `now` when the context was sent or called (EXEC-QUEUE-4).
     now: f64,
     /// The dispatch's locale when the context was sent or called.
-    locale: Option<String>,
+    locale: Option<Arc<String>>,
     /// The dispatch the work belongs to; a unit a run sends or calls keeps its sender's.
     dispatch: Option<DispatchRef>,
     /// The ledger of the step the unit runs in: the asks the unit makes are journaled in it. A context a host keeps, or a
@@ -61,7 +62,12 @@ pub(crate) struct RunContext {
     lineage: Option<Arc<super::mount_barrier::MountLineage>>,
     /// Where the client dispatch the work belongs to collects its `kernel/step "self"` outcomes.
     self_steps: Option<SelfSteps>,
+    /// The traits an outside caller's request addressed: a step on one is judged as that caller, whatever `stepOwner` says.
+    posted_to: PostedTo,
 }
+
+/// The traits an outside request addressed; `None` for work no outside caller posted.
+pub(crate) type PostedTo = Option<Arc<[String]>>;
 
 /// One client dispatch's self-step outcomes; `None` once the dispatch has taken them.
 pub(crate) type SelfSteps = Arc<orbital_core_base::sync::Mutex<Option<Vec<(String, ProcessEventResult)>>>>;
@@ -178,7 +184,7 @@ impl RunContext {
     /// This context stamped with the instant and locale of the dispatch it belongs to.
     #[cfg(test)]
     pub(crate) fn stamped(self, now: f64, locale: Option<String>) -> Self {
-        RunContext { now, locale, ..self }
+        RunContext { now, locale: locale.map(Arc::new), ..self }
     }
 
     /// The context of work no turn sent, born where it crossed into the kernel (a host thread's tick, a transport's session
@@ -197,7 +203,7 @@ impl RunContext {
 
     /// This context as the work of a request that entered in `locale`.
     pub(crate) fn in_locale(self, locale: Option<String>) -> Self {
-        RunContext { locale, ..self }
+        RunContext { locale: locale.map(Arc::new), ..self }
     }
 
     /// This context as the work of the dispatch `dispatch`.
@@ -310,6 +316,7 @@ impl RunContext {
             step: self.step.clone(),
             lineage: self.lineage.clone(),
             self_steps: self.self_steps.clone(),
+            posted_to: self.posted_to.clone(),
             scratch: std::sync::OnceLock::from(Arc::clone(self.run_scratch())),
         }
     }
@@ -347,12 +354,16 @@ impl RunContext {
         self.seam
     }
 
+    pub(crate) fn posted_to(&self) -> Option<&Arc<[String]>> {
+        self.posted_to.as_ref()
+    }
+
     pub(crate) fn now(&self) -> f64 {
         self.now
     }
 
     pub(crate) fn locale(&self) -> Option<&String> {
-        self.locale.as_ref()
+        self.locale.as_deref()
     }
 
     /// The dispatch the work belongs to.
@@ -764,7 +775,7 @@ impl crate::kernel::Turn<'_> {
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
         let scratch = if self.starts_in_its_scratch() { std::sync::OnceLock::from(self.scratch()) } else { std::sync::OnceLock::new() };
         let (now, locale) = self.stamp();
-        let context = RunContext { session, asker, asker_row: self.thread_asker_row(), host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale, dispatch: self.thread_dispatch(), lineage: self.thread_lineage(), self_steps: self.thread_self_steps(), scratch, ..RunContext::default() };
+        let context = RunContext { session, asker, asker_row: self.thread_asker_row(), host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale: locale.map(Arc::new), dispatch: self.thread_dispatch(), lineage: self.thread_lineage(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), scratch, ..RunContext::default() };
         self.kernel().fix_starting_view(&context);
         context
     }
@@ -1260,10 +1271,11 @@ impl crate::kernel::Turn<'_> {
             program_step: self.program_step(),
             seam: self.on_seam(),
             now,
-            locale,
+            locale: locale.map(Arc::new),
             dispatch: self.thread_dispatch(),
             lineage: self.thread_lineage(),
             self_steps: self.thread_self_steps(),
+            posted_to: self.thread_posted_to(),
             ..RunContext::default()
         }
     }

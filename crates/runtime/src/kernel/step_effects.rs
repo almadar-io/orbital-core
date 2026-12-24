@@ -372,14 +372,17 @@ impl crate::kernel::Turn<'_> {
         declared.filter(|owner| !tick || *owner == orbital_core_base::schema::types::StepOwner::Program)
     }
 
-    /// Whether the running step holds program authority: its trait's declared `stepOwner` decides, else the turn's
-    /// recorded program step. Authority only; never a choice of placement.
+    /// Whether the running step holds program authority ([`crate::kernel::viewer_scope::step_authority_of`]).
+    /// Authority only; never a choice of placement.
     pub(crate) fn step_holds_authority(&self) -> bool {
         self.authority_or(self.program_step())
     }
 
     fn authority_or(&self, recorded: bool) -> bool {
-        self.step_declared_owner().map_or(recorded, |owner| owner == orbital_core_base::schema::types::StepOwner::Program)
+        let declared = self.step_declared_owner();
+        let scratch = self.scratch();
+        let site = scratch.step_site.read();
+        self.step_authority(site.as_ref().map(|(trait_name, _)| trait_name.as_str()), declared, recorded)
     }
 
     /// Whether the running step's trait runs in the client (`[client]`): the step the read gate refuses an `@read server` entity (`entity_access::read_gate`).

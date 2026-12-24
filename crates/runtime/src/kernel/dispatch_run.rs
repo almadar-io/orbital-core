@@ -305,6 +305,11 @@ impl DispatchRun {
         self.context.session()
     }
 
+    /// The viewer the run works for, as its session or its asker.
+    pub(crate) fn step_viewer(&self) -> Option<&Arc<str>> {
+        self.context.step_viewer()
+    }
+
     pub(crate) fn locale(&self) -> Option<&str> {
         self.locale.as_deref()
     }

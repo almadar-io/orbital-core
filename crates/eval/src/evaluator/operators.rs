@@ -854,6 +854,7 @@ fn eval_node(expr: &SExpression, ctx: &BindingContext) -> EvalResult {
         // String - may be a binding reference
         SExpression::String(s) => {
             if s.starts_with('@') {
+                ctx.refuse_unread(s)?;
                 // Return Null for missing bindings (similar to JavaScript undefined)
                 // This allows guards to check for existence with != null
                 match ctx.resolve_binding_shared(s) {

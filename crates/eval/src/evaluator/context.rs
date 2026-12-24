@@ -23,6 +23,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
+/// The key `@user` carries when the viewer's row could not be read: why. No field name can spell it. While it is
+/// held, only `@user.id` is read; any other read of `@user` fails (EXEC-IDENTITY-1).
+pub const UNREAD_VIEWER: &str = "\u{1}unread";
+
 /// State of one `resolve_value` walk: the binding tokens being expanded (cycle bound) and the first typed
 /// argument mismatch an embedded operator call raised.
 #[derive(Default)]
@@ -969,7 +973,21 @@ impl BindingContext {
     }
 
     pub(crate) fn map_memo(&self) -> Option<&super::map_memo::SharedMapMemo> {
-        self.map_memo.as_ref()
+        self.map_memo.as_ref().filter(|_| !self.viewer_unread())
+    }
+
+    /// Whether `@user` is held without the viewer's row ([`UNREAD_VIEWER`]).
+    pub fn viewer_unread(&self) -> bool {
+        self.user.get(UNREAD_VIEWER).is_some()
+    }
+
+    /// The failure of reading the binding token `binding` while the viewer's row is unread.
+    pub(crate) fn refuse_unread(&self, binding: &str) -> Result<(), EvalError> {
+        let Some(rest) = binding.strip_prefix("@user") else { return Ok(()) };
+        if rest == ".id" || !(rest.is_empty() || rest.starts_with(['.', '['])) || !self.viewer_unread() {
+            return Ok(());
+        }
+        Err(EvalError::InvalidArgument("@user cannot be read: the row read failed".to_string()))
     }
 
     pub(crate) fn locale_stamp(&self) -> LocaleStamp {

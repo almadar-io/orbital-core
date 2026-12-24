@@ -27,6 +27,6 @@
         let tick = ("Timer".to_string(), "fire".to_string());
         kernel.owners.due_ticks.book.lock().open.insert(tick.clone(), 1);
         assert_eq!(kernel.next_deadline_ms(), None, "its firing is open: the row names no wake");
-        assert!(matches!(kernel.owners.due_ticks.ended(Some(Firing { tick, resumed: None, part: false }), None), FiringStep::Done), "the firing's last chain ended");
+        assert!(matches!(kernel.owners.due_ticks.ended(Some(Firing { tick, resumed: None, part: false, join: None }), None), FiringStep::Done), "the firing's last chain ended");
         assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "once the firing ends the row names the wake again");
     }

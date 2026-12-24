@@ -6,6 +6,11 @@ use crate::entity_source::InMemoryEntityCache;
 use orbital_core_base::json_value::from_json_value;
 
 fn desk() -> Arc<RuntimeKernel> {
+    desk_mounting(serde_json::json!([]))
+}
+
+/// The desk whose `INIT` runs `init`.
+fn desk_mounting(init: serde_json::Value) -> Arc<RuntimeKernel> {
     let schema: OrbitalSchema = from_json_value(&serde_json::json!({
         "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Desk",
@@ -15,7 +20,7 @@ fn desk() -> Arc<RuntimeKernel> {
                 "stateMachine": {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "events": [{ "key": "INIT", "name": "Init" }, { "key": "ADD", "name": "Add" }],
-                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }, { "from": "idle", "to": "idle", "event": "ADD" }]
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": init }, { "from": "idle", "to": "idle", "event": "ADD" }]
                 }
             }]
         }]
@@ -251,6 +256,18 @@ fn control_a_tick_leg_names_its_rows_and_the_held_states() {
 fn opened(kernel: &Arc<RuntimeKernel>, request: &EventRequest) -> Box<super::request::RequestRun> {
     let Ok(Opened::Run(run)) = kernel.program_turn().open_request("Desk", request, caller()) else { panic!("the request opens a run") };
     run
+}
+
+#[test]
+fn only_an_outside_callers_request_records_the_traits_it_addressed() {
+    let kernel = desk_mounting(serde_json::json!([["render-ui", "main", { "type": "button", "label": "Add", "action": "ADD" }]]));
+    let _mounted = kernel.program_turn().open_request("Desk", &mount("tab-1", 0), caller()).ok();
+    let posted = |client| {
+        let Ok(Opened::Run(run)) = kernel.program_turn().open_request("Desk", &add("tab-1"), RequestCaller { client, ..caller() }) else { panic!("the request opens a run") };
+        run.posted_to().map(|traits| traits.to_vec())
+    };
+    assert_eq!(posted(Some(true)), add("tab-1").target_trait.map(|name| vec![name]));
+    assert_eq!(posted(None), None, "control: the program's own door records nothing");
 }
 
 #[test]
