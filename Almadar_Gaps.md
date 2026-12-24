@@ -1022,7 +1022,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-649`
+Next code: `G-ORBITAL-CORE-654`
 
 - **G-ORBITAL-CORE-643** [architectural] — Owner class is recomputed per call and about nineteen kernel sites decide which process steps an instance from run-time context instead of one lookup computed at load (`owners/calls.rs`, `owners/mailbox.rs` `process_of`, `dispatch_run/units.rs`, `owners/due_ticks.rs`, `mount_ledger.rs`, `dispatch_run/entry.rs`, `deadlines.rs`, `keyed_parks.rs`, guests `session.rs`). Owner: orbital-core runtime. Symptom: a completion of a program-wide instance was stepped in the asking session's process since commit a316199c (2026-12-06). Reproduction: `os_host::completion::tests::a_request_whose_message_waits_behind_a_running_one_gets_its_own_answer` failed 4 runs in 20. Prevention rung: (3) verifiers, kernel parity compares the stepping process. P-097 item 8.11a.
   Pillar: 1. Severity: medium.
@@ -1109,6 +1109,31 @@ Next code: `G-ORBITAL-CORE-649`
   Validate-preventable: no.
 - **G-ORBITAL-CORE-635** [mechanical] Until Phase 8 commit 4, an endpoint-only trait with no `stepOwner` is stamped as the program for effects but not in its guards. Owner: orbital-core runtime. Symptom: a guard that names `@user.program` and the effects of the same step disagree about who is acting. Reproduction: none run. Prevention rung: none in validate; a kernel test through the endpoint door.
   Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-649** [mechanical] The base crate's lock wrapper (`crates/base/src/util/sync.rs`) keeps an arm for a build without `std` that cannot be reached: the base crate itself does not compile without `std` (204 errors, with or without the Layer 0 changes), so that arm is dead code that reads as a supported flavour. Owner: orbital-core base. Symptom: none at run time; a reader takes the no-`std` build for supported. Reproduction: build `orbital-core-base` with default features off (lab copy, 2026-12-24). Prevention rung: none in validate; delete the arm or make the flavour build.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-650** [architectural] One viewer dispatch spends about twice the allocator time on six scheduler threads that it spends on one (malloc and free 16.5 µs against 33.9 µs per dispatch, macOS `sample`, 12 clients, lab copy 2026-12-24), so the allocator, not the scheduler, is the largest single part of what six threads lose. Measured on macOS only; the system allocator differs on Linux, so the figure is to be taken again on a Linux server before any allocator change is chosen. Owner: orbital-core runtime (allocations per dispatch, and where a value allocated on one core is freed on another). Symptom: six threads give about 1.5 times one thread. Reproduction: lab benchmark `l0_throughput` at 1 and 6 slots under `sample`. Prevention rung: none in validate; the allocation pins hold the count, nothing holds the cross-core cost.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-651** [architectural] Every message writes reference counts that all cores share: `OwnerPool::proc_run` takes a weak reference to the pool per queued run (`crates/runtime/src/kernel/owners/run.rs`), and `ProcRun::turn` upgrades the pool and the program per turn; `program()` hands out a counted copy of the program snapshot at about 63 sites on a dispatch's path (`crates/runtime/src/kernel/program_snapshot.rs` ~:383, by reading, about 25 to 35 per dispatch). Each is a write to one cache line from every core. A review of the lab scheduler (2026-12-24, by reading, `owners/run.rs` of the lab copy) lists the rest of what one turn writes that every core shares: the runner read lock and its weak upgrade twice per turn (`surface.rs` ~:111), the kernel's strong count (`run.rs` ~:442), the `spare_turns` mutex twice (~:561, ~:586), the `turns` mutex (~:541), an unconditional `any_held_back.swap` (`due_ticks.rs` ~:306), `owed_work_ended` taking the session-lives mutex (`session_life.rs` ~:429), the ended-sessions read lock and two session-end mutexes for a session message, the host bell's mutex and counter on every turn (`deadlines.rs` ~:249), the mailbox map read lock several times, and its write lock when the mailbox goes idle. Owner: orbital-core runtime; planned in Layer 0 steps S3 and S5 of P-097 (the snapshot and the pool are borrowed for a turn). Symptom: throughput does not grow with cores. Reproduction: lab lock and contention probe, `l0_contention`. Prevention rung: none in validate; a wall on shared writes per message at the Layer 0 gate.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-652** [mechanical] (applies once Layer 0 step S2 of P-097 is in the product kernel; lab copy only on 2026-12-24) After a scheduler thread crashes outside a message in the window where a wake to look for work was already sent to it and no panic site lies between, the stale wake stays in that thread's parker and holds the count of looking threads one too high for that thread's next busy period. A delay in sending the next sleeper looking, never a lost runnable. Owner: orbital-core runtime (`crates/runtime/src/kernel/scheduler/idle.rs`, `threads.rs`). Symptom: one more runnable than needed waits behind a busy holder until a thread finishes its turn. Reproduction: by reading only (review of S2, low). Prevention rung: none in validate; the loom model would need a crashing holder.
+  Pillar: 2. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-653** [architectural] A runnable that a turn makes ready for its own thread waits in that thread's run-next slot until the turn ends (`crates/runtime/src/kernel/scheduler/threads.rs` `run_next`): it is on no queue, no other thread can take it and none is told, so with other threads asleep it waits for the rest of that one message. The slot is the fast path for a reply that readies the rest of its dispatch, and is unchanged by Layer 0 of P-097. The wait is bounded by one message and has never been measured in a real app; the kernel already times it (the run-next rows of the scheduler table), so a run of a real app can show its tail before anything is changed. Go lets another thread take its equivalent slot after a few microseconds. Owner: orbital-core runtime. Symptom: the rest of a dispatch runs late when the turn that readied it runs long, while other cores idle. Reproduction: by reading (independent review of step S2, 2026-12-24). Prevention rung: none in validate; a scheduler test with a long turn, a filled run-next slot and a sleeping thread.
+  Pillar: none. Severity: medium.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
