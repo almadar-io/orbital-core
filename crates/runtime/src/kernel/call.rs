@@ -119,27 +119,38 @@ impl crate::kernel::Turn<'_> {
 
 /// The calls of one kind that are open, so a registration of the program again can end them all ([`Down::ReRegistered`]).
 pub(crate) struct OpenCalls<T> {
-    slots: Mutex<Vec<std::sync::Weak<CallSlot<T>>>>,
+    slots: Arc<Listing<T>>,
 }
+
+/// The open calls by serial, shared with each listed slot so the call that ends takes itself out.
+type Listing<T> = Mutex<hashbrown::HashMap<u64, std::sync::Weak<CallSlot<T>>>>;
 
 impl<T> Default for OpenCalls<T> {
     fn default() -> Self {
-        OpenCalls { slots: Mutex::new(Vec::new()) }
+        OpenCalls { slots: Arc::new(Mutex::new(hashbrown::HashMap::new())) }
     }
 }
 
 impl<T> OpenCalls<T> {
-    /// `slot` is an open call; the calls that have ended since are forgotten.
-    pub(crate) fn enroll(&self, slot: &Arc<CallSlot<T>>) {
-        let mut slots = self.slots.lock();
-        slots.retain(|held| held.upgrade().is_some_and(|held| !held.ready()));
-        slots.push(Arc::downgrade(slot));
+    /// `slot` becomes an open call and is handed out. It is listed here, while nobody else can hold it: no end comes
+    /// before its listing, and it is in this list only. Its fill, or its drop unfilled, takes it out
+    /// ([`CallSlot::leave_open`]); enrolling looks at no other call.
+    pub(crate) fn open(&self, mut slot: CallSlot<T>) -> Arc<CallSlot<T>> {
+        // A call that has already ended is not open.
+        if slot.state.get_mut().filled {
+            return Arc::new(slot);
+        }
+        slot.listed = Some(Arc::downgrade(&self.slots));
+        let slot = Arc::new(slot);
+        self.slots.lock().insert(slot.serial, Arc::downgrade(&slot));
+        slot
     }
 
-    /// End every open call with `down`.
+    /// End every open call with `down`, in the order the calls were made.
     pub(crate) fn end_all(&self, down: &Down) {
-        let open = std::mem::take(&mut *self.slots.lock());
-        for slot in open.into_iter().filter_map(|held| held.upgrade()) {
+        let mut open: Vec<(u64, std::sync::Weak<CallSlot<T>>)> = std::mem::take(&mut *self.slots.lock()).into_iter().collect();
+        open.sort_unstable_by_key(|(serial, _)| *serial);
+        for slot in open.into_iter().filter_map(|(_, held)| held.upgrade()) {
             slot.fill(Err(down.clone()));
         }
     }
@@ -182,6 +193,8 @@ pub(crate) struct CallSlot<T> {
     landing: Option<Landing>,
     /// The token the host answers the callee's asks under, when the call is one a host-answered kernel sent.
     token: Option<u64>,
+    /// The open calls this one is listed in, set before the call is shared ([`OpenCalls::open`]).
+    listed: Option<std::sync::Weak<Listing<T>>>,
 }
 
 impl<T> Default for CallSlot<T> {
@@ -190,10 +203,26 @@ impl<T> Default for CallSlot<T> {
     }
 }
 
+impl<T> Drop for CallSlot<T> {
+    fn drop(&mut self) {
+        // A filled call already left when it was filled.
+        if !self.state.get_mut().filled {
+            self.leave_open();
+        }
+    }
+}
+
 impl<T> CallSlot<T> {
     pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
         let serial = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        CallSlot { serial, state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None }
+        CallSlot { serial, state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None, listed: None }
+    }
+
+    /// The call has ended: it leaves the open calls it is listed in, with no other call looked at.
+    fn leave_open(&self) {
+        if let Some(open) = self.listed.as_ref().and_then(std::sync::Weak::upgrade) {
+            open.lock().remove(&self.serial);
+        }
     }
 
     /// This slot as the call a host answers the callee's asks of under `token`.
@@ -227,6 +256,7 @@ impl<T> CallSlot<T> {
             self.ready.notify_all();
             std::mem::take(&mut state.wakes)
         };
+        self.leave_open();
         if let Some(landing) = &self.landing {
             landing.tap.note(&format!("call-landed:{}", landing.label));
         }
@@ -345,13 +375,55 @@ mod tests {
     #[test]
     fn every_open_call_ends_named_re_registered_and_an_ended_one_keeps_its_reply() {
         let calls: OpenCalls<u32> = OpenCalls::default();
-        let open: Arc<CallSlot<u32>> = Arc::default();
-        let answered: Arc<CallSlot<u32>> = Arc::default();
-        calls.enroll(&open);
-        calls.enroll(&answered);
+        let open = calls.open(CallSlot::default());
+        let answered = calls.open(CallSlot::default());
         answered.fill(Ok(3));
         calls.end_all(&Down::ReRegistered("again".to_string()));
         assert_eq!(open.reply(), Some(Err(Down::ReRegistered("again".to_string()))));
         assert_eq!(answered.reply(), Some(Ok(3)));
+    }
+
+    // EXEC-CONC-9a: a call that ends takes itself out of the open calls; enrolling a call looks at no other.
+    #[test]
+    fn an_ended_call_leaves_the_open_calls_by_itself() {
+        let calls: OpenCalls<u32> = OpenCalls::default();
+        let [filled, dropped, open] = [(); 3].map(|()| calls.open(CallSlot::default()));
+        let listed = || calls.slots.lock().len();
+        assert_eq!(listed(), 3);
+        filled.fill(Ok(1));
+        assert_eq!(listed(), 2, "a filled call stayed listed");
+        drop(dropped);
+        assert_eq!(listed(), 1, "a call dropped unfilled stayed listed");
+        assert!(calls.slots.lock().contains_key(&open.serial()), "control: the open call is still listed");
+    }
+
+    #[test]
+    fn a_call_that_ended_before_it_was_opened_is_not_listed() {
+        let calls: OpenCalls<u32> = OpenCalls::default();
+        let ended = CallSlot::default();
+        ended.fill(Ok(1));
+        let ended = calls.open(ended);
+        assert_eq!(calls.slots.lock().len(), 0);
+        assert_eq!(ended.reply(), Some(Ok(1)));
+    }
+
+    #[test]
+    fn open_calls_end_in_the_order_the_calls_were_made() {
+        let calls: OpenCalls<u32> = OpenCalls::default();
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let made: Vec<CallSlot<u32>> = (0..8).map(|_| CallSlot::default()).collect();
+        let serials: Vec<u64> = made.iter().map(CallSlot::serial).collect();
+        // Opened last-made first: the end order is the order made, not the order opened.
+        let _open: Vec<Arc<CallSlot<u32>>> = made
+            .into_iter()
+            .rev()
+            .map(|slot| {
+                let (ended, serial) = (Arc::clone(&ended), slot.serial());
+                slot.when_ready(Box::new(move || ended.lock().push(serial)));
+                calls.open(slot)
+            })
+            .collect();
+        calls.end_all(&Down::ReRegistered("again".to_string()));
+        assert_eq!(*ended.lock(), serials);
     }
 }

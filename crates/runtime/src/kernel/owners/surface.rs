@@ -322,11 +322,6 @@ impl RuntimeKernel {
         (held, 0)
     }
 
-    /// A dispatch that deferred keys has ended: its owners' postponed completions may run now.
-    pub(crate) fn wake_postponed(&self) {
-        self.owners.wake();
-    }
-
     /// The owner pool when its mailboxes run on scheduler threads, not on the calling thread.
     pub(in crate::kernel) fn owner_pool_on_threads(&self) -> Option<Arc<OwnerPool>> {
         Some(Arc::clone(self.owner_pool())).filter(|pool| pool.threads())

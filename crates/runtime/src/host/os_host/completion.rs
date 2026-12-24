@@ -914,6 +914,14 @@ pub struct DispatchScope {
     handle: crate::kernel::owners::HostHandle,
 }
 
+/// A key's booking went or was replaced. A completion of the key postponed in `receiver`'s mailbox waits on what the
+/// booking names (`completion_waits`), so that mailbox looks again.
+fn booking_changed(kernel: &RuntimeKernel, receiver: Option<&crate::kernel::process::ProcessId>) {
+    if let Some(receiver) = receiver {
+        kernel.owner_pool().wake_process(receiver);
+    }
+}
+
 /// `inner`'s answer to `request`, given where it is asked: on a scheduler thread only an ask that needs no I/O is
 /// answered (EXEC-CONC-3), so nothing here waits.
 fn answered_in_place(inner: &dyn Fn(&IoRequest) -> IoAnswer, request: &IoRequest) -> IoAnswer {
@@ -955,8 +963,9 @@ impl DispatchScope {
     /// host neither deferred it nor opened the stream.
     pub fn answer(&self, inner: &dyn Fn(&IoRequest) -> IoAnswer, request: &IoRequest) -> IoAnswer {
         if let IoRequest::CancelCall { key } = request {
-            if self.kernel.upgrade().is_some_and(|kernel| kernel.drop_reply_gate(key)) {
-                self.requesters.lock().remove(key);
+            if let Some(kernel) = self.kernel.upgrade().filter(|kernel| kernel.drop_reply_gate(key)) {
+                let dropped = self.requesters.lock().remove(key);
+                booking_changed(&kernel, dropped.as_ref().and_then(|(requester, _, _)| requester.receiver.as_ref()));
             }
         }
         // An Os ask is booked by its key alone: the booking ages and reports it even before a site routes its answer.
@@ -993,6 +1002,10 @@ impl DispatchScope {
         let served = serving(request, &requester);
         let previous = self.requesters.lock().insert(key.clone(), (requester, stream, ticket));
         let rebooked = previous.is_some();
+        let earlier = previous.as_ref().and_then(|(requester, _, _)| requester.receiver.clone());
+        if let Some(kernel) = &kernel {
+            booking_changed(kernel, earlier.as_ref());
+        }
         if let (Some((wanted, offering, _)), Some(kernel)) = (&held, &kernel) {
             kernel.hold_reply(offering.as_deref().unwrap_or(kernel), key, wanted.clone());
         }
@@ -1006,11 +1019,16 @@ impl DispatchScope {
             if let (Some(_), Some(kernel)) = (&held, &kernel) {
                 kernel.drop_reply_gate(key);
             }
-            let mut requesters = self.requesters.lock();
-            match previous {
-                Some(previous) => requesters.insert(key.clone(), previous),
-                None => requesters.remove(key),
-            };
+            {
+                let mut requesters = self.requesters.lock();
+                match previous {
+                    Some(previous) => requesters.insert(key.clone(), previous),
+                    None => requesters.remove(key),
+                };
+            }
+            if let Some(kernel) = &kernel {
+                booking_changed(kernel, earlier.as_ref());
+            }
         }
         if open {
             if let Some(hold) = hold.take() {

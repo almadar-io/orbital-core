@@ -64,3 +64,17 @@
         let outcomes = reply.wait().expect("the mount runs");
         assert!(outcomes.iter().all(|(name, _)| name == "Page"), "{outcomes:?}");
     }
+
+    // EXEC-CONC-15: a dispatch that ends looks at no mailbox that waits on nothing of it. On the calling-thread scheduler,
+    // where every start the mount causes has run before the wait returns.
+    #[test]
+    fn a_dispatch_that_ends_looks_at_no_bystanders_mailbox() {
+        let kernel = mounting_desk_on(true);
+        let bystander = ProcessId::viewer("bystander");
+        kernel.proc_command(&ProcCommand::Create { kind: "session".into(), key: "bystander".into() }, &ProcessId::Program).expect("made");
+        let wakes = || kernel.owners.procs.with(&bystander, |proc| proc.wakes).expect("a made process keeps its mailbox");
+        let before = wakes();
+        kernel.post_route_mount(&kernel.program_turn(), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Program).wait().expect("the mount runs");
+        kernel.settle_host_work();
+        assert_eq!(wakes(), before, "the mount woke a mailbox that waits on nothing of it");
+    }

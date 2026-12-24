@@ -320,12 +320,11 @@ pub(super) struct Proc {
     pub(super) pass_sent_ns: Option<u64>,
     /// The pick rank of the queue as it stands, read by the schedulers without taking the processes' lock.
     pub(super) rank: Arc<std::sync::atomic::AtomicU8>,
-    /// Its last scan met a completion, which may wait on a session's turn: a session turn's end wakes it.
-    pub(super) completions: bool,
     /// The turns of this process parked on a call: no message of it but a call and a parked turn's rest runs meanwhile.
     pub(super) held: usize,
-    /// `held` as the other processes read it without taking this process's lock.
-    held_seen: Arc<std::sync::atomic::AtomicUsize>,
+    /// The mailboxes whose queued completion waits for `held` to reach zero: each read "held" under this lock and listed
+    /// itself in the same critical section, so the release that empties `held` wakes exactly these. None until one reads.
+    pub(super) hold_waiters: Option<Box<hashbrown::HashSet<ProcessId>>>,
     /// Set under the process's lock before it leaves the table: a finder holding it looks again.
     pub(super) dead: bool,
     /// The instances parked called units hold (P-058 L2): no call to one runs until its unit's rest has run.
@@ -362,15 +361,14 @@ pub(super) struct Procs {
     next_seq: std::sync::atomic::AtomicU64,
 }
 
-/// A process's mailbox and the lock-free view of its hold.
+/// A process's mailbox.
 pub(super) struct Slot {
     pub(super) proc: orbital_core_base::sync::Mutex<Proc>,
-    pub(super) held: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), completions: false, held: 0, held_seen: Arc::new(std::sync::atomic::AtomicUsize::new(0)), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, serving: None, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0 }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, serving: None, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0 }
     }
 
     /// Put `message` in the mailbox where `how` says.
@@ -449,21 +447,35 @@ impl Proc {
 
 impl Slot {
     fn new() -> Arc<Slot> {
-        let proc = Proc::new();
-        let held = Arc::clone(&proc.held_seen);
-        Arc::new(Slot { proc: orbital_core_base::sync::Mutex::new(proc), held })
+        Arc::new(Slot { proc: orbital_core_base::sync::Mutex::new(Proc::new()) })
     }
 }
 
 impl Proc {
     pub(super) fn hold_up(&mut self) {
         self.held += 1;
-        self.held_seen.store(self.held, std::sync::atomic::Ordering::Release);
     }
 
-    pub(super) fn hold_down(&mut self) {
+    /// One hold less; answers the mailboxes to wake once none is left, for the caller to wake off this lock.
+    #[must_use = "the waiters are woken by the caller once this lock is dropped"]
+    pub(super) fn hold_down(&mut self) -> Vec<ProcessId> {
         self.held = self.held.saturating_sub(1);
-        self.held_seen.store(self.held, std::sync::atomic::Ordering::Release);
+        match self.held {
+            0 => self.hold_waiters.take().map(|waiters| waiters.into_iter().collect()).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether a turn of this process is parked on a call; `reader`, when it is, is woken once none is.
+    pub(super) fn held_for(&mut self, reader: &ProcessId) -> bool {
+        if self.held == 0 {
+            return false;
+        }
+        let waiters = self.hold_waiters.get_or_insert_with(Default::default);
+        if !waiters.contains(reader) {
+            waiters.insert(reader.clone());
+        }
+        true
     }
 
     fn idle(&self) -> bool {

@@ -314,31 +314,18 @@ impl OwnerPool {
     /// message of a process whose own message is parked on a call or a host ask is postponed the same way: a process's
     /// messages wait for it, and its siblings on the kernel run meanwhile. `facts` is what the queued completions wait
     /// on, `None` with no host. While a recording is followed, a message that records an entry waits for `replayed` too.
-    pub(super) fn runnable_at(&self, proc: &mut Proc, facts: Option<&CompletionFacts>, replayed: Option<&dyn Fn() -> bool>) -> Option<usize> {
-        let mut met_completion = false;
-        let at = proc.queue.iter().position(|message| {
+    pub(super) fn runnable_at(&self, proc: &Proc, facts: Option<&CompletionFacts>, replayed: Option<&dyn Fn() -> bool>) -> Option<usize> {
+        proc.queue.iter().position(|message| {
             self.admits_under_hold(proc, message)
                 && match message {
-                    OwnerMessage::Completion(completion) => match facts {
-                        Some(facts) => {
-                            met_completion = true;
-                            facts.of(completion) == Some(false)
-                        }
-                        None => true,
-                    },
+                    OwnerMessage::Completion(completion) => facts.is_none_or(|facts| facts.of(completion) == Some(false)),
                     // Host work waiting for its process runs after an end of its session already sent, which a mount it
                     // carries then revives (EXEC-DIST-9).
                     OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
                     _ => true,
                 }
                 && (!message.records() || replayed.is_none_or(|admits| admits()))
-        });
-        if met_completion {
-            proc.completions = true;
-        } else if at.is_none() {
-            proc.completions = false;
-        }
-        at
+        })
     }
 }
 

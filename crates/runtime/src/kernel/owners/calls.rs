@@ -93,15 +93,17 @@ pub(crate) struct OwnerCall {
 }
 
 impl OwnerCall {
-    pub(super) fn new(slot: Arc<CalledSlot>, pool: &Arc<OwnerPool>, turn: &crate::kernel::Turn<'_>) -> Self {
+    /// The two ends of a call `turn` sends: the callee's, and the slot its caller reads. `slot` is one of `pool`'s open
+    /// calls from here on.
+    pub(super) fn new(slot: CalledSlot, pool: &Arc<OwnerPool>, turn: &crate::kernel::Turn<'_>) -> (Self, Arc<CalledSlot>) {
         let from = turn.origin().also(Work::Call(slot.serial()));
+        let slot = pool.calls_open.open(slot);
         let callee = super::call::Callee::new(
-            slot,
+            Arc::clone(&slot),
             "the owner ended before it stepped the unit it was called for",
             "the owner's step of the unit it was called for panicked; the message was dropped",
         );
-        pool.calls_open.enroll(callee.slot());
-        OwnerCall { _open: OpenCount(Arc::downgrade(pool)), callee, from }
+        (OwnerCall { _open: OpenCount(Arc::downgrade(pool)), callee, from }, slot)
     }
 
     pub(crate) fn answer(self, reply: Called) {
@@ -313,9 +315,8 @@ impl crate::kernel::Turn<'_> {
     pub(in crate::kernel) fn send_call(&self, pool: &Arc<OwnerPool>, to: ProcessId, unit: super::dispatch_run::CalledUnit) -> PendingCall {
         let what = format!("{}:{}", unit.trait_name(), unit.event());
         let landing = self.call_landing(|| what.clone());
-        let slot = Arc::new(CalledSlot::new(what, landing).tokened(unit.token()));
         pool.calls.lock().open += 1;
-        let call = OwnerCall::new(Arc::clone(&slot), pool, self);
+        let (call, slot) = OwnerCall::new(CalledSlot::new(what, landing).tokened(unit.token()), pool, self);
         tracing::trace!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %unit.trait_name(), event = %unit.event(), to = %to.spelled(), from = ?self.owner_index(), "owner:call");
         // Judged and put under one lock, as a dispatch is.
         match pool.deposit(&to, OwnerMessage::Call(Box::new(unit), call), Deposit::Bounded) {

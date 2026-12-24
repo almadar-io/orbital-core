@@ -85,16 +85,21 @@ impl LaterJoin {
     /// Start `later`; false when the turn holds no driver to start it on, so it can only be dropped.
     pub(crate) fn start(&mut self, kernel: &RuntimeKernel, later: &[crate::resumable::PendingRequest]) -> bool {
         let Some(held) = self.parked.turn.as_mut().and_then(|turn| turn.held.take()) else { return false };
-        let unawaited = {
+        let (unawaited, marked) = {
             let mut answers = self.waiting.lock();
             answers.left += later.len();
-            if answers.answering.is_none() {
+            let marked = answers.answering.is_none();
+            if marked {
                 let (pool, process, ask) = (Arc::clone(&self.parked.pool), self.parked.who.clone(), self.parked.asked.ask());
                 pool.procs.with_or_new(&process, |proc| proc.answering.push(ask));
                 answers.answering = Some(HostAnswering { pool, process, ask });
             }
-            !later.is_empty() && answers.landing.is_none()
+            (!later.is_empty() && answers.landing.is_none(), marked)
         };
+        // A message sent under the ask before it was marked as being answered is admitted from now on: its mailbox looks again.
+        if marked {
+            self.parked.pool.wake_process(&self.parked.who);
+        }
         // Held before the work starts, so no drain reads the pool Idle while it is out. No answer of `later` has landed yet.
         if unawaited {
             let landing = landing_on(&self.parked.pool);

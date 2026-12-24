@@ -1262,9 +1262,9 @@
         let kernel = keyed_rows();
         let _ = kernel.viewer_owner("viewer");
         let pool = Arc::clone(&kernel.owners);
-        let slot = Arc::new(CalledSlot::default());
         pool.calls.lock().open += 1;
-        drop(OwnerCall::new(Arc::clone(&slot), &pool, &kernel.program_turn()));
+        let (call, slot) = OwnerCall::new(CalledSlot::default(), &pool, &kernel.program_turn());
+        drop(call);
         assert!(super::super::scheduler::host_wait::wait_for_reply(Some(&pool), &slot).expect("outside a turn").is_err(), "the caller was not woken with a failure");
         assert_eq!(kernel.owner_call_counts(), (0, 0));
     }
@@ -1348,15 +1348,15 @@
         let kernel = keyed_rows();
         let _ = kernel.viewer_owner("viewer");
         let pool = Arc::clone(&kernel.owners);
-        let slot = Arc::new(CalledSlot::default());
         pool.calls.lock().open += 1;
+        let (call, slot) = OwnerCall::new(CalledSlot::default(), &pool, &kernel.program_turn());
         let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&woken);
         slot.when_ready(Box::new(move || {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 0, "woken before any reply");
-        drop(OwnerCall::new(Arc::clone(&slot), &pool, &kernel.program_turn()));
+        drop(call);
         assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(slot.ready());
         assert!(super::super::scheduler::host_wait::wait_for_reply(Some(&pool), &slot).expect("outside a turn").is_err_and(|error| error.to_string().contains("owner ended")));
@@ -2079,7 +2079,7 @@
                 meanwhile: orbital_core_base::sync::Mutex::new(released.then(|| {
                     Box::new(move |runner: &Waits| {
                         runner.waits.store(false, Ordering::SeqCst);
-                        wake.wake();
+                        wake.wake_process(&ProcessId::Program);
                     }) as Box<dyn FnOnce(&Waits) + Send>
                 })),
                 ran: false.into(),
@@ -2180,4 +2180,72 @@
     #[test]
     fn control_an_answer_for_a_live_session_runs() {
         assert_eq!(answer_for("bo"), Ok(()));
+    }
+
+    /// `Desk` is program-wide: the completion of an ask session `ana` makes at it is mailed to the program's process.
+    fn desk_served() -> (Deferring, crate::resumable::CallSite, String) {
+        let served = deferring(json!({ "name": "desk", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Desk", "linkedEntity": "Job",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }] }] }] }));
+        let site = crate::resumable::CallSite { orbital: None, trait_name: "Desk".into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.into(), emit: Default::default() };
+        let key = crate::resumable::host_call_key(Some("ana"), "Desk", "", "k");
+        (served, site, key)
+    }
+
+    fn desk_call(site: &crate::resumable::CallSite, key: &str) -> crate::resumable::IoRequest {
+        crate::resumable::IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some(key.to_string()), caller: None, site: Some(site.clone()) }
+    }
+
+    // EXEC-CONC-1 (owner 2026-11-30, Q1): the completion of an ask session `ana` made waits in its receiver's mailbox
+    // while `ana` holds a turn parked on a call, and the hold given back starts that mailbox.
+    #[test]
+    fn a_completion_waits_for_its_asking_sessions_hold_and_the_hold_given_back_starts_it() {
+        use crate::os_host::completion::OsCompletionSink;
+        let (served, site, key) = desk_served();
+        let (kernel, pool, ana) = (&served.kernel, Arc::clone(served.kernel.owner_pool()), ProcessId::viewer("ana"));
+        kernel.proc_command(&ProcCommand::Create { kind: "session".into(), key: "ana".into() }, &ProcessId::Program).expect("made");
+        kernel.proc_command(&ProcCommand::Hold { id: ana.clone() }, &ProcessId::Program).expect("held");
+        let _ = served.sink.begin_dispatch().answer(&|_: &crate::resumable::IoRequest| crate::resumable::IoAnswer::ServiceDeferred, &desk_call(&site, &key));
+        served.sink.complete(&site, &key, Ok(Value::Null));
+        until("the completion is postponed in the program's mailbox", || idle_holding(&pool, &ProcessId::Program, 1));
+        kernel.proc_command(&ProcCommand::Release { id: ana }, &ProcessId::Program).expect("released");
+        until("the completion ran once the hold was given back", || queue_len(&pool, &ProcessId::Program) == 0);
+    }
+
+    // EXEC-CONC-1: a completion that lands while the dispatch that deferred its key is still open waits in its receiver's
+    // mailbox, and the end of that dispatch starts it.
+    #[test]
+    fn a_completion_waits_for_the_dispatch_that_deferred_its_key_and_that_dispatchs_end_starts_it() {
+        use crate::os_host::completion::OsCompletionSink;
+        let (served, site, key) = desk_served();
+        let pool = Arc::clone(served.kernel.owner_pool());
+        let open = served.sink.begin_dispatch();
+        let _ = open.answer(&|_: &crate::resumable::IoRequest| crate::resumable::IoAnswer::ServiceDeferred, &desk_call(&site, &key));
+        served.sink.complete(&site, &key, Ok(Value::Null));
+        until("the completion is postponed in the program's mailbox", || idle_holding(&pool, &ProcessId::Program, 1));
+        drop(open);
+        until("the completion ran once its dispatch ended", || queue_len(&pool, &ProcessId::Program) == 0);
+    }
+
+    // A release names the mailboxes it wakes: each idle one that holds mail is started once however often it is named,
+    // and a mailbox it does not name is not looked at.
+    #[test]
+    fn a_wake_of_named_mailboxes_starts_each_once_and_looks_at_no_other() {
+        let kernel = served();
+        let pool = Arc::clone(kernel.owner_pool());
+        let (ana, bo, cy) = (ProcessId::viewer("ana"), ProcessId::viewer("bo"), ProcessId::viewer("cy"));
+        for (id, session) in [(&ana, "ana"), (&bo, "bo"), (&cy, "cy")] {
+            held_mailbox(&pool, id);
+            kernel.post_host_run(Some(session), false, Box::new(|_| {}));
+            pool.procs.with(id, |proc| proc.queued = false);
+        }
+        let seen = |id: &ProcessId| pool.procs.with(id, |proc| (proc.queued, proc.wakes));
+        let before = seen(&cy);
+        assert_eq!(pool.wake_each([&ana, &bo, &ana]), 2);
+        assert_eq!(seen(&cy), before, "a mailbox the wake did not name was looked at");
+        until("the two named mailboxes ran their mail", || queue_len(&pool, &ana) == 0 && queue_len(&pool, &bo) == 0);
+        empty_mailbox(&pool, &cy);
     }

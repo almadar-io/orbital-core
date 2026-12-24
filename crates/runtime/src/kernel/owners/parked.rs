@@ -150,8 +150,8 @@ impl SessionCallTurn {
 
 impl Drop for SessionCallTurn {
     fn drop(&mut self) {
-        {
-            self.pool.procs.with(&self.process, |proc| {
+        let released = {
+            let released = self.pool.procs.with(&self.process, |proc| {
                 if let Some((trait_name, row)) = self.instance.take() {
                     if let Some(at) = proc.instances.iter().position(|held| held.trait_name == trait_name && held.row == row) {
                         proc.instances.swap_remove(at);
@@ -160,12 +160,12 @@ impl Drop for SessionCallTurn {
                 if let Some(at) = self.holder.as_ref().and_then(|(ask, _)| proc.answering.iter().position(|held| held == ask)) {
                     proc.answering.swap_remove(at);
                 }
-                proc.hold_down();
+                proc.hold_down()
             });
             self.pool.procs.retire(&self.process);
+            released.unwrap_or_default()
         };
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        self.pool.wake_after_turn(&self.process);
+        self.pool.wake_after_turn(&self.process, released);
         if let Some((_, Some(held))) = self.holder.take() {
             if let Some(runner) = self.pool.runner() {
                 if let Some(queue) = runner.here_queue() {

@@ -377,7 +377,6 @@ impl ViewerTimes {
 /// it answers that.
 pub struct ViewerReplyTo {
     callee: Callee<Sent>,
-    pub(crate) wake: Option<WakeOnEnd>,
     _open: OpenDispatch,
     /// When the dispatch was sent to its owner.
     pub(crate) sent_ns: u64,
@@ -534,23 +533,6 @@ impl Drop for OpenDispatch {
     }
 }
 
-/// A viewer's dispatch that has started: when it ends, its owners' postponed completions may run.
-pub struct WakeOnEnd(std::sync::Weak<RuntimeKernel>);
-
-impl WakeOnEnd {
-    pub(crate) fn new(program: std::sync::Weak<RuntimeKernel>) -> Self {
-        Self(program)
-    }
-}
-
-impl Drop for WakeOnEnd {
-    fn drop(&mut self) {
-        if let Some(program) = self.0.upgrade() {
-            program.wake_postponed();
-        }
-    }
-}
-
 /// An owner pool's book of viewers' dispatches sent and not answered.
 #[derive(Default)]
 pub(crate) struct ViewerBook {
@@ -562,8 +544,7 @@ pub(crate) struct ViewerBook {
 impl ViewerBook {
     /// `program`'s bell rings once the reply is let go.
     pub(crate) fn reply_to(&self, program: &std::sync::Weak<RuntimeKernel>) -> (ViewerReplyTo, ViewerReply) {
-        let slot = Arc::new(CallSlot::new("viewer dispatch".to_string(), None));
-        self.calls.enroll(&slot);
+        let slot = self.calls.open(CallSlot::new("viewer dispatch".to_string(), None));
         self.open.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let sent_ns = super::scheduler::clock_ns();
         let callee = Callee::new(
@@ -571,7 +552,7 @@ impl ViewerBook {
             "the viewer's dispatch was dropped before it ended: its owner's mailbox, its session or its kernel ended",
             "a turn of the viewer's dispatch panicked; the message was dropped",
         );
-        (ViewerReplyTo { callee, wake: None, _open: OpenDispatch(Arc::clone(&self.open), std::sync::Weak::clone(program)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None, for_ask: None, origin: super::process::Origin::root() })
+        (ViewerReplyTo { callee, _open: OpenDispatch(Arc::clone(&self.open), std::sync::Weak::clone(program)), sent_ns }, ViewerReply { slot, sent_ns, times: Arc::clone(&self.times), resend: None, here: None, for_ask: None, origin: super::process::Origin::root() })
     }
 
     /// End every dispatch sent and not answered with `down`.

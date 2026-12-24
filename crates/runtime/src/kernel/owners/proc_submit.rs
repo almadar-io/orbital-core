@@ -34,17 +34,18 @@ fn in_flight(id: &ProcessId) -> ProcFailure {
     ProcFailure::new("invalid", format!("process {} has work in flight: its queue, a parked turn or an ask", id.spelled()))
 }
 
-/// Give back `proc`'s submit holds and unmake it; answers who monitored it.
-fn release_for_drop(id: &ProcessId, proc: &mut Proc) -> Result<Vec<ProcessId>, ProcFailure> {
+/// Give back `proc`'s submit holds and unmake it; answers who monitored it, and the mailboxes its last hold kept waiting.
+fn release_for_drop(id: &ProcessId, proc: &mut Proc) -> Result<(Vec<ProcessId>, Vec<ProcessId>), ProcFailure> {
     if has_work(proc) {
         return Err(in_flight(id));
     }
+    let mut released = Vec::new();
     while proc.holds_made > 0 {
-        proc.hold_down();
+        released.append(&mut proc.hold_down());
         proc.holds_made -= 1;
     }
     proc.created = false;
-    Ok(std::mem::take(&mut proc.monitors))
+    Ok((std::mem::take(&mut proc.monitors), released))
 }
 
 /// One command of a `proc/submit` list, read and checked.
@@ -249,8 +250,11 @@ impl RuntimeKernel {
     /// The drop, run as `id`'s own message: refused when mail or work reached the process behind it. `done` hears either,
     /// once: a session's only after its end has finished.
     pub(super) fn drop_now(self: &Arc<Self>, id: &ProcessId, done: Box<dyn FnOnce(Result<(), ProcFailure>) + Send>) {
-        match self.owners.procs.with(id, |proc| release_for_drop(id, proc)).unwrap_or_else(|| Ok(Vec::new())) {
-            Ok(monitors) => self.dropped(id, monitors, done),
+        match self.owners.procs.with(id, |proc| release_for_drop(id, proc)).unwrap_or_else(|| Ok((Vec::new(), Vec::new()))) {
+            Ok((monitors, released)) => {
+                self.owners.wake_each(&released);
+                self.dropped(id, monitors, done)
+            }
             Err(refused) => done(Err(refused)),
         }
     }
@@ -359,18 +363,16 @@ impl RuntimeKernel {
                 self.proc_missing(id)?;
                 let released = pool.procs.with(id, |proc| {
                     if proc.holds_made == 0 {
-                        return false;
+                        return None;
                     }
-                    proc.hold_down();
                     proc.holds_made -= 1;
-                    true
+                    Some(proc.hold_down())
                 });
-                if released != Some(true) {
+                let Some(Some(released)) = released else {
                     return Err(ProcFailure::new("invalid", format!("process {} has no hold that a proc/submit hold took", id.spelled())));
-                }
+                };
                 pool.procs.retire(id);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-                pool.wake_after_turn(id);
+                pool.wake_after_turn(id, released);
                 Ok(Value::object(ValueMap::default()))
             }
             ProcCommand::Monitor { id } => {
@@ -628,5 +630,40 @@ mod tests {
         }));
         kernel.settle_host_work();
         assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(Err("invalid")));
+    }
+
+    /// How far the wake counts of row `Line#r9` and of session `bob` moved when `ana`'s one hold was given back by
+    /// `give_back`; `read` is whether the row's mailbox read that hold first.
+    fn wakes_moved_by_giving_back_a_hold(read: bool, give_back: impl FnOnce(&Arc<RuntimeKernel>, ProcessId)) -> (u64, u64) {
+        let kernel = with_sessions();
+        let (holder, reader, bystander) = (ProcessId::viewer("ana"), ProcessId::row("Line", "r9"), ProcessId::viewer("bob"));
+        kernel.proc_command(&ProcCommand::Hold { id: holder.clone() }, &ProcessId::Program).expect("held");
+        if read {
+            assert_eq!(kernel.owners.procs.with(&holder, |proc| proc.held_for(&reader)), Some(true), "ana holds");
+        }
+        let wakes = |id: &ProcessId| kernel.owners.procs.with(id, |proc| proc.wakes).expect("a made process keeps its mailbox");
+        let before = (wakes(&reader), wakes(&bystander));
+        give_back(&kernel, holder);
+        (wakes(&reader) - before.0, wakes(&bystander) - before.1)
+    }
+
+    fn release(kernel: &Arc<RuntimeKernel>, holder: ProcessId) {
+        kernel.proc_command(&ProcCommand::Release { id: holder }, &ProcessId::Program).expect("released");
+    }
+
+    // EXEC-CONC-15: the hold given back wakes the mailbox that read it, and looks at no other.
+    #[test]
+    fn a_released_hold_wakes_the_mailbox_that_read_it_and_no_other() {
+        assert_eq!(wakes_moved_by_giving_back_a_hold(true, release), (1, 0));
+    }
+
+    #[test]
+    fn control_a_released_hold_nobody_read_wakes_no_other_mailbox() {
+        assert_eq!(wakes_moved_by_giving_back_a_hold(false, release), (0, 0));
+    }
+
+    #[test]
+    fn a_drop_that_gives_back_its_submit_holds_wakes_the_mailbox_that_read_them() {
+        assert_eq!(wakes_moved_by_giving_back_a_hold(true, drop_and_settle).0, 1);
     }
 }

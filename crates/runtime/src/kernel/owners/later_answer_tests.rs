@@ -202,3 +202,22 @@
         assert_eq!(got.recv_timeout(std::time::Duration::from_secs(5)), Ok(2));
         assert!(!admitted());
     }
+
+    // EXEC-CONC-1: a message sent under the ask before any later work was started waits in the asking process's mailbox;
+    // the first later work marks the ask as being answered, which admits it, so that mark wakes the mailbox.
+    #[test]
+    fn only_the_later_work_that_marks_the_ask_as_answered_wakes_the_asking_mailbox_for_it() {
+        let (kernel, mut join, dones, admitted) = parked_join();
+        let (pool, who) = (Arc::clone(&join.parked.pool), join.parked.who.clone());
+        let wakes = || pool.procs.with(&who, |proc| proc.wakes).expect("a parked process keeps its mailbox");
+        let before = wakes();
+        assert!(join.start(&kernel, &[waiting_work(1, &dones)]));
+        assert!(admitted());
+        let first = wakes() - before;
+        assert!(join.start(&kernel, &[waiting_work(2, &dones)]));
+        let second = wakes() - before - first;
+        assert_eq!(first, second + 1);
+        join.close(|parked, _| drop(parked));
+        let owed: Vec<Done> = dones.lock().drain(..).collect();
+        owed.into_iter().for_each(|done| done(Ok(orbital_core_base::value::Value::Null)));
+    }

@@ -137,8 +137,7 @@ impl Drop for KeyedHold {
                 self.records.close_key(receiver.borrowed(), key);
             }
         }
-        if !self.held.is_empty() {
-            self.owners.wake();
-        }
+        // A key's completion waits in its receiver's mailbox and nowhere else.
+        self.owners.wake_each(self.held.iter().map(|(receiver, _)| receiver));
     }
 }

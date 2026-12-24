@@ -142,20 +142,23 @@ impl OwnerPool {
         }
     }
 
-    /// Start a drain of every idle mailbox `wanted` names that holds messages, in the order their mail arrived; answers
-    /// how many.
-    fn wake_where(self: &Arc<Self>, wanted: impl Fn(&ProcessId, &Proc) -> bool) -> u64 {
-        let mut woken: Vec<(u64, ProcessId)> = {
-            let mut woken = Vec::new();
-            self.procs.each(|id, proc| {
-                proc.wakes += 1;
-                if proc.wakeable() && wanted(id, proc) {
-                    proc.queued = true;
-                    woken.push((proc.seq, id.clone()));
-                }
-            });
-            woken
-        };
+    /// Start a drain of every idle mailbox that holds messages, in the order their mail arrived: a scheduler let a queued
+    /// mailbox go unrun ([`ProcRun::abandoned`]). No message's path calls this; a release wakes its own waiters
+    /// ([`Self::wake_after_turn`]).
+    fn wake(self: &Arc<Self>) {
+        let mut woken = Vec::new();
+        self.procs.each(|id, proc| {
+            proc.wakes += 1;
+            if proc.wakeable() {
+                proc.queued = true;
+                woken.push((proc.seq, id.clone()));
+            }
+        });
+        self.start_woken(woken);
+    }
+
+    /// Start the drain of each mailbox of `woken`, just marked queued, in the order their mail arrived; answers how many.
+    fn start_woken(self: &Arc<Self>, mut woken: Vec<(u64, ProcessId)>) -> u64 {
         woken.sort_by_key(|(seq, ..)| *seq);
         let count = woken.len() as u64;
         for (_, id) in woken {
@@ -164,9 +167,26 @@ impl OwnerPool {
         count
     }
 
-    /// Start a drain of every idle mailbox that holds messages: a dispatch whose completions were postponed has ended.
-    pub(crate) fn wake(self: &Arc<Self>) {
-        self.wake_where(|_, _| true);
+    /// Start a drain of each mailbox of `ids` that is idle and holds messages, in the order their mail arrived; answers
+    /// how many. No other mailbox is looked at; one named twice is started once.
+    pub(crate) fn wake_each<'a>(self: &Arc<Self>, ids: impl IntoIterator<Item = &'a ProcessId>) -> u64 {
+        let mut ids = ids.into_iter();
+        let Some(first) = ids.next() else { return 0 };
+        let Some(second) = ids.next() else { return u64::from(self.wake_process(first)) };
+        let mut woken = Vec::new();
+        for id in [first, second].into_iter().chain(ids) {
+            let marked = self.procs.with(id, |proc| {
+                proc.wakes += 1;
+                proc.wakeable().then(|| {
+                    proc.queued = true;
+                    proc.seq
+                })
+            });
+            if let Some(seq) = marked.flatten() {
+                woken.push((seq, id.clone()));
+            }
+        }
+        self.start_woken(woken)
     }
 
     /// Work a host's idle test counts ([`Self::busy`]) has ended: its bell rings, whether or not a turn is left to ring it.
@@ -188,10 +208,10 @@ impl OwnerPool {
         start.is_some()
     }
 
-    /// A process's turn came back: wake its own mailbox, whose messages waited on it, and each mailbox whose last scan met
-    /// a completion, which may wait on it (a keyed ask completes where its row lives). No other message waits on a turn.
-    pub(super) fn wake_after_turn(self: &Arc<Self>, id: &ProcessId) {
-        let woken = self.wake_where(|other, proc| other == id || proc.completions);
+    /// A process's turn came back: wake its own mailbox, whose messages waited on it, and each mailbox in `released`, whose
+    /// completion waited for this process to stop holding (the list its last hold gave back). No other mailbox is looked at.
+    pub(super) fn wake_after_turn(self: &Arc<Self>, id: &ProcessId, released: Vec<ProcessId>) {
+        let woken = self.wake_each(std::iter::once(id).chain(&released));
         self.parks.session_turn_wakes.fetch_add(woken, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -305,7 +325,7 @@ impl OwnerPool {
     fn lock_runnable<'p>(&self, id: &ProcessId, slot: &'p Slot, runner: Option<&Arc<dyn OwnerRunner>>) -> Option<(orbital_core_base::sync::MutexGuard<'p, Proc>, Option<usize>, bool)> {
         let mut facts = CompletionFacts::default();
         loop {
-            let mut proc = slot.proc.lock();
+            let proc = slot.proc.lock();
             if proc.dead {
                 return None;
             }
@@ -323,31 +343,26 @@ impl OwnerPool {
             if let (Some(runner), false) = (runner, unread.is_empty()) {
                 facts.wakes.get_or_insert(proc.wakes);
                 drop(proc);
-                self.read_completion_facts(&mut facts, runner, unread);
+                self.read_completion_facts(id, &mut facts, runner, unread);
                 continue;
             }
             let replayed = self.replay_gate(id);
-            let at = self.runnable_at(&mut proc, runner.is_some().then_some(&facts), replayed.as_deref());
+            let at = self.runnable_at(&proc, runner.is_some().then_some(&facts), replayed.as_deref());
             let current = at.is_some() || facts.wakes.is_none_or(|read| read == proc.wakes);
             return Some((proc, at, current));
         }
     }
 
-    fn read_completion_facts(&self, facts: &mut CompletionFacts, runner: &Arc<dyn OwnerRunner>, unread: Vec<(ProcessId, String)>) {
-        let session_waits = |session: &str| self.procs.slot(&ProcessId::viewer(session)).is_some_and(|session| session.held.load(std::sync::atomic::Ordering::Acquire) > 0);
+    /// `reader` is the mailbox the completions wait in. A session read as holding lists `reader` under its own lock, in the
+    /// same critical section as the read, and wakes it when its last hold goes; a key read as open is closed by the hold
+    /// that opened it, which wakes the key's receiver ([`super::keyed_parks::KeyedHold`]).
+    fn read_completion_facts(&self, reader: &ProcessId, facts: &mut CompletionFacts, runner: &Arc<dyn OwnerRunner>, unread: Vec<(ProcessId, String)>) {
+        let session_waits = |session: &str| self.procs.with(&ProcessId::viewer(session), |holder| holder.held_for(reader)).unwrap_or(false);
         let program = self.program.upgrade();
         for (receiver, key) in unread {
             let waits = program.as_ref().is_some_and(|program| program.keyed_open(&receiver, &key)) || runner.completion_waits(&key, &session_waits);
             facts.read.push((receiver, key, waits));
         }
-    }
-
-    /// `message`, taken from its mailbox to run: a viewer's dispatch wakes the postponed completions when it ends.
-    fn started(&self, mut message: OwnerMessage) -> OwnerMessage {
-        if let OwnerMessage::Dispatch(dispatch) = &mut message {
-            dispatch.reply.wake = Some(super::viewer_dispatch::WakeOnEnd::new(self.program.clone()));
-        }
-        message
     }
 
     /// Run up to `budget` of `id`'s messages, each the first that can run now ([`Self::runnable_at`]); answers whether one
@@ -375,7 +390,7 @@ impl OwnerPool {
                     }
                 };
                 match taken {
-                    Some(message) => (Some(self.started(message)), false),
+                    Some(message) => (Some(message), false),
                     None => {
                         let postponed = !proc.queue.is_empty();
                         drop(proc);
@@ -402,7 +417,7 @@ impl OwnerPool {
                     return TurnEnd::More;
                 }
                 match at {
-                    Some(at) if resumed < super::scheduler::RUN_NEXT_STREAK && YieldedTurn::resumes(&proc.queue[at]) => (proc.take(at).map(|message| self.started(message)), None),
+                    Some(at) if resumed < super::scheduler::RUN_NEXT_STREAK && YieldedTurn::resumes(&proc.queue[at]) => (proc.take(at), None),
                     Some(_) => return TurnEnd::More,
                     None => {
                         proc.queued = false;
