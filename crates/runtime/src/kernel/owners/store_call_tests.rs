@@ -779,7 +779,7 @@
         let resume = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0, asked: None, origin: Origin::root() };
         pool.procs.with(&later, |proc| proc.put(OwnerMessage::Continue(Box::new(resume), None), Deposit::PastBound)).expect("the later mailbox");
         assert_eq!(ranks(), [1, 0]);
-        assert_eq!(super::super::scheduler::pick::pick(ranks().into_iter().zip(0u64..)), Some(1), "the mailbox the resume reached runs before the earlier one");
+        assert_eq!(super::super::scheduler::pick::pick((0usize..).zip(ranks().into_iter().zip(0u64..))), Some(1), "the mailbox the resume reached runs before the earlier one");
         pool.procs.with(&later, |proc| proc.take(1)).expect("the later mailbox");
         assert_eq!(ranks(), [1, 1]);
         for id in [&earlier, &later] {

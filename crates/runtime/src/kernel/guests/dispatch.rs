@@ -383,6 +383,7 @@ impl RuntimeKernel {
     pub(crate) fn route_heard_server_emitter(&self, route: &str) -> Result<Option<String>, String> {
         let page = self.program_turn().page_circuit(None, Some(route))?;
         let program = self.program();
+        let facts = self.browser_facts();
         let heard = |emitter: &str| {
             let source = orbital_core_base::bus_event::BusEventSource {
                 orbital: self.orbital_of_trait(emitter),
@@ -392,9 +393,8 @@ impl RuntimeKernel {
                 contracts.iter().any(|contract| {
                     program.listeners.any_matching(&contract.event, &source, |l| {
                         page.orbital_by_trait.contains_key(&l.trait_name) && self.listens_in_browser(&l.trait_name)
-                    }) || page.orbital_by_trait.keys().any(|name| {
-                        self.listens_in_browser(name)
-                            && program.trait_definitions.get(name).is_some_and(|def| crate::kernel::live::subscribes_by_prop(def, &contract.event))
+                    }) || facts.origin.pattern_listeners.get(&contract.event).is_some_and(|names| {
+                        names.iter().any(|name| page.orbital_by_trait.contains_key(name) && self.listens_in_browser(name))
                     })
                 })
             })

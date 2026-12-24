@@ -237,23 +237,24 @@ impl OwnerPool {
         let to = self.place_of(&id);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if self.threads() && super::scheduler::on_scheduler_thread() {
-            let (schedulers, run) = self.driver(self.proc_run(id.clone()));
-            match schedulers.run_next(run) {
+            self.on_driver(self.proc_run(id.clone()), |schedulers, run| match schedulers.run_next(run) {
                 Ok(()) => ParkCounts::note(&self.parks.run_next),
-                Err(run) => self.queue_on(&schedulers, run, to.map_or(0, |index| index + 1)),
-            }
+                Err(run) => self.queue_on(schedulers, run, to.map_or(0, |index| index + 1)),
+            });
             return;
         }
         self.start(id);
     }
 
-    /// The scheduler that runs this pool's mailboxes and `run` as it is handed to it: the process's shared scheduler, or,
-    /// under a controlled schedule that picks, that schedule's one-slot scheduler with the schedule as its picker.
+    /// `then`, handed the scheduler that runs this pool's mailboxes and `run` as that scheduler takes it: the process's
+    /// shared scheduler, or, under a controlled schedule that picks, that schedule's one-slot scheduler with the schedule
+    /// as its picker. A pool whose program follows no schedule reads that from its own flag and counts no reference.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    fn driver(&self, run: super::scheduler::Ready) -> (Arc<super::scheduler::Schedulers>, super::scheduler::Ready) {
-        match self.program.upgrade().and_then(|program| program.followed_schedule()).filter(|schedule| schedule.picks()) {
-            Some(schedule) => (Arc::clone(schedule.scheduler()), schedule.picker(run)),
-            None => (Arc::clone(super::scheduler::Schedulers::shared()), run),
+    fn on_driver<R>(&self, run: super::scheduler::Ready, then: impl FnOnce(&Arc<super::scheduler::Schedulers>, super::scheduler::Ready) -> R) -> R {
+        let picking = if self.follows() { self.program.upgrade().and_then(|program| program.followed_schedule()).filter(|schedule| schedule.picks()) } else { None };
+        match picking {
+            Some(schedule) => then(schedule.scheduler(), schedule.picker(run)),
+            None => then(super::scheduler::Schedulers::shared(), run),
         }
     }
 
@@ -283,10 +284,7 @@ impl OwnerPool {
             return;
         }
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        {
-            let (schedulers, run) = self.driver(run);
-            self.queue_on(&schedulers, run, home);
-        }
+        self.on_driver(run, |schedulers, run| self.queue_on(schedulers, run, home));
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         {
             let _ = home;
@@ -298,7 +296,7 @@ impl OwnerPool {
     /// guest's pool follows none.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn replay_gate(&self, id: &ProcessId) -> Option<Box<dyn Fn() -> bool>> {
-        if self.guest_name.read().is_some() {
+        if !self.follows() || self.guest_name.read().is_some() {
             return None;
         }
         let schedule = self.program.upgrade()?.followed_schedule()?;

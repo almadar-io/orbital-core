@@ -15,7 +15,7 @@ use crate::effects::frame_delta::FrameIdentity;
 use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use crate::kernel::scheduler::clock::{DeadlineId, Deadlines};
-use crate::kernel::scheduler::pick::{Queued, RunQueue};
+use crate::kernel::scheduler::pick::RunQueue;
 use crate::kernel::AwaitingTrait;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
@@ -801,7 +801,7 @@ fn group_on_screen(group: &[String], shown: &HashMap<String, TraitOutput>) -> bo
 impl PortState {
     fn queue(&mut self, input: u64, posted: Posted) {
         let rank = posted.rank();
-        self.inputs.push(Queued::new((input, posted), rank));
+        self.inputs.push((input, posted), rank);
     }
 
     fn cancel_reopen(&mut self) {

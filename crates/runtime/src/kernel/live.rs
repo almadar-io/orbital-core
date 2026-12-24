@@ -519,13 +519,10 @@ impl RuntimeKernel {
     fn page_hears(&self, client: &str, event: &str, source: &BusEventSource) -> bool {
         let Some(process) = dispatch_scope::table_key(Some(client)) else { return false };
         let program = self.program();
-        let by_prop = self.browser_facts().pattern_events.contains(event);
+        let facts = self.browser_facts();
         let ledger = self.mount_ledger.read();
         program.listeners.any_matching(event, source, |l| ledger.mounted_by(&process, &l.trait_name) && self.listens_in_browser(&l.trait_name))
-            || by_prop
-                && program.trait_definitions.iter().any(|(name, def)| {
-                    ledger.mounted_by(&process, name) && self.listens_in_browser(name) && subscribes_by_prop(def, event)
-                })
+            || facts.origin.pattern_listeners.get(event).is_some_and(|names| names.iter().any(|name| ledger.mounted_by(&process, name) && self.listens_in_browser(name)))
     }
 
     /// The one delivery rule (EXEC-DIST-9): a pushed emit reaches another client only when its page hears it
@@ -691,26 +688,6 @@ impl RuntimeKernel {
     pub fn live_kept(&self, client: &str) -> usize {
         let Some(key) = dispatch_scope::table_key(Some(client)) else { return 0 };
         self.records.read(&key, |record| record.live.as_deref().map_or(0, LiveFrames::kept)).unwrap_or(0)
-    }
-}
-
-/// Whether `def` renders a pattern whose event-subscription prop names `event` literally.
-pub(super) fn subscribes_by_prop(def: &TraitDefinition, event: &str) -> bool {
-    let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
-    let ticks = def.ticks.iter().flatten().flat_map(|t| t.effects.iter());
-    transitions.chain(ticks).any(|effect| serde_json::to_value(effect).is_ok_and(|value| names_subscription(&value, event)))
-}
-
-fn names_subscription(value: &serde_json::Value, event: &str) -> bool {
-    use orbital_core_base::language::pattern_props::PATTERN_EVENT_NAME_PROPS;
-    match value {
-        serde_json::Value::Object(map) => {
-            let props = map.get("type").and_then(serde_json::Value::as_str).and_then(|pattern| PATTERN_EVENT_NAME_PROPS.get(pattern));
-            props.into_iter().flatten().any(|(prop, (kind, _))| *kind == "event-listen" && map.get(*prop).and_then(serde_json::Value::as_str) == Some(event))
-                || map.values().any(|value| names_subscription(value, event))
-        }
-        serde_json::Value::Array(items) => items.iter().any(|value| names_subscription(value, event)),
-        _ => false,
     }
 }
 

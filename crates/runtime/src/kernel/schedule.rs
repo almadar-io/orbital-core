@@ -414,12 +414,22 @@ impl RuntimeKernel {
             }
         }
         *self.schedule.write() = Some((schedule, label.to_string()));
+        self.owners.note_followed();
         self.store_calls.follow(self.schedule_tap_at(None));
     }
 
-    /// The schedule this kernel follows, for the scheduler kernels made after it began to.
+    /// The schedule this kernel follows and the label it goes by in it: the one lookup of it. A kernel that follows none
+    /// reads that from its pool's flag, so a message that passes a schedule point or is queued takes no lock for it.
+    fn followed(&self) -> Option<(Arc<Schedule>, String)> {
+        if !self.owners.follows() {
+            return None;
+        }
+        self.schedule.read().clone()
+    }
+
+    /// The schedule this kernel follows.
     pub(super) fn followed_schedule(&self) -> Option<Arc<Schedule>> {
-        self.schedule.read().as_ref().map(|(schedule, _)| schedule.clone())
+        self.followed().map(|(schedule, _)| schedule)
     }
 
     /// What the schedule this kernel follows recorded; empty when it follows none. Every host reads it the same way.
@@ -434,24 +444,21 @@ impl RuntimeKernel {
     }
 
     pub(crate) fn schedule_point_at(&self, place: Option<usize>, point: &str) {
-        let followed = self.schedule.read().clone();
-        if let Some((schedule, label)) = followed {
+        if let Some((schedule, label)) = self.followed() {
             schedule.at(self.schedule_label(&label, place), point);
         }
     }
 
     /// [`Self::schedule_note`] for the place `place`, whichever this thread acts at.
     pub(crate) fn schedule_note_as(&self, place: Option<usize>, point: &str) {
-        let followed = self.schedule.read().clone();
-        if let Some((schedule, label)) = followed {
+        if let Some((schedule, label)) = self.followed() {
             schedule.note(PassedPoint::named(self.schedule_label(&label, place), point));
         }
     }
 
     /// Record the start of the mailbox message `entry` at the place `place`.
     pub(crate) fn schedule_message_as(&self, place: Option<usize>, entry: &RecordedEntry) {
-        let followed = self.schedule.read().clone();
-        if let Some((schedule, label)) = followed {
+        if let Some((schedule, label)) = self.followed() {
             schedule.note(PassedPoint { mailbox: self.schedule_label(&label, place), step: entry.step() });
         }
     }
@@ -460,7 +467,7 @@ impl RuntimeKernel {
     /// The means to record points in the schedule this kernel follows, for a call slot that lands on another thread;
     /// `None` when it follows none.
     pub(crate) fn schedule_tap_at(&self, place: Option<usize>) -> Option<ScheduleTap> {
-        self.schedule.read().clone().map(|(schedule, label)| ScheduleTap { label: self.schedule_label(&label, place), schedule })
+        self.followed().map(|(schedule, label)| ScheduleTap { label: self.schedule_label(&label, place), schedule })
     }
 }
 

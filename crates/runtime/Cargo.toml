@@ -89,6 +89,14 @@ getrandom = { version = "0.2", features = ["js"], optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = { version = "0.2", optional = true }
 
+# The scheduler's sleep and wake handshake is model-checked under `--cfg loom` (`kernel/scheduler/idle.rs`); no other
+# build compiles it.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 mio = { version = "1", features = ["os-poll", "os-ext"] }

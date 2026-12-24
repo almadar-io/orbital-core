@@ -95,7 +95,7 @@ impl SchedCommand {
 }
 
 fn queue_entry(process: &str, rank: u8, arrival: u64) -> Value {
-    // `pick::arrival` counts from 0 by one per queued runnable, so 2^63 is out of reach.
+    // An arrival is the kernel clock's reading in nanoseconds, or a count where the host has no clock: 2^63 is out of reach.
     let arrival = i64::try_from(arrival).expect("an arrival number fits i64");
     Value::record([("process", Value::string(process)), ("rank", Value::Int(i64::from(rank))), ("arrival", Value::Int(arrival))])
 }

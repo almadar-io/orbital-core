@@ -1,10 +1,9 @@
 //! Scheduler threads (P-058 Phase 5, EXEC-CONC-9): one fixed set of threads per process runs every owner's and every
 //! store call's mailbox. A thread runs kernel code while it holds one of the scheduler's run-queue slots; a runnable (a
 //! mailbox with mail) is on at most one queue, gets one turn (one message) at a time and goes to the back of its queue
-//! while it still has mail. A thread whose own queue is empty steals one runnable from another queue's front, spins
-//! briefly, then sleeps. A thread that must block inside a message holds a [`Blocking`] guard: it gives its slot up and a
-//! spare takes it, so as many threads as there are slots keep running kernel code; when the wait ends the thread finishes
-//! its message, then takes a free slot or parks as a spare.
+//! while it still has mail. A thread whose own queue is empty takes the runnable the pick rule names among the other
+//! queues' next entries, watches its own queue briefly, then sleeps; who is woken for queued work is the idle rule
+//! (`idle`). A message holds its thread, and so its slot, for as long as it runs: kernel code never blocks in a turn.
 //!
 //! [`here`] runs the mailboxes of a pool no scheduler thread serves on the calling thread, [`threads`] on the scheduler
 //! threads, and both choose among ready mailboxes by [`pick::pick`], the one pick rule.
@@ -31,6 +30,8 @@ pub(crate) fn clock_ns() -> u64 {
 }
 
 pub(crate) mod clock;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+mod idle;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod threads;
 
@@ -222,6 +223,14 @@ impl Timing {
         self.max_us.fetch_max(us, Ordering::Relaxed);
     }
 
+    /// `other`'s totals added to these: a leg timed per thread is read as one.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn absorb(&self, other: &Timing) {
+        self.sum_us.fetch_add(other.sum_us.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.count.fetch_add(other.count.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.max_us.fetch_max(other.max_us.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     /// Its rows, named `<name>Us`, `<name>Count` and `<name>MaxUs` by `names`.
     pub(crate) fn rows(&self, names: [&'static str; 3]) -> [(&'static str, usize); 3] {
         let count = |n: &AtomicU64| usize::try_from(n.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
@@ -229,11 +238,23 @@ impl Timing {
     }
 }
 
-static MESSAGES: AtomicU64 = AtomicU64::new(0);
+/// Messages run on threads that hold no slot of the process's shared scheduler: a host's thread on a calling-thread
+/// scheduler, a controlled schedule's one thread.
+static MESSAGES_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 
-/// Count one mailbox message run.
+/// Count one mailbox message run: by the scheduler slot the calling thread holds (a count only that thread writes),
+/// else by the one count the other threads share.
 pub(crate) fn note_message() {
-    MESSAGES.fetch_add(1, Ordering::Relaxed);
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    if threads::note_message() {
+        return;
+    }
+    MESSAGES_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn messages_elsewhere() -> u64 {
+    MESSAGES_ELSEWHERE.load(Ordering::Relaxed)
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

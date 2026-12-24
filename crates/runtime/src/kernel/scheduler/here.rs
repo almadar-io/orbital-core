@@ -256,11 +256,11 @@ impl HereQueue {
     }
 
     /// The one door onto the run queue: a thread that does not drain this queue wakes its host, with no lock held.
-    fn enqueue(&self, entry: Queued<Ready>) {
+    fn enqueue(&self, join: impl FnOnce(&mut RunQueue<Ready>)) {
         let me = std::thread::current().id();
         let wakes = {
             let mut state = self.lock();
-            state.ready.push(entry);
+            join(&mut state.ready);
             let drains = state.draining.contains(&me);
             state.owed |= drains;
             !drains
@@ -293,7 +293,7 @@ impl HereQueue {
     /// `run` has mail: a send only enqueues. A turn runs when a thread that waits picks ([`Self::drain_until`]).
     pub(crate) fn offer(&self, run: Ready) {
         let rank = run.rank();
-        self.enqueue(Queued::new(run, rank));
+        self.enqueue(|ready| ready.push(run, rank));
     }
 
     /// The runnables of `pool` waiting here as `(process, rank, arrival)`, in the order the pick rule takes them.
@@ -326,7 +326,7 @@ impl HereQueue {
 
     /// Put a runnable on the ready queue under the rank and arrival it holds.
     pub(crate) fn place(&self, entry: Queued<Ready>) {
-        self.enqueue(entry);
+        self.enqueue(|ready| ready.put(entry));
     }
 
     /// The runnable of `pool`'s `process` that was taken out: its mailbox runs one turn on this thread, and goes back on the queue
@@ -361,7 +361,7 @@ impl HereQueue {
         }
         if end == TurnEnd::More {
             let rank = run.rank();
-            state.ready.push(Queued::new(run, rank));
+            state.ready.push(run, rank);
             state.owed = true;
         }
         self.turn_ended.notify_all();

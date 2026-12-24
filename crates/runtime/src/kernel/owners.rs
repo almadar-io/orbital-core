@@ -285,6 +285,10 @@ pub(crate) struct OwnerPool {
     id: u64,
     /// Whether scheduler threads run this pool's mailboxes; else the calling thread does ([`super::scheduler::here`]).
     threads: std::sync::atomic::AtomicBool,
+    /// Whether this pool's program follows a controlled schedule ([`RuntimeKernel::follow_schedule`]): set once, never
+    /// taken back. It is read wherever a message is queued or passes a schedule point, so a program that follows none
+    /// takes no lock and counts no reference to find that out.
+    follows: std::sync::atomic::AtomicBool,
     /// The due ticks the program's tick passes sent the program's mailbox (P-058 L4).
     due_ticks: DueTicks,
     /// The deliveries and ticks sent to a full mailbox and refused (`sendsRefused`).
