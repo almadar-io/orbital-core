@@ -12,15 +12,6 @@ pub struct KernelConfig {
     /// Runtime environment.
     pub environment: RuntimeEnvironment,
 
-    /// Maximum entities per collection (server-only hint).
-    pub max_entities_per_collection: usize,
-
-    /// Enable event history tracking.
-    pub enable_event_history: bool,
-
-    /// Maximum event history size.
-    pub max_event_history: usize,
-
     /// Cross-environment effect delegate, threaded into the kernel's
     /// `EffectExecutor` at construction (`RuntimeKernel::new`, BEFORE the
     /// `Arc` wrap — `with_delegate` is a consuming builder). Every client-role
@@ -91,12 +82,6 @@ impl std::fmt::Debug for KernelConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KernelConfig")
             .field("environment", &self.environment)
-            .field(
-                "max_entities_per_collection",
-                &self.max_entities_per_collection,
-            )
-            .field("enable_event_history", &self.enable_event_history)
-            .field("max_event_history", &self.max_event_history)
             .field("delegate", &self.delegate.is_some())
             .field("service_handler", &self.service_handler.is_some())
             .field("substrate_handler", &self.substrate_handler.is_some())
@@ -115,9 +100,6 @@ impl Default for KernelConfig {
     fn default() -> Self {
         Self {
             environment: RuntimeEnvironment::Server,
-            max_entities_per_collection: 10000,
-            enable_event_history: true,
-            max_event_history: 1000,
             delegate: None,
             service_handler: None,
             substrate_handler: None,

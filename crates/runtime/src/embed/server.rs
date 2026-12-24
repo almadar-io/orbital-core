@@ -1208,8 +1208,8 @@ impl EmbeddedServer {
 
     /// One pass of the tick clock at monotonic `now_ms`: the `(orbital, trait, tick)` triples due now that this server
     /// runs, the `[background]` ticks and those of a trait some client has mounted ([`Self::mount_client`]). The host
-    /// starts each as a `runTick` request to the orbital named. Same selection as the native host's tick pass for
-    /// `[background]` ticks.
+    /// starts each as a `runTick` request to the orbital named. Same selection as the kernel's clock
+    /// ([`RuntimeKernel::due_ticks_at`]) for `[background]` ticks.
     pub fn tick_pass(&self, now_ms: u64) -> BTreeMap<String, Vec<FiredTick>> {
         let _call = self.kernel.host_drain();
         let due = self.kernel.due_ticks_at(now_ms, || Calendar::at(self.kernel.clock_now() as i64));
