@@ -49,7 +49,9 @@ impl RuntimeKernel {
         client_origin(&traits, &residence, &registered.route_page_traits(self.lazy_routed_traits()), inputs)
     }
 
-    /// `{ entries, credentialRefusals }`, each `[{ trait, event, origin }]` sorted by trait and event: every (trait,
+    /// `{ entries, credentialRefusals, patternListeners }`. `patternListeners` is `[{ event, trait }]` sorted: each
+    /// trait whose rendered pattern subscribes to an event by a literal prop (EXEC-QUEUE-7), the table delivery looks up.
+    /// The first two are each `[{ trait, event, origin }]` sorted by trait and event: every (trait,
     /// event) a client may send and why, and every credentialed step a client would reach and the kernel refuses
     /// (G-CROSS-959). The lint index reads it (`program/read { origin }`), so `orb validate` reads the gate's own table.
     pub fn client_origin_fact(&self) -> Value {
@@ -67,9 +69,17 @@ impl RuntimeKernel {
                     .collect::<Vec<Value>>(),
             )
         };
+        let mut listeners: Vec<(&str, &str)> =
+            facts.origin.pattern_listeners.iter().flat_map(|(event, names)| names.iter().map(move |name| (event.as_str(), name.as_str()))).collect();
+        listeners.sort_unstable();
+        let listeners: Vec<Value> = listeners
+            .into_iter()
+            .map(|(event, name)| Value::object(ValueMap::from_iter([("event".into(), Value::string(event)), ("trait".into(), Value::string(name))])))
+            .collect();
         Value::object(ValueMap::from_iter([
             ("entries".into(), rows(facts.origin.entries())),
             ("credentialRefusals".into(), rows(facts.origin.credential_refusals())),
+            ("patternListeners".into(), Value::array(listeners)),
         ]))
     }
 
