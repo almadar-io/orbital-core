@@ -319,14 +319,14 @@ impl DueTicks {
 impl OwnerPool {
     /// Whether `proc` holds back a queued part of `tick`'s firing.
     fn holds_part_of(&self, proc: &Proc, tick: &(String, String)) -> bool {
-        proc.queue.iter().any(|message| matches!(message, OwnerMessage::Tick { trait_name, tick: name, due: true, .. } if *trait_name == tick.0 && *name == tick.1) && !self.admits_under_hold(proc, message))
+        proc.messages().any(|message| matches!(message, OwnerMessage::Tick { trait_name, tick: name, due: true, .. } if *trait_name == tick.0 && *name == tick.1) && !self.admits_under_hold(proc, message))
     }
 
     /// Whether `session`'s own process still has work of `tick` queued or parked.
     fn session_tick_open(&self, session: &str, tick: &(String, String)) -> bool {
         let process = ProcessId::viewer(session);
         let work = Work::Tick(tick.0.clone(), tick.1.clone());
-        let queued = self.procs.with(&process, |proc| proc.queue.iter().any(|message| message.origin().part_of(&work))).unwrap_or(false);
+        let queued = self.procs.with(&process, |proc| proc.messages().any(|message| message.origin().part_of(&work))).unwrap_or(false);
         queued || self.parked.lock().turns.iter().any(|parked| parked.who == process && !parked.turn.abandoned && parked.turn.origin.part_of(&work))
     }
 
@@ -562,18 +562,6 @@ impl RuntimeKernel {
     /// Whether the host's `.lolo` driver runs the due `tick` of `trait_name`, and now holds it ([`OwnerRunner::hold_due_tick_for_driver`]).
     pub(crate) fn hold_due_tick_for_driver(&self, trait_name: &str, tick: &str) -> bool {
         self.owners.runner().is_some_and(|runner| runner.hold_due_tick_for_driver(trait_name, tick))
-    }
-
-    /// The sessions with a turn parked, on their own process or on another working for them: their work is in flight.
-    pub(in crate::kernel) fn sessions_with_parked_turns(&self) -> std::collections::HashSet<String> {
-        self.owners
-            .parked
-            .lock()
-            .turns
-            .iter()
-            .filter(|parked| !parked.turn.abandoned)
-            .filter_map(|parked| parked.who.viewer_id().or_else(|| parked.turn.continuation.run.step_viewer().map(|viewer| &**viewer)).map(str::to_string))
-            .collect()
     }
 
     /// Whether a due tick sent to the program's mailbox has not ended yet.

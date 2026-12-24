@@ -429,13 +429,22 @@ impl crate::kernel::Turn<'_> {
             RequestPlan::Discover { handlers, held }
         };
         use crate::effects::response::RequestChannel;
-        let posted_to = matches!(caller.channel(), RequestChannel::Client | RequestChannel::ClientInput).then(|| -> Arc<[String]> {
-            match &plan {
-                RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => [trait_name.clone()].into(),
-                RequestPlan::Mount { seeds, .. } => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
-                RequestPlan::Discover { handlers, .. } => handlers.iter().cloned().collect(),
+        let outside = matches!(caller.channel(), RequestChannel::Client | RequestChannel::ClientInput);
+        let mut addressed: Vec<String> = match &plan {
+            RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => vec![trait_name.clone()],
+            RequestPlan::Mount { seeds, .. } => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
+            RequestPlan::Discover { handlers, .. } => handlers.clone(),
+        };
+        // An inbound hook event is an outside caller's, whatever door carried it (EXEC-INBOUND-1).
+        // Its mark is added to the outer outside request's, never put in its place.
+        if !outside {
+            let program = self.kernel().program();
+            addressed.retain(|named| program.inbound_only_trait(orbital, Some(named), &request.event).is_some());
+            if let Some(inherited) = self.thread_posted_to().filter(|_| !addressed.is_empty()) {
+                addressed.extend(inherited.iter().cloned());
             }
-        });
+        }
+        let posted_to = (outside || !addressed.is_empty()).then(|| Arc::<[String]>::from(addressed));
         Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, posted_to, _admitted: admitted })))
     }
 

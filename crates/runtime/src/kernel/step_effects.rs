@@ -713,7 +713,13 @@ impl crate::kernel::Turn<'_> {
                         };
                         #[cfg(feature = "wire-drivers")]
                         self.cancel_socket_ops(&keys);
-                        self.end_asks_of_keys(&keys);
+                        let site = self.scratch().step_site.read().clone();
+                        if let Some((trait_name, _)) = site {
+                            let row = self.scratch().step_frame.read().clone().unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
+                            for key in &keys {
+                                self.end_asks_of_row_key(&trait_name, &row, key);
+                            }
+                        }
                     }
                     effect_results.push(result);
                 }

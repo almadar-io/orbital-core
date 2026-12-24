@@ -49,12 +49,21 @@ struct Life {
     active: usize,
     idle_since_ms: i64,
     admitted: bool,
+    /// Moved on by every request admitted and every stream opened: a reading of "over and owed nothing" taken with the
+    /// lives lock released is acted on only while this still reads the same.
+    seq: u64,
 }
 
 impl Life {
     /// No open stream and no request holds this lifetime.
     fn unheld(&self) -> bool {
         self.streams == 0 && self.active == 0
+    }
+
+    /// The lifetime is over: no request holds it, and its streams have all dropped or it never opened one and has been
+    /// idle past the host's `expiry`.
+    fn over(&self, expiry: Option<i64>, now: i64) -> bool {
+        self.active == 0 && (self.dropped || (!self.opened && expiry.is_some_and(|expiry| now.saturating_sub(self.idle_since_ms) >= expiry)))
     }
 }
 
@@ -262,8 +271,13 @@ impl SessionLives {
         let waiters = {
             let mut lives = self.lives.lock();
             let waiters = self.ending.lock().remove(session).flatten();
-            if lives.get(session).is_some_and(Life::unheld) {
+            // A mount that revived the session since this end marked it keeps its lifetime and its mailbox.
+            let over = self.ended.read().contains_key(session) || self.scratch_dropped(session);
+            if over && lives.get(session).is_some_and(Life::unheld) {
                 lives.remove(session);
+                if let Some(kernel) = self.kernel() {
+                    kernel.session_mailbox_ends(session);
+                }
             }
             waiters
         };
@@ -296,9 +310,16 @@ impl SessionLives {
             return self.retire_scratch(session);
         }
         self.held_scratch.lock().insert(session.to_string());
-        self.lives.lock().entry(session.to_string()).or_default().dropped = true;
-        // The work may have settled between the check and the mark.
-        self.free_quiet();
+        {
+            let mut lives = self.lives.lock();
+            lives.entry(session.to_string()).or_default().dropped = true;
+            if let Some(kernel) = self.kernel() {
+                kernel.session_wants_end(session, true);
+            }
+        }
+        // The work may have settled between the check and the mark: whoever let the last hold go before the mark did
+        // not look, so this does.
+        self.free_quiet_one(session);
     }
 
     /// Recorded first, so a message checked from here on is dropped, then ended with no ended mark (a scratch id is
@@ -345,6 +366,15 @@ impl SessionLives {
                 kernel.notify_proc_down(&super::process::ProcessId::viewer(session), "ended", None);
             }
         });
+        if let Some(kernel) = self.kernel() {
+            // Under the lock a request is admitted under: a mount that revived the session since this end marked it took
+            // the mark away and began the mailbox anew, which this end then leaves.
+            let _lives = self.lives.lock();
+            let revived = mark && !self.ended.read().contains_key(session);
+            if !revived {
+                kernel.session_mailbox_ends(session);
+            }
+        }
         self.request_locales.lock().remove(session);
         self.contain_end_step(session, "view record", || self.views.drop_process(&key));
         let now = self.kernel().map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
@@ -429,44 +459,50 @@ impl SessionLives {
         self.lives.lock().get(session).is_some_and(|life| life.dropped)
     }
 
-    /// Work `session` was owed ended: a dropped session with nothing else owed ends now, with no timer.
+    /// Work `session` was owed ended, or its own process came to rest: a session whose lifetime is over and that is
+    /// owed nothing else ends now, with no timer.
     pub(super) fn owed_work_ended(&self, session: &str) {
-        if self.streams_dropped(session) {
-            self.free_quiet();
-        }
+        self.free_quiet_one(session);
     }
 
-    /// Whether a session is quiet now: its streams have all dropped, or it never opened one and has been quiet past the
-    /// host's expiry, and nothing of its own runs or is pending. `None` while no lifetime is over, so a pass with nothing
-    /// to free collects nothing.
-    fn quiet_now(&self) -> Option<impl Fn(&str, &Life) -> bool> {
+    /// Ask for `session`'s end if its lifetime is over and nothing is owed to it (EXEC-DIST-9, EXEC-CONC-11). Read under
+    /// the lives lock, asked for its owed work with that lock released (a mailbox's lock is never taken under it), then
+    /// marked ending under the lives lock only if no request was admitted and no stream opened in between: such a
+    /// request keeps the session, and its own end looks again. Called off every mailbox lock.
+    fn free_quiet_one(&self, session: &str) {
         let expiry = *self.unconnected_expiry_ms.read();
         let now = orbital_core_base::time_util::now_millis();
-        let over = move |life: &Life| life.active == 0 && (life.dropped || (!life.opened && expiry.is_some_and(|expiry| now.saturating_sub(life.idle_since_ms) >= expiry)));
-        if !self.lives.lock().values().any(over) {
-            return None;
+        let read = self.lives.lock().get(session).filter(|life| life.over(expiry, now)).map(|life| life.seq);
+        let Some(seq) = read else { return };
+        if self.working()(session) {
+            return;
         }
-        let working = self.working();
-        Some(move |session: &str, life: &Life| over(life) && !working(session))
+        {
+            let mut lives = self.lives.lock();
+            if !lives.get(session).is_some_and(|life| life.seq == seq && life.over(expiry, now)) {
+                return;
+            }
+            lives.remove(session);
+            self.ending.lock().entry(session.to_string()).or_insert(None);
+        }
+        // A dropped scratch session is nobody's to address: its end is the kernel's own step and is taken here, as it
+        // is where its guard drops with nothing owed ([`Self::end_scratch`]), on every host alike.
+        if self.held_scratch.lock().contains(session) {
+            return self.end_asked_for(session, None);
+        }
+        self.request_end(session);
     }
 
     /// Whether work of a session's own has not settled: what its host reports pending, a guest it opened that works,
     /// or mail for one of its owners.
-    fn working(&self) -> impl Fn(&str) -> bool {
+    fn working(&self) -> impl Fn(&str) -> bool + '_ {
         let pending = self.pending.get();
-        let guest_busy: std::collections::HashSet<String> = self
-            .guests
-            .read()
-            .values()
-            .filter(|guest| guest.kernel.work_in_flight())
-            .filter_map(|guest| guest.opener_session.clone())
-            .collect();
-        let mailed: std::collections::HashSet<String> = self
-            .kernel()
-            .map(|kernel| kernel.sessions_with_owner_mail())
-            .unwrap_or_default();
-        let parked: std::collections::HashSet<String> = self.kernel().map(|kernel| kernel.sessions_with_parked_turns()).unwrap_or_default();
-        move |session: &str| pending.as_ref().is_some_and(|p| p.pending(session)) || guest_busy.contains(session) || mailed.contains(session) || parked.contains(session)
+        let kernel = self.kernel();
+        move |session: &str| {
+            pending.as_ref().is_some_and(|p| p.pending(session))
+                || kernel.as_ref().is_some_and(|kernel| kernel.session_owes(session))
+                || self.guests.read().values().any(|guest| guest.opener_session.as_deref() == Some(session) && guest.kernel.work_in_flight())
+        }
     }
 
     /// The instant of the earliest session expiry that names a wake: [`Self::next_expiry_in_ms`]'s own input.
@@ -493,18 +529,17 @@ impl SessionLives {
     fn named_expiries(&self) -> (i64, Vec<(String, i64)>) {
         let now = orbital_core_base::time_util::now_millis();
         let Some(expiry) = *self.unconnected_expiry_ms.read() else { return (now, Vec::new()) };
-        let quiet = self.quiet_now();
+        let unconnected: Vec<(String, i64)> =
+            self.lives.lock().iter().filter(|(_, life)| !life.opened && !life.dropped && life.active == 0).map(|(session, life)| (session.clone(), life.idle_since_ms.saturating_add(expiry))).collect();
+        // A session past its expiry is asked for its owed work with the lives lock released.
+        let working = self.working();
         let mut busy = false;
-        let waits = self
-            .lives
-            .lock()
-            .iter()
-            .filter(|(_, life)| !life.opened && !life.dropped && life.active == 0)
-            .filter_map(|(session, life)| {
-                let at = life.idle_since_ms.saturating_add(expiry);
-                let names = at > now || quiet.as_ref().is_some_and(|quiet| quiet(session.as_str(), life));
+        let waits = unconnected
+            .into_iter()
+            .filter(|(session, at)| {
+                let names = *at > now || !working(session);
                 busy |= !names;
-                names.then(|| (session.to_string(), at))
+                names
             })
             .collect();
         self.busy_expired.store(busy, std::sync::atomic::Ordering::Release);
@@ -552,24 +587,17 @@ impl SessionLives {
         self.ended_at.lock().len()
     }
 
-    /// Ask for the end of every quiet session (EXEC-DIST-9, EXEC-CONC-11): chosen and marked ending under the lives lock,
-    /// so a request is admitted either before (it keeps the session) or after (it is refused), never between. Each end is
-    /// a message to its session's scheduler; the thread that noticed the quiet waits on nothing.
+    /// Ask for the end of every quiet session (EXEC-DIST-9, EXEC-CONC-11), each by [`Self::free_quiet_one`]: a request
+    /// is admitted either before (it keeps the session) or after (it is refused), never between. Each end is a message
+    /// to its session's scheduler; the thread that noticed the quiet waits on nothing. The one walk of every lifetime:
+    /// a host's pass and the clock's, never a message's or a request's end.
     fn free_quiet(&self) {
         self.prune_ended();
-        let quiet: Vec<String> = {
-            let Some(quiet) = self.quiet_now() else { return };
-            let mut lives = self.lives.lock();
-            let chosen: Vec<String> = lives.iter().filter(|(session, life)| quiet(session.as_str(), life)).map(|(session, _)| session.clone()).collect();
-            let mut ending = self.ending.lock();
-            for session in &chosen {
-                lives.remove(session);
-                ending.entry(session.clone()).or_insert(None);
-            }
-            chosen
-        };
-        for session in quiet {
-            self.request_end(&session);
+        let expiry = *self.unconnected_expiry_ms.read();
+        let now = orbital_core_base::time_util::now_millis();
+        let lapsed: Vec<String> = self.lives.lock().iter().filter(|(_, life)| life.over(expiry, now)).map(|(session, _)| session.clone()).collect();
+        for session in lapsed {
+            self.free_quiet_one(&session);
         }
     }
 
@@ -581,7 +609,8 @@ impl SessionLives {
         if self.scratch_dropped(client) || (!mounting && self.end_asked(client)) {
             return Err(SessionEnded::ended(client));
         }
-        let restored = if self.ended.read().contains_key(client) {
+        let revived = self.ended.read().contains_key(client);
+        let restored = if revived {
             if !mounting {
                 return Err(SessionEnded::ended(client));
             }
@@ -595,8 +624,19 @@ impl SessionLives {
             Default::default()
         };
         let life = lives.entry(client.to_string()).or_default();
+        // The session's process begins here: at its first request, and again when a mount revives it after an end.
+        let set_up = revived || !life.admitted;
         life.admitted = true;
         life.active += 1;
+        life.seq += 1;
+        // Under the lock its end reads, so an end running beside this request cannot take the mailbox this one begins.
+        if set_up {
+            let dropped = life.dropped;
+            if let Some(kernel) = self.kernel() {
+                kernel.session_mailbox_begins(client, dropped);
+            }
+        }
+        drop(lives);
         Ok(restored)
     }
 }
@@ -609,11 +649,19 @@ pub struct SessionStream {
 
 impl Drop for SessionStream {
     fn drop(&mut self) {
-        if let Some(life) = self.lives.lives.lock().get_mut(&self.session) {
-            life.streams = life.streams.saturating_sub(1);
-            life.dropped = life.streams == 0;
+        {
+            let mut lives = self.lives.lives.lock();
+            if let Some(life) = lives.get_mut(&self.session) {
+                life.streams = life.streams.saturating_sub(1);
+                life.dropped = life.streams == 0;
+                // Beside the fact it mirrors, under the same lock: whoever lets the session's last hold go reads it.
+                if let Some(kernel) = self.lives.kernel() {
+                    kernel.session_wants_end(&self.session, life.dropped);
+                }
+            }
         }
-        self.lives.free_quiet();
+        // Set, then read: a hold let go before the mark did not look.
+        self.lives.free_quiet_one(&self.session);
     }
 }
 
@@ -639,10 +687,14 @@ impl Drop for SessionActive {
                 life.idle_since_ms = orbital_core_base::time_util::now_millis();
                 if life.unheld() && self.lives.ended.read().contains_key(&self.session) {
                     lives.remove(&self.session);
+                    // The lifetime of an ended session goes here: so does a mailbox a mount began for it meanwhile.
+                    if let Some(kernel) = self.lives.kernel() {
+                        kernel.session_mailbox_ends(&self.session);
+                    }
                 }
             }
         }
-        self.lives.free_quiet();
+        self.lives.free_quiet_one(&self.session);
         // A session gone quiet moves the clock's next wake to its expiry.
         if self.lives.unconnected_expiry_ms.read().is_some() {
             if let Some(kernel) = self.lives.kernel() {
@@ -685,10 +737,18 @@ impl RuntimeKernel {
     pub fn open_session_stream(&self, session: &str) -> SessionStream {
         self.bind_session_ends();
         let mut lives = self.session_lives.lives.lock();
+        let begins = !lives.contains_key(session);
         let life = lives.entry(session.to_string()).or_default();
         life.streams += 1;
         life.opened = true;
         life.dropped = false;
+        life.seq += 1;
+        // A session's process begins with its life record, whichever door makes it: work owed to it is counted from here.
+        if begins {
+            self.session_mailbox_begins(session, false);
+        } else {
+            self.session_wants_end(session, false);
+        }
         SessionStream { lives: Arc::clone(&self.session_lives), session: session.to_string() }
     }
 
@@ -1318,18 +1378,17 @@ mod tests {
         }
     }
 
-    /// EXEC-DIST-9: a pass reads who is busy only once some lifetime is over.
+    /// EXEC-DIST-9: a pass ends no session whose lifetime is not over.
     #[test]
-    fn a_pass_with_no_lifetime_over_judges_no_session() {
+    fn a_pass_with_no_lifetime_over_ends_no_session() {
         let kernel = program();
         let stream = kernel.open_session_stream("ana");
         ask_in(&kernel, "ana");
-        assert!(kernel.session_lives.quiet_now().is_none(), "an open stream's lifetime is not over");
-        kernel.session_lives.lives.lock().get_mut("ana").expect("the stream's lifetime").dropped = true;
-        assert!(kernel.session_lives.quiet_now().is_some(), "control: a dropped lifetime is judged");
+        kernel.free_quiet_sessions();
+        assert!(!kernel.session_ended("ana"), "an open stream's lifetime is not over");
         drop(stream);
         kernel.settle_host_work();
-        assert!(kernel.session_ended("ana"));
+        assert!(kernel.session_ended("ana"), "control: a dropped lifetime with nothing owed ends");
     }
 
     /// Control: with no owners served, the stream's end frees its quiet session at the host's next drain.

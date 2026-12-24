@@ -1255,26 +1255,6 @@ impl ProcessRecords {
         all
     }
 
-    /// Ends every deferred ask whose key is in `keys`; answers the `(process, trait, row)` of each row left with none.
-    pub(super) fn end_deferred_of_keys(&self, keys: &[&str]) -> Vec<(ProcessId, String, String)> {
-        let mut emptied = Vec::new();
-        for process in self.holders(|facts| &facts.asks) {
-            #[cfg(test)]
-            self.visit_fact_holder();
-            self.write_existing(process.borrowed(), |record| {
-                for ((trait_name, row), list) in record.deferred_asks.iter_mut() {
-                    let before = list.len();
-                    list.retain(|ask| !keys.contains(&ask.key.as_str()));
-                    if list.is_empty() && before > 0 {
-                        emptied.push((process.clone(), trait_name.clone(), row.clone()));
-                    }
-                }
-                record.deferred_asks.retain(|_, list| !list.is_empty());
-            });
-        }
-        emptied
-    }
-
     /// Ends the ask `key` of `trait_name`'s `row`; answers whether it held one and whether that left the row with none,
     /// `None` when the row held none at all.
     pub(super) fn end_deferred_ask(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, key: &str) -> Option<(bool, bool)> {
@@ -2351,56 +2331,6 @@ mod deadline_index_tests {
 }
 
 #[cfg(test)]
-mod whole_table_read_tests {
-    use super::*;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    fn ask(key: &str) -> super::super::keyed_rows::DeferredAsk {
-        super::super::keyed_rows::DeferredAsk {
-            program: false,
-            posted_to: None,
-            key: key.to_string(),
-            routes: vec!["DONE".to_string()],
-            call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
-            seq: 0,
-        }
-    }
-
-    #[test]
-    fn a_cancel_of_keys_does_not_wait_for_a_record_that_holds_no_ask() {
-        let records = Arc::new(ProcessRecords::default());
-        records.write_key(&ProcessId::row("Owner", "idle"), |record| record.removed_rows.push("idle".to_string()));
-        records.write_key(&ProcessId::row("Owner", "busy"), |record| {
-            record.deferred_asks.insert(("T".to_string(), "busy".to_string()), vec![ask("k1")]);
-        });
-        let (held, holds) = mpsc::channel();
-        let (release, released) = mpsc::channel::<()>();
-        let reader = {
-            let records = records.clone();
-            std::thread::spawn(move || {
-                records.read_at(ProcessRef::Row("Owner", "idle"), |_| {
-                    held.send(()).expect("the test waits for it");
-                    released.recv().expect("the test releases it");
-                });
-            })
-        };
-        holds.recv().expect("the reader holds the idle record");
-        let (done, ended) = mpsc::channel();
-        let canceller = {
-            let records = records.clone();
-            std::thread::spawn(move || done.send(records.end_deferred_of_keys(&["k1"])).expect("the test waits for it"))
-        };
-        let emptied = ended.recv_timeout(Duration::from_secs(5));
-        release.send(()).expect("the reader waits for it");
-        reader.join().expect("the reader ends");
-        canceller.join().expect("the canceller ends");
-        let emptied = emptied.expect("a cancel waited for a record that holds no ask");
-        assert_eq!(emptied, vec![(ProcessId::row("Owner", "busy"), "T".to_string(), "busy".to_string())], "control: the record that held the ask loses it");
-    }
-}
-
-#[cfg(test)]
 mod fact_index_tests {
     use super::*;
     use std::sync::atomic::Ordering::SeqCst;
@@ -2421,23 +2351,6 @@ mod fact_index_tests {
             records.write(&SessionKey::viewer(&format!("idle{i}")).expect("an ordinary viewer id"), |_| ());
             records.write_key(&ProcessId::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
         }
-    }
-
-    #[test]
-    fn a_cancel_of_keys_locks_only_the_records_that_hold_an_ask() {
-        let records = ProcessRecords::default();
-        crowd(&records);
-        records.write_key(&ProcessId::row("Owner", "busy"), |record| {
-            record.deferred_asks.insert(("T".to_string(), "busy".to_string()), vec![ask("k1")]);
-        });
-        records.fact_visits.store(0, SeqCst);
-        let emptied = records.end_deferred_of_keys(&["k1"]);
-        assert_eq!(emptied.len(), 1);
-        assert_eq!(records.fact_visits.load(SeqCst), 1, "a cancel locked records holding no ask");
-        assert!(records.end_deferred_of_keys(&["k1"]).is_empty(), "control: the ask is gone and its record leaves the index");
-        records.fact_visits.store(0, SeqCst);
-        records.end_deferred_of_keys(&["k1"]);
-        assert_eq!(records.fact_visits.load(SeqCst), 0, "a record emptied of asks stayed indexed");
     }
 
     fn fact_views_kernel() -> Arc<RuntimeKernel> {

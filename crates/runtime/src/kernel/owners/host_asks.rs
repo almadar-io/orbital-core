@@ -210,9 +210,10 @@ impl HostParked {
     /// The replies, or why answering them crashed.
     fn resume_with(mut self, replies: Result<Vec<crate::resumable::IoReply>, String>) {
         let Some(mut turn) = self.turn.take() else { return };
-        drop(self.asker.take());
+        let owed = self.asker.take().and_then(AskerEntry::answered);
         turn.asked = Some(Asked { replies, _hold: self.hold.take() });
-        self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front);
+        // The ask's hold on the session the turn works for moves into the mailbox with its rest.
+        self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front, owed);
     }
 
     pub(crate) fn holds_process(&self) -> bool {
@@ -237,8 +238,9 @@ impl Drop for HostParked {
             return;
         }
         turn.abandoned = true;
+        let owed = self.asker.take().and_then(AskerEntry::answered);
         // Ahead of ordinary mail, an end of its session included; `hold` drops after this, so nothing runs in between.
-        self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front);
+        self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front, owed);
     }
 }
 
@@ -253,7 +255,7 @@ impl Drop for AskingHold {
     fn drop(&mut self) {
         {
             self.pool.procs.with(&self.process, |proc| proc.asking = proc.asking.saturating_sub(1));
-            self.pool.procs.retire(&self.process);
+            self.pool.rest(&self.process);
         }
         self.pool.wake_process(&self.process);
         self.pool.ring_host();
@@ -272,6 +274,16 @@ pub(super) struct Asker {
 pub(super) struct AskerEntry {
     pool: Arc<OwnerPool>,
     ask: super::process_drive::AskId,
+    /// The session the asking turn works for is not quiet until the ask is answered or dropped.
+    owed: Option<Owed>,
+}
+
+impl AskerEntry {
+    /// The ask was answered or its turn abandoned: its entry goes now, and the hold on its session moves into the
+    /// mailbox with the turn's rest.
+    fn answered(mut self) -> Option<Owed> {
+        self.owed.take()
+    }
 }
 
 impl Drop for AskerEntry {
@@ -283,6 +295,9 @@ impl Drop for AskerEntry {
         if let Some(Asker { process, wait: Some((id, _)), .. }) = gone {
             self.pool.forget_wait(id, std::iter::once(&process));
         }
+        // An ask dropped with no rest to send: its hold is let go here, off the asker table's lock.
+        let owed = self.owed.take();
+        self.pool.let_go(owed);
     }
 }
 
@@ -313,12 +328,15 @@ impl OwnerPool {
         })
     }
 
-    pub(super) fn note_asking(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, process: ProcessId, ask: super::process_drive::AskId) -> AskerEntry {
+    /// `viewer`: who the asking turn's step runs as. The session held is the asking process's own, else that viewer's:
+    /// a program or row turn that works for a session keeps that session until its ask is answered, as a parked turn does.
+    pub(super) fn note_asking(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, process: ProcessId, ask: super::process_drive::AskId, viewer: Option<&str>) -> AskerEntry {
         let mut origin = message.origin();
         origin.join(&self.process_origin(&process));
+        let owed = process.viewer_id().or(viewer).and_then(|session| self.procs.owed(session));
         let asker = Asker { ask, process, origin, wait: None };
         self.askers.lock().push(asker);
-        AskerEntry { pool: Arc::clone(self), ask }
+        AskerEntry { pool: Arc::clone(self), ask, owed }
     }
 }
 
@@ -355,7 +373,7 @@ impl RuntimeKernel {
         let ask =super::process_drive::AskId::mint();
         let asked = super::process_drive::Answering::of(ask, turn.continuation.dispatch_id(), Some(pool_id), true);
         // Parked before the asks are handed to a thread: a refused hand-over drops it, which ends the turn.
-        let asker = Some(pool.note_asking(message, who.clone(), ask));
+        let asker = Some(pool.note_asking(message, who.clone(), ask, turn.continuation.run.step_viewer().map(|viewer| &**viewer)));
         let parked = HostParked { pool, who, turn: Some(turn), hold: Some(hold), for_ask: admitted_for(message), asked, asker };
         let answer = move |mut parked: HostParked| {
             parked.pool.procs.with_or_new(&parked.who, |proc| proc.answering.push(ask));
@@ -411,7 +429,7 @@ impl RuntimeKernel {
         ParkCounts::note(&pool.parks.on_host_asks);
         message.note_rest(turn.continuation.dispatch_id(), true);
         let asked = super::process_drive::Answering::of(super::process_drive::AskId::mint(), turn.continuation.dispatch_id(), Some(pool.id()), true).for_host(turn.held.as_ref().and_then(|held| held.token));
-        let asker = Some(pool.note_asking(message, who.clone(), asked.ask()));
+        let asker = Some(pool.note_asking(message, who.clone(), asked.ask(), turn.continuation.run.step_viewer().map(|viewer| &**viewer)));
         HostParked { pool, who, turn: Some(turn), hold, for_ask: admitted_for(message), asked, asker }
     }
 }

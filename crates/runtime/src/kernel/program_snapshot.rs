@@ -5,6 +5,7 @@
 use super::*;
 use orbital_core_base::schema::types::{PageDefinition, ServerListen};
 use orbital_core_base::ir::types::DeclaredShape;
+use orbital_core_base::inbound::InboundRoute;
 
 /// The slot holding the program's current snapshot, shared by design with every kernel of the program.
 pub(crate) type ProgramSlot = Arc<RwLock<Arc<ProgramSnapshot>>>;
@@ -19,6 +20,8 @@ type PayloadShapes = HashMap<String, HashMap<usize, (orbital_core_base::schema::
 pub(crate) struct ProgramSnapshot {
     /// Each registered program by name (EXEC-DIST-5).
     pub(crate) schemas: Arc<HashMap<String, Arc<OrbitalSchema>>>,
+    /// The inbound hook handlers by event (EXEC-INBOUND-1), set at publish.
+    pub(crate) inbound_events: Arc<HashMap<String, Vec<InboundRoute>>>,
     /// Trait name to the schema and orbital index that declare it.
     pub(crate) trait_homes: Arc<HashMap<String, (String, usize)>>,
     /// The traits the client's program leaves out (EXEC-ENDPOINT-5): those of orbitals whose every page is a protocol
@@ -137,6 +140,7 @@ impl ProgramSnapshot {
     pub(crate) fn next(&self) -> Self {
         Self {
             schemas: Arc::clone(&self.schemas),
+            inbound_events: Arc::clone(&self.inbound_events),
             trait_homes: Arc::clone(&self.trait_homes),
             endpoint_traits: Arc::clone(&self.endpoint_traits),
             boot_traits: Arc::clone(&self.boot_traits),
@@ -184,6 +188,15 @@ impl ProgramSnapshot {
             emit_sources: Default::default(),
             route_pages: Default::default(),
         }
+    }
+
+    /// The trait of `orbital` that takes `event` as an inbound hook, `trait_name`'s alone when it names one.
+    pub(super) fn inbound_only_trait(&self, orbital: &str, trait_name: Option<&str>, event: &str) -> Option<&str> {
+        self.inbound_events
+            .get(event)?
+            .iter()
+            .find(|route| route.orbital == orbital && trait_name.is_none_or(|named| named == route.trait_name))
+            .map(|route| route.trait_name.as_str())
     }
 
     /// Every inline page of every registered schema, in schema-name order.
@@ -404,6 +417,11 @@ impl RuntimeKernel {
         }
         next.keeps_roster = next.schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some());
         next.owner_classes = Arc::new(self.owner_classes_of(&next));
+        let mut inbound_events: HashMap<String, Vec<InboundRoute>> = HashMap::new();
+        for route in next.schemas.values().flat_map(|schema| orbital_core_base::inbound::inbound_routes_of(schema)) {
+            inbound_events.entry(route.event.clone()).or_default().push(route);
+        }
+        next.inbound_events = Arc::new(inbound_events);
         *self.registry.program.write() = Arc::new(next);
         self.program_memo.forget_plans();
     }
@@ -430,6 +448,7 @@ mod next_copy_tests {
         };
         let ProgramSnapshot {
             schemas,
+            inbound_events,
             trait_homes,
             endpoint_traits,
             boot_traits,
@@ -480,6 +499,7 @@ mod next_copy_tests {
         } = held.next();
 
         assert!(Arc::ptr_eq(&schemas, &held.schemas));
+        assert!(Arc::ptr_eq(&inbound_events, &held.inbound_events));
         assert!(Arc::ptr_eq(&trait_homes, &held.trait_homes));
         assert!(Arc::ptr_eq(&endpoint_traits, &held.endpoint_traits));
         assert!(Arc::ptr_eq(&boot_traits, &held.boot_traits));

@@ -451,6 +451,8 @@ impl RuntimeKernel {
         );
         self.bind_session_ends();
         self.view_records.mark_scratch(&id);
+        // Its process begins with the request, so work the request starts in another process is counted against it.
+        self.session_mailbox_begins(&id, false);
         SessionEntry { scratch: Some((Arc::clone(&self.session_lives), id)) }
     }
 

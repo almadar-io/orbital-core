@@ -3318,6 +3318,55 @@ mod program_context_tests {
         });
     }
 
+    /// `ana` makes a call keyed `job`, then `stopper` cancels that key: the server, the key called and the key cancelled.
+    fn keyed_then_stopped_by(stopper: &str) -> (EmbeddedServer, String, String) {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "AppTrait", "linkedEntity": "Doc", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [routed_call(json!({ "key": "job" }))] },
+                        { "from": "idle", "to": "idle", "event": "STOP", "effects": [["cancel-call", "job"]] },
+                        { "from": "idle", "to": "idle", "event": "OK" },
+                        { "from": "idle", "to": "idle", "event": "BAD" }
+                    ] } }]
+            }]
+        }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        mounted(&server, "ana");
+        mounted(&server, "bo");
+        let request = |event: &str, client: &str| EventRequest { event: event.to_string(), target_trait: Some("AppTrait".to_string()), client_id: Some(client.to_string()), ..Default::default() };
+        let (flight, asks) = awaiting(server.start("Main", request("GO", "ana")));
+        let called = match &asks[0].request { IoRequest::CallService { key: Some(key), .. } => key.clone(), other => panic!("a keyed call: {other:?}") };
+        server.resume(flight, vec![IoReply { id: asks[0].id, answer: IoAnswer::ServiceDeferred }]).unwrap();
+        assert_eq!(server.kernel.pending_asks().len(), 1, "ana's call is open");
+        let (flight, asks) = awaiting(server.start("Main", request("STOP", stopper)));
+        let cancelled = match &asks[0].request { IoRequest::CancelCall { key } => key.clone(), other => panic!("a cancel: {other:?}") };
+        server.resume(flight, vec![IoReply { id: asks[0].id, answer: IoAnswer::Cancelled(Ok(())) }]).unwrap();
+        (server, called, cancelled)
+    }
+
+    #[test]
+    fn another_sessions_cancel_of_the_same_key_leaves_the_call_open() {
+        bounded(|| {
+            let (server, called, cancelled) = keyed_then_stopped_by("bo");
+            assert_ne!(cancelled, called, "bo's cancel names bo's own call");
+            assert_eq!(server.kernel.pending_asks().len(), 1, "ana's ask is still recorded");
+        });
+    }
+
+    #[test]
+    fn control_the_callers_own_cancel_ends_its_call() {
+        bounded(|| {
+            let (server, called, cancelled) = keyed_then_stopped_by("ana");
+            assert_eq!(cancelled, called);
+            assert!(server.kernel.pending_asks().is_empty());
+        });
+    }
+
     #[test]
     fn a_deliverys_flight_is_refused_session_ended_when_its_session_ends() {
         bounded(|| {

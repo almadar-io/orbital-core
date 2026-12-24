@@ -81,9 +81,7 @@ impl RuntimeKernel {
         trait_name: Option<&str>,
         event: &str,
     ) -> Option<String> {
-        self.program().schemas.values().find_map(|schema| {
-            orbital_core_base::inbound::inbound_only_trait(schema, orbital, trait_name, event)
-        })
+        self.program().inbound_only_trait(orbital, trait_name, event).map(str::to_string)
     }
 
     /// Whether a delivery's outcomes settle it: the handler trait emitted the answer event or one of its effects failed.
@@ -207,7 +205,7 @@ impl RuntimeKernel {
     /// Where a delivery naming `session` runs: in that session's process when its handler runs per session, else
     /// (a boot trait) in the program's process working for that session's viewer ([`crate::kernel::Turn::start_inbound_as_session`]).
     pub fn inbound_session<'s>(&self, route: &InboundRoute, session: Option<&'s str>) -> Option<&'s str> {
-        session.filter(|_| !self.program().boot_traits.contains(&route.trait_name))
+        session.filter(|_| !self.program_wide(&route.trait_name))
     }
 }
 

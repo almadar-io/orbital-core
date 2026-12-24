@@ -119,6 +119,8 @@ pub(super) struct ParkedTurn {
     /// The process whose mailbox it goes back to.
     pub(super) who: ProcessId,
     pub(super) turn: YieldedTurn,
+    /// The session the parked turn works for is not quiet until the rest is back in its mailbox or the turn is abandoned.
+    owed: Option<Owed>,
     /// The hold the park itself took on `who`, given back once the rest is back at the front of its mailbox.
     hold: Option<SessionCallTurn>,
     for_ask: Option<super::process_drive::AskId>,
@@ -162,7 +164,7 @@ impl Drop for SessionCallTurn {
                 }
                 proc.hold_down()
             });
-            self.pool.procs.retire(&self.process);
+            self.pool.rest(&self.process);
             released.unwrap_or_default()
         };
         self.pool.wake_after_turn(&self.process, released);
@@ -222,11 +224,12 @@ impl OwnerPool {
         let on = Self::waited(&turn.continuation);
         let origin = turn.origin.clone();
         let holders: Vec<ProcessId> = turn.session_turn.iter().chain(hold.iter()).map(|held| held.process.clone()).collect();
+        let owed = who.viewer_id().or_else(|| turn.continuation.run.step_viewer().map(|viewer| &**viewer)).and_then(|session| self.procs.owed(session));
         let id = {
             let mut parked = self.parked.lock();
             let id = parked.next;
             parked.next += 1;
-            parked.turns.push(ParkedTurn { id, who, turn, hold, for_ask });
+            parked.turns.push(ParkedTurn { id, who, turn, owed, hold, for_ask });
             id
         };
         let refused = self.record_wait(id, &holders, on, &origin);
@@ -246,7 +249,7 @@ impl OwnerPool {
             parked.waking += usize::from(woken.is_some());
             woken
         };
-        if let Some(ParkedTurn { who, mut turn, hold, for_ask, .. }) = woken {
+        if let Some(ParkedTurn { who, mut turn, owed, hold, for_ask, .. }) = woken {
             self.forget_wait(id, turn.session_turn.iter().chain(hold.iter()).map(|held| &held.process));
             if !turn.abandoned {
                 let landed_ns = super::scheduler::clock_ns();
@@ -255,7 +258,8 @@ impl OwnerPool {
                 }
                 turn.resume = Some(Resume { landed_ns });
             }
-            self.send_front(who, Box::new(turn), for_ask, Deposit::Front);
+            // The turn's hold on the session it works for moves into the mailbox with its rest.
+            self.send_front(who, Box::new(turn), for_ask, Deposit::Front, owed);
             self.parked.lock().waking -= 1;
             self.ring_host();
             drop(hold);
@@ -265,7 +269,7 @@ impl OwnerPool {
     /// `session` ended while dispatches of its were parked on calls: each is dropped now, its waiter answered with the
     /// error and the session's turn given back; what is left waits for its call only to end the call's frame.
     pub(super) fn abandon_parked_of(&self, session: &str) {
-        let dropped: Vec<(Option<super::process_drive::Held>, Option<SessionCallTurn>)> = {
+        let dropped: Vec<(Option<super::process_drive::Held>, Option<SessionCallTurn>, Option<Owed>)> = {
             let mut parked = self.parked.lock();
             // One rule for every process (G-ORBITAL-CORE-339): a store call's run is the program's work and names no session.
             parked
@@ -274,14 +278,19 @@ impl OwnerPool {
                 .filter(|held| !held.turn.abandoned && !held.turn.completion && held.turn.continuation.run.session() == Some(session))
                 .map(|held| {
                     held.turn.abandoned = true;
-                    (held.turn.held.take(), held.turn.session_turn.take())
+                    (held.turn.held.take(), held.turn.session_turn.take(), held.owed.take())
                 })
                 .collect()
         };
         if !dropped.is_empty() {
             tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, session, parked = dropped.len(), "owner: a parked dispatch's session ended; the dispatch is dropped");
         }
-        drop(dropped);
+        // Off the parked table's lock: each turn's hold on its process is given back, then its hold on its session let go.
+        for (held, turn, owed) in dropped {
+            drop(held);
+            drop(turn);
+            self.let_go(owed);
+        }
     }
 }
 
@@ -291,20 +300,20 @@ impl RuntimeKernel {
         turn.origin.join(&message.origin());
         let who = message.running_process();
         message.note_rest(turn.continuation.dispatch_id(), false);
-        self.owners.send_front(who, Box::new(turn), admitted_for(message), Deposit::Next);
+        self.owners.send_front(who, Box::new(turn), admitted_for(message), Deposit::Next, None);
     }
 
     /// The rest of store ask `frame`'s pass, which its turn yielded, runs as the frame's next turn (P5-1b).
     pub(crate) fn continue_store_call_turn(&self, message: &super::Turn<'_>, frame: &str, mut turn: YieldedTurn) {
         turn.origin.join(&message.origin());
-        self.owners.send_front(ProcessId::store_call(frame), Box::new(turn), None, Deposit::Next);
+        self.owners.send_front(ProcessId::store_call(frame), Box::new(turn), None, Deposit::Next, None);
     }
 
     /// The yielded cascades waiting for their owner's or frame's next turn.
     pub(crate) fn yielded_turn_count(&self) -> usize {
         let pool = &self.owners;
         let mut total = 0;
-        pool.procs.each(|_, proc| total += proc.queue.iter().filter(|message| matches!(message, OwnerMessage::Continue(..))).count());
+        pool.procs.each(|_, proc| total += proc.messages().filter(|message| matches!(message, OwnerMessage::Continue(..))).count());
         total
     }
 

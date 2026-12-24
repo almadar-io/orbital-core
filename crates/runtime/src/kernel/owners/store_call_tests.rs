@@ -180,7 +180,7 @@
     fn fill_mailbox(pool: &OwnerPool, id: &ProcessId) {
         pool.procs.with_or_new(id, |proc| {
             proc.queued = true;
-            proc.queue.extend((0..MAILBOX_BOUND).map(|_| tick_message()));
+            proc.queue.extend((0..MAILBOX_BOUND).map(|_| Queued { message: tick_message(), owed: None }));
         });
     }
 
@@ -189,7 +189,7 @@
             proc.queue.clear();
             proc.queued = false;
         });
-        pool.procs.retire(id);
+        pool.rest(id);
     }
 
     fn queue_len(pool: &OwnerPool, id: &ProcessId) -> usize {
@@ -256,11 +256,11 @@
         {
             pool.procs.with_or_new(&id, |proc| {
                 proc.queued = true;
-                proc.queue.push_back(first);
-                proc.queue.push_back(second);
+                proc.queue.push_back(Queued { message: first, owed: None });
+                proc.queue.push_back(Queued { message: second, owed: None });
             });
         }
-        let order: Vec<String> = pool.procs.with(&id, |proc| proc.queue.iter().map(|message| match message {
+        let order: Vec<String> = pool.procs.with(&id, |proc| proc.messages().map(|message| match message {
             OwnerMessage::Tick { trait_name, .. } => trait_name.clone(),
             _ => String::new(),
         }).collect()).expect("the mailbox");
@@ -406,7 +406,7 @@
             pool.procs
                 .with(&ProcessId::Program, |proc| {
                     assert_eq!(proc.queue.len(), MAILBOX_BOUND + 1, "the parked turn's rest was refused by the bound");
-                    assert!(matches!(proc.queue.front(), Some(OwnerMessage::Continue(turn, _)) if turn.resume.is_some()));
+                    assert!(matches!(proc.messages().next(), Some(OwnerMessage::Continue(turn, _)) if turn.resume.is_some()));
                     assert_eq!(pool.runnable_at(proc, None, None), Some(0), "the held mailbox's own rest did not run first");
                     proc.queue.pop_front()
                 })
@@ -434,7 +434,7 @@
             for row in ["k1", other.as_str()] {
                 pool.procs.with_or_new(&line(row), |proc| {
                     proc.queued = true;
-                    proc.queue.push_back(deliver(row));
+                    proc.queue.push_back(Queued { message: deliver(row), owed: None });
                 });
             }
         }
@@ -731,7 +731,7 @@
     }
 
     fn fill_store_call(pool: &OwnerPool, messages: usize) {
-        pool.procs.with(&frame("store-full"), |proc| proc.queue.extend((0..messages).map(|_| refused_completion("k")))).expect("the held frame");
+        pool.procs.with(&frame("store-full"), |proc| proc.queue.extend((0..messages).map(|_| Queued { message: refused_completion("k"), owed: None }))).expect("the held frame");
     }
 
     fn clear_store_call(pool: &OwnerPool) {
@@ -769,7 +769,7 @@
             for (id, row) in [(&earlier, "k1"), (&later, "k2")] {
                 pool.procs.with_or_new(id, |proc| {
                     proc.queued = true;
-                    proc.put(OwnerMessage::Deliver(Box::new(SentUnit::resting_at("Line", row))), Deposit::PastBound);
+                    proc.put(OwnerMessage::Deliver(Box::new(SentUnit::resting_at("Line", row))), Deposit::PastBound, None);
                 });
             }
         }
@@ -777,7 +777,7 @@
         let ranks = || runs.iter().map(|run| run.rank()).collect::<Vec<u8>>();
         assert_eq!(ranks(), [1, 1]);
         let resume = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0, asked: None, origin: Origin::root() };
-        pool.procs.with(&later, |proc| proc.put(OwnerMessage::Continue(Box::new(resume), None), Deposit::PastBound)).expect("the later mailbox");
+        pool.procs.with(&later, |proc| proc.put(OwnerMessage::Continue(Box::new(resume), None), Deposit::PastBound, None)).expect("the later mailbox");
         assert_eq!(ranks(), [1, 0]);
         assert_eq!(super::super::scheduler::pick::pick((0usize..).zip(ranks().into_iter().zip(0u64..))), Some(1), "the mailbox the resume reached runs before the earlier one");
         pool.procs.with(&later, |proc| proc.take(1)).expect("the later mailbox");
@@ -835,10 +835,10 @@
         pool.procs.with_or_new(&id, |proc| proc.queued = true);
         for (what, how) in [("first", Deposit::Front), ("second", Deposit::Front), ("yielded", Deposit::Next)] {
             let turn = YieldedTurn { what: what.into(), ..parked_turn(kernel.program_turn().idle_continuation()) };
-            pool.send_front(id.clone(), Box::new(turn), None, how);
+            pool.send_front(id.clone(), Box::new(turn), None, how, None);
         }
         let order = pool.procs.with(&id, |proc| {
-            let order: Vec<String> = proc.queue.iter().filter_map(|message| match message {
+            let order: Vec<String> = proc.messages().filter_map(|message| match message {
                 OwnerMessage::Continue(turn, _) => Some(turn.what.clone()),
                 _ => None,
             }).collect();
@@ -894,9 +894,9 @@
         }
         kernel.park_turn(&kernel.mailbox_turn(parking), parked_turn(kernel.program_turn().idle_continuation()));
         let rest = pool.procs.with(&row, |proc| proc.take(0)).flatten().expect("the rest is queued");
-        let resumed = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &rest);
+        let resumed = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &rest.message);
         let ask = super::super::process_drive::AskId::mint();
-        let entry = pool.note_asking(&kernel.mailbox_turn(resumed), row.clone(), ask);
+        let entry = pool.note_asking(&kernel.mailbox_turn(resumed), row.clone(), ask, None);
         let may = pool.await_tick(ask, &driver_tick());
         drop((entry, rest));
         pool.procs.with(&ProcessId::Program, |proc| proc.waits.clear());
@@ -934,7 +934,7 @@
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
             let parked = kernel.mailbox_turn(sending).start_dispatch("Line", Some("k1"), "WORK", Value::Null, None, None);
             let call = pool.procs.with(&row, |proc| proc.take(0)).flatten().expect("the call is queued");
-            let called = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &call);
+            let called = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &call.message);
             drop((call, parked));
             pool.procs.with(&row, |proc| proc.queued = false);
             let _ = done.send(called.origin.part_of(&served_frame("f")));
@@ -1012,7 +1012,7 @@
         let row = line("k1");
         pool.procs.with_or_new(&row, |proc| {
             proc.queued = true;
-            proc.put(tick_message(), Deposit::PastBound);
+            proc.put(tick_message(), Deposit::PastBound, None);
         });
         let turn = row_turn(&kernel, "k1");
         let rest = parked_turn(kernel.program_turn().idle_continuation());
@@ -1020,7 +1020,7 @@
         kernel.park_turn(&turn, rest);
         pool.procs.with(&row, |proc| {
             assert_eq!(proc.queue.len(), 2, "the rest was not queued on its process");
-            assert!(matches!(proc.queue.front(), Some(OwnerMessage::Continue(rest, _)) if rest.continuation.running && rest.continuation.dispatch_id() == dispatch), "the rest is not the front message");
+            assert!(matches!(proc.messages().next(), Some(OwnerMessage::Continue(rest, _)) if rest.continuation.running && rest.continuation.dispatch_id() == dispatch), "the rest is not the front message");
             while proc.take(0).is_some() {}
             proc.queued = false;
         });
@@ -1057,7 +1057,7 @@
                     proc.queued = false;
                     while proc.take(0).is_some() {}
                 });
-                self.0.procs.retire(&self.1);
+                self.0.rest(&self.1);
             }
         }
         pool.procs.with_or_new(&frame(key), |proc| proc.queued = true);
@@ -1837,8 +1837,7 @@
     fn queued_contexts(pool: &OwnerPool, id: &ProcessId) -> Vec<Envelope> {
         pool.procs
             .with(id, |proc| {
-                proc.queue
-                    .iter()
+                proc.messages()
                     .filter_map(|message| match message {
                         OwnerMessage::Tick { context, .. } | OwnerMessage::DueTick { context, .. } | OwnerMessage::EndSession { context, .. } | OwnerMessage::HostRun { context, .. } => Some(Arc::clone(context)),
                         OwnerMessage::Completion(completion) => Some(Arc::clone(&completion.context)),
@@ -2088,7 +2087,7 @@
             kernel.serve_owners(Arc::downgrade(&serving));
             pool.procs.with_or_new(&ProcessId::Program, |proc| {
                 proc.queued = true;
-                proc.put(booked_completion(ProcessId::Program, None), Deposit::PastBound);
+                proc.put(booked_completion(ProcessId::Program, None), Deposit::PastBound, None);
             });
             // As a scheduler runs it: again while the turn says more can run.
             if matches!(pool.drain_turn(&ProcessId::Program, 1), TurnEnd::More) {

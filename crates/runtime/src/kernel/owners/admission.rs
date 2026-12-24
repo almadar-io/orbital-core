@@ -89,7 +89,7 @@ impl OwnerPool {
 
     /// Record that wait `id` holds `holders` until the work `on` answers, and extend to every tick pass that waits on
     /// the parked turn of `parked` or on a holder; the refused messages are answered off every lock ([`Self::refuse_all`]).
-    pub(super) fn record_wait(&self, id: u64, holders: &[ProcessId], on: Vec<Work>, parked: &Origin) -> Vec<(ProcessId, OwnerMessage)> {
+    pub(super) fn record_wait(&self, id: u64, holders: &[ProcessId], on: Vec<Work>, parked: &Origin) -> Vec<(ProcessId, Queued)> {
         let mut refused = Vec::new();
         if on.is_empty() {
             return refused;
@@ -124,8 +124,11 @@ impl OwnerPool {
         }
     }
 
-    pub(super) fn refuse_all(self: &Arc<Self>, refused: Vec<(ProcessId, OwnerMessage)>) {
-        for (process, message) in refused {
+    /// Answer each message a wait cycle refused. Called off every lock: a refused message keeps the hold it had in its
+    /// mailbox until here, where the hold is let go and the mailbox it left is looked at ([`Self::let_go`], [`Self::rest`]).
+    pub(super) fn refuse_all(self: &Arc<Self>, refused: Vec<(ProcessId, Queued)>) {
+        let mut left: Vec<ProcessId> = Vec::new();
+        for (process, Queued { message, owed }) in refused {
             match message {
                 OwnerMessage::Dispatch(message) => Self::refuse_wait_cycle(&process, message),
                 OwnerMessage::Call(_, call) => call.refuse(KernelError::SelfWait(format!("a call reached {}, which waits for work the call is part of (EXEC-CONC-14)", process.spelled()))),
@@ -154,6 +157,13 @@ impl OwnerPool {
                     tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, process = %process.spelled(), message = %message.point_in(&process), "owner: a message no wait cycle refuses was refused and dropped");
                 }
             }
+            self.let_go(owed);
+            if !left.contains(&process) {
+                left.push(process);
+            }
+        }
+        for process in &left {
+            self.rest(process);
         }
     }
 
@@ -171,24 +181,27 @@ impl OwnerPool {
     }
 
     /// Record that `process` waits `on` under wait `id`, and take out of its mailbox what would wait on it in turn.
-    pub(super) fn wait_on(&self, process: &ProcessId, id: u64, on: Vec<Work>) -> Vec<(ProcessId, OwnerMessage)> {
+    pub(super) fn wait_on(&self, process: &ProcessId, id: u64, on: Vec<Work>) -> Vec<(ProcessId, Queued)> {
         self.procs.with_or_new(process, |proc| proc.waits.push((id, on)));
         self.sweep_resting(process)
     }
 
-    /// Take out of `process`'s mailbox what would wait on work its waits rest on. Holds no lock while it walks.
-    pub(super) fn sweep_resting(&self, process: &ProcessId) -> Vec<(ProcessId, OwnerMessage)> {
+    /// Take out of `process`'s mailbox what would wait on work its waits rest on. Holds no lock while it walks. A caller
+    /// may hold the askers' lock: what is taken out keeps its hold, and [`Self::refuse_all`] lets it go off every lock.
+    pub(super) fn sweep_resting(&self, process: &ProcessId) -> Vec<(ProcessId, Queued)> {
         let mut refused = Vec::new();
         let mut behind = Behind::default();
         loop {
             let unwalked = self.procs.with(process, |proc| {
                 let mut at = 0;
                 while at < proc.queue.len() {
-                    if let Some(from) = self.to_walk(proc, &proc.queue[at], &behind) {
+                    if let Some(from) = self.to_walk(proc, &proc.queue[at].message, &behind) {
                         return Some(from);
                     }
-                    if self.closes_cycle(proc, &proc.queue[at], behind.of(proc)) {
-                        refused.extend(proc.take(at).map(|message| (process.clone(), message)));
+                    if self.closes_cycle(proc, &proc.queue[at].message, behind.of(proc)) {
+                        if let Some(queued) = proc.take(at) {
+                            refused.push((process.clone(), queued));
+                        }
                     } else {
                         at += 1;
                     }
@@ -315,13 +328,13 @@ impl OwnerPool {
     /// messages wait for it, and its siblings on the kernel run meanwhile. `facts` is what the queued completions wait
     /// on, `None` with no host. While a recording is followed, a message that records an entry waits for `replayed` too.
     pub(super) fn runnable_at(&self, proc: &Proc, facts: Option<&CompletionFacts>, replayed: Option<&dyn Fn() -> bool>) -> Option<usize> {
-        proc.queue.iter().position(|message| {
+        proc.messages().position(|message| {
             self.admits_under_hold(proc, message)
                 && match message {
                     OwnerMessage::Completion(completion) => facts.is_none_or(|facts| facts.of(completion) == Some(false)),
                     // Host work waiting for its process runs after an end of its session already sent, which a mount it
                     // carries then revives (EXEC-DIST-9).
-                    OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.queue.iter().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
+                    OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.messages().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
                     _ => true,
                 }
                 && (!message.records() || replayed.is_none_or(|admits| admits()))

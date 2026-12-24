@@ -660,12 +660,6 @@ impl crate::kernel::Turn<'_> {
         );
     }
 
-    /// The deferred asks named by `keys` end, as `cancel-call` of those keys ends them on the host: a row left with
-    /// none is checked for quiet when the step that cancelled them is over.
-    pub(super) fn end_asks_of_keys(&self, keys: &[&str]) {
-        self.queue_quiet_checks(self.kernel().records.end_deferred_of_keys(keys));
-    }
-
     /// A keyed ask of `row` ended outside any dispatch, as a stream does when its source ends and the host closes the
     /// key: its record goes, and the row is dropped if that leaves it quiet (EXEC-STEP-1b).
     pub fn end_keyed_ask(&self, trait_name: &str, row: &str, key: &str) -> Result<(), KernelError> {

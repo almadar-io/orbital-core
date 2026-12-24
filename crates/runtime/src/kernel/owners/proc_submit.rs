@@ -139,7 +139,7 @@ impl RuntimeKernel {
     /// mailbox a post uses, through the listens that name it, their `when` and `with` evaluated as for any listened event. A process nobody monitors tells no one.
     pub(crate) fn notify_proc_down(&self, id: &ProcessId, reason: &str, error: Option<&str>) {
         let monitors = self.owners.procs.with(id, |proc| std::mem::take(&mut proc.monitors)).unwrap_or_default();
-        self.owners.procs.retire(id);
+        self.owners.rest(id);
         self.deliver_proc_down(id, monitors, reason, error);
     }
 
@@ -235,7 +235,7 @@ impl RuntimeKernel {
             if proc.queued || has_work(proc) {
                 return Err(done);
             }
-            Ok(pool.put_in(proc, OwnerMessage::Drop { id: id.clone(), done }, Deposit::PastBound))
+            Ok(pool.put_in(proc, OwnerMessage::Drop { id: id.clone(), done }, Deposit::PastBound, None))
         });
         match queued {
             Err(done) => done(Err(in_flight(id))),
@@ -371,7 +371,7 @@ impl RuntimeKernel {
                 let Some(Some(released)) = released else {
                     return Err(ProcFailure::new("invalid", format!("process {} has no hold that a proc/submit hold took", id.spelled())));
                 };
-                pool.procs.retire(id);
+                pool.rest(id);
                 pool.wake_after_turn(id, released);
                 Ok(Value::object(ValueMap::default()))
             }
@@ -567,7 +567,7 @@ mod tests {
         } else {
             kernel.owners.procs.with_or_new(&id, |_| ());
         }
-        kernel.owners.procs.retire(&id);
+        kernel.owners.rest(&id);
         kernel.owners.procs.with(&id, |proc| proc.monitors.len())
     }
 

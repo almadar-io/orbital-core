@@ -48,7 +48,7 @@ pub(crate) use surface::TurnStats;
 pub(crate) use host_asks::HostParked;
 pub(super) use calls::UnitOwner;
 // names the root and sibling modules use (siblings see them through `use super::*`)
-use mailbox::{refused_text, Deposit, HeldInstance, Proc, Procs, Slot, Turned, RANK_LAST};
+use mailbox::{refused_text, Deposit, HeldInstance, Owed, Proc, Procs, Queued, Slot, Turned, RANK_LAST};
 use admission::{admitted_for, CompletionFacts};
 use run::{owner_label, Unrun};
 use parked::{ParkCounts, ParkedTurns};

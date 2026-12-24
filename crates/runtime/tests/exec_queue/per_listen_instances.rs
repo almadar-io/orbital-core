@@ -1130,8 +1130,9 @@ mod keyed_completion {
         );
     }
 
+    // A `cancel-call` names the caller's own call of that key (EXEC-QUEUE-10), so row B's cancel of "A" ends nothing of A's.
     #[test]
-    fn a_cancel_call_issued_by_another_row_drops_the_row_whose_ask_it_ended() {
+    fn another_rows_cancel_call_of_the_same_key_leaves_the_rows_pending_ask() {
         let mut p = cancelling_program();
         let arms = p["orbitals"][1]["traits"][0]["stateMachine"]["transitions"]
             .as_array_mut()
@@ -1141,9 +1142,9 @@ mod keyed_completion {
         run_deferring(&server, "GO", json!({ "key": "A", "n": 1 }));
         run_deferring(&server, "STOP", json!({ "key": "B" }));
         assert_eq!(
-            held(&server, "A"),
-            None,
-            "B's step cancelled A's key, so A is quiet and dropped"
+            held(&server, "A").as_deref(),
+            Some("idle"),
+            "B's cancel names B's own call, so A's is still pending"
         );
     }
 

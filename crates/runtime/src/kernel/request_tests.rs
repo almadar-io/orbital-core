@@ -270,6 +270,99 @@ fn only_an_outside_callers_request_records_the_traits_it_addressed() {
     assert_eq!(posted(None), None, "control: the program's own door records nothing");
 }
 
+/// What the program's own door records when it posts `event` to a trait that takes `MARK` as an inbound hook.
+fn hooked_posted_to(event: &str) -> Option<Vec<String>> {
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "inbound": ["mark"], "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Hook", "linkedEntity": "Note", "emits": [{ "event": "MARKED" }],
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "MARK", "name": "MARK", "inbound": { "name": "mark", "answers": "MARKED" } }, { "key": "ADD", "name": "Add" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "MARK" }, { "from": "idle", "to": "idle", "event": "ADD" }]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    let request = EventRequest { event: event.to_string(), target_trait: Some("Hook".to_string()), ..Default::default() };
+    opened(&kernel, &request).posted_to().map(|traits| traits.to_vec())
+}
+
+#[test]
+fn an_inbound_hook_event_records_its_trait_as_an_outside_callers() {
+    assert_eq!(hooked_posted_to("MARK"), Some(vec!["Hook".to_string()]));
+}
+
+#[test]
+fn control_another_event_of_a_hook_trait_stays_the_programs() {
+    assert_eq!(hooked_posted_to("ADD"), None);
+}
+
+/// `Hook` takes `MARK` as an inbound hook; `Writer` of the same program handles `MARK` and does not.
+fn hooked_program() -> (OrbitalSchema, Arc<RuntimeKernel>) {
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "inbound": ["mark"], "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{
+                "name": "Writer", "linkedEntity": "Note",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "MARK", "name": "MARK" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "MARK" }]
+                }
+            }, {
+                "name": "Hook", "linkedEntity": "Note", "emits": [{ "event": "MARKED" }],
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "MARK", "name": "MARK", "inbound": { "name": "mark", "answers": "MARKED" } }, { "key": "ADD", "name": "Add" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "MARK" }, { "from": "idle", "to": "idle", "event": "ADD" }]
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema.clone()).unwrap();
+    (schema, kernel)
+}
+
+#[test]
+fn the_published_hook_table_answers_as_the_declarations_do() {
+    let (schema, kernel) = hooked_program();
+    for (named, taken) in [(Some("Hook"), Some("Hook")), (Some("Writer"), None), (None, Some("Hook"))] {
+        let answered = kernel.inbound_only_trait("Desk", named, "MARK");
+        assert_eq!(answered.as_deref(), taken, "{named:?}");
+        assert_eq!(answered, orbital_core_base::inbound::inbound_only_trait(&schema, "Desk", named, "MARK"), "{named:?}");
+    }
+    assert_eq!(kernel.inbound_only_trait("Desk", Some("Hook"), "ADD"), None);
+    assert_eq!(kernel.inbound_only_trait("Other", Some("Hook"), "MARK"), None);
+}
+
+/// What a request the program makes inside an outside request addressed to `Outer` records when it posts `event` to `Hook`.
+fn posted_within_an_outside_request(event: &str) -> Option<Vec<String>> {
+    let (_, kernel) = hooked_program();
+    let request = EventRequest { event: event.to_string(), target_trait: Some("Hook".to_string()), ..Default::default() };
+    let turn = kernel.program_turn().posted_to(Some(["Outer".to_string()].into()));
+    let Ok(Opened::Run(run)) = turn.open_request("Desk", &request, caller()) else { panic!("the request opens a run") };
+    run.posted_to().map(|traits| traits.to_vec())
+}
+
+#[test]
+fn an_inbound_mark_keeps_the_outer_requests_mark() {
+    assert_eq!(posted_within_an_outside_request("MARK"), Some(vec!["Hook".to_string(), "Outer".to_string()]));
+}
+
+#[test]
+fn control_an_unmarked_inner_request_records_nothing_over_the_outer() {
+    assert_eq!(posted_within_an_outside_request("ADD"), None);
+}
+
 #[test]
 fn a_leg_continuing_a_delivered_dispatch_is_refused_by_name() {
     let kernel = desk();

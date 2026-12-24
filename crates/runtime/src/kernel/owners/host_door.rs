@@ -28,7 +28,7 @@ impl Drop for StartClaim {
     fn drop(&mut self) {
         {
             self.pool.procs.with(&self.process, |proc| proc.starting = proc.starting.saturating_sub(1));
-            self.pool.procs.retire(&self.process);
+            self.pool.rest(&self.process);
         }
         // Only this process's own host runs wait on its start (`runnable_at`): no other mailbox is woken.
         self.pool.wake_process(&self.process);

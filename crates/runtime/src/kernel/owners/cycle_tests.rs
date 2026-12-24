@@ -126,9 +126,9 @@ fn mailbox(pool: &OwnerPool, process: ProcessId, serves: Option<&str>, firing: O
 }
 
 /// The record of the turn that would run the first message of `id`'s mailbox, and that message.
-fn taken(pool: &OwnerPool, id: &ProcessId) -> (Mailbox, OwnerMessage) {
+fn taken(pool: &OwnerPool, id: &ProcessId) -> (Mailbox, Queued) {
     let message = pool.procs.with(id, |proc| proc.take(0)).flatten().expect("a message is queued");
-    let tagged = pool.tagged_mailbox_turn(pool.place_of(id), MessageKind::Other, id.clone(), &message);
+    let tagged = pool.tagged_mailbox_turn(pool.place_of(id), MessageKind::Other, id.clone(), &message.message);
     (tagged, message)
 }
 
@@ -245,7 +245,7 @@ fn control_a_queued_call_stays_when_its_target_starts_waiting_on_another_frame()
 fn refused_the_tick(kernel: &RuntimeKernel, from: Mailbox) -> bool {
     let pool = kernel.owner_pool();
     let ask = super::super::process_drive::AskId::mint();
-    let entry = pool.note_asking(&kernel.mailbox_turn(from), ProcessId::viewer("probe"), ask);
+    let entry = pool.note_asking(&kernel.mailbox_turn(from), ProcessId::viewer("probe"), ask, None);
     let may = pool.await_tick(ask, &tick());
     drop(entry);
     !may
@@ -295,9 +295,9 @@ fn read_from(kernel: &RuntimeKernel, firing: Option<(String, String)>) -> Dispat
     }
 }
 
-fn pass_of(pool: &OwnerPool, key: &str) -> (Mailbox, OwnerMessage) {
+fn pass_of(pool: &OwnerPool, key: &str) -> (Mailbox, Queued) {
     let (tagged, message) = taken(pool, &frame(key));
-    assert!(matches!(message, OwnerMessage::Pass(_)), "the frame's first message is not its driver pass");
+    assert!(matches!(message.message, OwnerMessage::Pass(_)), "the frame's first message is not its driver pass");
     (tagged, message)
 }
 
@@ -512,7 +512,7 @@ fn guest_work_post_to_a_parked_caller(answered: fn(crate::kernel::Answering) -> 
         sent.held = Some(Box::new(pool.hold(viewer())));
         kernel.park_turn(&turn, parked_turn(sent));
         let ask = super::super::process_drive::AskId::mint();
-        let _entry = pool.note_asking(&kernel.mailbox_turn(called), ProcessId::viewer("probe"), ask);
+        let _entry = pool.note_asking(&kernel.mailbox_turn(called), ProcessId::viewer("probe"), ask, None);
         let answering = answered(crate::kernel::Answering::of(ask, 1, Some(pool.id()), true));
         let posting = kernel.host_turn(Some("v")).answering(&answering);
         let told = reply_told(posting.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false }));
@@ -667,15 +667,15 @@ fn asked_tick_serves_f(serves: Option<&'static str>) -> bool {
         hold_mailbox(&pool, &ProcessId::Program);
         let asking = mailbox(&pool, viewer(), serves, None);
         let ask = super::super::process_drive::AskId::mint();
-        let _entry = pool.note_asking(&kernel.mailbox_turn(Arc::clone(&asking)), viewer(), ask);
+        let _entry = pool.note_asking(&kernel.mailbox_turn(Arc::clone(&asking)), viewer(), ask, None);
         let answering = crate::kernel::Answering::of(ask, 1, Some(pool.id()), true);
         let (sent, _reply) = kernel.mailbox_turn(asking).answering(&answering).post_asked_tick("Driver", "t", None);
         assert_eq!(sent, DueTickSent::Sent, "the tick was not sent");
         let message = pool.procs.with(&ProcessId::Program, |proc| proc.take(0)).flatten().expect("the tick is queued");
-        let ticking = pool.tagged_mailbox_turn(None, MessageKind::DueTick, ProcessId::Program, &message);
+        let ticking = pool.tagged_mailbox_turn(None, MessageKind::DueTick, ProcessId::Program, &message.message);
         waits_on_frame(&pool, &ProcessId::Program, "f");
         let probe = super::super::process_drive::AskId::mint();
-        let _probe = pool.note_asking(&kernel.mailbox_turn(ticking), ProcessId::viewer("probe"), probe);
+        let _probe = pool.note_asking(&kernel.mailbox_turn(ticking), ProcessId::viewer("probe"), probe, None);
         !pool.await_tick(probe, &("Other".to_string(), "u".to_string()))
     })
 }
@@ -701,10 +701,10 @@ fn may_await_with_a_queued_tick(due: bool) -> bool {
         waits_on_frame(&pool, &line("k1"), "f");
         pool.procs.with(&line("k1"), |proc| {
             proc.held = 1;
-            proc.queue.push_back(OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() });
+            proc.queue.push_back(Queued { message: OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() }, owed: None });
         });
         let ask = super::super::process_drive::AskId::mint();
-        let _entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, frame("f"), None, None)), viewer(), ask);
+        let _entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, frame("f"), None, None)), viewer(), ask, None);
         pool.await_tick(ask, &tick())
     })
 }
@@ -750,7 +750,7 @@ fn seeding_left_queued(sender: &'static str) -> usize {
         let probed = Arc::clone(&pool);
         // Posted behind the announce, so it runs after the resend was sent and before the seeding does.
         kernel.post_host_run(None, false, Box::new(move |_| {
-            let seedings = |proc: &mut Proc| proc.queue.iter().filter(|message| matches!(message, OwnerMessage::Dispatch(_))).count();
+            let seedings = |proc: &mut Proc| proc.messages().filter(|message| matches!(message, OwnerMessage::Dispatch(_))).count();
             let before = probed.procs.with(&ProcessId::Program, seedings).unwrap_or(0);
             probed.procs.with(&ProcessId::Program, |proc| proc.held += 1);
             probed.refuse_all(probed.wait_on(&ProcessId::Program, u64::MAX, vec![frame_work("f")]));
@@ -787,7 +787,7 @@ fn late_tagged_answer_is_part_of_the_tick(firing: Option<(String, String)>) -> b
         let pool = Arc::clone(kernel.owner_pool());
         hold_mailbox(&pool, &ProcessId::Program);
         let ask = super::super::process_drive::AskId::mint();
-        let entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, viewer(), None, firing)), viewer(), ask);
+        let entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, viewer(), None, firing)), viewer(), ask, None);
         let mut reply = ViewerReply::answered(Ok(Vec::new()));
         reply.for_ask = Some(ask);
         reply.then_posted(Arc::clone(&kernel), None, Box::new(|_| {}));
@@ -856,21 +856,21 @@ fn every_message_kind_has_one_origin() {
         let sent = call_row(&turn, "k1").expect("the call is sent and its sender parks");
         let call = Work::Call(sent.parked_on_owner_call().expect("parked on the call").serial());
         let (_tagged, called) = taken(&pool, &line("k1"));
-        assert!(matches!(called, OwnerMessage::Call(..)), "the row was not sent a call");
-        assert_origin(&called, &[sent_by.clone(), call]);
+        assert!(matches!(called.message, OwnerMessage::Call(..)), "the row was not sent a call");
+        assert_origin(&called.message, &[sent_by.clone(), call]);
 
         hold_mailbox(&pool, &ProcessId::Program);
         let mut answered = ViewerReply::answered(Ok(Vec::new()));
         answered.origin = carried.clone();
         answered.then_posted(Arc::clone(&kernel), None, Box::new(|_| {}));
         let (_tagged, answer) = taken(&pool, &ProcessId::Program);
-        assert!(matches!(answer, OwnerMessage::Answer { .. }), "the program was not sent the answer");
-        assert_origin(&answer, &[sent_by.clone()]);
+        assert!(matches!(answer.message, OwnerMessage::Answer { .. }), "the program was not sent the answer");
+        assert_origin(&answer.message, &[sent_by.clone()]);
 
         let kernel = reading();
         let opened = read_from(&kernel, Some(tick()));
         let key = opened.parked_on_call().expect("parked on the store call").key().to_string();
         let (_tagged, pass) = pass_of(kernel.owner_pool(), &key);
-        assert_origin(&pass, &[Work::Program, tick_work()]);
+        assert_origin(&pass.message, &[Work::Program, tick_work()]);
     });
 }

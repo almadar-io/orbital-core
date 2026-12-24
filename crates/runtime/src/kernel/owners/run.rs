@@ -324,13 +324,12 @@ impl OwnerPool {
         let mut facts = CompletionFacts::default();
         loop {
             let proc = slot.proc.lock();
-            if proc.dead {
+            if proc.dead || slot.vacant() {
                 return None;
             }
             let unread: Vec<(ProcessId, String)> = match runner {
                 Some(_) => proc
-                    .queue
-                    .iter()
+                    .messages()
                     .filter_map(|message| match message {
                         OwnerMessage::Completion(completion) if facts.of(completion).is_none() => Some((completion.receiver.clone(), completion.key.clone())),
                         _ => None,
@@ -376,11 +375,11 @@ impl OwnerPool {
                     return TurnEnd::More;
                 }
                 let taken = match at.and_then(|at| proc.take(at)) {
-                    Some(message) => {
-                        if let (OwnerMessage::Pass(_), Some(sent)) = (&message, proc.pass_sent_ns.take()) {
+                    Some(queued) => {
+                        if let (OwnerMessage::Pass(_), Some(sent)) = (&queued.message, proc.pass_sent_ns.take()) {
                             self.parks.store_call_pass_queue.since(sent);
                         }
-                        Some(message)
+                        Some(queued)
                     }
                     None => {
                         proc.queued = false;
@@ -392,7 +391,7 @@ impl OwnerPool {
                     None => {
                         let postponed = !proc.queue.is_empty();
                         drop(proc);
-                        self.procs.retire(id);
+                        self.rest(id);
                         (None, postponed)
                     }
                 }
@@ -415,13 +414,13 @@ impl OwnerPool {
                     return TurnEnd::More;
                 }
                 match at {
-                    Some(at) if resumed < super::scheduler::RUN_NEXT_STREAK && YieldedTurn::resumes(&proc.queue[at]) => (proc.take(at), None),
+                    Some(at) if resumed < super::scheduler::RUN_NEXT_STREAK && YieldedTurn::resumes(&proc.queue[at].message) => (proc.take(at), None),
                     Some(_) => return TurnEnd::More,
                     None => {
                         proc.queued = false;
                         let postponed = !proc.queue.is_empty();
                         drop(proc);
-                        self.procs.retire(id);
+                        self.rest(id);
                         (None, Some(postponed))
                     }
                 }
@@ -438,7 +437,9 @@ impl OwnerPool {
     }
 
     /// Run `next`, just taken from `to`'s mailbox.
-    fn run_taken(self: &Arc<Self>, id: &ProcessId, to: Option<usize>, runner: Option<Arc<dyn OwnerRunner>>, next: OwnerMessage) {
+    fn run_taken(self: &Arc<Self>, id: &ProcessId, to: Option<usize>, runner: Option<Arc<dyn OwnerRunner>>, next: Queued) {
+        // The message's hold on the session it works for lasts until its run has ended.
+        let Queued { message: next, owed: held } = next;
         let (Some(kernel), Some(runner)) = (self.kernel(), runner) else { return };
         super::scheduler::note_message();
         // Taken once: a schedule followed while this message runs records neither its start nor its end.
@@ -447,7 +448,7 @@ impl OwnerPool {
         let records = next.records();
         let budgeted = !matches!(next, OwnerMessage::EndSession { .. } | OwnerMessage::Drop { .. });
         let due = self.due_ticks.of(&next);
-        // Who another process runs this message for: held while it runs, looked at again once it has.
+        // Who another process runs this message for: looked at again once it has run.
         let owed = match id {
             ProcessId::Session(_) => None,
             _ => next.requesting_session().cloned(),
@@ -468,7 +469,6 @@ impl OwnerPool {
         let turn_began = super::scheduler::clock_ns();
         let mailbox = self.tagged_mailbox_turn(to, kind, id.clone(), &next);
         let message_turn = kernel.mailbox_turn(Arc::clone(&mailbox));
-        let outer = owed.as_ref().and_then(|session| self.procs.with(id, |proc| proc.serving.replace(Arc::clone(session))).flatten());
         // A message that panics is dropped, a call's caller answered with the crash, and the mailbox goes on (R3).
         let ran = contained(|| {
             // The rest of a dispatch that was running when its session's end was asked ends whole (owner 2026-12-01); one
@@ -511,9 +511,6 @@ impl OwnerPool {
         if let Some(began) = began {
             self.parks.store_call_pass_run.since(began);
         }
-        if owed.is_some() {
-            self.procs.with(id, |proc| proc.serving = outer);
-        }
         let (rest, parked) = message_turn.rest();
         drop(message_turn);
         self.spare_mailbox_turn(mailbox);
@@ -527,16 +524,13 @@ impl OwnerPool {
         // expiry stays while its own work runs: the clock looks again once that ends (G-ORBITAL-CORE-366).
         let firing_ended = self.firing_moved(self.due_ticks.ended(due, rest));
         let room = self.due_ticks.release_held_back();
-        let session_quiet = matches!(id, ProcessId::Session(session) if kernel.session_lives.expired_unfreed(session))
-            || owed.as_ref().is_some_and(|session| kernel.session_lives.expired_unfreed(session));
+        // The end of this run is the event the session it was run for waited on (EXEC-DIST-9): its hold goes now, the
+        // turn's record given back and any rest of it parked or queued under a hold of its own. A session's own mailbox
+        // is looked at where it comes to rest ([`Self::rest`]).
+        self.let_go(held);
+        let session_quiet = owed.as_ref().is_some_and(|session| kernel.session_lives.expired_unfreed(session));
         if firing_ended || room || session_quiet {
             kernel.wake_moved();
-        }
-        // The end of this turn is the event a dropped session waited for (EXEC-DIST-9).
-        match (id, &owed) {
-            (ProcessId::Session(session), _) => kernel.session_lives.owed_work_ended(session),
-            (_, Some(session)) => kernel.session_lives.owed_work_ended(session),
-            _ => {}
         }
         self.note_turn(to, turn_began);
     }
@@ -616,10 +610,10 @@ impl OwnerPool {
                 let waiting = {
                     self.procs
                         .with(&ProcessId::Program, |proc| {
-                            let (waiting, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut proc.queue).into_iter().partition(|message| matches!(message, OwnerMessage::Call(unit, _) if unit.trait_name() == trait_name.as_str()));
+                            let (waiting, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut proc.queue).into_iter().partition(|queued| matches!(&queued.message, OwnerMessage::Call(unit, _) if unit.trait_name() == trait_name.as_str()));
                             proc.queue = kept.into();
                             proc.refresh_rank();
-                            waiting
+                            waiting.into_iter().map(|queued| queued.message).collect::<Vec<_>>()
                         })
                         .unwrap_or_default()
                 };

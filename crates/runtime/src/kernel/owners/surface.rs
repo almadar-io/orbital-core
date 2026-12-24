@@ -141,17 +141,8 @@ impl OwnerPool {
     /// (EXEC-DIST-9).
     fn session_waits(&self, session: &str) -> bool {
         let who = ProcessId::viewer(session);
-        let held = self.procs.with(&who, |proc| proc.occupied() || proc.queue.iter().any(|message| matches!(message, OwnerMessage::Continue(..)))).unwrap_or(false);
+        let held = self.procs.with(&who, |proc| proc.occupied() || proc.messages().any(|message| matches!(message, OwnerMessage::Continue(..)))).unwrap_or(false);
         held || self.parked.lock().turns.iter().any(|parked| parked.who == who && !parked.turn.abandoned)
-    }
-
-    /// The viewer sessions with an owner message waiting in some mailbox, running on another process, or a turn of their
-    /// own process parked on host asks.
-    fn sessions_with_mail(&self) -> std::collections::HashSet<String> {
-        let mut sessions = std::collections::HashSet::new();
-        self.procs.each(|_, proc| sessions.extend(proc.queue.iter().filter_map(OwnerMessage::requesting_session).chain(proc.serving.as_ref()).map(|session| session.to_string())));
-        sessions.extend(self.askers.lock().iter().filter_map(|asker| asker.process.viewer_id().map(str::to_string)));
-        sessions
     }
 
     /// Whether a parked turn holds the program's mailbox (P-058 L1).
@@ -272,6 +263,23 @@ impl RuntimeKernel {
         total
     }
 
+    /// `session` was set up: its process lives until the session ends, and so does its mailbox (EXEC-CONC-1).
+    /// `end_wanted`: whether every stream of it has already dropped.
+    pub(in crate::kernel) fn session_mailbox_begins(&self, session: &str, end_wanted: bool) {
+        self.owners.procs.keep(&ProcessId::viewer(session), end_wanted);
+    }
+
+    /// Every stream of `session` has dropped (`wanted`), or one is open again: its mailbox carries the fact for whoever
+    /// lets its last hold go. The caller holds the session-lives lock and looks once it has released it.
+    pub(in crate::kernel) fn session_wants_end(&self, session: &str, wanted: bool) {
+        self.owners.procs.want_end(session, wanted);
+    }
+
+    /// `session` ended: its mailbox goes once it holds and runs nothing.
+    pub(in crate::kernel) fn session_mailbox_ends(&self, session: &str) {
+        self.owners.procs.release(&ProcessId::viewer(session));
+    }
+
     /// Whether an owner kernel has a message waiting or running (EXEC-CONC-10): a host that ends a program once it is
     /// idle counts this as work in flight, as it counts an open call.
     pub fn owner_work_in_flight(&self) -> bool {
@@ -289,8 +297,7 @@ impl RuntimeKernel {
         let pool = &self.owners;
         pool.procs
             .with(&ProcessId::viewer(session), |proc| {
-                proc.queue
-                    .iter()
+                proc.messages()
                     .filter_map(|message| match message {
                         OwnerMessage::EndSession { session: queued, ended, .. } if queued == session => Some(ended.is_some()),
                         _ => None,
@@ -311,13 +318,15 @@ impl RuntimeKernel {
     pub(crate) fn viewer_dispatch_counts(&self) -> (usize, usize) {
         let pool = &self.owners;
         let mut queued = 0;
-        pool.procs.each(|_, proc| queued += proc.queue.iter().filter(|message| matches!(message, OwnerMessage::Dispatch(_))).count());
+        pool.procs.each(|_, proc| queued += proc.messages().filter(|message| matches!(message, OwnerMessage::Dispatch(_))).count());
         (pool.viewer_dispatches.open(), queued)
     }
 
-    /// The viewer sessions with an owner message waiting (EXEC-CONC-10): such a session is not quiet.
-    pub(crate) fn sessions_with_owner_mail(&self) -> std::collections::HashSet<String> {
-        self.owners.sessions_with_mail()
+    /// Whether work is owed to `session` (EXEC-CONC-10): a message naming it waits or runs in some mailbox, an ask of its
+    /// process is unanswered, or a turn working for it is parked. Read off the session's own record: such a session is
+    /// not quiet.
+    pub(crate) fn session_owes(&self, session: &str) -> bool {
+        self.owners.procs.owes(session)
     }
 
     /// Whether a dispatch of `session` waits on a call: that session's completions and ticks wait in its mailbox.

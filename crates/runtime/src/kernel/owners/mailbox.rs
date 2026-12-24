@@ -307,10 +307,78 @@ const RANK_FIRST: u8 = 0;
 
 pub(super) const RANK_LAST: u8 = 1;
 
+/// What one session is owed outside its own mailbox. It lives with the session's mailbox, and past it while a hold
+/// still lives: a mount that revives the session takes the same cell again ([`Procs::keep`]), so work begun before an
+/// end still counts for the session it will reach. Two words, each written and then the other read, all in one total
+/// order (`SeqCst`): of a hold let go and an end that becomes wanted, the later one sees the other's word, so at least
+/// one of them looks whether the session is quiet.
+pub(in crate::kernel) struct OwedCell {
+    /// How many [`Owed`] holds live.
+    count: std::sync::atomic::AtomicUsize,
+    /// Every stream of the session has dropped, so its end is wanted once it is owed nothing (EXEC-DIST-9). Written
+    /// under the session-lives lock beside the fact it mirrors; read by whoever lets a hold go, and under the mailbox's
+    /// lock by whoever sees the mailbox rest.
+    end_wanted: std::sync::atomic::AtomicBool,
+    session: Box<str>,
+}
+
+impl OwedCell {
+    fn of(session: &str) -> Self {
+        OwedCell { count: Default::default(), end_wanted: Default::default(), session: session.into() }
+    }
+
+    fn raise(&self) {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// One hold less. The caller then reads [`Self::end_wanted`].
+    fn lower(&self) {
+        self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The end is wanted, or no longer. The caller then reads [`Self::owed`].
+    fn want_end(&self, wanted: bool) {
+        self.end_wanted.store(wanted, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn owed(&self) -> bool {
+        self.count.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    fn end_wanted(&self) -> bool {
+        self.end_wanted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A hold on a session with a record in the table, for work owed to it outside its own mailbox: a message naming it that
+/// waits or runs in another process's mailbox, a host ask made for it that is not answered, a parked turn working for
+/// it. The session is not quiet while one lives. It holds the count alone, never the mailbox. A hold moves with the work
+/// it stands for and is let go by [`OwnerPool::let_go`], which looks whether the session is quiet; a hold dropped any
+/// other way (its kernel is gone) only lowers the count.
+pub(in crate::kernel) struct Owed(Arc<OwedCell>);
+
+impl Owed {
+    fn is_for(&self, session: &str) -> bool {
+        &*self.0.session == session
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        self.0.lower();
+    }
+}
+
+/// One message in a mailbox, and the hold it keeps on the session it works for when the mailbox is another process's.
+pub(super) struct Queued {
+    pub(super) message: OwnerMessage,
+    pub(super) owed: Option<Owed>,
+}
+
 /// One process's mailbox: its messages in arrival order, whether it is on a run queue or in a turn (it is on at most one,
 /// so one thread runs its messages at a time), what its parked turns hold of it, and the kernel it is placed on.
 pub(super) struct Proc {
-    pub(super) queue: VecDeque<OwnerMessage>,
+    pub(super) queue: VecDeque<Queued>,
     /// How many messages at the head of `queue` were deposited ahead of ordinary mail.
     ahead: usize,
     /// Mail posted in a pool held for its opener: it waits for the opener's take and is never run or started.
@@ -338,8 +406,6 @@ pub(super) struct Proc {
     pub(super) answering: Vec<super::process_drive::AskId>,
     /// Its turns parked on host asks the I/O pool answers: nothing but their rest runs meanwhile.
     pub(super) asking: usize,
-    /// The viewer the message running on this process works for, when the process is not that viewer's own.
-    pub(super) serving: Option<Arc<str>>,
     /// Host starts that found the process free and have not yet parked their dispatch on it: a start arriving meanwhile waits.
     pub(super) starting: usize,
     /// Made by a `proc/submit` create: the process stays until a drop, though nothing is queued.
@@ -350,6 +416,9 @@ pub(super) struct Proc {
     pub(super) holds_made: usize,
     /// How many times a wake has visited this mailbox, running or not: facts read off its lock are stale once it moves.
     pub(super) wakes: u64,
+    /// Its process lives past this message (a session set up and not yet ended): once it holds and runs nothing it is
+    /// emptied and left in the table, where another process's mailbox is forgotten ([`Procs::retire`]).
+    pub(super) kept: bool,
 }
 
 /// Every process's mailbox of a pool, each behind its own lock. Lock order: the map lock (briefly, to find, insert or
@@ -359,38 +428,80 @@ pub(super) struct Proc {
 pub(super) struct Procs {
     pub(super) map: orbital_core_base::sync::RwLock<hashbrown::HashMap<ProcessId, Arc<Slot>>>,
     next_seq: std::sync::atomic::AtomicU64,
+    /// The cell of each session whose mailbox went while a hold on it still lived, until the hold goes or a new mailbox
+    /// of that session takes the cell again. Locked under the map's write lock, only where a session's mailbox is made
+    /// or forgotten.
+    outlived: OutlivedCells,
 }
+
+type OutlivedCells = orbital_core_base::sync::Mutex<hashbrown::HashMap<Box<str>, std::sync::Weak<OwedCell>>>;
 
 /// A process's mailbox.
 pub(super) struct Slot {
     pub(super) proc: orbital_core_base::sync::Mutex<Proc>,
+    /// A kept mailbox that holds and runs nothing: every reader takes it as absent, and the next message fills it.
+    /// Written under `proc`'s lock only; a walk reads it without the lock to pass the mailbox by.
+    vacant: std::sync::atomic::AtomicBool,
+    /// A session's mailbox: what the session is owed. A hold that outlives this mailbox is counted by the session's
+    /// next one, which takes the same cell. None for any other process.
+    cell: Option<Arc<OwedCell>>,
 }
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, serving: None, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0 }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false }
     }
 
-    /// Put `message` in the mailbox where `how` says.
-    pub(super) fn put(&mut self, message: OwnerMessage, how: Deposit) {
+    /// Empty a kept mailbox that holds and runs nothing, to what a mailbox made anew holds. Its wake count moves on, so a
+    /// reader that looked before sees its facts are stale; a runnable still holding its rank cell reads the last rank.
+    fn empty(&mut self) {
+        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _ } = self;
+        queue.clear();
+        *ahead = 0;
+        opener_mail.clear();
+        *queued = false;
+        *pass_sent_ns = None;
+        rank.store(RANK_LAST, std::sync::atomic::Ordering::Release);
+        *held = 0;
+        *hold_waiters = None;
+        instances.clear();
+        waits.clear();
+        *seq = 0;
+        answering.clear();
+        *asking = 0;
+        *starting = 0;
+        *created = false;
+        monitors.clear();
+        *holds_made = 0;
+        *wakes += 1;
+    }
+
+    /// The messages in the mailbox, in the order they would run.
+    pub(super) fn messages(&self) -> impl Iterator<Item = &OwnerMessage> {
+        self.queue.iter().map(|queued| &queued.message)
+    }
+
+    /// Put `message` in the mailbox where `how` says, with the hold it keeps on the session it works for.
+    pub(super) fn put(&mut self, message: OwnerMessage, how: Deposit, owed: Option<Owed>) {
         if Self::ranks_first(&message) {
             self.rank.store(RANK_FIRST, std::sync::atomic::Ordering::Release);
         }
+        let queued = Queued { message, owed };
         let at = match how {
-            Deposit::Bounded | Deposit::PastBound => return self.queue.push_back(message),
+            Deposit::Bounded | Deposit::PastBound => return self.queue.push_back(queued),
             Deposit::Front => self.ahead,
             Deposit::Next => 0,
         };
-        self.queue.insert(at, message);
+        self.queue.insert(at, queued);
         self.ahead += 1;
     }
 
     /// Take every dispatch that answers `reply` out of the mailbox into `taken`, which the caller drops off the lock
     /// (EXEC-CONC-15).
-    fn retract(&mut self, reply: &super::viewer_dispatch::ViewerReply, taken: &mut Vec<OwnerMessage>) {
+    fn retract(&mut self, reply: &super::viewer_dispatch::ViewerReply, taken: &mut Vec<Queued>) {
         let mut at = 0;
         while at < self.queue.len() {
-            if matches!(&self.queue[at], OwnerMessage::Dispatch(sent) if sent.reply.answers(reply)) {
+            if matches!(&self.queue[at].message, OwnerMessage::Dispatch(sent) if sent.reply.answers(reply)) {
                 taken.extend(self.take(at));
             } else {
                 at += 1;
@@ -414,20 +525,20 @@ impl Proc {
 
     /// Whether a host start arriving now must wait behind what holds the process or what it already has waiting.
     pub(super) fn host_start_waits(&self) -> bool {
-        self.occupied() || self.starting > 0 || self.queue.iter().any(|message| matches!(message, OwnerMessage::HostRun { .. }))
+        self.occupied() || self.starting > 0 || self.messages().any(|message| matches!(message, OwnerMessage::HostRun { .. }))
     }
 
-    /// Take the message at `at` out of the mailbox.
-    pub(super) fn take(&mut self, at: usize) -> Option<OwnerMessage> {
-        let message = self.queue.remove(at);
-        if message.is_some() && at < self.ahead {
+    /// Take the message at `at` out of the mailbox, with its hold on the session it works for.
+    pub(super) fn take(&mut self, at: usize) -> Option<Queued> {
+        let queued = self.queue.remove(at);
+        if queued.is_some() && at < self.ahead {
             self.ahead -= 1;
         }
         // The rank can only fall when a first-rank message leaves.
-        if message.as_ref().is_some_and(Self::ranks_first) {
+        if queued.as_ref().is_some_and(|queued| Self::ranks_first(&queued.message)) {
             self.refresh_rank();
         }
-        message
+        queued
     }
 
     fn ranks_first(message: &OwnerMessage) -> bool {
@@ -435,7 +546,7 @@ impl Proc {
     }
 
     pub(super) fn refresh_rank(&self) {
-        let first = self.queue.iter().any(Self::ranks_first);
+        let first = self.messages().any(Self::ranks_first);
         self.rank.store(if first { RANK_FIRST } else { RANK_LAST }, std::sync::atomic::Ordering::Release);
     }
 
@@ -446,8 +557,36 @@ impl Proc {
 }
 
 impl Slot {
-    fn new() -> Arc<Slot> {
-        Arc::new(Slot { proc: orbital_core_base::sync::Mutex::new(Proc::new()) })
+    /// A session's cell: the one a hold kept past the session's last mailbox, else a new one.
+    fn cell_of(id: &ProcessId, outlived: &OutlivedCells) -> Option<Arc<OwedCell>> {
+        let session = id.viewer_id()?;
+        let kept = outlived.lock().remove(session).and_then(|cell| cell.upgrade());
+        Some(kept.unwrap_or_else(|| Arc::new(OwedCell::of(session))))
+    }
+
+    fn new(id: &ProcessId, outlived: &OutlivedCells) -> Arc<Slot> {
+        Arc::new(Slot { proc: orbital_core_base::sync::Mutex::new(Proc::new()), vacant: std::sync::atomic::AtomicBool::new(false), cell: Self::cell_of(id, outlived) })
+    }
+
+    /// A kept mailbox, made before its process's first message: vacant until one arrives.
+    fn kept(id: &ProcessId, outlived: &OutlivedCells) -> Arc<Slot> {
+        let mut proc = Proc::new();
+        proc.kept = true;
+        Arc::new(Slot { proc: orbital_core_base::sync::Mutex::new(proc), vacant: std::sync::atomic::AtomicBool::new(true), cell: Self::cell_of(id, outlived) })
+    }
+
+    /// Whether this session's end is wanted once it is owed nothing.
+    fn end_wanted(&self) -> bool {
+        self.cell.as_ref().is_some_and(|cell| cell.end_wanted())
+    }
+
+    /// Whether this is a kept mailbox holding nothing. Exact under `proc`'s lock; without it, a walk's reason to pass by.
+    pub(super) fn vacant(&self) -> bool {
+        self.vacant.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set_vacant(&self, vacant: bool) {
+        self.vacant.store(vacant, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -478,8 +617,13 @@ impl Proc {
         true
     }
 
+    /// Whether the process holds mail, runs a message, or has a turn parked, asking or starting: work of its own.
+    fn busy(&self) -> bool {
+        !self.queue.is_empty() || !self.opener_mail.is_empty() || self.queued || self.held != 0 || self.asking != 0 || self.starting != 0 || !self.instances.is_empty()
+    }
+
     fn idle(&self) -> bool {
-        self.queue.is_empty() && self.opener_mail.is_empty() && !self.queued && self.held == 0 && self.asking == 0 && self.starting == 0 && self.instances.is_empty() && !self.created && self.monitors.is_empty()
+        !self.busy() && !self.created && self.monitors.is_empty()
     }
 }
 
@@ -488,32 +632,40 @@ impl Procs {
         self.map.read().get(id).cloned()
     }
 
+    /// Whether `id` has a mailbox that holds or runs something, or is not a kept one.
     #[cfg(test)]
     pub(super) fn has(&self, id: &ProcessId) -> bool {
+        self.map.read().get(id).is_some_and(|slot| !slot.vacant())
+    }
+
+    /// Whether `id`'s mailbox is in the table, vacant or not.
+    #[cfg(test)]
+    pub(super) fn placed(&self, id: &ProcessId) -> bool {
         self.map.read().contains_key(id)
     }
 
-    /// Run `f` on `id`'s process under its own lock; `None` when it has none.
+    /// Run `f` on `id`'s process under its own lock; `None` when it has none, or a kept one holding nothing.
     pub(super) fn with<R>(&self, id: &ProcessId, f: impl FnOnce(&mut Proc) -> R) -> Option<R> {
         let slot = self.slot(id)?;
         let mut proc = slot.proc.lock();
-        if proc.dead {
+        if proc.dead || slot.vacant() {
             return None;
         }
         Some(f(&mut proc))
     }
 
-    /// Run `f` on `id`'s process, made first when it has none.
+    /// Run `f` on `id`'s process, made first when it has none; a kept one holding nothing is filled, not made.
     pub(super) fn with_or_new<R>(&self, id: &ProcessId, f: impl FnOnce(&mut Proc) -> R) -> R {
         let mut f = Some(f);
         loop {
             let found = self.slot(id);
             let slot = match found {
                 Some(slot) => slot,
-                None => Arc::clone(self.map.write().entry(id.clone()).or_insert_with(Slot::new)),
+                None => Arc::clone(self.map.write().entry(id.clone()).or_insert_with(|| Slot::new(id, &self.outlived))),
             };
             let mut proc = slot.proc.lock();
             if !proc.dead {
+                slot.set_vacant(false);
                 return (f.take().expect("run once"))(&mut proc);
             }
             drop(proc);
@@ -521,30 +673,113 @@ impl Procs {
         }
     }
 
-    /// Every process, found under the read lock and then locked one at a time.
+    /// Every process that holds or runs something, found under the read lock and then locked one at a time.
     pub(super) fn each(&self, mut f: impl FnMut(&ProcessId, &mut Proc)) {
-        let slots: Vec<(ProcessId, Arc<Slot>)> = self.map.read().iter().map(|(id, slot)| (id.clone(), Arc::clone(slot))).collect();
+        let slots: Vec<(ProcessId, Arc<Slot>)> = self.map.read().iter().filter(|(_, slot)| !slot.vacant()).map(|(id, slot)| (id.clone(), Arc::clone(slot))).collect();
         for (id, slot) in slots {
             let mut proc = slot.proc.lock();
-            if !proc.dead {
+            if !proc.dead && !slot.vacant() {
                 f(&id, &mut proc);
             }
         }
     }
 
-    /// Forget `id` once it holds nothing and runs nothing.
-    pub(super) fn retire(&self, id: &ProcessId) {
+    /// `id` may hold nothing and run nothing now: a kept mailbox is emptied and stays in the table, any other is
+    /// forgotten. For a session's mailbox that rests, answers whether that session's end is wanted: the caller, off
+    /// every lock, then looks whether the session is quiet ([`OwnerPool::rest`]). `None` for any other process and for
+    /// a mailbox that does not rest.
+    #[must_use = "a session whose mailbox came to rest is looked at by the caller"]
+    pub(super) fn retire(&self, id: &ProcessId) -> Option<bool> {
         // The program's process lives as long as the program: its idle mailbox is kept, not re-made per dispatch.
         if matches!(id, ProcessId::Program) {
-            return;
+            return None;
         }
+        let slot = self.slot(id)?;
+        let mut proc = slot.proc.lock();
+        if proc.dead || slot.vacant() || proc.busy() {
+            return None;
+        }
+        // Read after the mailbox was seen to rest, under its lock: a stream that drops from here on finds it resting.
+        let rested = slot.cell.as_ref().map(|_| slot.end_wanted());
+        if !proc.idle() {
+            return rested;
+        }
+        if proc.kept {
+            proc.empty();
+            slot.set_vacant(true);
+            return rested;
+        }
+        proc.dead = true;
+        drop(proc);
+        self.forget(id, &slot);
+        rested
+    }
+
+    /// `id`'s process lives from now until [`Self::release`]: its mailbox stays in the table between its messages.
+    /// `end_wanted`: for a session, whether every stream of it has already dropped.
+    pub(super) fn keep(&self, id: &ProcessId, end_wanted: bool) {
+        loop {
+            let found = self.slot(id);
+            let slot = match found {
+                Some(slot) => slot,
+                None => Arc::clone(self.map.write().entry(id.clone()).or_insert_with(|| Slot::kept(id, &self.outlived))),
+            };
+            let mut proc = slot.proc.lock();
+            if !proc.dead {
+                proc.kept = true;
+                if let Some(cell) = &slot.cell {
+                    cell.want_end(end_wanted);
+                }
+                return;
+            }
+            drop(proc);
+            self.forget(id, &slot);
+        }
+    }
+
+    /// Every stream of `session` has dropped (`wanted`), or one is open again. The caller then looks whether the session
+    /// is quiet: a hold let go before this was set did not.
+    pub(super) fn want_end(&self, session: &str, wanted: bool) {
+        if let Some(cell) = self.map.read().get(&super::process::ProcessRef::Session(session)).and_then(|slot| slot.cell.as_ref()) {
+            cell.want_end(wanted);
+        }
+    }
+
+    /// `id`'s process ended: its mailbox is forgotten now if it holds and runs nothing, else when it next does.
+    pub(super) fn release(&self, id: &ProcessId) {
         let Some(slot) = self.slot(id) else { return };
         let mut proc = slot.proc.lock();
-        if !proc.dead && proc.idle() {
+        if proc.dead {
+            return;
+        }
+        proc.kept = false;
+        if slot.vacant() || proc.idle() {
             proc.dead = true;
             drop(proc);
             self.forget(id, &slot);
         }
+    }
+
+    /// A hold on `session` for work owed to it outside its own mailbox. `None` for a session with no record in the table:
+    /// no door made it, so nothing asks whether it is quiet.
+    pub(in crate::kernel) fn owed(&self, session: &str) -> Option<Owed> {
+        // Counted under the table's lock: the mailbox cannot be replaced between its lookup and the count.
+        let map = self.map.read();
+        let cell = map.get(&super::process::ProcessRef::Session(session))?.cell.as_ref()?;
+        cell.raise();
+        Some(Owed(Arc::clone(cell)))
+    }
+
+    /// Whether work is owed to `session`: its own process holds mail, runs a message or has a turn parked, or an
+    /// [`Owed`] hold lives. Both are read under the session's own mailbox lock: nothing enters or leaves that mailbox
+    /// meanwhile, and whoever takes a new hold for the session is itself counted here (it runs a message of this
+    /// mailbox, or holds a hold) or is a request the session-lives lock orders against the end. So a session read as
+    /// owed nothing stays so until a door admits a request to it.
+    pub(super) fn owes(&self, session: &str) -> bool {
+        let Some(slot) = self.map.read().get(&super::process::ProcessRef::Session(session)).cloned() else { return false };
+        let proc = slot.proc.lock();
+        let own = !proc.dead && !slot.vacant() && proc.busy();
+        own || slot.cell.as_ref().is_some_and(|cell| cell.owed())
     }
 
     /// Take the dead `slot` out of the table, unless a new process of `id` already has its place.
@@ -552,6 +787,12 @@ impl Procs {
         let mut map = self.map.write();
         if map.get(id).is_some_and(|held| Arc::ptr_eq(held, slot)) {
             map.remove(id);
+            // A hold on the session outlives this mailbox: the session's next mailbox counts it still.
+            if let Some(cell) = slot.cell.as_ref().filter(|cell| cell.owed()) {
+                let mut outlived = self.outlived.lock();
+                outlived.retain(|_, cell| cell.strong_count() > 0);
+                outlived.insert(cell.session.clone(), Arc::downgrade(cell));
+            }
         }
     }
 }
@@ -704,7 +945,7 @@ impl OwnerPool {
     pub(super) fn turn_away(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, why: Turned) {
         match why {
             Turned::Full => self.end_unrun(None, id, message, Unrun::Refused),
-            Turned::Cycle => self.refuse_all(vec![(id.clone(), message)]),
+            Turned::Cycle => self.refuse_all(vec![(id.clone(), Queued { message, owed: None })]),
         }
     }
 
@@ -712,8 +953,51 @@ impl OwnerPool {
     /// runs (EXEC-CONC-2).
     pub(crate) fn withdraw(&self, reply: &super::viewer_dispatch::ViewerReply) {
         let mut taken = Vec::new();
-        self.procs.each(|_, proc| proc.retract(reply, &mut taken));
-        drop(taken);
+        let mut left: Vec<ProcessId> = Vec::new();
+        self.procs.each(|id, proc| {
+            let before = taken.len();
+            proc.retract(reply, &mut taken);
+            if taken.len() > before {
+                left.push(id.clone());
+            }
+        });
+        // Off every lock: the dispatch is over for the session it named and for the mailbox it left.
+        for Queued { message, owed } in taken {
+            drop(message);
+            self.let_go(owed);
+        }
+        for id in &left {
+            self.rest(id);
+        }
+    }
+
+    /// Let a hold go: the work it stood for has ended, or waits where it is counted again. Called off every lock. The
+    /// last hold of a session whose end is wanted looks whether that session is quiet now (EXEC-DIST-9), so no ended
+    /// work leaves a dropped session waiting for an unrelated pass.
+    pub(in crate::kernel) fn let_go(&self, owed: Option<Owed>) {
+        let Some(owed) = owed else { return };
+        let cell = Arc::clone(&owed.0);
+        drop(owed);
+        // Lowered, then read: whoever set the wanted end reads the count after setting it.
+        if !cell.owed() && cell.end_wanted() {
+            if let Some(kernel) = self.kernel() {
+                kernel.session_lives.owed_work_ended(&cell.session);
+            }
+        }
+    }
+
+    /// `id` may hold and run nothing now ([`Procs::retire`]). A session whose mailbox came to rest is looked at: one
+    /// whose end is wanted ends now if it is owed nothing else (EXEC-DIST-9); one past its unconnected expiry that was
+    /// kept by its own work has the clock look again (G-ORBITAL-CORE-366). Called off every lock, wherever a process
+    /// stops holding or running something: the run loop's end, a hold, an ask or a start given back, mail taken out.
+    pub(super) fn rest(&self, id: &ProcessId) {
+        let Some(wanted) = self.procs.retire(id) else { return };
+        let (Some(session), Some(kernel)) = (id.viewer_id(), self.kernel()) else { return };
+        if wanted {
+            kernel.session_lives.owed_work_ended(session);
+        } else if kernel.session_lives.expired_unfreed(session) {
+            kernel.wake_moved();
+        }
     }
 
     /// Put `message` in the mailbox of process `id`; `false` when the mailbox turned it away ([`Self::turn_away`]).
@@ -766,6 +1050,31 @@ impl OwnerPool {
     /// message back when it closes a wait cycle or the full mailbox refuses it. Judged and put under one lock, what the waits
     /// rest on walked off it: a park that starts waiting sees the message or refuses it here.
     pub(super) fn deposit(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, how: Deposit) -> Result<bool, Box<(OwnerMessage, Turned)>> {
+        self.deposit_owed(id, message, how, None)
+    }
+
+    /// [`Self::deposit`] of work that already holds its session (`held`: a parked turn's rest, an answered ask's): the
+    /// hold moves into the mailbox with the message instead of a new one being taken beside it, so no moment has the
+    /// work uncounted and none has its last hold dropped where nobody looks.
+    pub(super) fn deposit_owed(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, how: Deposit, held: Option<Owed>) -> Result<bool, Box<(OwnerMessage, Turned)>> {
+        // What the message keeps in this mailbox: nothing in its session's own, whose mail is read off it
+        // ([`Procs::owes`]); the hold handed on when that is for the same session; else one of its own.
+        let named = message.requesting_session().filter(|session| id.viewer_id() != Some(session.as_ref()));
+        let (owed, spare) = match (held, named) {
+            (Some(held), Some(session)) if held.is_for(session) => (Some(held), None),
+            (held, Some(session)) => (self.procs.owed(session), held),
+            (held, None) => (None, held),
+        };
+        let mut owed = owed;
+        let put = self.deposit_holding(id, message, how, &mut owed);
+        // Off every lock. A hold the mailbox did not take stood for a message turned away; the spare one stood for work
+        // that now waits in the mailbox it was put in.
+        self.let_go(owed);
+        self.let_go(spare);
+        put
+    }
+
+    fn deposit_holding(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, how: Deposit, owed: &mut Option<Owed>) -> Result<bool, Box<(OwnerMessage, Turned)>> {
         let mut behind = super::admission::Behind::default();
         let mut message = message;
         loop {
@@ -778,7 +1087,7 @@ impl OwnerPool {
                 } else if matches!(how, Deposit::Bounded) && proc.queue.len() >= MAILBOX_BOUND {
                     Err(Box::new((message, Turned::Full)))
                 } else {
-                    Ok(self.put_in(proc, message, how))
+                    Ok(self.put_in(proc, message, how, owed.take()))
                 })
             });
             match judged {
@@ -801,14 +1110,14 @@ impl OwnerPool {
     }
 
     /// [`Self::deposit`] under `proc`'s lock, past the bound's check; answers whether the mailbox needs starting.
-    pub(super) fn put_in(&self, proc: &mut Proc, message: OwnerMessage, how: Deposit) -> bool {
+    pub(super) fn put_in(&self, proc: &mut Proc, message: OwnerMessage, how: Deposit, owed: Option<Owed>) -> bool {
         if proc.queue.is_empty() {
             proc.seq = self.procs.next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if matches!(message, OwnerMessage::Pass(_)) {
             proc.pass_sent_ns = Some(super::scheduler::clock_ns());
         }
-        proc.put(message, how);
+        proc.put(message, how, owed);
         !std::mem::replace(&mut proc.queued, true)
     }
 
@@ -816,15 +1125,19 @@ impl OwnerPool {
     pub(crate) fn take_event(&self, id: &ProcessId, except: &[String]) -> Option<(String, Value)> {
         let opener = self.held_for_opener.load(std::sync::atomic::Ordering::Acquire);
         let delivery = |message: &OwnerMessage| matches!(message, OwnerMessage::Deliver(sent) if !except.contains(&sent.item.event));
-        let taken = self.procs.with(id, |proc| {
+        let Queued { message: taken, owed } = self.procs.with(id, |proc| {
             if opener {
                 let at = proc.opener_mail.iter().position(delivery)?;
-                proc.opener_mail.remove(at)
+                proc.opener_mail.remove(at).map(|message| Queued { message, owed: None })
             } else {
-                let at = proc.queue.iter().position(delivery)?;
+                let at = proc.messages().position(delivery)?;
                 proc.take(at)
             }
         })??;
+        // Taken by its reader instead of run: the work it stood for is over, for the session it named and for the
+        // session whose own mailbox it left.
+        self.let_go(owed);
+        self.rest(id);
         match taken {
             OwnerMessage::Deliver(sent) => Some((sent.item.event, (*sent.item.payload).clone())),
             _ => None,
@@ -840,9 +1153,10 @@ impl OwnerPool {
     }
 
     /// Put `turn` ahead of `who`'s ordinary mail, past its bound, as `how` says: it is not new mail.
-    pub(super) fn send_front(self: &Arc<Self>, who: ProcessId, turn: Box<YieldedTurn>, for_ask: Option<super::process_drive::AskId>, how: Deposit) {
+    /// `held`: the hold the turn kept on its session while it was parked or asking; it moves into the mailbox with it.
+    pub(super) fn send_front(self: &Arc<Self>, who: ProcessId, turn: Box<YieldedTurn>, for_ask: Option<super::process_drive::AskId>, how: Deposit, held: Option<Owed>) {
         let resumes = turn.resume.is_some();
-        let start = self.deposit(&who, OwnerMessage::Continue(turn, for_ask), how).unwrap_or(false);
+        let start = self.deposit_owed(&who, OwnerMessage::Continue(turn, for_ask), how, held).unwrap_or(false);
         match (start, resumes) {
             (true, true) => self.start_next(who),
             (true, false) => self.start(who),

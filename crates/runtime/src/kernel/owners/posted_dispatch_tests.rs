@@ -78,3 +78,232 @@
         kernel.settle_host_work();
         assert_eq!(wakes(), before, "the mount woke a mailbox that waits on nothing of it");
     }
+
+    /// One mount of `session`, sent to its own mailbox and run to its end: on the calling-thread scheduler every turn
+    /// the mount causes has ended before the wait returns.
+    fn mounted_as(kernel: &Arc<RuntimeKernel>, session: &str) {
+        let reply = kernel.post_route_mount(&kernel.host_turn(Some(session)), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Viewer);
+        assert!(reply.resend.is_some(), "the mount was sent to an owner, not run on the host's thread");
+        reply.wait().expect("the mount runs");
+        kernel.settle_host_work();
+    }
+
+    fn walked(kernel: &RuntimeKernel, id: &ProcessId) -> bool {
+        let mut seen = false;
+        kernel.owners.procs.each(|at, _| seen |= at == id);
+        seen
+    }
+
+    // EXEC-CONC-1: a session's process lives from the request that sets the session up to the session's end, and so does
+    // its mailbox. Between its messages it stays in the table, holding nothing and absent to every reader.
+    #[test]
+    fn a_set_up_sessions_mailbox_stays_in_the_table_between_its_messages_and_leaves_with_the_session() {
+        let kernel = mounting_desk_on(true);
+        let ana = ProcessId::viewer("ana");
+        let request = kernel.program_turn().admit_request(Some("ana"), true, false).expect("the mount sets the session up");
+        mounted_as(&kernel, "ana");
+        assert!(kernel.owners.procs.placed(&ana), "the session's mailbox left the table once its message ended");
+        assert!(!kernel.owners.procs.has(&ana) && !walked(&kernel, &ana), "a kept mailbox holding nothing is read as a process with work");
+        assert_eq!(kernel.owners.procs.with(&ana, |_| ()), None);
+        mounted_as(&kernel, "ana");
+        assert!(kernel.owners.procs.placed(&ana) && !kernel.owners.procs.has(&ana));
+        drop(request);
+        kernel.session_lives.free("ana");
+        assert!(!kernel.owners.procs.placed(&ana), "an ended session left its mailbox in the table");
+    }
+
+    // A session's process begins with its life record on every door: a live stream opened before any request sets the
+    // session up begins it too, so work owed to that session is counted from then (a boot trait working for a tab whose
+    // stream then drops, G-CROSS-1045).
+    #[test]
+    fn a_session_begun_by_its_live_stream_has_its_mailbox_from_then_to_its_end() {
+        let kernel = mounting_desk_on(true);
+        let ana = ProcessId::viewer("ana");
+        let stream = kernel.open_session_stream("ana");
+        assert!(kernel.owners.procs.placed(&ana), "a stream-begun session has no mailbox: work owed to it would not be counted");
+        let owed = kernel.owners.procs.owed("ana");
+        assert!(owed.is_some() && kernel.session_owes("ana"), "work owed to a stream-begun session is not counted");
+        drop(owed);
+        assert!(!kernel.session_owes("ana"));
+        mounted_as(&kernel, "ana");
+        assert!(kernel.owners.procs.placed(&ana) && !kernel.owners.procs.has(&ana));
+        // Its one stream drops with nothing owed to it: the session ends now (EXEC-DIST-9), and its mailbox with it.
+        drop(stream);
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"), "a dropped session with nothing owed did not end");
+        assert!(!kernel.owners.procs.placed(&ana), "an ended session left its mailbox in the table");
+    }
+
+    // EXEC-DIST-9: the work that ends last ends a dropped session itself. A hold let go through the pool's one door looks
+    // at the session it held: no later request and no pass is needed.
+    #[test]
+    fn the_last_hold_let_go_ends_a_dropped_session_with_no_pass() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let owed = kernel.owners.procs.owed("ana");
+        assert!(owed.is_some());
+        drop(stream);
+        kernel.settle_host_work();
+        assert!(!kernel.session_ended("ana"), "a session that is owed work ended when its stream dropped");
+        kernel.owners.let_go(owed);
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"), "the last hold let go did not end the dropped session");
+    }
+
+    // Control: a hold let go while the session's stream is open ends nothing.
+    #[test]
+    fn control_a_hold_let_go_under_an_open_stream_ends_nothing() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let owed = kernel.owners.procs.owed("ana");
+        kernel.owners.let_go(owed);
+        kernel.settle_host_work();
+        assert!(!kernel.session_ended("ana"));
+        drop(stream);
+    }
+
+    // A hold taken before a session's end is counted again once a mount revives the session: its new mailbox takes the
+    // same count, so the revived session does not end under work begun in its earlier life (EXEC-DIST-9).
+    #[test]
+    fn a_hold_from_before_an_end_keeps_the_revived_session_until_it_is_let_go() {
+        let kernel = mounting_desk_on(true);
+        let first = kernel.open_session_stream("ana");
+        let owed = kernel.owners.procs.owed("ana");
+        assert!(owed.is_some());
+        kernel.session_lives.free("ana");
+        drop(first);
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana") && !kernel.owners.procs.placed(&ProcessId::viewer("ana")));
+        let request = kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount revives the session");
+        assert!(kernel.session_owes("ana"), "the revived session forgot work begun before its end");
+        let stream = kernel.open_session_stream("ana");
+        drop(request);
+        drop(stream);
+        kernel.settle_host_work();
+        assert!(!kernel.session_ended("ana"), "a revived session ended under work begun before its end");
+        kernel.owners.let_go(owed);
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"), "the last hold let go did not end the revived, dropped session");
+    }
+
+    // Control: with no hold left from before the end, the revived session is owed nothing and ends when its stream drops.
+    #[test]
+    fn control_a_revived_session_with_no_hold_left_ends_when_its_stream_drops() {
+        let kernel = mounting_desk_on(true);
+        let first = kernel.open_session_stream("ana");
+        let owed = kernel.owners.procs.owed("ana");
+        kernel.owners.let_go(owed);
+        kernel.session_lives.free("ana");
+        drop(first);
+        kernel.settle_host_work();
+        let request = kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount revives the session");
+        assert!(!kernel.session_owes("ana"));
+        let stream = kernel.open_session_stream("ana");
+        drop(request);
+        drop(stream);
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"), "a revived session owed nothing did not end when its stream dropped");
+    }
+
+    // A dropped session whose own mailbox holds mail is owed that mail: it ends where its work comes to rest, with no pass.
+    #[test]
+    fn a_dropped_session_with_mail_of_its_own_ends_where_its_work_comes_to_rest() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let reply = kernel.post_route_mount(&kernel.host_turn(Some("ana")), desk_mount(Some("/desk")), None, None, super::super::viewer_dispatch::PostTo::Viewer);
+        assert!(kernel.session_owes("ana"), "mail in a session's own mailbox is not read as work owed to it");
+        drop(stream);
+        assert!(!kernel.session_ended("ana"), "a session ended under mail of its own");
+        reply.wait().expect("the mount runs");
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"), "the session did not end where its work came to rest");
+    }
+
+    // A program turn that works for a session and waits on its host keeps that session: the ask holds the session the
+    // asking step runs as, whichever process asks, and the ask's end looks at it.
+    #[test]
+    fn a_host_ask_of_a_program_turn_working_for_a_session_keeps_that_session() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let ask = super::super::process_drive::AskId::mint();
+        let asking = kernel.owners.note_asking(&kernel.program_turn(), ProcessId::Program, ask, Some("ana"));
+        drop(stream);
+        kernel.settle_host_work();
+        assert!(!kernel.session_ended("ana"), "a session ended while a program turn working for it waited on its host");
+        drop(asking);
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"), "the end of the ask did not end the dropped session");
+    }
+
+    // Control: the same ask naming no session keeps none.
+    #[test]
+    fn control_a_host_ask_of_the_programs_own_work_keeps_no_session() {
+        let kernel = mounting_desk_on(true);
+        let stream = kernel.open_session_stream("ana");
+        let ask = super::super::process_drive::AskId::mint();
+        let asking = kernel.owners.note_asking(&kernel.program_turn(), ProcessId::Program, ask, None);
+        drop(stream);
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"), "the program's own ask kept a session it does not work for");
+        drop(asking);
+    }
+
+    // Control: a session no request set up has no process that outlives its message.
+    #[test]
+    fn control_the_mailbox_of_a_session_never_set_up_is_forgotten_once_it_holds_nothing() {
+        let kernel = mounting_desk_on(true);
+        mounted_as(&kernel, "stray");
+        assert!(!kernel.owners.procs.placed(&ProcessId::viewer("stray")));
+    }
+
+    // A mount revives an ended session (EXEC-DIST-19): its process begins again, and its mailbox is kept again.
+    #[test]
+    fn a_revived_sessions_mailbox_is_kept_again() {
+        let kernel = mounting_desk_on(true);
+        let ana = ProcessId::viewer("ana");
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("set up"));
+        kernel.session_lives.free("ana");
+        assert!(!kernel.owners.procs.placed(&ana));
+        let request = kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount revives the session");
+        mounted_as(&kernel, "ana");
+        assert!(kernel.owners.procs.placed(&ana) && !kernel.owners.procs.has(&ana));
+        drop(request);
+    }
+
+    // A kept mailbox at rest holds what a mailbox made anew holds: nothing a past message left is read by the next one, and
+    // a reader that looked before the rest sees its facts are stale.
+    #[test]
+    fn a_kept_mailbox_at_rest_holds_what_a_new_one_holds() {
+        let procs = super::mailbox::Procs::default();
+        let ana = ProcessId::viewer("ana");
+        procs.keep(&ana, false);
+        let wakes = procs.with_or_new(&ana, |proc| {
+            proc.waits.push((7, Vec::new()));
+            proc.wakes
+        });
+        let _rested = procs.retire(&ana);
+        assert!(procs.placed(&ana) && !procs.has(&ana));
+        let (waits, later) = procs.with_or_new(&ana, |proc| (proc.waits.len(), proc.wakes));
+        assert_eq!(waits, 0);
+        assert!(later > wakes);
+    }
+
+    // Control: a mailbox that still holds something is neither emptied nor forgotten.
+    #[test]
+    fn control_a_kept_mailbox_that_holds_a_parked_turn_is_left_as_it_is() {
+        let procs = super::mailbox::Procs::default();
+        let ana = ProcessId::viewer("ana");
+        procs.keep(&ana, false);
+        procs.with_or_new(&ana, |proc| {
+            proc.hold_up();
+            proc.waits.push((7, Vec::new()));
+        });
+        let _rested = procs.retire(&ana);
+        assert_eq!(procs.with(&ana, |proc| proc.waits.len()), Some(1));
+        procs.release(&ana);
+        assert!(procs.placed(&ana), "an ended session's mailbox left the table while a turn of it was parked");
+        let released = procs.with(&ana, |proc| proc.hold_down()).expect("still there");
+        assert!(released.is_empty());
+        let _rested = procs.retire(&ana);
+        assert!(!procs.placed(&ana));
+    }
