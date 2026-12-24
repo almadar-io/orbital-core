@@ -2882,6 +2882,37 @@ fn a_ported_gated_page_waits_for_the_hosts_credential_then_opens() {
     assert!(verdicts(&taken(&port)).is_empty(), "control: an unchanged credential opens nothing");
 }
 
+/// A kept identity is not a credential: while the host restores its sign-in the gated page sends no mount.
+#[test]
+fn a_client_holding_an_unconfirmed_credential_sends_no_mount_until_the_viewer_is_known() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Kept { identity: Some(from_json_value(&serde_json::json!({ "user": { "id": "u1" } })).unwrap()), locale: None, trails: None, unread: None });
+    port.post(ClientIn::Credential { credential: HostCredential::Restoring, subject: None });
+    port.post(navigate("/vault"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "pending")]);
+    assert!(seeds_mounted(&outs).is_empty(), "{outs:?}");
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: Some("u1".into()) });
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("Vault".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["DetailTrait"]);
+}
+
+#[test]
+fn a_client_with_no_credential_mounts_as_the_visitor_at_once() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Absent, subject: None });
+    port.post(navigate("/notes"));
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(verdicts(&outs), [(Some("ListPage".to_string()), "admitted")]);
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"]);
+}
+
 /// The wait the port last named in its outs, if it named one.
 fn wake_named(outs: &[ClientOut]) -> Option<Option<u64>> {
     outs.iter().rev().find_map(|out| if let ClientOut::NextWake { in_ms } = out { Some(*in_ms) } else { None })

@@ -320,17 +320,24 @@ impl crate::kernel::Turn<'_> {
 
     fn page_access(&self, page: &RoutePage, route: Option<&str>) -> PageAccessVerdict {
         let viewer = self.session_identity().map(|subject| subject.to_string());
-        if page.access == Some(PageAccess::Public) || viewer.is_some() {
+        if page.access == Some(PageAccess::Public) {
+            return PageAccessVerdict::Admitted { viewer };
+        }
+        let client = self.kernel().effect_executor.environment().is_client();
+        let credential = if client { *self.kernel().settings.host_credential.read() } else { None };
+        // A stored sign-in still restoring holds every page that is not public, a kept identity's too: it is no credential.
+        if credential == Some(HostCredential::Restoring) {
+            return PageAccessVerdict::Pending;
+        }
+        if viewer.is_some() {
             return PageAccessVerdict::Admitted { viewer };
         }
         let gated = PageAccess::requires_viewer(page.access);
-        if self.kernel().effect_executor.environment().is_client() {
-            // A stored sign-in still restoring holds every page that is not public, so none mounts as anonymous first.
-            match *self.kernel().settings.host_credential.read() {
-                Some(HostCredential::Restoring) => return PageAccessVerdict::Pending,
+        if client {
+            match credential {
                 Some(HostCredential::Held) => return PageAccessVerdict::Admitted { viewer: None },
                 None if gated => return PageAccessVerdict::Pending,
-                Some(HostCredential::Absent) | None => {}
+                Some(HostCredential::Restoring | HostCredential::Absent) | None => {}
             }
         }
         if !gated {
