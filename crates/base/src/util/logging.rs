@@ -66,7 +66,7 @@ use crate::sync::Mutex;
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -138,6 +138,40 @@ fn parse_level(raw: &str) -> Option<Level> {
     }
 }
 
+/// One `<namespace>=<level>` entry of the `ALMADAR_LOG_LEVELS` grammar.
+fn parse_entry(entry: &str) -> Option<(Pattern, Level)> {
+    let (namespace, level) = entry.rsplit_once('=')?;
+    Some((Pattern::parse(namespace)?, parse_level(level)?))
+}
+
+fn entries(levels: &str) -> impl Iterator<Item = &str> {
+    levels.split(',').map(str::trim).filter(|e| !e.is_empty())
+}
+
+fn most_specific(levels: &[(Pattern, Level)], namespace: &str) -> Option<Level> {
+    levels
+        .iter()
+        .filter(|(pattern, _)| pattern.matches(namespace))
+        .max_by_key(|(pattern, _)| pattern.specificity())
+        .map(|(_, level)| *level)
+}
+
+/// The levels the served program declares; the process serves one program.
+static DECLARED: OnceLock<Vec<(Pattern, Level)>> = OnceLock::new();
+
+/// Apply a served program's declared levels (`ALMADAR_LOG_LEVELS` grammar) to every installed
+/// filter, under the environment: a namespace the env names or allowlists keeps the env's level.
+/// Refused when an entry does not parse or levels were already declared.
+pub fn declare_levels(levels: &str) -> Result<(), String> {
+    let parsed = entries(levels)
+        .map(|entry| {
+            parse_entry(entry)
+                .ok_or_else(|| format!("\"{entry}\" is not <namespace>=error|warn|info|debug|trace"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    DECLARED.set(parsed).map_err(|_| "log levels were already declared".to_string())
+}
+
 /// Which lines fire: the global floor, the `ALMADAR_DEBUG` allowlist and the
 /// `ALMADAR_LOG_LEVELS` per-namespace floors.
 #[derive(Clone, Debug)]
@@ -184,11 +218,8 @@ impl LogConfig {
             .split(',')
             .filter_map(Pattern::parse)
             .collect();
-        for entry in levels.unwrap_or_default().split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let parsed = entry
-                .rsplit_once('=')
-                .and_then(|(namespace, level)| Some((Pattern::parse(namespace)?, parse_level(level)?)));
-            match parsed {
+        for entry in entries(levels.unwrap_or_default()) {
+            match parse_entry(entry) {
                 Some(pair) => config.levels.push(pair),
                 None => config.skipped.push(format!(
                     "ALMADAR_LOG_LEVELS: skipped \"{entry}\" (expected <namespace>=error|warn|info|debug|trace)"
@@ -244,18 +275,15 @@ impl LogConfig {
     }
 
     /// The most verbose level `namespace` fires at: its own level, else every level when
-    /// allowlisted, else the global floor.
+    /// allowlisted, else the served program's declared level, else the global floor.
     pub fn namespace_level(&self, namespace: &str) -> Level {
-        let own = self
-            .levels
-            .iter()
-            .filter(|(pattern, _)| pattern.matches(namespace))
-            .max_by_key(|(pattern, _)| pattern.specificity())
-            .map(|(_, level)| *level);
-        match own {
+        match most_specific(&self.levels, namespace) {
             Some(level) => level,
             None if self.allowlisted(namespace) => Level::TRACE,
-            None => self.floor,
+            None => DECLARED
+                .get()
+                .and_then(|declared| most_specific(declared, namespace))
+                .unwrap_or(self.floor),
         }
     }
 
