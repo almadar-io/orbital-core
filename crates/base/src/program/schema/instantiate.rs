@@ -12,6 +12,7 @@ use crate::schema::{
     ConfigField, EntityDefinition, EntityRef, ExpectDeclaration, FieldDefinition, FieldType, FieldUpdate, ListenDefinition,
     ListenSource, Orbital, PageRef, PayloadField, SExpression, SObject, TraitBinding, TraitDefinition, TraitReference,
 };
+use crate::type_compat::rename_type_names;
 use crate::value::Shared;
 use crate::value_walk::all_sources;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1765,45 +1766,6 @@ impl OrbitalExpressions<'_> {
 }
 
 
-/// Rewrite whole-word entity-name occurrences inside a `PayloadField.field_type`
-/// string. Field types are short type expressions like `Matter`, `[Matter]`,
-/// `Matter?`, `{ data: [Matter], cursor: string }`. We substitute on word
-/// boundaries so `MatterStub` (a fictitious sibling type) doesn't get mauled
-/// into `MatterCaseStub` when the rebind is `Matter → MatterCase`.
-fn rewrite_entity_in_type_string(s: &str, entity_subs: &crate::collections::IndexMap<String, String>) -> String {
-    if entity_subs.is_empty() {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut buf = String::new();
-    fn is_ident(c: char) -> bool {
-        c.is_alphanumeric() || c == '_' || c == '$'
-    }
-    for c in s.chars() {
-        if is_ident(c) {
-            buf.push(c);
-            continue;
-        }
-        if !buf.is_empty() {
-            if let Some(to) = entity_subs.get(&buf) {
-                out.push_str(to);
-            } else {
-                out.push_str(&buf);
-            }
-            buf.clear();
-        }
-        out.push(c);
-    }
-    if !buf.is_empty() {
-        if let Some(to) = entity_subs.get(&buf) {
-            out.push_str(to);
-        } else {
-            out.push_str(&buf);
-        }
-    }
-    out
-}
-
 /// Apply entity-name substitutions to every `PayloadField.field_type` AND
 /// `PayloadField.entity` in the trait's emits / state-machine event
 /// declarations, recursing into nested `properties` (an entity marker can
@@ -1832,9 +1794,12 @@ pub fn rewrite_payload_entity_refs(
     if entity_subs.is_empty() {
         return;
     }
+    fn renamed_type(text: &str, entity_subs: &crate::collections::IndexMap<String, String>) -> String {
+        rename_type_names(text, &|name| entity_subs.get(name).cloned())
+    }
     fn fields_name_any(fields: &[PayloadField], entity_subs: &crate::collections::IndexMap<String, String>) -> bool {
         fields.iter().any(|field| {
-            rewrite_entity_in_type_string(&field.field_type, entity_subs) != field.field_type
+            renamed_type(&field.field_type, entity_subs) != field.field_type
                 || field.entity.as_ref().is_some_and(|e| entity_subs.contains_key(e.as_str()))
                 || field.projected_from.as_ref().is_some_and(|p| entity_subs.contains_key(&p.type_name))
                 || field.properties.as_ref().is_some_and(|props| fields_name_any(props, entity_subs))
@@ -1843,7 +1808,7 @@ pub fn rewrite_payload_entity_refs(
     }
     fn rewrite_fields(fields: &mut [PayloadField], entity_subs: &crate::collections::IndexMap<String, String>) {
         for field in fields.iter_mut() {
-            field.field_type = rewrite_entity_in_type_string(&field.field_type, entity_subs);
+            field.field_type = renamed_type(&field.field_type, entity_subs);
             if let Some(entity) = field.entity.as_ref() {
                 if let Some(renamed) = entity_subs.get(entity.as_str()) {
                     field.entity = entity_text(renamed).or(field.entity.take());
@@ -4084,6 +4049,45 @@ mod entity_ref_id_tests {
         let refs = t.entity_ref_ids.expect("refs");
         assert!(!refs.contains_key("ChannelMember"), "{refs:?}");
         assert_eq!(refs.get("Other").map(String::as_str), Some("ent_other"));
+    }
+
+    fn emitted_types_after_thing_is_renamed(types: &[&str]) -> Vec<String> {
+        let schema: Vec<serde_json::Value> = types
+            .iter()
+            .enumerate()
+            .map(|(at, ty)| serde_json::json!({ "name": format!("f{at}"), "type": ty }))
+            .collect();
+        let mut t: TraitDefinition = from_json_value(&serde_json::json!({
+            "name": "T",
+            "emits": [{ "event": "SENT", "payloadSchema": schema }],
+            "stateMachine": { "states": [], "events": [], "transitions": [] }
+        }))
+        .expect("trait");
+        let subs: crate::collections::IndexMap<String, String> =
+            [("Thing".to_string(), "PrefixThing".to_string())].into_iter().collect();
+        rewrite_payload_entity_refs(&mut t, &subs);
+        t.emits
+            .iter()
+            .flat_map(|emits| emits.iter())
+            .flat_map(|emit| emit.payload_schema.iter().flat_map(|fields| fields.iter()))
+            .map(|field| field.field_type.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_qualified_alias_sharing_an_entitys_name_keeps_its_name_when_the_entity_is_renamed() {
+        assert_eq!(
+            emitted_types_after_thing_is_renamed(&["pkg::Thing", "std-pkg::Thing", "[pkg::Thing]"]),
+            ["pkg::Thing", "std-pkg::Thing", "[pkg::Thing]"]
+        );
+    }
+
+    #[test]
+    fn an_unqualified_entity_name_in_a_field_type_is_renamed() {
+        assert_eq!(
+            emitted_types_after_thing_is_renamed(&["Thing", "[Thing]", "{ a: Thing? }"]),
+            ["PrefixThing", "[PrefixThing]", "{ a: PrefixThing? }"]
+        );
     }
 }
 

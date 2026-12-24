@@ -1324,6 +1324,37 @@ mod tests {
     }
 
     #[test]
+    fn a_program_whose_alias_shares_an_entitys_name_registers_after_an_orbital_rename() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let mut schema: orbital_core_base::schema::OrbitalSchema = from_json_value(&json!({
+            "name": "Renamed", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Logs",
+                "entity": { "name": "PrefixThing", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "types": { "pkg::Thing": [{ "name": "note", "type": "string" }] },
+                "traits": [{
+                    "name": "Logger", "linkedEntity": "PrefixThing",
+                    "emits": [{ "event": "SENT", "payloadSchema": [
+                        { "name": "data", "type": "[Thing]", "entity": "Thing" },
+                        { "name": "row", "type": "pkg::Thing" }
+                    ] }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] }
+                }],
+                "pages": []
+            }]
+        }))
+        .unwrap();
+        let subs = [("Thing".to_string(), "PrefixThing".to_string())].into_iter().collect();
+        for reference in &mut schema.orbitals[0].traits {
+            let orbital_core_base::schema::TraitReference::Inline(body) = reference else { panic!("inline trait") };
+            orbital_core_base::schema::instantiate::rename_entities_in_trait(Arc::make_mut(body), &subs, &Default::default());
+        }
+        kernel.register_schema(schema).unwrap();
+        let program = kernel.program();
+        assert!(program.row_emit_sites["Logger"]["SENT"].iter().all(|site| &*site.entity == "PrefixThing"));
+    }
+
+    #[test]
     fn control_an_emit_field_typed_with_an_unknown_name_is_refused() {
         let refused = atom_alone("Nothing").err().map(|error| error.to_string()).unwrap_or_default();
         assert!(refused.contains("`Nothing` is no entity, type alias or built-in type"), "{refused}");

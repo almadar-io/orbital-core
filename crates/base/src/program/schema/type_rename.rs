@@ -8,8 +8,9 @@ use std::collections::BTreeSet;
 use crate::collections::IndexMap;
 use crate::schema::non_empty::NonEmptyText;
 use crate::schema::types::{PayloadField, TraitDefinition};
+use crate::type_compat::rename_type_names;
 
-/// Retype every entity name `renames` maps in a payload shape: the field type token (`E`, `[E]`, `E?`), its
+/// Retype every entity name `renames` maps in a payload shape: the names in its field type, its
 /// `entity` marker, its projection, and the nested items and properties. Answers the targets it wrote, sorted.
 pub fn rename_types_in_payload_fields(fields: &mut [PayloadField], renames: &IndexMap<String, String>) -> Vec<String> {
     let mut used = BTreeSet::new();
@@ -25,7 +26,7 @@ pub fn trait_types_change(td: &TraitDefinition, renames: &IndexMap<String, Strin
 
 fn tokens_change(fields: &[PayloadField], subs: &IndexMap<String, String>) -> bool {
     fields.iter().any(|f| {
-        rename_type_token(&f.field_type, subs).is_some_and(|(renamed, _)| renamed != f.field_type)
+        rename_type_names(&f.field_type, &|name| subs.get(name).cloned()) != f.field_type
             || f.entity.as_deref().and_then(|e| subs.get(e).map(|to| to != e)).unwrap_or(false)
             || f.projected_from.as_ref().is_some_and(|p| subs.get(&p.type_name).is_some_and(|to| *to != p.type_name))
             || f.items.as_ref().is_some_and(|item| tokens_change(std::slice::from_ref(&**item), subs))
@@ -63,10 +64,11 @@ pub fn rename_types_in_trait(td: &mut TraitDefinition, renames: &IndexMap<String
 
 fn rename_tokens(fields: &mut [PayloadField], subs: &IndexMap<String, String>, used: &mut BTreeSet<String>) {
     for f in fields.iter_mut() {
-        if let Some((renamed, to)) = rename_type_token(&f.field_type, subs) {
-            f.field_type = renamed;
-            used.insert(to);
-        }
+        let written = std::cell::RefCell::new(Vec::new());
+        f.field_type = rename_type_names(&f.field_type, &|name| {
+            subs.get(name).inspect(|to| written.borrow_mut().push((*to).clone())).cloned()
+        });
+        used.extend(written.into_inner());
         if let Some(to) = f.entity.as_deref().and_then(|e| subs.get(e)) {
             used.insert(to.clone());
             if let Ok(entity) = NonEmptyText::new(to.clone()) {
@@ -91,21 +93,6 @@ fn rename_tokens(fields: &mut [PayloadField], subs: &IndexMap<String, String>, u
     }
 }
 
-/// `E`, `[E]`, `E?` or `[E?]` with `E` renamed through `subs`, and the name it was renamed to.
-fn rename_type_token(token: &str, subs: &IndexMap<String, String>) -> Option<(String, String)> {
-    let (list, inner) = match token.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
-        Some(inner) => (true, inner),
-        None => (false, token),
-    };
-    let (name, optional) = match inner.strip_suffix('?') {
-        Some(name) => (name, "?"),
-        None => (inner, ""),
-    };
-    let to = subs.get(name)?;
-    let renamed = if list { format!("[{to}{optional}]") } else { format!("{to}{optional}") };
-    Some((renamed, to.clone()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,12 +104,15 @@ mod tests {
     }
 
     #[test]
-    fn a_type_token_keeps_its_list_and_optional_marks() {
-        let subs = renames();
-        assert_eq!(rename_type_token("Task", &subs), Some(("Job".into(), "Job".into())));
-        assert_eq!(rename_type_token("[Task?]", &subs), Some(("[Job?]".into(), "Job".into())));
-        assert_eq!(rename_type_token("Task?", &subs), Some(("Job?".into(), "Job".into())));
-        assert_eq!(rename_type_token("Other", &subs), None);
+    fn a_type_keeps_its_list_and_optional_marks() {
+        let mut fields: Vec<PayloadField> = crate::json_value::from_json_value(&serde_json::json!([
+            {"name": "a", "type": "Task"}, {"name": "b", "type": "[Task?]"},
+            {"name": "c", "type": "Task?"}, {"name": "d", "type": "Other"}, {"name": "e", "type": "pkg::Task"}
+        ]))
+        .expect("payload fields");
+        rename_types_in_payload_fields(&mut fields, &renames());
+        let types: Vec<&str> = fields.iter().map(|f| f.field_type.as_str()).collect();
+        assert_eq!(types, ["Job", "[Job?]", "Job?", "Other", "pkg::Task"]);
     }
 
     fn trait_with(payload_type: &str) -> TraitDefinition {
