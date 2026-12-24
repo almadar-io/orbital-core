@@ -100,11 +100,6 @@ impl EntitySourceHandler {
         self.written.lock().insert(entity_type.to_string());
         if self.persistent_identity(entity_type) {
             self.records.note_identity_write();
-            self.records.each_identity_mut(|binding| {
-                if let identity_session::IdentityBinding::Subject { user, .. } = binding {
-                    *user = None;
-                }
-            });
         }
     }
 }

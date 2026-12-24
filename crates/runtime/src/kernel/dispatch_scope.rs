@@ -144,6 +144,8 @@ pub(super) struct ProcessState {
     pub(super) composed: HashMap<String, Value>,
     /// Who the session is now, once it took part in the identity effects (EXEC-IDENTITY-1).
     pub(super) identity: Option<super::identity_session::IdentityBinding>,
+    /// The identity entity's write count the row in `identity` was read at; past it the row is not held.
+    identity_row_at: u32,
     /// The page the session opened by its last route mount (EXEC-DIST-15).
     pub(super) page: Option<Box<SessionPage>>,
     pub(super) live: Option<Box<super::LiveFrames>>,
@@ -161,7 +163,7 @@ pub(super) struct ProcessState {
     /// Set, under the record's lock, by the removal that took it out of the table: a writer that found the record
     /// before then looks it up again.
     gone: bool,
-    /// Which of the [`FactIndex`] sets this record is in, as last written (bit 0 asks, 1 identity, 2 instances).
+    /// Which of the [`FactIndex`] sets this record is in, as last written (bit 0 asks, 1 instances).
     indexed: u8,
 }
 
@@ -181,7 +183,7 @@ pub(super) struct ProcessRecords {
     ended_live: RwLock<HashMap<String, (super::LiveFrames, f64)>>,
     /// Bumped when something every frame reads changes (the registered entity defaults): a record not made yet reads it too.
     frame_epoch: std::sync::atomic::AtomicU64,
-    /// How many times the persistent `[identity]` entity was written: a row read before the last one is not kept by a
+    /// How many times the persistent `[identity]` entity was written: a row read before the last one is not held by a
     /// session. 32 bits, so a run's note of it fits in `RunIdentity`'s padding.
     identity_writes: std::sync::atomic::AtomicU32,
     /// The processes that may hold a row armed on each deadline tick: every one that does, and perhaps some emptied since
@@ -191,7 +193,7 @@ pub(super) struct ProcessRecords {
     /// The processes whose record holds each fact the whole-table reads look for. Written under the record's lock, after
     /// it (the same order as `armed_by`); a reader copies it out before it locks a record.
     facts: RwLock<FactIndex>,
-    /// How many records a whole-table read (a cancel of keys, an identity sweep, an instance listing or drop) locked.
+    /// How many records a whole-table read (a cancel of keys, an instance listing or drop) locked.
     #[cfg(test)]
     fact_visits: std::sync::atomic::AtomicUsize,
     /// How many records a deadline read locked, for the tests that pin which records it visits.
@@ -200,14 +202,12 @@ pub(super) struct ProcessRecords {
 }
 
 const HOLDS_ASKS: u8 = 1;
-const HOLDS_IDENTITY: u8 = 2;
-const HOLDS_INSTANCES: u8 = 4;
+const HOLDS_INSTANCES: u8 = 2;
 
-/// The processes whose record holds deferred asks, an identity binding or trait instances.
+/// The processes whose record holds deferred asks or trait instances.
 #[derive(Default)]
 struct FactIndex {
     asks: hashbrown::HashSet<ProcessId>,
-    identity: hashbrown::HashSet<ProcessId>,
     instances: hashbrown::HashSet<ProcessId>,
 }
 
@@ -216,7 +216,6 @@ impl ProcessRecords {
     /// fact appeared or went.
     fn reindex(&self, key: ProcessRef<'_>, record: &mut ProcessState) {
         let now = if record.deferred_asks.is_empty() { 0 } else { HOLDS_ASKS }
-            | if record.identity.is_some() { HOLDS_IDENTITY } else { 0 }
             | if record.states.instances().next().is_some() { HOLDS_INSTANCES } else { 0 };
         if now == record.indexed {
             return;
@@ -224,7 +223,7 @@ impl ProcessRecords {
         let Some(process) = key.owned() else { return };
         let mut guard = self.facts.write();
         let facts = &mut *guard;
-        for (bit, set) in [(HOLDS_ASKS, &mut facts.asks), (HOLDS_IDENTITY, &mut facts.identity), (HOLDS_INSTANCES, &mut facts.instances)] {
+        for (bit, set) in [(HOLDS_ASKS, &mut facts.asks), (HOLDS_INSTANCES, &mut facts.instances)] {
             if now & bit != 0 {
                 set.insert(process.clone());
             } else {
@@ -237,7 +236,6 @@ impl ProcessRecords {
     fn unindex_facts(&self, key: &ProcessRef<'_>) {
         let mut facts = self.facts.write();
         facts.asks.remove(key);
-        facts.identity.remove(key);
         facts.instances.remove(key);
     }
 
@@ -592,7 +590,19 @@ impl ProcessRecords {
 
     /// Reads the identity binding of `session` in place; `None` when it has none.
     pub(super) fn identity_with<R>(&self, session: &SessionKey, f: impl FnOnce(&super::identity_session::IdentityBinding) -> R) -> Option<R> {
-        self.read(session, |record| record.identity.as_ref().map(f)).flatten()
+        self.read(session, |record| self.held_identity(record, f)).flatten()
+    }
+
+    /// `f` over `record`'s binding, its row left out when the identity entity was written since it was read: no writer
+    /// reaches into another process's record to drop it (EXEC-IDENTITY-1).
+    fn held_identity<R>(&self, record: &ProcessState, f: impl FnOnce(&super::identity_session::IdentityBinding) -> R) -> Option<R> {
+        use super::identity_session::IdentityBinding;
+        match record.identity.as_ref()? {
+            IdentityBinding::Subject { subject, user: Some(_) } if record.identity_row_at != self.identity_writes() => {
+                Some(f(&IdentityBinding::Subject { subject: Arc::clone(subject), user: None }))
+            }
+            binding => Some(f(binding)),
+        }
     }
 
     pub(super) fn identity(&self, session: &SessionKey) -> Option<super::identity_session::IdentityBinding> {
@@ -601,23 +611,33 @@ impl ProcessRecords {
 
     /// Binds `binding` to `session`; answers what it was bound to before.
     pub(super) fn set_identity(&self, session: &SessionKey, binding: super::identity_session::IdentityBinding) -> Option<super::identity_session::IdentityBinding> {
-        self.write(session, |record| record.identity.replace(binding))
+        let at = self.identity_writes();
+        self.write(session, |record| {
+            let previous = self.held_identity(record, Clone::clone);
+            record.identity = Some(binding);
+            record.identity_row_at = at;
+            previous
+        })
     }
 
-    /// The one rule for a persistent identity's row kept by a session (EXEC-IDENTITY-1): `row`, noted at `since` identity
-    /// writes, is kept only while that is still the count, compared under the record's write, so a write either refuses
-    /// it here or finds it held and drops it. `signs_in` binds `subject`; otherwise only the session's own cold binding of
-    /// `subject` takes the row.
+    /// The one rule for a persistent identity's row kept by a session (EXEC-IDENTITY-1): `row` is stamped `since`, the
+    /// identity writes it was noted at, so it is held only while that is still the count. `signs_in` binds `subject`;
+    /// otherwise only the session's own cold binding of `subject` takes the row.
     pub(super) fn keep_identity_row(&self, session: &SessionKey, subject: &Arc<str>, row: std::borrow::Cow<'_, orbital_core_base::value::Value>, since: u32, signs_in: bool) {
         use super::identity_session::IdentityBinding;
         if signs_in {
-            // Bound cold first: the sweep finds a session only once it is indexed.
-            self.set_identity(session, IdentityBinding::Subject { subject: Arc::clone(subject), user: None });
+            self.write(session, |record| {
+                record.identity = Some(IdentityBinding::Subject { subject: Arc::clone(subject), user: Some(row.into_owned()) });
+                record.identity_row_at = since;
+            });
+            return;
         }
-        self.identity_mut(session, |binding| {
-            if let IdentityBinding::Subject { subject: held, user: slot @ None } = binding {
-                if held == subject && self.identity_writes() == since {
-                    *slot = Some(row.into_owned());
+        self.write_existing(ProcessRef::of(session), |record| {
+            let stale = record.identity_row_at != self.identity_writes();
+            if let Some(IdentityBinding::Subject { subject: held, user }) = record.identity.as_mut() {
+                if held == subject && (user.is_none() || stale) {
+                    *user = Some(row.into_owned());
+                    record.identity_row_at = since;
                 }
             }
         });
@@ -635,32 +655,10 @@ impl ProcessRecords {
         }
     }
 
-    /// Changes the identity binding of `session` in place when it has one.
-    pub(super) fn identity_mut(&self, session: &SessionKey, f: impl FnOnce(&mut super::identity_session::IdentityBinding)) {
-        self.write_existing(ProcessRef::of(session), |record| {
-            if let Some(binding) = record.identity.as_mut() {
-                f(binding);
-            }
-        });
-    }
-
-    /// Changes every session's identity binding in place.
-    pub(super) fn each_identity_mut(&self, mut f: impl FnMut(&mut super::identity_session::IdentityBinding)) {
-        for process in self.holders(|facts| &facts.identity) {
-            #[cfg(test)]
-            self.visit_fact_holder();
-            self.write_existing(process.borrowed(), |record| {
-                if let Some(binding) = record.identity.as_mut() {
-                    f(binding);
-                }
-            });
-        }
-    }
-
     /// Takes every session's identity binding from `other`, as a fork starts with them.
     pub(super) fn copy_identities_from(&self, other: &ProcessRecords) {
         let mut bound: Vec<(SessionKey, super::identity_session::IdentityBinding)> = Vec::new();
-        other.each(|process, record| bound.extend(process.session().zip(record.identity.clone())));
+        other.each(|process, record| bound.extend(process.session().zip(other.held_identity(record, Clone::clone))));
         for (session, binding) in bound {
             self.set_identity(&session, binding);
         }
@@ -1972,6 +1970,25 @@ mod session_end_tests {
         assert!(!held());
     }
 
+    // EXEC-IDENTITY-1: the write is counted, not swept, so it waits on no other session's record.
+    #[test]
+    fn an_identity_write_takes_no_other_sessions_record() {
+        let kernel = keyed_identity_rows("persistent");
+        let held = cara_holds_a_row(&kernel);
+        assert!(held(), "control: the row is held before the write");
+        let (done, waited) = std::sync::mpsc::channel();
+        let finished = kernel.records.read(&key("cara"), |_| {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || {
+                kernel.rows.note_row_written("Row");
+                done.send(()).expect("the test still listens");
+            });
+            waited.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+        });
+        assert_eq!(finished, Some(true), "the write waited on cara's record");
+        assert!(!held());
+    }
+
     #[test]
     fn control_a_keyed_row_made_in_another_entity_keeps_the_held_rows() {
         let kernel = keyed_rows(false);
@@ -2346,13 +2363,6 @@ mod fact_index_tests {
         }
     }
 
-    fn crowd(records: &ProcessRecords) {
-        for i in 0..50 {
-            records.write(&SessionKey::viewer(&format!("idle{i}")).expect("an ordinary viewer id"), |_| ());
-            records.write_key(&ProcessId::row("Owner", &format!("idle{i}")), |record| record.removed_rows.push("x".to_string()));
-        }
-    }
-
     fn fact_views_kernel() -> Arc<RuntimeKernel> {
         let store = Arc::new(crate::entity_source::InMemoryEntityCache::new()) as Arc<dyn crate::entity_source::EntitySource>;
         let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, Default::default());
@@ -2405,62 +2415,6 @@ mod fact_index_tests {
         assert_eq!(kernel.records.instances_of(&SessionKey::Program, "Other").len(), 3, "control: another trait's instances stay");
         assert_eq!(kernel.records.fact_visits.load(SeqCst), 3, "a record emptied by the drop stayed indexed");
         assert_eq!(kernel.records.instances_of(&SessionKey::viewer("tab-7").expect("an ordinary viewer id"), "View").len(), 1, "control: a session lists its own instance");
-    }
-
-    /// A sign-in stopped where it enters the fact index, an identity write and its sweep's look at the index run there.
-    /// Answers the sessions that sweep saw and what the sign-in left bound.
-    fn sign_in_stopped_at_the_index(write: bool) -> (usize, Option<super::identity_session::IdentityBinding>) {
-        let records = Arc::new(ProcessRecords::default());
-        let session = SessionKey::viewer("ana").expect("an ordinary viewer id");
-        let held = records.facts.read();
-        let since = records.identity_writes();
-        let signing_in = {
-            let (records, session) = (records.clone(), session.clone());
-            std::thread::spawn(move || {
-                let row = orbital_core_base::value::Value::string("admin row");
-                records.keep_identity_row(&session, &Arc::from("u1"), std::borrow::Cow::Owned(row), since, true);
-            })
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        // A waiting writer refuses new readers.
-        while records.facts.try_read().is_some() {
-            assert!(std::time::Instant::now() < deadline, "the sign-in never reached the fact index");
-            std::thread::yield_now();
-        }
-        if write {
-            records.note_identity_write();
-        }
-        let swept = held.identity.len();
-        drop(held);
-        signing_in.join().expect("the sign-in ends");
-        (swept, records.identity(&session))
-    }
-
-    #[test]
-    fn a_first_sign_in_the_sweep_cannot_see_yet_keeps_no_row_read_before_the_write() {
-        let (swept, bound) = sign_in_stopped_at_the_index(true);
-        assert_eq!(swept, 0, "the sweep does not list the session yet");
-        assert_eq!(bound, Some(super::identity_session::IdentityBinding::Subject { subject: Arc::from("u1"), user: None }));
-    }
-
-    #[test]
-    fn control_a_first_sign_in_with_no_write_keeps_its_row() {
-        let (_, bound) = sign_in_stopped_at_the_index(false);
-        let user = Some(orbital_core_base::value::Value::string("admin row"));
-        assert_eq!(bound, Some(super::identity_session::IdentityBinding::Subject { subject: Arc::from("u1"), user }));
-    }
-
-    #[test]
-    fn an_identity_sweep_locks_only_the_bound_sessions() {
-        let records = ProcessRecords::default();
-        crowd(&records);
-        let bound = SessionKey::viewer("bound").expect("an ordinary viewer id");
-        records.write(&bound, |record| record.identity = Some(super::identity_session::IdentityBinding::Anonymous));
-        records.fact_visits.store(0, SeqCst);
-        let mut seen = 0;
-        records.each_identity_mut(|_| seen += 1);
-        assert_eq!(seen, 1);
-        assert_eq!(records.fact_visits.load(SeqCst), 1, "an identity sweep locked unbound records");
     }
 
     #[test]
