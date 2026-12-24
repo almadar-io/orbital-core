@@ -51,6 +51,17 @@ fn a_fork_shares_the_registered_program() {
     );
 }
 
+// EXEC-BOUND-8: which process owns a trait is derived once, at the program's load; a fork reads that same table.
+#[test]
+fn a_fork_shares_the_owner_classes_its_template_derived() {
+    let template = kernel_with_program();
+    let fork = fork_of(&template);
+    assert!(
+        Arc::ptr_eq(&template.program().owner_classes, &fork.program().owner_classes),
+        "the fork must read the owner classes derived at registration, not derive them again"
+    );
+}
+
 #[test]
 fn a_fork_shares_the_registered_trait_definitions() {
     let template = kernel_with_program();

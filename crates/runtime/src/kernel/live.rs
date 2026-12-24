@@ -606,7 +606,7 @@ impl RuntimeKernel {
     /// program session binds (EXEC-SEED-5).
     pub(super) fn connection_viewer(&self, client: Option<&str>) -> Result<Value, KernelError> {
         match client {
-            Some(_) => self.host_turn(client).session_viewer(),
+            Some(_) => self.host_turn(client).judging_viewer(),
             None => Ok(self.sessions.anonymous_stamped[usize::from(self.keeps_roster())].clone()),
         }
     }

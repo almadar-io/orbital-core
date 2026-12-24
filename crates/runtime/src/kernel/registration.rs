@@ -758,7 +758,7 @@ impl RuntimeKernel {
             self.settings.hop_effects.load(std::sync::atomic::Ordering::SeqCst),
             std::sync::atomic::Ordering::SeqCst,
         );
-        fork.publish_program(self.program().next());
+        fork.adopt_program(&self.program());
         *fork.i18n.write() = self.i18n.read().clone();
         *fork.mount_ledger.write() = self.mount_ledger.read().clone();
         *fork.grants.managed_credentials.write() = self.grants.managed_credentials.read().clone();

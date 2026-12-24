@@ -202,7 +202,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<(orbital_core_eval::evaluator::BindingContext, SharedEntity), Fault> {
         let trait_name = trait_def.name.as_str();
         let program_owner = trait_def.declared_step_owner().filter(|owner| *owner == orbital_core_base::schema::types::StepOwner::Program);
-        let user = self.step_user_value(None, program_owner)?;
+        let user = self.arm_user_value(None, program_owner)?;
         let mut ctx = self.step_context(self.step_facts(
             trait_def,
             current_state,
@@ -344,8 +344,11 @@ impl crate::kernel::Turn<'_> {
         self.kernel().trait_first_step(trait_name);
         // Guard gates the tick exactly like the JS runtime — evaluated through the one
         // canonical evaluator, never a re-implemented predicate.
-        let guard_fails = |guard: &SExpression| !matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true));
-        if not_due || tick.guard.as_ref().is_some_and(guard_fails) {
+        let skipped = not_due || match tick.guard.as_ref() {
+            Some(guard) => !self.guard_passes(guard, &ctx)?,
+            None => false,
+        };
+        if skipped {
             {
                 return Ok(ProcessEventResult {
                     ran_as: self.run_viewer(),

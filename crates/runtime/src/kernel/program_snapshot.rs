@@ -407,6 +407,12 @@ impl RuntimeKernel {
         *self.registry.program.write() = Arc::new(next);
         self.program_memo.forget_plans();
     }
+
+    /// Take `published` as this kernel's program as it stands: a fork's program is its template's, so what the
+    /// registration derived (owner classes, defaults, pages) is shared and nothing is derived again.
+    pub(super) fn adopt_program(&self, published: &ProgramSnapshot) {
+        *self.registry.program.write() = Arc::new(published.next());
+    }
 }
 
 #[cfg(test)]

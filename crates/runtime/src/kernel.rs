@@ -444,10 +444,10 @@ impl crate::kernel::Turn<'_> {
     /// Whether a listener's `when` guard passes: it reads the context every guard reads (EXEC-STEP-1a), with `source_payload`
     /// as `@payload`, `from` as `@state`, the dispatch stamp `now`, the viewer `user` and the listener's own frame of `row` as
     /// `@entity` (EXEC-STEP-1). A trait the program does not register has no guard to pass.
-    fn listen_guard_passes(&self, at: ListenGuard<'_>) -> bool {
+    fn listen_guard_passes(&self, at: ListenGuard<'_>) -> Result<bool, KernelError> {
         let ListenGuard { guard, trait_name, row, source_payload, from, now, user, view } = at;
         let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
-            return false;
+            return Ok(false);
         };
         let mut ctx = self.step_context(self.step_facts(&trait_def, from, source_payload.clone(), user, now));
         ctx.from_state = Some(std::sync::Arc::from(from));
@@ -457,7 +457,7 @@ impl crate::kernel::Turn<'_> {
         if !entity.is_null() {
             ctx.set_entity_shared(entity);
         }
-        matches!(Evaluator::new().evaluate_guard(guard, &ctx), Ok(true))
+        self.guard_passes(guard, &ctx)
     }
 }
 
@@ -1200,7 +1200,7 @@ impl crate::kernel::Turn<'_> {
     pub fn resolve_rows(&self, reference: &RowSetRef) -> Result<RowPage, String> {
         // It reads only the store and the session's identity, no owner's state: a plain store read on the caller's thread,
         // holding no owner's turn (P-058 L8).
-        let viewer = self.session_viewer().map_err(|e| e.to_string())?;
+        let viewer = self.arm_user_value(None, None).map_err(|fault| fault.into_kernel().to_string())?;
         let mut ctx = BindingContext::new();
         self.meter(&mut ctx);
         ctx.set_user(viewer);

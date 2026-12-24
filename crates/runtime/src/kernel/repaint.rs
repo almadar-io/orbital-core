@@ -120,7 +120,7 @@ impl crate::kernel::Turn<'_> {
         let mine = |held_under: &str| self.session_instance_id(Some(held_under)).flatten();
         let Some(session_key) = self.session_key() else { return Vec::new() };
         let rows_written = self.kernel().renders.take_rows_written(&session_key, mine);
-        let user = self.session_user().ok();
+        let user = self.arm_user_value(None, None).ok();
         // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
         let locale = self.session_locale().map(|code| Value::string(&*code));
         let registered = self.kernel().program();

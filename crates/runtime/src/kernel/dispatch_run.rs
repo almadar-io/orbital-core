@@ -492,13 +492,13 @@ impl crate::kernel::Turn<'_> {
         else {
             return Ok(true);
         };
-        let Ok(viewer) = self.session_user() else {
+        let Ok(viewer) = self.arm_user_value(None, None) else {
             return Ok(false);
         };
         let from = self
             .current_state_of(target, None)
             .ok_or_else(|| KernelError::Internal(format!("listening trait {target} has no state")))?;
-        Ok(self.listen_guard_passes(crate::kernel::ListenGuard {
+        self.listen_guard_passes(crate::kernel::ListenGuard {
             guard: &guard,
             trait_name: target,
             row: crate::process_result::RUNTIME_SINGLETON,
@@ -507,7 +507,7 @@ impl crate::kernel::Turn<'_> {
             now: self.stamp_now(),
             user: &viewer,
             view: &crate::kernel::DispatchView::default(),
-        }))
+        })
     }
 
     #[cfg(test)]

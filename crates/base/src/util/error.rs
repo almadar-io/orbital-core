@@ -58,6 +58,10 @@ pub enum EvalError {
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
 
+    /// `@user` was read past its id while the viewer's row is unread.
+    #[error("Invalid argument: @user cannot be read: the row read failed")]
+    UnreadViewer,
+
     #[error("Step budget exceeded: {trait_name} handling {event} evaluated more than {budget} steps; the step fails and nothing of it resumes")]
     StepBudgetExceeded { trait_name: String, event: String, budget: u64 },
 }

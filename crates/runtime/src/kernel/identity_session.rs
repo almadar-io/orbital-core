@@ -665,11 +665,29 @@ impl crate::kernel::Turn<'_> {
     /// never the identity row's.
     pub(super) fn step_user_value(&self, trait_name: Option<&str>, declared: Option<StepOwner>) -> Result<Value, Fault> {
         let user = self.arm_user_value(trait_name, declared)?;
-        let Some(error) = user.get(UNREAD_VIEWER).and_then(Value::as_str) else { return Ok(user) };
+        match self.unread_viewer_fault(&user) {
+            Some(fault) => Err(Fault::Kernel(fault)),
+            None => Ok(user),
+        }
+    }
+
+    /// The failure of a read that needs the row of `user`; `None` when the row is held.
+    fn unread_viewer_fault(&self, user: &Value) -> Option<KernelError> {
+        let error = user.get(UNREAD_VIEWER).and_then(Value::as_str)?;
         let program = self.kernel().program();
         let entity = RuntimeKernel::identity_def(&program).map(|decl| decl.name.as_str()).unwrap_or_default();
         let fault = unread_viewer_row(self.session_binding().0.as_ref(), user.get("id").and_then(Value::as_str).unwrap_or_default(), entity, error);
-        Err(Fault::Kernel(KernelError::Internal(fault.to_string())))
+        Some(KernelError::Internal(fault.to_string()))
+    }
+
+    /// Whether `guard` passes in `ctx`. A guard that does not evaluate does not pass; one that read past the id of an
+    /// unread viewer fails its step.
+    pub(super) fn guard_passes(&self, guard: &SExpression, ctx: &BindingContext) -> Result<bool, KernelError> {
+        match Evaluator::new().evaluate_guard(guard, ctx) {
+            Ok(passes) => Ok(passes),
+            Err(OrbitalError::Eval(unread @ EvalError::UnreadViewer)) => Err(self.unread_viewer_fault(&ctx.user).unwrap_or_else(|| KernelError::Internal(unread.to_string()))),
+            Err(_) => Ok(false),
+        }
     }
 
     /// [`Self::step_user_value`] for the step of a dispatched event: a subject with no row steps as its id alone,
@@ -1829,8 +1847,9 @@ mod run_identity_tests {
         viewer.expect_err("the run-start read holds the failure");
     }
 
-    /// `ana` bound to `u1` over `store`: `OUT` signs out, `LOOK_UNLESS` is guarded by a negated read of the role, and
-    /// `MAKE` creates a `Note` whose `@create` is that same negation.
+    /// `ana` bound to `u1` over `store`: `OUT` signs out, `LOOK_UNLESS` is guarded by a negated read of the role,
+    /// `MAKE` creates a `Note` whose `@create` is that same negation, and `WHO` reads the id. `PING` is heard per
+    /// `@user.id`, `ASK` under a `when` reading the role. The tick `beat` reads no `@user`; `judge` is guarded by the role.
     fn doors(store: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
         let open = |name: &str, fields: serde_json::Value| json!({ "name": name, "persistence": "persistent", "read_policy": true,
             "create_policy": true, "update_policy": true, "delete_policy": true, "fields": fields });
@@ -1843,11 +1862,26 @@ mod run_identity_tests {
             .register_schema(from_json_value(&json!({ "name": "doors", "typeContractVersion": 1, "orbitals": [
                 { "name": "Home",
                   "entity": { "name": "View", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
-                  "traits": [{ "name": "Door", "linkedEntity": "View", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  "traits": [{ "name": "Door", "linkedEntity": "View",
+                      "emits": [{ "event": "PING", "scope": "external" }, { "event": "ASK", "scope": "external" }],
+                      "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.seen", "beat"]] },
+                          { "name": "judge", "interval": 1000, "guard": ["!=", "@user.role", "x"], "effects": [["set", "@entity.seen", "judged"]] }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "WHO", "effects": [["set", "@entity.seen", "@user.id"]] },
+                      { "from": "idle", "to": "idle", "event": "SEND", "effects": [["emit", "PING", {}]] },
+                      { "from": "idle", "to": "idle", "event": "CHECK", "effects": [["emit", "ASK", {}]] },
                       { "from": "idle", "to": "idle", "event": "OUT", "effects": [["identity/sign-out", { "emit": { "success": "OUT_OK", "failure": "OUT_FAIL" } }]] },
                       { "from": "idle", "to": "idle", "event": "LOOK_UNLESS", "guard": ["!=", "@user.role", "x"], "effects": [["set", "@entity.seen", "@user.id"]] },
-                      { "from": "idle", "to": "idle", "event": "MAKE", "effects": [["persist", "create", "Note", { "id": "n1" }]] }] } }],
-                  "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Door" }] }] },
+                      { "from": "idle", "to": "idle", "event": "MAKE", "effects": [["persist", "create", "Note", { "id": "n1" }]] }] } },
+                  { "name": "Keyed", "linkedEntity": "View",
+                      "listens": [{ "event": "PING", "triggers": "HEARD", "key": "@user.id", "source": { "kind": "trait", "trait": "Door" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "HEARD", "effects": [["set", "@entity.seen", "heard"]] }] } },
+                  { "name": "Guarded", "linkedEntity": "View",
+                      "listens": [{ "event": "ASK", "triggers": "ASKED", "guard": ["!=", "@user.role", "x"], "source": { "kind": "trait", "trait": "Door" } }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "ASKED", "effects": [["set", "@entity.seen", "asked"]] }] } }],
+                  "pages": [{ "name": "HomePage", "path": "/", "traits": [{ "ref": "Door" }, { "ref": "Keyed" }, { "ref": "Guarded" }] }] },
                 { "name": "People", "entity": person, "traits": [], "pages": [] },
                 { "name": "Notes", "entity": note, "traits": [], "pages": [] }] }))
             .unwrap())
@@ -1895,6 +1929,78 @@ mod run_identity_tests {
         assert_eq!(through_the_door(&kernel, "LOOK_UNLESS"), Some("u1".to_string()));
         through_the_door(&kernel, "MAKE");
         assert_eq!(store.list("Note").unwrap().len(), 1);
+    }
+
+    /// [`doors`] with `ana`'s row deleted after she was bound.
+    fn doors_with_the_row_deleted() -> Arc<RuntimeKernel> {
+        let store = with_ana();
+        let kernel = doors(store.clone());
+        store.delete("Person", "u1").unwrap();
+        kernel
+    }
+
+    /// What `listener` set on `seen` when `ana` dispatched `event` at the door.
+    fn heard(kernel: &RuntimeKernel, event: &str, listener: &str) -> Result<Option<String>, String> {
+        let turn = kernel.host_turn(Some("ana"));
+        turn.dispatch("Door", None, event, Value::Null).map(|outcomes| field(&outcomes, listener, "seen")).map_err(|error| error.to_string())
+    }
+
+    fn ticked(kernel: &RuntimeKernel, tick: &str) -> Result<Option<String>, String> {
+        let turn = kernel.host_turn(Some("ana"));
+        let ran = turn.process_tick("Door", None, tick).map_err(|error| error.to_string())?;
+        Ok(ran.entity_data.to_value().get("seen").and_then(Value::as_str).map(str::to_string))
+    }
+
+    #[test]
+    fn c35_a_deleted_row_viewer_reads_its_id() {
+        assert_eq!(through_the_door(&doors_with_the_row_deleted(), "WHO"), Some("u1".to_string()));
+    }
+
+    #[test]
+    fn control_c35_a_viewer_with_a_row_reads_its_id() {
+        assert_eq!(through_the_door(&doors(with_ana()), "WHO"), Some("u1".to_string()));
+    }
+
+    #[test]
+    fn c35_a_per_key_of_the_id_delivers_for_a_deleted_row() {
+        assert_eq!(heard(&doors_with_the_row_deleted(), "SEND", "Keyed"), Ok(Some("heard".to_string())));
+    }
+
+    #[test]
+    fn control_c35_a_per_key_of_the_id_delivers_with_the_row() {
+        assert_eq!(heard(&doors(with_ana()), "SEND", "Keyed"), Ok(Some("heard".to_string())));
+    }
+
+    #[test]
+    fn c35_a_listen_guard_reading_the_role_fails_loudly() {
+        let error = heard(&doors_with_the_row_deleted(), "CHECK", "Guarded").expect_err("never a guard that did not pass");
+        assert!(error.contains("the row read failed"), "{error}");
+    }
+
+    #[test]
+    fn control_c35_a_listen_guard_reading_the_role_delivers_with_the_row() {
+        assert_eq!(heard(&doors(with_ana()), "CHECK", "Guarded"), Ok(Some("asked".to_string())));
+    }
+
+    #[test]
+    fn c35_a_tick_that_reads_no_user_runs_for_a_deleted_row() {
+        assert_eq!(ticked(&doors_with_the_row_deleted(), "beat"), Ok(Some("beat".to_string())));
+    }
+
+    #[test]
+    fn control_c35_a_tick_that_reads_no_user_runs_with_the_row() {
+        assert_eq!(ticked(&doors(with_ana()), "beat"), Ok(Some("beat".to_string())));
+    }
+
+    #[test]
+    fn c35_a_tick_guard_reading_the_role_fails_loudly() {
+        let error = ticked(&doors_with_the_row_deleted(), "judge").expect_err("never a tick that was not due");
+        assert!(error.contains("the row read failed"), "{error}");
+    }
+
+    #[test]
+    fn control_c35_a_tick_guard_reading_the_role_runs_with_the_row() {
+        assert_eq!(ticked(&doors(with_ana()), "judge"), Ok(Some("judged".to_string())));
     }
 
     #[test]

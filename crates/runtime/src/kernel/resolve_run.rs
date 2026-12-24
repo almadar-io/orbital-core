@@ -13,7 +13,7 @@ use crate::resumable::{
 impl crate::kernel::Turn<'_> {
     /// [`Self::resolve_rows`] with the reads it makes asked for the step `io` views: the store's handler asks through `io`.
     fn resolve_rows_in(&self, reference: &RowSetRef, io: &crate::resumable::IoPort) -> Result<RowPage, String> {
-        let viewer = self.session_viewer().map_err(|e| e.to_string())?;
+        let viewer = self.arm_user_value(None, None).map_err(|fault| fault.into_kernel().to_string())?;
         let mut ctx = BindingContext::new();
         self.meter(&mut ctx);
         ctx.set_user(viewer);

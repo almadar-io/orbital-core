@@ -837,7 +837,7 @@ impl crate::kernel::Turn<'_> {
                 Some(key) => {
                     let reads_user = key.expr.any_string(|s| s == "@user" || s.starts_with("@user."));
                     let user = if reads_user {
-                        match self.session_user() {
+                        match self.arm_user_value(None, None) {
                             Ok(user) => user,
                             Err(_) => {
                                 tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %item.trait_name, "keyed children: the session user is not held, one run");

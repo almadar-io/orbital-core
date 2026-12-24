@@ -1141,7 +1141,7 @@
                     "states": [{ "name": "ready", "isInitial": true }],
                     "events": [{ "key": "KERNEL_DISPATCH", "name": "Kernel dispatch", "payloadSchema": [{ "name": "trait", "type": "string", "required": true }] }],
                     "transitions": [{ "from": "ready", "to": "ready", "event": "KERNEL_DISPATCH", "effects": [
-                        ["kernel/submit", "self", [{ "commit": { "trait": "@payload.trait", "event": "GO", "payload": {} } }], {}]] }] } }],
+                        ["kernel/submit", "self", [{ "commit": { "trait": "@payload.trait", "event": "GO", "payload": {} } }]]] }] } }],
             "pages": [
                 { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] },
                 { "name": "Front", "path": "/", "traits": [{ "ref": "Tab" }, { "ref": "K" }] }] }] }));

@@ -222,7 +222,7 @@ impl crate::kernel::Turn<'_> {
         let keys = self.kernel().program().listeners.row_keys_for(trait_name, event);
         let [expr] = keys.as_slice() else { return None };
         let reads_user = expr.any_string(|s| s == "@user" || s.starts_with("@user."));
-        let user = if reads_user { self.session_user().ok()? } else { Value::Null };
+        let user = if reads_user { self.arm_user_value(None, None).ok()? } else { Value::Null };
         let key = ListenKey { expr: expr.clone(), emitter: String::new() };
         self.resolve_listen_key(&key, trait_name, payload, user).ok()
     }
@@ -351,7 +351,7 @@ impl crate::kernel::Turn<'_> {
         };
         let declared = self.kernel().program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
         let program_step = self.step_authority(Some(trait_name), declared, self.program_step());
-        let user = self.step_user_value(Some(trait_name), declared)?;
+        let user = self.arm_user_value(Some(trait_name), declared)?;
         let mut ctx = self.with_viewer_i18n(BindingContextBuilder::new()).build();
         ctx.set_user(user);
         ctx.now = Some(self.stamp_now());

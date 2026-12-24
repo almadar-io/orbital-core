@@ -657,7 +657,7 @@ impl crate::kernel::Turn<'_> {
                         fanned.extend(self.release_postponed(scope, eid));
                     }
                     let emitting_viewer = match result.as_ref() {
-                        Some(r) if self.reads_emitting_viewer(scope, event_name, r) => Some(self.session_user()?),
+                        Some(r) if self.reads_emitting_viewer(scope, event_name, r) => Some(self.arm_user_value(None, None)?),
                         _ => None,
                     };
                     let followups = self.step_followups(SteppedEvent {
@@ -930,7 +930,7 @@ impl crate::kernel::Turn<'_> {
             // delivery goes back on the queue like a row that is still being created.
             let reads_user = listen_key.expr.any_string(|s| s == "@user" || s.starts_with("@user."));
             let user = if reads_user {
-                match self.session_user() {
+                match self.arm_user_value(None, None) {
                     Ok(user) => user,
                     Err(fault) => {
                         cascade.queue.push_front(item);
@@ -945,7 +945,7 @@ impl crate::kernel::Turn<'_> {
             match self.resolve_listen_key(&listen_key, &item.trait_name, &item.source_payload, user) {
                 Err(reason) => {
                     if let Some(guard) = &item.listen_guard {
-                        let viewer = match self.session_user() {
+                        let viewer = match self.arm_user_value(None, None) {
                             Ok(viewer) => viewer,
                             Err(fault) => {
                                 cascade.queue.push_front(item);
@@ -955,7 +955,7 @@ impl crate::kernel::Turn<'_> {
                         let Some(initial) = self.kernel().get_initial_state(&item.trait_name) else {
                             return Err(Fault::Kernel(KernelError::Internal(format!("trait {} has no initial state", item.trait_name))));
                         };
-                        if !self.listen_guard_passes(crate::kernel::ListenGuard {
+                        let passes = self.listen_guard_passes(crate::kernel::ListenGuard {
                             guard,
                             trait_name: &item.trait_name,
                             row: item.row.as_deref().unwrap_or(eid),
@@ -964,9 +964,17 @@ impl crate::kernel::Turn<'_> {
                             now: self.stamp_now(),
                             user: &viewer,
                             view: &crate::kernel::DispatchView::default(),
-                        }) {
-                            debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked-before-key");
-                            return Ok(true);
+                        });
+                        match passes {
+                            Err(error) => {
+                                cascade.queue.push_front(item);
+                                return Err(error.into());
+                            }
+                            Ok(false) => {
+                                debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked-before-key");
+                                return Ok(true);
+                            }
+                            Ok(true) => {}
                         }
                     }
                     let mut refused = Vec::new();
@@ -1244,13 +1252,13 @@ impl crate::kernel::Turn<'_> {
         let works_row = item.asker_row.clone().or_else(|| self.thread_asker_row());
         let _works_row = works_for.as_ref().filter(|_| item.asker_row.is_some() || self.thread_asker_row().is_none()).map(|_| self.enter_asker_row(works_row.clone()));
         if let Some(guard) = &item.listen_guard {
-            let viewer = match self.session_user() {
+            let viewer = match self.arm_user_value(None, None) {
                 Ok(viewer) => viewer,
                 Err(fault) => return Err(UnitFailed { fault, requeue: Some(Box::new(item)) }),
             };
             let passes = {
                 let _steps = self.enter_unit_steps(&item.trait_name, &item.event, eid);
-                from.as_deref().is_some_and(|from| self.listen_guard_passes(crate::kernel::ListenGuard {
+                from.as_deref().map_or(Ok(false), |from| self.listen_guard_passes(crate::kernel::ListenGuard {
                     guard,
                     trait_name: &item.trait_name,
                     row: eid,
@@ -1261,10 +1269,14 @@ impl crate::kernel::Turn<'_> {
                     view: &view,
                 }))
             };
-            if !passes {
-                debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked");
-                let quiet = keyed.then(|| (item.trait_name.clone(), row.clone()));
-                return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows() });
+            match passes {
+                Err(error) => return Err(UnitFailed { fault: error.into(), requeue: Some(Box::new(item)) }),
+                Ok(false) => {
+                    debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked");
+                    let quiet = keyed.then(|| (item.trait_name.clone(), row.clone()));
+                    return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows() });
+                }
+                Ok(true) => {}
             }
         }
         if let Some(cap) = at_cap {
@@ -1319,7 +1331,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let emitting_viewer = match result.as_ref() {
-            Some(r) if self.reads_emitting_viewer(&item.trait_name, &item.event, r) => match self.session_user() {
+            Some(r) if self.reads_emitting_viewer(&item.trait_name, &item.event, r) => match self.arm_user_value(None, None) {
                 Ok(viewer) => Some(viewer),
                 Err(fault) => return Err(UnitFailed { fault, requeue: Some(Box::new(item)) }),
             },

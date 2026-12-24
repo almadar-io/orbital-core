@@ -987,7 +987,7 @@ impl BindingContext {
         if rest == ".id" || !(rest.is_empty() || rest.starts_with(['.', '['])) || !self.viewer_unread() {
             return Ok(());
         }
-        Err(EvalError::InvalidArgument("@user cannot be read: the row read failed".to_string()))
+        Err(EvalError::UnreadViewer)
     }
 
     pub(crate) fn locale_stamp(&self) -> LocaleStamp {

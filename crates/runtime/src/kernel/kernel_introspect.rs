@@ -1709,10 +1709,10 @@ impl crate::kernel::Turn<'_> {
                 .ok_or_else(|| format!("trait \"{}\" has no listen at position {at}", input.trait_name))?;
             trigger = listen.triggers.as_ref().unwrap_or(&listen.event).to_string();
             let passes = |guard: &SExpression| -> Result<bool, String> {
-                let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
+                let viewer = self.arm_user_value(None, None).map_err(|fault| fault.into_kernel().to_string())?;
                 // EXEC-EVAL-13: a listen's guard and its `per` key are units on the step budget, as the native cascade runs them.
                 let _steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
-                Ok(self.listen_guard_passes(crate::kernel::ListenGuard {
+                self.listen_guard_passes(crate::kernel::ListenGuard {
                     guard,
                     trait_name: input.trait_name,
                     row: input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON),
@@ -1721,10 +1721,11 @@ impl crate::kernel::Turn<'_> {
                     now: input.now,
                     user: &viewer,
                     view: &DispatchView::default(),
-                }))
+                })
+                .map_err(|error| error.to_string())
             };
             if let Some(expr) = &listen.key {
-                let user = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
+                let user = self.arm_user_value(None, None).map_err(|fault| fault.into_kernel().to_string())?;
                 let key = ListenKey { expr: Arc::new(expr.clone()), emitter: String::new() };
                 let key_steps = self.enter_unit_steps(input.trait_name, &trigger, input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON));
                 match self.resolve_listen_key(&key, input.trait_name, &input.payload, user) {
@@ -1741,7 +1742,7 @@ impl crate::kernel::Turn<'_> {
                     Err(reason) => {
                         let blocked = match &listen.guard {
                             Some(guard) => {
-                                let viewer = self.session_user().map_err(|fault| fault.into_kernel().to_string())?;
+                                let viewer = self.arm_user_value(None, None).map_err(|fault| fault.into_kernel().to_string())?;
                                 let initial = self.kernel().initial_state_of(input.trait_name).map_err(|error| error.to_string())?;
                                 !self.listen_guard_passes(crate::kernel::ListenGuard {
                                     guard,
@@ -1753,6 +1754,7 @@ impl crate::kernel::Turn<'_> {
                                     user: &viewer,
                                     view: &DispatchView::default(),
                                 })
+                                .map_err(|error| error.to_string())?
                             }
                             None => false,
                         };
