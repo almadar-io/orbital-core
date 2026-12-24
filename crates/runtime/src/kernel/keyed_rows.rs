@@ -790,6 +790,22 @@ mod session_end_tests {
         defer_in_thread_session(&kernel.host_turn(Some(session)), key);
     }
 
+    // EXEC-CONC-1
+    #[test]
+    fn a_held_key_is_seen_until_its_hold_drops_or_its_session_is_freed() {
+        let kernel = kernel();
+        defer_in(&kernel, "ana", "asked");
+        let (ana, ben) = (ProcessId::viewer("ana"), ProcessId::viewer("ben"));
+        let hold = kernel.hold_keys(vec![(ana.clone(), "k1".to_string()), (ben.clone(), "k2".to_string())]);
+        assert!(kernel.keyed_open(&ana, "k1"));
+        assert!(!kernel.keyed_open(&ben, "k1"), "control: a key is held for its own receiver only");
+        kernel.free_session("ana");
+        assert!(!kernel.keyed_open(&ana, "k1"), "a freed session's held key is still open");
+        assert!(kernel.keyed_open(&ben, "k2"), "control: another session's key stays held");
+        drop(hold);
+        assert!(!kernel.keyed_open(&ben, "k2"));
+    }
+
     #[test]
     fn a_freed_sessions_open_keyed_asks_go_with_it() {
         let kernel = kernel();

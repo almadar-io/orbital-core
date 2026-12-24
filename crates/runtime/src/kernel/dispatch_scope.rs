@@ -121,9 +121,6 @@ pub(super) struct ProcessState {
     pub(super) deadlines: ArmedDeadlines,
     /// Keyed asks a row's step deferred and the host has not completed, by `(trait, row)`.
     pub(super) deferred_asks: HashMap<(String, String), Vec<super::keyed_rows::DeferredAsk>>,
-    /// The keys of deferred asks whose asking dispatch is still open, each with its open holds: a completion for one waits
-    /// in this process's mailbox until the dispatch has ended (EXEC-CONC-1).
-    pub(super) keyed_open: HashMap<String, usize>,
     /// Trait frames (`(set @entity.X)` writes), keyed `(frame key, row id)`: a `[shared]` entity's frame is
     /// `$shared::<Entity>` for every trait bound to it, any other trait's is its own name (Runtime Spec Clause 2.3).
     /// `@entity` is the row with the frame over it.
@@ -193,6 +190,8 @@ pub(super) struct ProcessRecords {
     /// The processes whose record holds each fact the whole-table reads look for. Written under the record's lock, after
     /// it (the same order as `armed_by`); a reader copies it out before it locks a record.
     facts: RwLock<FactIndex>,
+    /// The keys each process's completions are held behind; its own lock, never a record's.
+    pub(super) open_keys: super::keyed_parks::OpenKeys,
     /// How many records a whole-table read (a cancel of keys, an instance listing or drop) locked.
     #[cfg(test)]
     fact_visits: std::sync::atomic::AtomicUsize,
@@ -303,6 +302,10 @@ impl ProcessRecords {
             self.unindex_facts(&key);
             drop(record);
             records.remove(&key);
+            // A settled frame is over, keys and all; a keyed row's record only went idle.
+            if matches!(key, ProcessRef::StoreCall(_)) {
+                self.open_keys.forget(&key);
+            }
         }
     }
 
@@ -429,23 +432,6 @@ impl ProcessRecords {
                 if held.current_state == commit.to {
                     *held = commit.from.clone();
                     held.transition_to(new_state, at_millis);
-                }
-            }
-        });
-    }
-
-    /// Counts one more open keyed delivery `key` in the record of `process`.
-    pub(super) fn open_key(&self, process: &ProcessId, key: &str) {
-        self.write_key(process, |state| *state.keyed_open.entry(key.to_string()).or_insert(0) += 1);
-    }
-
-    /// Counts one fewer open keyed delivery `key` in the record of `process`, when it has one.
-    pub(super) fn close_key(&self, process: ProcessRef<'_>, key: &str) {
-        self.write_existing(process, |state| {
-            if let Some(count) = state.keyed_open.get_mut(key) {
-                *count -= 1;
-                if *count == 0 {
-                    state.keyed_open.remove(key);
                 }
             }
         });
@@ -736,6 +722,8 @@ impl ProcessRecords {
 
     /// The exit of the process `key` names: its record goes with every table it holds, and is answered.
     pub(super) fn drop_process(&self, key: ProcessRef<'_>) -> Option<ProcessState> {
+        // Before the record is looked up: a process may hold a key and have no record.
+        self.open_keys.forget(&key);
         let slot = self.records.write().remove(&key)?;
         let mut record = slot.write();
         let taken = std::mem::take(&mut *record);
@@ -1200,7 +1188,6 @@ impl ProcessState {
     /// Whether the record holds no open work, whatever instances it keeps.
     fn holds_no_work(&self) -> bool {
         self.deferred_asks.is_empty()
-            && self.keyed_open.is_empty()
             && self.postponed.is_empty()
             && self.deadlines.rows.values().all(std::collections::BTreeMap::is_empty)
             && self.deadlines.fired.is_empty()

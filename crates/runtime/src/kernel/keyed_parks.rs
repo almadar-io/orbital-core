@@ -1,6 +1,6 @@
 use super::dispatch_scope::ProcessRecords;
 use super::owners::OwnerPool;
-use super::process::ProcessId;
+use super::process::{ProcessId, ProcessRef};
 use super::RuntimeKernel;
 use crate::resumable::CallSite;
 use orbital_core_base::session_key::PROGRAM_WIRE;
@@ -61,6 +61,47 @@ impl KeyedParks {
     }
 }
 
+/// The keys of deferred asks whose asking dispatch is still open, by the process whose mailbox takes the completion, each
+/// with its open holds: a completion for one waits there until the dispatch has ended (EXEC-CONC-1). Outside the process
+/// records, so reading, holding and releasing a key locks no process's record.
+#[derive(Default)]
+pub(super) struct OpenKeys {
+    held: Mutex<hashbrown::HashMap<ProcessId, HashMap<String, usize>>>,
+}
+
+impl OpenKeys {
+    fn open(&self, process: &ProcessId, key: &str) {
+        *self.held.lock().entry(process.clone()).or_default().entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    fn close(&self, process: ProcessRef<'_>, key: &str) {
+        let mut held = self.held.lock();
+        let Some(keys) = held.get_mut(&process) else { return };
+        if let Some(count) = keys.get_mut(key) {
+            *count -= 1;
+            if *count == 0 {
+                keys.remove(key);
+            }
+        }
+        if keys.is_empty() {
+            held.remove(&process);
+        }
+    }
+
+    fn holds(&self, process: ProcessRef<'_>, key: &str) -> bool {
+        self.held.lock().get(&process).is_some_and(|keys| keys.contains_key(key))
+    }
+
+    fn count(&self) -> usize {
+        self.held.lock().values().map(HashMap::len).sum()
+    }
+
+    /// The process `process` names ended: its keys go with it.
+    pub(super) fn forget(&self, process: &ProcessRef<'_>) {
+        self.held.lock().remove(process);
+    }
+}
+
 /// Whether `process` has a record: a reserved viewer id names none.
 fn has_record(process: &ProcessId) -> bool {
     !matches!(process, ProcessId::Session(viewer) if viewer.is_empty() || &**viewer == PROGRAM_WIRE)
@@ -81,12 +122,12 @@ impl RuntimeKernel {
         }
     }
 
-    /// Hold each key open in its receiver's record: its completion waits in that mailbox until the returned hold is
-    /// dropped (EXEC-CONC-1).
+    /// Hold each key open for its receiver: its completion waits in that mailbox until the returned hold is dropped
+    /// (EXEC-CONC-1).
     pub(crate) fn hold_keys(&self, keys: Vec<(ProcessId, String)>) -> KeyedHold {
         for (receiver, key) in &keys {
             if has_record(receiver) {
-                self.records.open_key(receiver, key);
+                self.records.open_keys.open(receiver, key);
             }
         }
         KeyedHold { records: Arc::clone(&self.records), owners: Arc::clone(&self.owners), held: keys }
@@ -100,22 +141,22 @@ impl RuntimeKernel {
 
     /// Whether a dispatch that deferred `key` for `receiver` is still open.
     pub(crate) fn keyed_open(&self, receiver: &ProcessId, key: &str) -> bool {
-        has_record(receiver) && self.records.read_at(receiver.borrowed(), |state| state.keyed_open.contains_key(key)).unwrap_or(false)
+        has_record(receiver) && self.records.open_keys.holds(receiver.borrowed(), key)
     }
 
-    /// How many deferred keys are held open, over every process's record.
+    /// How many deferred keys are held open, over every process.
     pub(crate) fn keyed_open_count(&self) -> usize {
-        self.records.count(|state| state.keyed_open.len())
+        self.records.open_keys.count()
     }
 
-    /// Whether any process's record holds `key` open.
+    /// Whether `key` is held open for any process.
     #[cfg(test)]
     pub(crate) fn keyed_open_anywhere(&self, key: &str) -> bool {
-        self.records.count(|state| usize::from(state.keyed_open.contains_key(key))) > 0
+        self.records.open_keys.held.lock().values().any(|keys| keys.contains_key(key))
     }
 }
 
-/// The keyed calls one dispatch is waiting on, each held in the record of the process whose mailbox takes its completion;
+/// The keyed calls one dispatch is waiting on, each held for the process whose mailbox takes its completion;
 /// dropping it (the dispatch ended, was re-parked or abandoned) lets those completions run.
 pub struct KeyedHold {
     records: Arc<ProcessRecords>,
@@ -134,7 +175,7 @@ impl Drop for KeyedHold {
     fn drop(&mut self) {
         for (receiver, key) in &self.held {
             if has_record(receiver) {
-                self.records.close_key(receiver.borrowed(), key);
+                self.records.open_keys.close(receiver.borrowed(), key);
             }
         }
         // A key's completion waits in its receiver's mailbox and nowhere else.
