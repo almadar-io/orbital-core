@@ -1005,8 +1005,9 @@ fn play_step(
         Some(session) => kernel.host_turn(Some(session)),
         None => kernel.program_turn(),
     };
-    // A program-wide trait's state is the program session's, never the visitor's.
-    let program_state = visitor.is_some() && kernel.program_wide(trait_name);
+    // A program-wide trait's state is the program session's, whichever session the step runs in (EXEC-OWNER-1).
+    let in_program = |t: &str| session.is_some() && kernel.program_wide(t);
+    let program_state = in_program(trait_name);
     let identity =match &step["identity"] {
         serde_json::Value::Null => None,
         user @ serde_json::Value::Object(_) => Some(to_value(user)?),
@@ -1120,7 +1121,7 @@ fn play_step(
             });
             return Ok(StepResult {
                 outcomes: std::mem::take(partial),
-                states: if keep_states { every_state(&turn) } else { BTreeMap::new() },
+                states: if keep_states { every_state(&turn, &in_program) } else { BTreeMap::new() },
                 entities: serde_json::Map::new(),
                 entity_after: serde_json::to_value(snapshot.entity).unwrap_or(serde_json::Value::Null),
                 pending_asks: kernel.pending_asks_since(asks_mark),
@@ -1157,8 +1158,7 @@ fn play_step(
         .iter()
         .filter(|(_, r)| keep_states && r.executed)
         .map(|(t, _)| {
-            // A program-wide trait's frame is the program session's, whichever session the step ran in.
-            let _program = ((in_session || visitor.is_some()) && kernel.program_wide(t)).then(|| turn.enter_program_session());
+            let _program = in_program(t).then(|| turn.enter_program_session());
             let row = turn.snapshot_trait(t, None).entity;
             (
                 t.to_string(),
@@ -1186,7 +1186,7 @@ fn play_step(
         return Err(format!("step {i}: {}", cut.message()));
     }
     let outcomes = std::mem::take(partial);
-    let states = if keep_states { every_state(&turn) } else { BTreeMap::new() };
+    let states = if keep_states { every_state(&turn, &in_program) } else { BTreeMap::new() };
     let pending_asks = kernel.pending_asks_since(asks_mark);
     Ok(StepResult {
         outcomes,
@@ -1199,8 +1199,14 @@ fn play_step(
 }
 
 /// The state of every trait, as a step's `states` reports it.
-fn every_state(kernel: &crate::kernel::Turn<'_>) -> BTreeMap<String, String> {
-    kernel.trait_snapshot(None).into_iter().map(|(name, (state, _))| (name, state)).collect()
+fn every_state(turn: &crate::kernel::Turn<'_>, in_program: &dyn Fn(&str) -> bool) -> BTreeMap<String, String> {
+    let states_here = || turn.trait_snapshot(None).into_iter().map(|(name, (state, _))| (name, state));
+    let mut states: BTreeMap<String, String> = states_here().collect();
+    if states.keys().any(|name| in_program(name)) {
+        let _program = turn.enter_program_session();
+        states.extend(states_here().filter(|(name, _)| in_program(name)));
+    }
+    states
 }
 
 /// Plays `steps` on `kernel`. With `keep_states` false a step's `states` and `entities` stay empty: a caller that reads
@@ -1962,6 +1968,62 @@ mod tests {
             serde_json::json!({}),
             "{report}"
         );
+    }
+
+    /// One arm from `ready`, on a trait of a boot page and on a trait of a route page.
+    const PLACED: &str = r#"{"name":"Placed","typeContractVersion":1,"orbitals":[{"name":"Main","entity":{"name":"Item","persistence":"runtime","fields":[{"name":"id","type":"string"},{"name":"note","type":"string"}]},
+        "traits":[
+          {"name":"Booted","linkedEntity":"Item","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"ready"},{"name":"done"}],"transitions":[{"from":"ready","to":"done","event":"GO","effects":[["set","@entity.note",["str/concat","@entity.note","!"]]]}]}},
+          {"name":"Paged","linkedEntity":"Item","stateMachine":{"states":[{"name":"idle","isInitial":true},{"name":"ready"},{"name":"done"}],"transitions":[{"from":"ready","to":"done","event":"GO","effects":[["set","@entity.note",["str/concat","@entity.note","!"]]]}]}}],
+        "pages":[{"name":"Home","path":"/","traits":[{"ref":"Paged"}]},{"name":"Bg","path":"","protocol":"boot","traits":[{"ref":"Booted"}]}]}]}"#;
+
+    fn seeded_step(trait_name: &str, session: Option<&str>) -> serde_json::Value {
+        let mut step = serde_json::json!({ "trait": trait_name, "event": "GO", "from": "ready", "entity": { "note": "seeded" } });
+        if let Some(session) = session {
+            step["session"] = serde_json::json!(session);
+        }
+        step
+    }
+
+    fn assert_played_from_the_seed(report: &serde_json::Value, trait_name: &str) {
+        let step = &report["steps"][0];
+        assert_eq!(step["outcomes"][0]["previousState"], "ready", "{report}");
+        assert_eq!(step["outcomes"][0]["newState"], "done", "{report}");
+        assert_eq!(step["entityAfter"]["note"], "seeded!", "{report}");
+        assert_eq!(step["entities"][trait_name]["note"], "seeded!", "{report}");
+        assert_eq!(step["states"][trait_name], "done", "{report}");
+    }
+
+    #[test]
+    fn a_boot_trait_step_naming_a_session_is_seeded_in_the_program_that_steps_it() {
+        let report = play_on(PLACED, serde_json::json!([seeded_step("Booted", Some("s1"))])).unwrap();
+        assert_played_from_the_seed(&report, "Booted");
+    }
+
+    #[test]
+    fn control_a_route_trait_step_naming_a_session_is_seeded_in_that_session() {
+        let report = play_on(PLACED, serde_json::json!([seeded_step("Paged", Some("s1"))])).unwrap();
+        assert_played_from_the_seed(&report, "Paged");
+    }
+
+    #[test]
+    fn control_a_live_boot_trait_step_naming_no_session_is_seeded_in_the_program() {
+        let schema: OrbitalSchema = from_json_str(PLACED).unwrap();
+        let clock = StepClock::new();
+        let kernel = RuntimeKernel::new(
+            RuntimeEnvironment::Server,
+            Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+            KernelConfig { clock: Some(clock.dispatch_clock()), ..Default::default() },
+        );
+        let defs = trait_definitions(&schema);
+        kernel.register_schema(schema).unwrap();
+        let (credentials, answers) = (StepCredentials::new(), StepAnswers::new());
+        let steps = vec![seeded_step("Booted", None)];
+        let report = play_steps(&kernel, &StepSetup { clock: &clock, credentials: &credentials, answers: &answers, trait_defs: &defs, live: true, keep_states: true, record_entity_after: true }, &steps,
+            &mut |t, e, p, _, s| replay_dispatch(&ReplayParts { kernel: &kernel, credentials: &credentials, answers: &answers }, t, e, p, s, false),
+        )
+        .unwrap();
+        assert_played_from_the_seed(&serde_json::to_value(report).unwrap(), "Booted");
     }
 
     #[test]

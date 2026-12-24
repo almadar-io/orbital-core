@@ -34,7 +34,7 @@ use crate::tick_clock::Calendar;
 use crate::trait_owners::TraitOwners;
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
-use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::schema::types::{OrbitalSchema, TraitDefinition};
 use orbital_core_base::theme::ThemeMode;
 use orbital_core_base::value::Value;
 use orbital_core_base::value::ValueMap;
@@ -482,6 +482,15 @@ impl Folding {
         turn.seal_outcomes(&mut merged, &outcomes, None, false);
         self.applied_wire(turn, outcomes, merged, pushed, &[])
     }
+}
+
+/// The traits each of `traits` embeds (`@trait.<Name>` in its config or state machine), itself excluded: one list per
+/// trait, in the order given. Direct embeds only, and no program need be registered.
+pub fn embedded_trait_refs(traits: &[TraitDefinition]) -> Result<Vec<Vec<String>>, String> {
+    traits
+        .iter()
+        .map(|def| crate::callsite_capture::embedded_trait_refs(def).map_err(|e| format!("embedded trait refs: '{}': {e}", def.name)))
+        .collect()
 }
 
 /// Parse the host's light/dark toggle.
@@ -2082,6 +2091,33 @@ mod tests {
         assert!(embedded.kernel.trait_mounted("A"));
         embedded.unmount(vec!["A".to_string()]).unwrap();
         assert!(!embedded.kernel.trait_mounted("A"));
+    }
+
+    fn painting(name: &str, children: &[&str]) -> TraitDefinition {
+        let refs: Vec<String> = children.iter().map(|child| format!("@trait.{child}")).collect();
+        from_json_value(&serde_json::json!({
+            "name": name,
+            "stateMachine": {
+                "states": [{ "name": "on", "isInitial": true }],
+                "transitions": [{ "from": "on", "to": "on", "event": "INIT", "effects": [["render-ui", "main", { "type": "box", "children": refs }]] }]
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_embedded_refs_door_answers_what_registration_reads_two_levels_deep() {
+        let traits = [painting("A", &["B", "A"]), painting("B", &["C"]), painting("C", &[])];
+        let answered = embedded_trait_refs(&traits).unwrap();
+        let internal: Vec<Vec<String>> = traits.iter().map(|def| crate::callsite_capture::embedded_trait_refs(def).unwrap()).collect();
+        assert_eq!(answered, internal);
+        assert_eq!(answered, [vec!["B".to_string()], vec!["C".to_string()], Vec::new()]);
+    }
+
+    #[test]
+    fn control_traits_with_no_embed_answer_no_refs() {
+        let answered = embedded_trait_refs(&[painting("A", &[]), painting("B", &[])]).unwrap();
+        assert_eq!(answered, [Vec::<String>::new(), Vec::new()]);
     }
 
     #[test]

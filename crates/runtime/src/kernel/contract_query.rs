@@ -232,13 +232,37 @@ fn holds_guest_view<T: serde::Serialize + ?Sized>(value: &T) -> Result<bool, orb
     Ok(found)
 }
 
-/// What a host reads of the whole program: every registered trait in name order, and the browser-stored entities.
+/// What a host reads of the whole program: every registered trait in name order, the browser-stored entities, and every
+/// registered orbital in name order. A lazy orbital with no eager part is listed once the kernel loaded it (EXEC-LOAD-2).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgramSurface {
     pub traits: Vec<TraitSurface>,
     pub browser_entities: Vec<String>,
+    pub orbitals: Vec<OrbitalSurface>,
+}
+
+/// One registered orbital and the entities it declares inline, the primary one first.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrbitalSurface {
+    pub name: String,
+    pub entities: Vec<EntitySurface>,
+}
+
+/// An entity as declared: its name, its `collection` if it names one, and whether its rows are browser-stored or
+/// `runtime`.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntitySurface {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    pub browser: bool,
+    pub runtime: bool,
 }
 
 fn json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, String> {
@@ -548,9 +572,29 @@ impl RuntimeKernel {
             .map(|(name, _)| name.clone())
             .collect();
         browser_entities.sort();
+        let orbitals = scope
+            .orbitals
+            .values()
+            .map(|orbital| OrbitalSurface {
+                name: orbital.name.clone(),
+                entities: orbital
+                    .entity_refs()
+                    .filter_map(|entity| match entity {
+                        EntityRef::Inline(d) => Some(EntitySurface {
+                            name: d.name.clone(),
+                            collection: d.collection.clone(),
+                            browser: d.browser,
+                            runtime: d.persistence == Some(orbital_core_base::schema::types::Persistence::Runtime),
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+            })
+            .collect();
         Ok(ProgramSurface {
             traits,
             browser_entities,
+            orbitals,
         })
     }
 

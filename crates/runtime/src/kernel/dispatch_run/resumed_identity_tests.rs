@@ -699,12 +699,37 @@ fn chained_program(heard_from_idle: bool) -> orbital_core_base::schema::types::O
             transitions.push(json!({ "from": "idle", "to": "heard", "event": "HEARD" }));
         }
     }
+    // The Desk tells the program once it has heard. The program's Witness outlives the tab's session, so what it holds
+    // shows the reply reached the Desk whether or not the session has ended since (a dropped session ends when the work
+    // owed to it has, EXEC-DIST-9).
+    let desk = &mut schema["orbitals"][0]["traits"][0];
+    if let Some(emits) = desk["emits"].as_array_mut() {
+        emits.push(json!({ "event": "DONE", "scope": "external", "payloadSchema": [] }));
+    }
+    if let Some(transitions) = desk["stateMachine"]["transitions"].as_array_mut() {
+        for transition in transitions.iter_mut().filter(|transition| transition["event"] == "HEARD") {
+            transition["effects"] = json!([["emit", "DONE", {}]]);
+        }
+    }
+    let llm = &mut schema["orbitals"][1];
+    if let Some(traits) = llm["traits"].as_array_mut() {
+        traits.push(json!({ "name": "Witness", "linkedEntity": "Call",
+            "listens": [{ "event": "DONE", "triggers": "TOLD", "source": { "kind": "orbital", "orbital": "Viewer", "trait": "Desk" } }],
+            "stateMachine": { "states": [state("waiting"), { "name": "told" }], "transitions": [{ "from": "waiting", "to": "told", "event": "TOLD" }] } }));
+    }
+    if let Some(mounted) = llm["pages"][0]["traits"].as_array_mut() {
+        mounted.push(json!({ "ref": "Witness" }));
+    }
     from_json_value(&schema).expect("the schema parses")
 }
 
 struct Chained {
     desk: String,
     ended: bool,
+    /// The program's Witness heard the Desk: the reply reached the Desk, whether or not the session has ended since.
+    told: bool,
+    /// The quiet check that ran while an answer was being delivered ended the session.
+    freed_at_check: bool,
 }
 
 fn run_chained(away: Away, viewer: &str) -> Chained {
@@ -739,6 +764,9 @@ fn drive_chained(away: Away, viewer: &str) -> Chained {
     let told = std::sync::Mutex::new(told);
     let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let checking = kernel.clone();
+    let tab = viewer.to_string();
+    let freed_at_check = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let freed = freed_at_check.clone();
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         crate::os_host::completion::answers(move |ask: &_, request: &crate::resumable::IoRequest| {
@@ -747,6 +775,9 @@ fn drive_chained(away: Away, viewer: &str) -> Chained {
                 && away == Away::StreamDropsMidway
             {
                 checking.free_quiet_sessions();
+                // This check's own verdict: a dropped session ends once the work owed to it has (EXEC-DIST-9), so
+                // whether it has ended by the run's end says nothing about this moment.
+                freed.store(checking.session_ended(&tab), std::sync::atomic::Ordering::SeqCst);
             }
             native.answer(ask, request)
         }),
@@ -788,8 +819,15 @@ fn drive_chained(away: Away, viewer: &str) -> Chained {
         let at = kernel.host_turn(Some(viewer));
         at.snapshot_trait("Desk", None).state
     };
+    // The Desk tells the program's Witness when it hears: read off the program, it outlives the tab's session.
+    let witness = || kernel.program_turn().snapshot_trait("Witness", None).state == "told";
+    let deadline = std::time::Instant::now() + SETTLE;
+    while away != Away::Freed && !witness() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let told = witness();
     std::mem::forget(handles);
-    Chained { desk, ended }
+    Chained { desk, ended, told, freed_at_check: freed_at_check.load(std::sync::atomic::Ordering::SeqCst) }
 }
 
 /// G-CROSS-1045 (std-drawing, 2026-12-08): the tab's stream drops while the boot trait works for it, and a quiet check
@@ -800,10 +838,10 @@ fn a_viewers_session_is_held_while_an_answer_to_its_ask_is_being_delivered() {
         .map(|n| format!("tab-{n}"))
         .filter(|viewer| {
             let seen = run_chained(Away::StreamDropsMidway, viewer);
-            seen.ended || seen.desk != "heard"
+            seen.freed_at_check || !seen.told
         })
         .collect();
-    assert!(missed.is_empty(), "the session was freed under its own work, or BUILT never reached the Desk, for {missed:?}");
+    assert!(missed.is_empty(), "the quiet check freed the session under its own work, or BUILT never reached the Desk, for {missed:?}");
 }
 
 /// Control: a tab that stays connected hears the reply after both calls.

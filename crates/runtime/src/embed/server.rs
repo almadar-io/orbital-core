@@ -3403,10 +3403,76 @@ mod program_context_tests {
         });
     }
 
+    struct LateFile;
+
+    impl crate::kernel::lazy::LazySource for LateFile {
+        fn read(&self, _file: &str) -> Result<crate::kernel::lazy::LazyProgram, String> {
+            let schema = from_json_value(&json!({
+                "name": "Late", "typeContractVersion": 1, "orbitals": [{
+                    "name": "Late",
+                    "entity": { "name": "Memo", "collection": "memos", "fields": [{ "name": "id", "type": "string" }] },
+                    "auxiliaryEntities": [{ "name": "Draft", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
+                    "traits": [{ "name": "Hear", "linkedEntity": "Draft", "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
+                        "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD", "effects": [] }] } }]
+                }]
+            }))
+            .map_err(|e| format!("{e}"))?;
+            Ok(crate::kernel::lazy::LazyProgram { schema })
+        }
+    }
+
+    fn lazy_server() -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Idle", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [] }] } }]
+            }],
+            "lazyPages": [{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb",
+                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [], "backgroundTicks": false }] }]
+        }))
+        .unwrap();
+        EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(LateFile))).unwrap()
+    }
+
+    fn surface_orbitals(server: &EmbeddedServer) -> Json {
+        server.kernel().contract_query(crate::kernel::contract_query::ContractQuery::ProgramSurface).unwrap()["orbitals"].clone()
+    }
+
+    #[test]
+    fn a_request_that_loads_a_lazy_orbital_leaves_it_in_the_program_surface_with_its_collections() {
+        let server = lazy_server();
+        let request = EventRequest { event: "HEARD".to_string(), target_trait: Some("Hear".to_string()), ..Default::default() };
+        assert!(matches!(server.start("Late", request), Ok(ServerProgress::Done(_))), "the run ends");
+        let orbitals = surface_orbitals(&server);
+        assert_eq!(
+            orbitals[0],
+            json!({ "name": "Late", "entities": [
+                { "name": "Memo", "collection": "memos", "browser": false, "runtime": false },
+                { "name": "Draft", "browser": false, "runtime": true }
+            ] })
+        );
+    }
+
+    #[test]
+    fn control_a_request_that_loads_nothing_lists_only_the_registered_orbitals() {
+        let server = lazy_server();
+        let request = EventRequest { event: "GO".to_string(), target_trait: Some("Idle".to_string()), ..Default::default() };
+        assert!(matches!(server.start("Main", request), Ok(ServerProgress::Done(_))), "the run ends");
+        assert_eq!(
+            surface_orbitals(&server),
+            json!([{ "name": "Main", "entities": [{ "name": "Note", "browser": false, "runtime": true }] }])
+        );
+    }
+
     /// `Reader`'s `GO` waits on a service call, emits a row of `bo`'s and one event no browser hears, then fetches.
     fn reading_server() -> EmbeddedServer {
         let schema = from_json_value(&json!({
-            "name": "Park", "typeContractVersion": 1, "orbitals": [{
+            "name": "Park","typeContractVersion": 1, "orbitals": [{
                 "name": "Main",
                 "entity": { "name": "Doc", "read_policy": ["=", "@entity.owner", "@user.id"],
                     "fields": [{ "name": "id", "type": "string" }, { "name": "owner", "type": "string" }] },
