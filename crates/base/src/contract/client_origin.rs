@@ -79,6 +79,8 @@ pub struct ClientOrigin {
     pub reads: HashMap<String, BrowserFields>,
     /// The events some effect's pattern prop names.
     pub pattern_events: HashSet<String>,
+    /// By event, the traits that render a pattern whose event-subscription prop names it literally.
+    pub pattern_listeners: HashMap<String, HashSet<String>>,
 }
 
 impl ClientOrigin {
@@ -508,19 +510,26 @@ impl Declared<'_> {
     }
 }
 
-/// The events named by a pattern prop anywhere in a transition's or tick's effects.
-fn pattern_events_of(traits: &[&TraitDefinition]) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// The events named by a pattern prop anywhere in a transition's or tick's effects, and by event the traits whose
+/// rendered pattern subscribes to it by a literal event-subscription prop.
+fn pattern_facts_of(traits: &[&TraitDefinition]) -> (HashSet<String>, HashMap<String, HashSet<String>>) {
+    let mut written = HashSet::new();
+    let mut listeners: HashMap<String, HashSet<String>> = HashMap::new();
     for def in traits {
         let transitions = def.state_machine.transitions.iter().flat_map(|t| t.effects.iter().flatten());
         let ticks = def.ticks.iter().flatten().flat_map(|t| t.effects.iter());
         for effect in transitions.chain(ticks) {
             if let Ok(json) = serde_json::to_value(effect) {
-                written_event_names(&json, &mut out);
+                written_event_names(&json, &mut written);
+                event_props(&json, &mut |kind, _, named| {
+                    if let ("event-listen", Some(event)) = (kind, named.as_str()) {
+                        listeners.entry(event.to_string()).or_default().insert(def.name.clone());
+                    }
+                });
             }
         }
     }
-    out
+    (written, listeners)
 }
 
 /// The client origin table of a program: `traits` are its trait definitions, `residence` its browser-stored entities,
@@ -554,7 +563,8 @@ pub fn client_origin(
     }
 
     let reads = browser_reads(traits, residence, &collected, &client_ticks, &reachable);
-    ClientOrigin { sendable: admission.sendable, credential_refused: admission.refused, reads, pattern_events: pattern_events_of(traits) }
+    let (pattern_events, pattern_listeners) = pattern_facts_of(traits);
+    ClientOrigin { sendable: admission.sendable, credential_refused: admission.refused, reads, pattern_events, pattern_listeners }
 }
 
 fn client_run(def: &TraitDefinition) -> bool {
@@ -1132,6 +1142,21 @@ mod tests {
         sorted.sort();
         assert_eq!(keys, sorted);
         assert!(table.pattern_events.contains("REFRESH"));
+    }
+
+    #[test]
+    fn a_literal_event_subscription_prop_names_its_trait_under_the_event_once_at_load() {
+        use crate::language::pattern_props::PATTERN_EVENT_NAME_PROPS;
+        let listen = PATTERN_EVENT_NAME_PROPS.iter().find_map(|(pattern, props)| props.iter().find(|(_, (kind, _))| *kind == "event-listen").map(|(prop, _)| (*pattern, *prop)));
+        let mut traits = program().0;
+        if let Some((pattern, prop)) = listen {
+            traits.push(def(serde_json::json!({ "name": "Watcher", "stateMachine": machine(serde_json::json!([
+                { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": pattern, prop: "PICKED" }]] }])) })));
+        }
+        let refs: Vec<&TraitDefinition> = traits.iter().collect();
+        let table = client_origin(&refs, &Residence::none(), &HashSet::new(), []);
+        let expected: HashMap<String, HashSet<String>> = listen.map(|_| ("PICKED".to_string(), ["Watcher".to_string()].into_iter().collect())).into_iter().collect();
+        assert_eq!(table.pattern_listeners, expected, "a button's action is an emit, never a subscription");
     }
 
     fn reads_of(traits: Vec<TraitDefinition>) -> HashMap<String, BrowserFields> {
