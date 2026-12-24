@@ -150,7 +150,7 @@ impl EffectExecutor {
 
     /// Whether a delete of `entity_type` keeps the removed row: its client read is decided by the row.
     pub(super) fn notice_judged(policies: Option<&EntityAccessPolicies>, entity_type: &str) -> bool {
-        let client = ReadSite { program_step: false, client_step: true };
+        let client = ReadSite { client_step: true };
         crate::kernel::deleted_rows::judged_per_row(&read_gate(policies, entity_type, client))
     }
 
@@ -168,13 +168,11 @@ impl EffectExecutor {
     /// the entity, since only a declared entity's write is under the anonymous-viewer rule.
     pub(super) fn write_actor(declared: bool, ctx: &BindingContext) -> WriteActor {
         let role = ctx.step_role();
-        let (program_step, seed_writer) = (role.program_step, role.seed_writer);
         WriteActor {
-            program_step,
-            seed_writer,
+            program_step: role.program_step,
             unbound: role.run_unbound(),
             roster: declared && crate::entity_access::keeps_roster(&ctx.user),
-            exempt_anonymous: program_step || seed_writer,
+            exempt_anonymous: role.program_step,
         }
     }
 
@@ -610,7 +608,6 @@ impl EffectExecutor {
                 existing,
                 &Value::object(replacement),
                 program_step,
-                WriteMode::Apply,
                 ctx,
                 entity_type,
             )

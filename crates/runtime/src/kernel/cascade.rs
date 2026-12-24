@@ -358,6 +358,14 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
+    /// Whether what follows `result` reads its `@user`: an executed step's emits, or a listener's `with` mapping.
+    pub(super) fn reads_emitting_viewer(&self, trait_name: &str, event: &str, result: &ProcessEventResult) -> bool {
+        result.executed || {
+            let source = self.kernel().emit_source_on(trait_name, &result.entity_id);
+            self.kernel().program().listeners.any_matching(event, &source, |listener| listener.payload_mapping.is_some())
+        }
+    }
+
     /// EXEC-QUEUE-15: a browser-run trait a route page places hears a listen only while that page is the turn's session's
     /// page. A server-run trait is held to no page on any kernel: the server serves every page, and the browser only relays it.
     fn on_open_page(&self, event: &str, listeners: Vec<crate::listener::ListenerInfo>) -> Vec<crate::listener::ListenerInfo> {

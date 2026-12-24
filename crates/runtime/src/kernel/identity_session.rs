@@ -587,6 +587,16 @@ impl crate::kernel::Turn<'_> {
         Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), host_viewer, stamped: Default::default(), identity_writes })
     }
 
+    /// Who a store driver's run steps as: no identity bound to the program session, so no row is ever read for it.
+    pub(super) fn store_driver_identity(&self) -> Arc<RunIdentity> {
+        let mut bindings = Fixed::default();
+        if let Some(program) = table_key(None) {
+            bindings.insert(program, None);
+        }
+        let identity_writes = self.kernel().records.identity_writes();
+        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(bindings), identity_writes, ..RunIdentity::default() })
+    }
+
     /// The write count a row read now is held against: its run's, else the count before the read.
     fn read_since(&self) -> u32 {
         self.run_identity().map_or_else(|| self.kernel().records.identity_writes(), |run| run.identity_writes)
@@ -677,10 +687,6 @@ impl crate::kernel::Turn<'_> {
 
     /// The identity `@user` is read from here, with the session key it is held under.
     fn session_binding(&self) -> (Option<SessionKey>, Option<IdentityBinding>) {
-        // A store driver's own run and a program tick step for no viewer and read the anonymous one (EXEC-FIELD-3).
-        if self.step_viewer().is_none() && self.on_seam() {
-            return (None, None);
-        }
         let key = self.user_key();
         // A running dispatch steps as who it started as (EXEC-FIELD-3), whatever the session's table says now.
         let binding = match self.run_identity() {
@@ -710,7 +716,9 @@ impl crate::kernel::Turn<'_> {
                 if io.suspended() {
                     return Err(Fault::Suspended);
                 }
-                let row = found.map_err(|error| Fault::Kernel(KernelError::Internal(unread_viewer_row(key.as_ref(), &subject, &decl.name, &error).to_string())))?;
+                let row = found
+                    .and_then(|row| roster_row(decl, row))
+                    .map_err(|error| Fault::Kernel(KernelError::Internal(unread_viewer_row(key.as_ref(), &subject, &decl.name, &error).to_string())))?;
                 let user = subject_user(&subject, row.as_deref());
                 if let Some(key) = key {
                     // A step that suspends replays reading what it read the first time: the row is held once it commits.
@@ -733,11 +741,8 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Whether the viewer this run's next step reads is bound to a subject whose row nothing holds (after a kernel
-    /// write of the identity entity), so the run reads it before that step (EXEC-FIELD-3). The store seam has none.
+    /// write of the identity entity), so the run reads it before that step (EXEC-FIELD-3).
     pub(super) fn viewer_row_due(&self) -> bool {
-        if self.step_viewer().is_none() && self.on_seam() {
-            return false;
-        }
         let (Some(run), Some(key)) = (self.run_identity(), self.user_key()) else { return false };
         run.row_missing(&key)
             .unwrap_or_else(|| matches!(self.session_binding().1, Some(IdentityBinding::Subject { user: None, .. })))
@@ -759,7 +764,7 @@ impl crate::kernel::Turn<'_> {
                 if io.suspended() {
                     return Err(Fault::Suspended);
                 }
-                match found {
+                match found.and_then(|row| roster_row(decl, row)) {
                     Ok(row) => row,
                     Err(error) => {
                         tracing::error!(session = ?key.wire(), error = %error, "kernel: the identity row could not be read; a step of this run that reads it fails");
@@ -1039,7 +1044,16 @@ pub(super) fn anonymous_user() -> Value {
     orbital_core_base::viewer::anonymous_user()
 }
 
-/// `@user` for `subject`: its row's fields, `id` the subject; the subject alone when it has no row.
+/// A bound subject's row: a persistent `[identity]` roster that has none is a failed read, never the subject alone.
+fn roster_row(decl: &EntityDefinition, row: Option<Arc<Value>>) -> Result<Option<Arc<Value>>, String> {
+    if row.is_none() && decl.persistence != Some(Persistence::Runtime) {
+        return Err(format!("{} has no row for the bound subject", decl.name));
+    }
+    Ok(row)
+}
+
+/// `@user` for `subject`: its row's fields, `id` the subject; the subject alone for a `[runtime]` identity with no row
+/// or a program with no `[identity]` entity.
 fn subject_user(subject: &str, row: Option<&Value>) -> Value {
     let mut user = match row {
         Some(Value::Object(fields)) => (**fields).clone(),
@@ -1774,11 +1788,47 @@ mod run_identity_tests {
             let _run = turn.enter_run_identity(turn.starting_identity(Some(&viewer)));
             store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
             assert!(turn.read_viewer_row(&kernel.io).is_ok(), "the run goes on");
-            let error = turn.dispatch("Page", None, "LOOK", Value::Null).expect_err("the step binds @user").to_string();
+            let untaken = turn.dispatch("Page", None, "LOOK", Value::Null).expect("an event no arm takes from `idle` reads no viewer");
+            assert!(untaken.iter().all(|(_, result)| !result.executed), "{untaken:?}");
+            let error = turn.dispatch("Page", None, "GO", Value::Null).expect_err("the step binds @user").to_string();
             assert!(error.contains("the row read failed") && !error.contains("store down"), "{error}");
         }
         let later = turn.session_viewer().map_err(|error| error.to_string()).expect("a later read of the recovered store");
         assert_eq!(later.get("role"), Some(&Value::string("admin")));
+    }
+
+    #[test]
+    fn c35_a_subject_with_no_row_fails_the_read_of_user() {
+        let kernel = cold_ana(Arc::new(InMemoryEntityCache::new()));
+        let error = kernel.host_turn(Some("ana")).session_viewer().map_err(|error| error.to_string()).expect_err("no stand-in for a missing row");
+        assert!(error.contains("the row read failed"), "{error}");
+        let (read, due, viewer) = start_read(&cold_ana(Arc::new(InMemoryEntityCache::new())));
+        assert!(read && !due, "the run goes on and does not ask again");
+        viewer.expect_err("the run-start read holds the failure");
+    }
+
+    #[test]
+    fn control_c35_a_runtime_identity_row_is_built_from_claims() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel
+            .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "People",
+                "entity": { "name": "Person", "identity": true, "persistence": "runtime",
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "role", "type": "string" }] },
+                "traits": [] }] }))
+            .unwrap())
+            .unwrap();
+        let claim = super::object_of([("name", Value::string("role")), ("value", Value::string("admin"))]);
+        let verified = crate::kernel::mem_table::sealed(
+            orbital_core_base::sealed::VERIFIED,
+            [("subject", Value::string("u1")), ("claims", Value::array(vec![claim]))],
+        );
+        let effect = super::Effect::Custom { name: super::SIGN_IN.to_string(), args: vec![verified], key: None, emit: None };
+        let turn = kernel.host_turn(Some("s1"));
+        turn.exec_identity(&effect, &super::BindingContext::new(), &mut Vec::new());
+        turn.settle_identity(true);
+        let user = kernel.host_turn(Some("s1")).session_viewer().expect("a runtime identity needs no stored row");
+        assert_eq!((user.get("id"), user.get("role")), (Some(&Value::string("u1")), Some(&Value::string("admin"))));
     }
 
     // EXEC-IDENTITY-1: a row noted before an identity write is kept neither as a held read nor by a sign-in.
@@ -2452,7 +2502,9 @@ mod refusal_log_tests {
 
     #[test]
     fn control_a_readable_identity_is_mirrored_and_logs_no_error() {
-        let (identity, seen) = mirrored(Arc::new(InMemoryEntityCache::new()));
+        let store = Arc::new(InMemoryEntityCache::new());
+        store.create("Person", &from_json_value(&json!({ "id": "u1" })).unwrap()).unwrap();
+        let (identity, seen) = mirrored(store);
         assert!(identity.is_some_and(|identity| identity.user.is_some()));
         assert!(!seen.contains(&tracing::Level::ERROR), "{seen:?}");
     }

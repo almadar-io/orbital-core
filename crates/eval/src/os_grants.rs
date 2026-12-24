@@ -10,9 +10,10 @@ use orbital_core_base::os::{split_envelope, OsOp};
 use orbital_core_base::os_grants::{
     anchored_sexpr, concat_static_prefix, config_env_findings, config_values, is_env_value, need_of, os_possible_uses,
     os_requirements_deferring, try_os_grant_needs, ConfigGatedUse, DevResource, KernelKind, MemKind, OsGrantFinding,
-    OsGrantFindingCode, OsGrantNeed, OsGrantPass, OsGrantVia, OsGrants, OsRequirement, ProcKind,
+    OsGrantFindingCode, OsGrantNeed, OsGrantPass, OsGrantVia, OsGrants, OsRequirement, ProcKind, FsMode,
 };
-use orbital_core_base::schema::types::{ListenDefinition, ListenSource, TickDefinition, TransitionDefinition};
+use orbital_core_base::schema::behavior_value::{specifier_source, SpecifierSource};
+use orbital_core_base::schema::types::{ListenDefinition,ListenSource, TickDefinition, TransitionDefinition};
 use orbital_core_base::schema::{ConfigField, OrbitalSchema, SExpression, TraitDefinition, TraitReference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ enum GrantHead {
     ProgramDispatch,
     ProgramInputs,
     HmacSha,
+    BehaviorRead,
     Granted,
     Plain,
 }
@@ -45,6 +47,7 @@ fn grant_head(head: &str) -> GrantHead {
         "program/dispatch" => GrantHead::ProgramDispatch,
         "program/inputs" => GrantHead::ProgramInputs,
         "hmac/sha" => GrantHead::HmacSha,
+        "behavior/describe" | "behavior/source" | "behavior/resolve" => GrantHead::BehaviorRead,
         _ if registry_grant(head).is_some() => GrantHead::Granted,
         _ => GrantHead::Plain,
     }
@@ -675,8 +678,44 @@ fn opens_declared_guest(expr: &SExpression) -> bool {
     }
 }
 
-fn used_by_any(atom: &OsGrants, needs: &[OsRequirement], declared_guest: bool) -> bool {
-    (declared_guest && declared_ceiling_uses(atom)) || needs.iter().any(|need| {
+/// What a program reaches that no single requirement names: a declared guest, and a `behavior/` read of a file (its
+/// `behavior` path-shaped or computed), which any `fs` read grant may cover.
+#[derive(Clone, Copy, Default)]
+struct Reached {
+    declared_guest: bool,
+    behavior_file: bool,
+}
+
+impl Reached {
+    fn or(self, other: Self) -> Self {
+        Self { declared_guest: self.declared_guest || other.declared_guest, behavior_file: self.behavior_file || other.behavior_file }
+    }
+}
+
+fn reads_behavior_file(expr: &SExpression) -> bool {
+    match expr {
+        SExpression::Array(items) => {
+            let reads = items.first().and_then(SExpression::as_str).is_some_and(|head| matches!(grant_head(head), GrantHead::BehaviorRead))
+                && match items.get(1) {
+                    Some(SExpression::Object(options)) => match options.get("behavior") {
+                        None => false,
+                        // A binding (`@payload.x`) reads as `Scoped`, so a computed name counts too.
+                        Some(SExpression::String(name)) => specifier_source(name) != SpecifierSource::Installed,
+                        Some(_) => true,
+                    },
+                    None => false,
+                    Some(_) => true,
+                };
+            reads || items.iter().any(reads_behavior_file)
+        }
+        SExpression::Object(fields) => fields.iter().any(|(_, value)| reads_behavior_file(value)),
+        _ => false,
+    }
+}
+
+fn used_by_any(atom: &OsGrants, needs: &[OsRequirement], reached: Reached) -> bool {
+    let fs_read = || atom.fs.iter().any(|grant| grant.modes.contains(&FsMode::Read)) || atom.anchored.fs.iter().any(|grant| grant.modes.contains(&FsMode::Read));
+    (reached.declared_guest && declared_ceiling_uses(atom)) || (reached.behavior_file && fs_read()) || needs.iter().any(|need| {
         atom.allows(need)
             || matches!(need, OsRequirement::Mem { kind: MemKind::Create, capacity: None } if atom.mem_may_create())
             || matches!(need, OsRequirement::FsTree { root, mode } if atom.fs_tree_reachable(std::path::Path::new(root), *mode))
@@ -1115,13 +1154,13 @@ fn trait_needs(
     trait_def: &TraitDefinition,
     sites: Vec<(&SExpression, String)>,
     needs: &mut Vec<OsRequirement>,
-    declared_guest: &mut bool,
+    reached: &mut Reached,
     mut out: FindingSink<'_>,
 ) -> Result<(), LanguageDataError> {
     let config = trait_def.config.clone().unwrap_or_default();
     for (effect, site) in sites {
         program_uses(effect, &config, needs);
-        *declared_guest |= opens_declared_guest(effect);
+        *reached = reached.or(Reached { declared_guest: opens_declared_guest(effect), behavior_file: reads_behavior_file(effect) });
         let mut guest = Vec::new();
         guest_needs(effect, &mut guest);
         for (call, need) in guest {
@@ -1313,8 +1352,8 @@ pub fn config_gated_uses(trait_def: &TraitDefinition, guarded: &[usize], knobs: 
                 .map(move |(j, effect)| (effect, format!("stateMachine.transitions[{i}].effects[{j}]")))
         })
         .collect();
-    let (mut needs, mut declared_guest) = (Vec::new(), false);
-    trait_needs("", &OsGrants::default(), trait_def, sites, &mut needs, &mut declared_guest, FindingSink(None))?;
+    let (mut needs, mut reached) = (Vec::new(), Reached::default());
+    trait_needs("", &OsGrants::default(), trait_def, sites, &mut needs, &mut reached, FindingSink(None))?;
     let mut unique: Vec<OsRequirement> = Vec::new();
     for need in needs {
         if !unique.contains(&need) {
@@ -1327,7 +1366,7 @@ pub fn config_gated_uses(trait_def: &TraitDefinition, guarded: &[usize], knobs: 
 /// What each orbital of the finished program needs from its grants, per orbital, and whether it opens a declared guest.
 struct Needs {
     by_orbital: Vec<Vec<OsRequirement>>,
-    declared: Vec<bool>,
+    reached: Vec<Reached>,
 }
 
 #[cfg(test)]
@@ -1362,12 +1401,12 @@ fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, Lang
     #[cfg(test)]
     NEEDS_RUNS.with(|runs| runs.set(runs.get() + 1));
     let mut needs_by_orbital: Vec<Vec<OsRequirement>> = Vec::new();
-    let mut declared_by_orbital: Vec<bool> = Vec::new();
+    let mut reached_by_orbital: Vec<Reached> = Vec::new();
     let mut relevant: BTreeMap<*const TraitDefinition, (Arc<TraitDefinition>, bool)> = BTreeMap::new();
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         let grants = schema.orbital_os_grants(orbital);
         let mut needs: Vec<OsRequirement> = Vec::new();
-        let mut declared_guest = false;
+        let mut reached = Reached::default();
         let linked: Vec<(usize, Arc<TraitDefinition>)> =
             orbital.traits.iter().enumerate().filter_map(|(j, reference)| linked(reference).map(|td| (j, td))).collect();
         let mut raised_cache = Raised::new();
@@ -1389,13 +1428,13 @@ fn needs(schema: &OrbitalSchema, mut out: FindingSink<'_>) -> Result<Needs, Lang
             }
             #[cfg(test)]
             TRAIT_BODIES_ANALYSED.with(|runs| runs.set(runs.get() + 1));
-            trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(&linked, trait_def, &path, &mut raised_cache), &mut needs, &mut declared_guest, FindingSink(out.0.as_deref_mut()))?;
+            trait_needs(&orbital.name, &grants, trait_def, reachable_effect_sites(&linked, trait_def, &path, &mut raised_cache), &mut needs, &mut reached, FindingSink(out.0.as_deref_mut()))?;
         }
         needs.extend(grants.config_gated.iter().map(|gated| gated.need.clone()));
         needs_by_orbital.push(needs);
-        declared_by_orbital.push(declared_guest);
+        reached_by_orbital.push(reached);
     }
-    Ok(Needs { by_orbital: needs_by_orbital, declared: declared_by_orbital })
+    Ok(Needs { by_orbital: needs_by_orbital, reached: reached_by_orbital })
 }
 
 /// The findings of the finished program: a config-fed `os/` target is a literal once the program is composed, so
@@ -1407,7 +1446,7 @@ fn finished(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, LanguageDataE
     for (i, orbital) in schema.orbitals.iter().enumerate() {
         if let Some(own) = &orbital.os_grants {
             for atom in own.atoms() {
-                if !used_by_any(&atom.grants, &found.by_orbital[i], found.declared[i]) {
+                if !used_by_any(&atom.grants, &found.by_orbital[i], found.reached[i]) {
                     out.push(unused(
                         format!("orbitals[{i} ({})].osGrants.{}", orbital.name, atom.path),
                         &atom.label,
@@ -1419,9 +1458,9 @@ fn finished(schema: &OrbitalSchema) -> Result<Vec<OsGrantFinding>, LanguageDataE
     }
     if let Some(app) = &schema.os_grants {
         let all: Vec<OsRequirement> = found.by_orbital.iter().flatten().cloned().collect();
-        let any_declared = found.declared.iter().any(|d| *d);
+        let any_reached = found.reached.iter().copied().fold(Reached::default(), Reached::or);
         for atom in app.atoms() {
-            if !used_by_any(&atom.grants, &all, any_declared) {
+            if !used_by_any(&atom.grants, &all, any_reached) {
                 out.push(unused(format!("osGrants.{}", atom.path), &atom.label, None));
             }
         }
@@ -1438,7 +1477,7 @@ pub fn prune_composed_unused_grants(schema: &mut OrbitalSchema, authored: &Index
         return Ok(());
     }
     let found = needs(schema, FindingSink(None))?;
-    for ((orbital, needs), declared) in schema.orbitals.iter_mut().zip(found.by_orbital).zip(found.declared) {
+    for ((orbital, needs), reached) in schema.orbitals.iter_mut().zip(found.by_orbital).zip(found.reached) {
         let Some(own) = orbital.os_grants.as_ref() else {
             continue;
         };
@@ -1447,7 +1486,7 @@ pub fn prune_composed_unused_grants(schema: &mut OrbitalSchema, authored: &Index
         let mut dropped = false;
         for atom in own.atoms() {
             let stays = written.iter().any(|w| w.grants == atom.grants)
-                || used_by_any(&atom.grants, &needs, declared);
+                || used_by_any(&atom.grants, &needs, reached);
             if stays {
                 kept.union(&atom.grants);
             } else {

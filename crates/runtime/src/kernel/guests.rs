@@ -430,10 +430,6 @@ struct AnswerContext<'a> {
     rerenders: &'a [super::Rerender],
 }
 
-/// The client a guest's page is mounted under in the guest's own mount ledger (EXEC-TICK-6): the opener paints that page,
-/// so its traits and the traits it embeds hold their ticks while it is the guest's page, and no others.
-const GUEST_VIEWER: &str = "guest-viewer";
-
 /// The one unstarted tick pass of a guest: dropped as the pass starts, or with a message that never runs.
 struct PassQueued(Arc<std::sync::atomic::AtomicBool>);
 
@@ -524,7 +520,6 @@ struct GuestSpec {
     draw_seed: Option<String>,
     lolo: bool,
     client_kernel: Option<(orbital_core_base::schema::DispatchKernel, Option<Value>)>,
-    seed_writer: Option<String>,
     local: bool,
     grants: Option<Value>,
     arenas: Option<Value>,
@@ -571,7 +566,6 @@ struct GuestBuild {
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
     draw_seed: Option<String>,
     client_kernel: Option<(orbital_core_base::schema::DispatchKernel, Option<Value>)>,
-    seed_writer: Option<String>,
     rows: Option<Value>,
     handed: HandedArenas,
     route: Option<String>,
@@ -601,7 +595,6 @@ struct GuestBoot {
     split: bool,
     own_stream_only: bool,
     log_tags: Option<serde_json::Map<String, serde_json::Value>>,
-    seed_writer: Option<String>,
     rows: Option<Value>,
     handed: HandedArenas,
     route: Option<String>,

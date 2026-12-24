@@ -188,6 +188,7 @@ impl OwnerMessage {
             OwnerMessage::Continue(turn, _) => turn.origin.clone(),
             OwnerMessage::DueTick { trait_name, tick, waiter, .. } => waiter.as_ref().map_or_else(Origin::root, |waiter| waiter.origin.clone()).also(Work::Tick(trait_name.clone(), tick.clone())),
             OwnerMessage::Tick { trait_name, tick, due: true, .. } => Origin::root().also(Work::Tick(trait_name.clone(), tick.clone())),
+            OwnerMessage::Tick { trait_name, tick, rows, context, .. } if rows.is_empty() && context.session().is_some() => Origin::root().also(Work::Tick(trait_name.clone(), tick.clone())),
             OwnerMessage::Pass(pass) => pass.origin.clone(),
             OwnerMessage::Answer { answer, .. } => answer.origin.clone(),
             OwnerMessage::HostRun { origin, .. } => origin.clone(),

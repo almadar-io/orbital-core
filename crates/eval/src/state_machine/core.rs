@@ -86,6 +86,13 @@ impl StateMachineCore {
         Ok(result)
     }
 
+    /// The transitions `event` names from `from`, with their index. The event's id is read from the machine's own
+    /// `events[]` and matched first; names decide where either side has none.
+    pub fn arms<'a>(m: &'a StateMachine, from: &'a str, event: &'a str) -> impl Iterator<Item = (usize, &'a TransitionDefinition)> {
+        let id = m.events.as_ref().and_then(|es| es.iter().find(|e| e.key == event)).and_then(|e| e.id.as_deref());
+        m.transitions.iter().enumerate().filter(move |(_, t)| t.from.matches(from) && Self::event_matches(t, event, id))
+    }
+
     /// The arm selection; returns the index (into `state_machine.transitions`) of the transition that fired.
     fn select(
         &self,
@@ -94,26 +101,8 @@ impl StateMachineCore {
         payload: &EventPayload,
         ctx: &BindingContext,
     ) -> Result<(TransitionResult, Option<usize>), OrbitalError> {
-        // V4 id-primary dispatch: resolve the fired event's id from the machine's
-        // own `events[]` (key -> id) so we don't need to change the public
-        // EventPayload/process_event signature. Falls back to name matching when
-        // either side has no id (old files, or an event not listed in `events`).
-        let fired_event_id: Option<&str> = state_machine
-            .events
-            .as_ref()
-            .and_then(|events| events.iter().find(|e| e.key == payload.event))
-            .and_then(|e| e.id.as_deref());
-
-        // Find matching transition(s)
-        let matching_transitions: Vec<(usize, &TransitionDefinition)> = state_machine
-            .transitions
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                t.from.matches(current_state)
-                    && Self::event_matches(t, &payload.event, fired_event_id)
-            })
-            .collect();
+        let matching_transitions: Vec<(usize, &TransitionDefinition)> =
+            Self::arms(state_machine, current_state, &payload.event).collect();
 
         if matching_transitions.is_empty() {
             return Ok((

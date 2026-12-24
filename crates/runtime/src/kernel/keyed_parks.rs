@@ -68,18 +68,17 @@ fn has_record(process: &ProcessId) -> bool {
 
 impl RuntimeKernel {
     /// The process whose mailbox takes the completion of an ask made at `site`: the store call the ask belongs to; else the
-    /// owner of the site's row; a program-wide row's completion goes to the viewer that asked, when one did. The one rule
-    /// both the booking of a deferred ask and the delivery of its completion read.
+    /// owner of the site's instance ([`Self::owner_of_instance`]); an ask with no site is its asker's. The one rule both
+    /// the booking of a deferred ask and the delivery of its completion read.
     pub(crate) fn completion_receiver(&self, site: Option<&CallSite>, store_call: Option<&str>, viewer: Option<&str>) -> ProcessId {
         let frame = store_call.map(str::to_string).or_else(|| site.filter(|site| self.is_store_call_row(&site.entity_id)).map(|site| site.entity_id.clone()));
         if let Some(frame) = frame {
             return ProcessId::store_call(&frame);
         }
-        let owner = site.map_or(ProcessId::Program, |site| self.owner_of_site(&site.trait_name, &site.entity_id));
-        if owner != ProcessId::Program {
-            return owner;
+        match site {
+            Some(site) => self.owner_of_instance(&site.trait_name, &site.entity_id, viewer),
+            None => viewer.and_then(|viewer| self.viewer_owner(viewer)).unwrap_or(ProcessId::Program),
         }
-        viewer.and_then(|viewer| self.viewer_owner(viewer)).unwrap_or(owner)
     }
 
     /// Hold each key open in its receiver's record: its completion waits in that mailbox until the returned hold is

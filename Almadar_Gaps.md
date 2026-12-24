@@ -1022,7 +1022,44 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-636`
+Next code: `G-ORBITAL-CORE-643`
+
+- **G-ORBITAL-CORE-640** [mechanical] — A test-only step `config` cannot reach a trait that sits behind an orbital reference. Owner: orbital-core runtime (`kernel/step_replay.rs` `with_step_config`, which looks only at inline traits in the program text). Symptom: the step is refused as "declares no knob", so a golden cannot set that knob on a composed orbital. Reproduction: by reading, not run: give a step `config` for a trait of `orbital X = Y.orbitals.Z`. Prevention rung: (3) a step-replay test with a referenced orbital.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-641** [mechanical] — A write to an `expects entity` answers `undeclared-entity` where `not-found` is meant. Owner: orbital-core runtime (`kernel/registration.rs` puts only inline entities into `entity_policies`; `effects/executor/persist.rs` `plan_run_write` refuses the rest). Symptom: a program that branches on `not-found` takes the wrong arm (two billing ledger cases and several team claim cases). Reproduction: from a Phase 8 run report: update a missing row of `expects entity StudioUser`. Prevention rung: (3) a kernel test with a write to an expected entity.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-642** [architectural] — Inside a run entered for someone, the program and the asker are mixed up. Owner: orbital-core runtime (`kernel/identity_session.rs`). Occurrences: (a) a program-authority step inside a guest's host-viewer run reads the asker's id as `@user` (`enter_host_viewer`, `step_user_value`); (b) a program-wide trait that calls `identity/sign-in` for an asker binds the program session, not the asker's (`sign_in`, `bound_session` with no named session). Symptom: (b) every later program step acts as that user and the asker stays signed out. Reproduction: by reading, not run. Prevention rung: (3) kernel tests for both doors.
+  Pillar: 1. Severity: critical.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+
+- **G-ORBITAL-CORE-636** [architectural] — A failed tick step does not end the inbound deliveries that awaited it, so the node host fails ALL open deliveries on one tick failure. Owner: orbital-core runtime (tick request from `driveDue`, `embed/server.rs`; node host `wake-clock.ts`). Symptom: the tick request record carries orbital, trait and tick but no delivery, and `OpenInbound` has no link to a tick. Fix (design A): the kernel records which delivery a failed tick ends and the host drops the all-deliveries failure. Reproduction: open two deliveries on a node host and fail one tick (by reading, not run; test home `hosts/node/test/kernel-program-tick-answer.test.ts`). Prevention rung: (3) the verifiers, a node host test.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-637** [mechanical] — An embedded StoredServer answered "await" when a visitor's event reached a boot-placed trait; the cause is unexplained and the wasm test was moved off that path (`orbital-wasm/tests/wasm_server_api.rs`, `run_program`). Owner: orbital-core runtime (embed). Reproduction: a visitor event to a boot-placed trait on the embedded server; not diagnosed. Prevention rung: (3) the verifiers, a kernel test on the embedded server.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-638** [mechanical] — The non-live replay of an unnamed step still runs in the program session, though the CLI step door is a visitor door. Owner: orbital-core runtime (`kernel/step_replay.rs`). Symptom: a replayed unnamed step is judged as the program where the same step through the door is judged as a visitor. Reproduction: by reading, replay a step with no named user against a `@user.program` policy. Prevention rung: (3) goldens.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-639** [mechanical] — The guest `.lolo` leg path drops the asker. Owner: orbital-core runtime (`kernel/session_life.rs` `open_request_later`; `post_leg_for(Posted::default())`). Symptom: a leg a guest asks for is posted with no asker, so the step does not know who asked. Reproduction: by reading, not run. Prevention rung: (3) the verifiers, a kernel guest test that reads `@user` on the answered leg.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CORE-632** [owner-decision] The Rust kernel client reads the target row id from `payload.entityId`, in `post_control` (`client/client_core.rs`) and `own_emit_job` (`client/client_kernel.rs`). Owner: orbital-core runtime. Symptom: the row a client event is meant for is decided by a payload field name, not by a typed fact. No typed carrier exists: `SlotContent` names a source trait but no row, and `BusEventSource.instance_key` is stamped only for `per`-keyed rows. The fix needs a typed row on the slot content and on the bus source, which is a new wire field and needs an owner ruling. Reproduction: none run; found by reading those functions. Prevention rung: none in validate; a kernel client twin test once the field exists.
   Pillar: 3. Severity: medium.

@@ -570,31 +570,17 @@ impl SecretSource for Credentials {
     }
 }
 
-/// The process environment's credentials; with `ALMADAR_CREDENTIAL_MASTER_KEY` set, the encrypted store in
-/// `ALMADAR_CREDENTIALS_FILE` (else `.almadar/dev-credentials.json`) answers first, the same file the JS host reads.
-pub fn credentials_from_env() -> Credentials {
-    let (credentials, failure) = credentials_with_rows(Credentials::from_process_env(), None);
-    if let Some(error) = failure {
-        tracing::error!(target: orbital_core_base::logging::ns::SERVER_DATA, %error, "credential store unavailable");
-    }
-    credentials
-}
-
-/// `base` (the environment's credentials: the process's, or the env a guest was opened with over it), with
-/// `ALMADAR_CREDENTIAL_MASTER_KEY` set layered under the encrypted store kept in `rows` (else the
-/// [`credentials_from_env`] file). A store that cannot be opened leaves the environment alone and names why, for the
-/// host to refuse or warn.
+/// `base` (what the host handed in), with `ALMADAR_CREDENTIAL_MASTER_KEY` set layered under the encrypted store kept
+/// in `rows` (else `ALMADAR_CREDENTIALS_FILE`, else `.almadar/dev-credentials.json`, the file the JS host reads). A
+/// store that cannot be opened answers nothing: the error is the host's to refuse boot with.
 pub fn credentials_with_rows(
     base: Credentials,
     rows: Option<Arc<dyn crate::credential_store::CredentialRows>>,
-) -> (Credentials, Option<String>) {
+) -> Result<Credentials, String> {
     use crate::credential_store::{FileCredentialRows, CREDENTIAL_MASTER_KEY_ENV};
     if std::env::var(CREDENTIAL_MASTER_KEY_ENV).is_err() {
-        return (base, None);
+        return Ok(base);
     }
     let rows = rows.unwrap_or_else(|| Arc::new(FileCredentialRows::from_env()));
-    match EncryptedCredentialStore::from_env(rows).and_then(|store| base.clone().with_encrypted_store(Arc::new(store))) {
-        Ok(stored) => (stored, None),
-        Err(error) => (base, Some(error)),
-    }
+    EncryptedCredentialStore::from_env(rows).and_then(|store| base.with_encrypted_store(Arc::new(store)))
 }

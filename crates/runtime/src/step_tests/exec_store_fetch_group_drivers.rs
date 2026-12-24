@@ -1,7 +1,7 @@
 //! EXEC-QUEUE-8a on store-bound entities: the independent fetches of one step send their driver asks together, each
 //! driver answering in a frame of its own, and the step goes on once every answer has landed.
 
-use orbital_core_base::effect_types::RuntimeEnvironment;
+use orbital_core_base::effect_types::{Effect, RuntimeEnvironment};
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
@@ -121,6 +121,81 @@ fn open(effects: serde_json::Value, want: usize) -> usize {
     ended.unwrap_or_else(|error| panic!("the dispatch failed: {error}"));
     assert_eq!(answered, want, "every fetch asked its driver once");
     together
+}
+
+/// `Page.OPEN` fetches `Ticket`; the driver answers its rows only when `admits` holds in its own step.
+fn fetch_through_guarded_driver(admits: serde_json::Value, session: Option<&str>) -> (String, Vec<String>) {
+    let mut program = serde_json::to_value(program(json!([["fetch", "Ticket", { "emit": { "success": "LOADED", "failure": "MISSED" } }]]))).unwrap();
+    let page = &mut program["orbitals"][0]["traits"][0]["stateMachine"];
+    page["states"] = json!([{ "name": "idle", "isInitial": true }, { "name": "loaded" }, { "name": "missed" }]);
+    page["events"] = json!([{ "key": "OPEN", "name": "OPEN" }, { "key": "LOADED", "name": "LOADED" }, { "key": "MISSED", "name": "MISSED" }]);
+    page["transitions"].as_array_mut().unwrap().extend([
+        json!({ "from": "idle", "to": "loaded", "event": "LOADED" }),
+        json!({ "from": "idle", "to": "missed", "event": "MISSED" }),
+    ]);
+    program["orbitals"][2]["traits"][0]["stateMachine"]["transitions"] = json!([
+        { "from": "ready", "to": "ready", "event": "ROW_LIST", "guard": admits,
+          "effects": [["emit", "ROWS_LISTED", { "key": "@payload.key", "rows": [{ "id": "r1", "title": "t" }] }]] },
+        { "from": "ready", "to": "ready", "event": "ROW_LIST", "guard": ["not", admits],
+          "effects": [["emit", "STORE_FAILED", { "key": "@payload.key", "message": "refused" }]] }
+    ]);
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+    kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
+    // Signed in either way: the asking tab, or the program session itself.
+    let turn = match session {
+        Some(session) => kernel.host_turn(Some(session)),
+        None => kernel.program_turn(),
+    };
+    turn.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+    let progress = turn.start_dispatch("Page", None, "OPEN", Value::Null, None, None).expect("OPEN starts");
+    let outcomes = drive_blocking(&kernel, progress, &|request| panic!("the host was asked {request:?}")).expect("the dispatch ends");
+    let failures = outcomes
+        .iter()
+        .flat_map(|(_, result)| result.effect_results.iter())
+        .filter_map(|ran| match &ran.effect {
+            Effect::Emit { event, payload } if event == "MISSED" || event == "STORE_FAILED" => {
+                Some(format!("{event} {}", serde_json::to_value(payload).unwrap()))
+            }
+            _ => None,
+        })
+        .collect();
+    (turn.snapshot_trait("Page", None).state, failures)
+}
+
+#[test]
+fn c13_a_store_driver_sees_no_viewer_whoever_asked() {
+    let program_only = json!(["and", ["=", "@user.id", "anonymous"], ["=", "@user.program", true]]);
+    for asker in [Some("tab-1"), None] {
+        assert_eq!(fetch_through_guarded_driver(program_only.clone(), asker), ("loaded".to_string(), Vec::new()), "asked by {asker:?}");
+    }
+}
+
+/// `Ticket` is readable by the row its title names; the driver answers one row of the asker's and one of another's.
+#[test]
+fn control_c13_the_row_gate_filters_the_drivers_rows_for_the_asker() {
+    let mut program = serde_json::to_value(program(json!([["fetch", "Ticket", { "emit": { "success": "LOADED", "failure": "MISSED" } }]]))).unwrap();
+    program["orbitals"][0]["entity"]["read_policy"] = json!(["=", "@entity.title", "@user.id"]);
+    let page = &mut program["orbitals"][0]["traits"][0]["stateMachine"];
+    page["states"] = json!([{ "name": "idle", "isInitial": true }, { "name": "own" }, { "name": "other" }]);
+    page["events"] = json!([{ "key": "OPEN", "name": "OPEN" }, { "key": "LOADED", "name": "LOADED" }]);
+    let one = json!(["=", ["array/count", "@payload.data"], 1]);
+    page["transitions"].as_array_mut().unwrap().extend([
+        json!({ "from": "idle", "to": "own", "event": "LOADED", "guard": one }),
+        json!({ "from": "idle", "to": "other", "event": "LOADED", "guard": ["not", one] }),
+    ]);
+    program["orbitals"][2]["traits"][0]["stateMachine"]["transitions"] = json!([
+        { "from": "ready", "to": "ready", "event": "ROW_LIST",
+          "effects": [["emit", "ROWS_LISTED", { "key": "@payload.key", "rows": [{ "id": "r1", "title": "u1" }, { "id": "r2", "title": "u2" }] }]] }
+    ]);
+    let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, Default::default());
+    kernel.register_schema(from_json_value(&program).unwrap()).unwrap();
+    let turn = kernel.host_turn(Some("tab-1"));
+    turn.bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+    let progress = turn.start_dispatch("Page", None, "OPEN", Value::Null, None, None).expect("OPEN starts");
+    drive_blocking(&kernel, progress, &|request| panic!("the host was asked {request:?}")).expect("the dispatch ends");
+    assert_eq!(turn.snapshot_trait("Page", None).state, "own");
 }
 
 #[test]

@@ -89,7 +89,7 @@ fn root_of(path: &Path) -> Option<PathBuf> {
     drive.is_none().then(|| PathBuf::from("/"))
 }
 
-fn lexical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn lexical(path: &Path) -> Option<PathBuf> {
     let root = root_of(path)?;
     let mut out = root.clone();
     for component in path.components() {
@@ -116,7 +116,7 @@ fn too_many_links() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "too many levels of symbolic links")
 }
 
-fn resolve(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
+pub(crate) fn resolve(path: &Path, follow_last: bool) -> io::Result<PathBuf> {
     let unrooted = || io::Error::new(io::ErrorKind::InvalidInput, "not a drive or `/`-rooted path");
     let mut root = root_of(path).ok_or_else(unrooted)?;
     let mut queue: VecDeque<OsString> = VecDeque::new();

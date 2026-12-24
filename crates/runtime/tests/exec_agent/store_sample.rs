@@ -165,13 +165,13 @@ fn control_a_session_dispatch_of_a_route_trait_stays_a_viewer_step() {
     assert!(state["refused"]["error"].as_str().unwrap_or_default().contains("not-program-session"), "{state}");
 }
 
-/// `Note` is read only where `due` is "later"; the sampler's step is the viewer's when its trait says `stepOwner: viewer`.
-fn sampled_by(owner: &str) -> serde_json::Value {
+/// The sampler's step is the viewer's when its trait says `stepOwner: viewer`.
+fn sampled_by(owner: &str, read_policy: serde_json::Value) -> serde_json::Value {
     let schema: OrbitalSchema = from_json_value(&json!({
         "name": "Sample", "typeContractVersion": 1,
         "orbitals": [
             { "name": "Notes",
-              "entity": { "name": "Note", "persistence": "persistent", "read_policy": ["=", "@entity.due", "later"],
+              "entity": { "name": "Note", "persistence": "persistent", "read_policy": read_policy,
                   "fields": [{ "name": "id", "type": "string" }, { "name": "due", "type": "string" }] },
               "traits": [{ "name": "NoteList", "linkedEntity": "Note",
                   "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] },
@@ -204,16 +204,32 @@ fn sampled_dues(state: &serde_json::Value) -> Vec<&str> {
     dues
 }
 
+fn later_only() -> serde_json::Value {
+    json!(["=", "@entity.due", "later"])
+}
+
+fn later_or_the_program() -> serde_json::Value {
+    json!(["or", ["=", "@user.program", true], later_only()])
+}
+
 #[test]
 fn q6_a_sample_of_a_read_scoped_entity_returns_only_rows_the_step_may_read() {
-    let state = sampled_by("viewer");
-    assert_eq!(sampled_dues(&state), ["later"], "{state}");
+    for policy in [later_only(), later_or_the_program()] {
+        let state = sampled_by("viewer", policy);
+        assert_eq!(sampled_dues(&state), ["later"], "{state}");
+    }
 }
 
 #[test]
 fn control_q6_a_program_owned_step_samples_every_row() {
-    let state = sampled_by("program");
+    let state = sampled_by("program", later_or_the_program());
     assert_eq!(sampled_dues(&state), ["2026-12-01", "later", "soon"], "{state}");
+}
+
+#[test]
+fn r3_a_program_owned_sample_is_scoped_where_the_policy_does_not_name_the_program() {
+    let state = sampled_by("program", later_only());
+    assert_eq!(sampled_dues(&state), ["later"], "{state}");
 }
 
 /// A guest whose `Note` only the program reads, sampled through `store/sample { guest }` by a step `owner` owns.

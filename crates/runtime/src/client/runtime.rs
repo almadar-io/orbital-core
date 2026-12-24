@@ -125,8 +125,8 @@ impl OrbitalClientRuntime {
     }
 
     /// Cache entity data
-    pub fn cache_entity(&self, entity_type: &str, _entity_id: &str, data: Value) {
-        let _ = self.kernel.entity_source().create(entity_type, &data);
+    pub fn cache_entity(&self, entity_type: &str, entity_id: &str, data: Value) {
+        let _ = self.kernel.entity_source().write(entity_type, entity_id, &data);
     }
 
     /// Get cached entity data

@@ -1,8 +1,8 @@
 //! The `sys` family: monotonic clock, users, system information and desktop actions. `os/watch-cron` is an
 //! unbounded stream a synchronous answerer cannot serve, so it answers `unsupported`.
 //!
-//! Information that a host cannot provide answers `unsupported` with the reason; no value is invented. Reads
-//! are bounded ([`MAX_READ`]). `os/cpu-usage` is one reading of the cumulative counters, so `percent` is the
+//! Information that a host cannot provide answers `unsupported` with the reason; no value is invented. A system
+//! file larger than [`MAX_READ`] is refused, never cut. `os/cpu-usage` is one reading of the cumulative counters, so `percent` is the
 //! average load since boot: the skeleton keeps no per-host state across asks to sample a delta from.
 //! Desktop actions run fixed tools with an argument array, never a shell; an absent tool is `unsupported`.
 #[cfg(not(feature = "std"))]
@@ -64,20 +64,32 @@ fn missing(op: OsOp, path: &str, e: &std::io::Error) -> OsError {
     }
 }
 
+/// The whole file, or `None` when it is larger than [`MAX_READ`]: never a prefix.
+fn read_capped(path: &str) -> std::io::Result<Option<String>> {
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?.take(MAX_READ + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_READ {
+        return Ok(None);
+    }
+    String::from_utf8(raw)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn read_small(op: OsOp, path: &str) -> Result<String, OsError> {
-    let file = std::fs::File::open(path).map_err(|e| missing(op, path, &e))?;
-    let mut out = String::new();
-    file.take(MAX_READ)
-        .read_to_string(&mut out)
-        .map_err(|e| missing(op, path, &e))?;
-    Ok(out)
+    read_capped(path)
+        .map_err(|e| missing(op, path, &e))?
+        .ok_or_else(|| {
+            err(
+                op,
+                OsErrorKind::Invalid,
+                format!("{path} is too large: it exceeds the {MAX_READ}-byte (1 MiB) cap"),
+            )
+        })
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut out = String::new();
-    file.take(MAX_READ).read_to_string(&mut out).ok()?;
-    Some(out.trim().to_string())
+    Some(read_capped(path).ok()??.trim().to_string())
 }
 
 fn read_f64(path: &str) -> Option<f64> {

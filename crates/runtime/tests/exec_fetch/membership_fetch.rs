@@ -407,10 +407,14 @@ fn a_single_persist_read_with_a_membership_fault_fails_the_same_way_as_one_in_a_
     }
 }
 
-/// `ChatMessage` created only by the program (`@create server` beside a `@create` that reads `@held`), `Chat` a `boot`
-/// trait stating `stepOwner: program`, so its step is the program's.
-fn program_created_schema() -> OrbitalSchema {
-    let mut program = serde_json::to_value(schema_creating_under(held())).unwrap();
+fn program_or_member() -> serde_json::Value {
+    json!(["or", ["=", "@user.program", true], held()])
+}
+
+/// `ChatMessage` under `@create server` and `create_policy`, both of which must hold, `Chat` a `boot` trait stating
+/// `stepOwner: program`, so its step is the program's.
+fn program_created_schema(create_policy: serde_json::Value) -> OrbitalSchema {
+    let mut program = serde_json::to_value(schema_creating_under(create_policy)).unwrap();
     program["orbitals"][0]["entity"]["access_waivers"] = json!({ "create_server": "the program creates it" });
     program["orbitals"][0]["traits"][0]["config"] =
         json!({ "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } });
@@ -437,18 +441,23 @@ fn a_probe_fails_on_any_unreadable_membership_even_where_the_write_is_judged() {
     assert!(matches!(write.outcome, EffectOutcome::Failed) && write.unevaluated, "{write:?}");
     assert!(failed_probe(&probe), "{probe:?}");
     assert_fixed_membership_failure(&probe);
-    let (write, probe) = write_and_probe(program_created_schema(), true, None);
-    assert!(matches!(write.outcome, EffectOutcome::Executed), "the program's create asks no `@create`: {write:?}");
+    let (write, probe) = write_and_probe(program_created_schema(program_or_member()), true, None);
+    assert!(matches!(write.outcome, EffectOutcome::Executed), "the program holds no membership to read: {write:?}");
     assert!(failed_probe(&probe), "{probe:?}");
 }
 
 #[test]
 fn control_a_probe_answers_and_the_write_lands_when_the_memberships_read() {
-    for (schema, session) in [(schema_creating_under(json!(["or", own(), held()])), Some("ann")), (program_created_schema(), None)] {
-        let (write, probe) = write_and_probe(schema, false, session);
+    for create_policy in [json!(["or", own(), held()]), held()] {
+        let (write, probe) = write_and_probe(schema_creating_under(create_policy), false, Some("ann"));
         assert!(matches!(write.outcome, EffectOutcome::Executed), "{write:?}");
         assert_eq!(probe.return_value, Some(v(json!({ "allowed": true }))), "{probe:?}");
     }
+    let (write, probe) = write_and_probe(program_created_schema(program_or_member()), false, None);
+    assert!(matches!(write.outcome, EffectOutcome::Executed), "{write:?}");
+    assert_eq!(probe.return_value, Some(v(json!({ "allowed": false }))), "`@create server` refuses the viewer the probe asks about: {probe:?}");
+    let (unnamed, _) = write_and_probe(program_created_schema(held()), false, None);
+    assert_eq!(unnamed.code, Some(ServerEffectCode::Denied), "a rule that does not name the program refuses it: {unnamed:?}");
 }
 
 /// `ChatMessage` whose entity `@update` never reads `@held`, its `body` under `rule` when there is one.

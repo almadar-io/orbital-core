@@ -95,7 +95,7 @@ impl IoPort {
     pub(super) fn push_writes(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
         let source_writes = self.kernel_answers() && {
             let declared = self.write_capabilities.read();
-            batch.ops.iter().all(|op| !declared.contains_key(op.entity_type()))
+            batch.ops.iter().all(|op| !declared.contains_key(op.entity_type()) && !self.store_bound(op.entity_type()))
         };
         let commits = !source_writes && {
             let declared = self.write_capabilities.read();

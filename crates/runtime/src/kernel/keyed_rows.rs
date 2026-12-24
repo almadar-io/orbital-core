@@ -277,6 +277,31 @@ impl crate::kernel::Turn<'_> {
     /// Create the row of `trait_name`'s entity named `row` (its `id` is the key, every other field a declared
     /// default) unless the entity already holds it.
     pub(super) fn create_keyed_row(&self, trait_name: &str, row: &str) -> Result<(), Fault> {
+        match self.made_keyed_row(trait_name, row)? {
+            None => Ok(()),
+            Some(refusal) => Err(KernelError::Internal(refusal).into()),
+        }
+    }
+
+    /// [`Self::create_keyed_row`] for a listener's delivery: a refused `@create` is that delivery's `denied` refusal,
+    /// queued for `emitter`'s declared listeners, and `false`. The sender's step and its other deliveries stand.
+    pub(super) fn create_row_for_delivery(
+        &self,
+        trait_name: &str,
+        row: &str,
+        event: &str,
+        emitter: &str,
+        out: &mut Vec<CascadeItem>,
+    ) -> Result<bool, Fault> {
+        let Some(reason) = self.made_keyed_row(trait_name, row)? else { return Ok(true) };
+        let refused = self.refusal_of(trait_name, event, orbital_core_base::envelope::DeliverRefusalKind::Denied);
+        tracing::warn!(trait_name, event, row, envelope = %refused.id, %reason, "kernel: a keyed delivery was refused at @create");
+        self.queue_refusal(&self.kernel().emit_source(emitter), emitter, &refused, out);
+        Ok(false)
+    }
+
+    /// Make the row unless it is held; `Some` is the refusal of the entity's `@create`.
+    fn made_keyed_row(&self, trait_name: &str, row: &str) -> Result<Option<String>, Fault> {
         let entity_type = self.kernel().entity_type_of(trait_name);
         let io = self.step_io();
         let found = io.find(&entity_type, row);
@@ -284,17 +309,63 @@ impl crate::kernel::Turn<'_> {
             return Err(Fault::Suspended);
         }
         if found.map_err(KernelError::Internal)?.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let id: ValueMap = ValueMap::from_iter([("id".into(), Value::string(row.to_string()))]);
         let made = self.kernel().new_rows(&entity_type, &[Value::object(id)]).remove(0);
+        let made = match self.admitted_keyed_row(trait_name, &entity_type, made)? {
+            Ok(made) => made,
+            Err(refusal) => return Ok(Some(refusal)),
+        };
         let created = io.create(&entity_type, &made);
         if io.suspended() {
             return Err(Fault::Suspended);
         }
         created.map_err(KernelError::Internal)?;
         self.kernel().rows.note_row_written(&entity_type);
-        Ok(())
+        Ok(None)
+    }
+
+    /// `made` as the entity's `@create` admits it for the step's actor, through the one plan of a write; the inner
+    /// `Err` is the policy's refusal.
+    fn admitted_keyed_row(&self, trait_name: &str, entity_type: &str, made: Value) -> Result<Result<Value, String>, Fault> {
+        use crate::entity_access::{directives_of, held_rules_of, plan_write, Existing, WriteActor, WriteMode, WritePlan};
+        use orbital_core_base::effect_types::PersistOperation;
+        use orbital_core_base::schema::types::StepOwner;
+        use orbital_core_eval::evaluator::context::{BindingContextBuilder, StepRole};
+
+        let table = self.kernel().program().entity_policies.clone();
+        let Some(policies) = table.get(entity_type) else {
+            return Ok(Ok(made));
+        };
+        let declared = self.kernel().program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
+        let program_step = match &declared {
+            Some(owner) => *owner == StepOwner::Program,
+            None => self.program_step(),
+        };
+        let user = self.step_user_value(declared)?;
+        let mut ctx = self.with_viewer_i18n(BindingContextBuilder::new()).build();
+        ctx.set_user(user);
+        ctx.now = Some(self.stamp_now());
+        let role = StepRole { program_step, ..ctx.step_role().clone() };
+        ctx.set_step_role(role);
+        let held_rules = held_rules_of(policies, PersistOperation::Create);
+        let mut rules = directives_of(policies, PersistOperation::Create);
+        rules.extend(&held_rules);
+        let io = self.step_io();
+        let bound = self.kernel().held_read_from(&io, &rules, &ctx);
+        if io.suspended() {
+            return Err(Fault::Suspended);
+        }
+        let bound = bound.map_err(|fault| KernelError::Internal(fault.to_string()))?;
+        let actor = WriteActor {
+            program_step,
+            unbound: bound.step_role().run_unbound(),
+            roster: self.kernel().keeps_roster(),
+            exempt_anonymous: program_step,
+        };
+        let asked = WritePlan { policies: Some(policies), entity: entity_type, op: PersistOperation::Create, data: &made, existing: Existing::Absent, actor, mode: WriteMode::Ask };
+        Ok(plan_write(asked, &bound).map(|planned| planned.data).map_err(|denied| denied.into_message()))
     }
 
     /// Queue the `DELIVERY_REJECTED` of a delivery whose key was refused for the emitter's declared listeners.
@@ -533,9 +604,6 @@ impl crate::kernel::Turn<'_> {
         self.forget_row_deadlines(trait_name, row);
         #[cfg(feature = "wire-drivers")]
         self.end_socket_holder_row(trait_name, row);
-        if self.thread_session().is_none() {
-            self.kernel().forget_row_asker(trait_name, row);
-        }
         self.kernel().notify_proc_down(&super::process::ProcessId::Row(self.kernel().row_owner(trait_name), row.into()), "ended", None);
         deleted.map_err(KernelError::Internal)?;
         Ok(())

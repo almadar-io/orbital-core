@@ -195,6 +195,30 @@ fn cache_rekey_aliases_share_table_and_atomic_rollback_crosses_tables() {
 }
 
 #[test]
+fn c60_the_built_in_store_refuses_a_taken_id() {
+    let cache = InMemoryEntityCache::new();
+    let row = |v: Json| -> Value { from_json_value(&v).unwrap() };
+    cache.create("Item", &row(json!({"id":"a","n":1.0}))).unwrap();
+    let err = cache.create("Item", &row(json!({"id":"a","m":2.0}))).expect_err("the id is taken");
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(
+        serde_json::to_value(&*cache.read("Item", "a").unwrap()).unwrap(),
+        json!({"id":"a","n":1.0})
+    );
+}
+
+#[test]
+fn control_c60_upsert_replaces() {
+    let cache = InMemoryEntityCache::new();
+    let upsert = |data: Json| op(json!({"kind":"upsert","entityType":"Item","data":data}));
+    for data in [json!({"id":"a","n":1.0}), json!({"id":"a","n":2.0})] {
+        assert!(cache.write_where(&upsert(data)).unwrap().unwrap().applied());
+    }
+    assert_eq!(cache.list("Item").unwrap().len(), 1);
+    assert_eq!(cache.read("Item", "a").unwrap().as_object().unwrap()["n"], Value::Number(2.0));
+}
+
+#[test]
 fn failed_writes_do_not_create_an_observable_empty_table() {
     let store = MemoryStoreApi::new();
     let before = store.snapshot().unwrap();

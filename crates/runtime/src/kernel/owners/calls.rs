@@ -211,6 +211,16 @@ impl RuntimeKernel {
         }
         self.owner_pool().row_id(trait_name, row)
     }
+
+    /// The process that owns `trait_name`'s instance on `row` for work of `session`, decided by the trait's placement and
+    /// never by who asked: a scheduled row's own, the session's for a trait with one instance per session, else the
+    /// program's.
+    pub(crate) fn owner_of_instance(&self, trait_name: &str, row: &str, session: Option<&str>) -> ProcessId {
+        match (self.owner_of_site(trait_name, row), session) {
+            (ProcessId::Program, Some(session)) if self.owner_class(trait_name) == OwnerClass::Session => ProcessId::viewer(session),
+            (owner, _) => owner,
+        }
+    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -250,8 +260,8 @@ impl crate::kernel::Turn<'_> {
         // A store call's work reaches every other owner by a call, the Program included (G-ORBITAL-CORE-339).
         let store_call_work = self.mailbox().is_some_and(|mailbox| mailbox.process.is_store_call());
         let here = if store_call_work { None } else { self.owner_index() };
-        let owner = self.owner_of(pool, trait_name, row, session);
         let row_name = row.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
+        let owner = self.kernel().owner_of_instance(trait_name, row_name, session.filter(|_| self.owner_index().is_some()));
         if store_call_work {
             return self.crossing(pool, trait_name, row, owner, parks, true);
         }
@@ -288,19 +298,6 @@ impl crate::kernel::Turn<'_> {
             return Err(RuntimeKernel::refused_nested(trait_name, row, &owner, self.owner_index(), true));
         }
         Ok(UnitOwner::Call(Arc::clone(pool), owner))
-    }
-
-    /// The owner of `trait_name`'s state on `row` as stepped by a unit `in_session` (a viewer's session, not the program
-    /// session): a program-wide row's scheduler, the session's scheduler for a trait with one instance per session while
-    /// the unit steps in a session, else the program's kernel (`None`).
-    fn owner_of(&self, pool: &OwnerPool, trait_name: &str, row: Option<&str>, session: Option<&str>) -> ProcessId {
-        if let Some(row) = row.filter(|row| *row != crate::process_result::RUNTIME_SINGLETON && self.kernel().scheduled_rows(trait_name)) {
-            return pool.row_id(trait_name, row);
-        }
-        match session {
-            Some(session) if self.kernel().owner_class(trait_name) == OwnerClass::Session && self.owner_index().is_some() => ProcessId::viewer(session),
-            _ => ProcessId::Program,
-        }
     }
 
     /// Send `unit` to owner `to` (a row kernel, or the program's kernel for `None`); its reply lands in the pending call.

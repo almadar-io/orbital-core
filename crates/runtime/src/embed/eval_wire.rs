@@ -369,7 +369,7 @@ pub(crate) fn scope_rows(
     entity_type: &str,
 ) -> Result<Vec<Value>, String> {
     let policies = EntityAccessPolicies { read: policy, read_server: rule.server, ..EntityAccessPolicies::default() };
-    let scope = read_gate(Some(&policies), entity_type, ReadSite { program_step: rule.program_step, client_step: rule.client_step });
+    let scope = read_gate(Some(&policies), entity_type, ReadSite { client_step: rule.client_step });
     let policy = match scope {
         ReadScope::Refused(message) => return Err(message),
         ReadScope::Scoped(policy) => Some(policy),

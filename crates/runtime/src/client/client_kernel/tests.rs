@@ -3958,6 +3958,44 @@ fn a_finished_sign_out_drops_the_held_credential_and_names_where_the_program_sta
     assert!(viewer_changes(&outs).is_empty(), "the host's own report of the same sign-out is no second change: {outs:?}");
 }
 
+fn ends_host_credential(op: &str) -> bool {
+    orbital_core_base::language::registry::try_get_operator(op).expect("an installed operator").ends_host_credential
+}
+
+#[test]
+fn c14_an_operator_without_the_fact_clears_nothing_when_it_succeeds() {
+    use crate::kernel::page_circuit::HostCredential;
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    for op in ["auth/sign-in", "auth/consent"] {
+        assert!(!ends_host_credential(op), "{op}");
+        port.post(ClientIn::HostAsked { op: op.into(), succeeded: true });
+        port.run(0);
+        let outs = taken(&port);
+        assert!(viewer_changes(&outs).is_empty(), "{op}: {outs:?}");
+        assert!(!outs.iter().any(|out| matches!(out, ClientOut::KeepIdentity { identity: None })), "{op}: {outs:?}");
+        assert_eq!(port.kernel().embedded().kernel().host_credential(), Some(HostCredential::Held), "{op}");
+    }
+}
+
+#[test]
+fn control_c14_sign_out_carries_the_fact_and_clears_the_kept_identity() {
+    use crate::kernel::page_circuit::HostCredential;
+    assert!(ends_host_credential("auth/sign-out"));
+    let port = gated_port();
+    port.post(ClientIn::Credential { credential: HostCredential::Held, subject: None });
+    port.post(navigate("/notes"));
+    port.run(0);
+    taken(&port);
+    port.post(ClientIn::HostAsked { op: "auth/sign-out".into(), succeeded: true });
+    port.run(0);
+    let outs = taken(&port);
+    assert!(outs.iter().any(|out| matches!(out, ClientOut::KeepIdentity { identity: None })), "{outs:?}");
+}
+
 #[test]
 fn another_viewer_signed_in_before_the_restart_lands_on_the_page_that_was_open() {
     use crate::kernel::page_circuit::HostCredential;

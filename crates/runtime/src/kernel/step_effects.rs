@@ -20,11 +20,10 @@ pub(super) enum RunTrace {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// `ctx` as the running step's effects read it: where the step runs and whether its trait is the guest's declared seed
-    /// writer, on top of the program-step flag and run its context already carries. A trait's declared `stepOwner` decides
-    /// the flag first.
+    /// `ctx` as the running step's effects read it: where the step runs, on top of the program-step flag and run its
+    /// context already carries. A trait's declared `stepOwner` decides the flag first.
     fn step_effects_context<'a>(&self, ctx: &'a BindingContext) -> std::borrow::Cow<'a, BindingContext> {
-        let (client_step, seed_writer) = (self.step_runs_in_client(), self.step_is_seed_writer());
+        let client_step = self.step_runs_in_client();
         let role = ctx.step_role();
         let owner = self.step_declared_owner();
         let program_step = self.authority_or(role.program_step);
@@ -33,7 +32,7 @@ impl crate::kernel::Turn<'_> {
             Value::Object(fields) => !fields.contains_key("program"),
             _ => !program_step,
         };
-        if role.client_step == client_step && role.seed_writer == seed_writer && role.program_step == program_step && role.owner == owner && fact_holds {
+        if role.client_step == client_step && role.program_step == program_step && role.owner == owner && fact_holds {
             return std::borrow::Cow::Borrowed(ctx);
         }
         let mut stepped = match &*ctx.user {
@@ -48,7 +47,7 @@ impl crate::kernel::Turn<'_> {
             }
             _ => ctx.clone(),
         };
-        stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, seed_writer, program_step, owner, ..role.clone() });
+        stepped.set_step_role(orbital_core_eval::evaluator::context::StepRole { client_step, program_step, owner, ..role.clone() });
         std::borrow::Cow::Owned(stepped)
     }
 
@@ -363,10 +362,6 @@ impl crate::kernel::Turn<'_> {
             }
         }
         found
-    }
-
-    fn step_is_seed_writer(&self) -> bool {
-        !self.step_is_tick() && self.scratch().step_site.read().as_ref().is_some_and(|(trait_name, _)| self.kernel().is_seed_writer(trait_name))
     }
 
     /// The owner the running step's trait states by its `stepOwner` knob (EXEC-OWNER-1); a tick's step states only `program`.
@@ -881,10 +876,109 @@ impl crate::kernel::Turn<'_> {
 
     /// Run `effect` unless the program's egress refuses the url it leaves for.
     fn execute_gated(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
-        match self.leaving_url_refusal(effect).or_else(|| self.substrate_session_refusal(effect)) {
-            Some(refused) => refused,
-            None => self.kernel().effect_executor.execute(effect, ctx),
+        if let Some(refused) = self.leaving_url_refusal(effect).or_else(|| self.substrate_session_refusal(effect)) {
+            return refused;
         }
+        match self.behavior_file_read(effect) {
+            Ok(None) => self.kernel().effect_executor.execute(effect, ctx),
+            Ok(Some(placed)) => {
+                let mut result = self.kernel().effect_executor.execute(&placed, ctx);
+                result.effect = effect.clone();
+                result
+            }
+            Err(refused) => *refused,
+        }
+    }
+
+    /// Every call that reads the behaviors its value names passes their `fs` read grants here. A
+    /// `behavior/describe|source|resolve` naming a file carries the absolute path that was judged as `judgedPath`,
+    /// beside `behavior` as written, and the port reads that path; a caller's own `judgedPath` never passes. `None` for
+    /// a call passed on as written. A server kernel judges, where it is read.
+    fn behavior_file_read(&self, effect: &Effect) -> Result<Option<Effect>, Box<EffectResult>> {
+        let Effect::Custom { name, args, .. } = effect else { return Ok(None) };
+        let client = self.kernel().effect_executor.environment().is_client();
+        match name.as_str() {
+            "behavior/describe" | "behavior/source" | "behavior/resolve" => {
+                let judged = if client { None } else { self.judged_behavior_path(effect, name, args)? };
+                Ok(with_judged_path(effect, judged))
+            }
+            "program/compose" | "behavior/dependencies" if !client => {
+                let programs = args.first().map(|value| value.as_boxed_list().unwrap_or(std::slice::from_ref(value))).unwrap_or_default();
+                match programs.iter().flat_map(imported_specifiers).find(|specifier| !self.import_is_granted(specifier)) {
+                    Some(specifier) => Err(ungranted_read(effect, name, &specifier)),
+                    None => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The file a behavior value names, judged against the `fs` read grants; `None` when it names no file.
+    fn judged_behavior_path(&self, effect: &Effect, name: &str, args: &[Value]) -> Result<Option<String>, Box<EffectResult>> {
+        use orbital_core_base::schema::behavior_value::{specifier_member, specifier_source, SpecifierSource};
+        let Some(behavior) = args.first().and_then(|value| value.get_path("behavior")) else { return Ok(None) };
+        let Some(specifier) = behavior.as_str() else { return Ok(None) };
+        // The port appends `.orbitals.<orbital>`: a value that is not a member name would name another file.
+        let orbital = args.first().and_then(|value| value.get_path("orbital")).and_then(|v| v.as_str().map(str::to_string));
+        let names_a_member = orbital.is_none_or(|orbital| specifier_member(&format!("_.orbitals.{orbital}")).0 == "_");
+        let granted = match specifier_source(specifier) {
+            SpecifierSource::Installed => return Ok(None),
+            SpecifierSource::File(path) if names_a_member => self.granted_behavior_file(path),
+            SpecifierSource::File(_) | SpecifierSource::Scoped => None,
+        };
+        match granted {
+            Some(file) => Ok(Some(file)),
+            None => Err(ungranted_read(effect, name, specifier)),
+        }
+    }
+
+    /// Whether the port may read the import `specifier` as written: it takes a relative one from the process folder, so
+    /// a relative path is granted only where that is the folder the grant is judged from.
+    fn import_is_granted(&self, specifier: &str) -> bool {
+        use orbital_core_base::schema::behavior_value::{specifier_source, SpecifierSource};
+        match specifier_source(specifier) {
+            SpecifierSource::Installed => true,
+            SpecifierSource::Scoped => false,
+            SpecifierSource::File(path) => self.read_where_judged(path) && self.granted_behavior_file(path).is_some(),
+        }
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32"), any(unix, windows)))]
+    fn read_where_judged(&self, path: &str) -> bool {
+        std::path::Path::new(path).is_absolute()
+            || std::env::current_dir().is_ok_and(|cwd| self.kernel().os_anchors().start.as_ref() == Some(&cwd))
+    }
+
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"), any(unix, windows))))]
+    fn read_where_judged(&self, _path: &str) -> bool {
+        false
+    }
+
+    /// The absolute `.orb` the loader is handed for the file `named`, when the running orbital's `fs` read grants cover
+    /// it and its `.lolo` source, as written and as their links resolve (as an `os/fs` read is judged).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32"), any(unix, windows)))]
+    fn granted_behavior_file(&self, named: &str) -> Option<String> {
+        use crate::os_host::fs::ops::{lexical, resolve};
+        use orbital_core_base::os_grants::FsMode;
+        let (orbital, _) = self.caller_position();
+        let anchors = self.kernel().os_anchors();
+        let (grants, _) = self.kernel().os_grants_of(orbital.as_deref()).resolve_anchors(&anchors);
+        let named = std::path::Path::new(named);
+        let placed = if named.is_absolute() { named.to_path_buf() } else { anchors.start.as_ref()?.join(named) };
+        let normal = lexical(&placed)?;
+        let orb = if normal.extension().is_some_and(|e| e == "orb") { normal } else { normal.with_extension("orb") };
+        let covers = |path: &std::path::Path| grants.fs_allows_at(path, FsMode::Read, &anchors);
+        for read in [orb.clone(), orb.with_extension("lolo")] {
+            if !covers(&read) || !covers(&resolve(&read, true).ok()?) {
+                return None;
+            }
+        }
+        orb.into_os_string().into_string().ok()
+    }
+
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"), any(unix, windows))))]
+    fn granted_behavior_file(&self, _named: &str) -> Option<String> {
+        None
     }
 
     /// A substrate trace read, or a read for the `clientId` its options name: failed `denied` when this step may not.
@@ -1062,6 +1156,52 @@ impl crate::kernel::Turn<'_> {
 }
 
 /// `let` / `do` / `if` / `when`: control flow whose body effects are traced under it.
+/// The behaviors a program value has the port load: its `uses` and its orbital values' `behavior`, its own and each
+/// orbital's.
+fn imported_specifiers(program: &Value) -> Vec<String> {
+    fn of(node: &Value, found: &mut Vec<String>) {
+        found.extend(node.get_path("behavior").and_then(|v| v.as_str().map(str::to_string)));
+        if let Some(uses) = node.get_path("uses") {
+            let froms = uses.as_boxed_list().into_iter().flatten().filter_map(|u| u.get_path("from"));
+            found.extend(froms.filter_map(|v| v.as_str().map(str::to_string)));
+        }
+    }
+    let mut found = Vec::new();
+    of(program, &mut found);
+    if let Some(orbitals) = program.get_path("orbitals") {
+        for orbital in orbitals.as_boxed_list().into_iter().flatten() {
+            of(orbital, &mut found);
+        }
+    }
+    found
+}
+
+/// `effect` with its value's `judgedPath` set to `judged` and any other removed; `None` when that changes nothing.
+fn with_judged_path(effect: &Effect, judged: Option<String>) -> Option<Effect> {
+    let Effect::Custom { name, args, key, emit } = effect else { return None };
+    let fields = args.first().and_then(Value::as_object)?;
+    if judged.is_none() && !fields.iter().any(|(k, _)| k.as_str() == "judgedPath") {
+        return None;
+    }
+    let value = Value::object(orbital_core_base::value::ValueMap::from_iter(
+        fields
+            .iter()
+            .filter(|(k, _)| k.as_str() != "judgedPath")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(judged.map(|path| ("judgedPath".into(), Value::String(path.into())))),
+    ));
+    let mut args = args.clone();
+    args[0] = value;
+    Some(Effect::Custom { name: name.clone(), args, key: key.clone(), emit: emit.clone() })
+}
+
+fn ungranted_read(effect: &Effect, name: &str, specifier: &str) -> Box<EffectResult> {
+    let failure = crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Denied, format!("{name}: no fs read grant covers {specifier:?}"));
+    let mut refused = EffectResult::failed(effect.clone(), &failure.message);
+    refused.return_value = Some(Value::array(failure.errors));
+    Box::new(refused)
+}
+
 fn is_compound(expr: &SExpression) -> bool {
     matches!(expr, SExpression::Array(items)
         if matches!(items.first(), Some(SExpression::String(head)) if matches!(head.as_str(), "let" | "do" | "if" | "when")))
@@ -1325,29 +1465,6 @@ impl Drop for EffectPeak {
 }
 
 #[cfg(test)]
-mod seed_writer_step_tests {
-    use super::*;
-    use crate::entity_source::{EntitySource, InMemoryEntityCache};
-    use orbital_core_base::effect_types::RuntimeEnvironment;
-
-    fn kernel() -> Arc<RuntimeKernel> {
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
-        kernel.set_seed_writer(Some("Seeder".to_string()));
-        kernel
-    }
-
-    #[test]
-    fn a_tick_of_a_seed_writing_trait_is_not_a_seed_writer_but_its_event_entry_is() {
-        let kernel = kernel();
-        let turn = kernel.program_turn();
-        *turn.scratch().step_site.write() = Some(("Seeder".to_string(), false));
-        assert!(turn.step_is_seed_writer(), "control: the event entry of the seed writer");
-        let _tick = turn.enter_tick_step();
-        assert!(!turn.step_is_seed_writer(), "a tick of the seed writer");
-    }
-}
-
-#[cfg(test)]
 mod nested_run_tests {
     use super::*;
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
@@ -1472,6 +1589,166 @@ mod call_key_fault_tests {
 
     fn emits(results: &[EffectResult], name: &str) -> bool {
         results.iter().any(|r| matches!(&r.effect, Effect::Emit { event, .. } if event.as_str() == name))
+    }
+
+    fn describe_with_fs_grant(behavior: &str) -> Vec<EffectResult> {
+        describe_started_in("/srv/start", behavior)
+    }
+
+    fn describe_started_in(start: &str, behavior: &str) -> Vec<EffectResult> {
+        describe_on(start, behavior, Default::default())
+    }
+
+    #[derive(Default)]
+    struct AskedBehaviors(std::sync::Mutex<Vec<String>>);
+
+    impl crate::effects::SubstrateHandler for AskedBehaviors {
+        fn run(&self, _op: &str, args: &[Value]) -> Result<Value, crate::effects::SubstrateFailure> {
+            for field in ["behavior", "judgedPath"] {
+                let asked = args.first().and_then(|v| v.get_path(field)).and_then(|b| b.as_str().map(str::to_string));
+                self.0.lock().expect("asked").extend(asked);
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    fn describe_on(start: &str, behavior: &str, config: crate::kernel::KernelConfig) -> Vec<EffectResult> {
+        reading_on(start, "behavior/describe", serde_json::json!({ "behavior": behavior }), config)
+    }
+
+    fn reading_on(start: &str, op: &str, value: serde_json::Value, config: crate::kernel::KernelConfig) -> Vec<EffectResult> {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, config);
+        kernel.set_os_anchors(orbital_core_base::os_grants::OsAnchors { start: Some(start.into()), ..Default::default() });
+        let schema = orbital_core_base::json_value::from_json_value::<orbital_core_base::schema::OrbitalSchema>(&serde_json::json!({
+            "name": "p",
+            "typeContractVersion": 1,
+            "osGrants": { "fs": [{ "glob": "./mine/**", "modes": ["read"] }] },
+            "orbitals": [{ "name": "O", "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }, "pages": [], "traits": [] }]
+        }))
+        .expect("a schema");
+        kernel.register_schema(schema).expect("registers");
+        let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!([op, value, { "emit": { "success": "OK", "failure": "BAD" } }])).expect("an effect");
+        let (results, _, _, _, _) = kernel.program_turn().execute_effects_traced(&[effect], &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
+        results
+    }
+
+    fn refused_for_the_grant(results: &[EffectResult]) -> bool {
+        results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("no fs read grant covers")))
+    }
+
+    #[test]
+    fn c10_a_behavior_path_without_an_fs_grant_is_refused() {
+        for path in ["./theirs/app", "../mine/app", "./mine/../theirs/app", "/srv/theirs/app"] {
+            let results = describe_with_fs_grant(path);
+            assert!(refused_for_the_grant(&results) && emits(&results, "BAD") && !emits(&results, "OK"), "{path}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn control_c10_a_granted_path_is_read() {
+        for behavior in ["./mine/app", "std/behaviors/std-list"] {
+            let results = describe_with_fs_grant(behavior);
+            assert!(!results.is_empty() && !refused_for_the_grant(&results), "{behavior}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn c10_an_absolute_or_parent_path_under_a_granted_root_is_read() {
+        for path in ["/srv/start/mine/app", "../start/mine/app"] {
+            let results = describe_started_in("/srv/start", path);
+            assert!(!results.is_empty() && !refused_for_the_grant(&results), "{path}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn c10_a_bare_or_scoped_file_name_without_an_fs_grant_is_refused() {
+        for path in ["secret", "secret.lolo", "secret.traits.View", "@kits/secret.lolo"] {
+            let results = describe_with_fs_grant(path);
+            assert!(refused_for_the_grant(&results), "{path}: {results:?}");
+        }
+    }
+
+    fn importing(op: &str, from: &str) -> Vec<EffectResult> {
+        let program = serde_json::json!({ "name": "q", "orbitals": [{ "name": "Q", "uses": [{ "from": from, "as": "A" }] }] });
+        let value = if op == "program/compose" { serde_json::json!([program]) } else { program };
+        reading_on("/srv/start", op, value, Default::default())
+    }
+
+    #[test]
+    fn c10_an_import_of_an_ungranted_file_is_refused() {
+        for op in ["program/compose", "behavior/dependencies"] {
+            for from in ["./theirs/app", "/srv/theirs/app", "secret", "@kits/secret"] {
+                let results = importing(op, from);
+                assert!(refused_for_the_grant(&results), "{op} {from}: {results:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_c10_a_granted_or_installed_import_is_loaded() {
+        for op in ["program/compose", "behavior/dependencies"] {
+            for from in ["std/behaviors/std-list", "/srv/start/mine/app"] {
+                let results = importing(op, from);
+                assert!(!results.is_empty() && !refused_for_the_grant(&results), "{op} {from}: {results:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn c10_an_orbital_name_that_reaches_another_file_is_refused() {
+        let value = |orbital: &str| serde_json::json!({ "behavior": "./mine/app", "orbital": orbital });
+        let escaped = reading_on("/srv/start", "behavior/describe", value("a/../../theirs/secret.orbitals.X"), Default::default());
+        assert!(refused_for_the_grant(&escaped), "{escaped:?}");
+        let named = reading_on("/srv/start", "behavior/describe", value("Shop"), Default::default());
+        assert!(!named.is_empty() && !refused_for_the_grant(&named), "control: {named:?}");
+    }
+
+    #[test]
+    fn control_c10_an_installed_name_needs_no_grant() {
+        for behavior in ["almadar-std/std-list", "almadar-std/std-list.traits.ListView", "@std/atoms/std-list.lolo"] {
+            let results = describe_with_fs_grant(behavior);
+            assert!(!results.is_empty() && !refused_for_the_grant(&results), "{behavior}: {results:?}");
+        }
+    }
+
+    #[test]
+    fn c10_the_port_reads_the_path_the_grant_was_judged_on() {
+        let asked = Arc::new(AskedBehaviors::default());
+        let config = crate::kernel::KernelConfig { substrate_handler: Some(asked.clone()), ..Default::default() };
+        describe_on("/srv/start", "./mine/app.traits.View", config);
+        assert_eq!(*asked.0.lock().expect("asked"), vec!["./mine/app.traits.View".to_string(), "/srv/start/mine/app.orb".to_string()]);
+    }
+
+    #[test]
+    fn c10_a_callers_own_judged_path_never_reaches_the_port() {
+        for behavior in ["./mine/app", "almadar-std/std-list"] {
+            let asked = Arc::new(AskedBehaviors::default());
+            let config = crate::kernel::KernelConfig { substrate_handler: Some(asked.clone()), ..Default::default() };
+            reading_on("/srv/start", "behavior/describe", serde_json::json!({ "behavior": behavior, "judgedPath": "/srv/theirs/app.orb" }), config);
+            let asked = asked.0.lock().expect("asked");
+            assert!(!asked.is_empty() && !asked.iter().any(|p| p.contains("theirs")), "{behavior}: {asked:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c10_a_link_out_of_the_granted_root_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("root");
+        std::fs::create_dir_all(root.join("mine")).expect("mine");
+        std::fs::write(root.join("secret.lolo"), "").expect("secret");
+        std::os::unix::fs::symlink(root.join("secret.lolo"), root.join("mine/app.lolo")).expect("link");
+        let start = root.to_str().expect("utf8");
+        assert!(refused_for_the_grant(&describe_started_in(start, "./mine/app")));
+        assert!(!refused_for_the_grant(&describe_started_in(start, "./mine/other")), "control: no link");
+    }
+
+    #[test]
+    fn control_c10_a_path_outside_the_granted_root_stays_refused() {
+        for path in ["/srv/theirs/app", "../mine/app", "/srv/start/mine/../theirs/app"] {
+            let results = describe_started_in("/srv/start", path);
+            assert!(refused_for_the_grant(&results), "{path}: {results:?}");
+        }
     }
 
     #[test]

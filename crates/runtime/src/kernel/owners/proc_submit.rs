@@ -303,6 +303,7 @@ impl RuntimeKernel {
             }
             ProcCommand::Post { id, trait_name, event, payload, poster } => {
                 self.proc_missing(id)?;
+                // The receiver steps as itself: the sender is data, never its `@user`.
                 let detached = || Arc::new(crate::kernel::viewer_dispatch::RunContext::detached());
                 let need_trait = || trait_name.as_deref().ok_or_else(|| ProcFailure::new("invalid", format!("post: {} needs a `trait` to deliver to", id.spelled())));
                 let declared = |name: &str| if self.program().trait_definitions.contains_key(name) { Ok(()) } else { Err(ProcFailure::new("invalid", format!("post: `{name}` is no trait of this program"))) };

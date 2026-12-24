@@ -324,7 +324,11 @@ fn policed_guest() -> serde_json::Value {
 }
 
 /// A guest opened with `options`, then `event` (`SEED`, `WRITE`, or none) sent to its trait: the opener's entity after it.
-fn policed(mut options: serde_json::Value, event: &str) -> serde_json::Value {
+fn policed(options: serde_json::Value, event: &str) -> serde_json::Value {
+    policed_program(policed_guest(), options, event)
+}
+
+fn policed_program(guest: serde_json::Value, mut options: serde_json::Value, event: &str) -> serde_json::Value {
     options["integrations"] = json!("live");
     let kernel = opener(json!([
         { "from": "idle", "to": "idle", "event": "GO", "effects": [
@@ -337,7 +341,7 @@ fn policed(mut options: serde_json::Value, event: &str) -> serde_json::Value {
             ["program/dispatch", "Notes.Writer.WRITE", {}, { "guest": "@entity.guest", "emit": emit() }]
         ] }
     ]));
-    let program: Value = from_json_value(&json!({ "program": policed_guest() })).unwrap();
+    let program: Value = from_json_value(&json!({ "program": guest })).unwrap();
     crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", program).unwrap();
     if !event.is_empty() {
         crate::support::door::run(&kernel.program_turn(), "Opener", None, event, Value::Null).unwrap();
@@ -345,10 +349,23 @@ fn policed(mut options: serde_json::Value, event: &str) -> serde_json::Value {
     entity(&kernel)
 }
 
+fn seed_note_rows() -> serde_json::Value {
+    json!({ "rows": [{ "entity": "Note", "rows": [{ "id": "n1", "title": "a row" }] }] })
+}
+
 #[test]
-fn a_guests_declared_seed_trait_creates_rows_its_viewer_may_not() {
-    let seeded = policed(json!({ "seed": "Seeder" }), "SEED");
-    assert_eq!(seeded["got"]["states"]["Seeder"], "wrote", "{seeded}");
+fn c44_a_seed_write_is_judged_by_create() {
+    let seeded = policed(seed_note_rows(), "");
+    assert!(seeded["refused"].to_string().contains("Note"), "{seeded}");
+    assert!(seeded["got"]["guest"].as_str().is_none(), "{seeded}");
+}
+
+#[test]
+fn control_c44_a_seed_write_is_admitted_where_create_names_the_program() {
+    let mut program = policed_guest();
+    program["orbitals"][0]["entity"]["create_policy"] = json!(["=", "@user.program", true]);
+    let seeded = policed_program(program, seed_note_rows(), "");
+    assert!(seeded["got"]["guest"].is_string(), "{seeded}");
 }
 
 #[test]
@@ -358,17 +375,27 @@ fn control_without_a_seed_trait_the_create_policy_refuses_the_same_write() {
 }
 
 #[test]
-fn control_another_trait_of_a_seeded_guest_is_still_held_to_the_create_policy() {
-    let other = policed(json!({ "seed": "Seeder" }), "WRITE");
+fn control_another_trait_of_a_guest_is_still_held_to_the_create_policy() {
+    let other = policed(json!({}), "WRITE");
     assert_eq!(other["got"]["states"]["Writer"], "refused", "{other}");
 }
 
 #[test]
-fn edge_a_seed_that_names_no_trait_of_the_program_is_refused() {
-    let unknown = policed(json!({ "seed": "Nobody" }), "");
-    assert!(unknown["refused"].to_string().contains("seed"), "{unknown}");
-    let wrong = policed(json!({ "seed": 7 }), "");
-    assert!(wrong["refused"].to_string().contains("seed"), "{wrong}");
+fn edge_a_seed_option_is_refused() {
+    for seed in [json!("Seeder"), json!("Nobody"), json!(7)] {
+        let written = refused_at_load(json!({ "seed": seed, "integrations": "live" }));
+        assert!(written.contains("ORB_LOAD_OPTION_SHAPE") && written.contains("with `seed`"), "{written}");
+        let kernel = opener(json!([
+            { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                ["program/open", "@payload.program", "@payload.options", { "emit": { "success": "OPENED", "failure": "REFUSED" } }]
+            ] }
+        ]));
+        let carried: Value = from_json_value(&json!({ "program": policed_guest(), "options": { "seed": seed, "integrations": "live" } })).unwrap();
+        crate::support::door::run(&kernel.program_turn(), "Opener", None, "GO", carried).unwrap();
+        let after = entity(&kernel);
+        assert!(after["refused"].to_string().contains("seed"), "{after}");
+        assert!(after["guest"].as_str().is_none(), "{after}");
+    }
 }
 
 #[test]
@@ -4943,7 +4970,7 @@ mod hosted_step {
         assert_eq!(client["dispatchKernel"], json!({ "trait": "ClientKernel", "mount": ["ClientKernel"] }), "{got}");
         let orbital = client["orbitals"].as_array().unwrap().iter().find(|o| o["name"] == "ClientKernelOrbital").cloned().expect("the client kernel's orbital joined the client program");
         assert_eq!(orbital["traits"][0]["name"], "ClientKernel");
-        assert_eq!(orbital["osGrants"]["kernel"][0]["kinds"], json!(["step"]), "its app grant moved onto its orbital: {orbital}");
+        assert!(orbital["osGrants"].is_null(), "the client kernel's app grant is not the orbital's: {orbital}");
         assert!(orbital["pages"].as_array().is_none_or(|pages| pages.is_empty()), "its boot page is not the browser's: {orbital}");
         assert_eq!(client["types"]["KThing"][0]["name"], "a", "its named types joined");
     }

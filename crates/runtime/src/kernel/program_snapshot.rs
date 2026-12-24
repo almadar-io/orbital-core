@@ -31,6 +31,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
     /// The traits listed on, or embedded by a trait listed on, any protocol endpoint page (EXEC-ENDPOINT-3).
     pub(crate) endpoint_mounted_traits: Arc<HashSet<String>>,
+    /// The traits listed on, or embedded by a trait listed on, any page.
+    pub(crate) page_listed_traits: Arc<HashSet<String>>,
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
     /// Each trait's embedded children (`@trait.X`), read once when it registers.
     pub(crate) embedded_trait_refs: Arc<HashMap<String, Arc<Vec<String>>>>,
@@ -138,6 +140,7 @@ impl ProgramSnapshot {
             boot_traits: Arc::clone(&self.boot_traits),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
             endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
+            page_listed_traits: Arc::clone(&self.page_listed_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
             embedded_trait_refs: Arc::clone(&self.embedded_trait_refs),
             callsite_readers: Arc::clone(&self.callsite_readers),
@@ -319,9 +322,14 @@ impl ProgramSnapshot {
 
     /// The traits listed on, or embedded by a trait listed on, a server endpoint page and on no client page.
     pub(super) fn endpoint_mounted_set(&self) -> HashSet<String> {
+        self.traits_listed_on(PageDefinition::serves_on_server)
+    }
+
+    /// The traits listed on, or embedded by a trait listed on, any page `on_page` admits.
+    pub(super) fn traits_listed_on(&self, on_page: impl Fn(&PageDefinition) -> bool) -> HashSet<String> {
         let mut mounted = HashSet::new();
         self.each_inline_page(|page| {
-            if page.serves_on_server() {
+            if on_page(page) {
                 let listed: Vec<String> = page.listed_traits().map(str::to_string).collect();
                 mounted.extend(self.trait_refs_from(&listed));
                 mounted.extend(listed);
@@ -417,6 +425,7 @@ mod next_copy_tests {
             boot_traits,
             server_endpoint_traits,
             endpoint_mounted_traits,
+            page_listed_traits,
             trait_definitions,
             embedded_trait_refs,
             callsite_readers,
@@ -465,6 +474,7 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&boot_traits, &held.boot_traits));
         assert!(Arc::ptr_eq(&server_endpoint_traits, &held.server_endpoint_traits));
         assert!(Arc::ptr_eq(&endpoint_mounted_traits, &held.endpoint_mounted_traits));
+        assert!(Arc::ptr_eq(&page_listed_traits, &held.page_listed_traits));
         assert!(Arc::ptr_eq(&trait_definitions, &held.trait_definitions));
         assert!(Arc::ptr_eq(&embedded_trait_refs, &held.embedded_trait_refs));
         assert!(Arc::ptr_eq(&callsite_readers, &held.callsite_readers));

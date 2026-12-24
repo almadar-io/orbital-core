@@ -25,9 +25,6 @@ pub(crate) struct ProgramSettings {
     pub(super) cost_meter: super::handle_slot::HandleSlot<dyn orbital_core_base::cost::CostMeter>,
     /// The tags every JSON log line of the program's event steps carries (a guest's app and release, `program/open { log }`).
     pub(super) log_tags: RwLock<Option<serde_json::Map<String, serde_json::Value>>>,
-    /// The trait a guest's opener named as its seed writer (`program/open { seed }`): its `persist create` is not held
-    /// to the entity's `@create` policy (EXEC-CONC-7).
-    pub(super) seed_writer: Mutex<Option<String>>,
     /// The host each guest the program opens runs under, when the kernel's own host offers one (EXEC-CONC-7).
     pub(super) guest_hosting: super::handle_slot::HandleSlot<dyn super::guest_hosting::GuestHosting>,
     /// What the host runs once a guest's open or close has freed memory, to give the freed pages back (EXEC-CONC-7).

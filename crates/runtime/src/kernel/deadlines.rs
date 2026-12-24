@@ -542,12 +542,18 @@ impl RuntimeKernel {
     }
 
     /// [`Self::next_wake_in_ms`] without the quiet sessions' expiry, as [`Self::ticks_due`] passes them: a tick this
-    /// kernel does not run (`tick_runs`) names no wake.
+    /// kernel does not run, or that has no process to step ([`Self::clock_tick_steps`]), names no wake.
     pub(crate) fn next_tick_in_ms(&self, now_ms: u64) -> Option<u64> {
         let mut clock = self.deadlines.clock.lock();
-        let ticks = clock.next_due_among(now_ms, |trait_name, tick| self.tick_runs(trait_name, tick), |trait_name, tick| self.due_tick_held(trait_name, tick));
+        let ticks = clock.next_due_among(now_ms, |trait_name, tick| self.clock_tick_steps(trait_name, tick), |trait_name, tick| self.due_tick_held(trait_name, tick));
         let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
         ticks.into_iter().chain(deadline).min()
+    }
+
+    /// Whether a pass of an interval or cron tick would step anything: it runs here, and a session trait's has a
+    /// holding session.
+    fn clock_tick_steps(&self, trait_name: &str, tick: &str) -> bool {
+        self.tick_runs(trait_name, tick) && !self.tick_sessions(trait_name).is_some_and(|sessions| sessions.is_empty())
     }
 
     /// How many declared ticks a browser's clock fires (EXEC-TICK-3).
@@ -582,7 +588,7 @@ impl RuntimeKernel {
         let mut sources = Vec::new();
         let paused = {
             let clock = self.deadlines.clock.lock();
-            for (trait_name, tick, kind, in_ms) in clock.rows(now_ms, |trait_name, tick| self.tick_runs(trait_name, tick)) {
+            for (trait_name, tick, kind, in_ms) in clock.rows(now_ms, |trait_name, tick| self.clock_tick_steps(trait_name, tick)) {
                 if in_ms == 0 && !(clock.fires_every_pass(&trait_name, &tick) && self.due_tick_held(&trait_name, &tick)) {
                     sources.push(format!("{} tick {trait_name}.{tick} is due", kind.as_str()));
                 }
@@ -895,7 +901,6 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         let stepped_in = self.thread_session();
-        let stepped_for = stepped_in.clone().or_else(|| self.thread_asker());
         let now = self.stamp_now();
         let watch = self.kernel().armed_watch();
         for (def, state_entity, entity_id) in touched {
@@ -912,10 +917,6 @@ impl crate::kernel::Turn<'_> {
             for tick in def.ticks.iter().flatten().filter(|tick| tick.is_deadline()) {
                 let due = self.row_deadline(&def, tick, &state_entity, &entity_id, now);
                 self.kernel().records.rearm_deadline(&key, &def.name, tick.name.as_str(), (state_entity.clone(), entity_id.clone()), due);
-            }
-            // A program-session row armed by a step that worked for a viewer fires working for that viewer (EXEC-FIELD-3).
-            if session.is_none() {
-                self.kernel().records.deadline_armed_for(&key, &def.name, (state_entity, entity_id), stepped_for.clone());
             }
         }
         self.kernel().wake_moved();

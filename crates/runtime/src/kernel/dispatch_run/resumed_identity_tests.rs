@@ -1,5 +1,5 @@
-//! EXEC-FIELD-3 (G-CROSS-675): a viewer's ask answered later by an outside reply resumes for that viewer, so a store
-//! write its cascade makes under `@user` is written, and replayed, as that viewer.
+//! EXEC-FIELD-3 (G-CROSS-675): the completion of a viewer's own ask resumes for that viewer, so a store write its
+//! cascade makes under `@user` is written, and replayed, as that viewer; a frame no viewer asked for is a visitor's.
 
 use crate::config::KernelConfig;
 use crate::entity_source::{EntitySource, InMemoryEntityCache};
@@ -127,6 +127,8 @@ struct Seen {
     completions: Vec<Result<(), String>>,
     /// The viewer's Desk state once the answer's cascade ran: `heard` when BUILT reached the viewer's own instance.
     desk: String,
+    /// The events `viewer`'s live stream was sent, when its page was mounted.
+    pushed: Vec<String>,
 }
 
 /// `viewer`: the session GO runs in, signed in as `u1` when `signed_in`.
@@ -144,6 +146,11 @@ fn drive_keyed(deferred_store: bool, framed: bool, viewer: &str, signed_in: bool
 }
 
 fn drive_schema(schema: orbital_core_base::schema::types::OrbitalSchema, deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str) -> Seen {
+    drive_page(schema, deferred_store, framed, viewer, signed_in, ask_key, None)
+}
+
+/// `mounted`: the traits `viewer`'s route page mounts, with its live stream open.
+fn drive_page(schema: orbital_core_base::schema::types::OrbitalSchema, deferred_store: bool, framed: bool, viewer: &str, signed_in: bool, ask_key: &str, mounted: Option<&[&str]>) -> Seen {
     let config = KernelConfig {
         substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
         ..Default::default()
@@ -166,14 +173,27 @@ fn drive_schema(schema: orbital_core_base::schema::types::OrbitalSchema, deferre
             }) as crate::native_host::SubstrateWork
         }) as Arc<crate::native_host::SubstrateLater>)),
     );
-    let (told, heard) = std::sync::mpsc::channel::<Result<(), String>>();
+    let mut stream = mounted.map(|traits| {
+        let stream = kernel.open_live_stream(viewer, None).expect("the live stream opens");
+        kernel.mount_client(viewer, "Viewer", traits.iter().copied());
+        stream
+    });
+    let (told, heard) = std::sync::mpsc::channel::<Result<DispatchOutcomes, String>>();
     let told_frame = told.clone();
     let told = std::sync::Mutex::new(told);
+    let publishing = mounted.map(|_| Arc::downgrade(&kernel));
     let sink = Arc::new(KernelCompletionSink::new(
         kernel.clone(),
         native,
-        Arc::new(move |_: &CallSite, _: &str, _: &Value, _: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
-            let _ = told.lock().unwrap().send(result.map(|_| ()).map_err(|e| e.to_string()));
+        Arc::new(move |site: &CallSite, event: &str, payload: &Value, client_id: Option<&str>, result: Result<DispatchOutcomes, DispatchError>| {
+            // As a host does: a completion's or a sent delivery's emits reach the live feed from its report.
+            if let (Some(kernel), Ok(outcomes)) = (publishing.as_ref().and_then(std::sync::Weak::upgrade), &result) {
+                let ran = crate::HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload, entity_id: Some(&site.entity_id) };
+                for item in kernel.completion_publish(&ran, outcomes, client_id) {
+                    kernel.live_publish(&item);
+                }
+            }
+            let _ = told.lock().unwrap().send(result.map_err(|e| e.to_string()));
         }),
     ));
     handles.completions.set_sink(sink.clone());
@@ -189,14 +209,33 @@ fn drive_schema(schema: orbital_core_base::schema::types::OrbitalSchema, deferre
     if framed {
         let key = from_json_value(&json!({ "key": ask_key })).unwrap();
         let progress = kernel.host_turn(None).start_dispatch("Svc", None, "FRAME", key, None, None).expect("the frame started");
-        let _ = told_frame.send(sink.drive(progress).map(|_| ()).map_err(|e| e.to_string()));
+        let result = sink.drive(progress).map_err(|e| e.to_string());
+        if let (Some(_), Ok(outcomes)) = (mounted, &result) {
+            let response = crate::effects::EventResponse::from_process_results(outcomes, "Svc", "FRAME");
+            for item in kernel.live_items_of(&response, None) {
+                kernel.live_publish(&item);
+            }
+        }
+        let _ = told_frame.send(result);
     }
     let mut completions = Vec::new();
     let expected = usize::from(deferred_store) + 1;
     while completions.len() < expected {
         match heard.recv_timeout(SETTLE) {
-            Ok(result) => completions.push(result),
+            Ok(result) => completions.push(result.map(|_| ())),
             Err(_) => break,
+        }
+    }
+    // Every sent delivery is reported too, in no fixed order: a page is read once the reports have gone quiet.
+    if mounted.is_some() {
+        while let Ok(result) = heard.recv_timeout(Duration::from_millis(500)) {
+            completions.push(result.map(|_| ()));
+        }
+    }
+    let mut pushed = Vec::new();
+    if let Some(stream) = stream.as_mut() {
+        while let Some(frame) = stream.next(&kernel).expect("the stream reads") {
+            pushed.push(frame.item.event);
         }
     }
     let owner = store
@@ -209,7 +248,7 @@ fn drive_schema(schema: orbital_core_base::schema::types::OrbitalSchema, deferre
         at.snapshot_trait("Desk", None).state
     };
     std::mem::forget(handles);
-    Seen { owner, completions, desk }
+    Seen { owner, completions, desk, pushed }
 }
 
 /// The deferred store driver holding on the plain keyed form, which the kernel runs itself.
@@ -229,7 +268,7 @@ fn a_store_driver_dispatching_to_itself_under_a_framed_write_ends() {
         drive_schema(own_hold_program(true), true, true, "tab-a", true, "k1")
     });
     assert!(seen.completions.iter().all(Result::is_ok), "a dispatch failed: {:?}", seen.completions);
-    assert_eq!(seen.owner.as_deref(), Some("u1"), "completions: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("anonymous"), "completions: {:?}", seen.completions);
 }
 
 #[test]
@@ -262,11 +301,12 @@ fn control_an_anonymous_viewers_ask_answered_later_writes_as_the_anonymous_viewe
     assert_eq!(seen.owner.as_deref(), Some("anonymous"), "completions: {:?}", seen.completions);
 }
 
+/// A keyed row remembers no viewer: a frame naming no session is a signed-out visitor, whoever opened the row.
 #[test]
-fn a_frame_no_viewer_asked_for_answers_the_viewers_keyed_row_and_its_cascade_writes_as_that_viewer() {
+fn a_frame_no_viewer_asked_for_answers_the_viewers_keyed_row_and_its_cascade_writes_as_a_visitor() {
     let seen = run(true, true, "tab-a", true);
     assert!(seen.completions.iter().all(Result::is_ok), "a dispatch failed: {:?}", seen.completions);
-    assert_eq!(seen.owner.as_deref(), Some("u1"), "completions: {:?}", seen.completions);
+    assert_eq!(seen.owner.as_deref(), Some("anonymous"), "completions: {:?}", seen.completions);
 }
 
 #[test]
@@ -276,15 +316,43 @@ fn control_a_frame_answering_an_anonymous_viewers_keyed_row_writes_as_the_anonym
     assert_eq!(seen.owner.as_deref(), Some("anonymous"), "completions: {:?}", seen.completions);
 }
 
-/// The box's shape (std-drawing, 2026-12-08): the answer's cascade reaches the asking viewer's own page trait, whichever
-/// owner kernel the answer's row runs on.
+/// The run of a framed answer with `tab-a`'s route page mounting `mounted`.
+fn run_on_page(mounted: &'static [&'static str], ask_key: &str) -> Seen {
+    let ask_key = ask_key.to_string();
+    bounded(move || drive_page(screen_program(), true, true, "tab-a", true, &ask_key, Some(mounted)))
+}
+
+/// The framed program whose Home page also places `Screen`, a browser-run listener of BUILT: `Desk` runs on the server.
+fn screen_program() -> orbital_core_base::schema::types::OrbitalSchema {
+    let mut schema = value_to_json(&orbital_core_base::value_serialize::to_value(&program(true, true)).expect("serializes"));
+    let screen = json!({ "name": "Screen", "linkedEntity": "Visit", "dispatch": "client",
+        "listens": [{ "event": "BUILT", "triggers": "HEARD", "source": { "kind": "orbital", "orbital": "Llm", "trait": "Answerer" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "HEARD" }] } });
+    let viewer = &mut schema["orbitals"][0];
+    viewer["traits"].as_array_mut().expect("traits").push(screen);
+    viewer["pages"][0]["traits"].as_array_mut().expect("page traits").push(json!({ "ref": "Screen" }));
+    from_json_value(&schema).expect("the schema parses")
+}
+
+/// The box's shape (std-drawing, 2026-12-08): a frame's cascade reaches the page whose mounted trait listens, whichever
+/// owner kernel the answer's row runs on. The frame names no session, so it steps no viewer's instance in the server.
 #[test]
-fn an_answer_on_any_keyed_row_reaches_the_asking_viewers_page_trait() {
+fn an_answer_on_any_keyed_row_is_pushed_to_the_page_that_listens() {
     let missed: Vec<String> = (0..24)
         .map(|n| format!("k{n}"))
-        .filter(|key| run_keyed(true, true, "tab-a", true, key).desk != "heard")
+        .filter(|key| {
+            let seen = run_on_page(&["Desk", "Screen"], key);
+            assert_eq!(seen.desk, "asking", "no remembered viewer is stepped for {key}");
+            !seen.pushed.iter().any(|event| event == "BUILT")
+        })
         .collect();
-    assert!(missed.is_empty(), "BUILT never reached the viewer's Desk for keys {missed:?}");
+    assert!(missed.is_empty(), "BUILT never reached the viewer's page for keys {missed:?}");
+}
+
+#[test]
+fn control_a_page_mounting_no_listener_is_pushed_nothing() {
+    let seen = run_on_page(&[], "k1");
+    assert!(!seen.pushed.iter().any(|event| event == "BUILT"), "pushed: {:?}", seen.pushed);
 }
 
 #[test]

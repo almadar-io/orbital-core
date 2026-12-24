@@ -2189,26 +2189,45 @@ mod field_updates {
         assert!(admitted.is_executed(), "{admitted:?}");
     }
 
-    #[test]
-    fn a_program_step_writes_a_server_field_without_the_entity_update_and_a_mixed_write_still_meets_it() {
-        let (executor, store) = executor(true);
-        let anonymous = program_step();
-        let server_only = executor.execute(&update(json!({ "id": "u1", "teamId": "t9" })), &anonymous);
-        assert!(server_only.is_executed(), "{server_only:?}");
-        assert_eq!(row(&store)["teamId"], json!("t9"));
-        let mixed = executor.execute(&update(json!({ "id": "u1", "teamId": "t10", "name": "Mallory" })), &anonymous);
-        assert!(mixed.is_failed() && mixed.code == Some(ServerEffectCode::Denied), "the entity @update still governs a non-server field: {mixed:?}");
-        assert_eq!(row(&store)["teamId"], json!("t9"));
+    fn program_named_executor() -> (EffectExecutor, Arc<InMemoryPersistence>) {
+        let store = Arc::new(InMemoryPersistence::new());
+        store.create("Member", &v(json!({ "id": "u1", "name": "Ada", "teamId": "", "note": "n" }))).unwrap();
+        let mut table = EntityAccessTable::new();
+        table.insert(
+            "Member".to_string(),
+            EntityAccessPolicies {
+                update: Some(crate::entity_access::Policy::new(v(json!(["or", ["=", "@user.program", true], ["=", "@entity.id", "@user.id"]])))),
+                field_updates: vec![("teamId".to_string(), FieldUpdate::Server("set by the membership flow".to_string()))],
+                ..Default::default()
+            },
+        );
+        (EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(Arc::new(table)))), store)
     }
 
-    // A program-session step that writes a server field with the value the row already holds changes nothing, so there is no
-    // viewer-guarded field for the entity's @update to protect: the no-op is admitted, not refused as the anonymous viewer.
     #[test]
-    fn a_program_step_write_that_changes_nothing_is_not_refused_by_the_entity_update() {
+    fn a_program_step_meets_the_entity_update_for_a_server_field_write_and_a_mixed_one() {
         let (executor, store) = executor(true);
-        let anonymous = program_step();
-        let same = executor.execute(&update(json!({ "id": "u1", "teamId": "" })), &anonymous);
-        assert!(same.is_executed(), "{same:?}");
+        for patch in [json!({ "id": "u1", "teamId": "t9" }), json!({ "id": "u1", "teamId": "t10", "name": "Mallory" })] {
+            let refused = executor.execute(&update(patch), &program_step());
+            assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
+        }
+        assert_eq!(row(&store)["teamId"], json!(""));
+        let (named, store) = program_named_executor();
+        for patch in [json!({ "id": "u1", "teamId": "t9" }), json!({ "id": "u1", "teamId": "t10", "name": "Grace" })] {
+            let admitted = named.execute(&update(patch), &program_step());
+            assert!(admitted.is_executed(), "control: a policy naming the program: {admitted:?}");
+        }
+        assert_eq!(row(&store)["teamId"], json!("t10"));
+    }
+
+    #[test]
+    fn a_program_step_write_that_changes_nothing_still_meets_the_entity_update() {
+        let (executor, _store) = executor(true);
+        let refused = executor.execute(&update(json!({ "id": "u1", "teamId": "" })), &program_step());
+        assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
+        let (named, store) = program_named_executor();
+        let same = named.execute(&update(json!({ "id": "u1", "teamId": "" })), &program_step());
+        assert!(same.is_executed(), "control: {same:?}");
         assert_eq!(row(&store)["teamId"], json!(""));
     }
 
@@ -2320,7 +2339,7 @@ mod field_updates {
     }
 
     #[test]
-    fn a_server_create_under_a_rule_that_never_reads_held_is_judged_when_the_memberships_cannot_be_read() {
+    fn a_program_step_is_judged_by_a_server_creates_predicate_even_when_it_reads_held() {
         let store = Arc::new(InMemoryPersistence::new());
         let mut table = EntityAccessTable::new();
         table.insert(
@@ -2336,15 +2355,15 @@ mod field_updates {
             .user(v(json!({ "id": "u1" })))
             .step_role(orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() })
             .build();
-        let created = executor.execute(&create_invite("i1"), &ctx);
-        assert!(created.is_executed(), "{created:?}");
+        let program = executor.execute(&create_invite("i1"), &ctx);
+        assert!(program.is_failed() && program.unevaluated && program.code.is_none(), "{program:?}");
         let refused = executor.execute(&create_invite("i2"), &viewer("u1", "member"));
-        assert!(refused.is_failed() && refused.unevaluated && refused.code.is_none(), "control: the rule that judges reads @held: {refused:?}");
-        assert!(store.find("Invite", "i2").unwrap().is_none());
+        assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "control: `server` refuses a viewer before the predicate: {refused:?}");
+        assert!(store.find("Invite", "i1").unwrap().is_none() && store.find("Invite", "i2").unwrap().is_none());
     }
 
-    /// A program step's server-only update, so `@update` (which reads `@held`) is not asked, on a handler that cannot
-    /// read memberships.
+    /// A program step's server-field update under an `@update` naming the program, on a handler that cannot read
+    /// memberships.
     fn server_only_update_under_a_fault(derived: serde_json::Value, guard: serde_json::Value) -> EffectResult {
         let store = Arc::new(InMemoryPersistence::new());
         store.create("Member", &v(json!({ "id": "u1", "teamId": "" }))).unwrap();
@@ -2352,7 +2371,7 @@ mod field_updates {
         table.insert(
             "Member".to_string(),
             EntityAccessPolicies {
-                update: Some(crate::entity_access::Policy::new(v(json!(["array/includes", "@held.Membership.doc", "@user.id"])))),
+                update: Some(crate::entity_access::Policy::new(v(json!(["=", "@user.program", true])))),
                 field_updates: vec![("teamId".to_string(), FieldUpdate::Server("set by the membership flow".to_string()))],
                 derived_fields: vec![("seen".to_string(), from_json_value(&derived).unwrap())],
                 ..Default::default()
@@ -2393,35 +2412,51 @@ mod field_updates {
     }
 
     #[test]
-    fn a_seed_write_creates_a_server_created_row() {
+    fn a_seed_write_is_held_to_create_server_like_any_step() {
         let (executor, store) = invite_executor(true);
-        let seed = role(orbital_core_eval::evaluator::context::StepRole { seed_writer: true, ..Default::default() });
-        let created = executor.execute(&create_invite("i1"), &seed);
-        assert!(created.is_executed(), "{created:?}");
-        assert!(store.find("Invite", "i1").unwrap().is_some());
+        let seed = role(orbital_core_eval::evaluator::context::StepRole::default());
+        let refused = executor.execute(&create_invite("i1"), &seed);
+        assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
+        assert!(store.find("Invite", "i1").unwrap().is_none());
+        let program = role(orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() });
+        let created = executor.execute(&create_invite("i1"), &program);
+        assert!(created.is_executed(), "control: {created:?}");
     }
 
-    /// A sign-in writes the identity row from a program-session step, before anyone is signed in; an owner still adds
-    /// people from a viewer session, and anyone else is refused (project-friday's Person, G-CROSS-663).
-    #[test]
-    fn a_server_create_beside_a_predicate_lets_the_program_step_and_an_owner_create_and_refuses_a_member() {
+    fn owner_or_program_invites(create_server: bool) -> (EffectExecutor, Arc<InMemoryPersistence>) {
         let store = Arc::new(InMemoryPersistence::new());
         let mut table = EntityAccessTable::new();
         table.insert(
             "Invite".to_string(),
             EntityAccessPolicies {
-                create_server: Some("the sign-in binder writes a first row".to_string()),
-                create: Some(crate::entity_access::Policy::new(v(json!(["=", "@user.role", "owner"])))),
+                create_server: create_server.then(|| "the sign-in binder writes a first row".to_string()),
+                create: Some(crate::entity_access::Policy::new(v(json!(["or", ["=", "@user.program", true], ["=", "@user.role", "owner"]])))),
                 ..Default::default()
             },
         );
-        let executor = EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(Arc::new(table))));
+        (EffectExecutor::server().with_persistence(store.clone()).with_entity_policies(Arc::new(RwLock::new(Arc::new(table)))), store)
+    }
+
+    #[test]
+    fn a_server_create_beside_a_predicate_refuses_a_viewer_the_predicate_admits() {
+        let (executor, store) = owner_or_program_invites(true);
+        for (id, role) in [("member-made", "member"), ("owner-made", "owner")] {
+            let refused = executor.execute(&create_invite(id), &viewer("u1", role));
+            assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
+            assert!(store.find("Invite", id).unwrap().is_none());
+        }
+        assert!(executor.execute(&create_invite("sign-in-made"), &program_step()).is_executed());
+        assert!(store.find("Invite", "sign-in-made").unwrap().is_some());
+    }
+
+    #[test]
+    fn control_a_predicate_without_server_admits_the_viewer_it_names_and_the_program() {
+        let (executor, store) = owner_or_program_invites(false);
         let refused = executor.execute(&create_invite("member-made"), &viewer("u1", "member"));
         assert!(refused.is_failed() && refused.code == Some(ServerEffectCode::Denied), "{refused:?}");
         assert!(store.find("Invite", "member-made").unwrap().is_none());
         assert!(executor.execute(&create_invite("owner-made"), &viewer("u2", "owner")).is_executed());
         assert!(executor.execute(&create_invite("sign-in-made"), &program_step()).is_executed());
-        assert!(store.find("Invite", "sign-in-made").unwrap().is_some());
     }
 
     #[test]

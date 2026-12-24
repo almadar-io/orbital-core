@@ -114,3 +114,50 @@
         assert_eq!(anchors.env.get("PATH"), None);
         assert!(anchors.resolve_tool("sh").is_err());
     }
+
+    /// A guest kernel viewing a page whose session trait `Clock` beats only once `RUN` set `running`.
+    fn guest_viewing_a_clock() -> Arc<RuntimeKernel> {
+        let guest = kernel();
+        guest.serve_here();
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "name": "g", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Count", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }, { "name": "running", "type": "boolean", "default": false }] },
+            "traits": [{ "name": "Clock", "linkedEntity": "Count",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "RUN", "name": "Run" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "RUN", "effects": [["set", "@entity.running", true]] }] },
+                "ticks": [{ "name": "beat", "interval": 20, "guard": ["==", "@entity.running", true], "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }] }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Clock" }] }]
+        }] }))
+        .expect("schema");
+        guest.register_schema(schema).expect("registered");
+        super::view_page(&guest, &["Clock".to_string()], &Default::default());
+        guest
+    }
+
+    fn run_clock(guest: &RuntimeKernel, session: Option<&str>) {
+        guest.host_turn(session).dispatch("Clock", None, "RUN", orbital_core_base::value::Value::Null).expect("RUN steps");
+    }
+
+    fn beats(guest: &RuntimeKernel, session: Option<&str>) -> Option<orbital_core_base::value::Value> {
+        guest.host_turn(session).snapshot_trait("Clock", None).entity.get("n").cloned()
+    }
+
+    #[test]
+    fn a_viewed_guest_pages_tick_steps_the_program_sessions_instance_an_input_started() {
+        let guest = guest_viewing_a_clock();
+        run_clock(&guest, None);
+        guest.program_turn().dispatch_armed_tick("Clock", "beat").expect("the tick runs");
+        assert_eq!(beats(&guest, None), Some(orbital_core_base::value::Value::Number(1.0)));
+    }
+
+    #[test]
+    fn control_a_second_session_of_the_guest_ticks_its_own_instance() {
+        let guest = guest_viewing_a_clock();
+        guest.mount_client("ana", "Main", ["Clock"]);
+        run_clock(&guest, Some("ana"));
+        guest.program_turn().dispatch_armed_tick("Clock", "beat").expect("the tick runs");
+        guest.settle_host_work();
+        assert_eq!(beats(&guest, Some("ana")), Some(orbital_core_base::value::Value::Number(1.0)));
+        assert_ne!(beats(&guest, None), Some(orbital_core_base::value::Value::Number(1.0)), "the program session's clock was never started");
+    }

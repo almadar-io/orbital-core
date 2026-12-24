@@ -506,16 +506,23 @@ impl RuntimeKernel {
         self.here_runner.get().and_then(|runner| runner.published.lock().as_mut().map(std::mem::take)).unwrap_or_default()
     }
 
-    /// The live items of a tick a program asked for itself, held when this kernel's host collects them. A host with its
-    /// own runner hears the same tick through [`OwnerRunner::report`] instead.
-    pub(crate) fn publish_asked_tick(&self, site: &CallSite, event: &str, outcomes: &DispatchOutcomes) {
+    /// The live items of a tick's cascade, held when this kernel's host collects them; a `session`'s beat is published to
+    /// that session as a completion it asked for is. A host with its own runner hears the same tick through
+    /// [`OwnerRunner::report`] instead.
+    pub(crate) fn publish_asked_tick(&self, site: &CallSite, event: &str, outcomes: &DispatchOutcomes, session: Option<&str>) {
         let Some(runner) = self.here_runner.get().filter(|runner| runner.published.lock().is_some()) else { return };
+        let ran = HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload: &Value::Null, entity_id: Some(&site.entity_id) };
+        if session.is_some() {
+            if outcomes.iter().any(|(_, result)| result.executed) {
+                runner.publish_live(self.completion_publish(&ran, outcomes, session));
+            }
+            return;
+        }
         let mut response = EventResponse::from_process_results(outcomes, &site.trait_name, event);
         self.stamp_emitted_sources(&mut response);
         let turn = self.host_turn(None);
         turn.seal_outcomes(&mut response, outcomes, None, false);
         self.stamp_hops(&mut response, outcomes);
-        let ran = HostRan { orbital: site.orbital.clone(), trait_name: &site.trait_name, event, payload: &Value::Null, entity_id: Some(&site.entity_id) };
         let items = self.live_items_of_completion(&ran, response, None);
         drop(turn);
         runner.publish_live(items);

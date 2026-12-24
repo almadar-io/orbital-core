@@ -36,6 +36,36 @@ fn exec_tick_2_a_sibling_with_a_same_named_arm_and_no_listens_does_not_hear_a_ti
     assert_ne!(kernel.program_turn().snapshot_trait("Sibling", None).state, "overheard");
 }
 
+/// `@user.id` as a tick of the program session reads it, after `sign_in` when given.
+fn ticked_user(sign_in: Option<&str>) -> Option<Value> {
+    let kernel = TestKernel::server().build(json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "seen", "type": "string" }] },
+            "traits": [{ "name": "Clock", "linkedEntity": "Note",
+                "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+                "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.seen", "@user.id"]] }] }]
+        }]
+    }));
+    if let Some(id) = sign_in {
+        kernel.program_turn().bind_test_identity(from_json_value(&json!({ "id": id })).unwrap());
+    }
+    kernel.program_turn().process_tick("Clock", None, "beat").expect("the tick ran");
+    kernel.program_turn().snapshot_trait("Clock", None).entity.get("seen").cloned()
+}
+
+/// EXEC-IDENTITY-1: a tick of the program session steps as that session.
+#[test]
+fn c12_a_tick_reads_the_program_sessions_signed_in_identity() {
+    assert_eq!(ticked_user(Some("u1")), Some(Value::string("u1")));
+}
+
+#[test]
+fn control_c12_a_signed_out_program_reads_anonymous() {
+    assert_eq!(ticked_user(None), Some(Value::string("anonymous")));
+}
+
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::embed::EmbeddedKernel;
 use orbital_core_runtime::kernel::TickDispatch;

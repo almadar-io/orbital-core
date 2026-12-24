@@ -101,9 +101,6 @@ pub(super) struct ArmedDeadlines {
     pub(super) rows: std::collections::BTreeMap<TickKey, std::collections::BTreeMap<super::deadlines::DeadlineRow, f64>>,
     /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
     pub(super) fired: std::collections::BTreeMap<(orbital_core_base::value::Shared<String>, super::deadlines::DeadlineKey, super::deadlines::DeadlineRow), f64>,
-    /// The viewer a program-session row was armed for, by `(trait, row)`: its tick fires working for that viewer, as a
-    /// completion does (EXEC-FIELD-3).
-    pub(super) armed_for: std::collections::BTreeMap<(String, (String, String)), Arc<str>>,
 }
 
 /// What a process is linked to: its end closes each (EXEC-DIST-9).
@@ -1009,31 +1006,6 @@ impl ProcessRecords {
             }
         }
         table
-    }
-
-    /// Records whom `row` of `trait_name` is armed for: the viewer `asker` the step that armed it worked for while any of
-    /// its deadline ticks is still armed, and no one otherwise.
-    pub(super) fn deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: (String, String), asker: Option<Arc<str>>) {
-        self.write_existing(ProcessRef::of(session), |record| {
-            let deadlines = &mut record.deadlines;
-            let held = super::deadlines::DeadlineRow::from(row.clone());
-            let armed = deadlines.rows.iter().any(|((owner, _), rows)| owner == trait_name && rows.contains_key(&held));
-            let key = (trait_name.to_string(), row);
-            match asker.filter(|_| armed) {
-                Some(asker) => {
-                    deadlines.armed_for.insert(key, asker);
-                }
-                None => {
-                    deadlines.armed_for.remove(&key);
-                }
-            }
-        });
-    }
-
-    /// Takes whom a fired `row` of `trait_name` was armed for ([`Self::deadline_armed_for`]).
-    pub(super) fn take_deadline_armed_for(&self, session: &SessionKey, trait_name: &str, row: &(String, String)) -> Option<Arc<str>> {
-        let key = (trait_name.to_string(), row.clone());
-        self.write_existing(ProcessRef::of(session), |record| record.deadlines.armed_for.remove(&key)).flatten()
     }
 
     /// Takes the rows of `tick` due by `now` off every process's table, each recorded as fired at its instant.
@@ -1966,10 +1938,10 @@ mod session_end_tests {
         assert!(entity_row(&kernel, "both"));
     }
 
-    /// [`keyed_rows`] with its entity the persistent `[identity]`.
-    fn keyed_identity_rows() -> Arc<RuntimeKernel> {
+    /// [`keyed_rows`] with its entity the `[identity]` of `persistence`.
+    fn keyed_identity_rows(persistence: &str) -> Arc<RuntimeKernel> {
         let mut schema = serde_json::to_value(keyed_rows_schema(false)).unwrap();
-        schema["orbitals"][0]["entity"] = serde_json::json!({ "name": "Row", "persistence": "persistent", "identity": true, "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+        schema["orbitals"][0]["entity"] = serde_json::json!({ "name": "Row", "persistence": persistence, "identity": true, "read_policy": true, "access_waivers": { "create_anyone": true }, "update_policy": true, "delete_policy": true,
             "fields": [{ "name": "id", "type": "string" }] });
         let kernel = kernel();
         kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
@@ -1984,32 +1956,32 @@ mod session_end_tests {
         move || matches!(kernel.records.identity(&cara), Some(IdentityBinding::Subject { user: Some(_), .. }))
     }
 
-    // EXEC-IDENTITY-1: the delete a session's end makes of an identity row is a write of the identity entity.
+    // EXEC-IDENTITY-1: a `[runtime]` identity row and the binding holding it are the session's, and go with it.
     #[test]
-    fn a_session_end_that_deletes_an_identity_row_drops_the_held_rows() {
-        let kernel = keyed_identity_rows();
+    fn a_session_end_drops_the_runtime_identity_row_and_what_the_session_held() {
+        use super::super::identity_session::IdentityBinding;
+        let kernel = keyed_identity_rows("runtime");
         open_row(&kernel, "ana", "solo");
         assert!(entity_row(&kernel, "solo"), "control: the identity row exists");
-        let held = cara_holds_a_row(&kernel);
+        kernel.records.set_identity(&key("ana"), IdentityBinding::Subject { subject: Arc::from("u2"), user: Some(orbital_core_base::value::Value::string("solo")) });
         kernel.free_session("ana");
-        assert!(!entity_row(&kernel, "solo"), "control: the row went with ana");
-        assert!(!held(), "a session still holds a row read before the delete");
+        assert!(!entity_row(&kernel, "solo"), "the runtime row went with ana");
+        assert!(kernel.records.identity(&key("ana")).is_none(), "ana's held row went with her session");
     }
 
     #[test]
-    fn control_a_session_end_that_deletes_no_identity_row_keeps_the_held_rows() {
-        let kernel = keyed_identity_rows();
-        open_row(&kernel, "ana", "both");
-        open_row(&kernel, "ben", "both");
+    fn control_a_session_end_keeps_a_persistent_identity_row_and_the_held_rows() {
+        let kernel = keyed_identity_rows("persistent");
+        open_row(&kernel, "ana", "solo");
         let held = cara_holds_a_row(&kernel);
         kernel.free_session("ana");
-        assert!(entity_row(&kernel, "both"));
+        assert!(entity_row(&kernel, "solo"), "no `.lolo` line deletes a persistent row");
         assert!(held());
     }
 
     #[test]
     fn a_keyed_row_made_in_the_identity_entity_is_an_identity_write() {
-        let kernel = keyed_identity_rows();
+        let kernel = keyed_identity_rows("persistent");
         let held = cara_holds_a_row(&kernel);
         open_row(&kernel, "ana", "made");
         assert!(entity_row(&kernel, "made"), "control: the row was made");

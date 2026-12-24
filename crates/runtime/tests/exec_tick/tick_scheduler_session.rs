@@ -1,10 +1,16 @@
-// G-CROSS-1142 (owner 2026-12-11): a tick no client asked for carries the sessions that mounted its trait, so what it emits
-// reaches the listeners those sessions hold, as any step's emit does.
+// EXEC-DIST-9 (owner ruling Q2): a program-wide trait's unasked tick is one firing and a boot deadline fires as the
+// program whoever armed it (no remembered viewer); a session trait's tick is each holding session's own process.
 
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::kernel::owners::DueTickSent;
+use orbital_core_runtime::resumable::{IoAnswer, IoReply};
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 fn entity(name: &str) -> serde_json::Value {
     json!({ "name": name, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] })
@@ -56,12 +62,183 @@ fn stage_in(server: &EmbeddedServer, session: Option<&str>) -> String {
     server.kernel().host_turn(session).snapshot_trait("Stage", None).state
 }
 
+/// [`schema`] with `Ticker` on a boot page (one program-wide instance) and `Stage` run by the browser.
+fn program_wide_schema() -> OrbitalSchema {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["pages"] = json!([{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Ticker" }] }]);
+    program["orbitals"][1]["traits"][0]["dispatch"] = json!("client");
+    from_json_value(&program).unwrap()
+}
+
 #[test]
-fn a_self_emit_chained_from_a_tick_no_client_asked_for_reaches_the_listener_of_the_session_that_mounted_the_trait() {
+fn q2_an_unasked_tick_runs_once() {
+    let server = EmbeddedServer::new(program_wide_schema()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    server.drive_due(0);
+    let request = server.drive_due(10).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("the kernel mints the due beat");
+    let ServerProgress::Done(response) = server.start("Source", request).unwrap() else { panic!("the fixture asks the host for nothing") };
+    let pulses = response.emitted_events.iter().filter(|emitted| emitted.event == "PULSED").count();
+    assert_eq!(pulses, 1, "one firing of a program-wide trait, however many sessions mounted it: {response:?}");
+}
+
+// G-CROSS-1142: a session trait's tick is each holding session's own process stepping.
+#[test]
+fn a_session_traits_tick_steps_each_mounted_sessions_instance() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    server.mount_client("tab", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
     fire(&server);
-    assert_eq!(stage_in(&server, Some("tab")), "seen", "the mounting session's Stage heard ACTED");
+    assert_eq!(stage_in(&server, Some("tab-1")), "seen");
+    assert_eq!(stage_in(&server, Some("tab-2")), "seen");
+}
+
+/// Each session's beat is a message to that session: an ask one of them makes never parks the program's own beat.
+#[test]
+fn one_sessions_parked_tick_does_not_delay_another_sessions_tick() {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["ticks"][0]["effects"] = json!([["emit", "PULSED", {}], ["call-service", "svc", "work", {}]]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    fire(&server);
+    let mut parked: Vec<_> = std::iter::from_fn(|| server.next())
+        .map(|(_, progress)| match progress.unwrap() {
+            ServerProgress::Await { flight, requests } => (flight, requests),
+            _ => panic!("each session's beat asks the host"),
+        })
+        .collect();
+    assert_eq!(parked.len(), 2, "neither session's ask holds back the other's beat");
+    let seen = || ["tab-1", "tab-2"].iter().filter(|tab| stage_in(&server, Some(tab)) == "seen").count();
+    for answered in 1..=2 {
+        let (flight, requests) = parked.pop().expect("one ask per session");
+        let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect();
+        assert!(matches!(server.resume(flight, replies).unwrap(), ServerProgress::Done(_)));
+        assert_eq!(seen(), answered, "only an answered session's beat goes on");
+    }
+}
+
+#[test]
+fn control_each_holding_session_steps_once_per_beat() {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][1]["traits"][0]["stateMachine"]["transitions"] = json!([
+        { "from": "idle", "to": "seen", "event": "ACTED" },
+        { "from": "seen", "to": "idle", "event": "ACTED" }
+    ]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    fire(&server);
+    assert_eq!(stage_in(&server, Some("tab-1")), "seen");
+    assert_eq!(stage_in(&server, Some("tab-2")), "seen");
+    let request = server.drive_due(20).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("the kernel mints the next beat");
+    assert!(matches!(server.start("Source", request).unwrap(), ServerProgress::Done(_)));
+    assert_eq!(stage_in(&server, Some("tab-1")), "idle");
+    assert_eq!(stage_in(&server, Some("tab-2")), "idle");
+}
+
+#[test]
+fn control_an_ended_sessions_instance_no_longer_ticks() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    server.kernel().free_session("tab-2");
+    fire(&server);
+    assert_eq!(stage_in(&server, Some("tab-1")), "seen");
+    assert_ne!(stage_in(&server, Some("tab-2")), "seen");
+}
+
+/// The pulses of one due `[background]` beat no session holds, with `Ticker` on its route page or on no page.
+fn unheld_background_pulses(paged: bool) -> usize {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["ticks"][0]["runsInBackground"] = json!(true);
+    if !paged {
+        program["orbitals"][0]["pages"] = json!([]);
+    }
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    server.drive_due(0);
+    let request = server.drive_due(10).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("the kernel mints the due beat");
+    let ServerProgress::Done(response) = server.start("Source", request).unwrap() else { panic!("the fixture asks the host for nothing") };
+    response.emitted_events.iter().filter(|emitted| emitted.event == "PULSED").count()
+}
+
+#[test]
+fn q2_a_session_traits_tick_with_no_holding_session_steps_nothing() {
+    assert_eq!(unheld_background_pulses(true), 0);
+}
+
+#[test]
+fn control_a_trait_no_page_lists_still_ticks_once() {
+    assert_eq!(unheld_background_pulses(false), 1);
+}
+
+/// The wake named after one pass over the `[background]` route-page `Ticker`, held by `sessions`.
+fn background_wake(sessions: &[&str]) -> Option<u64> {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"][0]["ticks"][0]["runsInBackground"] = json!(true);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    for session in sessions {
+        server.mount_client(session, "Source", vec!["Ticker".to_string()]);
+    }
+    server.drive_due(0);
+    server.kernel().next_wake_in_ms(0)
+}
+
+#[test]
+fn a_background_session_tick_with_no_holder_names_no_wake() {
+    assert_eq!(background_wake(&[]), None);
+}
+
+#[test]
+fn control_a_held_background_session_tick_names_its_wake() {
+    assert!(background_wake(&["tab-1"]).is_some());
+}
+
+/// `Desk` (a page trait) kicks the boot timer `Pinger`, whose deadline tick answers it.
+fn boot_timer_schema() -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Item",
+                  "emits": [{ "event": "KICK", "scope": "external" }],
+                  "listens": [{ "event": "PINGED", "triggers": "PINGED", "source": { "kind": "trait", "trait": "Pinger" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }, { "name": "done" }],
+                      "transitions": [
+                          { "from": "idle", "to": "waiting", "event": "GO", "effects": [["emit", "KICK"]] },
+                          { "from": "waiting", "to": "done", "event": "PINGED" }] } },
+                { "name": "Pinger", "linkedEntity": "Item",
+                  "emits": [{ "event": "PINGED", "scope": "external" }],
+                  "listens": [{ "event": "KICK", "triggers": "ARM", "source": { "kind": "trait", "trait": "Desk" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }],
+                      "events": [{ "key": "ARM", "name": "ARM", "input": true }],
+                      "transitions": [
+                          { "from": "idle", "to": "armed", "event": "ARM", "effects": [["set", "@entity.dueAt", ["time/add", "@now", 500, "ms"]]] },
+                          { "from": "armed", "to": "idle", "event": "DUE", "effects": [["emit", "PINGED"]] }] },
+                  "ticks": [{ "name": "fire", "at": "@entity.dueAt", "runsInBackground": true, "appliesTo": ["armed"], "effects": [["emit", "DUE"]] }] }
+            ],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Desk" }] },
+                      { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Pinger" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn q2_a_deadline_fires_as_the_program_whoever_armed_it() {
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let now = Arc::clone(&clock);
+    let kernel = crate::support::TestKernel::server()
+        .config({ let mut c = KernelConfig::default(); c.clock = Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)); c })
+        .register(boot_timer_schema());
+    crate::support::door::run(&kernel.host_turn(Some("ana")), "Desk", None, "GO", Value::Null).unwrap();
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    let (sent, result) = kernel.fire_due_tick("Pinger", "fire", None);
+    assert_eq!(sent, DueTickSent::Sent);
+    result.expect("a sent tick is answered").expect("the tick ran");
+    assert_eq!(kernel.program_turn().snapshot_trait("Pinger", None).state, "idle", "the deadline fired");
+    assert_eq!(kernel.host_turn(Some("ana")).snapshot_trait("Desk", None).state, "waiting", "the kernel remembered no viewer for it");
 }
 
 #[test]
@@ -78,4 +255,38 @@ fn control_a_session_that_never_mounted_the_trait_hears_nothing() {
     server.mount_client("tab", "Source", vec!["Ticker".to_string()]);
     fire(&server);
     assert_eq!(stage_in(&server, Some("other")), "", "a session that never mounted the trait holds no instance, so none heard it (EXEC-ENDPOINT-3)");
+}
+
+/// Run the mailed beats, publish what the kernel holds, and count each client's frames that carry `ACTED`.
+fn acted_frames(server: &EmbeddedServer, clients: [&str; 2]) -> [usize; 2] {
+    let streams = clients.map(|client| server.open_live_stream(client, None).expect("the client opens its stream"));
+    while server.next().is_some() {}
+    for item in server.wake(10).relayed {
+        server.live_release(&serde_json::to_string(&item).expect("an item serializes")).expect("the item is released");
+    }
+    streams.map(|stream| {
+        std::iter::from_fn(|| Some(server.live_stream_next(stream).expect("the stream reads")).filter(|frame| frame != "null"))
+            .filter(|frame| frame.contains("ACTED"))
+            .count()
+    })
+}
+
+// A session's beat is a due tick of that session: its outcome is published to it (EXEC-DIST-9).
+#[test]
+fn a_session_ticks_emit_reaches_that_sessions_client() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    server.mount_client("tab-2", "Source", vec!["Ticker".to_string()]);
+    fire(&server);
+    assert_eq!(acted_frames(&server, ["tab-1", "tab-2"]), [1, 1], "each session hears its own beat and not the other's");
+}
+
+#[test]
+fn control_a_program_wide_ticks_emit_reaches_its_listener() {
+    let server = EmbeddedServer::new(program_wide_schema()).unwrap();
+    server.mount_client("tab-1", "View", vec!["Stage".to_string()]);
+    server.mount_client("tab-2", "Source", Vec::new());
+    server.drive_due(0);
+    assert_eq!(server.kernel().send_due_tick("Ticker", "beat"), DueTickSent::Sent);
+    assert_eq!(acted_frames(&server, ["tab-1", "tab-2"]), [1, 0]);
 }

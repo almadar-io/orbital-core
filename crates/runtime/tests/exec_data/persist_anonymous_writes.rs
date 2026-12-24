@@ -24,6 +24,15 @@ fn owner_rule() -> serde_json::Value {
     json!(["=", "@entity.sender", "@user.id"])
 }
 
+fn program_or_owner() -> serde_json::Value {
+    json!(["or", ["=", "@user.program", true], owner_rule()])
+}
+
+fn program_step(kernel: &RuntimeKernel, event: &str, payload: serde_json::Value) -> EffectResult {
+    let ran = door::run(&kernel.program_turn(), "Writer", None, event, v(payload)).unwrap();
+    persist_of(&ran.iter().find(|(t, _)| t == "Writer").expect("Writer stepped").1.effect_results)
+}
+
 fn entity(name: &str, collection: &str, rules: serde_json::Value) -> serde_json::Value {
     let mut e = json!({ "name": name, "persistence": "persistent", "collection": collection,
         "fields": [{ "name": "id", "type": "string" }, { "name": "sender", "type": "string" }, { "name": "body", "type": "string" }] });
@@ -51,7 +60,9 @@ fn schema() -> OrbitalSchema {
         entity("Inquiry", "inquiries", json!({ "access_waivers": { "create_anyone": true, "update_anyone": true, "delete_anyone": true } })),
         entity("Note", "notes", json!({})),
         entity("Open", "open", json!({ "create_policy": true, "update_policy": true, "delete_policy": true })),
+        entity("Ledger", "ledger", json!({ "read_policy": program_or_owner(), "create_policy": program_or_owner(), "update_policy": program_or_owner(), "delete_policy": program_or_owner() })),
     ];
+    let writer: Vec<serde_json::Value> = ["Message", "Note", "Ledger"].iter().flat_map(|name| writes(name)).collect();
     let transitions: Vec<serde_json::Value> =
         ["Message", "Inquiry", "Note", "Open"].iter().flat_map(|name| writes(name)).collect();
     from_json_value(&json!({
@@ -59,7 +70,7 @@ fn schema() -> OrbitalSchema {
         "orbitals": [{
             "name": "Main",
             "entity": entities[0].clone(),
-            "auxiliaryEntities": [entities[1].clone(), entities[2].clone(), entities[3].clone()],
+            "auxiliaryEntities": [entities[1].clone(), entities[2].clone(), entities[3].clone(), entities[4].clone()],
             "traits": [{ "name": "Composer", "linkedEntity": "Message",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions } }],
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Composer" }] }]
@@ -68,7 +79,7 @@ fn schema() -> OrbitalSchema {
             "entity": entities[0].clone(),
             "traits": [{ "name": "Writer", "linkedEntity": "Message",
                 "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
-                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": writes("Message") } }],
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": writer } }],
             "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": [{ "ref": "Writer" }] }]
         }]
     }))
@@ -169,6 +180,34 @@ fn control_a_program_session_step_is_not_the_anonymous_viewer() {
     let persist = ran.iter().flat_map(|(_, r)| r.effect_results.iter()).find(|r| matches!(r.effect, Effect::Persist { .. })).cloned();
     executed(&persist.expect("the program step persisted"));
     assert!(cache.find("Message", "m1").unwrap().is_some());
+}
+
+#[test]
+fn r3_a_program_step_is_refused_where_the_policy_does_not_name_it() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = kernel(&cache, true);
+    let denied = |persist: EffectResult, rule: &str| {
+        assert_eq!(persist.code, Some(ServerEffectCode::Denied), "{persist:?}");
+        assert!(persist.error.as_deref().unwrap_or("").contains(rule), "{persist:?}");
+    };
+    denied(program_step(&kernel, "ADD_Note", json!({ "data": row("n1", "x") })), "states no @Create rule");
+    assert!(cache.find("Note", "n1").unwrap().is_none());
+    cache.write("Note", "n1", &v(row("n1", "x"))).unwrap();
+    denied(program_step(&kernel, "EDIT_Note", json!({ "data": { "id": "n1", "body": "changed" } })), "states no @Update rule");
+    denied(program_step(&kernel, "DROP_Note", json!({ "id": "n1" })), "states no @Delete rule");
+    let kept = cache.find("Note", "n1").unwrap().expect("the row is kept");
+    assert_eq!(kept.get_path("body").as_deref(), Some(&Value::string("hi")));
+}
+
+#[test]
+fn control_r3_a_policy_naming_the_program_admits_its_read_and_write() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = kernel(&cache, true);
+    executed(&program_step(&kernel, "ADD_Ledger", json!({ "data": row("l1", "u1") })));
+    executed(&program_step(&kernel, "EDIT_Ledger", json!({ "data": { "id": "l1", "body": "more" } })));
+    executed(&program_step(&kernel, "READ_Ledger", json!({ "id": "l1" })));
+    executed(&program_step(&kernel, "DROP_Ledger", json!({ "id": "l1" })));
+    assert!(cache.find("Ledger", "l1").unwrap().is_none());
 }
 
 /// EXEC-FIELD-3: `persist read` is a door of the read gate; the entity's `@read` hides another viewer's row from it.

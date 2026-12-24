@@ -194,7 +194,7 @@ fn a_refusing_store_fails_a_create_on_a_taken_id() {
 }
 
 #[test]
-fn control_the_client_cache_merges_a_create_on_a_taken_id() {
+fn a_create_on_a_taken_id_is_refused_by_the_client_cache() {
     let cache = InMemoryEntityCache::new();
     cache
         .create(
@@ -213,10 +213,14 @@ fn control_the_client_cache_merges_a_create_on_a_taken_id() {
                 ("m", Value::Number(2.0)),
             ]),
         )
-        .expect("the client cache upserts");
+        .expect_err("the id is taken");
     let row = cache.read("Deal", "d1").unwrap();
     assert_eq!(row.as_object().unwrap()["n"], Value::Number(1.0));
-    assert_eq!(row.as_object().unwrap()["m"], Value::Number(2.0));
+    assert!(row.as_object().unwrap().get("m").is_none(), "the refused create wrote nothing");
+    cache.write("Deal", "d1", &obj(&[("n", Value::Number(3.0))])).expect("an explicit write");
+    assert_eq!(cache.read("Deal", "d1").unwrap().as_object().unwrap()["n"], Value::Number(3.0));
+    cache.create("Deal", &obj(&[])).expect("an id-less create mints");
+    assert_eq!(cache.list("Deal").unwrap().len(), 2);
 }
 
 #[test]
@@ -375,10 +379,15 @@ fn a_minted_create_in_a_batch_never_overwrites_a_held_row() {
 }
 
 #[test]
-fn control_a_create_naming_a_held_id_still_merges_in_the_client_cache() {
+fn a_create_naming_a_held_id_is_refused_in_the_client_cache() {
     let cache = InMemoryEntityCache::new();
     seeded_task(&cache);
-    cache.create("Task", &obj(&[("id", Value::string("Task-1")), ("title", Value::string("named"))])).unwrap();
+    cache
+        .create("Task", &obj(&[("id", Value::string("Task-1")), ("title", Value::string("named"))]))
+        .expect_err("the id is taken");
+    assert_eq!(title_of(&cache, "Task-1"), Value::string("seeded"));
+    assert_eq!(cache.list("Task").unwrap().len(), 1);
+    cache.write("Task", "Task-1", &obj(&[("title", Value::string("named"))])).expect("an explicit write");
     assert_eq!(title_of(&cache, "Task-1"), Value::string("named"));
     assert_eq!(cache.list("Task").unwrap().len(), 1);
 }

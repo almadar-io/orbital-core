@@ -71,7 +71,7 @@ fn due_program() -> OrbitalSchema {
     let every = |name: &str, effects: serde_json::Value| json!({ "name": name, "interval": 1000, "runsInBackground": true, "effects": effects });
     from_json_value(&json!({ "name": "due-ticks", "typeContractVersion": 1, "orbitals": [
         { "name": "Tickets",
-          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows", "fields": [id, { "name": "title", "type": "string" }] },
+          "entity": { "name": "Ticket", "persistence": "persistent", "store": "Rows", "read_policy": ["=", "@user.program", true], "fields": [id, { "name": "title", "type": "string" }] },
           "traits": [], "pages": [] },
         { "name": "Ui",
           "entity": { "name": "Note", "persistence": "runtime", "fields": [id] },

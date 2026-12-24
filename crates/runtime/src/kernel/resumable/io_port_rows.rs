@@ -207,7 +207,7 @@ impl EntitySource for IoPort {
                 }
                 None => true,
             },
-            None => self.kernel_answers(),
+            None => !self.store_bound(entity_type) && self.kernel_answers(),
         };
         if sends {
             match self.ask(|| IoRequest::QueryRows {
@@ -254,7 +254,7 @@ impl EntitySource for IoPort {
             Some(capabilities) if capabilities.ids_only == Some(true) => query_unsupported_reason(capabilities, query)
                 .map_or(IdsAsk::Send, |r| IdsAsk::Fallback(r.as_str())),
             Some(_) => IdsAsk::Fallback("ids-only"),
-            None if self.kernel_answers() => IdsAsk::Send,
+            None if !self.store_bound(entity_type) && self.kernel_answers() => IdsAsk::Send,
             None => IdsAsk::Quiet,
         };
         match how {

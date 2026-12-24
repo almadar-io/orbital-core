@@ -68,15 +68,6 @@ impl MountLedger {
         self.parts.values().map(|held| held.0.len()).sum()
     }
 
-    /// The viewers that have `trait_name` mounted, in session order.
-    pub(super) fn holders(&self, trait_name: &str) -> Vec<Arc<str>> {
-        self.parts
-            .iter()
-            .filter(|(_, held)| held.0.iter().any(|(_, t)| t == trait_name))
-            .filter_map(|(process, _)| process.viewer_arc().cloned())
-            .collect()
-    }
-
     /// Whether `process` has mounted anything: a client that has not has told the kernel nothing of its page.
     pub(super) fn knows_page_of(&self, process: &SessionKey) -> bool {
         self.parts.contains_key(process)
@@ -179,14 +170,43 @@ impl RuntimeKernel {
         }
     }
 
-    /// The sessions that scheduled a firing of a tick of `trait_name` that no client asked for (G-CROSS-1142): the live
-    /// viewers that have mounted it. Only a trait with one instance per session has them; a program-wide trait, a
-    /// keyed one and a store driver's work for the program.
-    pub(super) fn tick_schedulers(&self, trait_name: &str) -> Vec<Arc<str>> {
-        if self.owner_class(trait_name) != super::owners::OwnerClass::Session {
-            return Vec::new();
+    /// A guest's viewed page, held by the program session its mount steps in: replaces what that session held.
+    pub(crate) fn view_program_page(&self, by_orbital: BTreeMap<String, Vec<String>>) {
+        self.mount_ledger.write().release(&SessionKey::Program);
+        self.forget_unrun_phases();
+        let mut gained = false;
+        {
+            let mut ledger = self.mount_ledger.write();
+            for (orbital, traits) in by_orbital {
+                gained |= ledger.mount(&SessionKey::Program, &orbital, traits);
+            }
         }
-        self.mount_ledger.read().holders(trait_name).into_iter().filter(|session| !self.session_ended(session)).collect()
+        if gained {
+            self.ticks_may_run_sooner();
+        }
+    }
+
+    /// The live sessions whose process a tick of the session-placed `trait_name` is (owner ruling Q2): those holding it
+    /// mounted now, so with none the tick steps nothing. `None` when the tick is no session's: a program-wide, keyed or
+    /// endpoint-mounted trait, a trait no page lists, or a browser's one-page kernel.
+    pub(super) fn tick_sessions(&self, trait_name: &str) -> Option<Vec<SessionKey>> {
+        if self.effect_executor.environment().is_client()
+            || self.endpoint_mounted(trait_name)
+            || !self.program().page_listed_traits.contains(trait_name)
+            || self.owner_class(trait_name) != super::owners::OwnerClass::Session
+        {
+            return None;
+        }
+        let mut sessions: Vec<SessionKey> = self
+            .mount_ledger
+            .read()
+            .parts
+            .iter()
+            .filter(|(_, held)| held.0.iter().any(|(_, t)| t == trait_name))
+            .map(|(process, _)| process.clone())
+            .collect();
+        sessions.retain(|session| session.viewer_id().is_none_or(|viewer| !self.session_ended(viewer)));
+        Some(sessions)
     }
 
     /// Whether some client has `trait_name` mounted.

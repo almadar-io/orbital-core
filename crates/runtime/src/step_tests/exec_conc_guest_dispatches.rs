@@ -1085,7 +1085,7 @@ fn a_guests_turns_run_on_its_openers_queue() {
 fn a_route_only_leg_into_a_guest_records_its_mount() {
     let opener = calling_opener();
     let guest = opened_guest(&opener);
-    guest.release_client("guest-viewer");
+    guest.view_program_page(Default::default());
     assert!(!guest.trait_mounted("Shown"), "only the leg's session may hold the page");
     act(&opener, "MOUNT_HOME", Value::Null);
     assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
@@ -1096,7 +1096,7 @@ fn a_route_only_leg_into_a_guest_records_its_mount() {
 fn control_a_mount_leg_naming_no_route_records_no_page() {
     let opener = calling_opener();
     let guest = opened_guest(&opener);
-    guest.release_client("guest-viewer");
+    guest.view_program_page(Default::default());
     act(&opener, "MOUNT", Value::Null);
     assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
     assert!(!guest.trait_mounted("Shown"), "no route, so no routed page is mounted");

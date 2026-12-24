@@ -2,6 +2,36 @@ use super::*;
 use std::path::Path;
 use {crate::os_host::OsHandles, orbital_core_base::os_grants::OsGrants};
 
+fn system_file(name: &str, len: u64) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("orb-{name}-{}", std::process::id()));
+    std::fs::write(&path, vec![b'a'; len as usize]).expect("write");
+    path
+}
+
+#[test]
+fn c81_a_system_file_over_the_cap_is_refused_not_cut() {
+    let path = system_file("c81-over", MAX_READ + 1);
+    let at = path.to_str().expect("utf-8 path");
+    let refused = read_small(OsOp::MemoryInfo, at);
+    let trimmed = read_trimmed(at);
+    std::fs::remove_file(&path).expect("remove");
+    let error = refused.expect_err("over the cap");
+    assert_eq!(error.kind, OsErrorKind::Invalid);
+    assert!(error.message.contains("too large"), "{}", error.message);
+    assert_eq!(trimmed, None);
+}
+
+#[test]
+fn control_c81_a_system_file_at_the_cap_is_read_whole() {
+    let path = system_file("c81-at", MAX_READ);
+    let at = path.to_str().expect("utf-8 path");
+    let read = read_small(OsOp::MemoryInfo, at);
+    let trimmed = read_trimmed(at);
+    std::fs::remove_file(&path).expect("remove");
+    assert_eq!(read.expect("at the cap").len() as u64, MAX_READ);
+    assert_eq!(trimmed.map(|t| t.len() as u64), Some(MAX_READ));
+}
+
 #[cfg(unix)]
 #[test]
 fn proc_loadavg_preserves_three_host_readings() {

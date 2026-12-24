@@ -482,6 +482,9 @@ pub struct EmbeddedOperator {
     /// A `client` effect a server kernel ships to the client to carry out (`forwardedToClient` in the operator table). Pinned to `crate::runs_on::FORWARDED_TO_CLIENT` by `tests/it/runs_on_drift.rs`.
     #[serde(rename = "forwardedToClient", default)]
     pub forwarded_to_client: bool,
+    /// A success of this host ask ends the credential the host held (`endsHostCredential` in the operator table).
+    #[serde(rename = "endsHostCredential", default)]
+    pub ends_host_credential: bool,
     /// The operands that carry a credential (`credentialSlots`): a step that calls it so is never client-sendable (G-CROSS-959).
     #[serde(rename = "credentialSlots", default)]
     pub credential_slots: Vec<CredentialSlot>,

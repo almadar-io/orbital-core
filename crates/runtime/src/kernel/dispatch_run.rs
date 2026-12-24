@@ -535,6 +535,7 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
+mod armed_mail;
 mod entry;
 pub(crate) use entry::{unwinding, DispatchPeak};
 mod drive;

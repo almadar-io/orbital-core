@@ -100,11 +100,12 @@ impl RuntimeKernel {
         item.delivery.get_path("source.trait").as_deref().and_then(Value::as_str).map(str::to_string)
     }
 
-    /// What a call's reply gives the unit that popped the delivery: the sender's visits come back with it.
-    fn called_reply(replied: Result<CalledReply, Fault>, visited: &mut DispatchVisits) -> Result<UnitReply, UnitFailed> {
+    /// What a call's reply gives the unit that popped the delivery: the sender's visits and memory come back with it.
+    fn called_reply(replied: Result<CalledReply, Fault>, visited: &mut DispatchVisits, memory: &mut DispatchMemory) -> Result<UnitReply, UnitFailed> {
         match replied {
-            Ok(CalledReply { reply, visited: back }) => {
+            Ok(CalledReply { reply, visited: back, memory: lent }) => {
                 *visited = back;
+                *memory = lent;
                 reply
             }
             Err(fault) => Err(UnitFailed { fault, requeue: None }),
@@ -115,7 +116,7 @@ impl RuntimeKernel {
     /// on this kernel, its asks answered by `runner` in the caller's host scope, and answer `call` with what
     /// it did.
     pub(crate) fn run_called_unit(self: &Arc<Self>, message: &crate::kernel::Turn<'_>, turn: &crate::kernel::Turn<'_>, unit: CalledUnit, call: super::owners::OwnerCall, runner: &Arc<dyn super::owners::OwnerRunner>) {
-        let CalledUnit { unit, creates, visited, context, token } = unit;
+        let CalledUnit { unit, creates, visited, chain_steps, chain_memory, context, token } = unit;
         let identity = context.identity().cloned().unwrap_or_else(|| turn.starting_identity(context.asker().or(context.session_held())));
         let (now, program, seam, host) = (context.now(), context.program_step(), context.seam(), context.host().cloned());
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
@@ -144,6 +145,8 @@ impl RuntimeKernel {
                 room,
                 creates,
                 visited,
+                chain_steps,
+                chain_memory,
                 then: None,
                 init: None,
                 replied: Arc::clone(&replied),
@@ -654,8 +657,8 @@ impl crate::kernel::Turn<'_> {
                         fanned.extend(self.release_postponed(scope, eid));
                     }
                     let emitting_viewer = match result.as_ref() {
-                        Some(_) => Some(self.session_user()?),
-                        None => None,
+                        Some(r) if self.reads_emitting_viewer(scope, event_name, r) => Some(self.session_user()?),
+                        _ => None,
                     };
                     let followups = self.step_followups(SteppedEvent {
                         trait_name: scope,
@@ -857,7 +860,7 @@ impl crate::kernel::Turn<'_> {
                 cascade.called = Some(pending);
                 return Err(Fault::Suspended);
             }
-            let reply = RuntimeKernel::called_reply((*pending).landed(), visited);
+            let reply = RuntimeKernel::called_reply((*pending).landed(), visited, memory);
             return self.apply_unit(eid, cascade, visited, memory, outcomes, reply);
         }
         if let Some(drop) = cascade.drops.front() {
@@ -994,17 +997,27 @@ impl crate::kernel::Turn<'_> {
                     };
                     let missing = here && self.keyed_instance_missing(&item.trait_name, &row);
                     if missing {
-                        if let Err(fault) = self.create_keyed_row(&item.trait_name, &row) {
-                            cascade.queue.push_front(item);
-                            return Err(fault);
-                        }
-                        if scope.session().is_none() {
-                            if let Some(asker) = item.asker.clone().or_else(|| scope.asker().cloned()) {
-                                self.kernel().remember_row_asker(&item.trait_name, &row, asker);
+                        let mut refused = Vec::new();
+                        let made = {
+                            let _asker = item.asker.clone().filter(|_| scope.session().is_none() && self.thread_asker().is_none()).map(|asker| self.enter_asker(Some(asker)));
+                            self.create_row_for_delivery(&item.trait_name, &row, &item.event, &listen_key.emitter, &mut refused)
+                        };
+                        match made {
+                            Err(fault) => {
+                                cascade.queue.push_front(item);
+                                return Err(fault);
                             }
+                            Ok(false) => {
+                                cascade.queue.extend(refused);
+                                return Ok(true);
+                            }
+                            Ok(true) => {}
                         }
                     }
-                    item.listen_key = None;
+                    // A called unit keeps the emitter: its `@create` refusal is queued for that emitter's listeners.
+                    if call.is_none() {
+                        item.listen_key = None;
+                    }
                     item.row = Some(row.clone());
                     if missing {
                         let init = RuntimeKernel::row_init(&item.trait_name, row);
@@ -1028,7 +1041,7 @@ impl crate::kernel::Turn<'_> {
         let room = cascade.steps + 1 < CROSS_TRAIT_CASCADE_CAP && memory.delivered() + 1 < CROSS_TRAIT_DISPATCH_CAP;
         let unit = UnitStep { item, row, keyed, queued_row, view, at_cap, delivered: memory.delivered(), room };
         let reply = match call {
-            None => self.step_unit(unit, visited, &cascade.queue),
+            None => self.step_unit(unit, visited, &cascade.queue, Chain { steps: cascade.steps, memory, init: None }),
             Some((_, to)) if !may_call => {
                 return Err(Fault::Kernel(KernelError::SelfWait(format!(
                     "a client fold's delivery to {} calls {}, and the fold would wait on the reply inside its own turn (EXEC-CONC-9a)",
@@ -1037,7 +1050,7 @@ impl crate::kernel::Turn<'_> {
                 ))));
             }
             Some((pool, to)) => {
-                cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, visited, scope)));
+                cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, RunChain { visited, memory, steps: cascade.steps }, scope)));
                 return Err(Fault::Suspended);
             }
         };
@@ -1045,13 +1058,13 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Send `unit` to its owner, row kernel `to` or the program's kernel, as a call (EXEC-CONC-13, steps 4c and 4d). The
-    /// sender's visits go with it and come back with the reply; the callee steps in the session, asker, program step, stamp,
-    /// locale and host scope this thread steps in now.
-    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: super::process::ProcessId, unit: UnitStep, creates: bool, visited: &mut DispatchVisits, scope: &UnitScope) -> super::owners::PendingCall {
+    /// sender's visits and memory go with it and come back with the reply; the callee steps in the session, asker, program
+    /// step, stamp, locale and host scope this thread steps in now.
+    fn send_unit_call(&self, pool: &Arc<super::owners::OwnerPool>, to: super::process::ProcessId, unit: UnitStep, creates: bool, chain: RunChain<'_>, scope: &UnitScope) -> super::owners::PendingCall {
         let runner = self.kernel().host_runner();
         let token = runner.as_ref().map(|runner| runner.new_token());
         let context = self.carrier_for_item(&scope.context, unit.item.asker.as_ref(), unit.item.asker_row.as_ref());
-        let called = CalledUnit { unit, creates, visited: std::mem::take(visited), context, token };
+        let called = CalledUnit { unit, creates, visited: std::mem::take(chain.visited), chain_steps: chain.steps, chain_memory: chain.memory.lend(), context, token };
         self.send_call(pool, to, called)
     }
 
@@ -1118,7 +1131,12 @@ impl crate::kernel::Turn<'_> {
         let _seam = called.seam.then(|| self.enter_store_seam());
         let Some(item) = called.item.take() else { return Ok(Flow::Done) };
         if called.creates && self.keyed_instance_missing(&item.trait_name, &called.row) {
-            return match self.create_keyed_row(&item.trait_name, &called.row) {
+            let mut refused = Vec::new();
+            let made = match &item.listen_key {
+                Some(key) => self.create_row_for_delivery(&item.trait_name, &called.row, &item.event, &key.emitter, &mut refused),
+                None => self.create_keyed_row(&item.trait_name, &called.row).map(|()| true),
+            };
+            return match made {
                 Err(Fault::Suspended) => {
                     called.item = Some(item);
                     Err(Fault::Suspended)
@@ -1127,12 +1145,11 @@ impl crate::kernel::Turn<'_> {
                     called.reply(Err(UnitFailed { fault, requeue: Some(Box::new(item)) }));
                     Ok(Flow::Done)
                 }
-                Ok(()) => {
-                    if self.thread_session().is_none() {
-                        if let Some(asker) = item.asker.clone().or_else(|| self.thread_asker()) {
-                            self.kernel().remember_row_asker(&item.trait_name, &called.row, asker);
-                        }
-                    }
+                Ok(false) => {
+                    called.reply(Ok(UnitReply::Refused(refused)));
+                    Ok(Flow::Done)
+                }
+                Ok(true) => {
                     let init = RuntimeKernel::row_init(&item.trait_name, called.row.clone());
                     called.view.event = Arc::clone(&init.delivery);
                     called.creates = false;
@@ -1152,7 +1169,12 @@ impl crate::kernel::Turn<'_> {
             delivered: called.delivered,
             room: false,
         };
-        let reply = match self.step_unit(unit, &mut called.visited, &VecDeque::new()) {
+        let init = match called.init.as_deref() {
+            Some(Ok(UnitReply::Stepped(init))) => Some(&**init),
+            _ => None,
+        };
+        let chain = Chain { steps: called.chain_steps, memory: &called.chain_memory, init };
+        let reply = match self.step_unit(unit, &mut called.visited, &VecDeque::new(), chain) {
             Err(UnitFailed { fault: Fault::Suspended, requeue }) => {
                 called.item = requeue.map(|item| *item);
                 return Err(Fault::Suspended);
@@ -1196,9 +1218,10 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// Step one popped delivery on its owner's state: everything of the unit that reads or writes that state, and
-    /// nothing of the dispatch's own worklist, visits record or memory, which [`RuntimeKernel::apply_unit`] updates from the reply.
-    fn step_unit(&self, unit: UnitStep, visited: &mut DispatchVisits, pending: &VecDeque<CascadeItem>) -> Result<UnitReply, UnitFailed> {
+    /// Step one popped delivery on its owner's state: everything of the unit that reads or writes that state, its
+    /// postponed deliveries included, and nothing of the dispatch's own worklist, visits record or memory, which
+    /// [`RuntimeKernel::apply_unit`] updates from the reply.
+    fn step_unit(&self, unit: UnitStep, visited: &mut DispatchVisits, pending: &VecDeque<CascadeItem>, chain: Chain<'_>) -> Result<UnitReply, UnitFailed> {
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room: _ } = unit;
         let eid = row.as_str();
         // `None` is a source that only emits and is no registered trait: it steps nothing and files no visit.
@@ -1211,9 +1234,9 @@ impl crate::kernel::Turn<'_> {
             .as_deref()
             .filter(|_| !item.completion)
             .map(|from| visited.visit_digested(&item.trait_name, &item.event, from, item.payload_digest(), &VisitFrame::of(&frame)));
-        // A step of a keyed row a viewer's request opened works for that viewer, whoever started it (EXEC-DIST-9).
+        // A program-session step works for the viewer its own chain carries (EXEC-DIST-9).
         let works_for = if self.thread_session().is_none() {
-            item.asker.clone().or_else(|| keyed.then(|| self.kernel().row_asker(&item.trait_name, eid)).flatten()).or_else(|| self.thread_asker())
+            item.asker.clone().or_else(|| self.thread_asker())
         } else {
             None
         };
@@ -1286,21 +1309,47 @@ impl crate::kernel::Turn<'_> {
             return Err(UnitFailed { fault: Fault::Kernel(KernelError::PayloadInvalid(refusal)), requeue: None });
         }
         self.kernel().canonical_emits(&item.trait_name, result.as_mut());
-        let mut postponed = None;
+        let mut postpones = false;
         if let Some(r) = result.as_ref().filter(|r| !r.executed) {
             if self.kernel().is_postponed_delivery(&item, r) {
                 debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index(), "delivery:postponed");
-                postponed = Some(CascadeItem { listen_key: None, row: Some(row.clone()), ..item.clone() });
+                postpones = true;
             } else {
                 debug!(trait_name = %item.trait_name, row = %eid, event = %item.event, state = %r.previous_state, owner = ?self.owner_index(), "delivery:no-transition");
             }
         }
         let emitting_viewer = match result.as_ref() {
-            Some(_) => match self.session_user() {
+            Some(r) if self.reads_emitting_viewer(&item.trait_name, &item.event, r) => match self.session_user() {
                 Ok(viewer) => Some(viewer),
                 Err(fault) => return Err(UnitFailed { fault, requeue: Some(Box::new(item)) }),
             },
-            None => None,
+            _ => None,
+        };
+        // Decided and stored in the owner's one turn, past the last point the unit can suspend: no state change of the
+        // instance, whose release this is too, comes between.
+        if postpones {
+            let mut memory = chain.memory.clone();
+            let mut steps = chain.steps;
+            if let Some(init) = chain.init {
+                memory.count_delivery();
+                if let (Some(result), Some((delivery, view))) = (&init.result, &init.memory) {
+                    let remembered = keyed_rows::memory_scope(&init.trait_name, &init.row, init.keyed);
+                    memory.record_delivery(&remembered, delivery, view.clone());
+                    if result.executed {
+                        memory.record_transition(&remembered, &result.previous_state, &result.new_state);
+                    }
+                }
+                if !init.own.is_empty() || !init.fanned.is_empty() || !init.released.is_empty() {
+                    steps += 1;
+                }
+            }
+            memory.count_delivery();
+            memory.record_delivery(&keyed_rows::memory_scope(&item.trait_name, &row, keyed), &item.delivery, view.clone());
+            self.postpone_message(CascadeItem { listen_key: None, row: Some(row.clone()), ..item.clone() }, steps, memory);
+        }
+        let released = match result.as_ref() {
+            Some(r) if r.executed && r.previous_state != r.new_state => self.release_postponed(&item.trait_name, &row),
+            _ => Vec::new(),
         };
         let CascadeItem {
             trait_name,
@@ -1336,15 +1385,15 @@ impl crate::kernel::Turn<'_> {
             directives: self.take_queue_directives(),
             settled: self.take_settled_rows(),
             memory,
-            postponed,
+            released,
             works_for,
             works_row,
         })))
     }
 
     /// Keep `item` for its instance until its next state change, as a message of who sent it: its chain stays open while it
-    /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted.
-    fn postpone_message(&self, item: CascadeItem, steps: usize, memory: &DispatchMemory) {
+    /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted. Only the owner's turn that judged it calls this.
+    fn postpone_message(&self, item: CascadeItem, steps: usize, memory: DispatchMemory) {
         let Some(session) = self.session_key() else { return };
         let instance = (item.trait_name.clone(), item.row.clone().unwrap_or_default());
         let context = self.carrier_for_item(&self.envelope(), item.asker.as_ref(), item.asker_row.as_ref());
@@ -1354,7 +1403,7 @@ impl crate::kernel::Turn<'_> {
             item,
             visited: DispatchVisits::default(),
             steps,
-            memory: memory.clone(),
+            memory,
             context,
             ticket,
         };
@@ -1364,7 +1413,6 @@ impl crate::kernel::Turn<'_> {
         if dropped.is_some() {
             mail.dropped += 1;
         }
-        drop(mail);
     }
 
     /// The deliveries postponed for `trait_name`'s instance `row` in this thread's session, in arrival order, now that it
@@ -1434,6 +1482,10 @@ impl crate::kernel::Turn<'_> {
                     }
                 };
             }
+            Ok(UnitReply::Refused(items)) => {
+                cascade.queue.extend(items);
+                return Ok(true);
+            }
             Ok(UnitReply::Blocked { quiet, settled }) => {
                 cascade.drops = RuntimeKernel::row_drops_of(quiet.as_ref().map(|(t, r)| (t.as_str(), r.as_str())), settled, outer_eid);
                 return Ok(true);
@@ -1468,7 +1520,7 @@ impl crate::kernel::Turn<'_> {
             }
             Ok(UnitReply::Stepped(stepped)) => *stepped,
         };
-        let SteppedUnit { visit, trait_name: t, event: ev, row, keyed, queued_row, result, own, fanned, directives, settled, memory: delivered, postponed, works_for, works_row } = stepped;
+        let SteppedUnit { visit, trait_name: t, event: ev, row, keyed, queued_row, result, own, fanned, directives, settled, memory: delivered, released: woken, works_for, works_row } = stepped;
         memory.count_delivery();
         if let Some(v) = visit {
             visited.record(v);
@@ -1481,14 +1533,9 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let mut extends = !own.is_empty() || !fanned.is_empty();
-        if let Some(item) = postponed {
-            self.postpone_message(item, cascade.steps, memory);
-        }
         if let Some(result) = result {
             let mut released = self.release_mount_after(&t, &row, &ev);
-            if result.executed && result.previous_state != result.new_state {
-                released.extend(self.release_postponed(&t, &row));
-            }
+            released.extend(woken);
             extends |= !released.is_empty();
             cascade.queue.extend(released);
             outcomes.push((t.clone(), result.released()));
@@ -1537,8 +1584,25 @@ struct UnitStep {
     room: bool,
 }
 
+/// The popping dispatch's chain as a step reads it to store a delivery it postpones: its step count and path memory, and
+/// the `ROW_INIT` stepped ahead in the same call, which the dispatch has not applied yet.
+struct Chain<'a> {
+    steps: usize,
+    memory: &'a DispatchMemory,
+    init: Option<&'a SteppedUnit>,
+}
+
+/// What a popping dispatch lends a called unit.
+struct RunChain<'a> {
+    visited: &'a mut DispatchVisits,
+    memory: &'a mut DispatchMemory,
+    steps: usize,
+}
+
 /// What stepping one delivery produced, for the dispatch that popped it ([`RuntimeKernel::apply_unit`]).
 enum UnitReply {
+    /// The called unit's row was refused at `@create`: the refusal for the emitter's listeners.
+    Refused(Vec<CascadeItem>),
     /// The listener's `when` guard did not pass: the row's quiet check, if keyed, and the rows whose asks settled.
     Blocked { quiet: Option<(String, String)>, settled: Vec<(String, String)> },
     /// The called unit created its row and stepped the row's `ROW_INIT` (`init`) ahead of the delivery (EXEC-SEED-2).
@@ -1570,8 +1634,8 @@ struct SteppedUnit {
     directives: Vec<(String, bool)>,
     settled: Vec<(String, String)>,
     memory: Option<(Arc<Value>, DispatchView)>,
-    /// The delivery, when it found no transition for its event: kept for the instance's next state change.
-    postponed: Option<CascadeItem>,
+    /// The deliveries of this chain the instance's state change took back from its postponed ones.
+    released: Vec<CascadeItem>,
     /// The viewer the step worked for: the asker its follow-ups carry (EXEC-DIST-9).
     works_for: Option<Arc<str>>,
     /// The row that viewer's own step ran in, carried with the asker (EXEC-DIST-9).
@@ -1590,6 +1654,8 @@ pub(crate) struct CalledUnit {
     unit: UnitStep,
     creates: bool,
     visited: DispatchVisits,
+    chain_steps: usize,
+    chain_memory: DispatchMemory,
     /// What the sender steps in: its viewer, host scope, step, seam, identity (EXEC-FIELD-3: the callee steps as its
     /// caller), stamp and locale (P-058 L6).
     context: Arc<viewer_scope::RunContext>,
@@ -1620,10 +1686,11 @@ impl CalledUnit {
     }
 }
 
-/// What a called unit did, and the sender's visits, which went with it.
+/// What a called unit did, and the sender's visits and memory, which went with it.
 pub(crate) struct CalledReply {
     reply: Result<UnitReply, UnitFailed>,
     visited: DispatchVisits,
+    memory: DispatchMemory,
 }
 
 /// A called unit in its callee's run: stepped once, its replay included, its reply kept until the run has ended.
@@ -1638,6 +1705,8 @@ pub(super) struct CalledStage {
     room: bool,
     creates: bool,
     visited: DispatchVisits,
+    chain_steps: usize,
+    chain_memory: DispatchMemory,
     /// The delivery the call created its row for, stepped after the row's `ROW_INIT`.
     then: Option<CascadeItem>,
     /// The row's `ROW_INIT` reply, kept while the delivery steps.
@@ -1648,7 +1717,7 @@ pub(super) struct CalledStage {
 
 impl CalledStage {
     fn reply(&mut self, reply: Result<UnitReply, UnitFailed>) {
-        *self.replied.lock() = Some(CalledReply { reply, visited: std::mem::take(&mut self.visited) });
+        *self.replied.lock() = Some(CalledReply { reply, visited: std::mem::take(&mut self.visited), memory: self.chain_memory.lend() });
     }
 }
 

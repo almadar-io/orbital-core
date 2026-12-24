@@ -707,6 +707,7 @@ impl OwnerPool {
             };
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
             let mut chain = None;
+            let mut beat = None;
             let started = match next {
                 OwnerMessage::Continue(mut turn, _) => {
                     if let Some(resume) = turn.resume.take() {
@@ -740,7 +741,8 @@ impl OwnerPool {
                     chain = sent.ticket.take();
                     (first, entered.start_crossing(*sent))
                 }
-                OwnerMessage::Tick { trait_name, tick, rows, .. } => {
+                OwnerMessage::Tick { trait_name, tick, rows, context, .. } => {
+                    beat = Some(context.session_held().cloned());
                     let first = (trait_name.clone(), rows.first().map(|r| r.1.clone()).unwrap_or_default(), orbital_core_base::bus_event::tick_event_key(&tick));
                     let started = entered.start_tick_rows(&trait_name, &tick, &rows);
                     (first, started)
@@ -754,7 +756,7 @@ impl OwnerPool {
                 }
             };
             match started {
-                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain),
+                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain, beat),
                 ((trait_name, _, event), Err(error)) => tracing::error!(trait_name, event, error = %error, "an owner could not start a message it was sent"),
             }
         }

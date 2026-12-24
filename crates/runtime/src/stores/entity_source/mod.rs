@@ -214,8 +214,6 @@ pub struct InMemoryEntityCache {
     id_counter: std::sync::atomic::AtomicUsize,
     /// Entity name -> its bound collection: the store key it reads and writes.
     collections: RwLock<HashMap<String, String>>,
-    /// A create naming a taken id fails (JS `MockPersistenceAdapter`, the database drivers) instead of merging.
-    refuse_duplicate_ids: bool,
     /// The declared access paths per store key. Always locked after `data`.
     indexes: RwLock<HashMap<String, StoreIndexes>>,
     /// Rows offered to a query so far.
@@ -392,13 +390,9 @@ impl InMemoryEntityCache {
         Self::default()
     }
 
-    /// The server's mock store: a create naming a taken id fails, as `MockPersistenceAdapter` and the database
-    /// drivers refuse it.
+    /// Same as [`Self::new`].
     pub fn refusing_duplicate_ids() -> Self {
-        Self {
-            refuse_duplicate_ids: true,
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// A copy of every table's rows (pointer copies of the rows themselves) and the id counter, for [`Self::restore_rows`].
@@ -736,9 +730,6 @@ impl EntitySource for InMemoryEntityCache {
         let data = &data;
         let field_count = data.as_object().map(|o| o.len()).unwrap_or(0);
         tracing::debug!(target: orbital_core_base::logging::ns::SERVER_DATA, entity = %entity_type, id = %id, fields = field_count, "data:create");
-        if !self.refuse_duplicate_ids {
-            return self.write(entity_type, &id, data);
-        }
         let key = self.store_key(entity_type);
         let index_key = (!self.indexes.read().is_empty()).then(|| key.clone());
         let mut record = data.clone();

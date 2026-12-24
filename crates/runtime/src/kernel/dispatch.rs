@@ -533,7 +533,9 @@ impl crate::kernel::Turn<'_> {
             Value::clone(&payload)
         };
 
-        let user = self.step_user_value(trait_def.declared_step_owner())?;
+        // An event no arm takes from this state runs no guard and no effect, so it reads no viewer.
+        let has_arm = orbital_core_eval::state_machine::core::StateMachineCore::arms(&trait_def.state_machine, &current_state.current_state, event_name).next().is_some();
+        let user = if has_arm { self.step_user_value(trait_def.declared_step_owner())? } else { Default::default() };
         let mut ctx = self.step_context(self.step_facts(
             &trait_def,
             &current_state.current_state,

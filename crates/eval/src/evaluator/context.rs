@@ -395,14 +395,13 @@ pub trait StepLedgerRef: Send + Sync + std::fmt::Debug {
 }
 
 /// What a step is, carried with the step's own context so that a nested step never reads its parent's: the program
-/// acting on no viewer's behalf (EXEC-IDENTITY-1, EXEC-FIELD-1), a guest's declared seed writer, a step that runs in
-/// the client, the run it steps in, and the ledger its asks are journaled in.
+/// acting on no viewer's behalf (EXEC-IDENTITY-1, EXEC-FIELD-1), a step that runs in the client, the run it steps in,
+/// and the ledger its asks are journaled in.
 #[derive(Debug, Clone, Default)]
 pub struct StepRole {
     pub program_step: bool,
     /// The owner the running trait's `stepOwner` knob states (EXEC-OWNER-1); `None` when it states none.
     pub owner: Option<orbital_core_base::schema::types::StepOwner>,
-    pub seed_writer: bool,
     pub client_step: bool,
     pub run: Option<Arc<dyn StepRun>>,
     /// Who the step runs as; `None` is the program.

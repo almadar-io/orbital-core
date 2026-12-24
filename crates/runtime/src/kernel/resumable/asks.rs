@@ -497,7 +497,7 @@ impl IoRequest {
 
 impl IoRequest {
     /// Whether this ask reads or writes stored rows.
-    pub(super) fn is_row_ask(&self) -> bool {
+    pub(crate) fn is_row_ask(&self) -> bool {
         match self {
             IoRequest::ReadRow { .. }
             | IoRequest::ListRows { .. }

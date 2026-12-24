@@ -477,6 +477,7 @@ impl RuntimeKernel {
         next.boot_traits = Arc::new(next.program_owned_traits());
         next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
         next.endpoint_mounted_traits = Arc::new(next.endpoint_mounted_set());
+        next.page_listed_traits = Arc::new(next.traits_listed_on(|_| true));
         next.nav_pages.0 = merge_nav_items(&next.nav_pages.0, nav_items);
 
         // Additive rebuild over the FULL accumulated trait set, not just this
@@ -1096,6 +1097,35 @@ mod re_registration_tests {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
         kernel.register_schema(program()).unwrap();
         kernel
+    }
+
+    fn ledger(program: &str, orbital: &str, read: serde_json::Value) -> orbital_core_base::schema::types::OrbitalSchema {
+        from_json_value(&json!({ "name": program, "typeContractVersion": 1, "orbitals": [{
+            "name": orbital,
+            "entity": { "name": "Ledger", "persistence": "runtime", "read_policy": read, "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [] }] }))
+        .unwrap()
+    }
+
+    #[test]
+    fn c47_a_later_program_cannot_replace_an_entitys_policies() {
+        let kernel = registered();
+        let owned = json!(["=", "@entity.id", "owner"]);
+        kernel.register_schema(ledger("books", "Books", owned.clone())).unwrap();
+        let refused = kernel.register_schema(ledger("intruder", "Intruder", json!(true)));
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(kernel.registered_schema("intruder").is_none());
+        let held = kernel.program().entity_policies.get("Ledger").and_then(|p| p.read.as_ref().map(|read| read.value().clone()));
+        assert_eq!(held, Some(from_json_value::<Value>(&owned).unwrap()));
+    }
+
+    #[test]
+    fn control_c47_a_lazy_file_restating_the_same_policy_loads() {
+        let kernel = registered();
+        let owned = json!(["=", "@entity.id", "owner"]);
+        kernel.register_schema(ledger("books", "Books", owned.clone())).unwrap();
+        kernel.register_schema(ledger("Page", "Page", owned.clone())).unwrap();
+        kernel.reregister_schema(ledger("books", "Books", owned)).unwrap();
     }
 
     #[test]

@@ -12,6 +12,21 @@ mod static_check {
     use super::*;
 
     #[test]
+    fn an_fs_read_grant_used_only_by_a_behavior_file_read_is_not_unused() {
+        for behavior in [json!("./kit.lolo"), json!("@entity.path"), json!("kit"), json!("kit.lolo"), json!("@kits/kit.lolo")] {
+            let grants = json!({ "anchored": { "fs": [{ "anchor": "cwd", "glob": "**", "modes": ["read"] }] } });
+            let effects = json!([["behavior/describe", { "behavior": behavior }]]);
+            assert!(!unused_final(grants, effects), "{behavior}");
+        }
+    }
+
+    #[test]
+    fn control_a_behavior_read_of_a_package_name_leaves_an_fs_grant_unused() {
+        let grants = json!({ "anchored": { "fs": [{ "anchor": "cwd", "glob": "**", "modes": ["read"] }] } });
+        assert!(unused_final(grants, json!([["behavior/describe", { "behavior": "almadar-std/std-button" }]])));
+    }
+
+    #[test]
     fn a_proc_grant_used_only_to_name_a_session_is_not_unused() {
         let grants = json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] });
         let found = final_of(grants, None, json!([["program/tick", { "guest": "g", "session": "s" }]]), json!({}));

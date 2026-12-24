@@ -255,8 +255,8 @@ impl RunContext {
         context
     }
 
-    /// This context as a store driver's run starts in it (EXEC-STORE-4): the store's own process, holding no viewer's
-    /// session, asker or row, so none of its steps has a viewer row to read through the store again.
+    /// This context as the store's own process starts in it (EXEC-STORE-4): no viewer's session, asker or row. Who the
+    /// `Turn::store_driver_context` gives it its identity.
     pub(super) fn of_store_driver(&self) -> Self {
         // A host viewer's identity holds that viewer as the program's binding, which the store's process is not.
         let identity = self.identity.clone().filter(|run| !run.for_host_viewer());
@@ -422,20 +422,6 @@ impl Drop for SessionEntry {
 }
 
 impl RuntimeKernel {
-    /// Remember that `asker`'s request opened `trait_name`'s program-session row `row` (EXEC-DIST-9).
-    pub(super) fn remember_row_asker(&self, trait_name: &str, row: &str, asker: Arc<str>) {
-        self.sessions.row_askers.write().insert((trait_name.to_string(), row.to_string()), asker);
-    }
-
-    /// The viewer whose request opened `trait_name`'s program-session row `row`, when a viewer's did.
-    pub(super) fn row_asker(&self, trait_name: &str, row: &str) -> Option<Arc<str>> {
-        self.sessions.row_askers.read().get(&(trait_name.to_string(), row.to_string())).cloned()
-    }
-
-    pub(super) fn forget_row_asker(&self, trait_name: &str, row: &str) {
-        self.sessions.row_askers.write().remove(&(trait_name.to_string(), row.to_string()));
-    }
-
     /// Take the locale and theme the run's own session is bound to now, unless an outer run already fixed them.
     fn fix_starting_view(&self, context: &RunContext) {
         let session = context.session.as_ref();
@@ -579,15 +565,6 @@ impl RuntimeKernel {
 
     pub fn runs_client_traits(&self) -> bool {
         self.settings.runs_client_traits.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Name the one trait whose `persist create` skips the `@create` policy: the seed writer a guest's opener declared.
-    pub fn set_seed_writer(&self, trait_name: Option<String>) {
-        *self.settings.seed_writer.lock() = trait_name;
-    }
-
-    pub(crate) fn is_seed_writer(&self, trait_name: &str) -> bool {
-        self.settings.seed_writer.lock().as_deref() == Some(trait_name)
     }
 
     /// Why a server-role host refuses `request` to `orbital` before it is admitted, the one admission every host calls:
@@ -742,7 +719,7 @@ impl RuntimeKernel {
 
     /// The read gate of `entity_type` at a client's site.
     pub(super) fn client_read_gate(&self, entity_type: &str) -> crate::entity_access::ReadScope {
-        let client = crate::entity_access::ReadSite { program_step: false, client_step: true };
+        let client = crate::entity_access::ReadSite { client_step: true };
         crate::entity_access::read_gate(self.program().entity_policies.get(entity_type), entity_type, client)
     }
 

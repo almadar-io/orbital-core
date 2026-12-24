@@ -49,8 +49,8 @@ pub(in crate::kernel) fn client_islands(schema: &OrbitalSchema, client: &Value) 
     }
 }
 
-/// `client` with the orbitals of the resolved client-kernel `program` added (EXEC-ENDPOINT-3a): each keeps its program's
-/// app-level grants as its own, its protocol pages stay behind (the browser mounts its traits from `dispatchKernel`), and
+/// `client` with the orbitals of the resolved client-kernel `program` added (EXEC-ENDPOINT-3a): each holds only the grants
+/// it states itself, its protocol pages stay behind (the browser mounts its traits from `dispatchKernel`), and
 /// its named types join `client`'s. A trait or type name `client` already holds otherwise is refused.
 fn with_client_kernel(client: &mut Value, program: &Value) -> Result<(), String> {
     let taken: std::collections::HashSet<String> = client
@@ -61,7 +61,6 @@ fn with_client_kernel(client: &mut Value, program: &Value) -> Result<(), String>
         .flat_map(|orbital| orbital.get("traits").and_then(Value::as_boxed_list).map(<[Value]>::to_vec).unwrap_or_default())
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
-    let app_grants = program.get("osGrants").filter(|g| !matches!(g, Value::Null)).cloned();
     let mut joined = Vec::new();
     for orbital in program.get("orbitals").and_then(Value::as_boxed_list).map(<[Value]>::to_vec).unwrap_or_default() {
         let Value::Object(mut fields) = orbital else {
@@ -73,14 +72,6 @@ fn with_client_kernel(client: &mut Value, program: &Value) -> Result<(), String>
                     return Err(format!("trait {name} is already the program's"));
                 }
             }
-        }
-        if let Some(app) = &app_grants {
-            let mut grants: orbital_core_base::os_grants::OsGrants = orbital_core_base::json_value::from_json_value(&orbital_core_base::json_value::value_to_json(app)).map_err(|e| e.to_string())?;
-            if let Some(own) = fields.get("osGrants").filter(|g| !matches!(g, Value::Null)) {
-                let own: orbital_core_base::os_grants::OsGrants = orbital_core_base::json_value::from_json_value(&orbital_core_base::json_value::value_to_json(own)).map_err(|e| e.to_string())?;
-                grants.union(&own);
-            }
-            fields.insert("osGrants".into(), orbital_core_base::value_serialize::to_canonical_value(&grants).map_err(|e| e.to_string())?);
         }
         if let Some(Value::Array(pages)) = fields.get("pages").cloned() {
             if let Some(items) = pages.as_boxed_or_empty() {
@@ -450,7 +441,19 @@ impl crate::kernel::Turn<'_> {
     /// with `program/dispatch "" {} { guest, mount, route }`, and `framesProtocol`, the frame protocol its legs declare.
     pub(super) fn open_client_guest(&self, args: &[Value], program: &Value, options: Option<&ValueMap>) -> Result<Value, AgentPortFailure> {
         let ClientOpen { holds, route, client_id } = ClientOpen::parse(options)?;
-        let schema = client_guest_schema(program)?;
+        let mut schema = client_guest_schema(program)?;
+        let (asker, _) = self.caller_position();
+        GuestPrepare {
+            mock: false,
+            apply_grants: true,
+            keep_declared: true,
+            live: false,
+            opener_held: Some(self.kernel().program().os_grants.for_orbital(asker.as_deref()).clone()),
+            opener_egress: Some(self.kernel().egress()),
+            granted: None,
+            withhold: Vec::new(),
+        }
+        .apply(&mut schema);
         let draw_seed = draw_seed_option(options.and_then(|o| o.get("drawSeed")).filter(|v| !matches!(v, Value::Null)))?;
         let guest_seq = Arc::clone(&self.kernel().guest_seq);
         let guests = Arc::clone(&self.kernel().guests);

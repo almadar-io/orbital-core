@@ -128,11 +128,6 @@ impl ProcessEventResult {
         !self.executed && self.fired_arm.is_none() && self.failure.is_none() && !self.guards.is_empty()
     }
 
-    /// The step ran and did not fail.
-    pub(crate) fn stepped(&self) -> bool {
-        self.executed && self.failure.is_none()
-    }
-
     /// The fields this step wrote, in write order, last write winning.
     pub fn written_values(&self) -> impl Iterator<Item = (&Shared<String>, &Value)> {
         self.written

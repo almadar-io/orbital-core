@@ -43,13 +43,24 @@
     }
 
     fn guest_over(source: Arc<dyn EntitySource>) -> Arc<RuntimeKernel> {
+        let program = serde_json::json!(["=", "@user.program", true]);
+        guest_stating(source, Some(program.clone()), Some(program))
+    }
+
+    fn guest_stating(source: Arc<dyn EntitySource>, create: Option<serde_json::Value>, update: Option<serde_json::Value>) -> Arc<RuntimeKernel> {
         let guest = RuntimeKernel::new(RuntimeEnvironment::Server, source, KernelConfig::default());
-        let schema = from_json_value(&serde_json::json!({ "name": "g", "typeContractVersion": 1, "orbitals": [{
+        let mut program = serde_json::json!({ "name": "g", "typeContractVersion": 1, "orbitals": [{
             "name": "Notes",
             "entity": { "name": "DiaryNote", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },
             "traits": [], "pages": []
-        }] }))
-        .expect("schema");
+        }] });
+        if let Some(create) = create {
+            program["orbitals"][0]["entity"]["create_policy"] = create;
+        }
+        if let Some(update) = update {
+            program["orbitals"][0]["entity"]["update_policy"] = update;
+        }
+        let schema = from_json_value(&program).expect("schema");
         guest.register_schema(schema).expect("registered");
         guest
     }
@@ -89,6 +100,14 @@
     }
 
     #[test]
+    fn a_seed_into_an_entity_stating_no_create_rule_stores_nothing() {
+        let store = Arc::new(UpdateOnly(InMemoryEntityCache::new()));
+        let guest = guest_stating(store.clone(), None, None);
+        assert!(seed_guest_rows(&guest, &rows(), "program/open").is_err(), "deny by default");
+        assert!(store.find("DiaryNote", "n1").expect("found").is_none());
+    }
+
+    #[test]
     fn a_guest_seeded_into_a_store_with_no_batches_creates_then_writes() {
         let store = Arc::new(NoBatches(UpdateOnly(InMemoryEntityCache::new())));
         let guest = guest_over(store.clone());
@@ -105,4 +124,15 @@
         let row = store.read("DiaryNote", "n1").expect("the seeded row is stored");
         assert_eq!(row.get("text").and_then(Value::as_str), Some("Seeded note"));
         assert!(seed_guest_rows(&guest, &rows(), "program/open").is_ok(), "seeding the same row again replaces it");
+    }
+
+    #[test]
+    fn a_seed_over_a_taken_id_is_refused_where_update_does_not_admit_the_program() {
+        let store = Arc::new(UpdateOnly(InMemoryEntityCache::new()));
+        let guest = guest_stating(store.clone(), Some(serde_json::json!(["=", "@user.program", true])), None);
+        assert!(seed_guest_rows(&guest, &rows(), "program/open").is_ok(), "control: a free id is created");
+        let over = from_json_value(&serde_json::json!([{ "entity": "DiaryNote", "rows": [{ "id": "n1", "text": "Overwritten" }] }])).unwrap();
+        let refused = seed_guest_rows(&guest, &over, "program/open").expect_err("no @update rule admits the program");
+        assert!(refused.error.contains("@Update denied"), "{}", refused.error);
+        assert_eq!(store.read("DiaryNote", "n1").expect("stored").get("text").and_then(Value::as_str), Some("Seeded note"));
     }

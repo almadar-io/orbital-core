@@ -96,8 +96,7 @@ impl RuntimeKernel {
         };
         let allowed = match action {
             PersistOperation::Read => {
-                let site = ReadSite { program_step: false, client_step: ReadSite::of(step).client_step };
-                match read_gate(Some(&policies), entity, site) {
+                match read_gate(Some(&policies), entity, ReadSite::of(step)) {
                     ReadScope::Refused(_) => false,
                     ReadScope::Unscoped => true,
                     ReadScope::Scoped(policy) => {
@@ -118,7 +117,6 @@ impl RuntimeKernel {
                 // question is never the program's own step, whichever step asks.
                 let actor = WriteActor {
                     program_step: false,
-                    seed_writer: false,
                     unbound: signed_out,
                     roster: self.keeps_roster(),
                     exempt_anonymous: false,

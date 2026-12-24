@@ -470,11 +470,10 @@ fn desk_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
     kernel.host_turn(Some(session)).get_state("Desk", None).map(|state| state.current_state)
 }
 
-// EXEC-DIST-9 with EXEC-FIELD-3: a boot trait's deadline armed by a step that worked for a viewer fires working for
-// that viewer, as a completion does. Orb Coder's embed retry wait (std-delay, boot) fired as no one, so the agent's
-// answer stepped a chat no one has and the person's chat waited forever.
+// EXEC-DIST-9: the kernel remembers no viewer for later work. A boot trait's deadline armed by a viewer's step fires
+// as the program; an app that needs the asker stores the id on the row.
 #[test]
-fn a_boot_deadline_a_viewers_step_armed_fires_working_for_that_viewer() {
+fn a_boot_deadline_a_viewers_step_armed_fires_as_the_program() {
     let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
     let kernel = boot_timer_kernel(Arc::clone(&clock));
     crate::support::door::run(&kernel.host_turn(Some("ana")), "Desk", None, "GO", Value::Null).unwrap();
@@ -482,7 +481,42 @@ fn a_boot_deadline_a_viewers_step_armed_fires_working_for_that_viewer() {
     assert_eq!(kernel.next_deadline_ms(), Some(1_800_000_000_500.0), "the boot timer is armed in the program session");
     clock.store(1_800_000_000_500, Ordering::SeqCst);
     fire_pinger(&kernel);
-    assert_eq!(desk_in(&kernel, "ana").as_deref(), Some("done"), "the tick's PINGED reaches the page of the viewer who armed it");
+    assert_eq!(desk_in(&kernel, "ana").as_deref(), Some("waiting"), "the tick fires as the program, not as the viewer who armed it");
+}
+
+/// Control: an id the app stores on the row when arming is what the tick's step reads, and that step is the program's.
+#[test]
+fn control_a_boot_deadline_reads_the_user_id_its_arm_stored_on_the_row() {
+    let mut program = serde_json::to_value(boot_timer_schema()).unwrap();
+    let orbital = &mut program["orbitals"][0];
+    orbital["entity"]["fields"].as_array_mut().unwrap().extend(
+        ["askedBy", "readBy", "firedAs"].map(|name| json!({ "name": name, "type": "string" })),
+    );
+    let desk = &mut orbital["traits"][0];
+    desk["emits"][0]["payloadSchema"] = json!([{ "name": "who", "type": "string", "required": true }]);
+    desk["stateMachine"]["transitions"][0]["effects"] = json!([["emit", "KICK", { "who": "user-ana" }]]);
+    let pinger = &mut orbital["traits"][1];
+    for arm in [0, 1] {
+        pinger["stateMachine"]["transitions"][arm]["effects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["set", "@entity.askedBy", "@payload.who"]));
+    }
+    pinger["stateMachine"]["transitions"][2]["effects"] = json!([
+        ["set", "@entity.readBy", "@entity.askedBy"],
+        ["set", "@entity.firedAs", ["if", ["=", "@user.program", true], "program", "viewer"]]
+    ]);
+    let clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+    let now = Arc::clone(&clock);
+    let kernel = crate::support::TestKernel::server()
+        .config(KernelConfig { clock: Some(Arc::new(move || now.load(Ordering::SeqCst) as f64)), ..KernelConfig::default() })
+        .register(from_json_value(&program).unwrap());
+    crate::support::door::run(&kernel.host_turn(Some("ana")), "Desk", None, "GO", Value::Null).unwrap();
+    clock.store(1_800_000_000_500, Ordering::SeqCst);
+    fire_pinger(&kernel);
+    let row = serde_json::to_value(&kernel.program_turn().snapshot_trait("Pinger", None).entity).unwrap();
+    assert_eq!(row["readBy"], json!("user-ana"), "{row}");
+    assert_eq!(row["firedAs"], json!("program"), "{row}");
 }
 
 /// Control: the same timer re-armed by a step no viewer asked for fires as no one, and no viewer's page hears it.

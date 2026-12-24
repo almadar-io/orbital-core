@@ -1040,7 +1040,7 @@ impl crate::kernel::Turn<'_> {
         ));
         driver.seeds = Some(Default::default());
         driver.run.program = true;
-        *driver.run.context = driver.run.context.of_store_driver();
+        *driver.run.context = self.store_driver_context(&driver.run.context);
         self.kernel().open_store_call(&ask.key, target);
         Ok(driver)
     }

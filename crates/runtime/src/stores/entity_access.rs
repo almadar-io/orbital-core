@@ -307,9 +307,9 @@ pub struct EntityAccessPolicies {
     pub create_anyone: bool,
     pub update_anyone: bool,
     pub delete_anyone: bool,
-    /// `[persistent]`: its rows outlive a session, so an operation it states nothing about is refused to a viewer.
+    /// `[persistent]`: its rows outlive a session, so an operation it states nothing about is refused.
     pub persistent: bool,
-    /// `@<op> none "<reason>"`: nobody but a program step makes that operation (G-CROSS-1175, owner 2026-12-15).
+    /// `@<op> none "<reason>"`: nobody makes that operation, the program included.
     pub read_waived: bool,
     pub create_waived: bool,
     pub update_waived: bool,
@@ -334,8 +334,8 @@ impl EntityAccessPolicies {
     }
 
     /// Whether the program states who may make `op`: a policy, a waiver, `server` or `anyone`. A runtime entity's rows
-    /// end with their session and state it by being one. A viewer's operation the program states nothing about is
-    /// refused (deny by default); a program-session step is not held to it (EXEC-FIELD-3).
+    /// end with their session and state it by being one. An operation the program states nothing about is refused to
+    /// every step, the program's included (deny by default).
     pub fn states(&self, op: PersistOperation) -> bool {
         if !self.persistent {
             return true;
@@ -351,8 +351,7 @@ impl EntityAccessPolicies {
         }
     }
 
-    /// Whether the program declares `@<op> none` for `op` and no predicate: nobody but a program step makes it
-    /// (G-CROSS-1175, owner 2026-12-15).
+    /// Whether the program declares `@<op> none` for `op` and no predicate: nobody makes it, the program included.
     pub fn waives(&self, op: PersistOperation) -> bool {
         let create = self.create_waived && self.create.is_none();
         let update = self.update_waived && self.update.is_none();
@@ -810,33 +809,23 @@ pub fn changed_fields(existing: &Value, patch: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Whether the write changes at least one field and every changed field is a `server` field.
-pub fn changes_only_server_fields(changed: &[String], rules: &[(String, FieldUpdate)]) -> bool {
-    !changed.is_empty()
-        && changed.iter().all(|name| {
-            rules
-                .iter()
-                .any(|(field, rule)| field == name && matches!(rule, FieldUpdate::Server(_)))
-        })
-}
-
 /// What a create must still pass once `@create server` has been read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateRule {
-    /// A program-session step of an entity declared `@create server`: no viewer predicate applies to it.
+    /// A program-session step of an entity declared `@create server` with no predicate.
     Allowed,
-    /// The `@create` predicate decides (a viewer step, or an entity with no `@create server`).
+    /// The `@create` predicate decides.
     CheckPredicate,
 }
 
-/// The create rule of an entity: `@create server` lets a program-session step create; a viewer step is refused unless
-/// the entity also declares a `@create` predicate, which then decides it.
+/// The create rule of an entity: `@create server` refuses a viewer's step, and a declared `@create` predicate judges
+/// every step it admits, the program's included, so beside `server` both must hold.
 pub fn create_rule(create_server: Option<&str>, has_predicate: bool, program_step: bool, entity_type: &str) -> Result<CreateRule, AccessDenied> {
     match create_server {
-        Some(_) if program_step => Ok(CreateRule::Allowed),
-        Some(reason) if !has_predicate => Err(AccessDenied(format!(
+        Some(reason) if !program_step => Err(AccessDenied(format!(
             "@Create denied: `{entity_type}` rows are created only by a program-session step ({reason})"
         ))),
+        Some(_) if !has_predicate => Ok(CreateRule::Allowed),
         _ => Ok(CreateRule::CheckPredicate),
     }
 }
@@ -1038,13 +1027,12 @@ pub fn prepare_new_row(
     Value::Object(fields)
 }
 
-/// Who acts in a write, as the facts the access rules read: the program-session step (EXEC-FIELD-1/2), the declared
-/// seed writer, the run with no identity bound and the program's `[identity]` roster (EXEC-FIELD-4). `exempt_anonymous`
-/// is the program acting, which EXEC-FIELD-4 does not bind.
+/// Who acts in a write, as the facts the access rules read: the program-session step (EXEC-FIELD-1/2), the run with
+/// no identity bound and the program's `[identity]` roster (EXEC-FIELD-4). `exempt_anonymous` is the program acting,
+/// which EXEC-FIELD-4 does not bind.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WriteActor {
     pub program_step: bool,
-    pub seed_writer: bool,
     pub unbound: bool,
     pub roster: bool,
     pub exempt_anonymous: bool,
@@ -1119,14 +1107,13 @@ pub fn admit_write(
     check_anonymous_write(op, open, actor.roster, actor.exempt_anonymous, actor.unbound, entity)
 }
 
-/// The entity's `@update` on the row as it stands (not asked of a program-session step that changes nothing or only
-/// `server` fields), then the `@update` of each field the write changes.
+/// The entity's `@update` on the row as it stands, then the `@update` of each field the write changes. No step skips
+/// either.
 pub fn check_update_write(
     policies: &EntityAccessPolicies,
     existing: &Value,
     patch: &Value,
     program_step: bool,
-    mode: WriteMode,
     ctx: &BindingContext,
     entity: &str,
 ) -> Result<(), Denied> {
@@ -1135,12 +1122,9 @@ pub fn check_update_write(
         .into_iter()
         .filter(|field| !policies.derived_fields.iter().any(|(name, _)| name == field))
         .collect();
-    let server_only = mode == WriteMode::Apply
-        && program_step
-        && (changed.is_empty() || changes_only_server_fields(&changed, &policies.field_updates));
-    tracing::debug!(entity, program_step, server_only, ?changed, user = ?ctx.resolve("user.id"), "persist update access");
+    tracing::debug!(entity, program_step, ?changed, user = ?ctx.resolve("user.id"), "persist update access");
     let ctx = &*judged_as(program_step, ctx);
-    if policies.update.is_some() && !server_only {
+    if policies.update.is_some() {
         check_mutation_access(PersistOperation::Update, existing, policies.update.as_ref(), ctx, entity)?;
     }
     check_field_updates(existing, &changed, &policies.field_updates, program_step, ctx, entity)
@@ -1233,15 +1217,14 @@ fn plan_judged_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Plann
         return Ok(Planned { data: data.clone(), derived_row: None });
     };
     admit_write(policies, entity, op, actor).map_err(Denied::Access)?;
-    let seeding = actor.seed_writer && matches!(op, PersistOperation::Create | PersistOperation::Upsert);
-    if !actor.program_step && !seeding && policies.waives(op) {
+    if policies.waives(op) {
         return Err(Denied::Access(AccessDenied(format!(
-            "@{op:?} denied: `{entity}` declares `@{op:?} none`, so nobody but the program makes this write"
+            "@{op:?} denied: `{entity}` declares `@{op:?} none`, so nobody makes this write"
         ))));
     }
-    if !actor.program_step && !seeding && !policies.states(op) {
+    if !policies.states(op) {
         return Err(Denied::Access(AccessDenied(format!(
-            "@{op:?} denied: `{entity}` states no @{op:?} rule, so no viewer makes this write (deny by default)"
+            "@{op:?} denied: `{entity}` states no @{op:?} rule, so nobody makes this write (deny by default)"
         ))));
     }
     let prepared = prepare_new_row(policies, op, data, ctx.now_millis(), Blank::Null);
@@ -1291,9 +1274,8 @@ fn plan_judged_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Plann
                     )));
                 }
             }
-            let create_server = if actor.seed_writer { None } else { policies.create_server.as_deref() };
-            let policy = if op == PersistOperation::Create && actor.seed_writer { None } else { policies.create.as_ref() };
-            match create_rule(create_server, policy.is_some(), actor.program_step, entity).map_err(Denied::Access)? {
+            let policy = policies.create.as_ref();
+            match create_rule(policies.create_server.as_deref(), policy.is_some(), actor.program_step, entity).map_err(Denied::Access)? {
                 CreateRule::Allowed => {}
                 CreateRule::CheckPredicate => {
                     check_mutation_access(PersistOperation::Create, &data, policy, &write_context(op, ctx), entity)?;
@@ -1302,7 +1284,7 @@ fn plan_judged_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Plann
         }
         PersistOperation::Update => {
             if let Existing::Check(row) = existing {
-                check_update_write(policies, row, &data, actor.program_step, mode, ctx, entity)?;
+                check_update_write(policies, row, &data, actor.program_step, ctx, entity)?;
             }
         }
         PersistOperation::Delete => {
@@ -1322,21 +1304,19 @@ pub(crate) struct Judge<'a> {
     pub program: bool,
 }
 
-/// Where a read runs: the program-session step (EXEC-FIELD-3: not scoped by `@read`), and `client_step`: its rows reach
-/// a client (a client-run step, or a read on behalf of a viewer), which an `@read server` entity refuses.
+/// Where a read runs. `client_step`: its rows reach a client (a client-run step, or a read on behalf of a viewer),
+/// which an `@read server` entity refuses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadSite {
-    pub program_step: bool,
     pub client_step: bool,
 }
 
 impl ReadSite {
-    pub const VIEWER: Self = Self { program_step: false, client_step: true };
+    pub const VIEWER: Self = Self { client_step: true };
 
     /// The site of the step `ctx` belongs to.
     pub fn of(ctx: &BindingContext) -> Self {
-        let role = ctx.step_role();
-        Self { program_step: role.program_step, client_step: role.client_step }
+        Self { client_step: ctx.step_role().client_step }
     }
 }
 
@@ -1351,8 +1331,9 @@ pub enum ReadScope {
     Refused(String),
 }
 
-/// The one gate of a read: `@read server` refuses a read whose rows reach a client; a program-session step is not scoped by `@read`
-/// (EXEC-FIELD-3); every other read is scoped by the entity's `@read`. Every door that returns rows asks here.
+/// The one gate of a read: `@read server` refuses a read whose rows reach a client; every read, the program's
+/// included, is refused on `@read none` or no statement and scoped by the entity's `@read`. Every door that returns
+/// rows asks here.
 pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: ReadSite) -> ReadScope {
     let Some(policies) = policies else {
         return ReadScope::Unscoped;
@@ -1362,15 +1343,15 @@ pub fn read_gate(policies: Option<&EntityAccessPolicies>, entity: &str, site: Re
             "{entity} declares `@read server`, so only a server trait reads it; these rows would reach a client"
         ));
     }
-    if !site.program_step && policies.waives(PersistOperation::Read) {
-        return ReadScope::Refused(format!("{entity} declares `@read none`, so nobody but the program reads it"));
+    if policies.waives(PersistOperation::Read) {
+        return ReadScope::Refused(format!("{entity} declares `@read none`, so nobody reads it"));
     }
-    if !site.program_step && !policies.states(PersistOperation::Read) {
-        return ReadScope::Refused(format!("{entity} states no @read rule, so no viewer reads it (deny by default)"));
+    if !policies.states(PersistOperation::Read) {
+        return ReadScope::Refused(format!("{entity} states no @read rule, so nobody reads it (deny by default)"));
     }
     match policies.read.as_ref() {
-        Some(policy) if !site.program_step => ReadScope::Scoped(policy.clone()),
-        _ => ReadScope::Unscoped,
+        Some(policy) => ReadScope::Scoped(policy.clone()),
+        None => ReadScope::Unscoped,
     }
 }
 
@@ -2035,13 +2016,13 @@ mod tests {
     }
 
     #[test]
-    fn a_server_create_beside_a_predicate_lets_a_program_step_create_and_checks_every_viewer_step() {
-        assert_eq!(create_rule(Some("sign-in"), true, true, "Person"), Ok(CreateRule::Allowed));
-        assert_eq!(create_rule(Some("sign-in"), true, false, "Person"), Ok(CreateRule::CheckPredicate));
+    fn a_server_create_beside_a_predicate_refuses_a_viewer_and_judges_a_program_step_by_the_predicate() {
+        assert!(create_rule(Some("sign-in"), true, false, "Person").is_err());
+        assert_eq!(create_rule(Some("sign-in"), true, true, "Person"), Ok(CreateRule::CheckPredicate));
     }
 
     #[test]
-    fn control_a_server_create_alone_still_refuses_a_viewer_step() {
+    fn control_r3_create_server_admits_the_program_only() {
         assert_eq!(create_rule(Some("sign-in"), false, true, "Person"), Ok(CreateRule::Allowed));
         assert!(create_rule(Some("sign-in"), false, false, "Person").is_err());
     }
@@ -2154,25 +2135,43 @@ mod tests {
     #[test]
     fn a_read_server_entity_refuses_a_viewer_and_admits_a_server_traits_step() {
         let server_only = EntityAccessPolicies { read_server: Some("looked up by the server".to_string()), ..undeclared() };
-        for site in [ReadSite::VIEWER, ReadSite { program_step: false, client_step: true }] {
+        for site in [ReadSite::VIEWER, ReadSite { client_step: true }] {
             assert!(matches!(read_gate(Some(&server_only), "Note", site), ReadScope::Refused(_)), "{site:?}");
         }
-        for program_step in [false, true] {
-            assert_eq!(read_gate(Some(&server_only), "Note", ReadSite { program_step, client_step: false }), ReadScope::Unscoped);
-        }
+        assert_eq!(read_gate(Some(&server_only), "Note", ReadSite { client_step: false }), ReadScope::Unscoped);
     }
 
     #[test]
-    fn control_a_program_step_is_not_held_to_an_undeclared_operation() {
+    fn a_program_step_is_held_to_an_undeclared_operation_too() {
         let existing = row("n1", "member-1");
-        assert!(plan(&undeclared(), PersistOperation::Create, Existing::Absent, true).is_ok());
-        assert!(plan(&undeclared(), PersistOperation::Update, Existing::Check(&existing), true).is_ok());
-        assert!(plan(&undeclared(), PersistOperation::Delete, Existing::Check(&existing), true).is_ok());
-        assert_eq!(read_gate(Some(&undeclared()), "Note", ReadSite { program_step: true, client_step: false }), ReadScope::Unscoped);
+        for (op, row_at) in [
+            (PersistOperation::Create, Existing::Absent),
+            (PersistOperation::Update, Existing::Check(&existing)),
+            (PersistOperation::Delete, Existing::Check(&existing)),
+        ] {
+            let refused = plan(&undeclared(), op, row_at, true);
+            assert!(matches!(&refused, Err(Denied::Access(denied)) if denied.0.contains("states no")), "{op:?}: {refused:?}");
+        }
+        assert!(matches!(read_gate(Some(&undeclared()), "Note", ReadSite { client_step: false }), ReadScope::Refused(_)));
     }
 
     #[test]
-    fn g_cross_1175_a_waiver_refuses_every_viewer_and_admits_a_program_step() {
+    fn r3_none_refuses_the_program() {
+        let existing = row("n1", "member-1");
+        let waived = EntityAccessPolicies { read_waived: true, create_waived: true, update_waived: true, delete_waived: true, ..undeclared() };
+        for (op, row_at) in [
+            (PersistOperation::Create, Existing::Absent),
+            (PersistOperation::Update, Existing::Check(&existing)),
+            (PersistOperation::Delete, Existing::Check(&existing)),
+        ] {
+            let refused = plan(&waived, op, row_at, true);
+            assert!(matches!(&refused, Err(Denied::Access(denied)) if denied.0.contains("nobody")), "{op:?}: {refused:?}");
+        }
+        assert!(matches!(read_gate(Some(&waived), "Note", ReadSite { client_step: false }), ReadScope::Refused(_)));
+    }
+
+    #[test]
+    fn control_r3_none_refuses_a_viewer() {
         let existing = row("n1", "member-1");
         let waived = EntityAccessPolicies { read_waived: true, create_waived: true, update_waived: true, delete_waived: true, ..undeclared() };
         assert!(matches!(plan(&waived, PersistOperation::Create, Existing::Absent, false), Err(Denied::Access(_))));
@@ -2181,9 +2180,6 @@ mod tests {
         assert!(matches!(read_gate(Some(&waived), "Note", ReadSite::VIEWER), ReadScope::Refused(_)));
         let runtime_waived = EntityAccessPolicies { update_waived: true, ..EntityAccessPolicies::default() };
         assert!(matches!(plan(&runtime_waived, PersistOperation::Update, Existing::Check(&existing), false), Err(Denied::Access(_))), "a runtime entity's waiver means nobody too");
-        assert!(plan(&waived, PersistOperation::Create, Existing::Absent, true).is_ok(), "control: a program step writes");
-        assert!(plan(&waived, PersistOperation::Update, Existing::Check(&existing), true).is_ok());
-        assert_eq!(read_gate(Some(&waived), "Note", ReadSite { program_step: true, client_step: false }), ReadScope::Unscoped);
     }
 
     #[test]
@@ -2214,9 +2210,9 @@ mod tests {
         let policies = EntityAccessPolicies { persistent: true, update: Some(program_arm_policy()), ..EntityAccessPolicies::default() };
         let ctx = BindingContextBuilder::new().user(viewer("anonymous")).build();
         let (existing, patch) = (row("n1", "member-2"), row("n1", "member-3"));
-        let step = check_update_write(&policies, &existing, &patch, true, WriteMode::Apply, &ctx, "Note");
+        let step = check_update_write(&policies, &existing, &patch, true, &ctx, "Note");
         assert!(step.is_ok(), "the program step is admitted by its own arm: {step:?}");
-        let refused = check_update_write(&policies, &existing, &patch, false, WriteMode::Apply, &ctx, "Note");
+        let refused = check_update_write(&policies, &existing, &patch, false, &ctx, "Note");
         assert!(refused.is_err(), "control: a viewer's step carries no program fact");
     }
 
@@ -2225,9 +2221,9 @@ mod tests {
         let policies = EntityAccessPolicies { persistent: true, update: Some(program_arm_policy()), ..EntityAccessPolicies::default() };
         let unbound = BindingContextBuilder::new().build();
         let (existing, patch) = (row("n1", "member-2"), row("n1", "member-3"));
-        let step = check_update_write(&policies, &existing, &patch, true, WriteMode::Apply, &unbound, "Note");
+        let step = check_update_write(&policies, &existing, &patch, true, &unbound, "Note");
         assert!(step.is_ok(), "a boot or tick step is the program: {step:?}");
-        let refused = check_update_write(&policies, &existing, &patch, false, WriteMode::Apply, &unbound, "Note");
+        let refused = check_update_write(&policies, &existing, &patch, false, &unbound, "Note");
         assert!(refused.is_err(), "control: an anonymous viewer's step carries no program fact");
     }
 
@@ -2312,12 +2308,10 @@ mod tests {
     }
 
     #[test]
-    fn edge_the_seed_writer_creates_where_the_entity_states_nothing() {
-        let ctx = BindingContextBuilder::new().build();
-        let actor = WriteActor { seed_writer: true, ..WriteActor::default() };
-        let (policies, data) = (undeclared(), row("n1", "m"));
-        let write = WritePlan { policies: Some(&policies), entity: "Note", op: PersistOperation::Create, data: &data, existing: Existing::Absent, actor, mode: WriteMode::Apply };
-        assert!(plan_write(write, &ctx).is_ok());
+    fn edge_no_writer_creates_where_the_entity_states_nothing() {
+        for program_step in [false, true] {
+            assert!(plan(&undeclared(), PersistOperation::Create, Existing::Absent, program_step).is_err(), "program_step={program_step}");
+        }
     }
 }
 

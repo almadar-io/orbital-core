@@ -21,12 +21,29 @@ fn run_rows(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> Ve
     for (k, v) in entity_extra.as_object().unwrap() {
         entity[k] = v.clone();
     }
+    let trait_def = json!({ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
+        "states": [{ "name": "idle", "isInitial": true }],
+        "transitions": [{ "from": "idle", "to": "idle", "event": "LIST",
+            "effects": [["fetch", "Ticket", fetch_cfg]] }] } });
+    rows_listed_by(entity, trait_def)
+}
+
+fn run_as_program_owned(read_policy: serde_json::Value) -> usize {
+    let entity = json!({ "name": "Ticket", "persistence": "persistent", "read_policy": read_policy,
+        "fields": [{ "name": "id", "type": "string" }, { "name": "score", "type": "number", "required": true }] });
+    let trait_def = json!({ "name": "T", "linkedEntity": "Ticket",
+        "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "LIST",
+                "effects": [["fetch", "Ticket", { "emit": { "success": "L" } }]] }] } });
+    rows_listed_by(entity, trait_def).len()
+}
+
+fn rows_listed_by(entity: serde_json::Value, trait_def: serde_json::Value) -> Vec<Value> {
     let schema: OrbitalSchema = from_json_value(&json!({
-        "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main", "entity": entity,
-            "traits": [{ "name": "T", "linkedEntity": "Ticket", "stateMachine": {
-                "states": [{ "name": "idle", "isInitial": true }],
-                "transitions": [{ "from": "idle", "to": "idle", "event": "LIST",
-                    "effects": [["fetch", "Ticket", fetch_cfg]] }] } }] }]
+        "name": "sf", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Main", "entity": entity, "traits": [trait_def] }]
     }))
     .unwrap();
     let cache = Arc::new(InMemoryEntityCache::new());
@@ -54,6 +71,19 @@ fn run_rows(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> Ve
 
 fn run(entity_extra: serde_json::Value, fetch_cfg: serde_json::Value) -> usize {
     run_rows(entity_extra, fetch_cfg).len()
+}
+
+#[test]
+fn r3_a_program_step_is_refused_where_the_policy_does_not_name_it() {
+    let viewer_only = json!(["=", "@entity.id", "@user.id"]);
+    assert_eq!(run_as_program_owned(viewer_only), 0);
+}
+
+#[test]
+fn control_r3_a_policy_naming_the_program_admits_its_read_and_write() {
+    let named = json!(["or", ["=", "@user.program", true], ["=", "@entity.id", "@user.id"]]);
+    assert_eq!(run_as_program_owned(named.clone()), 3);
+    assert_eq!(run(json!({ "read_policy": named }), json!({ "emit": { "success": "L" } })), 0, "an outside call naming no session is not the program");
 }
 
 #[test]

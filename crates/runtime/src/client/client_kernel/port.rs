@@ -219,8 +219,8 @@ pub enum ClientIn {
     Location { path: String },
     /// The host read the lazy file [`ClientOut::ReadLazy`] `ask` named; the navigation waiting on it continues.
     LazyRead { ask: u64, answer: LazyAnswer },
-    /// The host finished the `host-ask` of `op`: `succeeded` when it answered `ok`. A completed `auth/sign-out` drops
-    /// the identity the host kept ([`ClientOut::KeepIdentity`]).
+    /// The host finished the `host-ask` of `op`: `succeeded` when it answered `ok`. A success of an operator whose
+    /// definition ends the host credential drops the identity the host kept ([`ClientOut::KeepIdentity`]).
     HostAsked { op: String, succeeded: bool },
     /// The viewer is about to open `path` (the pointer reached a link to it): when its page's program is lazy and not
     /// loaded, the kernel asks for the file now, once, so the navigation finds it loaded. A path the kernel already
@@ -1523,7 +1523,7 @@ impl ClientPort {
             ClientIn::LazyRead { ask, answer } => self.lazy_read(input, ask, answer),
             ClientIn::Prefetch { path } => self.prefetch(input, &path),
             ClientIn::HostAsked { op, succeeded } => {
-                if succeeded && op == "auth/sign-out" {
+                if succeeded && orbital_core_base::language::registry::try_get_operator(&op).is_some_and(|operator| operator.ends_host_credential) {
                     let held = self.kernel.embedded.session_identity_frame();
                     let mut state = self.state.lock();
                     state.kept.identity = None;

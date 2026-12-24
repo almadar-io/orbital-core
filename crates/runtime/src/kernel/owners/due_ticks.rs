@@ -228,6 +228,14 @@ impl OwnerPool {
         proc.queue.iter().any(|message| matches!(message, OwnerMessage::Tick { trait_name, tick: name, due: true, .. } if *trait_name == tick.0 && *name == tick.1) && !self.admits_under_hold(proc, message))
     }
 
+    /// Whether `session`'s own process still has work of `tick` queued or parked.
+    fn session_tick_open(&self, session: &str, tick: &(String, String)) -> bool {
+        let process = ProcessId::viewer(session);
+        let work = Work::Tick(tick.0.clone(), tick.1.clone());
+        let queued = self.procs.with(&process, |proc| proc.queue.iter().any(|message| message.origin().part_of(&work))).unwrap_or(false);
+        queued || self.parked.lock().turns.iter().any(|parked| parked.who == process && !parked.turn.abandoned && parked.turn.origin.part_of(&work))
+    }
+
     /// Everything `tick`'s firing rests on: what the program's process, the parked chains of the firing and the processes
     /// holding a queued part of it wait on, and what that work waits on in turn.
     fn behind(&self, tick: &(String, String)) -> Vec<Work> {
@@ -436,6 +444,18 @@ impl RuntimeKernel {
         self.owners.runner().is_some_and(|runner| runner.hold_due_tick_for_driver(trait_name, tick))
     }
 
+    /// The sessions with a turn parked: their own work is in flight.
+    pub(in crate::kernel) fn sessions_with_parked_turns(&self) -> std::collections::HashSet<String> {
+        self.owners
+            .parked
+            .lock()
+            .turns
+            .iter()
+            .filter(|parked| !parked.turn.abandoned)
+            .filter_map(|parked| parked.who.viewer_id().map(str::to_string))
+            .collect()
+    }
+
     /// Whether a due tick sent to the program's mailbox has not ended yet.
     pub fn due_ticks_open(&self) -> bool {
         !self.owners.due_ticks.book.lock().open.is_empty()
@@ -474,13 +494,14 @@ impl RuntimeKernel {
 
 impl crate::kernel::Turn<'_> {
     /// Hand the rows of a tick this kernel does not own to their schedulers; answers the rows it keeps. A viewer's rows
-    /// go to that viewer's scheduler, which steps them in its session.
+    /// are always sent to that viewer's own process, which steps them in its session.
     pub(in crate::kernel) fn send_tick_rows(&self, trait_name: &str, tick: &str, session: Option<Arc<str>>, rows: Vec<(String, String)>, due: bool) -> Vec<(String, String)> {
         if let Some(session) = session {
             let pool = self.kernel().owner_pool();
-            let owner = pool.session_scheduler(&session);
-            if Some(owner) == self.owner_index() {
-                return rows;
+            // A session's beat whose last one is still queued or parked there is coalesced, for that session alone.
+            if rows.is_empty() && pool.session_tick_open(&session, &(trait_name.to_string(), tick.to_string())) {
+                pool.due_ticks.coalesced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Vec::new();
             }
             pool.mail_tick(ProcessId::viewer(&session), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due, context: self.envelope_in(Some(session)) });
             return Vec::new();

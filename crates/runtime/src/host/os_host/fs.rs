@@ -200,7 +200,7 @@ pub(super) fn read_later(
 }
 
 #[cfg(any(unix, windows))]
-mod ops;
+pub(crate) mod ops;
 
 #[cfg(all(test, unix))]
 mod tests;

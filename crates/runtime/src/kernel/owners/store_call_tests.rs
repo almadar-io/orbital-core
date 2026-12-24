@@ -1081,6 +1081,31 @@
         OwnerMessage::Completion(OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "Driver".into(), follow_on: true, entity_id: "row-1".into(), emit: Default::default() }, key: "k".into(), kind: CompletionKind::Ended, receipt: None, receiver, context })
     }
 
+    /// `Line` is mounted on `boot` only (one program-wide instance), `Tab` on a page (one instance per session).
+    fn receiver_of(trait_name: &str) -> ProcessId {
+        let kernel = served_with(json!({ "name": "placed", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Line", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
+                { "name": "Tab", "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+            "pages": [
+                { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] },
+                { "name": "Front", "path": "/", "traits": [{ "ref": "Tab" }] }] }] }));
+        let site = crate::resumable::CallSite { orbital: None, trait_name: trait_name.into(), follow_on: false, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
+        kernel.completion_receiver(Some(&site), None, Some("scratch-0"))
+    }
+
+    #[test]
+    fn a_visitors_ask_on_a_program_wide_instance_completes_in_the_process_that_owns_it() {
+        assert_eq!(receiver_of("Line"), ProcessId::Program);
+    }
+
+    #[test]
+    fn control_a_visitors_ask_on_a_session_placed_instance_completes_in_the_visitors_session() {
+        assert_eq!(receiver_of("Tab"), ProcessId::viewer("scratch-0"));
+    }
+
     #[test]
     fn a_completion_goes_to_the_receiver_booked_at_its_ask_even_when_its_context_session_differs() {
         let kernel = served();

@@ -479,6 +479,12 @@ impl<'k> Turn<'k> {
         self.push_entered(Arc::new(context.copied()), false, detached)
     }
 
+    /// The context a store driver's run starts in for the ask `asking` makes: the store's own process (EXEC-STORE-4),
+    /// whose `@user` is the program with no viewer, whoever asked.
+    pub(in crate::kernel) fn store_driver_context(&self, asking: &RunContext) -> RunContext {
+        RunContext { identity: Some(self.store_driver_identity()), ..asking.of_store_driver() }
+    }
+
     /// Step detached work until the guard drops: its deliveries to other owners are sent, not awaited.
     pub fn enter_detached(&self) -> TurnFrame<'_> {
         self.enter_changed_as(false, true, |_| {})

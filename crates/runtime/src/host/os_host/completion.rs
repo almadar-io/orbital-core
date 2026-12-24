@@ -1076,7 +1076,7 @@ impl DispatchScope {
 /// The call site a substrate, guest or `os` ask carries.
 fn site_of(request: &IoRequest) -> Option<&CallSite> {
     match request {
-        IoRequest::Os { site, .. } | IoRequest::Substrate { site, .. } | IoRequest::Guest { site, .. } | IoRequest::GuestWork { site, .. } => site.as_ref(),
+        IoRequest::CallService { site, .. } | IoRequest::Os { site, .. } | IoRequest::Substrate { site, .. } | IoRequest::Guest { site, .. } | IoRequest::GuestWork { site, .. } => site.as_ref(),
         _ => None,
     }
 }
@@ -4037,7 +4037,7 @@ mod tests {
 
     type Refusals = std::sync::mpsc::Receiver<Vec<String>>;
 
-    /// A program with an `[identity]` entity whose page trait `Bg` persists a `Note` (no write rule) when its keyed ask
+    /// A program with an `[identity]` entity whose page trait `Bg` persists a `Note` (`@create` names the program) when its keyed ask
     /// completes; the kernel's store answers its row asks; what `Bg` was refused in each completion it ran.
     fn writing_completion_sink() -> (Arc<KernelCompletionSink>, Arc<RuntimeKernel>, Arc<crate::entity_source::InMemoryEntityCache>, Refusals) {
         use crate::config::KernelConfig;
@@ -4059,6 +4059,7 @@ mod tests {
                 }, {
                     "name": "Jobs",
                     "entity": { "name": "Note", "persistence": "persistent", "collection": "notes",
+                        "create_policy": ["=", "@user.program", true],
                         "fields": [{ "name": "id", "type": "string" }, { "name": "body", "type": "string" }] },
                     "traits": [{ "name": "Bg", "linkedEntity": "Note",
                         "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
@@ -4193,18 +4194,29 @@ mod tests {
         std::thread::spawn(move || completing.complete(&site, &key, Ok(exited(0.0)))).join().expect("completed");
     }
 
-    /// EXEC-IDENTITY-1 with EXEC-FIELD-3: a program-session tick reads no viewer though the program session is signed in,
-    /// and the completion of its keyed ask continues that step, so it reads no viewer either.
+    /// EXEC-IDENTITY-1 with EXEC-FIELD-3: a program-session tick reads the program session's signed-in identity, and the
+    /// completion of its keyed ask continues that step, so it reads it too.
     #[test]
-    fn a_completion_of_a_keyed_ask_a_program_session_tick_made_reads_no_viewer_when_the_program_session_is_signed_in() {
+    fn a_completion_of_a_keyed_ask_a_program_session_tick_made_reads_the_program_sessions_signed_in_identity() {
         let (sink, kernel, marks, _) = marking_sink();
         kernel.program_turn().bind_test_identity(viewer("ada"));
         let started = kernel.program_turn().start_dispatch_tick("Clock", None, "beat").expect("the tick started");
         let (asked, ticked_as) = drive_marking(&sink, &kernel, None, started, "Clock");
-        assert_eq!(ticked_as.as_deref(), Some("anonymous"), "control: the tick itself read no viewer");
+        assert_eq!(ticked_as.as_deref(), Some("ada"));
         complete_asked(&sink, asked);
         let completed_as = marks.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
-        assert_eq!(completed_as.as_deref(), Some("anonymous"), "the completion of the tick's ask read the program session's signed-in subject");
+        assert_eq!(completed_as.as_deref(), Some("ada"), "the completion of the tick's ask did not continue the tick's identity");
+    }
+
+    #[test]
+    fn control_a_completion_of_a_signed_out_program_ticks_keyed_ask_reads_anonymous() {
+        let (sink, kernel, marks, _) = marking_sink();
+        let started = kernel.program_turn().start_dispatch_tick("Clock", None, "beat").expect("the tick started");
+        let (asked, ticked_as) = drive_marking(&sink, &kernel, None, started, "Clock");
+        assert_eq!(ticked_as.as_deref(), Some("anonymous"));
+        complete_asked(&sink, asked);
+        let completed_as = marks.recv_timeout(std::time::Duration::from_secs(5)).expect("the completion ran");
+        assert_eq!(completed_as.as_deref(), Some("anonymous"));
     }
 
     #[test]
@@ -4471,20 +4483,20 @@ mod tests {
             let completing = sink.clone();
             std::thread::spawn(move || completing.complete(&at, &key, Ok(exited(0.0)))).join().expect("completed");
         };
-        let ask = || keys.recv_timeout(std::time::Duration::from_secs(5)).expect("the step deferred its ask");
+        let ask = |of: &str| keys.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|error| panic!("the step of `{of}` deferred no ask: {error}"));
         let limit = Some(std::time::Duration::from_secs(5));
         let (first, first_outcomes) = post("a");
-        let first_key = ask();
+        let first_key = ask("a");
         let (second, second_outcomes) = post("b");
         let (third, third_outcomes) = post("c");
         assert!(second.lineage().open_tickets() > 0, "the waiting message is no open work of its request");
         finish(first_key);
         let first = first.answer(&first_outcomes, || false, limit);
         assert_eq!((first.status, first.body.as_str()), (200, "a"), "{first:?}");
-        finish(ask());
+        finish(ask("b"));
         let second = second.answer(&second_outcomes, || false, limit);
         assert_eq!((second.status, second.body.as_str()), (200, "b"), "{second:?}");
-        finish(ask());
+        finish(ask("c"));
         let third = third.answer(&third_outcomes, || false, limit);
         assert_eq!((third.status, third.body.as_str()), (200, "c"), "{third:?}");
     }

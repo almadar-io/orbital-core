@@ -63,6 +63,7 @@ pub(super) struct RowEntities {
     handler: Arc<super::source_handler::EntitySourceHandler>,
     listeners: super::program_snapshot::TableView<crate::listener::ListenerTable>,
     definitions: super::program_snapshot::TableView<HashMap<String, Arc<TraitDefinition>>>,
+    entities: super::program_snapshot::TableView<HashMap<String, Arc<orbital_core_base::schema::types::EntityDefinition>>>,
 }
 
 /// Heard once a session's end, run by another caller, has finished.
@@ -114,9 +115,12 @@ impl RowEntities {
             return;
         }
         let entity_type = self.definitions.read().get(trait_name).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| trait_name.clone());
-        match self.handler.source.delete(&entity_type, row) {
-            Ok(()) => self.handler.note_row_written(&entity_type),
-            Err(error) => tracing::warn!(trait_name, row, error, "kernel: a keyed row's entity row could not be deleted when its last session ended"),
+        // Only a `[runtime]` row lives and dies with its session; a persistent row goes by a `.lolo` line alone.
+        if self.entities.read().get(&entity_type).is_none_or(|def| def.persistence != Some(orbital_core_base::schema::Persistence::Runtime)) {
+            return;
+        }
+        if let Err(error) = self.handler.source.delete(&entity_type, row) {
+            tracing::warn!(trait_name, row, error, "kernel: a keyed row's entity row could not be deleted when its last session ended");
         }
     }
 }
@@ -454,7 +458,8 @@ impl SessionLives {
             .kernel()
             .map(|kernel| kernel.sessions_with_owner_mail())
             .unwrap_or_default();
-        move |session: &str| pending.as_ref().is_some_and(|p| p.pending(session)) || guest_busy.contains(session) || mailed.contains(session)
+        let parked: std::collections::HashSet<String> = self.kernel().map(|kernel| kernel.sessions_with_parked_turns()).unwrap_or_default();
+        move |session: &str| pending.as_ref().is_some_and(|p| p.pending(session)) || guest_busy.contains(session) || mailed.contains(session) || parked.contains(session)
     }
 
     /// The instant of the earliest session expiry that names a wake: [`Self::next_expiry_in_ms`]'s own input.
@@ -658,6 +663,7 @@ impl RuntimeKernel {
             handler: Arc::clone(&self.rows),
             listeners: super::program_snapshot::TableView::of(&self.registry.program, |p| &p.listeners),
             definitions: super::program_snapshot::TableView::of(&self.registry.program, |p| &p.trait_definitions),
+            entities: super::program_snapshot::TableView::of(&self.registry.program, |p| &p.entity_definitions),
         });
     }
 

@@ -510,7 +510,10 @@ pub(crate) fn seed_into(
         return Err(format!("seed: {misfit}"));
     }
     for row in &rows {
-        entities.create(entity_type, row)?;
+        match row.as_object().and_then(|o| o.get("id")).and_then(|v| v.as_str()).filter(|id| !id.is_empty()) {
+            Some(id) => entities.write(entity_type, id, row)?,
+            None => entities.create(entity_type, row)?,
+        };
     }
     Ok(())
 }

@@ -169,6 +169,49 @@ fn is_relative_specifier(s: &str) -> bool {
             .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphanumeric()))
 }
 
+/// The mounts a browse specifier is written under, each with the loader prefix it maps to.
+pub const BROWSE_MOUNTS: [(&str, &str); 2] = [("@std/", "std/behaviors/"), ("@behaviors/", "almadar-behaviors/")];
+
+/// `specifier` as what is located and the `.traits.<Pascal>` / `.orbitals.<Pascal>` member it names in it (or nothing).
+pub fn specifier_member(specifier: &str) -> (&str, &str) {
+    for segment in [TRAITS_SEGMENT, ORBITALS_SEGMENT] {
+        match specifier.rfind(segment) {
+            Some(at) if at > 0 && is_pascal(&specifier[at + segment.len()..]) => return specifier.split_at(at),
+            _ => {}
+        }
+    }
+    (specifier, "")
+}
+
+/// Where the loader reads what a specifier names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecifierSource<'a> {
+    /// An installed package's behavior, looked up by name or inside the std library.
+    Installed,
+    /// A file: absolute, `./`, `../`, or a bare name under the base folder.
+    File(&'a str),
+    /// A file under a host-configured `@scope` root, which the specifier alone does not place.
+    Scoped,
+}
+
+pub fn specifier_source(specifier: &str) -> SpecifierSource<'_> {
+    let (path, _) = specifier_member(specifier);
+    if BROWSE_MOUNTS.iter().any(|(mount, _)| path.starts_with(mount)) {
+        SpecifierSource::Installed
+    } else if path.starts_with('@') {
+        SpecifierSource::Scoped
+    } else if path.starts_with('/')
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path.as_bytes().get(1) == Some(&b':')
+        || !path.contains('/')
+    {
+        SpecifierSource::File(path)
+    } else {
+        SpecifierSource::Installed
+    }
+}
+
 /// `<prefix>/<name>` (canonical), the `uses` std spelling `std/behaviors/<name>`,
 /// or a workspace-relative `./<dir>/<name>` (no `../`, no absolute paths).
 pub fn is_behavior_specifier(s: &str) -> bool {

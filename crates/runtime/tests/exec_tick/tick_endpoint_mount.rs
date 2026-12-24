@@ -75,12 +75,25 @@ fn a_boot_trait_s_tick_fires_with_no_client_mounted() {
 
 #[test]
 fn control_a_route_trait_s_tick_waits_for_a_client_and_a_trait_on_no_page_never_ticks() {
-    let server = EmbeddedServer::new(schema()).unwrap();
+    let mut program = serde_json::to_value(schema()).unwrap();
+    program["orbitals"][0]["traits"].as_array_mut().unwrap().push(json!({
+        "name": "Heard", "linkedEntity": "Clock",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }, { "name": "seen" }],
+            "events": [{ "key": "PULSED", "name": "PULSED" }],
+            "transitions": [{ "from": "idle", "to": "seen", "event": "PULSED" }]
+        },
+        "listens": [{ "event": "Routed_PULSE", "triggers": "PULSED", "source": { "kind": "trait", "trait": "Routed" } }]
+    }));
+    program["orbitals"][0]["pages"][1]["traits"] = json!([{ "ref": "Routed" }, { "ref": "Heard" }]);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
     assert!(emitted(&server, "Routed").is_empty());
     assert!(emitted(&server, "Orphan").is_empty());
-    server.mount_client("tab", "Main", vec!["Routed".to_string()]);
+    server.mount_client("tab", "Main", vec!["Routed".to_string(), "Heard".to_string()]);
     let due = minted(&server).into_iter().find(|r| r.run_tick.as_ref().is_some_and(|t| t.trait_name == "Routed")).expect("a mounted route trait's tick is minted");
-    assert_eq!(answered(&server, due), ["Routed_PULSE"]);
+    // The beat is the holding session's own process, so its emit is heard there, not answered to the program's request.
+    answered(&server, due);
+    assert_eq!(server.kernel().host_turn(Some("tab")).snapshot_trait("Heard", None).state, "seen");
 }
 
 /// One `http` endpoint trait creating a row whose `@create` admits only the program, stepped for the viewer `tab`.

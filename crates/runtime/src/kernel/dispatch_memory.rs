@@ -44,6 +44,12 @@ impl DispatchMemory {
         Arc::clone(&self.repainted)
     }
 
+    /// Hands this memory to a callee, which hands it back with its reply; allocates nothing.
+    pub(crate) fn lend(&mut self) -> Self {
+        let left_behind = Self { deliveries: HashMap::new(), left: HashMap::new(), delivered: 0, repainted: self.repaint_set() };
+        std::mem::replace(self, left_behind)
+    }
+
     pub fn count_delivery(&mut self) {
         self.delivered += 1;
     }

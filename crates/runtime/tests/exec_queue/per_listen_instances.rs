@@ -400,6 +400,124 @@ fn control_a_same_trait_cascade_without_a_key_clause_runs_on_the_singleton() {
     assert_eq!(named(&a, "AGAINED").len(), 1, "{a:?}");
 }
 
+/// `Slot` stored, its `@create` admitting only the row keyed `ok`.
+fn rows_after_keyed_on_guarded_slot(key: &str) -> Vec<String> {
+    let mut program = schema(per_payload_key(), false);
+    let slot = &mut program["orbitals"][1]["entity"];
+    slot["persistence"] = json!("persistent");
+    slot["read_policy"] = json!(true);
+    slot["create_policy"] = json!(["=", "@entity.id", "ok"]);
+    slot["update_policy"] = json!(true);
+    slot["delete_policy"] = json!(true);
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let k = crate::support::TestKernel::server()
+        .source(cache.clone() as Arc<dyn EntitySource>)
+        .build(program);
+    run(&k.program_turn(), "Caller", None, "GO", val(json!({ "key": key, "n": 1 }))).unwrap();
+    rows(&cache)
+}
+
+/// What a `GO` to `key` emits when a second, unkeyed listener hears `SEND` after the keyed `Slot`, whose `@create`
+/// admits only `ok`.
+fn heard_beside_a_guarded_slot(key: &str) -> Vec<(String, Json)> {
+    let mut program = schema(per_payload_key(), false);
+    let slot = &mut program["orbitals"][1]["entity"];
+    slot["persistence"] = json!("persistent");
+    slot["read_policy"] = json!(true);
+    slot["create_policy"] = json!(["=", "@entity.id", "ok"]);
+    slot["update_policy"] = json!(true);
+    slot["delete_policy"] = json!(true);
+    program["orbitals"].as_array_mut().unwrap().push(json!({
+        "name": "OtherOrbital",
+        "entity": { "name": "Ear", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{
+            "name": "Other", "linkedEntity": "Ear",
+            "listens": [listen("SEND", "SEND", "Caller", None)],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SEND", "effects": [["emit", "HEARD", {}]] }] }
+        }]
+    }));
+    let k = crate::support::TestKernel::server().build(program);
+    emits(&run(&k.program_turn(), "Caller", None, "GO", val(json!({ "key": key, "n": 1 }))).unwrap())
+}
+
+#[test]
+fn a_refused_keyed_row_does_not_fail_its_senders_other_deliveries() {
+    let emitted = heard_beside_a_guarded_slot("no");
+    assert_eq!(named(&emitted, "HEARD").len(), 1, "{emitted:?}");
+    assert_eq!(named(&emitted, "WAS_REJECTED"), [json!({ "reason": "denied" })], "{emitted:?}");
+    assert_eq!(named(&emitted, "SENT"), Vec::<Json>::new(), "{emitted:?}");
+}
+
+#[test]
+fn control_an_admitted_keyed_row_is_delivered_beside_the_other_listener() {
+    let emitted = heard_beside_a_guarded_slot("ok");
+    assert_eq!(named(&emitted, "HEARD").len(), 1, "{emitted:?}");
+    assert_eq!(named(&emitted, "SENT").len(), 1, "{emitted:?}");
+    assert_eq!(named(&emitted, "WAS_REJECTED"), Vec::<Json>::new(), "{emitted:?}");
+}
+
+/// What a program `GO` emits when `PerKey`'s one arm names `arm_event` but carries `GO`'s event id, and its guard reads
+/// `@user`.
+fn fired_by_arm(arm_event: &str) -> Vec<(String, Json)> {
+    let mut program = schema(None, false);
+    program["orbitals"][1]["traits"][0]["listens"] = json!([]);
+    // A host-posted `GO` is no step the program started (R3), so the trait states its step owner.
+    program["orbitals"][1]["traits"][0]["config"] = json!({ "stepOwner": { "type": "string", "default": "program" } });
+    program["orbitals"][1]["traits"][0]["stateMachine"] = json!({
+        "states": [{ "name": "idle", "isInitial": true }],
+        "events": [{ "key": "GO", "name": "Go", "id": "evt_go" }],
+        "transitions": [{ "from": "idle", "to": "idle", "event": arm_event, "eventId": "evt_go",
+            "guard": ["=", "@user.program", true], "effects": [["emit", "FIRED", {}]] }]
+    });
+    let k = crate::support::TestKernel::server().build(program);
+    emits(&run(&k.program_turn(), "PerKey", None, "GO", Value::Null).unwrap())
+}
+
+#[test]
+fn an_arm_matched_by_event_id_reads_the_viewer() {
+    assert_eq!(named(&fired_by_arm("RENAMED"), "FIRED").len(), 1);
+}
+
+#[test]
+fn control_an_arm_matched_by_name_reads_the_viewer() {
+    assert_eq!(named(&fired_by_arm("GO"), "FIRED").len(), 1);
+}
+
+#[test]
+fn c44_a_keyed_row_is_created_only_where_create_admits() {
+    assert_eq!(rows_after_keyed_on_guarded_slot("no"), Vec::<String>::new());
+    assert_eq!(rows_after_keyed_on_guarded_slot("ok"), ["ok"]);
+}
+
+#[test]
+fn a_runtime_keyed_row_with_no_create_rule_is_refused_for_a_visitor() {
+    let (k, _) = kernel(per_payload_key(), false);
+    crate::support::identity::enable(&k, &[]);
+    let outcomes = run(&k.host_turn(Some("c1")), "Caller", None, "GO", val(json!({ "key": "A", "n": 1 }))).unwrap();
+    let emitted = emits(&outcomes);
+    assert_eq!(named(&emitted, "SENT"), Vec::<Json>::new(), "the visitor's row was created: {emitted:?}");
+    assert_eq!(named(&emitted, "WAS_REJECTED"), [json!({ "reason": "denied" })], "{emitted:?}");
+}
+
+#[test]
+fn control_a_runtime_keyed_row_is_created_where_create_admits_the_visitor() {
+    let mut program = schema(per_payload_key(), false);
+    program["orbitals"][1]["entity"]["access_waivers"] = json!({ "create_anyone": true });
+    let k = crate::support::TestKernel::server().build(program);
+    crate::support::identity::enable(&k, &[]);
+    let outcomes = run(&k.host_turn(Some("c1")), "Caller", None, "GO", val(json!({ "key": "A", "n": 1 }))).unwrap();
+    let emitted = emits(&outcomes);
+    assert_eq!(named(&emitted, "SENT"), [json!({ "key": "A", "val": 1 })], "{emitted:?}");
+}
+
+#[test]
+fn control_c44_a_runtime_keyed_row_is_created() {
+    let (k, cache) = kernel(per_payload_key(), false);
+    go(&k, json!("A"), 1);
+    assert_eq!(rows(&cache), ["A"]);
+}
+
 #[test]
 fn a_refused_key_with_no_declared_listener_for_the_rejection_fails_the_dispatch() {
     let mut program = schema(per_payload_key(), false);
@@ -1365,11 +1483,15 @@ fn host_keyed_program(init: bool) -> Json {
         { "name": "CallerOrbital", "entity": { "name": "Call", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [{ "name": "Caller", "linkedEntity": "Call", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
               { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "SEND", { "key": "@payload.key" }]] }] } }] },
-        { "name": "SlotOrbital", "entity": { "name": "Slot", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+        { "name": "SlotOrbital", "entity": { "name": "Slot", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }],
+              "read_policy": ["=", "@user.program", true], "create_policy": ["=", "@user.program", true],
+              "update_policy": ["=", "@user.program", true], "delete_policy": ["=", "@user.program", true] },
           "traits": [{ "name": "PerKey", "linkedEntity": "Slot",
+              "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
               "listens": [listen("SEND", "SEND", "Caller", per_payload_key())],
               "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }], "transitions": arms } }] },
-        { "name": "Notes", "entity": { "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }] },
+        { "name": "Notes", "entity": { "name": "Note", "persistence": "persistent", "fields": [{ "name": "id", "type": "string" }],
+              "read_policy": ["=", "@user.program", true] },
           "traits": [{ "name": "NoteKeeper", "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }
     ] })
 }

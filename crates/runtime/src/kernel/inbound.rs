@@ -14,12 +14,14 @@ use orbital_core_base::inbound::{
 };
 
 impl RuntimeKernel {
-    /// The handler a registered program declares for `name`, or the answer for a hook it does not serve.
+    /// The handler exactly one registered program declares for `name`, else the answer for a hook not served.
     pub fn inbound_route(&self, name: &str) -> Result<InboundRoute, InboundAnswer> {
-        self.program().schemas
-            .values()
-            .find_map(|schema| find_inbound(schema, name).ok())
-            .ok_or_else(|| unknown_hook(name))
+        let program = self.program();
+        let mut serving = program.schemas.values().filter_map(|schema| find_inbound(schema, name).ok());
+        match (serving.next(), serving.next()) {
+            (Some(route), None) => Ok(route),
+            _ => Err(unknown_hook(name)),
+        }
     }
 
     /// The credential a route's `verifies` names, as the host holds it: `Ok(None)` when the route verifies
@@ -930,6 +932,48 @@ mod tests {
             (refused.status, refused.body.as_str()),
             (400, r#"{"error":"bad-token"}"#)
         );
+    }
+
+    fn register_second_program(kernel: &RuntimeKernel, hook: &str) {
+        let schema: OrbitalSchema = from_json_value(&json!({
+            "name": "SecondApp", "inbound": [hook], "typeContractVersion": 1, "orbitals": [{
+                "name": "Second",
+                "entity": { "name": "Ping", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": "SecondHook", "linkedEntity": "Ping",
+                    "emits": [{ "event": "SECOND_ANSWERED" }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }],
+                        "events": [{ "key": "CALLED", "inbound": { "name": hook, "answers": "SECOND_ANSWERED" } }],
+                        "transitions": [{ "from": "idle", "to": "idle", "event": "CALLED",
+                            "effects": [["emit", "SECOND_ANSWERED", { "status": 200, "body": "{\"second\":true}" }]] }]
+                    }
+                }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+    }
+
+    #[test]
+    fn c79_two_programs_serving_one_hook_name_refuse() {
+        let k = kernel(json!(["google-calendar"]));
+        register_second_program(&k, "google-calendar");
+        let answer = deliver(&k, "google-calendar", "sync", "t");
+        assert_eq!(
+            (answer.status, answer.body.as_str()),
+            (404, r#"{"error":"Unknown hook provider: google-calendar"}"#)
+        );
+    }
+
+    #[test]
+    fn control_c79_one_handler_answers() {
+        let k = kernel(json!(["google-calendar"]));
+        register_second_program(&k, "slack");
+        let calendar = deliver(&k, "google-calendar", "sync", "t");
+        assert_eq!((calendar.status, calendar.body.as_str()), (200, r#"{"ok":true,"dispatched":false}"#));
+        let slack = deliver(&k, "slack", "sync", "t");
+        assert_eq!((slack.status, slack.body.as_str()), (200, r#"{"second":true}"#));
     }
 
     #[test]

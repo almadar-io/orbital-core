@@ -58,8 +58,8 @@ pub(crate) fn unwinding() -> bool {
 /// The first listener a `$MOUNT` announce served, with its outcomes.
 type AnnouncedMount = (String, DispatchOutcomes);
 
-/// Due tick rows of one session and asker, each `(state entity, row)`.
-type SessionRows = (Option<Arc<str>>, Option<Arc<str>>, Vec<(String, String)>);
+/// Due tick rows of one session, each `(state entity, row)`.
+type SessionRows = (Option<Arc<str>>, Vec<(String, String)>);
 
 /// What a delivered dispatch records of its sender.
 #[derive(Default)]
@@ -1135,42 +1135,42 @@ impl crate::kernel::Turn<'_> {
         // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
         // each in the session that armed it; a row a scheduler owns fires there (EXEC-CONC-10).
         if !(deadline && entity_id.is_none()) {
-            // A firing no client asked for carries the sessions that mounted its trait, so its emits reach their listeners
-            // and frames as any step's do (G-CROSS-1142).
-            let schedulers = if entity_id.is_none() && self.thread_session().is_none() && self.thread_asker().is_none() { self.kernel().tick_schedulers(trait_name) } else { Vec::new() };
-            if schedulers.is_empty() {
-                let run = self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing)]);
+            let sessions = match (entity_id, self.thread_session()) {
+                (None, None) => self.kernel().tick_sessions(trait_name),
+                _ => None,
+            };
+            let plan = || RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing);
+            let Some(sessions) = sessions else {
+                let run = self.run_of(vec![plan()]);
                 return self.drive_entry(RuntimeKernel::continuation_of(run));
+            };
+            // A viewer's beat is a message to its own process (no rows: every row); only the program's own steps here.
+            let mut program = false;
+            for session in &sessions {
+                match session.viewer_arc() {
+                    Some(viewer) => {
+                        self.send_tick_rows(trait_name, tick_name, Some(Arc::clone(viewer)), Vec::new(), false);
+                    }
+                    None => program = true,
+                }
             }
-            let mut runs: Vec<DispatchRun> = Vec::new();
-            for scheduler in schedulers {
-                let _asker = self.enter_asker(Some(scheduler));
-                runs.push(self.run_of(vec![RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing)]));
-            }
-            if runs.len() == 1 {
-                let run = runs.remove(0);
-                return self.drive_entry(RuntimeKernel::continuation_of(run));
-            }
-            let mut continuation = RuntimeKernel::continuation_of(self.run_of(Vec::new()));
-            continuation.children.extend(runs.into_iter().map(RuntimeKernel::continuation_of));
-            return self.drive_entry(continuation);
+            let run = if program {
+                let _owner = self.enter_program_session();
+                self.run_of(vec![plan()])
+            } else {
+                self.run_of(Vec::new())
+            };
+            return self.drive_entry(RuntimeKernel::continuation_of(run));
         }
         let mut by_session: Vec<SessionRows> = Vec::new();
         for (session, state_entity, row) in due {
-            let asker = match &session {
-                Some(_) => None,
-                None => self.kernel()
-                    .records
-                    .take_deadline_armed_for(&super::dispatch_scope::SessionKey::Program, trait_name, &(state_entity.clone(), row.clone()))
-                    .filter(|asker| !self.kernel().session_ended(asker)),
-            };
-            match by_session.iter_mut().find(|(held, for_asker, _)| *held == session && *for_asker == asker) {
-                Some((_, _, rows)) => rows.push((state_entity, row)),
-                None => by_session.push((session, asker, vec![(state_entity, row)])),
+            match by_session.iter_mut().find(|(held, _)| *held == session) {
+                Some((_, rows)) => rows.push((state_entity, row)),
+                None => by_session.push((session, vec![(state_entity, row)])),
             }
         }
         let mut runs: Vec<DispatchRun> = Vec::new();
-        for (session, asker, rows) in by_session {
+        for (session, rows) in by_session {
             let kept = self.send_tick_rows(trait_name, tick_name, session.clone(), rows, firing);
             if kept.is_empty() {
                 continue;
@@ -1179,7 +1179,6 @@ impl crate::kernel::Turn<'_> {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };
-            let _asker = asker.map(|asker| self.enter_asker(Some(asker)));
             runs.push(self.run_of(kept.iter().map(|(state_entity, row)| RuntimeKernel::due_tick_plan(trait_name, state_entity, row, tick_name)).collect()));
         }
         if runs.len() == 1 {
@@ -1210,10 +1209,15 @@ impl crate::kernel::Turn<'_> {
         self.contain_dispatch(move || self.run_armed_events(trait_name, events))
     }
 
-    fn run_armed_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+    pub(super) fn run_armed_events(&self, trait_name: &str, events: Vec<(Option<Arc<str>>, String)>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.kernel().ensure_trait_loaded(trait_name)?;
+        let mail = self.thread_session().is_none() && self.kernel().tick_sessions(trait_name).is_some();
         let mut runs: Vec<DispatchRun> = Vec::new();
         for (session, event) in events {
+            if let Some(viewer) = session.as_ref().filter(|_| mail) {
+                self.mail_armed_event(trait_name, viewer, event);
+                continue;
+            }
             let _owner = match &session {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
@@ -1238,7 +1242,8 @@ impl crate::kernel::Turn<'_> {
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
-    /// Fire `tick_name` on the rows of `trait_name` another kernel handed this one, each `(state entity, row)`.
+    /// Fire `tick_name` on the rows of `trait_name` another kernel handed this one, each `(state entity, row)`; with
+    /// none named, on every row, as a session's own beat.
     pub(crate) fn start_tick_rows(&self, trait_name: &str, tick_name: &str, rows: &[(String, String)]) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         // A free that landed between the sender's check and this turn ended the session: its tick steps nothing (EXEC-DIST-9).
@@ -1246,7 +1251,14 @@ impl crate::kernel::Turn<'_> {
             return Ok(Progress::Done(Vec::new()));
         }
         self.kernel().ensure_trait_loaded(trait_name)?;
-        let plans = rows.iter().map(|(state_entity, row)| RuntimeKernel::due_tick_plan(trait_name, state_entity, row, tick_name)).collect();
+        if self.kernel().is_armed_tick(tick_name) {
+            return self.run_mailed_armed(trait_name, rows);
+        }
+        let plans = if rows.is_empty() {
+            vec![RuntimeKernel::tick_plan(trait_name, None, tick_name, false)]
+        } else {
+            rows.iter().map(|(state_entity, row)| RuntimeKernel::due_tick_plan(trait_name, state_entity, row, tick_name)).collect()
+        };
         let run = self.run_of(plans);
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }

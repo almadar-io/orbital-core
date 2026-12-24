@@ -26,12 +26,12 @@ fn schema(persistence: &str) -> OrbitalSchema {
         }
         effects
     };
-    let open = if persistence == "persistent" { json!(true) } else { serde_json::Value::Null };
+    let open = json!(true);
     from_json_value(&json!({
         "name": "App",
         "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
-            "entity": { "name": "Person", "identity": true, "persistence": persistence, "read_policy": open, "create_policy": open, "update_policy": open, "delete_policy": open,
+            "entity": { "name": "Person", "identity": true, "persistence": persistence, "read_policy": open, "access_waivers": { "create_anyone": true }, "update_policy": open, "delete_policy": open,
                 "fields": [{ "name": "id", "type": "string" }, { "name": "email", "type": "string" },
                     { "name": "role", "type": "string", "default": "member" }] },
             "traits": [
@@ -574,7 +574,8 @@ fn a_request_naming_no_session_binds_a_store_identity_for_its_own_visit_alone() 
 
 // EXEC-IDENTITY-1: a persistent identity's row is read once and held in the session's binding, read again only after
 // the kernel writes that identity entity (owner ruling 2026-11-10: a store-bound row read per step flooded the store).
-// A tick in the program session belongs to no viewer and reads the anonymous viewer.
+// A tick in the program session steps that process: it reads the identity the process signed in itself, else the
+// anonymous viewer, and is the program's either way.
 fn held_identity_schema() -> OrbitalSchema {
     let mut schema = serde_json::to_value(schema("persistent")).unwrap();
     let gate = &mut schema["orbitals"][0]["traits"][0];
@@ -583,7 +584,8 @@ fn held_identity_schema() -> OrbitalSchema {
     schema["orbitals"].as_array_mut().unwrap().push(json!({ "name": "Probes",
         "entity": { "name": "Seen", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "who", "type": "string" }, { "name": "role", "type": "string" }] },
         "traits": [{ "name": "Probe", "linkedEntity": "Seen",
-            "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.who", "@user.id"]] }],
+            "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.who", "@user.id"],
+                ["set", "@entity.role", ["if", ["=", "@user.program", true], "program", "viewer"]]] }],
             "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
                 "transitions": [
                     { "from": "idle", "to": "idle", "event": "LOOK", "effects": [["set", "@entity.who", "@user.id"], ["set", "@entity.role", "@user.role"]] },
@@ -701,11 +703,21 @@ fn control_the_row_a_committed_step_read_is_held_for_the_next_steps() {
 }
 
 #[test]
-fn a_program_session_tick_reads_the_anonymous_viewer_though_the_program_session_signed_in() {
+fn a_program_session_tick_reads_the_identity_the_program_session_signed_in() {
     let held = Counted::new();
     held.run(None, "SIGN_IN", credential("rs256_valid"));
     held.tick(None);
-    assert_eq!(held.gate(None)["who"], json!("anonymous"), "a program-session tick belongs to no viewer");
+    assert_eq!(held.gate(None)["who"], json!("user-1"), "the process's own sign-in is its identity");
+    assert_eq!(held.gate(None)["role"], json!("program"));
+}
+
+#[test]
+fn control_a_program_session_that_never_signed_in_ticks_as_the_anonymous_program() {
+    let held = Counted::new();
+    held.run(Some("tab-a"), "SIGN_IN", credential("rs256_valid"));
+    held.tick(None);
+    assert_eq!(held.gate(None)["who"], json!("anonymous"), "another session's sign-in is not this process's");
+    assert_eq!(held.gate(None)["role"], json!("program"));
 }
 
 /// `Probe` answers who `@user.program` says is stepping, from a guard (`LOOK`) and from a tick.
@@ -1114,8 +1126,9 @@ fn control_a_failed_sign_out_ask_or_another_hosts_ask_keeps_the_identity() {
 }
 
 // EXEC-FIELD-1: a program-session tick's fetch follow-up is still a program step, so it may stamp a `server` field on a
-// row whose `@update` only its holder passes (std-reminder-scheduler marks the row it alerted on).
+// row whose `@update` names its holder and the program (std-reminder-scheduler marks the row it alerted on).
 fn sweep_schema() -> OrbitalSchema {
+    let program = json!(["=", "@user.program", true]);
     from_json_value(&json!({
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{
@@ -1123,7 +1136,8 @@ fn sweep_schema() -> OrbitalSchema {
             "entity": { "name": "Budget", "persistence": "persistent", "collection": "budgets",
                 "fields": [{ "name": "id", "type": "string" }, { "name": "holder", "type": "string" },
                            { "name": "markedAt", "type": "string", "update": { "server": "stamped by the alert sweep" } }],
-                "update_policy": ["=", ["object/get", "@entity", "holder"], "@user.id"] },
+                "read_policy": program,
+                "update_policy": ["or", program, ["=", ["object/get", "@entity", "holder"], "@user.id"]] },
             "traits": [{ "name": "Sweep", "linkedEntity": "Budget",
                 "ticks": [{ "name": "scan", "interval": 1000, "effects": [["fetch", "Budget", { "emit": { "success": "SCANNED" } }]] }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [

@@ -92,7 +92,7 @@ pub(super) fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> 
                 "{op}: a seeded row does not fit: {misfit}"
             )));
         }
-        judge_seeded_creates(guest, entity, &list, op)?;
+        judge_seeded_writes(guest, entity, &list, op)?;
         let mut ops = Vec::with_capacity(list.len());
         for row in list.iter() {
             row.get("id")
@@ -127,8 +127,9 @@ pub(super) fn seed_guest_rows(guest: &RuntimeKernel, rows: &Value, op: &str) -> 
     Ok(())
 }
 
-/// Seeded rows are the opener program's create: each passes its entity's `@create` before any is written.
-fn judge_seeded_creates(guest: &RuntimeKernel, entity: &str, rows: &[Value], op: &str) -> Result<(), AgentPortFailure> {
+/// Seeded rows are the opener program's writes, each judged before any is written: a row whose id is free passes
+/// `@create`, one whose id is taken (stored, or earlier in the list) passes `@update` of that row.
+fn judge_seeded_writes(guest: &RuntimeKernel, entity: &str, rows: &[Value], op: &str) -> Result<(), AgentPortFailure> {
     use crate::entity_access::{directives_of, held_rules_of, plan_write, Denied, Existing, WriteActor, WriteMode, WritePlan};
     use orbital_core_base::effect_types::PersistOperation;
     use orbital_core_eval::evaluator::context::{BindingContext, StepRole};
@@ -137,20 +138,36 @@ fn judge_seeded_creates(guest: &RuntimeKernel, entity: &str, rows: &[Value], op:
     let Some(policies) = table.get(entity) else {
         return Ok(());
     };
-    let held_rules = held_rules_of(policies, PersistOperation::Create);
-    let mut rules = directives_of(policies, PersistOperation::Create);
-    rules.extend(&held_rules);
     let mut step = BindingContext::new();
     step.set_step_role(StepRole { program_step: true, ..StepRole::default() });
     step.now = Some(guest.clock_now());
-    let step = guest.held_read_ctx(&rules, &step).map_err(|fault| failure(format!("{op}: {fault}")))?;
-    let actor = WriteActor { program_step: true, seed_writer: false, unbound: false, roster: guest.keeps_roster(), exempt_anonymous: false };
+    let actor = WriteActor { program_step: true, roster: guest.keeps_roster(), ..WriteActor::default() };
+    let mut listed: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
     for row in rows {
-        let asked = WritePlan { policies: Some(policies), entity, op: PersistOperation::Create, data: row, existing: Existing::Absent, actor, mode: WriteMode::Ask };
-        plan_write(asked, &step).map_err(|denied| match denied {
+        let id = row.get("id").and_then(Value::as_str);
+        let taken = match id {
+            Some(id) => match listed.get(id) {
+                Some(earlier) => Some(Arc::new((*earlier).clone())),
+                None => guest.entity_source.find(entity, id).map_err(|e| failure(format!("{op}: seeding {entity}: {e}")))?,
+            },
+            None => None,
+        };
+        let (write, existing) = match &taken {
+            Some(stored) => (PersistOperation::Update, Existing::Check(stored)),
+            None => (PersistOperation::Create, Existing::Absent),
+        };
+        let held_rules = held_rules_of(policies, write);
+        let mut rules = directives_of(policies, write);
+        rules.extend(&held_rules);
+        let judged = guest.held_read_ctx(&rules, &step).map_err(|fault| failure(format!("{op}: {fault}")))?;
+        let asked = WritePlan { policies: Some(policies), entity, op: write, data: row, existing, actor, mode: WriteMode::Ask };
+        plan_write(asked, &judged).map_err(|denied| match denied {
             Denied::Access(_) | Denied::Unjudged(_) => guest_refusal(orbital_core_base::os::OsErrorKind::Denied, format!("{op}: {}", denied.into_message())),
             Denied::Missing(_) | Denied::Derived(_) => failure(format!("{op}: {}", denied.into_message())),
         })?;
+        if let Some(id) = id {
+            listed.insert(id, row);
+        }
     }
     Ok(())
 }
@@ -162,8 +179,9 @@ impl RuntimeKernel {
     }
 }
 
+/// The opener paints this page, so its traits and the traits it embeds hold their ticks while it is the guest's page, and
+/// no others (EXEC-TICK-6).
 pub(super) fn view_page(guest: &RuntimeKernel, page: &[String], embedded: &std::collections::HashSet<String>) {
-    guest.release_client(GUEST_VIEWER);
     let mut by_orbital: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for name in page.iter().chain(embedded.iter()) {
@@ -171,9 +189,7 @@ pub(super) fn view_page(guest: &RuntimeKernel, page: &[String], embedded: &std::
             by_orbital.entry(orbital).or_default().push(name.clone());
         }
     }
-    for (orbital, traits) in by_orbital {
-        guest.mount_client(GUEST_VIEWER, &orbital, traits);
-    }
+    guest.view_program_page(by_orbital);
 }
 
 impl GuestSpec {
@@ -222,11 +238,9 @@ impl GuestSpec {
             Some(_) => return Err(invalid("program/open: `kernel` is \"native\" or \"lolo\"")),
         };
         let client_kernel = client_kernel_option(get("clientKernel"), lolo)?;
-        let seed_writer = match get("seed") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) if !name.as_str().is_empty() => Some(name.to_string()),
-            Some(_) => return Err(invalid("program/open: `seed` names the guest's seed-writer trait")),
-        };
+        if !matches!(get("seed"), None | Some(Value::Null)) {
+            return Err(invalid("program/open: `seed` grants nothing; a guest's rows are `rows`, judged by `@create`"));
+        }
         let local = flag("local")?.unwrap_or(false);
         if local {
             let held = ["grants", "arenas", "declared", "split", "program", "cwd"]
@@ -276,7 +290,6 @@ impl GuestSpec {
             draw_seed,
             lolo,
             client_kernel,
-            seed_writer,
             local,
             grants,
             arenas,
@@ -378,7 +391,6 @@ impl GuestBuild {
             split: self.split,
             own_stream_only: self.split && !self.give_client,
             log_tags: self.log_tags,
-            seed_writer: self.seed_writer,
             rows: self.rows,
             handed: self.handed,
             route: self.route,
@@ -472,17 +484,8 @@ impl GuestBuild {
     }
 }
 
-/// Names the seed writer, stores the asked rows and takes the handed arenas, before anything mounts.
-fn seed_opened_guest(guest: &RuntimeKernel, seed_writer: Option<String>, rows: Option<&Value>, handed: HandedArenas) -> Result<Vec<(i64, Value)>, AgentPortFailure> {
-    if let Some(name) = seed_writer {
-        if !guest.program().trait_definitions.contains_key(&name) {
-            return Err(guest_refusal(
-                orbital_core_base::os::OsErrorKind::Invalid,
-                format!("program/open: `seed` names `{name}`, which is not a trait of the program"),
-            ));
-        }
-        guest.set_seed_writer(Some(name));
-    }
+/// Stores the asked rows and takes the handed arenas, before anything mounts.
+fn seed_opened_guest(guest: &RuntimeKernel, rows: Option<&Value>, handed: HandedArenas) -> Result<Vec<(i64, Value)>, AgentPortFailure> {
     if let Some(rows) = rows {
         seed_guest_rows(guest, rows, "program/open")?;
     }
@@ -510,7 +513,6 @@ impl GuestBoot {
             split,
             own_stream_only,
             log_tags,
-            seed_writer,
             rows,
             handed,
             route,
@@ -525,7 +527,7 @@ impl GuestBoot {
         } = self;
         let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
         let viewer = asked.map(|asked| guest.program_turn().fixed_viewer(&asked));
-        let arenas = seed_opened_guest(&guest, seed_writer, rows.as_ref(), handed)?;
+        let arenas = seed_opened_guest(&guest, rows.as_ref(), handed)?;
         let mut seeds = guest.program_turn().boot_mounts(ProtocolSide::Server);
         let RoutedPage {
             route: resolved,
@@ -764,7 +766,6 @@ impl crate::kernel::Turn<'_> {
             draw_seed,
             lolo,
             client_kernel,
-            seed_writer,
             local,
             grants: asked_grants,
             arenas: asked_arenas,
@@ -838,7 +839,6 @@ impl crate::kernel::Turn<'_> {
             log_tags,
             draw_seed,
             client_kernel,
-            seed_writer,
             rows,
             handed,
             route,
