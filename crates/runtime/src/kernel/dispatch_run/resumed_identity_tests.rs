@@ -821,8 +821,8 @@ fn drive_chained(away: Away, viewer: &str) -> Chained {
     };
     // The Desk tells the program's Witness when it hears: read off the program, it outlives the tab's session.
     let witness = || kernel.program_turn().snapshot_trait("Witness", None).state == "told";
-    let deadline = std::time::Instant::now() + SETTLE;
-    while away != Away::Freed && !witness() && std::time::Instant::now() < deadline {
+    let deadline = orbital_core_base::time_util::now_millis() + SETTLE.as_millis() as i64;
+    while away != Away::Freed && !witness() && orbital_core_base::time_util::now_millis() < deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
     let told = witness();
