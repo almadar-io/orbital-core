@@ -12,13 +12,6 @@ use orbital_core_base::language::program_types::program_type_field;
 use orbital_core_base::schema::types::{FieldDefinition, FieldType, PayloadField};
 use orbital_core_base::sealed::is_sealed_type;
 
-/// Which door an item leaves by: to the client whose own step produced it, or to any other.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Receiver {
-    Causing,
-    Other,
-}
-
 /// One step from a value towards a position that holds rows.
 #[derive(Clone, PartialEq)]
 pub(crate) enum Step {
@@ -439,6 +432,9 @@ impl RuntimeKernel {
             self.retain_readable_by(entity, &mut judged, viewer)?;
         }
         let mut changed = judged.len() != objects.len();
+        if changed {
+            tracing::debug!(target: "almadar:trace:access", entity, held = objects.len(), kept = judged.len(), reason = "read-refused", "rows cut");
+        }
         if !changed && !self.holds_nested(entity) {
             return Ok(None);
         }
@@ -573,6 +569,7 @@ impl RuntimeKernel {
                 }
                 let Some(fields) = value.as_object_mut() else { continue };
                 if refused {
+                    tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "map row removed");
                     fields.shift_remove(key.as_str());
                 } else if let Some(slot) = fields.get_mut(key.as_str()) {
                     *slot = row;
@@ -593,6 +590,7 @@ impl RuntimeKernel {
             return Ok(false);
         }
         if self.row_unreadable(entity, value, viewer)? {
+            tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "single row nulled");
             *value = Value::Null;
             return Ok(true);
         }
@@ -614,15 +612,22 @@ impl RuntimeKernel {
     fn notice_unreadable(&self, entity: &str, notice: &Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
         let scope = self.client_read_gate(entity);
         if matches!(scope, ReadScope::Refused(_)) {
+            tracing::debug!(target: "almadar:trace:access", entity, reason = "read-gate-refused", "delete notice withheld");
             return Ok(true);
         }
         if !crate::kernel::deleted_rows::judged_per_row(&scope) {
             return Ok(false);
         }
         let kept = notice.get("deletedRef").and_then(Value::as_str).and_then(|key| self.deleted_rows.row(key));
-        let Some(kept) = kept.filter(|kept| &*kept.entity == entity) else { return Ok(true) };
+        let Some(kept) = kept.filter(|kept| &*kept.entity == entity) else {
+            tracing::debug!(target: "almadar:trace:access", entity, reason = "deleted-row-not-held", "delete notice withheld");
+            return Ok(true);
+        };
         let mut judged = vec![kept.row.clone()];
         self.retain_readable_by(entity, &mut judged, viewer)?;
+        if judged.is_empty() {
+            tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "delete notice withheld");
+        }
         Ok(judged.is_empty())
     }
 
@@ -633,6 +638,9 @@ impl RuntimeKernel {
             ReadScope::Unscoped => return Ok(false),
             ReadScope::Refused(_) => {
                 let changed = before > 0 || reference.total > 0;
+                if changed {
+                    tracing::debug!(target: "almadar:trace:access", entity, ids = before, total = reference.total, reason = "read-gate-refused", "row set cleared");
+                }
                 reference.ids.clear();
                 reference.total = 0;
                 return Ok(changed);
@@ -654,6 +662,7 @@ impl RuntimeKernel {
         if kept.len() == before {
             return Ok(false);
         }
+        tracing::debug!(target: "almadar:trace:access", entity, ids = before, kept = kept.len(), reason = "read-refused-or-missing", "row set ids cut");
         reference.total = reference.total.saturating_sub(before - kept.len());
         reference.ids = kept;
         Ok(true)
@@ -672,6 +681,7 @@ impl RuntimeKernel {
         for key in ["data", "before"] {
             let Some(row) = envelope.get(key) else { continue };
             if self.row_refused(entity, row, viewer)? {
+                tracing::debug!(target: "almadar:trace:access", entity, field = key, reason = "read-refused", "persist envelope row removed");
                 if let Some(fields) = envelope.as_object_mut() {
                     fields.shift_remove(key);
                 }
@@ -700,6 +710,8 @@ impl RuntimeKernel {
                 let mut operation = operation.clone();
                 changed |= self.strip_nested(entity, &mut operation, viewer)?;
                 kept.push(operation);
+            } else {
+                tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "batch operation removed");
             }
         }
         if changed || kept.len() < operations.len() {
@@ -726,6 +738,7 @@ impl RuntimeKernel {
             Some(RowTag::Entity(entity)) if source.persist_before == Some(true) => self.strip_before_envelope(entity, value, viewer)?,
             Some(RowTag::Entity(entity)) => {
                 if self.row_refused(entity, value, viewer)? {
+                    tracing::debug!(target: "almadar:trace:access", entity = %entity, event, reason = "read-refused", "emit payload removed");
                     *payload = None;
                 } else {
                     self.strip_nested(entity, value, viewer)?;
@@ -744,9 +757,14 @@ impl RuntimeKernel {
     }
 
     /// Strip every row `response` carries to a client viewing as `viewer`.
-    pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: Judge<'_>, receiver: Receiver) -> Result<(), ReadFault> {
+    pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: Judge<'_>) -> Result<(), ReadFault> {
         if !viewer.program {
+            let before = response.rejections.as_ref().map_or(0, Vec::len);
             response.drop_downstream_refusals();
+            let kept = response.rejections.as_ref().map_or(0, Vec::len);
+            if kept < before {
+                tracing::debug!(target: "almadar:trace:access", dropped = before - kept, reason = "viewer-is-not-program", "downstream refusals dropped");
+            }
         }
         for (entity, rows) in response.data.iter_mut().flatten() {
             if let Some(kept) = self.rows_kept(entity, rows, viewer)? {
@@ -771,19 +789,15 @@ impl RuntimeKernel {
             } else if result.persist_before {
                 self.strip_before_envelope(entity, data, viewer)?;
             } else if self.row_refused(entity, data, viewer)? {
+                tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "effect result row removed");
                 result.data = None;
             } else {
                 self.strip_nested(entity, data, viewer)?;
             }
         }
-        let mut at = 0;
-        while let Some(emitted) = response.emitted_events.get_mut(at) {
-            if !self.item_admitted(emitted.source.as_ref(), &emitted.event, emitted.payload.as_ref(), receiver)? {
-                response.emitted_events.remove(at);
-                continue;
-            }
+        for emitted in &mut response.emitted_events {
+            self.emitter_resolves(emitted.source.as_ref(), &emitted.event)?;
             self.strip_payload(emitted.source.as_ref(), &emitted.event, &mut emitted.payload, viewer)?;
-            at += 1;
         }
         if let Some(delta) = response.frames.as_mut() {
             use crate::effects::frame_delta::FrameOp;
@@ -816,48 +830,18 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    /// The entity-level door of an item pushed or answered to a client. A source naming no registered trait is the
-    /// fault. The causing client keeps its own row-less items; to any other, an item holding no row (no [`RowTag`]
-    /// and no declared site, or no payload) is withheld when its emitter's entity, or for a tick that of any trait declaring it, is `@read none` or `@read server`. No row is
-    /// built and no rule runs. The closed-entity gate waits for lint.
-    pub(crate) fn item_admitted(
-        &self,
-        source: Option<&BusEventSource>,
-        event: &str,
-        payload: Option<&Value>,
-        receiver: Receiver,
-    ) -> Result<bool, ReadFault> {
-        let program = self.program();
-        let unresolved = |named: &str| ReadFault {
+    /// The fault of an item pushed or answered to a client whose source names no registered trait: its rows cannot be
+    /// found, so no viewer's read of it can be judged.
+    pub(crate) fn emitter_resolves(&self, source: Option<&BusEventSource>, event: &str) -> Result<(), ReadFault> {
+        let named = source.and_then(|source| source.r#trait.as_deref());
+        if named.is_some_and(|name| self.program().trait_definitions.contains_key(name)) {
+            return Ok(());
+        }
+        let named = named.unwrap_or("none named");
+        Err(ReadFault {
             entity: String::new(),
             message: format!("item {event}: its emitting trait ({named}) does not resolve, so no viewer's read can be judged"),
-        };
-        let Some((source, name)) = source.and_then(|source| Some((source, source.r#trait.as_deref()?))) else {
-            return Err(unresolved("none named"));
-        };
-        let Some(emitter) = program.trait_definitions.get(name) else { return Err(unresolved(name)) };
-        if source.rows.is_some() || receiver == Receiver::Causing {
-            return Ok(true);
-        }
-        let holds_row = |name: &str| payload.is_some() && program.row_emit_sites.get(name).is_some_and(|events| events.contains_key(event));
-        let closed = |def: &TraitDefinition| {
-            def.linked_entity
-                .as_deref()
-                .and_then(|entity| program.entity_policies.get(entity))
-                .is_some_and(|p| p.read_server.is_some() || p.waives(PersistOperation::Read))
-        };
-        if holds_row(name) {
-            return Ok(true);
-        }
-        let ticked_closed = source.tick.as_deref().is_some_and(|tick| {
-            self.traits_of_orbital(source.orbital.as_deref().unwrap_or_default()).iter().any(|name| {
-                program
-                    .trait_definitions
-                    .get(name)
-                    .is_some_and(|def| def.ticks.iter().flatten().any(|t| t.name.as_str() == tick) && closed(def))
-            })
-        });
-        Ok(!ticked_closed && !closed(emitter))
+        })
     }
 
     /// The stream items of a request, in execution order: each effect the answer is folded from, holding only the rows
@@ -881,11 +865,20 @@ impl RuntimeKernel {
         let mut items = Vec::new();
         for (trait_name, result) in outcomes {
             for index in 0..result.effect_results.len() {
-                let Some(entry) = response_entry(trait_name, result, index) else { continue };
+                let Some(entry) = response_entry(trait_name, result, index) else {
+                    tracing::debug!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = "effect-has-no-response-entry", "stream item skipped");
+                    continue;
+                };
                 let mut one = EventResponse { ran_as: ran_as.clone(), ..entry.alone() };
                 self.stamp_emitted_sources(&mut one);
                 match door(one) {
-                    Ok(view) => items.extend(StreamItem::of_view(view)),
+                    Ok(view) => {
+                        let before = items.len();
+                        items.extend(StreamItem::of_view(view));
+                        if items.len() == before {
+                            tracing::debug!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = "view-holds-nothing-for-viewer", "stream item skipped");
+                        }
+                    }
                     Err(error) => items.push(StreamItem::error(error.to_string())),
                 }
             }
@@ -1121,7 +1114,7 @@ mod tests {
             let wire = serde_json::to_string(&response).unwrap();
             response = orbital_core_base::json_value::parse_deep_json(&wire, "response_json").unwrap();
         }
-        kernel.strip_response(&mut response, viewing(&ana()), Receiver::Causing).unwrap();
+        kernel.strip_response(&mut response, viewing(&ana())).unwrap();
         response.effect_results.and_then(|mut results| results.pop()).and_then(|result| result.data)
     }
 
@@ -1171,7 +1164,7 @@ mod tests {
         let fields = || ValueMap::from_iter([("secrets".into(), value(two_rows())), ("other".into(), value(two_rows()))]);
         let ops = vec![FrameOp::Put { frame: "Boarding".into(), fields: fields() }];
         let mut response = EventResponse { frames: Some(FrameDelta { ops, ..Default::default() }), ..Default::default() };
-        kernel().strip_response(&mut response, viewing(&ana()), Receiver::Causing).unwrap();
+        kernel().strip_response(&mut response, viewing(&ana())).unwrap();
         let Some(FrameOp::Put { fields, .. }) = response.frames.as_ref().and_then(|d| d.ops.first()) else { panic!("the op stays") };
         assert_eq!(fields.get("secrets"), Some(&value(json!([{ "id": "1", "owner": "ana" }]))));
         assert_eq!(fields.get("other"), Some(&value(two_rows())), "control: a field that is no site");
@@ -1289,34 +1282,11 @@ mod tests {
         assert!(typed_kernel(payload, json!({})).is_err(), "`Tree` names nothing");
     }
 
-    fn admitted(trait_name: &str, event: &str) -> Result<bool, ReadFault> {
-        let message = value(json!({ "text": "hello", "owner": "bo" }));
-        kernel().item_admitted(Some(&BusEventSource::from_trait(trait_name)), event, Some(&message), Receiver::Other)
-    }
-
-    /// EXEC-FETCH-8.
-    #[test]
-    fn the_causing_client_keeps_a_row_less_message_of_a_read_server_entity() {
-        let source = BusEventSource::from_trait("Closed");
-        assert_eq!(kernel().item_admitted(Some(&source), "SAID", None, Receiver::Causing), Ok(true));
-    }
-
-    #[test]
-    fn a_row_less_message_of_a_read_server_entity_is_withheld() {
-        assert_eq!(admitted("Closed", "SAID"), Ok(false));
-    }
-
-    #[test]
-    fn control_a_row_less_message_under_an_owner_rule_is_delivered() {
-        assert_eq!(admitted("Beating", "SAID"), Ok(true));
-        assert_eq!(admitted("Closed", "SENT"), Ok(true), "a declared row site: its rows are judged, not the emitter");
-    }
-
     #[test]
     fn an_item_of_an_unresolved_trait_is_the_fault() {
-        assert!(admitted("Ghost", "SAID").is_err());
-        assert!(kernel().item_admitted(None, "SAID", None, Receiver::Other).is_err());
-        assert!(kernel().item_admitted(None, "SAID", None, Receiver::Causing).is_err());
+        assert!(kernel().emitter_resolves(Some(&BusEventSource::from_trait("Ghost")), "SAID").is_err());
+        assert!(kernel().emitter_resolves(None, "SAID").is_err());
+        assert!(kernel().emitter_resolves(Some(&BusEventSource::from_trait("Closed")), "SAID").is_ok(), "control");
     }
 
     /// An atom alone: `TimeEntry` is only expected, and `before` is typed with `named`.

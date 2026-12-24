@@ -5,7 +5,6 @@ use std::prelude::v1::*;
 
 use super::*;
 use crate::effects::response::EmittedEvent;
-use crate::kernel::row_gate::Receiver;
 
 /// Each outcome of a guest answer with its owner as the kernel decides it ([`RuntimeKernel::outcome_owners_in`]): its
 /// crossing, and with `named` the session it stepped in and its owner id.
@@ -76,7 +75,11 @@ pub(in crate::kernel) fn paints_of(
                 ),
                 ("content", config.clone().unwrap_or(Value::Null)),
             ])),
-            _ => None,
+            ClientEffect::Navigate { .. } | ClientEffect::HostAsk { .. } => None,
+            _ => {
+                tracing::debug!(target: "almadar:trace:delivery", trait_name = %paint.trait_name, receiver = "guest-opener", reason = "guest-answer-carries-no-such-client-effect", "client effect dropped");
+                None
+            }
         })
         .collect();
     let navigations: Vec<Value> = response
@@ -169,46 +172,35 @@ fn guest_answer_unchecked(
     Ok(Value::object(answer))
 }
 
-/// Removes from each emitted payload the rows whoever its step ran as may not read. The event stays for the identity
-/// that caused it; to any other it passes the entity-level gate ([`RuntimeKernel::item_admitted`]).
+/// Removes from each emitted payload the rows whoever its step ran as may not read; every event stays.
 fn judge_emitted(
     kernel: &RuntimeKernel,
     outcomes: &[(String, ProcessEventResult)],
     ran_as: RanAs<'_>,
     emitted: &mut Vec<EmittedEvent>,
 ) -> Result<(), AgentPortFailure> {
-    let strip = |events: &mut Vec<EmittedEvent>, receiver: Receiver, entered: Option<&crate::kernel::HostViewer>, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, session: Option<&str>| -> Result<(), AgentPortFailure> {
+    let strip = |events: &mut Vec<EmittedEvent>, entered: Option<&crate::kernel::HostViewer>, held: Option<&Arc<crate::kernel::identity_session::RunIdentity>>, session: Option<&str>| -> Result<(), AgentPortFailure> {
         if events.is_empty() {
             return Ok(());
         }
         let user = kernel.step_user(entered, held, session).map_err(|e| failure(e.to_string()))?;
-        let mut at = 0;
-        while let Some(item) = events.get_mut(at) {
+        for item in events.iter_mut() {
             // An item whose source does not resolve is the fault every door raises (R19).
-            if !kernel
-                .item_admitted(item.source.as_ref(), &item.event, item.payload.as_ref(), receiver)
-                .map_err(|fault| failure(fault.to_string()))?
-            {
-                events.remove(at);
-                continue;
-            }
+            kernel.emitter_resolves(item.source.as_ref(), &item.event).map_err(|fault| failure(fault.to_string()))?;
             kernel
                 .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, crate::entity_access::Judge { user: &user, program: false })
                 .map_err(|fault| failure(fault.to_string()))?;
-            at += 1;
         }
         Ok(())
     };
     match ran_as {
-        RanAs::Session { entered, held, session } => strip(emitted, Receiver::Causing, entered, held, session),
+        RanAs::Session { entered, held, session } => strip(emitted, entered, held, session),
         RanAs::Each(sessions) => {
             let mut rest = std::mem::take(emitted).into_iter();
             for (outcome, session) in outcomes.iter().zip(sessions) {
                 let made = EventResponse::from_process_results(std::slice::from_ref(outcome), "", "").emitted_events.len();
                 let mut own: Vec<EmittedEvent> = rest.by_ref().take(made).collect();
-                // A tick no session asked for is no receiver's own.
-                let receiver = if outcome.1.ran_as.is_none() { Receiver::Other } else { Receiver::Causing };
-                strip(&mut own, receiver, None, None, session.as_deref())?;
+                strip(&mut own, None, None, session.as_deref())?;
                 emitted.append(&mut own);
             }
             emitted.extend(rest);

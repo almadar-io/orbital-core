@@ -105,6 +105,11 @@ impl RuntimeKernel {
         let keep = |frame: &str, fields: &mut ValueMap| {
             let key = frame.split('\u{1e}').next().unwrap_or(frame);
             if let Some(read) = facts.reads.get(key) {
+                if tracing::enabled!(target: "almadar:trace:delivery", tracing::Level::DEBUG) {
+                    for field in fields.keys().filter(|field| !read.keeps(field.as_str())) {
+                        tracing::debug!(target: "almadar:trace:delivery", trait_name = key, field = field.as_str(), receiver = "browser", reason = "field-not-read-by-browser", "frame field dropped");
+                    }
+                }
                 fields.retain(|field, _| read.keeps(field.as_str()));
             }
         };

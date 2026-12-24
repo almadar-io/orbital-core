@@ -616,7 +616,9 @@ impl RuntimeKernel {
         let target = request.target_trait.as_deref();
         if matches!(channel, RequestChannel::Input | RequestChannel::ClientInput) {
             let trait_name = target?;
-            let _ = self.ensure_orbital_loaded(orbital);
+            if self.ensure_orbital_loaded(orbital).is_err() {
+                tracing::debug!(target: "almadar:trace:delivery", orbital, trait_name, event = %request.event, reason = "lazy-load-failed", "load error discarded");
+            }
             let declared = self.external_inputs().iter().any(|i| i.orbital == orbital && i.trait_name == trait_name && i.event == request.event);
             if !declared {
                 return Some(EventResponse::not_an_external_input(trait_name, &request.event));
@@ -638,7 +640,9 @@ impl RuntimeKernel {
         if !dispatches {
             return None;
         }
-        let _ = self.ensure_orbital_loaded(orbital);
+        if self.ensure_orbital_loaded(orbital).is_err() {
+            tracing::debug!(target: "almadar:trace:delivery", orbital, trait_name = ?target, event = %request.event, reason = "lazy-load-failed", "load error discarded");
+        }
         match target {
             Some(trait_name) => self.client_refusal(trait_name, &request.event),
             None => (!self.traits_of_orbital(orbital).iter().any(|t| self.client_can_send(t, &request.event)))
@@ -746,6 +750,9 @@ impl RuntimeKernel {
             crate::entity_access::ReadScope::Unscoped => return Ok(()),
             crate::entity_access::ReadScope::Scoped(policy) => policy,
             crate::entity_access::ReadScope::Refused(_) => {
+                if !rows.is_empty() {
+                    tracing::debug!(target: "almadar:trace:access", entity = entity_type, rows = rows.len(), reason = "read-gate-refused", "all rows cut");
+                }
                 rows.clear();
                 return Ok(());
             }

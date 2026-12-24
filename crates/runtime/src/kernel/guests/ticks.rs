@@ -66,6 +66,8 @@ pub(super) fn keep_guest_clock(
             if viewer_watching(&viewer_ticked_ms) {
                 outbox.lock().extend(outcomes.iter().cloned());
                 crate::os_host::stream_pump::wake_streams();
+            } else {
+                tracing::debug!(target: "almadar:trace:delivery", outcomes = outcomes.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "due tick outcomes dropped");
             }
         })));
         let kernel = Arc::downgrade(guest);
@@ -102,7 +104,7 @@ impl RuntimeKernel {
             let Some(host) = &session.host else { continue };
             match host.tick_pass() {
                 Ok(moved) if viewer_watching(&session.viewer_ticked_ms) => session.outbox.lock().extend(moved),
-                Ok(_) => {}
+                Ok(moved) => tracing::debug!(target: "almadar:trace:delivery", outcomes = moved.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "tick pass outcomes dropped"),
                 Err(error) => tracing::error!("guest tick pass failed: {error}"),
             }
         }
@@ -226,6 +228,7 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
     let dispatches = host.take_host_dispatches();
     let runs = host.take_parked_runs();
     if outcomes.is_empty() && dispatches.is_empty() && runs.is_empty() {
+        tracing::debug!(target: "almadar:trace:delivery", receiver = "guest-opener", reason = "nothing-moved", "guest pass yields no item");
         return Ok(Value::Null);
     }
     let embedded = session.route.read().embedded.clone();
@@ -256,6 +259,7 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
             .is_none_or(|items| items.is_empty())
     };
     if empty("rendered") && empty("emitted") && empty("hostAsks") && empty("dispatches") && empty("runs") {
+        tracing::debug!(target: "almadar:trace:delivery", receiver = "guest-opener", reason = "no-paint-emit-ask-dispatch-or-run", "guest pass yields no item");
         return Ok(Value::Null);
     }
     Ok(answer)
@@ -275,8 +279,14 @@ fn judged_items(session: &GuestSession, minter: &crate::kernel::RuntimeKernel, i
                 None => session.kernel.anonymous_item(item),
             };
             match judged {
-                Ok(item) => item.and_then(|item| item.host_item_value()),
+                Ok(item) => {
+                    if item.is_none() {
+                        tracing::debug!(target: "almadar:trace:delivery", receiver = "guest-viewer", client = ?viewer, reason = "filtered-for-guest-viewer", "live item dropped");
+                    }
+                    item.and_then(|item| item.host_item_value())
+                }
                 Err(error) => {
+                    tracing::debug!(target: "almadar:trace:delivery", receiver = "guest-viewer", client = ?viewer, reason = "unjudgeable", "live item withheld");
                     fault.get_or_insert_with(|| format!("program/live: a guest's live item could not be judged: {error}"));
                     None
                 }
@@ -291,6 +301,7 @@ impl crate::kernel::Turn<'_> {
     /// EXEC-CONC-7). A guest without a host of its own has no clock to tick on and is refused.
     pub(crate) fn guest_tick_pass(&self, handle: &str) -> Result<GuestTicks, String> {
         let Some(session) = self.kernel().guests.read().get(handle).cloned() else {
+            tracing::debug!(target: "almadar:trace:delivery", guest = handle, reason = "guest-gone", "guest stream closed");
             return Ok(GuestTicks::Closed);
         };
         if session.own_stream_only {
@@ -306,6 +317,7 @@ impl crate::kernel::Turn<'_> {
             .as_deref()
             .is_some_and(|opener| self.kernel().session_lives.streams_dropped(opener))
         {
+            tracing::debug!(target: "almadar:trace:delivery", guest = handle, reason = "opener-streams-dropped", "guest stream closed");
             return Ok(GuestTicks::Closed);
         }
         let Some(host) = &session.host else {

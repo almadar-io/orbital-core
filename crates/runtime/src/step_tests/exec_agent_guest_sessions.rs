@@ -4502,36 +4502,36 @@ mod guest_tick {
         assert!(covered.iter().all(|row| row.as_str().is_some_and(|id| !id.is_empty())), "each row is named by its id: {covered:?}");
     }
 
-    /// The events a tick pass answered, of a tick no session asked for emitting `BEAT`; `access` adds to its entity.
-    fn beaten(access: serde_json::Value) -> Vec<String> {
+    /// The `BEAT` a tick pass answered, of a tick no session asked for, over a `Cell` no client reads; `field` types
+    /// its payload and `payload` is what it carries.
+    fn beaten(field: serde_json::Value, payload: serde_json::Value) -> serde_json::Value {
         let mut guest = ticking_guest();
         let orbital = &mut guest["orbitals"][0];
-        if !access.is_null() {
-            orbital["entity"]["access_waivers"] = access;
-        }
-        orbital["traits"][0]["ticks"][0]["effects"] = json!([["emit", "BEAT", { "text": "beat" }]]);
-        orbital["traits"][0]["emits"] = json!([{ "event": "BEAT", "scope": "external", "payloadSchema": [{ "name": "text", "type": "string" }] }]);
+        orbital["entity"]["access_waivers"] = json!({ "read_server": "read by the server's traits" });
+        orbital["traits"][0]["ticks"][0]["effects"] = json!([["emit", "BEAT", payload]]);
+        orbital["traits"][0]["emits"] = json!([{ "event": "BEAT", "scope": "external", "payloadSchema": [field] }]);
         let kernel = ticking_with(json!({ "guest": "@entity.guest", "emit": emit() }), guest);
         for _ in 0..3 {
             let got = run(&kernel, "TICK")["got"].clone();
             if got["ran"].as_array().is_some_and(|ran| !ran.is_empty()) {
-                return got["emitted"].as_array().map(|all| all.iter().filter_map(|one| one["event"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let beat = got["emitted"].as_array().and_then(|all| all.iter().find(|one| one["event"] == "BEAT"));
+                return beat.cloned().unwrap_or_else(|| panic!("the pass answers no BEAT: {got}"));
             }
         }
         panic!("no pass ran the tick: {}", entity(&kernel));
     }
 
-    // A row-less event of an emitter no client reads is not the own of a receiver that caused nothing.
+    /// EXEC-FETCH-8: an event with no row is withheld by no policy of its emitter.
     #[test]
-    fn a_tick_pass_answers_no_row_less_event_of_a_closed_emitter() {
-        let events = beaten(json!({ "read_server": "read by the server's traits" }));
-        assert!(!events.contains(&"BEAT".to_string()), "{events:?}");
+    fn a_tick_pass_answers_a_row_less_event_of_a_closed_emitter() {
+        let beat = beaten(json!({ "name": "text", "type": "string" }), json!({ "text": "beat" }));
+        assert_eq!(beat["payload"]["text"], "beat", "{beat}");
     }
 
     #[test]
-    fn control_a_tick_pass_answers_an_open_emitters_event() {
-        let events = beaten(serde_json::Value::Null);
-        assert!(events.contains(&"BEAT".to_string()), "{events:?}");
+    fn control_a_tick_pass_answers_a_closed_row_emptied() {
+        let beat = beaten(json!({ "name": "one", "type": "object", "entity": "Cell" }), json!({ "one": { "id": "c1", "n": 1 } }));
+        assert!(beat["payload"].get("one").is_none_or(serde_json::Value::is_null), "{beat}");
     }
 
     #[test]

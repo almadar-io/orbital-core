@@ -3,7 +3,6 @@
 
 use orbital_core_base::bus_event::BusEventSource;
 use super::request::RequestCaller;
-use super::row_gate::Receiver;
 use super::*;
 use crate::effects::{EventResponse, LiveBroadcastItem};
 use orbital_core_base::value_serialize::ValueSerializeError;
@@ -137,8 +136,14 @@ impl RuntimeKernel {
     pub fn host_dispatch_item(&self, ran: &HostRan<'_>, mut response: EventResponse, client_id: Option<&str>) -> Option<LiveBroadcastItem> {
         self.stamp_emitted_sources(&mut response);
         self.refer_run(&mut response);
-        let orbital = ran.orbital.clone().or_else(|| self.orbital_of_trait(ran.trait_name))?;
-        let client_id = client_id?;
+        let orbital = ran.orbital.clone().or_else(|| self.orbital_of_trait(ran.trait_name)).or_else(|| {
+            tracing::debug!(target: "almadar:trace:delivery", trait_name = ran.trait_name, event = ran.event, receiver = "asking-tab", reason = "trait-has-no-orbital", "completion dispatch dropped");
+            None
+        })?;
+        let client_id = client_id.or_else(|| {
+            tracing::debug!(target: "almadar:trace:delivery", trait_name = ran.trait_name, event = ran.event, receiver = "none", reason = "no-asking-tab", "completion dispatch dropped");
+            None
+        })?;
         let response = self.completion_push(ran.trait_name, response)?;
         let mut response = self.client_view(response);
         self.drop_unmounted(&mut response, client_id);
@@ -149,7 +154,13 @@ impl RuntimeKernel {
 
 /// `emits` less the persist successes, which peers receive as [`LiveBroadcastItem::persisted`] rows.
 fn unpersisted(mut emits: Vec<orbital_core_base::bus_event::EmittedEvent>) -> Vec<orbital_core_base::bus_event::EmittedEvent> {
-    emits.retain(|emitted| !emitted.source.as_ref().is_some_and(|source| source.persist_success == Some(true)));
+    emits.retain(|emitted| {
+        let persisted = emitted.source.as_ref().is_some_and(|source| source.persist_success == Some(true));
+        if persisted {
+            tracing::debug!(target: "almadar:trace:delivery", event = %emitted.event, receiver = "peers", reason = "persist-success-resent-as-rows", "emit dropped");
+        }
+        !persisted
+    });
     emits
 }
 
@@ -190,6 +201,7 @@ impl AnonymousLiveStream {
                 let lagged = taken.as_ref().is_some_and(|(_, _, item)| item.event == LIVE_RESYNC_EVENT && item.dispatch.is_none());
                 // A reseed replaces the backlog.
                 if lagged {
+                    tracing::debug!(target: "almadar:trace:delivery", receiver = "anonymous", reason = "stream-lagged-resync", "backlog dropped");
                     window.frames.clear();
                 }
                 (taken, lagged)
@@ -347,7 +359,7 @@ impl RuntimeKernel {
     }
 
     /// `item` as `client` receives it: `None` when it is not addressed to that connection, its page lacks the item's
-    /// trait, or it holds no row and is of an entity no client reads; else the item with only the rows that
+    /// trait; else the item with only the rows that
     /// client's viewer may read. An unresolved emitter, viewer or row that cannot be judged is the error.
     pub(crate) fn live_item_to(&self, item: &LiveBroadcastItem, client: &str) -> Result<Option<LiveBroadcastItem>, KernelError> {
         self.live_item_to_minted_by(item, client, self)
@@ -357,6 +369,7 @@ impl RuntimeKernel {
     /// rows are judged here.
     pub(crate) fn live_item_to_minted_by(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
         if !item.addressed_to(Some(client)) {
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "not-addressed-to-client", "item dropped");
             return Ok(None);
         }
         let Some(item) = self.live_item_for(item, client) else { return Ok(None) };
@@ -365,6 +378,7 @@ impl RuntimeKernel {
 
     pub(crate) fn anonymous_item(&self, item: LiveBroadcastItem) -> Result<Option<LiveBroadcastItem>, KernelError> {
         if !item.addressed_to(None) || self.unheard_push(&item, None) {
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = "not-addressed-or-unheard", "item dropped");
             return Ok(None);
         }
         self.judged_item(item, None, self)
@@ -383,22 +397,14 @@ impl RuntimeKernel {
     fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
         let unjudged = |fault: crate::entity_access::ReadFault| KernelError::Internal(fault.to_string());
         let ran_as = RunViewer(item.ran_as_ref.as_deref().and_then(|key| minter.run_refs.get(key)));
-        let receiver = match client {
-            Some(client) if item.origin_client_id.as_deref() == Some(client) => Receiver::Causing,
-            _ => Receiver::Other,
-        };
-        let admitted = self.item_admitted(Some(&item.source), &item.event, item.payload.as_ref(), receiver).map_err(unjudged)?;
-        // A dispatch item still goes out for its frame span; its response's emits are judged one by one.
-        if !admitted && item.dispatch.is_none() {
-            return Ok(None);
-        }
-        let viewer = match receiver {
-            Receiver::Causing => self.direct_viewer(&ran_as, client, minter)?,
-            Receiver::Other => self.connection_viewer(client)?,
+        self.emitter_resolves(Some(&item.source), &item.event).map_err(unjudged)?;
+        let viewer = match client {
+            Some(client) if item.origin_client_id.as_deref() == Some(client) => self.direct_viewer(&ran_as, Some(client), minter)?,
+            _ => self.connection_viewer(client)?,
         };
         let viewer = crate::entity_access::Judge { user: &viewer, program: false };
         if let Some(dispatch) = item.dispatch.as_mut() {
-            self.strip_response(&mut dispatch.response, viewer, receiver).map_err(unjudged)?;
+            self.strip_response(&mut dispatch.response, viewer).map_err(unjudged)?;
             self.strip_payload(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, viewer).map_err(unjudged)?;
         }
         self.strip_payload(Some(&item.source), &item.event, &mut item.payload, viewer).map_err(unjudged)?;
@@ -421,7 +427,13 @@ impl RuntimeKernel {
             self.hold_live_window(client);
         }
         if item.target == crate::effects::LiveTarget::Peers {
-            self.live_anonymous.lock().retain(|window| window.upgrade().map(|window| window.lock().admit(item.clone())).is_some());
+            self.live_anonymous.lock().retain(|window| {
+                let open = window.upgrade().map(|window| window.lock().admit(item.clone())).is_some();
+                if !open {
+                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "anonymous", reason = "window-gone", "item dropped");
+                }
+                open
+            });
         }
         let mut holders = Vec::new();
         self.records.each(|key, record| {
@@ -430,11 +442,17 @@ impl RuntimeKernel {
             }
         });
         holders.retain(|client| {
-            !self.session_lives.end_asked(client)
-                && match self.live_item_to(item, client) {
-                    Ok(item) => item.is_some_and(|item| self.live_admit(client, item)),
-                    Err(error) => self.live_fail(client, error),
+            if self.session_lives.end_asked(client) {
+                tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = "session-end-asked", "item not published");
+                return false;
+            }
+            match self.live_item_to(item, client) {
+                Ok(item) => item.is_some_and(|item| self.live_admit(client, item)),
+                Err(error) => {
+                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = "viewer-or-row-unjudged", "item withheld, failure kept for the stream");
+                    self.live_fail(client, error)
                 }
+            }
         });
         holders
     }
@@ -471,6 +489,7 @@ impl RuntimeKernel {
             let mut orders = self.live_order.lock();
             let Some(order) = orders.get_mut(session) else { return (released, clients) };
             if std::mem::replace(&mut order.publishing, true) {
+                tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client = session, reason = "another-caller-publishing", "publish skipped here");
                 return (released, clients);
             }
         }
@@ -530,12 +549,16 @@ impl RuntimeKernel {
     /// program-wide emitter, so its emit reaches the asking client too only when heard. An emitter that does not
     /// resolve is left to the judgement, which reports it.
     fn unheard_push(&self, item: &LiveBroadcastItem, client: Option<&str>) -> bool {
-        item.dispatch.is_none()
+        let unheard = item.dispatch.is_none()
             && item.source.r#trait.as_deref().is_some_and(|emitter| {
                 self.program().trait_definitions.contains_key(emitter)
                     && (item.target == crate::effects::LiveTarget::Peers || self.program_wide(emitter))
             })
-            && !client.is_some_and(|client| self.page_hears(client, &item.event, &item.source))
+            && !client.is_some_and(|client| self.page_hears(client, &item.event, &item.source));
+        if unheard {
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = if client.is_some() { "client" } else { "anonymous" }, client = ?client, reason = "page-does-not-mount-listener", "pushed emit unheard");
+        }
+        unheard
     }
 
     /// Whether the page of `client` has no use for an emit of `event` from `source`: it lacks the emitter and mounts no
@@ -573,7 +596,7 @@ impl RuntimeKernel {
         }
         let user = self.connection_viewer(None)?;
         let viewer = crate::entity_access::Judge { user: &user, program: true };
-        self.strip_response(&mut response, viewer, Receiver::Causing).map_err(|fault| KernelError::Internal(fault.to_string()))?;
+        self.strip_response(&mut response, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }
 
@@ -582,7 +605,7 @@ impl RuntimeKernel {
     pub(super) fn judged_answer(&self, mut response: EventResponse, client: Option<&str>) -> Result<EventResponse, KernelError> {
         let user = self.direct_viewer(&response.ran_as, client, self)?;
         let viewer = crate::entity_access::Judge { user: &user, program: false };
-        self.strip_response(&mut response, viewer, Receiver::Causing).map_err(|fault| KernelError::Internal(fault.to_string()))?;
+        self.strip_response(&mut response, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }
 
@@ -613,7 +636,14 @@ impl RuntimeKernel {
 
     fn drop_unmounted(&self, response: &mut EventResponse, client: &str) {
         use crate::effects::FrameOp;
-        let lacks = |frame: &str| self.page_lacks(client, frame.split(['#', '\u{1e}']).next().unwrap_or(frame));
+        let lacks = |frame: &str| {
+            let trait_name = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
+            let lacks = self.page_lacks(client, trait_name);
+            if lacks {
+                tracing::debug!(target: "almadar:trace:delivery", trait_name, receiver = "client", client, reason = "page-does-not-mount-trait", "frame op dropped");
+            }
+            lacks
+        };
         if let Some(delta) = response.frames.as_mut() {
             delta.ops.retain_mut(|op| match op {
                 FrameOp::Put { frame, .. } | FrameOp::Del { frame } | FrameOp::State { frame, .. } => !lacks(frame),
@@ -624,7 +654,13 @@ impl RuntimeKernel {
                 FrameOp::Clear => true,
             });
         }
-        response.emitted_events.retain(|emitted| !emitted.source.as_ref().is_some_and(|source| self.page_drops(client, &emitted.event, source)));
+        response.emitted_events.retain(|emitted| {
+            let drops = emitted.source.as_ref().is_some_and(|source| self.page_drops(client, &emitted.event, source));
+            if drops {
+                tracing::debug!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "client", client, reason = "page-mounts-neither-emitter-nor-listener", "emit dropped");
+            }
+            !drops
+        });
     }
 
     /// `item` cut to the page of `client`, its rows not yet judged ([`Self::live_item_to`]): `None` when it is a pushed
@@ -642,6 +678,7 @@ impl RuntimeKernel {
             None => self.page_hears(client, &item.event, &item.source),
         };
         if off_page && !heard() {
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "page-does-not-mount-listener", "item dropped");
             return None;
         }
         let mut item = item.clone();
@@ -654,18 +691,34 @@ impl RuntimeKernel {
     /// Give a live session its window before it opens a stream: a frame addressed to it (a completion of an ask its
     /// page made) is kept there and sent on the stream it opens next.
     fn hold_live_window(&self, client: &str) {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else { return };
+        let Some(key) = dispatch_scope::table_key(Some(client)) else {
+            tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = "client-id-not-a-table-key", "no live window held");
+            return;
+        };
         self.records.open_live_window(dispatch_scope::ProcessRef::of(&key), &live_boot_id(), LIVE_FRAME_CAPACITY);
     }
 
     /// Whether `client`'s stream has something to read for `item`: the item was published to its window, or a failure was.
     pub fn live_item_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {
-        !self.session_lives.end_asked(client)
-            && (self.live_failed(client) || matches!(self.live_item_to(item, client), Ok(Some(_))))
+        if self.session_lives.end_asked(client) {
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = "session-end-asked", "item does not reach");
+            return false;
+        }
+        self.live_failed(client)
+            || match self.live_item_to(item, client) {
+                Ok(item) => item.is_some(),
+                Err(_) => {
+                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = "viewer-or-row-unjudged", "item does not reach");
+                    false
+                }
+            }
     }
 
     fn live_fail(&self, client: &str, error: KernelError) -> bool {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
+        let Some(key) = dispatch_scope::table_key(Some(client)) else {
+            tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = "client-id-not-a-table-key", "failure not kept");
+            return false;
+        };
         self.records.fail_live(dispatch_scope::ProcessRef::of(&key), error)
     }
 
@@ -675,12 +728,18 @@ impl RuntimeKernel {
     }
 
     fn live_admit(&self, client: &str, item: LiveBroadcastItem) -> bool {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
+        let Some(key) = dispatch_scope::table_key(Some(client)) else {
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = "client-id-not-a-table-key", "item not admitted");
+            return false;
+        };
         self.records.admit_live(dispatch_scope::ProcessRef::of(&key), item)
     }
 
     fn live_next(&self, client: &str, cursor: u64) -> Result<Option<(u64, String, LiveBroadcastItem)>, KernelError> {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else { return Ok(None) };
+        let Some(key) = dispatch_scope::table_key(Some(client)) else {
+            tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = "client-id-not-a-table-key", "no next frame");
+            return Ok(None);
+        };
         self.records.next_live(dispatch_scope::ProcessRef::of(&key), client, cursor)
     }
 
@@ -744,6 +803,7 @@ impl SessionOrder {
     /// `item` with `span` published: it and whatever it frees, in order; or held, and nothing.
     pub(super) fn admit(&mut self, item: LiveBroadcastItem, span: &FrameSpan) -> Vec<LiveBroadcastItem> {
         if !self.ready(span) {
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %span.session, from = span.from, released = self.released, reason = "frame-version-gap", "item held");
             self.held.push(item);
             return Vec::new();
         }
@@ -851,6 +911,7 @@ impl LiveFrames {
         while self.frames.len() > self.capacity {
             if let Some((n, _)) = self.frames.pop_front() {
                 if n > self.sent {
+                    tracing::debug!(target: "almadar:trace:delivery", frame = n, capacity = self.capacity, reason = "window-over-capacity", "unsent frame dropped");
                     self.lagged = true;
                 }
             }
@@ -859,6 +920,9 @@ impl LiveFrames {
 
     /// Keeps the first failure no stream has read.
     pub(super) fn fail(&mut self, error: KernelError) {
+        if self.failed.is_some() {
+            tracing::debug!(target: "almadar:trace:delivery", reason = "earlier-failure-unread", "later failure dropped");
+        }
         self.failed.get_or_insert(error);
     }
 
@@ -892,6 +956,7 @@ impl LiveFrames {
     /// The first frame after `cursor` as `(id, item)`; sending it moves the sent mark and drops the frames sent long ago.
     pub fn next_after(&mut self, _client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
         if self.lagged {
+            tracing::debug!(target: "almadar:trace:delivery", client = _client, cursor, reason = "stream-lagged-resync", "backlog replaced by resync");
             self.lagged = false;
             let before_oldest = self.frames.front().map_or(self.last, |frame| frame.0 - 1);
             let n = cursor.max(before_oldest);

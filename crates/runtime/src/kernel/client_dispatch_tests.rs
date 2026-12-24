@@ -3947,10 +3947,8 @@ fn the_causing_clients_dispatch_stream_keeps_its_row_less_message_of_a_read_serv
     assert!(stream.iter().any(told));
 }
 
-#[test]
-fn control_a_peer_is_not_sent_a_row_less_message_of_a_read_server_emitter() {
-    let kernel = vault_kernel();
-    let item = crate::effects::LiveBroadcastItem {
+fn told_to_a_peer() -> crate::effects::LiveBroadcastItem {
+    crate::effects::LiveBroadcastItem {
         event: "TOLD".to_string(),
         payload: Some(Value::object(ValueMap::from_iter([("text".into(), Value::from("hello"))]))),
         source: orbital_core_base::bus_event::BusEventSource { orbital: Some("Main".to_string()), ..orbital_core_base::bus_event::BusEventSource::from_trait("Teller") },
@@ -3958,9 +3956,22 @@ fn control_a_peer_is_not_sent_a_row_less_message_of_a_read_server_emitter() {
         target: crate::effects::LiveTarget::Peers,
         dispatch: None,
         ran_as_ref: None,
-    };
+    }
+}
+
+/// EXEC-FETCH-8.
+#[test]
+fn a_listening_peer_is_sent_a_row_less_message_of_a_read_server_emitter() {
+    let kernel = vault_kernel();
     kernel.mount_client("bo", "Main", ["Hearer"]);
-    assert!(kernel.live_item_to(&item, "bo").unwrap().is_none());
+    let sent = kernel.live_item_to(&told_to_a_peer(), "bo").unwrap().expect("bo's page listens to it");
+    assert_eq!(sent.payload, Some(Value::object(ValueMap::from_iter([("text".into(), Value::from("hello"))]))));
+}
+
+#[test]
+fn control_a_peer_with_no_listener_is_not_sent_a_row_less_message() {
+    let kernel = vault_kernel();
+    assert!(kernel.live_item_to(&told_to_a_peer(), "bo").unwrap().is_none());
 }
 
 #[test]
