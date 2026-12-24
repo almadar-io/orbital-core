@@ -19,6 +19,20 @@ pub(super) enum RunTrace {
     Dropped,
 }
 
+/// The entity a fetch's `entityName:` names under `ctx` (EXEC-FETCH-7): the one rule of the step that runs the fetch
+/// and of the owners fact.
+pub(super) fn fetch_entity_named(name: &Value, ctx: &BindingContext, declared: impl FnOnce(&str) -> bool) -> Result<String, ArgError> {
+    let resolved = match ctx.resolve_data_checked(name).map(std::borrow::Cow::into_owned) {
+        Ok(Value::String(text)) => text.into_inner(),
+        Ok(other) => return Err(ArgError::Refused(format!("fetch `entityName` resolved to {other:?}, which is not a string"))),
+        Err(fault) => return Err(ArgError::Unevaluated(format!("fetch `entityName` failed to evaluate: {fault}"))),
+    };
+    if !declared(&resolved) {
+        return Err(ArgError::Refused(format!("fetch `entityName` names `{resolved}`, which is not a declared entity")));
+    }
+    Ok(resolved)
+}
+
 impl crate::kernel::Turn<'_> {
     /// `ctx` as the running step's effects read it: where the step runs, on top of the program-step flag and run its
     /// context already carries. A trait's declared `stepOwner` decides the flag first.
@@ -402,21 +416,11 @@ impl crate::kernel::Turn<'_> {
         let Effect::Fetch { entity_name: Some(name), .. } = &*effect else {
             return Ok(effect);
         };
-        let resolved = match ctx.resolve_data_checked(name).map(std::borrow::Cow::into_owned) {
-            Ok(Value::String(text)) => text.into_inner(),
-            Ok(other) => {
-                let message = format!("fetch `entityName` resolved to {other:?}, which is not a string");
-                return Err((effect, ArgError::Refused(message)));
-            }
-            Err(fault) => {
-                let message = format!("fetch `entityName` failed to evaluate: {fault}");
-                return Err((effect, ArgError::Unevaluated(message)));
-            }
+        let declared = |entity: &str| self.kernel().program().entity_definitions.contains_key(entity);
+        let resolved = match fetch_entity_named(name, ctx, declared) {
+            Ok(resolved) => resolved,
+            Err(error) => return Err((effect, error)),
         };
-        if !self.kernel().program().entity_definitions.contains_key(&resolved) {
-            let message = format!("fetch `entityName` names `{resolved}`, which is not a declared entity");
-            return Err((effect, ArgError::Refused(message)));
-        }
         let mut effect = effect;
         if let Effect::Fetch { entity_type, entity_name, .. } = Arc::make_mut(&mut effect) {
             *entity_type = resolved;

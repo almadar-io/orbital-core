@@ -323,7 +323,7 @@ impl crate::kernel::Turn<'_> {
         if page.access == Some(PageAccess::Public) || viewer.is_some() {
             return PageAccessVerdict::Admitted { viewer };
         }
-        let gated = page.access == Some(PageAccess::Authenticated);
+        let gated = PageAccess::requires_viewer(page.access);
         if self.kernel().effect_executor.environment().is_client() {
             // A stored sign-in still restoring holds every page that is not public, so none mounts as anonymous first.
             match *self.kernel().settings.host_credential.read() {

@@ -18,7 +18,7 @@ pub mod trait_use;
 pub mod type_rename;
 pub mod types;
 
-pub use entity_slots::{entity_slot_sites, slot_mut, SlotSite};
+pub use entity_slots::{entity_accesses, entity_slot_sites, slot_mut, AccessVia, EntityAccess, SlotSite, UNKNOWN_ACCESS};
 pub use trait_use::{trait_ref_name, trait_ref_parts, TraitUse};
 pub use format::format_sexpr;
 pub use behavior_value::is_pascal;

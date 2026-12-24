@@ -6,6 +6,7 @@
 
 use super::*;
 use super::scheduler::{Runnable, TurnEnd};
+use super::step_effects::fetch_entity_named;
 use crate::resumable::AskRun;
 use super::process::{Origin, ProcessId, Work};
 
@@ -17,7 +18,9 @@ mod cycle_tests;
 pub(super) use proc_submit::{ProcCommand, ProcFailure};
 pub(super) use sched_submit::SchedCommand;
 pub(super) use clock_submit::ClockCommand;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use orbital_core_base::schema::types::StepOwner;
+use orbital_core_base::schema::{entity_accesses, AccessVia, EntityAccess, SExpression};
 
 mod admission;
 mod calls;
@@ -100,6 +103,72 @@ impl OwnerClass {
     }
 }
 
+/// One access one step of a trait may perform: a transition from `from` on `event`, a tick, or (no `from`) a listened
+/// delivery that triggers `event`: its guard, and the row a keyed one makes and drops.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StepAccess {
+    trait_name: String,
+    from: Option<String>,
+    event: Option<String>,
+    tick: Option<String>,
+    access: EntityAccess,
+}
+
+/// Every [`StepAccess`] of the program `next` holds, read once when it is published.
+pub(super) fn step_accesses_of(next: &super::program_snapshot::ProgramSnapshot) -> Vec<StepAccess> {
+    let mut steps = BTreeSet::new();
+    let declared = |entity: &str| next.entity_definitions.contains_key(entity);
+    // Only a literal name is known at load; a binding or an expression is the run's to resolve.
+    let fetch_name = |name: &Value| match name {
+        Value::String(_) => fetch_entity_named(name, &BindingContext::new(), declared).ok(),
+        _ => None,
+    };
+    let accesses = |expressions: &mut dyn Iterator<Item = &SExpression>| {
+        let mut found = BTreeSet::new();
+        expressions.for_each(|expr| entity_accesses(expr, &fetch_name, &mut found));
+        found.retain(|access| access.via != AccessVia::Binding || declared(&access.entity));
+        found
+    };
+    for (name, def) in next.trait_definitions.iter() {
+        for transition in &def.state_machine.transitions {
+            for access in accesses(&mut transition.guard.iter().chain(transition.effects.iter().flatten())) {
+                for from in transition.from.states() {
+                    steps.insert(StepAccess {
+                        trait_name: name.clone(),
+                        from: Some(from.to_string()),
+                        event: Some(transition.event.clone()),
+                        tick: None,
+                        access: access.clone(),
+                    });
+                }
+            }
+        }
+        for tick in def.ticks.iter().flatten() {
+            for access in accesses(&mut tick.at.iter().chain(tick.guard.iter()).chain(tick.effects.iter())) {
+                steps.insert(StepAccess { trait_name: name.clone(), from: None, event: None, tick: Some(tick.name.to_string()), access });
+            }
+        }
+    }
+    for (target, listeners) in next.listeners.all() {
+        let entity = next.trait_definitions.get(target).and_then(|def| def.linked_entity.clone()).unwrap_or_else(|| target.clone());
+        for listener in listeners {
+            let mut found = accesses(&mut listener.guard.as_deref().into_iter());
+            // A `per` key makes the row (EXEC-STEP-1a) and drops it once it is quiet (EXEC-STEP-1b).
+            if listener.key.is_some() {
+                found.extend(["create", "delete"].map(|op| EntityAccess { op, entity: entity.clone(), via: AccessVia::Keyed }));
+            }
+            steps.extend(found.into_iter().map(|access| StepAccess {
+                trait_name: target.clone(),
+                from: None,
+                event: Some(listener.triggers.clone()),
+                tick: None,
+                access,
+            }));
+        }
+    }
+    steps.into_iter().collect()
+}
+
 impl RuntimeKernel {
     /// The owner class of `trait_name`'s state, as the registration stored it; a name no program holds has no
     /// declaration and is a session's.
@@ -107,20 +176,45 @@ impl RuntimeKernel {
         self.program().owner_classes.get(trait_name).copied().unwrap_or(OwnerClass::Session)
     }
 
-    /// `{ traits: [{ trait, owner }], edges: [{ event, from?, to, triggers, keyed, crossing }] }`, each list in name
-    /// order. An edge crosses owners when it is keyed (its target is a row, an owner of its own), when its target's
+    /// `{ traits: [{ trait, owner, declaredProgram, programPlaced, visitorReachable }], edges: [{ event, from?, to,
+    /// triggers, keyed, crossing }], steps: [{ trait, from?, on?, tick?, op, entity, via }] }`, each list in name
+    /// order. `programPlaced` is the owner class `shared`, the program's one process; placement is not authority.
+    /// An edge crosses owners when it is keyed (its target is a row, an owner of its own), when its target's
     /// owner class differs from its source's, or when it names no source trait and its target is not a session
     /// trait (any emitter may reach that shared owner).
     pub fn owners_fact(&self) -> Value {
-        let mut names: Vec<String> = self.program().trait_definitions.keys().cloned().collect();
+        let program = self.program();
+        let mut names: Vec<String> = program.trait_definitions.keys().cloned().collect();
         names.sort();
         let traits: Vec<Value> = names
             .iter()
             .map(|name| {
+                let declared = program.trait_definitions.get(name).and_then(|def| def.declared_step_owner());
+                let class = self.owner_class(name);
                 Value::object(ValueMap::from_iter([
                     ("trait".into(), Value::string(name.clone())),
-                    ("owner".into(), Value::string(self.owner_class(name).as_str())),
+                    ("owner".into(), Value::string(class.as_str())),
+                    ("declaredProgram".into(), Value::Bool(declared == Some(StepOwner::Program))),
+                    ("programPlaced".into(), Value::Bool(class == OwnerClass::Shared)),
+                    ("visitorReachable".into(), Value::Bool(program.visitor_traits.contains(name))),
                 ]))
+            })
+            .collect();
+        let steps: Vec<Value> = program
+            .step_accesses
+            .iter()
+            .map(|step| {
+                let mut row = ValueMap::default();
+                row.insert("trait".into(), Value::string(step.trait_name.clone()));
+                for (key, held) in [("from", &step.from), ("on", &step.event), ("tick", &step.tick)] {
+                    if let Some(held) = held {
+                        row.insert(key.into(), Value::string(held.clone()));
+                    }
+                }
+                row.insert("op".into(), Value::string(step.access.op));
+                row.insert("entity".into(), Value::string(step.access.entity.clone()));
+                row.insert("via".into(), Value::string(step.access.via.as_str()));
+                Value::object(row)
             })
             .collect();
         let mut edges: Vec<(String, String, String, String, bool, bool)> = Vec::new();
@@ -157,7 +251,11 @@ impl RuntimeKernel {
                 Value::object(edge)
             })
             .collect();
-        Value::object(ValueMap::from_iter([("traits".into(), Value::array(traits)), ("edges".into(), Value::array(edges))]))
+        Value::object(ValueMap::from_iter([
+            ("traits".into(), Value::array(traits)),
+            ("edges".into(), Value::array(edges)),
+            ("steps".into(), Value::array(steps)),
+        ]))
     }
 
     /// Each outcome's [`OwnerStep`] in one dispatch's outcomes (EXEC-CONC-10), as both kernels report them:

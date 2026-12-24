@@ -32,6 +32,11 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) boot_traits: Arc<HashSet<String>>,
     /// Each trait's owner class (EXEC-BOUND-9), set at publish.
     pub(crate) owner_classes: Arc<HashMap<String, super::owners::OwnerClass>>,
+    /// The traits listed on, or embedded by a trait listed on, an `http` endpoint page or a route page that admits the
+    /// anonymous viewer.
+    pub(crate) visitor_traits: Arc<HashSet<String>>,
+    /// Every entity access each trait's steps may perform, set at publish.
+    pub(crate) step_accesses: Arc<Vec<super::owners::StepAccess>>,
     /// The traits mounted on a server endpoint and on no client page (EXEC-CONC-10).
     pub(crate) server_endpoint_traits: Arc<HashSet<String>>,
     /// The traits listed on, or embedded by a trait listed on, any protocol endpoint page (EXEC-ENDPOINT-3).
@@ -145,6 +150,8 @@ impl ProgramSnapshot {
             endpoint_traits: Arc::clone(&self.endpoint_traits),
             boot_traits: Arc::clone(&self.boot_traits),
             owner_classes: Arc::clone(&self.owner_classes),
+            visitor_traits: Arc::clone(&self.visitor_traits),
+            step_accesses: Arc::clone(&self.step_accesses),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
             endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
             page_listed_traits: Arc::clone(&self.page_listed_traits),
@@ -417,6 +424,7 @@ impl RuntimeKernel {
         }
         next.keeps_roster = next.schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some());
         next.owner_classes = Arc::new(self.owner_classes_of(&next));
+        next.step_accesses = Arc::new(super::owners::step_accesses_of(&next));
         let mut inbound_events: HashMap<String, Vec<InboundRoute>> = HashMap::new();
         for route in next.schemas.values().flat_map(|schema| orbital_core_base::inbound::inbound_routes_of(schema)) {
             inbound_events.entry(route.event.clone()).or_default().push(route);
@@ -453,6 +461,8 @@ mod next_copy_tests {
             endpoint_traits,
             boot_traits,
             owner_classes,
+            visitor_traits,
+            step_accesses,
             server_endpoint_traits,
             endpoint_mounted_traits,
             page_listed_traits,
@@ -504,6 +514,8 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&endpoint_traits, &held.endpoint_traits));
         assert!(Arc::ptr_eq(&boot_traits, &held.boot_traits));
         assert!(Arc::ptr_eq(&owner_classes, &held.owner_classes));
+        assert!(Arc::ptr_eq(&visitor_traits, &held.visitor_traits));
+        assert!(Arc::ptr_eq(&step_accesses, &held.step_accesses));
         assert!(Arc::ptr_eq(&server_endpoint_traits, &held.server_endpoint_traits));
         assert!(Arc::ptr_eq(&endpoint_mounted_traits, &held.endpoint_mounted_traits));
         assert!(Arc::ptr_eq(&page_listed_traits, &held.page_listed_traits));

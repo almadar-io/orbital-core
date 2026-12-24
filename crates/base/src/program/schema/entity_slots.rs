@@ -1,10 +1,133 @@
 //! The one position rule for "this expression node names an entity at exactly this spot", as read-only addresses.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
+use std::collections::BTreeSet;
 
-use crate::persist_batch::{is_op_tuple, BATCH_ACTIONS};
+use crate::effect_types::{parse_effect, Effect};
+use crate::persist_batch::{batch_declared_targets, batch_touched_ops, is_op_tuple, BATCH_ACTIONS};
 use crate::schema::sexpr::SExpression;
-use crate::value::Shared;
+use crate::value::{Shared, Value};
+
+/// How a step reaches an entity: a `persist`, a `fetch`, the row a keyed delivery makes and drops, an `@Entity`
+/// binding, `persist/read-named`, `store/sample`, or `entity/relations` (which reads the declaration, no row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AccessVia {
+    Persist,
+    Keyed,
+    Fetch,
+    Binding,
+    ReadNamed,
+    Sample,
+    Relations,
+}
+
+impl AccessVia {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessVia::Persist => "persist",
+            AccessVia::Keyed => "keyed",
+            AccessVia::Fetch => "fetch",
+            AccessVia::Binding => "binding",
+            AccessVia::ReadNamed => "read-named",
+            AccessVia::Sample => "sample",
+            AccessVia::Relations => "relations",
+        }
+    }
+}
+
+/// The entity, or op, of an access only the run can name.
+pub const UNKNOWN_ACCESS: &str = "unknown";
+
+/// One read or write an expression may perform; `op` is `create`, `update`, `delete`, `read` or [`UNKNOWN_ACCESS`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EntityAccess {
+    pub op: &'static str,
+    pub entity: String,
+    pub via: AccessVia,
+}
+
+fn access(out: &mut BTreeSet<EntityAccess>, action: &str, entity: &str, via: AccessVia) {
+    let entity = if entity.starts_with('@') { UNKNOWN_ACCESS } else { entity };
+    let ops: &[&'static str] = match action {
+        "create" => &["create"],
+        "update" => &["update"],
+        "delete" => &["delete"],
+        "upsert" => &["create", "update"],
+        "read" => &["read"],
+        UNKNOWN_ACCESS => &[UNKNOWN_ACCESS],
+        _ => &[],
+    };
+    out.extend(ops.iter().map(|op| EntityAccess { op, entity: entity.to_string(), via }));
+}
+
+/// Every access written anywhere in `expr`. `fetch_name` answers the entity an `entityName:` names when the text
+/// alone does; an access only the run can name is listed as [`UNKNOWN_ACCESS`]. Every `@Name` token is listed, its
+/// `Name` unchecked: the caller keeps the declared entities.
+pub fn entity_accesses(expr: &SExpression, fetch_name: &dyn Fn(&Value) -> Option<String>, out: &mut BTreeSet<EntityAccess>) {
+    let items = match expr {
+        SExpression::Array(items) => items,
+        SExpression::Object(fields) => {
+            fields.values().for_each(|value| entity_accesses(value, fetch_name, out));
+            return;
+        }
+        SExpression::String(text) => {
+            if let Some(rest) = text.strip_prefix('@') {
+                let name = rest.split('.').next().unwrap_or(rest);
+                access(out, "read", name, AccessVia::Binding);
+            }
+            return;
+        }
+        _ => return,
+    };
+    let word = |at: usize| items.get(at).and_then(SExpression::as_str);
+    let option = |at: usize, key: &str| match items.get(at) {
+        Some(SExpression::Object(fields)) => fields.get(key),
+        _ => None,
+    };
+    let named = |name: Option<&str>| name.unwrap_or(UNKNOWN_ACCESS).to_string();
+    match head(items) {
+        Some("fetch") => match parse_effect(expr) {
+            Ok(Some(Effect::Fetch { entity_type, entity_name, .. })) => {
+                let entity = match entity_name {
+                    Some(name) => fetch_name(&name).unwrap_or_else(|| UNKNOWN_ACCESS.to_string()),
+                    None => entity_type,
+                };
+                access(out, "read", &entity, AccessVia::Fetch);
+            }
+            Ok(_) => {}
+            Err(_) => access(out, "read", UNKNOWN_ACCESS, AccessVia::Fetch),
+        },
+        Some("persist") if word(1) == Some("batch") => batch_accesses(items, out),
+        Some("persist") => {
+            if let (Some(action), Some(entity)) = (word(1), word(2)) {
+                access(out, action, entity, AccessVia::Persist);
+            }
+        }
+        Some("entity/relations") => access(out, "read", &named(word(1)), AccessVia::Relations),
+        // A guest's rows are another program's.
+        Some("persist/read-named") if option(2, "guest").is_none() => access(out, "read", &named(word(1)), AccessVia::ReadNamed),
+        Some("store/sample") if option(1, "guest").is_none() => {
+            let entity = named(option(1, "entity").and_then(SExpression::as_str));
+            access(out, "read", &entity, AccessVia::Sample);
+        }
+        _ => {}
+    }
+    items.iter().for_each(|item| entity_accesses(item, fetch_name, out));
+}
+
+/// What a `["persist", "batch", <ops>, options?]` writes: the ops' own actions and entities, else the `targets` the
+/// run refuses to write outside of, with the op unknown, else both unknown.
+fn batch_accesses(items: &[SExpression], out: &mut BTreeSet<EntityAccess>) {
+    let Some(ops) = items.get(2) else { return };
+    if let Some(touched) = batch_touched_ops(ops) {
+        touched.into_iter().for_each(|(action, entity)| access(out, action, entity, AccessVia::Persist));
+        return;
+    }
+    match batch_declared_targets(&items[1..]) {
+        Some(targets) => targets.into_iter().for_each(|entity| access(out, UNKNOWN_ACCESS, entity, AccessVia::Persist)),
+        None => access(out, UNKNOWN_ACCESS, UNKNOWN_ACCESS, AccessVia::Persist),
+    }
+}
 
 /// The address of one entity-name string below a node: the child indices that lead to it, and whether the name is the
 /// part of an `@Name.suffix` token after `@` up to the first `.` (otherwise the whole string is the name).

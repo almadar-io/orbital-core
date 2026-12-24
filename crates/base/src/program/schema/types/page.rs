@@ -233,6 +233,13 @@ pub enum PageAccess {
     Authenticated,
 }
 
+impl PageAccess {
+    /// Whether a page with this modifier refuses the anonymous viewer: only `authenticated` does, an absent one admits.
+    pub fn requires_viewer(access: Option<Self>) -> bool {
+        access == Some(Self::Authenticated)
+    }
+}
+
 /// Search-engine directive for a page's document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

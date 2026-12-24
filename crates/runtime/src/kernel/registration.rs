@@ -478,6 +478,11 @@ impl RuntimeKernel {
         next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
         next.endpoint_mounted_traits = Arc::new(next.endpoint_mounted_set());
         next.page_listed_traits = Arc::new(next.traits_listed_on(|_| true));
+        next.visitor_traits = Arc::new(next.traits_listed_on(|page| {
+            use orbital_core_base::schema::types::PageAccess;
+            page.protocol_name() == "http"
+                || (page.protocol_name() == orbital_core_base::protocols::ROUTE && !PageAccess::requires_viewer(page.access))
+        }));
         next.nav_pages.0 = merge_nav_items(&next.nav_pages.0, nav_items);
 
         // Additive rebuild over the FULL accumulated trait set, not just this

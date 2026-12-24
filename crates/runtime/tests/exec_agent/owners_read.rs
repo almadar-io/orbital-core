@@ -99,6 +99,133 @@ fn control_program_inputs_owners_on_the_registered_program_gives_the_same_fact()
     assert_eq!(got["value"]["owners"], read);
 }
 
+/// `Seeder` boot, `Worker` a declared program step on a route page, `Api` and the keyed `Inbox` on an `http` page,
+/// `Admin` on a signed-in page, `View` a route trait that writes nothing.
+fn access_program() -> OrbitalSchema {
+    let sm = |event: &str, effects: Json| {
+        json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": event, "effects": effects }] })
+    };
+    from_json_value(&json!({ "name": "access-facts", "typeContractVersion": 1, "orbitals": [{
+        "name": "Shop",
+        "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [
+            { "name": "Seeder", "linkedEntity": "Item",
+              "stateMachine": sm("INIT", json!([["persist", "batch", [["create", "Item", { "id": "a" }], ["delete", "Item", "b"]]]])) },
+            { "name": "Worker", "linkedEntity": "Item",
+              "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
+              "stateMachine": sm("GO", json!([["fetch", "Item"], ["persist", "upsert", "Item", { "id": "a" }]])) },
+            { "name": "Api", "linkedEntity": "Item",
+              "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+              "stateMachine": sm("POST", json!([["emit", "WORK", { "key": "r1" }]])) },
+            { "name": "Inbox", "linkedEntity": "Item",
+              "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Api" } }],
+              "stateMachine": sm("WORK", json!([["persist", "delete", "Item", "a"]])) },
+            { "name": "Admin", "linkedEntity": "Item", "stateMachine": sm("LOOK", json!([])) },
+            { "name": "View", "linkedEntity": "Item", "stateMachine": sm("LOOK", json!([["set", "@entity.id", "v"]])) },
+            { "name": "Named", "linkedEntity": "Item",
+              "stateMachine": sm("PICK", json!([["fetch", "Item", { "entityName": "Other" }], ["fetch", "Item", { "entityName": "@payload.kind" }]])) },
+            { "name": "Bounded", "linkedEntity": "Item",
+              "stateMachine": sm("APPLY", json!([["persist", "batch", "@payload.ops", { "targets": ["Item", "Other"] }]])) },
+            { "name": "Open", "linkedEntity": "Item", "stateMachine": sm("APPLY", json!([["persist", "batch", "@payload.ops"]])) },
+            { "name": "Guarded", "linkedEntity": "Item",
+              "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                  { "from": "idle", "to": "idle", "event": "CHECK", "guard": ["=", "@Other.id", ["entity/relations", "Item"]] }] } }
+        ],
+        "pages": [
+            { "name": "Home", "path": "/", "traits": [{ "ref": "Worker" }, { "ref": "View" }] },
+            { "name": "Admins", "path": "/admin", "access": "authenticated", "traits": [{ "ref": "Admin" }] },
+            { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Seeder" }] },
+            { "name": "Hooks", "path": "", "protocol": "http", "traits": [{ "ref": "Api" }, { "ref": "Inbox" }] }
+        ] },
+        { "name": "Side", "entity": { "name": "Other", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [], "pages": [] }] }))
+    .unwrap()
+}
+
+fn access_fact() -> Json {
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(access_program()).expect("the program registers");
+    value_to_json(&kernel.owners_fact())
+}
+
+fn steps_of(fact: &Json, name: &str) -> Vec<Json> {
+    fact["steps"].as_array().unwrap().iter().filter(|step| step["trait"] == name).cloned().collect()
+}
+
+#[test]
+fn the_owners_fact_states_each_traits_declared_boot_and_visitor_placement() {
+    let fact = access_fact();
+    let of = |name: &str| {
+        let row = fact["traits"].as_array().unwrap().iter().find(|t| t["trait"] == name).unwrap_or_else(|| panic!("no trait {name}: {fact}"));
+        (row["declaredProgram"].clone(), row["programPlaced"].clone(), row["visitorReachable"].clone())
+    };
+    assert_eq!(of("Seeder"), (json!(false), json!(true), json!(false)));
+    assert_eq!(of("Worker"), (json!(true), json!(true), json!(true)));
+    assert_eq!(of("Api"), (json!(false), json!(false), json!(true)));
+    assert_eq!(of("Inbox"), (json!(false), json!(false), json!(true)));
+    assert_eq!(of("Admin"), (json!(false), json!(false), json!(false)));
+    assert_eq!(of("View"), (json!(false), json!(false), json!(true)));
+}
+
+#[test]
+fn the_owners_fact_lists_each_steps_entity_accesses() {
+    let fact = access_fact();
+    let step = |name: &str, on: &str, op: &str, via: &str| json!({ "trait": name, "from": "idle", "on": on, "op": op, "entity": "Item", "via": via });
+    assert_eq!(steps_of(&fact, "Seeder"), vec![step("Seeder", "INIT", "create", "persist"), step("Seeder", "INIT", "delete", "persist")]);
+    assert_eq!(
+        steps_of(&fact, "Worker"),
+        vec![step("Worker", "GO", "create", "persist"), step("Worker", "GO", "read", "fetch"), step("Worker", "GO", "update", "persist")]
+    );
+    assert_eq!(
+        steps_of(&fact, "Inbox"),
+        vec![
+            json!({ "trait": "Inbox", "on": "WORK", "op": "create", "entity": "Item", "via": "keyed" }),
+            json!({ "trait": "Inbox", "on": "WORK", "op": "delete", "entity": "Item", "via": "keyed" }),
+            step("Inbox", "WORK", "delete", "persist")
+        ]
+    );
+}
+
+fn access_row(name: &str, on: &str, op: &str, entity: &str, via: &str) -> Json {
+    json!({ "trait": name, "from": "idle", "on": on, "op": op, "entity": entity, "via": via })
+}
+
+#[test]
+fn a_fetch_with_entity_name_is_listed_under_the_entity_it_reads() {
+    assert_eq!(
+        steps_of(&access_fact(), "Named"),
+        vec![access_row("Named", "PICK", "read", "Other", "fetch"), access_row("Named", "PICK", "read", "unknown", "fetch")]
+    );
+}
+
+#[test]
+fn a_batch_of_run_time_ops_is_listed_under_its_declared_targets() {
+    assert_eq!(
+        steps_of(&access_fact(), "Bounded"),
+        vec![access_row("Bounded", "APPLY", "unknown", "Item", "persist"), access_row("Bounded", "APPLY", "unknown", "Other", "persist")]
+    );
+}
+
+#[test]
+fn a_batch_of_run_time_ops_without_targets_is_listed_as_unknown() {
+    assert_eq!(steps_of(&access_fact(), "Open"), vec![access_row("Open", "APPLY", "unknown", "unknown", "persist")]);
+}
+
+#[test]
+fn a_guards_entity_reads_are_listed() {
+    assert_eq!(
+        steps_of(&access_fact(), "Guarded"),
+        vec![access_row("Guarded", "CHECK", "read", "Item", "relations"), access_row("Guarded", "CHECK", "read", "Other", "binding")]
+    );
+}
+
+#[test]
+fn control_a_trait_that_reads_and_writes_no_entity_has_no_step() {
+    let fact = access_fact();
+    assert_eq!(steps_of(&fact, "View"), Vec::<Json>::new());
+    assert_eq!(steps_of(&fact, "Api"), Vec::<Json>::new());
+}
+
 // EXEC-METAL-8: `proc/table` and `proc/self` read the processes the kernel holds.
 fn proc_program(grants: Json) -> OrbitalSchema {
     let sm = |transitions: Json| json!({ "states": [{ "name": "idle", "isInitial": true }], "transitions": transitions });

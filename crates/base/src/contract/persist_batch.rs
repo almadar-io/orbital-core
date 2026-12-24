@@ -329,6 +329,11 @@ pub fn persist_entity_index(arr: &[SExpression]) -> usize {
 /// an op tuple or a literal list whose every element's sources are op tuples naming a literal entity. `None` when some
 /// source is anything else (a binding, an undeclared call, an op whose entity is not a literal).
 pub fn batch_touched_entities(ops: &SExpression) -> Option<std::collections::BTreeSet<&str>> {
+    Some(batch_touched_ops(ops)?.into_iter().map(|(_, entity)| entity).collect())
+}
+
+/// [`batch_touched_entities`] with each entity's action: every `(action, entity)` the batch can run.
+pub fn batch_touched_ops(ops: &SExpression) -> Option<std::collections::BTreeSet<(&str, &str)>> {
     let walk = crate::value_walk::all_sources();
     let mut out = std::collections::BTreeSet::new();
     let mut sources = Vec::new();
@@ -347,7 +352,8 @@ pub fn batch_touched_entities(ops: &SExpression) -> Option<std::collections::BTr
             let mut ops = Vec::new();
             value_sources(element, &walk, &mut ops)?;
             for op in ops {
-                out.insert(read_batch_op_expr(op)?.entity?);
+                let op = read_batch_op_expr(op)?;
+                out.insert((op.action, op.entity?));
             }
         }
     }
