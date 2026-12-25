@@ -394,7 +394,7 @@ impl crate::kernel::Turn<'_> {
         self.hop(HopKind::ListenerSkipped, HopFacts {
             trait_name: Some(listener),
             event: Some(event),
-            outcome: if reason == HopReason::ListenGuardRefused { HopOutcome::Refused } else { HopOutcome::Withheld },
+            outcome: if reason == HopReason::ListenGuardRefused { HopOutcome::Declined } else { HopOutcome::Withheld },
             reason: Some(reason),
             declared_by: DeclaredByRef { trait_name: Some(listener), event: Some(event), ..declared_by },
             ..Default::default()
@@ -430,7 +430,8 @@ impl crate::kernel::Turn<'_> {
             );
             if !fanned.is_empty() {
                 let listeners = u32::try_from(fanned.len()).ok();
-                self.hop(HopKind::Fanout, HopFacts { trait_name: Some(trait_name), event: Some(event), listeners, ..Default::default() });
+                let declared_by = DeclaredByRef { kind: DeclaredKind::Listens, trait_name: Some(trait_name), event: Some(event), ..Default::default() };
+                self.hop(HopKind::Fanout, HopFacts { trait_name: Some(trait_name), event: Some(event), listeners, declared_by, ..Default::default() });
             }
         }
         for (index, er) in result
@@ -923,7 +924,7 @@ mod hop_tests {
         assert_eq!(fanout.listeners, Some(1));
         let skipped = hops.iter().find(|hop| hop.kind == HopKind::ListenerSkipped).expect("skipped");
         assert_eq!(skipped.trait_name.as_deref(), Some("Hear"));
-        assert_eq!(skipped.outcome, HopOutcome::Refused);
+        assert_eq!(skipped.outcome, HopOutcome::Declined);
         assert_eq!(skipped.reason, Some(HopReason::ListenGuardRefused));
         assert_eq!(skipped.declared_by.kind, DeclaredKind::Guard);
         assert_eq!((skipped.event.as_deref(), skipped.declared_by.event.as_deref()), (Some("PING"), Some("PING")));
@@ -952,7 +953,7 @@ mod hop_tests {
         let hops = subscription.take_all().expect("hops").hops;
         let skipped = hops.iter().find(|hop| hop.kind == HopKind::ListenerSkipped).expect("skipped");
         assert_eq!(skipped.trait_name.as_deref(), Some("Hear"));
-        assert_eq!((skipped.outcome, skipped.reason), (HopOutcome::Refused, Some(HopReason::ListenGuardRefused)));
+        assert_eq!((skipped.outcome, skipped.reason), (HopOutcome::Declined, Some(HopReason::ListenGuardRefused)));
         assert_eq!(skipped.declared_by.kind, DeclaredKind::Guard);
         assert_eq!((skipped.event.as_deref(), skipped.declared_by.event.as_deref()), (Some("PING"), Some("PING")));
     }

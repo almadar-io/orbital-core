@@ -1171,7 +1171,7 @@ impl crate::kernel::Turn<'_> {
         self.hop(HopKind::ListenerSkipped, HopFacts {
             trait_name: Some(&item.trait_name),
             event: listened,
-            outcome: HopOutcome::Refused,
+            outcome: HopOutcome::Declined,
             reason: Some(HopReason::ListenGuardRefused),
             declared_by: DeclaredByRef { kind: DeclaredKind::Guard, trait_name: Some(&item.trait_name), event: listened, ..Default::default() },
             ..Default::default()

@@ -400,7 +400,8 @@ impl crate::kernel::Turn<'_> {
                 (1..=16).contains(&boot.len()) && boot.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
             })
         });
-        let facts = HopFacts { trait_name, event, name, client_ref, t_in_ns: Some(began), t_out_ns: Some(super::hop::now_ns()), outcome, reason, ..Default::default() };
+        let declared_by = trait_name.map_or_else(Default::default, |t| super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Transition, trait_name: Some(t), event, ..Default::default() });
+        let facts = HopFacts { trait_name, event, name, client_ref, t_in_ns: Some(began), t_out_ns: Some(super::hop::now_ns()), outcome, reason, declared_by, ..Default::default() };
         self.kernel().hop_of(HopKind::Door, op, process, facts);
     }
 

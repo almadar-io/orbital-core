@@ -480,6 +480,7 @@ impl RuntimeKernel {
         if traced {
             let declared_by = match (&item.dispatch, item.source.r#trait.as_deref()) {
                 (None, Some(emitter)) => DeclaredByRef { kind: DeclaredKind::Emit, trait_name: Some(emitter), event: Some(&item.event), ..Default::default() },
+                (Some(dispatch), _) => dispatch.request.target_trait.as_deref().map_or_else(Default::default, |t| DeclaredByRef { kind: DeclaredKind::Transition, trait_name: Some(t), event: Some(&dispatch.request.event), ..Default::default() }),
                 _ => DeclaredByRef::default(),
             };
             let facts = HopFacts { trait_name: item.source.r#trait.as_deref(), event: Some(&item.event), declared_by, ..Default::default() };
@@ -493,13 +494,19 @@ impl RuntimeKernel {
             let emitter = item.source.r#trait.as_deref();
             let mut facts = HopFacts { trait_name: emitter, event: Some(&item.event), ..Default::default() };
             let page = match held {
-                Some((_, DeclaredKind::PagePlacement)) => dispatch_scope::table_key(Some(client)).and_then(|key| self.records.page(&key)).map(|opened| opened.page),
+                None | Some((_, DeclaredKind::PagePlacement)) => dispatch_scope::table_key(Some(client)).and_then(|key| self.records.page(&key)).map(|opened| opened.page),
                 _ => None,
             };
             let kind = match held {
-                None => HopKind::Delivered,
+                None => {
+                    if let Some(page) = page.as_deref() {
+                        facts.declared_by = DeclaredByRef { kind: DeclaredKind::PagePlacement, page: Some(page), ..Default::default() };
+                    }
+                    HopKind::Delivered
+                }
                 Some((reason, declared)) => {
-                    facts.outcome = HopOutcome::Withheld;
+                    // A frame held back because its viewer or row could not be judged is a failure, not a declared decision.
+                    facts.outcome = if reason == HopReason::ViewerOrRowUnjudged { HopOutcome::Failed } else { HopOutcome::Withheld };
                     facts.reason = Some(reason);
                     if declared == DeclaredKind::PagePlacement {
                         if let Some(page) = page.as_deref() {

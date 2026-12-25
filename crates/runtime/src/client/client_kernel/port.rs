@@ -16,7 +16,7 @@ use crate::effects::response::{EventRequest, EventResponse, MountSeed, Transitio
 use orbital_core_base::dispatch_mode::DispatchMode;
 use crate::kernel::scheduler::clock::{DeadlineId, Deadlines};
 use crate::kernel::scheduler::pick::RunQueue;
-use crate::kernel::hop::HopFacts;
+use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts};
 use crate::kernel::{AwaitingTrait, HopBatch, HopKind, HopOutcome, HopSubscription, OpId};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
@@ -705,10 +705,15 @@ enum FeedDue {
     Away,
 }
 
+/// The transition a posted leg's `(trait, event)` target names.
+fn leg_transition(target: &Option<(String, String)>) -> DeclaredByRef<'_> {
+    target.as_ref().map_or_else(Default::default, |(trait_name, event)| DeclaredByRef { kind: DeclaredKind::Transition, trait_name: Some(trait_name), event: Some(event), ..Default::default() })
+}
+
 /// What waits for the answer to a post.
 enum Parked {
     /// A job, at its place in the order when it has one.
-    Job { input: u64, number: Option<u64>, job: Box<Job>, sent_ns: Option<u64> },
+    Job { input: u64, number: Option<u64>, job: Box<Job>, sent_ns: Option<u64>, target: Option<(String, String)> },
     /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
     Release { orbital: String, traits: Vec<String> },
     /// A navigation (none: a prefetch) waiting for the host to read lazy orbital `orbital`'s file; `rest` are the
@@ -2050,11 +2055,11 @@ impl ClientPort {
             return;
         };
         match parked {
-            Parked::Job { input: owner, number, mut job, sent_ns } => {
+            Parked::Job { input: owner, number, mut job, sent_ns, target } => {
                 self.joined_by(&answer);
                 let outcome = if matches!(&answer, Ok(response) if response.success) { HopOutcome::Ok } else { HopOutcome::Failed };
-                let t_out_ns = self.kernel.embedded.kernel().hop_clock();
-                self.kernel.hop(HopKind::Answer, job.op(), HopFacts { name: Some("leg"), t_in_ns: sent_ns, t_out_ns, outcome, ..Default::default() });
+                let t_out_ns = sent_ns.and_then(|_| self.kernel.embedded.kernel().hop_clock());
+                self.kernel.hop(HopKind::Answer, job.op(), HopFacts { name: Some("leg"), t_in_ns: sent_ns, t_out_ns, outcome, declared_by: leg_transition(&target), ..Default::default() });
                 let advance = job.answered(&self.kernel, answer);
                 self.stepped(owner, number, job, advance);
             }
@@ -2157,14 +2162,15 @@ impl ClientPort {
                 if let Some(op) = op {
                     leg.client_ref = Some(format!("{}:{}", crate::kernel::live_boot_id(), op.number()));
                 }
-                self.kernel.hop(HopKind::Ask, op, HopFacts { name: Some("leg"), t_in_ns: sent_ns, ..Default::default() });
+                let target = sent_ns.and_then(|_| leg.target_trait.clone().map(|trait_name| (trait_name, leg.event.clone())));
+                self.kernel.hop(HopKind::Ask, op, HopFacts { name: Some("leg"), t_in_ns: sent_ns, declared_by: leg_transition(&target), ..Default::default() });
                 let mut state = self.state.lock();
                 if leg.locale.is_none() {
                     leg.locale = state.locales.get(&input).cloned().flatten();
                 }
                 let ask = state.next_ask;
                 state.next_ask += 1;
-                state.parked.insert(ask, Parked::Job { input, number, job, sent_ns });
+                state.parked.insert(ask, Parked::Job { input, number, job, sent_ns, target });
                 state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
             }
             Advance::Done(done) => {

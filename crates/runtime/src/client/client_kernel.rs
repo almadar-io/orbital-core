@@ -18,7 +18,7 @@ use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use crate::embed::wire::{MountLegWire, RoutedLeg};
 use crate::embed::EmbeddedKernel;
-use crate::kernel::hop::HopFacts;
+use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts};
 use crate::kernel::{ClientDispatch, HopKind, HopOutcome, HopProcess, HopReason, OpId, TraitSnapshot};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use orbital_core_base::schema::types::{OrbitalSchema, ProgramTrace};
@@ -362,6 +362,7 @@ impl ClientKernel {
                 t_in_ns: began,
                 outcome,
                 reason,
+                declared_by: target.map_or_else(Default::default, |(trait_name, event)| DeclaredByRef { kind: DeclaredKind::Transition, trait_name: Some(trait_name), event: Some(event), ..Default::default() }),
                 ..Default::default()
             },
         );
@@ -868,7 +869,7 @@ impl ClientKernel {
         let op = self.embedded.kernel().root_op();
         let began = self.embedded.kernel().hop_clock();
         let job = self.emit_under(op, caller, emitted, origin);
-        self.door(op, "client", began, job.is_ok(), None);
+        self.door(op, "client", began, job.is_ok(), job.is_ok().then(|| caller.map(|c| (c, &*emitted.event))).flatten());
         job
     }
 

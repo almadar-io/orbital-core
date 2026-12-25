@@ -230,7 +230,11 @@ impl HostParked {
             return;
         }
         let Some(kernel) = self.pool.kernel() else { return };
-        let facts = super::hop::HopFacts { t_in_ns: Some(turn.parked_ns), t_out_ns: Some(super::hop::now_ns()), outcome, reason, ..Default::default() };
+        // A park nobody stamped has no duration to report.
+        let parked = Some(turn.parked_ns).filter(|&ns| ns != 0);
+        let site = call_site(&turn.continuation.pending);
+        let route = site.and_then(|s| if outcome == super::hop::HopOutcome::Failed { s.emit.failure.as_deref() } else { s.emit.success.as_deref() });
+        let facts = super::hop::HopFacts { t_in_ns: parked, t_out_ns: parked.map(|_| super::hop::now_ns()), outcome, reason, declared_by: effect_of(site, route), ..Default::default() };
         kernel.hop_of(super::hop::HopKind::Answer, turn.continuation.run.op(), super::hop::HopProcess::of(&self.who), facts);
     }
 
@@ -378,13 +382,26 @@ fn ask_name(request: &crate::resumable::IoRequest) -> &'static str {
     }
 }
 
+/// The call site of the first service call among `asks`.
+fn call_site(asks: &[crate::resumable::PendingRequest]) -> Option<&crate::resumable::CallSite> {
+    asks.iter().find_map(|pending| match &pending.request {
+        crate::resumable::IoRequest::CallService { site, .. } => site.as_ref(),
+        _ => None,
+    })
+}
+
+/// The effect line that made a service call, with the route `event` its answer takes; none without a call site.
+fn effect_of<'a>(site: Option<&'a crate::resumable::CallSite>, event: Option<&'a str>) -> super::hop::DeclaredByRef<'a> {
+    site.map_or_else(Default::default, |s| super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Effect, trait_name: Some(&s.trait_name), event, ..Default::default() })
+}
+
 impl RuntimeKernel {
     /// The hop of a turn parking on host asks, at the instant it parked; nothing while hops are off.
     fn ask_hop(&self, turn: &YieldedTurn, who: &ProcessId, name: Option<&'static str>) {
         if self.hop_clock().is_none() {
             return;
         }
-        let facts = super::hop::HopFacts { name, t_in_ns: Some(turn.parked_ns), outcome: super::hop::HopOutcome::Parked, ..Default::default() };
+        let facts = super::hop::HopFacts { name, t_in_ns: Some(turn.parked_ns).filter(|&ns| ns != 0), outcome: super::hop::HopOutcome::Parked, declared_by: effect_of(call_site(&turn.continuation.pending), None), ..Default::default() };
         self.hop_of(super::hop::HopKind::Ask, turn.continuation.run.op(), super::hop::HopProcess::of(who), facts);
     }
 
@@ -399,7 +416,7 @@ impl RuntimeKernel {
         pool.procs.with_or_new(&who, |proc| proc.asking += 1);
         let hold = AskingHold { pool: Arc::clone(&pool), process: who.clone() };
         turn.origin.join(&message.origin());
-        turn.parked_ns = super::scheduler::clock_ns();
+        turn.parked_ns = super::hop::now_ns();
         self.ask_hop(&turn, &who, requests.first().map(|pending| ask_name(&pending.request)));
         ParkCounts::note(&pool.parks.on_host_asks);
         // A due tick's chain goes on as this turn's rest: the tick stays open until that rest ends.
@@ -462,7 +479,7 @@ impl RuntimeKernel {
             AskingHold { pool: Arc::clone(&pool), process: who.clone() }
         });
         turn.origin.join(&message.origin());
-        turn.parked_ns = super::scheduler::clock_ns();
+        turn.parked_ns = super::hop::now_ns();
         self.ask_hop(&turn, &who, None);
         ParkCounts::note(&pool.parks.on_host_asks);
         message.note_rest(turn.continuation.dispatch_id(), true);

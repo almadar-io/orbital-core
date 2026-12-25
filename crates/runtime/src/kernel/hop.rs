@@ -94,6 +94,8 @@ tags!(
         Dropped = "dropped",
         Parked = "parked",
         Withheld = "withheld",
+        /// The program's own declaration took no transition (a guard said no, no arm takes the event here): not a failure.
+        Declined = "declined",
     }
 );
 
@@ -131,6 +133,8 @@ tags!(HopReason {
     LeftToOtherHalf = "left-to-other-half",
     ListenGuardRefused = "listen-guard-refused",
     LazyFileNotOpened = "lazy-file-not-opened",
+    GuardRejected = "guard-rejected",
+    NoMatchingTransition = "no-matching-transition",
 });
 
 tags!(HopProcessKind {
@@ -412,8 +416,7 @@ struct HopQueue {
 fn is_bad(hop: &TraceHop) -> bool {
     match hop.outcome {
         HopOutcome::Refused | HopOutcome::Failed | HopOutcome::Dropped => true,
-        HopOutcome::Withheld => hop.reason == Some(HopReason::ViewerOrRowUnjudged),
-        HopOutcome::Ok | HopOutcome::Parked => false,
+        HopOutcome::Ok | HopOutcome::Parked | HopOutcome::Withheld | HopOutcome::Declined => false,
     }
 }
 

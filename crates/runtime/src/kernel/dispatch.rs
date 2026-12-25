@@ -1,7 +1,7 @@
 //! Processing an event on a trait: the composed step and its payload checks.
 
 use super::*;
-use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome};
+use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopReason};
 use orbital_core_eval::evaluator::context::StepFacts;
 use orbital_core_eval::state_machine::core::StateMachineCore;
 
@@ -441,6 +441,8 @@ impl crate::kernel::Turn<'_> {
         let started = self.cost_begin();
         let notice_mark = self.cost_notice_mark(&started);
         let began = super::scheduler::clock_ns();
+        // A hop's time is read from the hop clock, which a browser host installs; the scheduler clock reads 0 there.
+        let hop_began = self.hop_clock();
         let weight = self.kernel().payload_weight(&step.payload);
         let stepped = self.process_event_unmetered(step);
         let weight = weight + self.kernel().results_weight(stepped.as_ref().ok());
@@ -465,8 +467,8 @@ impl crate::kernel::Turn<'_> {
             entry.0 += 1;
             entry.1 += spent;
         }
-        if self.hop_clock().is_some() && !*self.scratch().guards_only.read() {
-            self.step_hop(trait_name, entity_id, event_name, &stepped, began, began + spent);
+        if hop_began.is_some() && !*self.scratch().guards_only.read() {
+            self.step_hop(trait_name, entity_id, event_name, &stepped, hop_began, self.hop_clock());
         }
         let mut result = stepped?;
         if started.is_some() {
@@ -477,7 +479,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The hop of one stepped trait. A parked step names its states only once its transition was committed.
-    fn step_hop(&self, trait_name: &str, entity_id: Option<&str>, event_name: &str, stepped: &Result<ProcessEventResult, Fault>, t_in_ns: u64, t_out_ns: u64) {
+    fn step_hop(&self, trait_name: &str, entity_id: Option<&str>, event_name: &str, stepped: &Result<ProcessEventResult, Fault>, t_in_ns: Option<u64>, t_out_ns: Option<u64>) {
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let committed = match stepped {
             Err(Fault::Suspended) => self
@@ -494,9 +496,9 @@ impl crate::kernel::Turn<'_> {
                 let (outcome, kind) = if result.executed {
                     (HopOutcome::Ok, DeclaredKind::Transition)
                 } else if result.guards.is_empty() {
-                    (HopOutcome::Dropped, DeclaredKind::None)
+                    (HopOutcome::Declined, DeclaredKind::None)
                 } else {
-                    (HopOutcome::Refused, DeclaredKind::Guard)
+                    (HopOutcome::Declined, DeclaredKind::Guard)
                 };
                 (outcome, kind, Some(result.previous_state.as_str()), Some(result.new_state.as_str()))
             }
@@ -510,14 +512,19 @@ impl crate::kernel::Turn<'_> {
             DeclaredKind::None => DeclaredByRef::default(),
             kind => DeclaredByRef { kind, trait_name: Some(trait_name), event: Some(event_name), ..Default::default() },
         };
+        let reason = (outcome == HopOutcome::Declined).then_some(match kind {
+            DeclaredKind::Guard => HopReason::GuardRejected,
+            _ => HopReason::NoMatchingTransition,
+        });
         self.hop(HopKind::Step, HopFacts {
             trait_name: Some(trait_name),
             event: Some(event_name),
             from,
             to,
-            t_in_ns: Some(t_in_ns),
-            t_out_ns: Some(t_out_ns),
+            t_in_ns,
+            t_out_ns,
             outcome,
+            reason,
             declared_by,
             ..Default::default()
         });
