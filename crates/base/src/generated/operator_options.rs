@@ -1225,13 +1225,14 @@ pub struct ProgramDispatchOptions {
     pub framed: Option<bool>,
     pub frames_since: Option<f64>,
     pub entity_by_trait: Option<Value>,
+    pub entity: Option<Value>,
     pub unmount: Option<Vec<String>>,
     pub crumb: Option<String>,
 }
 
 impl ProgramDispatchOptions {
     pub const OPERATOR: &'static str = "program/dispatch";
-    pub const FIELDS: &'static [&'static str] = &["schema", "wire", "stream", "input", "client", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId", "locale", "delivery", "dispatchLog", "guest", "cost", "lolo", "leg", "run", "plain", "session", "request", "end", "local", "reply", "error", "framed", "framesSince", "entityByTrait", "unmount", "crumb"];
+    pub const FIELDS: &'static [&'static str] = &["schema", "wire", "stream", "input", "client", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId", "locale", "delivery", "dispatchLog", "guest", "cost", "lolo", "leg", "run", "plain", "session", "request", "end", "local", "reply", "error", "framed", "framesSince", "entityByTrait", "entity", "unmount", "crumb"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1363,6 +1364,10 @@ impl ProgramDispatchOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entityByTrait", expected: "a record of values values" })?),
         };
+        let entity = match fields.get("entity") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "entity", expected: "a record of values values" })?),
+        };
         let unmount = match fields.get("unmount") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_list().and_then(|items| items.iter().map(|item| item.as_str().map(|text| text.to_string())).collect::<Option<Vec<String>>>()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "unmount", expected: "a list of text" })?),
@@ -1371,12 +1376,12 @@ impl ProgramDispatchOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "crumb", expected: "text" })?),
         };
-        Ok(Self { schema, wire, stream, input, client, orbital, target_trait, entity_id, event, traits, mount, route, client_id, locale, delivery, dispatch_log, guest, cost, lolo, leg, run, plain, session, request, end, local, reply, error, framed, frames_since, entity_by_trait, unmount, crumb })
+        Ok(Self { schema, wire, stream, input, client, orbital, target_trait, entity_id, event, traits, mount, route, client_id, locale, delivery, dispatch_log, guest, cost, lolo, leg, run, plain, session, request, end, local, reply, error, framed, frames_since, entity_by_trait, entity, unmount, crumb })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { schema: _, wire: _, stream: _, input: _, client: _, orbital: _, target_trait: _, entity_id: _, event: _, traits: _, mount: _, route: _, client_id: _, locale: _, delivery: _, dispatch_log: _, guest: _, cost: _, lolo: _, leg: _, run: _, plain: _, session: _, request: _, end: _, local: _, reply: _, error: _, framed: _, frames_since: _, entity_by_trait: _, unmount: _, crumb: _ } = self;
+        let Self { schema: _, wire: _, stream: _, input: _, client: _, orbital: _, target_trait: _, entity_id: _, event: _, traits: _, mount: _, route: _, client_id: _, locale: _, delivery: _, dispatch_log: _, guest: _, cost: _, lolo: _, leg: _, run: _, plain: _, session: _, request: _, end: _, local: _, reply: _, error: _, framed: _, frames_since: _, entity_by_trait: _, entity: _, unmount: _, crumb: _ } = self;
         Self::FIELDS
     }
 }

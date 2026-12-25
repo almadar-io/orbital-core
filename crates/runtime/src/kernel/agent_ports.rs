@@ -482,7 +482,10 @@ impl crate::kernel::Turn<'_> {
                 Ok(program) => EffectResult::executed_with_value(effect.clone(), program),
                 Err(error) => EffectResult::failed(effect.clone(), &error),
             },
-            "program/dispatch" => self.run_dispatch(effect, &resolved),
+            "program/dispatch" => match super::guests::refuse_unaddressed_seed(&resolved) {
+                Some(failure) => failure_result(effect, failure),
+                None => self.run_dispatch(effect, &resolved),
+            },
             other => EffectResult::noop(
                 effect.clone(),
                 &format!("{other} is not an agent-port effect"),

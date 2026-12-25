@@ -58,8 +58,8 @@ use grants_lazy::{check_open_env, gets_program_port, lazy_from, passed_grants};
 use grants_lazy::withhold_grants;
 use navigate::{mount_payload, mounted_as, open_in_guest, routed_mounts, routed_mounts_for, seed_rows};
 use open::{parse_open_program, seed_guest_rows, view_page};
-pub(super) use options::{guest_handle, guest_option, session_option};
-use options::{client_kernel_option, crumb_needs_route, crumb_option, draw_seed_option, env_option, failure, flag_option, guest_address, guest_ask, guest_refusal, guest_row, invalid, leg_option, log_option, named_guest, parse_address, program_payload, refuse_awaiting_sidecar, route_option, route_refused, serve_option, withhold_option};
+pub(super) use options::{guest_handle, guest_option, refuse_unaddressed_seed, session_option};
+use options::{client_kernel_option, crumb_needs_route, crumb_option, draw_seed_option, entity_seed, env_option, events_request_options, lolo_leg_options, failure,flag_option, guest_address, guest_ask, guest_refusal, guest_row, invalid, leg_option, log_option, named_guest, parse_address, program_payload, refuse_awaiting_sidecar, route_option, route_refused, serve_option, withhold_option};
 pub(super) use session::{end_guest_process, in_owner, owed};
 use session::{guest_failed, in_guest, post_to_guest, serve_hosted_by_opener};
 pub(super) use ticks::ran_row;
@@ -317,6 +317,9 @@ enum GuestTargets {
     Handling,
 }
 
+/// Field values merged over a guest trait's `@entity` before its step (`program/dispatch`'s `entity`).
+type EntitySeed = serde_json::Map<String, serde_json::Value>;
+
 /// What one dispatch into a guest delivers, and to whom.
 struct GuestDelivery<'a> {
     targets: GuestTargets,
@@ -324,6 +327,7 @@ struct GuestDelivery<'a> {
     payload: Value,
     row: Option<String>,
     leg: Option<Value>,
+    seed: Option<EntitySeed>,
 }
 
 /// The host answer a guest dispatch runs under, and the scope that answers its asks.
@@ -347,6 +351,8 @@ struct GuestRun {
     pending: VecDeque<String>,
     seed_trait: String,
     row: Option<String>,
+    /// The `@entity` seed of the one step this run owes.
+    seed: Option<EntitySeed>,
     event: String,
     payload: Value,
     locale: Option<String>,
@@ -669,6 +675,9 @@ mod coalesced_pass_tests;
 
 #[cfg(test)]
 mod awaiting_sidecar_tests;
+
+#[cfg(test)]
+mod step_seed_tests;
 
 #[cfg(test)]
 mod remount_initial_state_tests;

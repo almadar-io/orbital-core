@@ -60,6 +60,7 @@ pub(crate) fn run_session_later(
         pending: VecDeque::new(),
         seed_trait,
         row: row.map(str::to_string),
+        seed: None,
         event: event.to_string(),
         payload: payload.clone(),
         locale: None,
@@ -217,6 +218,21 @@ impl GuestRun {
         posting.take_key_refusal();
         let (start_trait, start_row, start_event, payload) = (trait_name.clone(), self.row.clone(), self.event.clone(), self.payload.clone());
         let start = DispatchStart::event(start_trait, start_event, move |turn, trait_name, event| turn.start_dispatch(&trait_name, start_row.as_deref(), &event, payload, None, None));
+        // `program/step`'s seed: the frame is restored in the turn that steps it, and stays. An unknown trait gets none.
+        let start = match self.seed.take() {
+            Some(seed) => {
+                let (seeded_trait, seeded_row) = (trait_name.clone(), self.row.clone());
+                start.around(move |turn, run| {
+                    turn.kernel().ensure_trait_loaded(&seeded_trait)?;
+                    turn.kernel().initial_state_of(&seeded_trait)?;
+                    let held = turn.snapshot_trait(&seeded_trait, seeded_row.as_deref());
+                    let seeded = crate::step_replay::seeded_snapshot(held, None, Some(&seed)).map_err(crate::kernel::KernelError::Internal)?;
+                    turn.restore_trait(&seeded_trait, seeded_row.as_deref(), seeded);
+                    run(turn)
+                })
+            }
+            None => start,
+        };
         let start = if self.cost { super::viewer_dispatch::measured_start(start) } else { start };
         let start = if self.program {
             start.around(|turn, run| {
@@ -569,6 +585,7 @@ impl crate::kernel::Turn<'_> {
             _ => None,
         };
         self.may_name_at_guest_door("program/dispatch", client_named, Act::Act)?;
+        let seed = self.seeded_guest_step(&session, args)?;
         if let Some(client) = &session.client {
             let work = self.kernel().client_guest_work(&session, client, args, self.thread_op())?;
             return self.guest_work("program/dispatch", args, work);
@@ -588,17 +605,12 @@ impl crate::kernel::Turn<'_> {
             if form.contains_key("inbound") {
                 let ask = orbital_core_base::agent_ports::inbound_ask(form).map_err(failure)?;
                 self.may_name_at_guest_door("program/dispatch", ask.get("clientId").and_then(Value::as_str), Act::Act)?;
-                let delivery = GuestDelivery { targets: GuestTargets::Named(Vec::new()), event: "", payload: Value::Null, row: None, leg: Some(Value::object(ask)) };
+                let delivery = GuestDelivery { targets: GuestTargets::Named(Vec::new()), event: "", payload: Value::Null, row: None, leg: Some(Value::object(ask)), seed: None };
                 return self.run_in_guest(&session, handle, delivery, args);
             }
         }
         // A `.lolo` leg's begin and finish name the leg or held completion they open or answer, not an address.
-        // An option given as null is not given: a native leg says `lolo: null`.
-        let lolo_leg = match args.get(2) {
-            Some(Value::Object(options)) if options.get("lolo").is_some_and(|lolo| !matches!(lolo, Value::Null)) => Some(options),
-            _ => None,
-        };
-        if let Some(options) = lolo_leg {
+        if let Some(options) = lolo_leg_options(args) {
             if options.contains_key("session") {
                 return Err(failure("program/dispatch: a leg names its client (clientId), not a session"));
             }
@@ -627,17 +639,35 @@ impl crate::kernel::Turn<'_> {
         let given =
             program_payload(args)?;
         let payload = self.kernel().copy_into(&session, &given)?;
-        let leg = match args.get(2) {
-            // An events request names its orbital, as a served program/dispatch request does; `wire` picks its shape.
-            Some(Value::Object(options)) if options.contains_key("orbital") => {
-                let mut leg = options.clone();
-                leg.shift_remove("guest");
-                Some(Value::object(leg))
-            }
-            _ => None,
-        };
+        // An events request's `wire` picks its shape.
+        let leg = events_request_options(args).map(|options| {
+            let mut leg = options.clone();
+            leg.shift_remove("guest");
+            Value::object(leg)
+        });
         let row = guest_row(args)?;
-        self.run_in_guest(&session, handle, GuestDelivery { targets, event, payload, row, leg }, args)
+        self.run_in_guest(&session, handle, GuestDelivery { targets, event, payload, row, leg, seed }, args)
+    }
+
+    /// The `entity` seed of a dispatch into `session`, a guest this caller opened: it writes a trait's frame past the
+    /// entity's write rules, so it needs the guest spawn grant, and only the one unkeyed step of a named trait in a guest
+    /// run by this kernel takes it. Anywhere else it is refused, never passed over.
+    fn seeded_guest_step(&self, session: &GuestSession, args: &[Value]) -> Result<Option<EntitySeed>, AgentPortFailure> {
+        let cross = |given: &Value| {
+            refuse_awaiting_sidecar(given)?;
+            self.kernel().copy_into(session, given)
+        };
+        let Some((seed, options)) = entity_seed(args, cross)? else { return Ok(None) };
+        self.may_spawn_guest("program/dispatch")?;
+        let other_form = lolo_leg_options(args).is_some()
+            || events_request_options(args).is_some()
+            || options.session.is_some()
+            || options.request == Some(true);
+        let named = matches!(args.first(), Some(Value::String(_))) && guest_address(args)?.0.is_some();
+        if other_form || !named || self.step_io().keyed_call() || session.client.is_some() || session.host.is_some() || session.grants.is_some() {
+            return Err(invalid("program/dispatch: `entity` seeds one unkeyed step of a named trait (`Trait.EVENT`) in a guest with no host and no grants"));
+        }
+        Ok(Some(seed))
     }
 
     /// A plain guest dispatch run by a `.lolo` kernel: `lolo: "begin"` opens it as a leg on the guest's host for the
@@ -745,7 +775,7 @@ impl crate::kernel::Turn<'_> {
         let target = ask.completion.map(|c| c.trait_name).unwrap_or_default();
         let payload = self.kernel().copy_into(session, &payload)?;
         refuse_awaiting_sidecar(&payload)?;
-        self.run_in_guest(session, handle, GuestDelivery { targets: GuestTargets::Named(vec![target]), event: &event, payload, row, leg: None }, args)
+        self.run_in_guest(session, handle, GuestDelivery { targets: GuestTargets::Named(vec![target]), event: &event, payload, row, leg: None, seed: None }, args)
     }
 
     /// A leg answered in the asking dispatch is guest work the opener's turn parks on (EXEC-CONC-2), answered once the guest's
@@ -765,7 +795,7 @@ impl crate::kernel::Turn<'_> {
         delivery: GuestDelivery<'_>,
         args: &[Value],
     ) -> Result<Value, AgentPortFailure> {
-        let GuestDelivery { targets, event, payload, row, leg } = delivery;
+        let GuestDelivery { targets, event, payload, row, leg, seed } = delivery;
         let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
         // Who this run's steps are, fixed where the dispatch is asked, hosted or not (EXEC-FIELD-3).
         let asker = self.guest_run_viewer(session.opener_session.as_deref());
@@ -826,6 +856,7 @@ impl crate::kernel::Turn<'_> {
             pending: VecDeque::new(),
             seed_trait: String::new(),
             row,
+            seed,
             event: event.to_string(),
             payload,
             locale: viewer_locale,

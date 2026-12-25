@@ -4,6 +4,7 @@
 use std::prelude::v1::*;
 
 use super::*;
+use orbital_core_base::operator_options::ProgramDispatchOptions;
 
 /// The guest handle `op`'s options record names (`{ guest }`), if any: `program/dispatch address payload options`,
 /// `persist/read-named entity options`, `program/inputs options` and `program/self options`. A payload is never read for it.
@@ -79,6 +80,49 @@ pub(super) fn guest_row(args: &[Value]) -> Result<Option<String>, AgentPortFailu
         Some(Value::String(row)) => Ok(Some(row.to_string())),
         Some(_) => Err(failure("program/dispatch: options.entityId names the guest row the delivery steps, as text")),
     }
+}
+
+/// Whether a `program/dispatch`'s options give an `entity` seed; an option given as null is not given.
+fn gives_entity(args: &[Value]) -> bool {
+    matches!(args.get(2), Some(Value::Object(options)) if !matches!(options.get("entity"), None | Some(Value::Null)))
+}
+
+/// `options.entity` of a `program/dispatch` into a guest, with the options as read: the fields merged over the addressed
+/// trait's `@entity` from its step on. `cross` takes the record across to the guest, as a payload crosses. Absent: none.
+pub(super) fn entity_seed(
+    args: &[Value],
+    cross: impl FnOnce(&Value) -> Result<Value, AgentPortFailure>,
+) -> Result<Option<(EntitySeed, ProgramDispatchOptions)>, AgentPortFailure> {
+    if !gives_entity(args) {
+        return Ok(None);
+    }
+    let read = ProgramDispatchOptions::read(args.get(2)).map_err(|refused| invalid(&refused.to_string()))?;
+    let crossed = read.entity.as_ref().map(cross).transpose()?;
+    match crossed.as_ref().map(value_to_json) {
+        Some(serde_json::Value::Object(fields)) => Ok(Some((fields, read))),
+        _ => Err(invalid("program/dispatch: `entity` is a record of field values")),
+    }
+}
+
+/// The options of a `.lolo` leg: a `lolo` given as other than null (a native leg says `lolo: null`).
+pub(super) fn lolo_leg_options(args: &[Value]) -> Option<&ValueMap> {
+    match args.get(2) {
+        Some(Value::Object(options)) if options.get("lolo").is_some_and(|lolo| !matches!(lolo, Value::Null)) => Some(options),
+        _ => None,
+    }
+}
+
+/// The options of an events request: they name `orbital`, as a served program/dispatch request does, even as null.
+pub(super) fn events_request_options(args: &[Value]) -> Option<&ValueMap> {
+    match args.get(2) {
+        Some(Value::Object(options)) if options.contains_key("orbital") => Some(options),
+        _ => None,
+    }
+}
+
+/// An `entity` seed frames a step of a guest: a `program/dispatch` naming no guest that gives one is refused.
+pub(in crate::kernel) fn refuse_unaddressed_seed(args: &[Value]) -> Option<AgentPortFailure> {
+    gives_entity(args).then(|| invalid("program/dispatch: `entity` seeds a step of a guest, named with `{ guest }`"))
 }
 
 /// The `crumb` option of a route mount: the crumb of the navigate that opened the route, as text. Absent: none.
