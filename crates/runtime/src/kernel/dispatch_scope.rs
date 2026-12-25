@@ -145,7 +145,6 @@ pub(super) struct ProcessState {
     identity_row_at: u32,
     /// The page the session opened by its last route mount (EXEC-DIST-15).
     pub(super) page: Option<Box<SessionPage>>,
-    pub(super) live: Option<Box<super::LiveFrames>>,
     /// The last keyed delivery refused in this session, until a reader takes it.
     pub(super) key_refused: Option<orbital_core_base::envelope::DeliveryRefused>,
     /// Mem ids a step of this process minted and did not commit, kept for its replay.
@@ -171,10 +170,14 @@ type Slot = Arc<RwLock<ProcessState>>;
 ///
 /// Lock order: the table lock first, then at most one record's lock. A closure runs under its record's lock and never
 /// calls back into the table. The table lock is held only to find, insert or remove a record, or to walk it one record
-/// at a time, so two processes' commits never wait on each other.
+/// at a time, so two processes' commits never wait on each other. The live window table is locked before the table and
+/// never under a record's lock.
 #[derive(Default)]
 pub(super) struct ProcessRecords {
     records: RwLock<hashbrown::HashMap<ProcessId, Slot>>,
+    /// Each client session's numbered live frames, by session id, outside the records: the session's stream door and the
+    /// publish path write them, its end takes them (EXEC-DIST-9). Whether a session exists is not read from it.
+    live_windows: RwLock<HashMap<String, orbital_core_base::sync::Mutex<super::LiveFrames>>>,
     /// The live frames of an ended session that were not yet sent, by client, with the kernel clock (ms) at its end: kept
     /// for the declared reconnect window, then dropped (EXEC-DIST-9, `KernelConfig::live_reconnect_window_ms`).
     ended_live: RwLock<HashMap<String, (super::LiveFrames, f64)>>,
@@ -503,41 +506,70 @@ impl ProcessRecords {
         let _ = self.write_existing(process, |record| record.states.reset_trait(trait_def, Some(row), now_ms));
     }
 
-    /// Resumes the live window of `client` in the record of `key`, made from `kept` when it has none; its cursor.
+    /// Resumes the live window of `client`, the session of `key`, made from `kept` when it has none; its cursor. The
+    /// session's record is made when it has none: an open stream's session exists.
     pub(super) fn resume_live(&self, key: &SessionKey, kept: Option<super::LiveFrames>, boot_id: &str, capacity: usize, client: &str, since: Option<&str>) -> u64 {
-        self.write(key, |record| {
-            if record.live.is_none() {
-                record.live = kept.map(Box::new);
+        let mut kept = kept;
+        loop {
+            {
+                let mut windows = self.live_windows.write();
+                if self.holds(ProcessRef::of(key)) {
+                    let window = windows.entry(client.to_string()).or_insert_with(|| {
+                        orbital_core_base::sync::Mutex::new(kept.take().unwrap_or_else(|| super::LiveFrames::new(boot_id, capacity)))
+                    });
+                    return window.get_mut().resume(client, since);
+                }
             }
-            record.live.get_or_insert_with(|| Box::new(super::LiveFrames::new(boot_id, capacity))).resume(client, since)
-        })
+            // The record is made with no window guard held: a session's own turn may hold its record.
+            self.write(key, |_| ());
+        }
     }
 
-    /// Gives the record of `process` a live window when it has a record and none.
-    pub(super) fn open_live_window(&self, process: ProcessRef<'_>, boot_id: &str, capacity: usize) {
-        self.write_existing(process, |record| {
-            record.live.get_or_insert_with(|| Box::new(super::LiveFrames::new(boot_id, capacity)));
-        });
+    /// Gives `client` a live window when its process `process` has a record and it has none.
+    pub(super) fn open_live_window(&self, process: ProcessRef<'_>, client: &str, boot_id: &str, capacity: usize) {
+        if self.live_windows.read().contains_key(client) {
+            return;
+        }
+        let mut windows = self.live_windows.write();
+        if self.holds(process) {
+            windows.entry(client.to_string()).or_insert_with(|| orbital_core_base::sync::Mutex::new(super::LiveFrames::new(boot_id, capacity)));
+        }
     }
 
-    /// Admits `item` to the live window of the record of `process`; whether it had one.
-    pub(super) fn admit_live(&self, process: ProcessRef<'_>, item: crate::effects::LiveBroadcastItem) -> bool {
-        self.write_existing(process, |record| record.live.as_mut().map(|frames| frames.admit(item))).flatten().is_some()
+    /// `f` over the live window of `client`, when it has one.
+    fn with_live<R>(&self, client: &str, f: impl FnOnce(&mut super::LiveFrames) -> R) -> Option<R> {
+        self.live_windows.read().get(client).map(|window| f(&mut window.lock()))
     }
 
-    /// Keeps `error` for the next read of the live window of the record of `process`; whether it had one.
-    pub(super) fn fail_live(&self, process: ProcessRef<'_>, error: super::KernelError) -> bool {
-        self.write_existing(process, |record| record.live.as_mut().map(|frames| frames.fail(error))).flatten().is_some()
+    /// The clients holding a live window.
+    pub(super) fn live_clients(&self) -> Vec<String> {
+        self.live_windows.read().keys().cloned().collect()
     }
 
-    /// The next live frame after `cursor` for `client` in the record of `process`, or the failure its window keeps.
-    pub(super) fn next_live(&self, process: ProcessRef<'_>, client: &str, cursor: u64) -> Result<Option<(u64, String, crate::effects::LiveBroadcastItem)>, super::KernelError> {
-        let read = self.write_existing(process, |record| {
-            let Some(frames) = record.live.as_mut() else { return Ok(None) };
-            match frames.take_failure() {
-                Some(error) => Err(error),
-                None => Ok(frames.next_after(client, cursor)),
-            }
+    /// Admits `item` to the live window of `client`; whether it had one.
+    pub(super) fn admit_live(&self, client: &str, item: crate::effects::LiveBroadcastItem) -> bool {
+        self.with_live(client, |frames| frames.admit(item)).is_some()
+    }
+
+    /// Keeps `error` for the next read of the live window of `client`; whether it had one.
+    pub(super) fn fail_live(&self, client: &str, error: super::KernelError) -> bool {
+        self.with_live(client, |frames| frames.fail(error)).is_some()
+    }
+
+    pub(super) fn live_failed(&self, client: &str) -> bool {
+        self.with_live(client, |frames| frames.failed()).unwrap_or(false)
+    }
+
+    /// How many frames the live window of `client` keeps.
+    pub(super) fn live_kept(&self, client: &str) -> usize {
+        self.with_live(client, |frames| frames.kept()).unwrap_or(0)
+    }
+
+    /// The next live frame after `cursor` for `client`, or the failure its window keeps.
+    pub(super) fn next_live(&self, client: &str, cursor: u64) -> Result<Option<(u64, String, crate::effects::LiveBroadcastItem)>, super::KernelError> {
+        let read = self.with_live(client, |frames| match frames.take_failure() {
+            Some(error) => Err(error),
+            None => Ok(frames.next_after(client, cursor)),
         });
         read.unwrap_or(Ok(None))
     }
@@ -677,7 +709,6 @@ impl ProcessRecords {
         self.write_existing(ProcessRef::of(session), |record| std::mem::take(&mut record.removed_rows)).unwrap_or_default()
     }
 
-    /// Drops the record of `session`, with every table it holds, and answers it.
     pub(super) fn keep_ended_live(&self, client: &str, frames: super::LiveFrames, ended_at: f64) {
         self.ended_live.write().insert(client.to_string(), (frames, ended_at));
     }
@@ -696,8 +727,12 @@ impl ProcessRecords {
         self.ended_live.write().remove(client).map(|(frames, _)| frames)
     }
 
-    pub(super) fn drop_session(&self, session: &SessionKey) -> Option<ProcessState> {
-        self.drop_process(ProcessRef::of(session))
+    /// Drops the record of `session`, with every table it holds, and the live window of `client`, its id, under one hold
+    /// of the window table: a stream opening meanwhile resumes neither. Answers both.
+    pub(super) fn end_session_record(&self, session: &SessionKey, client: &str) -> (Option<ProcessState>, Option<super::LiveFrames>) {
+        let mut windows = self.live_windows.write();
+        let window = windows.remove(client).map(orbital_core_base::sync::Mutex::into_inner);
+        (self.drop_process(ProcessRef::of(session)), window)
     }
 
     /// Link guest `handle` to the process `owner`.
@@ -1467,16 +1502,16 @@ pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionK
     contain("sockets", &mut || sockets.end_session(id));
     let mut dropped = Dropped::default();
     let mut record = None;
-    contain("instances", &mut || record = records.drop_session(session));
+    let mut window = None;
+    contain("instances", &mut || (record, window) = records.end_session_record(session, id));
+    contain("live frames", &mut || {
+        if let Some(frames) = window.take().filter(|frames| frames.has_unsent()) {
+            records.keep_ended_live(id, frames, now);
+        }
+    });
     let Some(mut record) = record else {
         return dropped;
     };
-    let mut unsent = record.live.take().filter(|frames| frames.has_unsent());
-    contain("live frames", &mut || {
-        if let Some(frames) = unsent.take() {
-            records.keep_ended_live(id, *frames, now);
-        }
-    });
     contain("held instances", &mut || {
         for state in record.states.instances() {
             dropped.held.insert(state.trait_name.clone());
@@ -2106,6 +2141,63 @@ mod session_end_tests {
         assert_eq!(dropped_without("waiting rows"), (true, false));
         assert_eq!(dropped_without("held instances"), (false, true));
         assert_eq!(dropped_without("live frames"), (true, true));
+    }
+
+    fn end_session_tables(kernel: &RuntimeKernel, session: &str) {
+        let tables = InstanceTables {
+            records: Arc::clone(&kernel.records),
+            #[cfg(feature = "wire-drivers")]
+            sockets: Arc::clone(&kernel.tls),
+        };
+        drop_session_instances(&tables, &key(session), 0.0, |_, work| work());
+    }
+
+    fn give_window(kernel: &RuntimeKernel, session: &str) {
+        let session_key = key(session);
+        kernel.records.set_theme(&session_key, Some("dark".into()));
+        kernel.records.open_live_window(ProcessRef::of(&session_key), session, "boot", 4);
+        assert_eq!(kernel.records.live_clients(), vec![session.to_string()], "control: the session holds a window");
+    }
+
+    #[test]
+    fn control_a_session_end_with_no_stream_opening_takes_its_window() {
+        let kernel = kernel();
+        give_window(&kernel, "ana");
+        end_session_tables(&kernel, "ana");
+        assert!(kernel.records.live_clients().is_empty());
+    }
+
+    /// EXEC-DIST-9: the end is stopped between taking the record out of the table and finishing, and a stream opens there.
+    #[test]
+    fn a_stream_opening_while_its_sessions_end_runs_keeps_a_window() {
+        let kernel = kernel();
+        kernel.register_schema(keyed_rows_schema(false)).unwrap();
+        give_window(&kernel, "ana");
+        let ana = key("ana");
+        let process = ProcessRef::of(&ana);
+        let slot = kernel.records.slot(&process).expect("the record");
+        let held = slot.read();
+        let ending = Arc::clone(&kernel);
+        let end = std::thread::spawn(move || end_session_tables(&ending, "ana"));
+        let bound = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while kernel.records.slot(&process).is_some() {
+            assert!(std::time::Instant::now() < bound, "the end never took the record out");
+            std::thread::yield_now();
+        }
+        let opening = Arc::clone(&kernel);
+        let open = std::thread::spawn(move || opening.open_live_stream("ana", None).expect("the stream opens"));
+        // A stream that does not wait for the end finishes inside this pause; one that does is still waiting after it.
+        let pause = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !open.is_finished() && std::time::Instant::now() < pause {
+            std::thread::yield_now();
+        }
+        drop(held);
+        end.join().expect("the end");
+        let mut stream = open.join().expect("the open");
+        assert_eq!(kernel.records.live_clients(), vec!["ana".to_string()], "the end took the window the open stream reads");
+        let item = crate::effects::LiveBroadcastItem::call_message("ONE".to_string(), Value::Null, "Src".to_string(), Some("ana".to_string()));
+        assert_eq!(kernel.live_publish(&item), vec!["ana".to_string()]);
+        assert_eq!(stream.next(&kernel).expect("the stream reads").map(|frame| frame.item.event).as_deref(), Some("ONE"));
     }
 
     /// EXEC-DIST-9: a panic deleting one keyed row's entity row leaves no other row of the session undeleted.

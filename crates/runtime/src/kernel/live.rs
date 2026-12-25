@@ -326,7 +326,7 @@ impl LiveStream {
     /// The client's next frame after the last this stream sent; `None` until another is published. A viewer that could
     /// not be read when an item was published is an error.
     pub fn next(&mut self, kernel: &RuntimeKernel) -> Result<Option<LiveFrame>, KernelError> {
-        let Some((n, id, item)) = kernel.live_next(&self.client, self.cursor)? else { return Ok(None) };
+        let Some((n, id, item)) = kernel.records.next_live(&self.client, self.cursor)? else { return Ok(None) };
         self.cursor = n;
         Ok(Some(LiveFrame { id, item }))
     }
@@ -334,7 +334,7 @@ impl LiveStream {
 
 impl RuntimeKernel {
     /// Open a live stream of `client`, resumed after the frame `since` names (the last the client applied). The client's
-    /// window is made by its first stream or by the first frame addressed to it, and kept with its session record, so frames published while it has no stream
+    /// window is made by its first stream or by the first frame addressed to it, and kept beside the session records, so frames published while it has no stream
     /// open are sent on the next one; the session's end drops it, and a stream does not overtake an end already asked
     /// for, as a mount does not (EXEC-DIST-9). `None` for a reserved session id, or when an asked end could not run.
     pub fn open_live_stream(&self, client: &str, since: Option<&str>) -> Option<LiveStream> {
@@ -435,22 +435,17 @@ impl RuntimeKernel {
                 open
             });
         }
-        let mut holders = Vec::new();
-        self.records.each(|key, record| {
-            if let (process::ProcessId::Session(viewer), Some(_)) = (key, record.live.as_ref()) {
-                holders.push(viewer.to_string());
-            }
-        });
+        let mut holders = self.records.live_clients();
         holders.retain(|client| {
             if self.session_lives.end_asked(client) {
                 tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = "session-end-asked", "item not published");
                 return false;
             }
             match self.live_item_to(item, client) {
-                Ok(item) => item.is_some_and(|item| self.live_admit(client, item)),
+                Ok(item) => item.is_some_and(|item| self.records.admit_live(client, item)),
                 Err(error) => {
                     tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = "viewer-or-row-unjudged", "item withheld, failure kept for the stream");
-                    self.live_fail(client, error)
+                    self.records.fail_live(client, error)
                 }
             }
         });
@@ -695,7 +690,7 @@ impl RuntimeKernel {
             tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = "client-id-not-a-table-key", "no live window held");
             return;
         };
-        self.records.open_live_window(dispatch_scope::ProcessRef::of(&key), &live_boot_id(), LIVE_FRAME_CAPACITY);
+        self.records.open_live_window(dispatch_scope::ProcessRef::of(&key), client, &live_boot_id(), LIVE_FRAME_CAPACITY);
     }
 
     /// Whether `client`'s stream has something to read for `item`: the item was published to its window, or a failure was.
@@ -704,7 +699,7 @@ impl RuntimeKernel {
             tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = "session-end-asked", "item does not reach");
             return false;
         }
-        self.live_failed(client)
+        self.records.live_failed(client)
             || match self.live_item_to(item, client) {
                 Ok(item) => item.is_some(),
                 Err(_) => {
@@ -714,39 +709,9 @@ impl RuntimeKernel {
             }
     }
 
-    fn live_fail(&self, client: &str, error: KernelError) -> bool {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else {
-            tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = "client-id-not-a-table-key", "failure not kept");
-            return false;
-        };
-        self.records.fail_live(dispatch_scope::ProcessRef::of(&key), error)
-    }
-
-    fn live_failed(&self, client: &str) -> bool {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else { return false };
-        self.records.read(&key, |record| record.live.as_deref().is_some_and(LiveFrames::failed)).unwrap_or(false)
-    }
-
-    fn live_admit(&self, client: &str, item: LiveBroadcastItem) -> bool {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else {
-            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = "client-id-not-a-table-key", "item not admitted");
-            return false;
-        };
-        self.records.admit_live(dispatch_scope::ProcessRef::of(&key), item)
-    }
-
-    fn live_next(&self, client: &str, cursor: u64) -> Result<Option<(u64, String, LiveBroadcastItem)>, KernelError> {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else {
-            tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = "client-id-not-a-table-key", "no next frame");
-            return Ok(None);
-        };
-        self.records.next_live(dispatch_scope::ProcessRef::of(&key), client, cursor)
-    }
-
     /// How many frames `client`'s window keeps.
     pub fn live_kept(&self, client: &str) -> usize {
-        let Some(key) = dispatch_scope::table_key(Some(client)) else { return 0 };
-        self.records.read(&key, |record| record.live.as_deref().map_or(0, LiveFrames::kept)).unwrap_or(0)
+        self.records.live_kept(client)
     }
 }
 
@@ -1179,6 +1144,18 @@ mod tests {
         let (id, event) = sent(&kernel, &mut stream).expect("a frame");
         assert_eq!(event, "SHOWN");
         assert!(id.ends_with("-1"), "{id}");
+    }
+
+    #[test]
+    fn a_frame_addressed_to_a_session_with_a_record_makes_its_window_and_the_window_table_makes_no_session() {
+        let kernel = kernel();
+        let ana = dispatch_scope::table_key(Some("ana")).unwrap();
+        kernel.records.set_theme(&ana, Some("dark".into()));
+        assert_eq!(kernel.live_publish(&item_for("ONE", "ana")), vec!["ana".to_string()]);
+        assert_eq!(kernel.live_kept("ana"), 1);
+        assert!(kernel.live_publish(&item_for("ONE", "ben")).is_empty(), "control: no record, no window");
+        assert_eq!(kernel.live_kept("ben"), 0);
+        assert!(!kernel.records.holds(dispatch_scope::ProcessRef::of(&dispatch_scope::table_key(Some("ben")).unwrap())), "control: and no record");
     }
 
     #[test]
