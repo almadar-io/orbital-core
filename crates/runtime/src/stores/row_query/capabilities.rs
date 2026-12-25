@@ -225,6 +225,10 @@ pub struct WriteCapabilities {
     /// holds no write semantics and the kernel runs every write form itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_rows: Option<bool>,
+    /// The driver's writes to one store must run one at a time: the kernel sends each after the one before it has
+    /// left (EXEC-STORE-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_writes: Option<bool>,
 }
 
 impl WriteCapabilities {
@@ -243,6 +247,7 @@ impl WriteCapabilities {
             atomic_batch: true,
             rekey: None,
             commit_rows: None,
+            serial_writes: None,
         }
     }
 }

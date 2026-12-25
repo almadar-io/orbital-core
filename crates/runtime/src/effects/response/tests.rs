@@ -779,8 +779,32 @@ fn a_dispatch_option_record_naming_a_route_is_a_mount_of_its_seeds() {
     let request = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(seeded)).expect("parses");
     assert_eq!(request.mount.map(|m| m.len()), Some(1), "control: a route with seeds keeps them");
     assert_eq!(request.event, "INIT");
-    let no_route = serde_json::json!({ "event": "", "mount": [] });
-    assert!(super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(no_route)).is_err(), "control: no event and no route is still no request");
+}
+
+#[test]
+fn a_mount_of_no_seeds_with_no_event_is_a_request() {
+    // The client kernel's session leg, as std-guest-session forwards it.
+    let options = serde_json::json!({ "event": "", "mount": [], "route": "", "clientId": "c1" });
+    let request = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(options)).expect("a mount of no seeds parses");
+    assert_eq!(request.event, "");
+    assert_eq!(request.mount, Some(Vec::new()), "it stays a mount of no traits");
+    assert_eq!(request.route, None);
+}
+
+#[test]
+fn a_reseed_of_only_client_seeds_with_no_event_is_a_request() {
+    // A reseed whose seeds the browser all runs itself names none of them, and carries no traits or rows.
+    let options = serde_json::json!({ "event": "", "entityId": "", "mount": [], "traits": [], "entityByTrait": {}, "clientId": "c1" });
+    let request = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(options)).expect("an empty reseed parses");
+    assert_eq!(request.event, "");
+    assert_eq!(request.mount_batch(), Some(&[][..]));
+}
+
+#[test]
+fn control_a_dispatch_with_no_event_and_no_lifecycle_field_is_still_refused() {
+    let options = serde_json::json!({ "event": "", "route": "", "unmount": [], "clientId": "c1" });
+    let refused = super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(options)).unwrap_err();
+    assert!(refused.starts_with("program/dispatch: not an event request: "), "{refused}");
 }
 
 #[test]
@@ -792,8 +816,8 @@ fn a_dispatch_option_record_carrying_seeds_and_no_event_is_a_mount_of_its_seeds(
     assert_eq!(request.event, "", "a mount batch names no event");
     let unmount = serde_json::json!({ "event": "", "unmount": ["T"], "clientId": "c1" });
     assert!(super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(unmount)).is_ok(), "an unmount-only leg is a request");
-    let bare = serde_json::json!({ "event": "", "mount": [], "unmount": [] });
-    assert!(super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(bare)).is_err(), "control: no event, no seeds and no route is still no request");
+    let frames = serde_json::json!({ "framesSince": 0, "clientId": "c1" });
+    assert!(super::EventRequest::from_dispatch(serde_json::json!({}), dispatch_options(frames)).is_ok(), "a frames ask with no event is a request");
 }
 
 #[test]

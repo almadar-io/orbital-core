@@ -75,6 +75,25 @@ impl RuntimeKernel {
         self.owner_pool().mail(owner, OwnerMessage::Completion(run));
     }
 
+    /// Send `pass` in its turn: a write to stores its driver writes one at a time waits for the earlier ones
+    /// ([`super::store_park::StoreCalls::send_in_turn`]); every other pass is sent now.
+    pub(crate) fn send_driver_pass_in_turn(&self, pass: super::store_park::DriverPass, request: &crate::resumable::IoRequest) {
+        if !(self.store_calls.declares_serial() && matches!(request, crate::resumable::IoRequest::WriteRows { .. })) {
+            return self.send_driver_pass(pass);
+        }
+        let pool = Arc::clone(self.owner_pool());
+        let key = pass.call.key().to_string();
+        let origin = pass.origin.clone();
+        self.store_calls.send_in_turn(
+            &key,
+            &origin,
+            Box::new(move || {
+                let frame = ProcessId::store_call(pass.call.key());
+                pool.mail(frame, OwnerMessage::Pass(Box::new(pass)));
+            }),
+        );
+    }
+
     /// Run the first pass of a store ask's driver as the first message of the ask's frame mailbox (EXEC-STORE-4), so every
     /// completion of the frame's asks runs after the pass has ended; the mailbox steps on the row kernel the frame's key
     /// chose.

@@ -321,12 +321,10 @@ impl EventRequest {
         // A route opens a mount batch (EXEC-SEED-7): an absent mount is the mount of no traits, whose event is none.
         if request.contains_key("route") {
             request.entry("mount".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
-            request.entry("event".to_string()).or_insert_with(|| serde_json::Value::String(String::new()));
         }
-        // Seeds or an unmount with no event are a mount batch too (EXEC-SEED-7), as a page change forwards them.
-        if request.contains_key("mount") && option("mount").is_some_and(|m| m.as_array().is_some_and(|a| !a.is_empty()))
-            || request.contains_key("unmount")
-        {
+        // A lifecycle request (a mount list, even empty; a route; an unmount; a frames ask) may name no event, as the
+        // HTTP routes accept it (EXEC-SEED-7).
+        if ["mount", "route", "unmount", "framesSince"].iter().any(|key| request.contains_key(*key)) {
             request.entry("event".to_string()).or_insert_with(|| serde_json::Value::String(String::new()));
         }
         if option("viewer").is_some_and(|v| !v.is_null()) {

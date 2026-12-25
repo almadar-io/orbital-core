@@ -55,6 +55,7 @@ mod exec_step_conformance;
 mod exec_store_fetch_group_drivers;
 mod exec_store_resolve_parks;
 mod exec_store_row_query_pushdown;
+mod exec_store_serial_writes;
 mod exec_tick_conformance;
 mod exec_tick_tick_applies_to_states;
 mod exec_tick_tick_browser_leg;

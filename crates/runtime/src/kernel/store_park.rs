@@ -144,6 +144,23 @@ struct OpenCall {
     opened_ms: f64,
     /// Logged once as open past [`OPEN_CALL_REPORT_MS`].
     reported: bool,
+    /// The stores this call writes that its driver writes one at a time (`serialWrites`); empty for any other call.
+    serial: Vec<Box<str>>,
+    /// The sending of the call's driver pass, kept while another write [`blocks`] it.
+    held: Option<Held>,
+    /// The stores of `serial` a kept pass takes its turn on: all but those an open write that caused this one holds.
+    waits_on: Vec<Box<str>>,
+    /// The call's driver pass was sent.
+    sent: bool,
+}
+
+/// The sending of a driver pass that waits its turn.
+type Held = Box<dyn FnOnce() + Send>;
+
+/// `other` holds up a write of `driver` to `stores` (EXEC-STORE-4): it writes one of them through the same driver and
+/// either opened first or is already at its driver. The one rule both the sending and the releasing read.
+fn blocks(other: &OpenCall, opened_first: bool, driver: &str, stores: &[Box<str>]) -> bool {
+    other.driver == driver && (opened_first || other.sent) && other.serial.iter().any(|store| stores.contains(store))
 }
 
 /// A call dropped with callers still waiting (its table went with the kernel) ends them: an ask never waits forever.
@@ -168,6 +185,12 @@ pub(crate) struct StoreCalls {
     tap: Arc<Mutex<Option<Tap>>>,
     /// The landed reads kept for the `maxAgeMs` their reply carries (EXEC-STORE-8).
     kept: Arc<Mutex<KeptReads>>,
+    /// How many open calls hold their driver pass: written under `open`'s lock, read off it where a call leaves, so
+    /// a program with no serial driver takes no lock there.
+    held: Arc<core::sync::atomic::AtomicUsize>,
+    /// The entity types whose driver declared `serialWrites`, set at registration.
+    serial_entities: Arc<Mutex<Vec<Box<str>>>>,
+    declares_serial: Arc<core::sync::atomic::AtomicBool>,
 }
 
 /// The kept reads, indexed by [`KeptReads::hash_of`]; [`same_read`] alone decides which one answers.
@@ -336,11 +359,18 @@ impl StoreCalls {
             let down = Down::ReRegistered(format!("store driver {} was registered again before it replied to ask {}", call.driver, call.key));
             end_callers(call, &down);
         }
+        // The ended calls' kept passes went with them; the count is read again.
+        self.send_released();
     }
 
     /// The program was registered again: every open call ends, whatever its driver, each asker failing with the ask named.
     pub(crate) fn end_all(&self) {
-        let ended: Vec<OpenCall> = std::mem::take(&mut *self.open.lock());
+        let ended: Vec<OpenCall> = {
+            let mut open = self.open.lock();
+            // Every kept pass goes with its call.
+            self.held.store(0, core::sync::atomic::Ordering::Relaxed);
+            std::mem::take(&mut *open)
+        };
         self.kept.lock().reads.clear();
         for call in ended {
             tracing::debug!(key = %call.key, driver = %call.driver, "store-call: the program was registered again");
@@ -357,6 +387,7 @@ impl StoreCalls {
     pub(crate) fn call_for(&self, ask: &StoreAsk, origin: &Origin, declines: impl Fn(&str) -> bool) -> StoreCall {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
+        let serial = self.serial_of(&ask.request);
         let mut open = self.open.lock();
         if let IoRequest::WriteRows { batch, .. } = &ask.request {
             for call in open.iter_mut() {
@@ -408,7 +439,7 @@ impl StoreCalls {
                 }
             }
         }
-        Self::open(&mut open, ask, shares, now, landing, origin.clone())
+        Self::open(&mut open, ask, shares, now, landing, origin.clone(), serial)
     }
 
     /// The works of every asker the open call `key` answers; the root origin once it has ended.
@@ -481,11 +512,13 @@ impl StoreCalls {
     pub(crate) fn own(&self, ask: &StoreAsk) -> StoreCall {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
+        let serial = self.serial_of(&ask.request);
         let mut open = self.open.lock();
-        Self::open(&mut open, ask, false, now, landing, Origin::root())
+        Self::open(&mut open, ask, false, now, landing, Origin::root(), serial)
     }
 
-    fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, shares: bool, opened_ms: f64, landing: Option<Landing>, origin: Origin) -> StoreCall {
+    /// `serial` is set here, under the lock that orders the calls: a later call always finds an earlier write marked.
+    fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, shares: bool, opened_ms: f64, landing: Option<Landing>, origin: Origin, serial: Vec<Box<str>>) -> StoreCall {
         let slot = Arc::new(StoreSlot::new(String::new(), landing));
         open.push(OpenCall {
             key: ask.key.clone(),
@@ -499,8 +532,110 @@ impl StoreCalls {
             work: Vec::new(),
             opened_ms,
             reported: false,
+            serial,
+            held: None,
+            waits_on: Vec::new(),
+            sent: false,
         });
         StoreCall { key: ask.key.clone(), slot, follows: false }
+    }
+
+    /// `entity_type`'s driver declared (or no longer declares) that its writes to one store run one at a time
+    /// (`serialWrites`): read when a call opens.
+    pub(crate) fn declare_serial(&self, entity_type: &str, serial: bool) {
+        let mut declared = self.serial_entities.lock();
+        declared.retain(|entity| &**entity != entity_type);
+        if serial {
+            declared.push(Box::from(entity_type));
+        }
+        self.declares_serial.store(!declared.is_empty(), core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Some driver declared `serialWrites`: a program with none never takes the path that keeps a pass.
+    pub(crate) fn declares_serial(&self) -> bool {
+        self.declares_serial.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The stores `request` writes whose driver writes them one at a time; none for a read.
+    fn serial_of(&self, request: &IoRequest) -> Vec<Box<str>> {
+        let IoRequest::WriteRows { collections, .. } = request else {
+            return Vec::new();
+        };
+        if !self.declares_serial() {
+            return Vec::new();
+        }
+        let declared = self.serial_entities.lock();
+        collections.iter().filter(|(entity, _)| declared.iter().any(|d| **d == **entity)).map(|(_, store)| Box::from(store.as_str())).collect()
+    }
+
+    /// Send `key`'s driver pass in its turn (EXEC-STORE-4). A write to stores its driver writes one at a time is kept
+    /// until every earlier open write of one of them by that driver has left `open`; `send` runs then, off the calls'
+    /// lock. A write the work of such an earlier call makes (`origin` is part of its frame) is sent now, ahead of
+    /// whatever else waits: the call that made it cannot leave before it.
+    pub(crate) fn send_in_turn(&self, key: &str, origin: &Origin, send: Held) {
+        let send = {
+            let mut open = self.open.lock();
+            match open.iter().position(|call| call.key == key) {
+                None => Some(send),
+                Some(at) => {
+                    let driver = open[at].driver.as_str();
+                    // Store by store: a store an open write that caused this one holds is not waited on.
+                    let waits_on: Vec<Box<str>> = open[at]
+                        .serial
+                        .iter()
+                        .filter(|store| {
+                            !open[..at].iter().any(|before| {
+                                before.driver == driver
+                                    && before.serial.contains(*store)
+                                    && origin.part_of(&super::process::Work::Frame(Arc::from(before.key.as_str())))
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    let waits = open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, driver, &waits_on));
+                    let call = &mut open[at];
+                    if waits {
+                        tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its write waits for another");
+                        call.held = Some(send);
+                        call.waits_on = waits_on;
+                        self.held.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        None
+                    } else {
+                        call.sent = true;
+                        Some(send)
+                    }
+                }
+            }
+        };
+        if let Some(send) = send {
+            send();
+        }
+    }
+
+    /// Send the kept passes whose turn has come: called wherever a call leaves `open`.
+    fn send_released(&self) {
+        if self.held.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let ready: Vec<Held> = {
+            let mut open = self.open.lock();
+            let mut ready = Vec::new();
+            for at in 0..open.len() {
+                let call = &open[at];
+                let waits = call.held.is_none()
+                    || open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, &call.driver, &call.waits_on));
+                if !waits {
+                    let call = &mut open[at];
+                    call.sent = true;
+                    ready.extend(call.held.take());
+                }
+            }
+            self.held.store(open.iter().filter(|call| call.held.is_some()).count(), core::sync::atomic::Ordering::Relaxed);
+            ready
+        };
+        for send in ready {
+            send();
+        }
     }
 
     /// Every caller of `key` has `outcomes`: the driver replied in its own run, or failed (no reply).
@@ -517,6 +652,7 @@ impl StoreCalls {
         };
         if let Some((call, outcomes)) = landed {
             deliver(call, &outcomes);
+            self.send_released();
         }
     }
 
@@ -528,6 +664,7 @@ impl StoreCalls {
         };
         if let Some(call) = failed {
             end_callers(call, down);
+            self.send_released();
         }
     }
 
@@ -543,6 +680,7 @@ impl StoreCalls {
         };
         if let Some(settled) = settled {
             deliver(settled, &Arc::default());
+            self.send_released();
         }
     }
 
@@ -569,6 +707,7 @@ impl StoreCalls {
         for call in landed {
             deliver(call, &outcomes);
         }
+        self.send_released();
     }
 
     /// The driver's work for call `key` deferred the host ask `work`: the call waits for it too.
@@ -599,6 +738,7 @@ impl StoreCalls {
         };
         if let Some(settled) = settled {
             deliver(settled, &Arc::default());
+            self.send_released();
         }
     }
 }
@@ -1296,5 +1436,276 @@ mod tests {
         let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root(), |_| false);
         let _lead = parked_read(&calls, "s1", "Project", "p1");
         assert!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| false).follows());
+    }
+
+    /// The keys whose driver pass was sent, in the order they were sent.
+    type Sent = Arc<Mutex<Vec<&'static str>>>;
+
+    /// Calls whose driver writes `entities` one store at a time.
+    fn serial_calls(entities: &[&str]) -> StoreCalls {
+        let calls = StoreCalls::default();
+        for entity in entities {
+            calls.declare_serial(entity, true);
+        }
+        calls
+    }
+
+    fn opened(calls: &StoreCalls, key: &str, request: IoRequest) -> StoreCall {
+        calls.call_for(&ask(key, request), &Origin::root(), |_| false)
+    }
+
+    fn send_from(calls: &StoreCalls, sent: &Sent, key: &'static str, origin: &Origin) {
+        let sent = Arc::clone(sent);
+        calls.send_in_turn(key, origin, Box::new(move || sent.lock().push(key)));
+    }
+
+    fn send(calls: &StoreCalls, sent: &Sent, key: &'static str) {
+        send_from(calls, sent, key, &Origin::root());
+    }
+
+    fn keys(sent: &Sent) -> Vec<&'static str> {
+        sent.lock().clone()
+    }
+
+    #[test]
+    fn the_later_of_two_writes_to_a_serial_store_is_kept_even_when_it_asks_to_be_sent_first() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "b");
+        assert!(keys(&sent).is_empty());
+        send(&calls, &sent, "a");
+        assert_eq!(keys(&sent), ["a"]);
+        calls.land("a", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_kept_write_is_sent_when_the_write_before_it_fails() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "a");
+        send(&calls, &sent, "b");
+        assert_eq!(keys(&sent), ["a"]);
+        calls.fail_call("a", &Down::Ended("failed".to_string()));
+        assert_eq!(keys(&sent), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_kept_write_is_sent_when_the_write_before_it_parks_with_no_work() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "a");
+        send(&calls, &sent, "b");
+        assert_eq!(keys(&sent), ["a"]);
+        calls.park(&a);
+        assert_eq!(keys(&sent), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_kept_write_is_sent_when_the_last_booked_work_of_the_write_before_it_is_answered() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "a");
+        send(&calls, &sent, "b");
+        calls.book("a", "w-a");
+        calls.park(&a);
+        assert_eq!(keys(&sent), ["a"]);
+        drop(calls.booked("a", "w-a"));
+        assert_eq!(keys(&sent), ["a", "b"]);
+    }
+
+    #[test]
+    fn three_writes_are_sent_one_after_another_in_the_order_they_opened() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        for key in ["a", "b", "c"] {
+            let _call = opened(&calls, key, write("Project"));
+        }
+        for key in ["c", "b", "a"] {
+            send(&calls, &sent, key);
+        }
+        assert_eq!(keys(&sent), ["a"]);
+        calls.land("a", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["a", "b"]);
+        calls.land("b", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_write_made_by_the_work_of_an_open_write_is_sent_ahead_of_a_kept_one() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _w1 = opened(&calls, "w1", write("Project"));
+        send(&calls, &sent, "w1");
+        let _w2 = opened(&calls, "w2", write("Project"));
+        send(&calls, &sent, "w2");
+        let inside = Origin::root().also(super::super::process::Work::Frame(Arc::from("w1")));
+        let _n = calls.call_for(&ask("n", write("Project")), &inside, |_| false);
+        send_from(&calls, &sent, "n", &inside);
+        assert_eq!(keys(&sent), ["w1", "n"]);
+        calls.land("n", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["w1", "n"]);
+        calls.land("w1", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["w1", "n", "w2"]);
+    }
+
+    #[test]
+    fn control_writes_to_a_store_no_driver_declared_serial_are_all_sent_at_once() {
+        let (calls, sent) = (StoreCalls::default(), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "b");
+        send(&calls, &sent, "a");
+        assert_eq!(keys(&sent), ["b", "a"]);
+    }
+
+    #[test]
+    fn control_writes_to_two_different_serial_stores_do_not_wait_on_each_other() {
+        let (calls, sent) = (serial_calls(&["Project", "Task"]), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Task"));
+        send(&calls, &sent, "b");
+        send(&calls, &sent, "a");
+        assert_eq!(keys(&sent), ["b", "a"]);
+    }
+
+    #[test]
+    fn control_a_read_is_never_kept() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _write = opened(&calls, "w1", write("Project"));
+        let _read = opened(&calls, "s1", read("Project", "p1"));
+        send(&calls, &sent, "s1");
+        assert_eq!(keys(&sent), ["s1"]);
+    }
+
+    #[test]
+    fn registering_the_program_again_drops_the_kept_sends_and_ends_their_askers() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "a");
+        send(&calls, &sent, "b");
+        calls.end_all();
+        assert_eq!(keys(&sent), ["a"]);
+        assert!(b.reply().is_some_and(|reply| reply.is_err()));
+        assert_eq!(calls.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn an_entity_that_stops_declaring_serial_is_no_longer_ordered() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        calls.declare_serial("Project", false);
+        assert!(!calls.declares_serial());
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "b");
+        send(&calls, &sent, "a");
+        assert_eq!(keys(&sent), ["b", "a"]);
+    }
+
+    /// An origin that is part of the frame of the store ask `key`.
+    fn inside(key: &str) -> Origin {
+        Origin::root().also(super::super::process::Work::Frame(Arc::from(key)))
+    }
+
+    /// A write the work of the open write `of` makes, opened and asked to be sent.
+    fn made_by(calls: &StoreCalls, sent: &Sent, of: &str, key: &'static str, request: IoRequest) {
+        let origin = inside(of);
+        let _call = calls.call_for(&ask(key, request), &origin, |_| false);
+        send_from(calls, sent, key, &origin);
+    }
+
+    #[test]
+    fn a_kept_write_is_sent_when_the_write_before_it_is_answered_by_its_driver() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "a");
+        send(&calls, &sent, "b");
+        assert_eq!(keys(&sent), ["a"]);
+        calls.offer(&reply("a"));
+        assert_eq!(keys(&sent), ["a", "b"]);
+    }
+
+    // A write is held only by writes of its own driver, so they end together; another driver's kept write stays counted.
+    #[test]
+    fn a_kept_write_ends_unsent_with_its_driver_and_another_drivers_kept_write_is_still_released() {
+        let (calls, sent) = (serial_calls(&["Project", "Task"]), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let b = opened(&calls, "b", write("Project"));
+        for key in ["c", "d"] {
+            let _call = calls.call_for(&StoreAsk { driver: "Other".into(), ..ask(key, write("Task")) }, &Origin::root(), |_| false);
+        }
+        for key in ["a", "b", "c", "d"] {
+            send(&calls, &sent, key);
+        }
+        assert_eq!(keys(&sent), ["a", "c"]);
+        calls.end_driven_by(&["Rows".to_string()]);
+        assert!(b.reply().is_some_and(|reply| reply.is_err()));
+        assert_eq!(keys(&sent), ["a", "c"]);
+        calls.land("c", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["a", "c", "d"]);
+    }
+
+    #[test]
+    fn registering_again_leaves_no_kept_count_behind() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _a = opened(&calls, "a", write("Project"));
+        let _b = opened(&calls, "b", write("Project"));
+        send(&calls, &sent, "a");
+        send(&calls, &sent, "b");
+        calls.end_all();
+        assert_eq!(calls.held.load(core::sync::atomic::Ordering::Relaxed), 0);
+        let _c = opened(&calls, "c", write("Project"));
+        send(&calls, &sent, "c");
+        assert_eq!(keys(&sent), ["a", "c"]);
+    }
+
+    #[test]
+    fn a_kept_write_waits_for_a_write_its_predecessors_work_made_that_is_still_at_its_driver() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _w1 = opened(&calls, "w1", write("Project"));
+        send(&calls, &sent, "w1");
+        let _w2 = opened(&calls, "w2", write("Project"));
+        send(&calls, &sent, "w2");
+        made_by(&calls, &sent, "w1", "n", write("Project"));
+        assert_eq!(keys(&sent), ["w1", "n"]);
+        calls.land("w1", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["w1", "n"]);
+        calls.land("n", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["w1", "n", "w2"]);
+    }
+
+    #[test]
+    fn a_write_to_two_stores_made_by_the_work_of_a_writer_of_one_still_waits_on_the_other() {
+        let (calls, sent) = (serial_calls(&["Project", "Task"]), Sent::default());
+        let _w0 = opened(&calls, "w0", write("Project"));
+        send(&calls, &sent, "w0");
+        let _w1 = opened(&calls, "w1", write("Task"));
+        send(&calls, &sent, "w1");
+        let both = IoRequest::write_rows_in(
+            RowWriteBatch {
+                ops: ["Project", "Task"].map(|entity| RowWriteOp::Upsert { entity_type: entity.into(), data: Value::Null }).into(),
+                on_failure: RowWriteFailureMode::Atomic,
+            },
+            str::to_string,
+        );
+        made_by(&calls, &sent, "w1", "n", both);
+        assert_eq!(keys(&sent), ["w0", "w1"]);
+        calls.land("w0", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["w0", "w1", "n"]);
+    }
+
+    // Both are exempt from the store their cause holds, so neither waits for the other.
+    #[test]
+    fn two_writes_made_by_one_open_writes_work_are_both_sent_at_once() {
+        let (calls, sent) = (serial_calls(&["Project"]), Sent::default());
+        let _w1 = opened(&calls, "w1", write("Project"));
+        send(&calls, &sent, "w1");
+        made_by(&calls, &sent, "w1", "n1", write("Project"));
+        made_by(&calls, &sent, "w1", "n2", write("Project"));
+        assert_eq!(keys(&sent), ["w1", "n1", "n2"]);
     }
 }

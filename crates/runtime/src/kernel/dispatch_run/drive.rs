@@ -150,7 +150,7 @@ impl RuntimeKernel {
         // A driver's pass is the program's own work, whoever asked (P-058 L5): it never carries its asker's detachment.
         driver.run.context.carry_detached();
         self.store_calls.join_origin(call.key(), &origin);
-        self.send_driver_pass(crate::kernel::store_park::DriverPass { driver, call: call.clone(), context, origin });
+        self.send_driver_pass_in_turn(crate::kernel::store_park::DriverPass { driver, call: call.clone(), context, origin }, &ask.request);
         StoreLeg { ask, driver: None, seed, call, round: None }
     }
 

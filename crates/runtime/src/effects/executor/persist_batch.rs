@@ -54,8 +54,17 @@ impl EffectExecutor {
                 let Some(row_id) = Self::row_key(operation, None, &data) else {
                     return legacy("create-without-id");
                 };
+                // An upsert replaces the whole row, so any field rule bars the push; `@update` allows it only when
+                // it holds for this step whatever the stored row is. `@create` was judged by the plan above.
                 if operation == PersistOperation::Upsert
-                    && policies.is_some_and(|p| p.update.is_some() || !p.field_updates.is_empty())
+                    && policies.is_some_and(|p| {
+                        !p.field_updates.is_empty()
+                            || (p.update.is_some()
+                                && !matches!(
+                                    Self::write_guard(PersistOperation::Update, p.update.as_ref(), ctx, declared_required),
+                                    Ok(Some(RowPredicate::Const { value: true }))
+                                ))
+                    })
                 {
                     return legacy("upsert-with-update-rules");
                 }
@@ -873,6 +882,7 @@ mod no_handler_tests {
     struct Counting {
         rows: InMemoryPersistence,
         finds: std::sync::atomic::AtomicUsize,
+        batches: std::sync::Mutex<Vec<usize>>,
     }
 
     impl PersistenceHandler for Counting {
@@ -907,13 +917,21 @@ mod no_handler_tests {
             Some(self.rows.delete(entity_type, id).map(|()| RowWriteOutcome::Deleted { before: None }))
         }
         fn write_batch(&self, batch: &RowWriteBatch) -> Option<Result<Vec<RowWriteOutcome>, String>> {
-            let outcomes = batch.ops.iter().map(|op| match op {
+            self.batches.lock().unwrap().push(batch.ops.len());
+            let outcomes = batch.ops.iter().map(|op| -> Result<RowWriteOutcome, String> { match op {
+                RowWriteOp::Upsert { entity_type, data } => {
+                    let id = field(data, "id").unwrap_or_default();
+                    match self.rows.find(entity_type, &id)? {
+                        Some(_) => self.rows.update(entity_type, &id, data).map(|row| RowWriteOutcome::Updated { row, before: None }),
+                        None => self.rows.create(entity_type, data).map(|row| RowWriteOutcome::Created { row }),
+                    }
+                }
                 RowWriteOp::Update { entity_type, id, data, .. } => self
                     .rows
                     .update(entity_type, id, data)
                     .map(|row| RowWriteOutcome::Updated { row, before: None }),
                 _ => Err("unsupported by this test store".to_string()),
-            });
+            }});
             Some(outcomes.collect())
         }
     }
@@ -1079,6 +1097,104 @@ mod no_handler_tests {
     #[test]
     fn control_a_delete_of_an_entity_open_to_all_reads_nothing() {
         assert_eq!(unguarded_delete(serde_json::json!(true)), (false, 0));
+    }
+
+    fn program_step() -> BindingContext {
+        let mut ctx = BindingContext::new();
+        ctx.set_step_role(orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() });
+        ctx
+    }
+
+    fn viewer_step() -> BindingContext {
+        let mut ctx = BindingContext::new();
+        ctx.set_user(value(serde_json::json!({ "id": "u1" })));
+        ctx
+    }
+
+    fn program_only() -> serde_json::Value {
+        serde_json::json!(["=", "@user.program", true])
+    }
+
+    /// An upsert batch over one held row (`a`) and two new ones, under `create` and `update` rules.
+    fn upsert_batch(
+        create: serde_json::Value,
+        update: serde_json::Value,
+        field_updates: Vec<(String, orbital_core_base::schema::types::FieldUpdate)>,
+        ctx: &BindingContext,
+    ) -> (EffectResult, Arc<Counting>) {
+        let store = Arc::new(Counting::default());
+        store.rows.create("Note", &value(serde_json::json!({ "id": "a", "owner": "program", "title": "old" }))).unwrap();
+        let rule = |json: serde_json::Value| Some(crate::entity_access::Policy::new(value(json)));
+        let mut table = EntityAccessTable::new();
+        table.insert(
+            "Note".to_string(),
+            crate::entity_access::EntityAccessPolicies {
+                create: rule(create),
+                update: rule(update),
+                field_updates,
+                ..Default::default()
+            },
+        );
+        let executor = EffectExecutor::server()
+            .with_persistence(store.clone())
+            .with_entity_policies(Arc::new(orbital_core_base::sync::RwLock::new(Arc::new(table))));
+        let ops: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|id| serde_json::json!(["upsert", "Note", { "id": id, "owner": "program", "title": "new" }]))
+            .collect();
+        let effect = Effect::PersistBatch { ops: value(serde_json::Value::Array(ops)), emit: None, targets: None };
+        (executor.execute(&effect, ctx), store)
+    }
+
+    fn finds_and_batches(store: &Counting) -> (usize, Vec<usize>) {
+        (store.finds.load(std::sync::atomic::Ordering::SeqCst), store.batches.lock().unwrap().clone())
+    }
+
+    fn assert_written_row_by_row(result: &EffectResult, store: &Counting) {
+        assert!(result.is_executed(), "{result:?}");
+        let (finds, batches) = finds_and_batches(store);
+        assert!(finds >= 3, "{finds}");
+        assert!(batches.is_empty(), "{batches:?}");
+        for id in ["a", "b", "c"] {
+            assert_eq!(title_in(store, id).as_deref(), Some("new"));
+        }
+    }
+
+    fn title_in(store: &Counting, id: &str) -> Option<String> {
+        store.rows.find("Note", id).unwrap().and_then(|row| field(&row, "title"))
+    }
+
+    #[test]
+    fn a_batch_of_upserts_under_a_rule_the_step_already_satisfies_is_one_store_write() {
+        let (result, store) = upsert_batch(program_only(), program_only(), Vec::new(), &program_step());
+        assert!(result.is_executed(), "{result:?}");
+        assert_eq!(finds_and_batches(&store), (0, vec![3]));
+        assert_eq!(title_in(&store, "a").as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn control_an_upsert_whose_update_rule_reads_the_stored_row_is_written_row_by_row() {
+        let reads_row = serde_json::json!(["=", "@entity.owner", "program"]);
+        let (result, store) = upsert_batch(program_only(), reads_row, Vec::new(), &program_step());
+        assert_written_row_by_row(&result, &store);
+    }
+
+    #[test]
+    fn control_an_upsert_writing_a_ruled_field_is_written_row_by_row() {
+        let ruled = vec![(
+            "title".to_string(),
+            orbital_core_base::schema::types::FieldUpdate::Server("set by the program".to_string()),
+        )];
+        let (result, store) = upsert_batch(program_only(), program_only(), ruled, &program_step());
+        assert_written_row_by_row(&result, &store);
+    }
+
+    #[test]
+    fn control_an_upsert_by_a_viewer_who_fails_the_update_rule_is_refused() {
+        let (result, store) = upsert_batch(serde_json::json!(true), program_only(), Vec::new(), &viewer_step());
+        assert!(result.is_failed(), "{result:?}");
+        assert_eq!(title_in(&store, "a").as_deref(), Some("old"));
+        assert!(finds_and_batches(&store).1.is_empty());
     }
 
     #[test]

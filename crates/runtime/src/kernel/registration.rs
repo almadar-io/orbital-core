@@ -584,7 +584,10 @@ impl RuntimeKernel {
             match value.and_then(|v| {
                 from_json_value::<WriteCapabilities>(&v).map_err(|e| e.to_string())
             }) {
-                Ok(capabilities) => self.io.set_write_capabilities(entity_type, capabilities),
+                Ok(capabilities) => {
+                    self.store_calls.declare_serial(entity_type, capabilities.serial_writes == Some(true));
+                    self.io.set_write_capabilities(entity_type, capabilities)
+                }
                 Err(e) => {
                     tracing::error!(driver, entity = entity_type, error = %e, "kernel: store driver writeCapabilities malformed")
                 }
