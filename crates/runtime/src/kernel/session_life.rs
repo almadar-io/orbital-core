@@ -7,7 +7,8 @@ use super::request::{Opened, RequestCaller, RequestFailure};
 use super::*;
 use orbital_core_base::sync::Mutex;
 
-/// Whether a host still has work in flight for a session (a keyed completion, a stream, a subscription of its own).
+/// Whether a host still has work in flight for a session: a keyed completion or an open stream of its own. An open
+/// `program/live` only watches a program and is not work.
 pub trait SessionPending: Send + Sync {
     fn pending(&self, session: &str) -> bool;
 

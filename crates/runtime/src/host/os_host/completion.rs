@@ -855,6 +855,8 @@ pub struct Requester {
     pub(crate) subscription: bool,
     /// The ask is a trace subscription: receiving one of its items is never itself traced.
     pub(crate) trace_stream: bool,
+    /// The ask is a `program/live`: it watches a program and produces no answer, so it never keeps its session.
+    pub(crate) watches: bool,
 }
 
 impl Requester {
@@ -1008,7 +1010,8 @@ impl DispatchScope {
         let context = Arc::new(requester.context.in_lineage(lineage.clone()));
         let subscription = matches!(request, IoRequest::Os { op, .. } if op.is_stream());
         let trace_stream = matches!(request, IoRequest::Substrate { op, args, .. } if orbital_core_base::runs_on::is_trace_subscription(op, args));
-        let requester = Arc::new(Requester { receiver, context, lineage, subscription, trace_stream, ..(*requester).clone() });
+        let watches = matches!(request, IoRequest::Substrate { op, .. } if op == "program/live");
+        let requester = Arc::new(Requester { receiver, context, lineage, subscription, trace_stream, watches, ..(*requester).clone() });
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
         let request = held.as_ref().map_or(request, |(_, _, alone)| alone);
         let served = serving(request, &requester);
@@ -1077,7 +1080,7 @@ impl DispatchScope {
                 return self.requester.clone();
             }
             let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
-            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None, subscription: false, trace_stream: false });
+            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), context, ..Requester::default() });
         };
         let asked = match session.as_deref() { Some(stepped) => kernel.host_turn(Some(stepped)), None => kernel.program_turn() }.ask_context(key);
         let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
@@ -1089,7 +1092,7 @@ impl DispatchScope {
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None, subscription: false, trace_stream: false })
+        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), context, ..Requester::default() })
     }
 
     /// The store call the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
@@ -1398,9 +1401,7 @@ impl KernelCompletionSink {
                 Some(_) => crate::kernel::viewer_dispatch::RunContext::at_boundary(session),
                 None => crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false),
             }.in_lineage(lineage.clone())),
-            receiver: None,
-            subscription: false,
-            trace_stream: false,
+            ..Requester::default()
         }))
     }
 
@@ -1432,8 +1433,6 @@ impl KernelCompletionSink {
         }
     }
 
-    /// Whether a deferred key of `session` is still wanted: a pending ask, an open stream or subscription. `live` is
-    /// the keys of every open call ([`Completions::live_keys`]).
     /// Whether a finite ask (not a stream) of any requester is still open among `live`, or a completion is parked for
     /// a runner.
     pub fn finite_pending(&self, live: &[String]) -> bool {
@@ -1442,13 +1441,15 @@ impl KernelCompletionSink {
     }
 
     /// A completion counts from the moment it is mailed until its run ends, so a session is not retired between the two.
+    /// An open `program/live` is not work: it watches until its session ends, so counting it would keep that session (and
+    /// the guests it opened, which it may itself be watching) for ever. An item of it being run counts.
     pub fn session_pending(&self, session: &str, live: &[String]) -> bool {
         let mailed: Vec<String> = self.in_flight.lock().keys().cloned().collect();
         let asked = self
             .requesters
             .lock()
             .iter()
-            .any(|(key, (requester, _, _))| holds_session(requester, session) && (live.contains(key) || mailed.contains(key)));
+            .any(|(key, (requester, _, _))| holds_session(requester, session) && ((!requester.watches && live.contains(key)) || mailed.contains(key)));
         if asked {
             return true;
         }
@@ -1868,7 +1869,7 @@ fn holds_session(requester: &Requester, session: &str) -> bool {
 /// result. A viewer's own step's ask completes in that viewer's session (EXEC-DIST-9, G-ORBITAL-CORE-236).
 fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Arc<Requester>) -> Arc<Requester> {
     let Some(context) = kernel.program_wide_context(site, &requester.context) else { return requester };
-    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_call: requester.store_call.clone(), context, receiver: requester.receiver.clone(), subscription: requester.subscription, trace_stream: requester.trace_stream })
+    Arc::new(Requester { context, ..(*requester).clone() })
 }
 
 impl KernelCompletionSink {
@@ -2445,7 +2446,7 @@ mod tests {
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {
-        Requester { client_id: None, lineage: None, store_call: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)), receiver: None, subscription: false, trace_stream: false }
+        Requester { context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)), ..Requester::default() }
     }
 
     #[test]

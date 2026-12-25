@@ -4,6 +4,7 @@
 
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::{from_json_value, value_to_json};
+use orbital_core_base::os::OsOp;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -124,27 +125,35 @@ fn view_state_in(kernel: &RuntimeKernel, session: &str) -> Option<String> {
 /// `source` on the host's stream pump, as a dispatch the sink tracks: the host key it was booked under.
 fn book_stream(served: &Served, session: Option<&str>, key: &str, source: Source) -> String {
     let host_key = host_call_key(session, "View", RUNTIME_SINGLETON, key);
-    let site = CallSite {
+    let request = IoRequest::Substrate { op: "program/live".to_string(), args: Vec::new(), key: Some(host_key.clone()), site: Some(stream_site()), asker: Default::default() };
+    book(served, session, &request, source);
+    host_key
+}
+
+fn stream_site() -> CallSite {
+    CallSite {
         orbital: None,
         trait_name: "View".to_string(),
         follow_on: false,
         entity_id: RUNTIME_SINGLETON.to_string(),
         emit: CallRoutes { on_message: Some("ITEM".to_string()), ..CallRoutes::default() },
-    };
+    }
+}
+
+/// `request`, asked by a dispatch of `session`, answered by opening `source` as its stream.
+fn book(served: &Served, session: Option<&str>, request: &IoRequest, source: Source) {
     let scope = served.sink.begin_dispatch_as(session, None, session.map(Arc::from));
     let completions = Arc::clone(&served.handles.completions);
     let source = Mutex::new(Some(source));
     let inner = |request: &IoRequest| match request {
-        IoRequest::Substrate { key: Some(key), site: Some(site), .. } => {
+        IoRequest::Substrate { key: Some(key), site: Some(site), .. } | IoRequest::Os { key: Some(key), site: Some(site), .. } => {
             let next = source.lock().unwrap().take().expect("one stream per booking");
             Completions::open_substrate_stream(&completions, key, site, next)
         }
         _ => panic!("only the stream is asked"),
     };
-    let request = IoRequest::Substrate { op: "program/live".to_string(), args: Vec::new(), key: Some(host_key.clone()), site: Some(site), asker: Default::default() };
-    assert!(matches!(scope.answer(&inner, &request), IoAnswer::ServiceDeferred), "the stream opened");
+    assert!(matches!(scope.answer(&inner, request), IoAnswer::ServiceDeferred), "the stream opened");
     drop(scope);
-    host_key
 }
 
 // EXEC-DIST-9: a session that ends while its own keyed stream is open leaves no requester of that stream behind.
@@ -160,6 +169,62 @@ fn a_freed_sessions_stream_leaves_no_requester_behind() {
     until("the session's end ran", || !served.kernel.owner_work_in_flight());
     assert!(served.kernel.session_ended("v1"));
     assert_eq!(stream_requesters(&served), before, "the ended session's stream requester was kept");
+}
+
+// EXEC-DIST-9: watching is not work. A `program/live` watch ends with its session, so it never keeps a closed tab's
+// session (and the guests that session opened) alive.
+#[test]
+fn a_closed_tabs_session_ends_while_its_program_live_watch_is_still_open() {
+    let served = served();
+    let before = stream_requesters(&served);
+    let tab = served.kernel.open_session_stream("watcher");
+    touch(&served.kernel, "watcher");
+    let (_queue, source) = queued();
+    book_stream(&served, Some("watcher"), "watch", source);
+    assert_eq!(stream_requesters(&served), before + 1, "the watch is booked");
+    drop(tab);
+    until("the closed tab's session ended and its watch went", || {
+        served.kernel.settle_host_work();
+        served.kernel.session_ended("watcher") && stream_requesters(&served) == before
+    });
+}
+
+// Any other stream, such as a followed process, still keeps its closed tab's session until it ends.
+#[test]
+fn control_a_closed_tabs_session_is_kept_by_the_process_it_follows_and_ends_after_it() {
+    let served = served();
+    let tab = served.kernel.open_session_stream("runner");
+    touch(&served.kernel, "runner");
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ends = Arc::clone(&over);
+    let source: Source = Box::new(move || if ends.load(std::sync::atomic::Ordering::Acquire) { StreamPoll::Ended } else { StreamPoll::Waiting });
+    let site = stream_site();
+    let request = IoRequest::Os { op: OsOp::WatchProcess, args: Vec::new(), key: Some(host_call_key(Some("runner"), "View", RUNTIME_SINGLETON, "process")), site: Some(site), principal: None, orbital: None };
+    book(&served, Some("runner"), &request, source);
+    drop(tab);
+    served.kernel.free_quiet_sessions();
+    assert!(!served.kernel.session_ended("runner"), "the running process kept its session");
+    over.store(true, std::sync::atomic::Ordering::Release);
+    wake_streams();
+    until("the session ended once its process did", || {
+        served.kernel.free_quiet_sessions();
+        served.kernel.session_ended("runner")
+    });
+}
+
+#[test]
+fn control_a_connected_tabs_session_is_kept_with_its_program_live_watch() {
+    let served = served();
+    let before = stream_requesters(&served);
+    let _tab = served.kernel.open_session_stream("connected");
+    touch(&served.kernel, "connected");
+    let (queue, source) = queued();
+    book_stream(&served, Some("connected"), "watch", source);
+    served.kernel.settle_host_work();
+    push_item(&queue);
+    until("the watch's item ran", || no_failures(&served) && view_state_in(&served.kernel, "connected").as_deref() == Some("streamed"));
+    assert!(!served.kernel.session_ended("connected"));
+    assert_eq!(stream_requesters(&served), before + 1, "a connected tab's watch stays open");
 }
 
 // G-ORBITAL-CORE-260, the measured path: a viewer's live feed is a program-session stream holding the viewer's session
