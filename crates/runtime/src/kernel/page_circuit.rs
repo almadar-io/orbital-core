@@ -97,6 +97,37 @@ pub(super) struct RoutePage {
     access: Option<PageAccess>,
 }
 
+impl RoutePage {
+    /// Whether the page binds `trait_name`, listed or embedded.
+    fn binds(&self, trait_name: &str) -> bool {
+        self.traits.iter().chain(&self.embeds).any(|bound| bound == trait_name)
+    }
+}
+
+/// The route page whose line decided a request at the door.
+pub(crate) struct DecidingPage {
+    pages: Arc<[RoutePage]>,
+    at: usize,
+}
+
+impl DecidingPage {
+    pub(crate) fn name(&self) -> &str {
+        &self.pages[self.at].name
+    }
+
+    /// Whether the page states an `access:` line; a page that states none decided by its placement alone.
+    pub(crate) fn states_access(&self) -> bool {
+        self.pages[self.at].access.is_some()
+    }
+}
+
+/// What the route pages binding a trait say to one viewer.
+pub(crate) enum PageGate {
+    Unbound,
+    Admitted(DecidingPage),
+    Barred(DecidingPage),
+}
+
 impl RuntimeKernel {
     /// The path of every route page the registered programs declare.
     pub(super) fn route_patterns(&self) -> Vec<String> {
@@ -308,19 +339,41 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    /// Whether this session's viewer may not send a client event to `trait_name`: some route page binds the trait and
-    /// the viewer may open none of the pages that do. A trait no route page binds is not a page's to gate. One walk of
-    /// the pages built at load; nothing is collected.
-    pub(crate) fn barred_from_trait(&self, trait_name: &str) -> bool {
+    /// What the route pages that bind `trait_name` say to this session's viewer, in the pages' declared order: the
+    /// first page the viewer may open, else the first that denies them, else that no route page binds the trait (such
+    /// a trait is not a page's to gate). A viewer barred from a trait may not send it a client event. One walk of the
+    /// pages built at load; nothing is collected.
+    pub(crate) fn page_gate(&self, trait_name: &str) -> PageGate {
         let pages = self.kernel().route_pages();
-        let mut bound = false;
-        for page in pages.iter().filter(|page| page.traits.iter().chain(&page.embeds).any(|bound| bound == trait_name)) {
+        let mut barred = None;
+        for (at, page) in pages.iter().enumerate().filter(|(_, page)| page.binds(trait_name)) {
             if !matches!(self.page_access(page, None), PageAccessVerdict::Denied { .. }) {
-                return false;
+                return PageGate::Admitted(DecidingPage { pages, at });
             }
-            bound = true;
+            barred.get_or_insert(at);
         }
-        bound
+        barred.map_or(PageGate::Unbound, |at| PageGate::Barred(DecidingPage { pages, at }))
+    }
+
+    /// The one route page a mount of `seeds` opened for this session's viewer, among the pages that bind every seed
+    /// and admit the viewer: the one whose path is exactly `route`, else the only one there is (no route, or one that
+    /// is no such page's exact path, as a parameterised page's never is). Several with no exact path among them name
+    /// none, and so does a mount of no seeds.
+    pub(crate) fn mounted_page<'s>(&self, route: Option<&str>, seeds: impl Iterator<Item = &'s str> + Clone) -> Option<DecidingPage> {
+        seeds.clone().next()?;
+        let pages = self.kernel().route_pages();
+        let mut opens = pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| seeds.clone().all(|seed| page.binds(seed)) && !matches!(self.page_access(page, None), PageAccessVerdict::Denied { .. }))
+            .map(|(at, _)| at);
+        let first = opens.next()?;
+        let at = match (opens.next(), route) {
+            (None, _) => first,
+            (Some(second), Some(route)) => [first, second].into_iter().chain(opens).find(|at| pages[*at].path == route)?,
+            (Some(_), None) => return None,
+        };
+        Some(DecidingPage { pages, at })
     }
 
     /// Every trait a route page this session's viewer may open binds, its own and the ones it embeds (EXEC-ENDPOINT-3):

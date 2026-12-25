@@ -2527,6 +2527,7 @@ fn a_reader_that_subscribes_after_the_open_reads_the_hops_of_the_boot_mount() {
     });
 }
 
+/// EXEC-TRACE-6: a guest's hops go to its opener alone, one reader at a time.
 #[test]
 fn a_guests_hops_are_refused_to_another_session_a_second_reader_and_without_trace() {
     within_five_seconds(|| {

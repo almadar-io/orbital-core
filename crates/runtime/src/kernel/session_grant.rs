@@ -138,6 +138,7 @@ mod tests {
             .collect()
     }
 
+    /// EXEC-TRACE-6: reading hops needs the grant.
     #[test]
     fn q6_a_trace_read_without_the_introspect_grant_is_denied() {
         let refusals = trace_read_refusals(json!({}));

@@ -1010,6 +1010,18 @@ impl IoPort {
         ledger.reads.lookup(entity_type, id)
     }
 
+    /// Whether a read of `entity_type`'s row `id` asked now is answered by what this step read or journaled before,
+    /// not by its store now: a remembered read, or a journaled ask the replayed step has yet to claim.
+    pub(crate) fn rereads(&self, entity_type: &str, id: &str) -> bool {
+        if self.at_hand() {
+            return false;
+        }
+        // A blocked or diverged step's read is withheld, so its store answers nothing now either.
+        self.ledger().is_some_and(|ledger| {
+            ledger.blocked || ledger.diverged.is_some() || ledger.reads.lookup(entity_type, id).is_some() || !ledger.claimed.covers(ledger.journal.len())
+        })
+    }
+
     pub(super) fn remember_read(&self, entity_type: &str, id: &str, row: Option<Arc<Value>>) {
         if self.local(entity_type) {
             return;

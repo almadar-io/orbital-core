@@ -2,6 +2,7 @@
 //! refuses, admits, seeds and plans it in one fixed order, and [`RuntimeKernel::finish_request`] answers it from the
 //! outcomes its dispatch made. A host runs the dispatch between the two and decides nothing.
 
+use super::page_circuit::{DecidingPage, PageGate};
 use super::session_life::{RequestSession, SessionEnded};
 use super::view_record::FrameWrite;
 use super::*;
@@ -69,6 +70,12 @@ impl RequestCaller {
             (false, false) => RequestChannel::Program,
         }
     }
+}
+
+/// The route page whose line decided a request at the door, and the trait it barred when it refused.
+struct DoorPage {
+    page: DecidingPage,
+    barred: Option<String>,
 }
 
 /// What a request's dispatch runs.
@@ -351,16 +358,19 @@ impl crate::kernel::Turn<'_> {
         let began = self.kernel().hop_clock();
         // The run the door builds is the request's own work: it is built inside the request's operation.
         let entered = op.filter(|_| self.thread_op().is_none()).map(|op| self.enter_op(op));
-        let opened = self.open_request_in(op, orbital, request, caller);
+        // The page whose line decided is kept only while someone reads hops.
+        let mut decided = None;
+        let opened = self.open_request_in(op, orbital, request, caller, began.is_some().then_some(&mut decided));
         drop(entered);
         if let Some(began) = began {
-            self.door_hop(op, began, request, &opened);
+            self.door_hop(op, began, request, &opened, decided.as_ref());
         }
         opened
     }
 
-    /// The door's hop for one request: run, answered at the door, or refused, with the refusal's code.
-    fn door_hop(&self, op: Option<OpId>, began: u64, request: &EventRequest, opened: &Result<Opened, RequestFailure>) {
+    /// The door's hop for one request: run, answered at the door, or refused, with the refusal's code, and the page
+    /// line that decided when one did.
+    fn door_hop(&self, op: Option<OpId>, began: u64, request: &EventRequest, opened: &Result<Opened, RequestFailure>, decided: Option<&DoorPage>) {
         use super::hop::{HopFacts, HopKind, HopOutcome, HopProcess, HopProcessKind, HopReason};
         let (outcome, name) = match opened {
             Ok(Opened::Run(_)) => (HopOutcome::Ok, None),
@@ -392,7 +402,9 @@ impl crate::kernel::Turn<'_> {
                 };
                 (target.filter(|_| declared), declared.then_some(request.event.as_str()))
             }
-            _ => (None, None),
+            // A request a page's access line refused names the trait that line guards: a page binds it, so the
+            // program declares it. Its event stays the client's text and is not written.
+            _ => (decided.and_then(|decided| decided.barred.as_deref()), None),
         };
         // The browser chooses this text: only its own shape, `<boot in hex>:<number>`, is ever written into a hop.
         let client_ref = request.client_ref.as_deref().filter(|text| {
@@ -400,12 +412,20 @@ impl crate::kernel::Turn<'_> {
                 (1..=16).contains(&boot.len()) && boot.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
             })
         });
-        let declared_by = trait_name.map_or_else(Default::default, |t| super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Transition, trait_name: Some(t), event, ..Default::default() });
+        // The page line that admitted or refused the request is what decided at the door; with none, the transition
+        // line the request names.
+        let declared_by = match decided {
+            Some(decided) => {
+                let kind = if decided.page.states_access() { super::hop::DeclaredKind::PageAccess } else { super::hop::DeclaredKind::PagePlacement };
+                super::hop::DeclaredByRef { kind, page: Some(decided.page.name()), trait_name, event, ..Default::default() }
+            }
+            None => trait_name.map_or_else(Default::default, |t| super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Transition, trait_name: Some(t), event, ..Default::default() }),
+        };
         let facts = HopFacts { trait_name, event, name, client_ref, t_in_ns: Some(began), t_out_ns: Some(super::hop::now_ns()), outcome, reason, declared_by, ..Default::default() };
         self.kernel().hop_of(HopKind::Door, op, process, facts);
     }
 
-    fn open_request_in(&self, op: Option<OpId>, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
+    fn open_request_in(&self, op: Option<OpId>, orbital: &str, request: &EventRequest, caller: RequestCaller, mut decided: Option<&mut Option<DoorPage>>) -> Result<Opened, RequestFailure> {
         let route = || {
             self.kernel().ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
             self.kernel().get_orbital(orbital).ok_or_else(|| RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")))
@@ -445,6 +465,12 @@ impl crate::kernel::Turn<'_> {
         }
         if caller.channel() == crate::effects::response::RequestChannel::Client {
             if let Some(refused) = self.unmountable_start(orbital, request) {
+                if let Some(decided) = decided.as_deref_mut() {
+                    let barred = refused.rejections.iter().flatten().find_map(|rejection| rejection.trait_name.as_deref());
+                    if let Some((barred, PageGate::Barred(page))) = barred.map(|barred| (barred, self.page_gate(barred))) {
+                        *decided = Some(DoorPage { page, barred: Some(barred.to_string()) });
+                    }
+                }
                 return Ok(Opened::Answered(Box::new(refused)));
             }
         }
@@ -506,14 +532,33 @@ impl crate::kernel::Turn<'_> {
         // target, as an input, or by leaving the kernel to find its handlers): the pages' access lines decide
         // (EXEC-ENDPOINT-6). The request is refused naming the trait; a handler is never dropped silently.
         if outside && !matches!(plan, RequestPlan::Mount { .. }) {
-            if let Some(barred) = addressed.iter().find(|named| self.barred_from_trait(named)) {
-                return Ok(Opened::Answered(Box::new(EventResponse::refused(
-                    crate::effects::response::TransitionRejectionCode::NotClientSendable,
-                    barred,
-                    &request.event,
-                    format!("{barred}.{}: no page this viewer may open mounts {barred}, so a client cannot send to it", request.event),
-                ))));
+            // A request that names its one trait is admitted by one page; one left to its handlers names none.
+            let one = matches!(plan, RequestPlan::Input { .. } | RequestPlan::Targeted { .. });
+            for barred in &addressed {
+                match self.page_gate(barred) {
+                    PageGate::Barred(page) => {
+                        if let Some(decided) = decided.as_deref_mut() {
+                            *decided = Some(DoorPage { page, barred: Some(barred.clone()) });
+                        }
+                        return Ok(Opened::Answered(Box::new(EventResponse::refused(
+                            crate::effects::response::TransitionRejectionCode::NotClientSendable,
+                            barred,
+                            &request.event,
+                            format!("{barred}.{}: no page this viewer may open mounts {barred}, so a client cannot send to it", request.event),
+                        ))));
+                    }
+                    PageGate::Admitted(page) if one => {
+                        if let Some(decided) = decided.as_deref_mut() {
+                            *decided = Some(DoorPage { page, barred: None });
+                        }
+                    }
+                    PageGate::Admitted(_) | PageGate::Unbound => {}
+                }
             }
+        }
+        // A mount a page's line admitted names the one page it opened.
+        if let (true, RequestPlan::Mount { seeds, .. }, Some(decided)) = (caller.channel() == RequestChannel::Client, &plan, decided) {
+            *decided = self.mounted_page(request.route.as_deref(), seeds.iter().map(|seed| seed.r#trait.as_str())).map(|page| DoorPage { page, barred: None });
         }
         // An inbound hook event is an outside caller's, whatever door carried it (EXEC-INBOUND-1).
         // Its mark is added to the outer outside request's, never put in its place.

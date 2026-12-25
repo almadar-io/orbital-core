@@ -671,7 +671,8 @@ mod hop_tests {
 
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::hop::{DeclaredKind, HopKind, HopOutcome, HopReason, HopSubscription, TraceHop};
-    use crate::effects::response::EventRequest;
+    use crate::effects::response::{EventRequest, LifecycleEvent};
+    use crate::effects::MountSeed;
     use crate::kernel::request::{Opened, RequestCaller};
     use crate::kernel::viewer_dispatch::Notice;
     use crate::kernel::RuntimeKernel;
@@ -717,6 +718,7 @@ mod hop_tests {
         assert_eq!(step.op, door.op, "{hops:?}");
     }
 
+    /// EXEC-TRACE-2: a request not admitted is a `refused` hop.
     #[test]
     fn a_refused_request_writes_a_refused_door_hop() {
         let kernel = served_rows();
@@ -730,6 +732,7 @@ mod hop_tests {
         assert_eq!(door.name.as_deref(), Some(failure.code));
     }
 
+    /// EXEC-TRACE-1: with no reader no operation is numbered; an unrooted dispatch begins its own.
     #[test]
     fn with_no_subscriber_a_message_is_not_timed() {
         let kernel = rows_kernel(true);
@@ -805,6 +808,7 @@ mod hop_tests {
         }
     }
 
+    /// EXEC-TRACE-3: an ask with a call site is declared by that site's trait, not the event.
     #[test]
     fn an_os_ask_with_a_call_site_names_its_trait_on_the_ask_and_answer_hops() {
         let kernel = RuntimeKernel::host_asking_kernel_running(json!(["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]));
@@ -977,6 +981,7 @@ mod hop_tests {
         assert_eq!((skipped.event.as_deref(), skipped.declared_by.event.as_deref()), (Some("PING"), Some("PING")));
     }
 
+    /// EXEC-TRACE-2: a `listens` guard saying no is `declined`.
     #[test]
     fn a_listener_its_guard_leaves_out_is_a_skipped_hop_naming_the_guard() {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
@@ -1003,5 +1008,231 @@ mod hop_tests {
         assert_eq!((skipped.outcome, skipped.reason), (HopOutcome::Declined, Some(HopReason::ListenGuardRefused)));
         assert_eq!(skipped.declared_by.kind, DeclaredKind::Guard);
         assert_eq!((skipped.event.as_deref(), skipped.declared_by.event.as_deref()), (Some("PING"), Some("PING")));
+    }
+
+    /// Route pages in order: `Open` (no access line, Board), `Members` (authenticated, Vault and Board), `Public`
+    /// (public, Sign), `Item` (`/items/:id`, Item), `Pairs` and `Twins` (parameterised, both Pair); a boot page places
+    /// Clock. Board's FLIP and Vault's UNSEAL are external inputs. The client session `tab` is already set up, signed
+    /// out.
+    fn paged_kernel() -> Arc<RuntimeKernel> {
+        let rendered = |name: &str, event: &str| {
+            json!({ "name": name, "linkedEntity": "Rec", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "events": [{ "key": event, "input": matches!(name, "Board" | "Vault") }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "button", "label": name, "action": event }]] },
+                    { "from": "idle", "to": "idle", "event": event }] } })
+        };
+        let clock = json!({ "name": "Clock", "linkedEntity": "Rec", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }, { "from": "idle", "to": "idle", "event": "TICK" }] } });
+        let schema = from_json_value(&json!({ "name": "Paged", "typeContractVersion": 1, "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [rendered("Board", "FLIP"), rendered("Vault", "UNSEAL"), rendered("Sign", "WAVE"), rendered("Item", "PICK"), rendered("Pair", "SWAP"), clock],
+            "pages": [
+                { "name": "Open", "path": "/open", "traits": [{ "ref": "Board" }] },
+                { "name": "Members", "path": "/members", "access": "authenticated", "traits": [{ "ref": "Vault" }, { "ref": "Board" }] },
+                { "name": "Public", "path": "/public", "access": "public", "traits": [{ "ref": "Sign" }] },
+                { "name": "Item", "path": "/items/:id", "traits": [{ "ref": "Item" }] },
+                { "name": "Pairs", "path": "/pairs/:id", "traits": [{ "ref": "Pair" }] },
+                { "name": "Twins", "path": "/twins/:id", "traits": [{ "ref": "Pair" }] },
+                { "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Clock" }] }
+            ] }] }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.register_schema(schema).unwrap();
+        let setup = EventRequest { client_id: Some("tab".to_string()), mount: Some(Vec::new()), ..Default::default() };
+        // On the program's own door: the client channel refuses an empty batch with no route before admitting it.
+        let opened = kernel.program_turn().open_request("Shop", &setup, RequestCaller::default());
+        assert!(matches!(opened, Ok(Opened::Run(_))), "an empty mount sets the session up");
+        kernel
+    }
+
+    fn wire() -> RequestCaller {
+        RequestCaller { wire: true, ..Default::default() }
+    }
+
+    fn client_event(trait_name: Option<&str>, event: &str) -> EventRequest {
+        EventRequest { event: event.to_string(), target_trait: trait_name.map(str::to_string), client_id: Some("tab".to_string()), ..Default::default() }
+    }
+
+    fn client_mount(trait_name: &str, route: Option<&str>) -> EventRequest {
+        EventRequest {
+            mount: Some(vec![MountSeed { r#trait: trait_name.to_string(), event: LifecycleEvent::Init }]),
+            route: route.map(str::to_string),
+            ..client_event(None, "INIT")
+        }
+    }
+
+    /// The one Door hop `request` writes, and whether the door let it run.
+    fn door_of(kernel: &RuntimeKernel, request: &EventRequest, caller: RequestCaller) -> (bool, TraceHop) {
+        let subscription = subscribe(kernel, Box::new(|| {}));
+        let ran = matches!(kernel.program_turn().open_request("Shop", request, caller), Ok(Opened::Run(_)));
+        let hops = subscription.take_all().expect("hops").hops;
+        let mut doors = hops.into_iter().filter(|hop| hop.kind == HopKind::Door);
+        let door = doors.next().expect("a door hop");
+        assert!(doors.next().is_none(), "one door hop for one request");
+        (ran, door)
+    }
+
+    /// The hop's outcome, and what declared it: kind, page, trait and event.
+    fn assert_door(door: &TraceHop, outcome: HopOutcome, kind: DeclaredKind, page: Option<&str>, trait_name: Option<&str>, event: Option<&str>) {
+        assert_eq!(door.outcome, outcome, "{door:?}");
+        assert_eq!(door.reason, (outcome == HopOutcome::Refused).then_some(HopReason::RequestRefused), "{door:?}");
+        assert_eq!(door.declared_by.kind, kind, "{door:?}");
+        assert_eq!(door.declared_by.page.as_deref(), page, "{door:?}");
+        assert_eq!((door.trait_name.as_deref(), door.declared_by.trait_name.as_deref()), (trait_name, trait_name), "{door:?}");
+        // A hop that cites no declaration still names its declared event, with nothing on its `declared_by`.
+        let cited = event.filter(|_| kind != DeclaredKind::None);
+        assert_eq!((door.event.as_deref(), door.declared_by.event.as_deref()), (event, cited), "{door:?}");
+    }
+
+    /// EXEC-TRACE-3: a door hop names the declaring page line.
+    #[test]
+    fn a_targeted_event_names_the_page_that_admitted_it() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_event(Some("Board"), "FLIP"), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::PagePlacement, Some("Open"), Some("Board"), Some("FLIP"));
+        let (ran, door) = door_of(&kernel, &client_event(Some("Sign"), "WAVE"), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::PageAccess, Some("Public"), Some("Sign"), Some("WAVE"));
+    }
+
+    #[test]
+    fn a_refused_event_names_the_page_that_barred_it() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_event(Some("Vault"), "UNSEAL"), wire());
+        assert!(!ran, "{door:?}");
+        assert_door(&door, HopOutcome::Refused, DeclaredKind::PageAccess, Some("Members"), Some("Vault"), None);
+    }
+
+    #[test]
+    fn a_refused_start_names_the_page_that_barred_it() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_mount("Vault", None), wire());
+        assert!(!ran, "{door:?}");
+        assert_door(&door, HopOutcome::Refused, DeclaredKind::PageAccess, Some("Members"), Some("Vault"), None);
+    }
+
+    #[test]
+    fn a_mount_names_the_page_at_its_route() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_mount("Board", Some("/open")), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::PagePlacement, Some("Open"), None, Some("INIT"));
+    }
+
+    #[test]
+    fn a_mount_several_pages_could_open_names_none() {
+        let kernel = paged_kernel();
+        kernel.host_turn(Some("tab")).bind_test_identity(from_json_value(&json!({ "id": "u1" })).unwrap());
+        let (ran, door) = door_of(&kernel, &client_mount("Board", None), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::None, None, None, Some("INIT"));
+    }
+
+    #[test]
+    fn a_mount_at_a_parameterised_route_names_the_only_page_that_could_open_it() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_mount("Item", Some("/items/42")), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::PagePlacement, Some("Item"), None, Some("INIT"));
+        // So does a route that is another page's path: only one page binds the seed.
+        let (ran, door) = door_of(&kernel, &client_mount("Sign", Some("/open")), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::PageAccess, Some("Public"), None, Some("INIT"));
+    }
+
+    #[test]
+    fn a_mount_at_a_parameterised_route_several_pages_could_open_names_none() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_mount("Pair", Some("/pairs/42")), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::None, None, None, Some("INIT"));
+    }
+
+    #[test]
+    fn a_mount_of_no_seeds_names_no_page() {
+        let kernel = paged_kernel();
+        let request = EventRequest { mount: Some(Vec::new()), route: Some("/open".to_string()), ..client_event(None, "") };
+        let (ran, door) = door_of(&kernel, &request, wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::None, None, None, None);
+    }
+
+    #[test]
+    fn a_client_input_names_the_page_that_admitted_or_barred_it() {
+        let kernel = paged_kernel();
+        let caller = || RequestCaller { input: true, wire: true, ..Default::default() };
+        let (ran, door) = door_of(&kernel, &client_event(Some("Board"), "FLIP"), caller());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::PagePlacement, Some("Open"), Some("Board"), Some("FLIP"));
+        let (ran, door) = door_of(&kernel, &client_event(Some("Vault"), "UNSEAL"), caller());
+        assert!(!ran, "{door:?}");
+        assert_door(&door, HopOutcome::Refused, DeclaredKind::PageAccess, Some("Members"), Some("Vault"), None);
+    }
+
+    #[test]
+    fn a_refused_event_left_to_its_handlers_names_the_barring_page() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_event(None, "UNSEAL"), wire());
+        assert!(!ran, "{door:?}");
+        assert_door(&door, HopOutcome::Refused, DeclaredKind::PageAccess, Some("Members"), Some("Vault"), None);
+    }
+
+    #[test]
+    fn a_mount_only_one_page_can_open_names_it() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_mount("Sign", None), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::PageAccess, Some("Public"), None, Some("INIT"));
+    }
+
+    #[test]
+    fn control_a_boot_trait_names_no_page() {
+        let kernel = paged_kernel();
+        let request = EventRequest { event: "TICK".to_string(), target_trait: Some("Clock".to_string()), ..Default::default() };
+        let (ran, door) = door_of(&kernel, &request, RequestCaller::default());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::Transition, None, Some("Clock"), Some("TICK"));
+    }
+
+    #[test]
+    fn control_an_event_naming_no_trait_names_no_page() {
+        let kernel = paged_kernel();
+        let (ran, door) = door_of(&kernel, &client_event(None, "FLIP"), wire());
+        assert!(ran, "{door:?}");
+        assert_door(&door, HopOutcome::Ok, DeclaredKind::None, None, None, Some("FLIP"));
+    }
+
+    #[test]
+    fn control_with_nobody_reading_hops_the_door_decides_the_same() {
+        let requests = [
+            client_event(Some("Board"), "FLIP"),
+            client_event(Some("Sign"), "WAVE"),
+            client_event(Some("Vault"), "UNSEAL"),
+            client_mount("Vault", None),
+            client_mount("Board", Some("/open")),
+            client_mount("Sign", None),
+            client_event(None, "FLIP"),
+        ];
+        let answers = |watched: bool| {
+            let kernel = paged_kernel();
+            let _subscription = watched.then(|| subscribe(&kernel, Box::new(|| {})));
+            requests
+                .iter()
+                .map(|request| match kernel.program_turn().open_request("Shop", request, wire()) {
+                    Ok(Opened::Run(_)) => "run",
+                    Ok(Opened::Answered(answer)) if answer.success => "answered",
+                    Ok(Opened::Answered(_)) => "refused",
+                    Err(failure) => failure.code,
+                })
+                .collect::<Vec<_>>()
+        };
+        let unwatched = answers(false);
+        assert_eq!(unwatched, ["run", "run", "refused", "refused", "run", "run", "run"]);
+        assert_eq!(answers(true), unwatched);
     }
 }

@@ -1273,6 +1273,7 @@ mod program_step_tests {
         assert_eq!(flagged, vec![first.run.op(), second.run.op()]);
     }
 
+    /// EXEC-TRACE-1: what one root causes keeps its operation.
     #[test]
     fn a_delivery_a_call_and_a_completion_share_the_roots_operation() {
         let kernel = kernel();

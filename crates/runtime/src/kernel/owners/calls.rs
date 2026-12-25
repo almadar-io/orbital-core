@@ -224,10 +224,16 @@ impl RuntimeKernel {
     /// instance per session, else the program's. `session` is the one whose record holds the instance (the step's own),
     /// never the asker's.
     pub(crate) fn owner_of_instance(&self, trait_name: &str, row: &str, session: Option<&str>) -> ProcessId {
-        match (self.owner_of_site(trait_name, row), session) {
-            (ProcessId::Program, Some(session)) if self.owner_class(trait_name) == OwnerClass::Session => ProcessId::viewer(session),
-            (owner, _) => owner,
+        match session {
+            Some(session) if self.a_sessions_instance(trait_name, row) => ProcessId::viewer(session),
+            _ => self.owner_of_site(trait_name, row),
         }
+    }
+
+    /// Whether `trait_name`'s instance on `row` is its stepping session's own: a trait with one instance per session,
+    /// on no scheduled row. The half of [`Self::owner_of_instance`] that needs no session named.
+    pub(crate) fn a_sessions_instance(&self, trait_name: &str, row: &str) -> bool {
+        self.owner_class(trait_name) == OwnerClass::Session && matches!(self.owner_of_site(trait_name, row), ProcessId::Program)
     }
 
     /// The process whose record holds `trait_name`'s instance `row` for a step on a thread in `thread_session`: a held

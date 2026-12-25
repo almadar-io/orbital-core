@@ -390,7 +390,7 @@ fn publish_delivered(kernel: &RuntimeKernel, asker: &crate::resumable::Asker, tr
     let turn = kernel.asked_turn(asker);
     let session = turn.thread_session();
     turn.seal_pushed(trait_name, &mut response, outcomes, session.as_deref());
-    let items = kernel.live_items_of(&response, None);
+    let items = kernel.live_items_stepped_in(&response, None, session.as_deref());
     drop(turn);
     let runner = kernel.owner_runner.read().clone();
     if let Some(runner) = runner.and_then(|runner| runner.upgrade()) {

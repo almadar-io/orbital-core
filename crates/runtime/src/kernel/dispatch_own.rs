@@ -82,7 +82,7 @@ fn own_answer(kernel: &Arc<RuntimeKernel>, asker: &Asker, own: OwnDispatch, row:
     turn.seal_pushed(&own.trait_name, &mut pushed, &outcomes, session.as_deref());
     // A program-wide asker steps in the program session; its live items still come from who asked.
     let tab = asker.client().or(asker.session());
-    let mut items = kernel.live_items_of(&pushed, tab);
+    let mut items = kernel.live_items_stepped_in(&pushed, tab, session.as_deref());
     let ran = HostRan { orbital: None, trait_name: &own.trait_name, event: &own.event, payload: &own.payload, entity_id: Some(row) };
     items.extend(kernel.host_dispatch_item(&ran, pushed, tab));
     drop(turn);

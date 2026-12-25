@@ -1230,3 +1230,501 @@ fn control_a_viewers_server_stamp_stays_refused_when_a_derived_field_is_recomput
     crate::support::door::run(&kernel.host_turn(Some("tab-a")), "Sweep", None, "STAMP", Value::Null).unwrap();
     assert_eq!(marked(&rows), Value::string(""), "a viewer still may not write a server field");
 }
+
+// G-ORB-737: std-identity-binding's first sign-in with createIdentity on. `Gate` (a route page) asks; `Binder` (a boot page,
+// one row per ask) signs in, and on `no-identity` has `Writer` (a boot page, one row per ask, `stepOwner: program`) create
+// the identity row, then verifies and signs in once more. The verdict is a persisted row the host holds.
+#[derive(Clone, Copy)]
+struct FirstSignIn {
+    writer_writes: bool,
+    store_bound: bool,
+}
+
+fn open_entity(name: &str, persistence: &str, fields: &[&str]) -> serde_json::Value {
+    let fields: Vec<serde_json::Value> = fields.iter().map(|field| json!({ "name": field, "type": "string" })).collect();
+    json!({ "name": name, "persistence": persistence, "read_policy": true, "access_waivers": { "create_anyone": true },
+        "update_policy": true, "delete_policy": true, "fields": fields })
+}
+
+fn boot_orbital(name: &str, entity: serde_json::Value, trait_def: serde_json::Value) -> serde_json::Value {
+    let page = json!([{ "name": format!("{name}Boot"), "path": "", "protocol": "boot", "traits": [{ "ref": trait_def["name"].clone() }] }]);
+    json!({ "name": name, "entity": entity, "traits": [trait_def], "pages": page })
+}
+
+fn hears(orbital: &str, from: &str, event: &str, triggers: &str) -> serde_json::Value {
+    json!({ "event": event, "triggers": triggers, "key": "@payload.key", "source": { "kind": "orbital", "orbital": orbital, "trait": from } })
+}
+
+fn verdict(id: serde_json::Value, kind: serde_json::Value) -> serde_json::Value {
+    json!(["persist", "create", "Verdict", { "id": id, "kind": kind }])
+}
+
+/// `Gate`: the route page's trait, which a client request reaches.
+fn gate_orbital() -> serde_json::Value {
+    json!({ "name": "Ui", "entity": open_entity("Seen", "runtime", &["id"]),
+        "traits": [{ "name": "Gate", "linkedEntity": "Seen",
+            "emits": [{ "event": "ASK", "scope": "external", "payloadSchema": [
+                { "name": "key", "type": "string", "required": true }, { "name": "session", "type": "string", "required": true }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "SIGN_UP", "effects": [["emit", "ASK", { "key": "@payload.key", "session": "@payload.session" }]] },
+                { "from": "idle", "to": "idle", "event": "WHO", "effects": [verdict(json!("who"), json!("@user.id"))] }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Gate" }] }] })
+}
+
+fn first_sign_in_schema(case: FirstSignIn) -> OrbitalSchema {
+    let routes = json!({ "emit": { "success": "IN_OK", "failure": "IN_FAIL" } });
+    let binder = json!({ "name": "Binder", "linkedEntity": "IdentityAsk",
+        "emits": [
+            { "event": "VERIFY", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string", "required": true }] },
+            { "event": "CREATE", "scope": "external", "payloadSchema": [
+                { "name": "key", "type": "string", "required": true }, { "name": "subject", "type": "string", "required": true }] }],
+        "listens": [hears("Ui", "Gate", "ASK", "ASK"), hears("Verification", "Verifier", "VERIFIED", "VERIFIED"), hears("Writing", "Writer", "CREATED", "CREATED")],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": [
+                ["set", "@entity.session", "@payload.session"], ["emit", "VERIFY", { "key": "@entity.id" }]] },
+            { "from": "idle", "to": "idle", "event": "VERIFIED", "effects": [
+                ["set", "@entity.subject", "@payload.verified.subject"],
+                ["identity/sign-in", "@payload.verified", "@entity.session", routes]] },
+            { "from": "idle", "to": "idle", "event": "IN_OK", "effects": [verdict(json!("binder"), json!("signed-in"))] },
+            { "from": "idle", "to": "idle", "event": "IN_FAIL",
+              "guard": ["and", ["=", "@payload.kind", "no-identity"], ["=", "@entity.created", ""]],
+              "effects": [["emit", "CREATE", { "key": "@entity.id", "subject": "@entity.subject" }]] },
+            { "from": "idle", "to": "idle", "event": "IN_FAIL",
+              "guard": ["not", ["and", ["=", "@payload.kind", "no-identity"], ["=", "@entity.created", ""]]],
+              "effects": [verdict(json!("binder"), json!("@payload.kind"))] },
+            { "from": "idle", "to": "idle", "event": "CREATED", "effects": [
+                ["set", "@entity.created", "yes"], ["emit", "VERIFY", { "key": "@entity.id" }]] }] } });
+    let mut ask = open_entity("IdentityAsk", "runtime", &["id", "session", "subject", "created"]);
+    ask["fields"][3]["default"] = json!("");
+    let verifier = json!({ "name": "Verifier", "linkedEntity": "Check",
+        "emits": [{ "event": "VERIFIED", "scope": "external", "payloadSchema": [
+            { "name": "key", "type": "string", "required": true }, { "name": "verified", "type": "Verified", "required": true }] }],
+        "listens": [{ "event": "VERIFY", "triggers": "VERIFY", "source": { "kind": "orbital", "orbital": "Binding", "trait": "Binder" } }],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "VERIFY", "effects": [
+                ["let", [["v", ["jws/verify", fixture()["tokens"]["rs256_valid"].clone(), fixture()["keys"].clone(), { "issuer": "https://issuer.test", "audience": "app-1" }]]],
+                    ["emit", "VERIFIED", { "key": "@payload.key", "verified": "@v" }]]] }] } });
+    let create = if case.writer_writes {
+        json!(["persist", "create", "Person", { "id": "@payload.subject", "email": "u@example.com" },
+            { "emit": { "success": "WRITTEN", "failure": "WRITE_FAILED" } }])
+    } else {
+        json!(["emit", "CREATED", { "key": "@entity.id" }])
+    };
+    let writer = json!({ "name": "Writer", "linkedEntity": "IdentityRowWrite",
+        "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
+        "emits": [{ "event": "CREATED", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string", "required": true }] }],
+        "listens": [hears("Binding", "Binder", "CREATE", "CREATE")],
+        "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [
+            { "from": "ready", "to": "ready", "event": "CREATE", "effects": [create] },
+            { "from": "ready", "to": "ready", "event": "WRITTEN", "effects": [["emit", "CREATED", { "key": "@entity.id" }]] },
+            { "from": "ready", "to": "ready", "event": "WRITE_FAILED", "effects": [verdict(json!("writer"), json!("@payload.error"))] }] } });
+    let mut person = open_entity("Person", "persistent", &["id", "email", "role"]);
+    person["identity"] = json!(true);
+    if case.store_bound {
+        person["store"] = json!("Rows");
+    }
+    let mut binding = boot_orbital("Binding", ask, binder);
+    // The atom's `proc: { "mailbox": [post] }`: without it a sign-in naming another session is refused `denied`.
+    binding["osGrants"] = json!({ "proc": [{ "target": "mailbox", "kinds": ["post"] }] });
+    let mut orbitals = vec![
+        gate_orbital(),
+        binding,
+        boot_orbital("Verification", open_entity("Check", "runtime", &["id"]), verifier),
+        boot_orbital("Writing", open_entity("IdentityRowWrite", "runtime", &["id"]), writer),
+        json!({ "name": "People", "entity": person, "traits": [], "pages": [] }),
+        json!({ "name": "Verdicts", "entity": open_entity("Verdict", "persistent", &["id", "kind"]), "traits": [], "pages": [] }),
+    ];
+    if case.store_bound {
+        orbitals.push(rows_driver_orbital());
+    }
+    from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": orbitals })).unwrap()
+}
+
+/// A `.lolo` store driver for the identity entity. A driver ask keeps nothing between asks (EXEC-STORE-4), so it keeps
+/// each written row's id as a row of the default-store `Verdict` entity and reads it back from there.
+fn rows_driver_orbital() -> serde_json::Value {
+    let written_id = json!(["object/get", ["object/get", ["array/nth", "@payload.batch.ops", 0], "data"], "id"]);
+    let found = json!({ "id": "@entity.asked", "email": "u@example.com", "role": "member" });
+    let driver = json!({ "name": "RowsDriver", "linkedEntity": "Mirror",
+        "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+            "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "ROWS_WRITE", "name": "ROWS_WRITE" },
+                { "key": "KEPT", "name": "KEPT" }, { "key": "NOT_KEPT", "name": "NOT_KEPT" }],
+            "transitions": [
+                { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": [
+                    ["set", "@entity.key", "@payload.key"],
+                    ["set", "@entity.asked", "@payload.id"],
+                    ["fetch", "Verdict", { "id": "@payload.id", "emit": { "success": "KEPT", "failure": "NOT_KEPT" } }]] },
+                { "from": "ready", "to": "ready", "event": "KEPT",
+                  "effects": [["emit", "ROW_FOUND", { "key": "@entity.key", "row": found }]] },
+                { "from": "ready", "to": "ready", "event": "NOT_KEPT",
+                  "effects": [["emit", "ROW_FOUND", { "key": "@entity.key" }]] },
+                { "from": "ready", "to": "ready", "event": "ROWS_WRITE", "effects": [
+                    ["persist", "create", "Verdict", { "id": written_id.clone(), "kind": "kept" }],
+                    ["emit", "ROWS_WRITTEN", { "key": "@payload.key", "outcomes": [
+                        { "kind": "created", "row": { "id": written_id, "email": "u@example.com" } }] }]] }] } });
+    boot_orbital("Rows", open_entity("Mirror", "runtime", &["id", "key", "asked"]), driver)
+}
+
+/// `schema("persistent")` whose `Gate` also has `SIGN_UP`: create the identity row, then, on the write's success, verify
+/// and sign in, all in one request. The store-bound variant keeps `Person` in the `Rows` driver above.
+fn sign_up_in_one_request_schema(store_bound: bool) -> OrbitalSchema {
+    let mut app = serde_json::to_value(schema("persistent")).unwrap();
+    let transitions = app["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap();
+    transitions.push(json!({ "from": "idle", "to": "idle", "event": "SIGN_UP", "effects": [
+        ["persist", "create", "Person", { "id": "@payload.id", "email": "u@example.com", "role": "member" },
+            { "emit": { "success": "MADE", "failure": "IN_FAIL" } }]] }));
+    transitions.push(json!({ "from": "idle", "to": "idle", "event": "MADE", "effects": [
+        ["let", [["v", ["jws/verify", fixture()["tokens"]["rs256_valid"].clone(), fixture()["keys"].clone(), { "issuer": "https://issuer.test", "audience": "app-1" }]]],
+            ["identity/sign-in", "@v", { "emit": { "success": "IN_OK", "failure": "IN_FAIL" } }]]] }));
+    let parts = serde_json::to_value(first_sign_in_schema(FirstSignIn { writer_writes: true, store_bound: true })).unwrap();
+    let parts = parts["orbitals"].as_array().unwrap().iter().filter(|o| o["name"] == "Verdicts" || o["name"] == "Rows").cloned();
+    if store_bound {
+        app["orbitals"][0]["entity"]["store"] = json!("Rows");
+        app["orbitals"].as_array_mut().unwrap().extend(parts);
+    }
+    from_json_value(&app).unwrap()
+}
+
+/// A client of the public door: it folds each response's identity as a browser does (a response with none leaves it).
+struct Client<'a> {
+    server: &'a EmbeddedServer,
+    rows: &'a orbital_core_runtime::entity_source::InMemoryEntityCache,
+    id: &'static str,
+    user: serde_json::Value,
+}
+
+impl<'a> Client<'a> {
+    fn mounted(server: &'a EmbeddedServer, rows: &'a orbital_core_runtime::entity_source::InMemoryEntityCache, id: &'static str) -> Client<'a> {
+        crate::support::mount_session(server, "Main", id);
+        Client { server, rows, id, user: serde_json::Value::Null }
+    }
+
+    /// One request, all of its host asks answered from `rows`; returns its folded frames.
+    fn post(&mut self, event: &str, payload: serde_json::Value) -> serde_json::Value {
+        let host = orbital_core_runtime::resumable::BlockingHost { source: self.rows, service: None, substrate: None };
+        let resume = |flight, requests: Vec<PendingRequest>| {
+            let replies = requests.into_iter().map(|p| IoReply { id: p.id, answer: host.answer(&p.request) }).collect();
+            self.server.resume(flight, replies).unwrap()
+        };
+        let mut progress = self.server.start("Main", request(event, self.id, payload)).unwrap();
+        let response = loop {
+            match progress {
+                ServerProgress::Done(response) => break response,
+                ServerProgress::Await { flight, requests } => progress = resume(flight, requests),
+                // A driver-bound entity's request can finish behind the driver's own work, which `next` hands out.
+                ServerProgress::Queued { ticket } => {
+                    progress = loop {
+                        let (answered, next) = self.server.next().expect("the queued request is answered");
+                        let mut next = next.unwrap();
+                        if answered == ticket {
+                            break next;
+                        }
+                        while let ServerProgress::Await { flight, requests } = next {
+                            next = resume(flight, requests);
+                        }
+                    };
+                }
+            }
+        };
+        if let Some(identity) = response.frames.as_ref().and_then(|delta| delta.identity.as_ref()) {
+            self.user = identity.user.as_ref().map_or(serde_json::Value::Null, |user| serde_json::to_value(user).unwrap()["id"].clone());
+        }
+        frames(&response)
+    }
+}
+
+fn identity_rows(ids: &[&str]) -> orbital_core_runtime::entity_source::InMemoryEntityCache {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let rows = orbital_core_runtime::entity_source::InMemoryEntityCache::new();
+    for id in ids {
+        rows.create("Person", &from_json_value(&person(id, "member")).unwrap()).unwrap();
+    }
+    rows
+}
+
+fn signs_up_and_stays_signed_in(store_bound: bool) {
+    let server = EmbeddedServer::new(sign_up_in_one_request_schema(store_bound)).unwrap();
+    let rows = identity_rows(&[]);
+    let mut tab = Client::mounted(&server, &rows, "tab-a");
+    let signed_up = tab.post("SIGN_UP", json!({ "id": "user-1" }));
+    assert_eq!(signed_up["Sink"]["outcome"], json!("user-1"), "the sign-in succeeded: {signed_up}");
+    assert_eq!(tab.user, json!("user-1"), "the sign-up request answers signed in: {signed_up}");
+    let next = tab.post("WHO", json!({}));
+    assert_eq!(next["Gate"]["who"], json!("user-1/member"), "the next request is still that user: {next}");
+    assert_eq!(tab.user, json!("user-1"), "{next}");
+}
+
+#[test]
+fn the_request_that_created_its_identity_row_answers_signed_in() {
+    signs_up_and_stays_signed_in(false);
+}
+
+#[test]
+fn the_request_that_created_its_identity_row_answers_signed_in_with_a_store_driver_bound_identity_entity() {
+    signs_up_and_stays_signed_in(true);
+}
+
+#[test]
+fn control_a_sign_in_with_an_existing_row_is_kept_across_requests() {
+    let server = EmbeddedServer::new(sign_up_in_one_request_schema(false)).unwrap();
+    let rows = identity_rows(&["user-1"]);
+    let mut tab = Client::mounted(&server, &rows, "tab-a");
+    tab.post("SIGN_IN", credential("rs256_valid"));
+    assert_eq!(tab.user, json!("user-1"));
+    let next = tab.post("WHO", json!({}));
+    assert_eq!(next["Gate"]["who"], json!("user-1/member"), "{next}");
+    assert_eq!(tab.user, json!("user-1"), "{next}");
+}
+
+#[test]
+fn another_sessions_identity_survives_an_unrelated_identity_write() {
+    let server = EmbeddedServer::new(sign_up_in_one_request_schema(false)).unwrap();
+    let rows = identity_rows(&["user-1"]);
+    let mut a = Client::mounted(&server, &rows, "tab-a");
+    a.post("SIGN_IN", credential("rs256_valid"));
+    assert_eq!(a.user, json!("user-1"));
+    let mut b = Client::mounted(&server, &rows, "tab-b");
+    b.post("SIGN_UP", json!({ "id": "user-2" }));
+    let next = a.post("WHO", json!({}));
+    assert_eq!(next["Gate"]["who"], json!("user-1/member"), "{next}");
+    assert_eq!(a.user, json!("user-1"), "{next}");
+}
+
+type HostRows = std::sync::Arc<orbital_core_runtime::entity_source::InMemoryEntityCache>;
+
+/// A server kernel on `schema` whose host answers every ask from its own rows; `reads` counts its `Note` row reads.
+struct Hosted {
+    kernel: std::sync::Arc<orbital_core_runtime::kernel::RuntimeKernel>,
+    rows: HostRows,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _sink: std::sync::Arc<orbital_core_runtime::os_host::completion::KernelCompletionSink>,
+}
+
+impl Hosted {
+    fn new(schema: OrbitalSchema) -> Hosted {
+        use orbital_core_runtime::entity_source::EntitySource;
+        let rows: HostRows = std::sync::Arc::new(orbital_core_runtime::entity_source::InMemoryEntityCache::new());
+        let kernel = orbital_core_runtime::kernel::RuntimeKernel::new(
+            orbital_core_base::effect_types::RuntimeEnvironment::Server,
+            std::sync::Arc::clone(&rows) as std::sync::Arc<dyn EntitySource>,
+            // A `call-service` parks the step on the host; with no handler it fails the step instead.
+            orbital_core_runtime::config::KernelConfig {
+                service_handler: Some(std::sync::Arc::new(orbital_core_runtime::resumable::HostAnswered) as std::sync::Arc<dyn orbital_core_runtime::effects::ServiceHandler>),
+                ..Default::default()
+            },
+        );
+        kernel.register_schema(schema).unwrap();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = crate::support::hosted(&kernel, {
+            let rows = std::sync::Arc::clone(&rows);
+            let reads = std::sync::Arc::clone(&reads);
+            std::sync::Arc::new(crate::support::Answers(move |_: &_, request: &IoRequest| {
+                if matches!(request, IoRequest::CallService { .. }) {
+                    return IoAnswer::Service(Ok(Value::Null));
+                }
+                if matches!(request, IoRequest::ReadRow { entity_type, .. } if entity_type == "Note") {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                orbital_core_runtime::resumable::BlockingHost { source: rows.as_ref(), service: None, substrate: None }.answer(request)
+            }))
+        });
+        Hosted { kernel, rows, reads, _sink: sink }
+    }
+
+    /// One client request from `tab-a`, ended within ten seconds.
+    fn post(&self, event: &str, payload: serde_json::Value) {
+        let kernel = std::sync::Arc::clone(&self.kernel);
+        let (event, payload) = (event.to_string(), from_json_value::<Value>(&payload).unwrap());
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(crate::support::door::run(&kernel.host_turn(Some("tab-a")), "Gate", None, &event, payload).map(|_| ())));
+        answer.recv_timeout(std::time::Duration::from_secs(10)).expect("the request ends").expect("the request runs");
+    }
+
+    /// The `kind` of the persisted verdict `id`, waited for up to ten seconds.
+    fn verdict(&self, id: &str) -> serde_json::Value {
+        use orbital_core_runtime::entity_source::EntitySource;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let written: Vec<serde_json::Value> = self.rows.list("Verdict").unwrap_or_default().iter().map(|row| serde_json::to_value(row.as_ref()).unwrap()).collect();
+            if let Some(row) = written.iter().find(|row| row["id"] == json!(id)) {
+                return row["kind"].clone();
+            }
+            assert!(std::time::Instant::now() < deadline, "no verdict `{id}`; written: {written:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// The binder's verdict on `tab-a`'s sign-up, and who `tab-a` is afterwards; `seeded` is a row the subject already has.
+fn sign_up(case: FirstSignIn, seeded: bool) -> (serde_json::Value, serde_json::Value) {
+    use orbital_core_runtime::entity_source::EntitySource;
+    let server = Hosted::new(first_sign_in_schema(case));
+    if seeded {
+        server.rows.create("Person", &from_json_value(&person("user-1", "member")).unwrap()).unwrap();
+    }
+    server.post("SIGN_UP", json!({ "key": "bind-1", "session": "tab-a" }));
+    let outcome = server.verdict("binder");
+    server.post("WHO", json!({}));
+    (outcome, server.verdict("who"))
+}
+
+#[test]
+fn a_first_sign_in_after_another_trait_wrote_the_identity_row_signs_in() {
+    let got = sign_up(FirstSignIn { writer_writes: true, store_bound: false }, false);
+    assert_eq!(got, (json!("signed-in"), json!("user-1")));
+}
+
+#[test]
+fn a_first_sign_in_after_another_trait_wrote_the_identity_row_signs_in_with_a_store_driver_bound_identity_entity() {
+    let got = sign_up(FirstSignIn { writer_writes: true, store_bound: true }, false);
+    assert_eq!(got, (json!("signed-in"), json!("user-1")));
+}
+
+#[test]
+fn control_a_subject_with_a_row_signs_in_at_once() {
+    // The writer writes nothing here: a sign-in that needed it would be refused.
+    let got = sign_up(FirstSignIn { writer_writes: false, store_bound: false }, true);
+    assert_eq!(got, (json!("signed-in"), json!("user-1")));
+}
+
+#[test]
+fn control_a_subject_whose_row_nobody_writes_is_refused_no_identity() {
+    let got = sign_up(FirstSignIn { writer_writes: false, store_bound: false }, false);
+    assert_eq!(got, (json!("no-identity"), json!("anonymous")));
+}
+
+/// `Reader` (a boot page, one row per ask) reads `Note` `x`, and, finding none, has `Maker` (the same shape) create it and
+/// reads it again. With `awaits` false it parks on the host after the first read and ends there.
+fn read_after_write_schema(awaits: bool) -> OrbitalSchema {
+    // A by-id miss completes on `failure` (effects/executor/fetch.rs), so each read's outcome is the event it completes on.
+    let read = |found: &str, missed: &str| json!(["fetch", "Note", { "id": "x", "emit": { "success": found, "failure": missed } }]);
+    let first = if awaits {
+        vec![read("HIT", "MISS")]
+    } else {
+        vec![read("HIT", "ONLY_MISS"), json!(["call-service", "svc", "work", {}])]
+    };
+    let reader = json!({ "name": "Reader", "linkedEntity": "Reading",
+        "emits": [{ "event": "MAKE", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string", "required": true }] }],
+        "listens": [hears("Ui", "Gate", "ASK", "ASK"), hears("Making", "Maker", "MADE", "MADE")],
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+            { "from": "idle", "to": "idle", "event": "ASK", "effects": first },
+            { "from": "idle", "to": "idle", "event": "HIT", "effects": [verdict(json!("reader"), json!("there-at-first"))] },
+            { "from": "idle", "to": "idle", "event": "ONLY_MISS", "effects": [verdict(json!("reader"), json!("missing"))] },
+            { "from": "idle", "to": "idle", "event": "MISS", "effects": [["emit", "MAKE", { "key": "@entity.id" }]] },
+            { "from": "idle", "to": "idle", "event": "MADE", "effects": [read("FOUND", "GONE")] },
+            { "from": "idle", "to": "idle", "event": "FOUND", "effects": [verdict(json!("reader"), json!("found"))] },
+            { "from": "idle", "to": "idle", "event": "GONE", "effects": [verdict(json!("reader"), json!("missing"))] }] } });
+    let maker = json!({ "name": "Maker", "linkedEntity": "NoteWrite",
+        "config": { "stepOwner": { "type": "string", "default": "program", "values": ["viewer", "program", "row"] } },
+        "emits": [{ "event": "MADE", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string", "required": true }] }],
+        "listens": [hears("Reading", "Reader", "MAKE", "MAKE")],
+        "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "transitions": [
+            { "from": "ready", "to": "ready", "event": "MAKE", "effects": [["persist", "create", "Note", { "id": "x" }, { "emit": { "success": "WRITTEN" } }]] },
+            { "from": "ready", "to": "ready", "event": "WRITTEN", "effects": [["emit", "MADE", { "key": "@entity.id" }]] }] } });
+    let orbitals = vec![
+        gate_orbital(),
+        boot_orbital("Reading", open_entity("Reading", "runtime", &["id"]), reader),
+        boot_orbital("Making", open_entity("NoteWrite", "runtime", &["id"]), maker),
+        json!({ "name": "Notes", "entity": open_entity("Note", "persistent", &["id"]), "traits": [], "pages": [] }),
+        json!({ "name": "Verdicts", "entity": open_entity("Verdict", "persistent", &["id", "kind"]), "traits": [], "pages": [] }),
+    ];
+    from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": orbitals })).unwrap()
+}
+
+#[test]
+fn a_read_after_an_awaited_write_by_another_process_sees_the_row() {
+    let server = Hosted::new(read_after_write_schema(true));
+    server.post("SIGN_UP", json!({ "key": "k1", "session": "tab-a" }));
+    assert_eq!(server.verdict("reader"), json!("found"));
+}
+
+#[test]
+fn control_a_step_that_parks_after_reading_a_missing_row_replays_the_miss_without_asking_again() {
+    let server = Hosted::new(read_after_write_schema(false));
+    server.post("SIGN_UP", json!({ "key": "k1", "session": "tab-a" }));
+    assert_eq!(server.verdict("reader"), json!("missing"));
+    assert_eq!(server.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// `schema("persistent")` whose `Gate` also has `transitions`.
+fn identity_schema_with(transitions: Vec<serde_json::Value>) -> OrbitalSchema {
+    let mut app = serde_json::to_value(schema("persistent")).unwrap();
+    app["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap().extend(transitions);
+    from_json_value(&app).unwrap()
+}
+
+fn idle_arm(event: &str, effects: Vec<serde_json::Value>) -> serde_json::Value {
+    json!({ "from": "idle", "to": "idle", "event": event, "effects": effects })
+}
+
+/// `identity_schema_with(transitions)` whose identity rows the anonymous viewer may update (`@update anyone`,
+/// EXEC-FIELD-4), so a session that never signed in can be the other writer.
+fn anyone_updates_schema(transitions: Vec<serde_json::Value>) -> OrbitalSchema {
+    let mut app = serde_json::to_value(identity_schema_with(transitions)).unwrap();
+    app["orbitals"][0]["entity"]["access_waivers"]["update_anyone"] = json!(true);
+    from_json_value(&app).unwrap()
+}
+
+/// Write the role of the identity row `@payload.id`, whoever asks.
+fn set_role_arm() -> serde_json::Value {
+    idle_arm("SET_ROLE", vec![json!(["persist", "update", "Person", { "id": "@payload.id", "role": "@payload.role" }])])
+}
+
+/// Verify the fixture's credential and sign in with it.
+fn fixture_sign_in() -> serde_json::Value {
+    json!(["let", [["v", ["jws/verify", fixture()["tokens"]["rs256_valid"].clone(), fixture()["keys"].clone(), { "issuer": "https://issuer.test", "audience": "app-1" }]]],
+        ["identity/sign-in", "@v", { "emit": { "success": "IN_OK", "failure": "IN_FAIL" } }]])
+}
+
+#[test]
+fn another_sessions_write_to_the_held_identity_row_is_what_the_next_request_sees() {
+    let server = EmbeddedServer::new(anyone_updates_schema(vec![set_role_arm()])).unwrap();
+    crate::support::mount_session(&server, "Main", "tab-a");
+    crate::support::mount_session(&server, "Main", "tab-b");
+    let mut store = vec![person("user-1", "admin")];
+    frames(&finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store));
+    let held = frames(&finish_writing(&server, request("WHO", "tab-a", json!({})), &mut store));
+    assert_eq!(held["Gate"]["who"], json!("user-1/admin"), "control: the session holds its row");
+    let write = request("SET_ROLE", "tab-b", json!({ "id": "user-1", "role": "member" }));
+    frames(&finish_writing(&server, write, &mut store));
+    assert_eq!(store[0]["role"], json!("member"), "control: the other session wrote the row");
+    let next = frames(&finish_writing(&server, request("WHO", "tab-a", json!({})), &mut store));
+    assert_eq!(next["Gate"]["who"], json!("user-1/member"), "the row kept at sign-in is stale: {next}");
+}
+
+#[test]
+fn a_sign_in_after_a_park_does_not_hold_the_row_read_before_another_sessions_write() {
+    let read = json!(["fetch", "Person", { "id": "user-1", "emit": { "success": "ROW_SEEN" } }]);
+    let wait = json!(["call-service", "svc", "wait", {}, { "emit": { "success": "WAITED" } }]);
+    let server = EmbeddedServer::new(anyone_updates_schema(vec![
+        set_role_arm(),
+        idle_arm("READ_THEN_SIGN_IN", vec![read]),
+        idle_arm("ROW_SEEN", vec![wait]),
+        // The sign-in's step parks too, so it first runs while its ledger is blocked.
+        idle_arm("WAITED", vec![json!(["call-service", "svc", "work", {}]), fixture_sign_in()]),
+    ]))
+    .unwrap();
+    crate::support::mount_session(&server, "Main", "tab-a");
+    crate::support::mount_session(&server, "Main", "tab-b");
+    let mut store = vec![person("user-1", "admin")];
+    let mut progress = server.start("Main", request("READ_THEN_SIGN_IN", "tab-a", json!({}))).unwrap();
+    let mut written = false;
+    loop {
+        match progress {
+            ServerProgress::Done(_) => break,
+            ServerProgress::Await { flight, requests } => {
+                if !written && requests.iter().any(|p| matches!(p.request, IoRequest::CallService { .. })) {
+                    let write = request("SET_ROLE", "tab-b", json!({ "id": "user-1", "role": "member" }));
+                    frames(&finish_writing(&server, write, &mut store));
+                    written = true;
+                }
+                progress = server.resume(flight, answer(requests, &store)).unwrap();
+            }
+            ServerProgress::Queued { ticket } => panic!("the request was queued (ticket {ticket})"),
+        }
+    }
+    assert!(written, "control: the request parked after its read");
+    assert_eq!(store[0]["role"], json!("member"), "control: the other session wrote the row");
+    let next = frames(&finish_writing(&server, request("WHO", "tab-a", json!({})), &mut store));
+    assert_eq!(next["Gate"]["who"], json!("user-1/member"), "{next}");
+}

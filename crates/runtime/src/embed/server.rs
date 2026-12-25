@@ -1010,8 +1010,9 @@ impl Core {
     fn done(&self, mut response: EventResponse, client: Option<&str>, caller: RequestCaller) -> Result<ServerProgress, ServerRefusal> {
         let view = self.kernel.answer_for(response.clone(), client, caller).map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
         response.client_view = Some(Box::new(view));
-        if !caller.wire && client.is_some() {
-            // The host may hand this answer back as JSON to make its live items (`liveItemsCompletion`).
+        if !caller.wire {
+            // The host may hand this answer back as JSON to make its live items (`liveItems`, `liveItemsCompletion`):
+            // the name says a viewer's session made the step, for a request that names no client too.
             response.ran_as_ref = self.kernel.run_ref(&response.ran_as).map(Into::into);
         }
         Ok(ServerProgress::Done(response))

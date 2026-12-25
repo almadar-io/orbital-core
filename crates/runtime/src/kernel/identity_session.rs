@@ -141,6 +141,10 @@ pub(crate) struct RunIdentity {
     stamped: orbital_core_base::sync::Mutex<Option<(Value, bool, bool, Value)>>,
     /// The identity entity's write count when this identity was made (EXEC-IDENTITY-1).
     identity_writes: u32,
+    /// The write count just before this run asked its store for a subject's row: what a row a sign-in read is held
+    /// against, so the run's own earlier write of that row does not make its sign-in stale. A replayed ask keeps the
+    /// count of the ask it replays.
+    row_asks: orbital_core_base::sync::Mutex<Vec<(Box<str>, u32)>>,
 }
 
 impl std::fmt::Debug for RunIdentity {
@@ -195,6 +199,20 @@ impl RunIdentity {
     }
 
     /// The run's own committed sign-in or sign-out of `session`.
+    /// Notes that `subject`'s row is asked of its store now, with `writes` identity writes counted before the ask.
+    fn note_row_ask(&self, subject: &str, writes: u32) {
+        let mut asks = self.row_asks.lock();
+        match asks.iter_mut().find(|(asked, _)| &**asked == subject) {
+            Some(ask) => ask.1 = writes,
+            None => asks.push((subject.into(), writes)),
+        }
+    }
+
+    /// The write count the row this run read for `subject` is held against: the count before its ask, else the run's.
+    fn row_read_since(&self, subject: &str) -> u32 {
+        self.row_asks.lock().iter().find(|(asked, _)| &**asked == subject).map_or(self.identity_writes, |ask| ask.1)
+    }
+
     fn commit(&self, session: &SessionKey, binding: IdentityBinding) {
         let mut held = self.bindings.lock();
         match held.slot(session) {
@@ -586,7 +604,7 @@ impl crate::kernel::Turn<'_> {
         }
         let identity_writes = outer.as_ref().map_or_else(|| self.kernel().records.identity_writes(), |outer| outer.identity_writes);
         let host_viewer = core::sync::atomic::AtomicBool::new(outer.is_some_and(|outer| outer.host_viewer.load(core::sync::atomic::Ordering::Relaxed)));
-        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), host_viewer, stamped: Default::default(), identity_writes })
+        Arc::new(RunIdentity { bindings: orbital_core_base::sync::Mutex::new(fixed), views: orbital_core_base::sync::Mutex::new(views), host_viewer, stamped: Default::default(), identity_writes, row_asks: Default::default() })
     }
 
     /// Who a store driver's run steps as: no identity bound to the program session, so no row is ever read for it.
@@ -962,8 +980,12 @@ impl crate::kernel::Turn<'_> {
             let Ok(session) = SessionKey::from_record(&session) else {
                 return;
             };
-            let since = self.read_since();
-            if let Some(run) = self.run_identity() {
+            let run = self.run_identity();
+            let since = match (&binding, &run) {
+                (IdentityBinding::Subject { subject, user: Some(_) }, Some(run)) => run.row_read_since(subject),
+                _ => self.read_since(),
+            };
+            if let Some(run) = run {
                 run.commit(&session, binding.clone());
             }
             match binding {
@@ -1006,6 +1028,10 @@ impl crate::kernel::Turn<'_> {
             Some(subject_user(&subject, Some(&row)))
         } else {
             let io = self.step_io();
+            // A row its store answers now is held against the writes counted before the ask (EXEC-IDENTITY-1).
+            if let Some(run) = self.run_identity().filter(|_| !io.rereads(&decl.name, &subject)) {
+                run.note_row_ask(&subject, self.kernel().records.identity_writes());
+            }
             let found = io.find(&decl.name, &subject);
             if io.suspended() {
                 return Err(Refusal::Suspended);

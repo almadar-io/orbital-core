@@ -4365,6 +4365,7 @@ fn control_a_program_with_no_trace_posts_no_hops_and_names_no_client_ref() {
     assert_eq!(client_ref, None);
 }
 
+/// EXEC-TRACE-4: a firing writes a `tick` hop declared by its `tick`.
 #[test]
 fn a_traced_clients_tick_is_one_operation_of_its_own() {
     let port = mounted_traced_ticker();

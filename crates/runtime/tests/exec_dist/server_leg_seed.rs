@@ -506,6 +506,14 @@ fn a_fork_answers_exactly_as_a_freshly_registered_server() {
     let (mut forked, mut fresh) = (serde_json::to_value(&forked).unwrap(), serde_json::to_value(&fresh).unwrap());
     forked.as_object_mut().unwrap().remove("frames");
     fresh.as_object_mut().unwrap().remove("frames");
+    // `ranAsRef` is an opaque run name minted per kernel ("<kernel boot>-<n>"), so two kernels differ by design.
+    for answer in [&mut forked, &mut fresh] {
+        let ran_as_ref = answer.as_object_mut().unwrap().remove("ranAsRef");
+        assert!(ran_as_ref.as_ref().and_then(Json::as_str).is_some_and(|name| !name.is_empty()), "the answer names its run: {answer}");
+        if let Some(view) = answer.get_mut("clientView").and_then(Json::as_object_mut) {
+            view.remove("ranAsRef");
+        }
+    }
     assert_eq!(forked, fresh);
 }
 

@@ -3522,6 +3522,7 @@ mod tests {
 
     // A `program/live` trace stream over the kernel's own hops, heard by a trait that steps on every batch: were the
     // delivery traced, each batch would make the next one for ever. The click's own steps are still traced.
+    // EXEC-TRACE-7.
     #[test]
     fn receiving_a_hop_batch_writes_no_hop_and_the_programs_other_steps_still_do() {
         use crate::entity_source::{EntitySource, InMemoryEntityCache};

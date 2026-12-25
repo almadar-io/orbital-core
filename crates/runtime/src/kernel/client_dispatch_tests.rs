@@ -2059,11 +2059,10 @@ fn route_worker_kernel() -> Arc<RuntimeKernel> {
 }
 
 #[test]
-fn a_session_server_traits_emits_are_live_items_for_every_other_connection() {
+fn a_session_server_traits_emits_are_no_other_connections() {
     let kernel = route_worker_kernel();
     let items = kernel.live_items_of(&worker_response(&kernel), Some("tab-a"));
-    assert_eq!(items.iter().map(|i| i.event.as_str()).collect::<Vec<_>>(), ["PING", "NOISE"]);
-    assert!(items.iter().all(|i| i.target == crate::effects::LiveTarget::Peers));
+    assert!(items.is_empty(), "{items:?}");
 }
 
 #[test]

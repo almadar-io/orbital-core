@@ -66,17 +66,39 @@ pub struct HostRan<'a> {
 }
 
 impl RuntimeKernel {
-    /// The live items a request's `response` makes for the connection `client_id`: its persisted rows and every other
-    /// emit a server step made, each for every other connection. Stamps (and so redacts) the emits itself: a caller's
-    /// response need not be stamped.
+    /// The live items a request's `response` makes for the connection `client_id`, whose session stepped it: its
+    /// persisted rows and every other emit a server step made that is not that session's own, each for every other
+    /// connection. Stamps (and so redacts) the emits itself: a caller's response need not be stamped.
     pub fn live_items_of(&self, response: &EventResponse, client_id: Option<&str>) -> Vec<LiveBroadcastItem> {
+        self.live_items_stepped_in(response, client_id, client_id)
+    }
+
+    /// [`Self::live_items_of`] for a step `session` made that the connection `client_id` did not ask for: the session's
+    /// own emits, which no answer carries to it, go to its connection alone.
+    pub(crate) fn live_items_stepped_in(&self, response: &EventResponse, client_id: Option<&str>, session: Option<&str>) -> Vec<LiveBroadcastItem> {
         let mut stamped = EventResponse { emitted_events: response.emitted_events.clone(), ..EventResponse::default() };
         self.stamp_emitted_sources(&mut stamped);
         let mut items = LiveBroadcastItem::persisted(&stamped, client_id);
-        items.extend(LiveBroadcastItem::program_wide(unpersisted(self.server_run_emits(&stamped)), client_id));
+        let (own, peers) = self.own_and_peer_emits(unpersisted(self.server_run_emits(&stamped)), session.is_some() || a_viewers_step(response));
+        items.extend(LiveBroadcastItem::program_wide(peers, client_id));
+        if let Some(session) = session.filter(|session| client_id != Some(*session)) {
+            let to_its_own = LiveBroadcastItem::program_wide(own, None).into_iter();
+            items.extend(to_its_own.map(|item| LiveBroadcastItem { target: crate::effects::LiveTarget::Origin, origin_client_id: Some(session.to_string()), ..item }));
+        }
         let op = self.op_name(response.ran_as.op());
         items.iter_mut().for_each(|item| item.op = op.clone());
         items
+    }
+
+    /// A server step's unpersisted emits, split by whose they are: the emits of a trait with one instance per session
+    /// are `session`'s own, as the instance is (EXEC-DIST-9), and every other emitter's are for the peers. The owner is
+    /// the one the kernel stored at load ([`Self::a_sessions_instance`]); a step no session made (`a_sessions` false)
+    /// has no own emits.
+    fn own_and_peer_emits(&self, emits: Vec<orbital_core_base::bus_event::EmittedEvent>, a_sessions: bool) -> (Vec<orbital_core_base::bus_event::EmittedEvent>, Vec<orbital_core_base::bus_event::EmittedEvent>) {
+        emits.into_iter().partition(|emitted| {
+            let emitter = emitted.source.as_ref().and_then(|source| source.r#trait.as_deref());
+            a_sessions && emitter.is_some_and(|emitter| self.a_sessions_instance(emitter, crate::process_result::RUNTIME_SINGLETON))
+        })
     }
 
     /// The name an item carries for its run's operation: the operation itself as text ([`op_of_name`] reads it back), so
@@ -113,7 +135,9 @@ impl RuntimeKernel {
         let emits = self.server_run_emits(&response);
         let mut boot = emits.clone();
         boot.retain(|emitted| emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()).is_some_and(|emitter| self.program_wide(emitter)));
-        items.extend(LiveBroadcastItem::program_wide(unpersisted(emits), client_id));
+        // The asking tab's session stepped the completion: its own traits' emits reach it in the dispatch, and no peer.
+        let (_, peers) = self.own_and_peer_emits(unpersisted(emits), client_id.is_some() || a_viewers_step(&response));
+        items.extend(LiveBroadcastItem::program_wide(peers, client_id));
         let asked = LiveBroadcastItem::program_wide_completion(boot, client_id);
         items.extend(asked.into_iter().filter(|item| item.target == crate::effects::LiveTarget::Origin));
         let op = self.op_name(response.ran_as.op());
@@ -199,6 +223,12 @@ fn op_of_name(name: &str) -> Option<super::OpId> {
 }
 
 /// `emits` less the persist successes, which peers receive as [`LiveBroadcastItem::persisted`] rows.
+/// Whether a viewer's session made the step `response` answers, by what the kernel recorded on it: who it ran as, or
+/// that run's name once the response crossed a host as JSON. A request that names no client still steps in a session.
+fn a_viewers_step(response: &EventResponse) -> bool {
+    !response.ran_as.is_none() || response.ran_as_ref.is_some()
+}
+
 fn unpersisted(mut emits: Vec<orbital_core_base::bus_event::EmittedEvent>) -> Vec<orbital_core_base::bus_event::EmittedEvent> {
     emits.retain(|emitted| {
         let persisted = emitted.source.as_ref().is_some_and(|source| source.persist_success == Some(true));
@@ -2242,9 +2272,15 @@ mod tests {
         assert!(reaches("Sender", "Sender", "PING", crate::effects::LiveTarget::Origin));
     }
 
-    /// What `tab-b`, mounting `mounted`, is sent after `tab-a`'s step of the route trait `Speaker` emits `SAID`.
-    fn said_to_a_peer_mounting(mounted: &str) -> Option<String> {
+    /// `Speaker` emits `SAID` on `GO`; `Hearer` listens to it in the browser, `Deaf` does not. `Speaker` is on a route
+    /// page (a session trait), or on a `boot` page (program-wide) when `boot`.
+    fn talk_kernel(boot: bool) -> Arc<RuntimeKernel> {
         let kernel = kernel();
+        let say = if boot {
+            serde_json::json!({ "name": "Say", "path": "", "protocol": "boot", "traits": [{ "ref": "Speaker" }] })
+        } else {
+            serde_json::json!({ "name": "Say", "path": "/say", "traits": [{ "ref": "Speaker" }] })
+        };
         let states = serde_json::json!([{ "name": "idle", "isInitial": true }]);
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
             "name": "Talk", "typeContractVersion": 1,
@@ -2259,31 +2295,100 @@ mod tests {
                       "stateMachine": { "states": states, "transitions": [{ "from": "idle", "to": "idle", "event": "HEARD" }] } },
                     { "name": "Deaf", "linkedEntity": "Line", "dispatch": "client",
                       "stateMachine": { "states": states, "transitions": [] } }],
-                "pages": [
-                    { "name": "Say", "path": "/say", "traits": [{ "ref": "Speaker" }] },
-                    { "name": "Home", "path": "/", "traits": [{ "ref": "Hearer" }, { "ref": "Deaf" }] }]
+                "pages": [say, { "name": "Home", "path": "/", "traits": [{ "ref": "Hearer" }, { "ref": "Deaf" }] }]
             }]
         }))
         .expect("the program parses");
         kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    /// `tab-a`'s step of `Speaker`.
+    fn said_by_tab_a(kernel: &RuntimeKernel) -> EventResponse {
+        let outcomes = kernel.host_turn(Some("tab-a")).dispatch("Speaker", None, "GO", Value::Null).unwrap();
+        EventResponse::from_process_results(&outcomes, "Speaker", "GO")
+    }
+
+    /// What `tab-b`, mounting `mounted`, is sent of `items`.
+    fn sent_to_tab_b(kernel: &RuntimeKernel, mounted: &str, items: impl FnOnce() -> Vec<LiveBroadcastItem>) -> Option<String> {
         let mut stream = kernel.open_live_stream("tab-b", None).unwrap();
         kernel.mount_client("tab-b", "Room", [mounted]);
-        let outcomes = kernel.host_turn(Some("tab-a")).dispatch("Speaker", None, "GO", Value::Null).unwrap();
-        let response = EventResponse::from_process_results(&outcomes, "Speaker", "GO");
-        for item in kernel.live_items_of(&response, Some("tab-a")) {
+        for item in items() {
             kernel.live_publish(&item);
         }
-        stream.next(&kernel).unwrap().map(|frame| frame.item.event)
+        stream.next(kernel).unwrap().map(|frame| frame.item.event)
+    }
+
+    /// What `tab-b`, mounting `mounted`, is sent after `tab-a`'s step of `Speaker` emits `SAID`.
+    fn said_to_a_peer_mounting(boot: bool, mounted: &str) -> Option<String> {
+        let kernel = talk_kernel(boot);
+        sent_to_tab_b(&kernel, mounted, || kernel.live_items_of(&said_by_tab_a(&kernel), Some("tab-a")))
     }
 
     #[test]
-    fn a_session_traits_server_emit_reaches_a_peer_whose_mounted_trait_listens() {
-        assert_eq!(said_to_a_peer_mounting("Hearer").as_deref(), Some("SAID"));
+    fn a_session_traits_server_emit_makes_no_item_for_another_connection() {
+        let kernel = talk_kernel(false);
+        let items = kernel.live_items_of(&said_by_tab_a(&kernel), Some("tab-a"));
+        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(said_to_a_peer_mounting(false, "Hearer"), None);
     }
 
     #[test]
-    fn control_a_session_traits_emit_reaches_no_peer_that_does_not_listen() {
-        assert_eq!(said_to_a_peer_mounting("Deaf"), None);
+    fn control_a_boot_page_traits_emit_still_reaches_a_listening_peer() {
+        assert_eq!(said_to_a_peer_mounting(true, "Hearer").as_deref(), Some("SAID"));
+    }
+
+    #[test]
+    fn control_a_boot_page_traits_emit_reaches_no_peer_that_does_not_listen() {
+        assert_eq!(said_to_a_peer_mounting(true, "Deaf"), None);
+    }
+
+    #[test]
+    fn a_session_traits_completion_emit_makes_no_item_for_another_connection() {
+        let kernel = talk_kernel(false);
+        let ran = HostRan { orbital: None, trait_name: "Speaker", event: "GO", payload: &Value::Null, entity_id: None };
+        let items = kernel.live_items_of_completion(&ran, said_by_tab_a(&kernel), Some("tab-a"));
+        assert!(items.iter().any(|item| item.dispatch.is_some()), "the asking tab is sent the completion: {items:?}");
+        assert!(items.iter().all(|item| item.dispatch.is_some() && item.target == crate::effects::LiveTarget::Origin), "{items:?}");
+    }
+
+    #[test]
+    fn a_session_traits_emit_from_a_step_its_connection_did_not_ask_goes_to_that_session_alone() {
+        let kernel = talk_kernel(false);
+        let items = kernel.live_items_stepped_in(&said_by_tab_a(&kernel), None, Some("tab-a"));
+        let sent: Vec<_> = items.iter().map(|item| (item.event.as_str(), item.target, item.origin_client_id.as_deref())).collect();
+        assert_eq!(sent, [("SAID", crate::effects::LiveTarget::Origin, Some("tab-a"))]);
+        assert_eq!(sent_to_tab_b(&kernel, "Hearer", || items), None);
+    }
+
+    #[test]
+    fn a_client_less_requests_session_traits_emit_makes_no_item_for_another_connection() {
+        let kernel = talk_kernel(false);
+        let items = kernel.live_items_stepped_in(&said_by_tab_a(&kernel), None, None);
+        assert!(items.is_empty(), "{items:?}");
+    }
+
+    #[test]
+    fn control_a_step_no_session_made_sends_a_session_class_traits_emit_to_the_peers() {
+        let kernel = talk_kernel(false);
+        let outcomes = kernel.program_turn().dispatch("Speaker", None, "GO", Value::Null).unwrap();
+        let response = EventResponse::from_process_results(&outcomes, "Speaker", "GO");
+        let items = kernel.live_items_stepped_in(&response, None, None);
+        let sent: Vec<_> = items.iter().map(|item| (item.event.as_str(), item.target, item.origin_client_id.as_deref())).collect();
+        assert_eq!(sent, [("SAID", crate::effects::LiveTarget::Peers, None)]);
+        assert_eq!(sent_to_tab_b(&kernel, "Hearer", || items).as_deref(), Some("SAID"));
+    }
+
+    #[test]
+    fn control_a_session_traits_persisted_row_still_reaches_a_peer() {
+        let kernel = talk_kernel(false);
+        let mut response = said_by_tab_a(&kernel);
+        kernel.stamp_emitted_sources(&mut response);
+        response.emitted_events[0].source.as_mut().unwrap().persist_success = Some(true);
+        let items = kernel.live_items_of(&response, Some("tab-a"));
+        let sent: Vec<_> = items.iter().map(|item| (item.event.as_str(), item.target)).collect();
+        assert_eq!(sent, [("SAID", crate::effects::LiveTarget::Peers)]);
+        assert_eq!(sent_to_tab_b(&kernel, "Hearer", || items).as_deref(), Some("SAID"));
     }
 
     #[test]
