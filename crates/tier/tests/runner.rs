@@ -179,7 +179,7 @@ fn publication_reaches_fresh_threads_own_installs_win_and_an_empty_program_publi
     island_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest();
 }
 
-fn two_trait_schema() -> Arc<orbital_core_base::schema::OrbitalSchema> {
+fn two_trait_schema(counted: &str) -> Arc<orbital_core_base::schema::OrbitalSchema> {
     let trait_of = |name: &str| {
         serde_json::json!({
             "name": name,
@@ -195,7 +195,7 @@ fn two_trait_schema() -> Arc<orbital_core_base::schema::OrbitalSchema> {
         "typeContractVersion": 1,
         "orbitals": [{
             "name": "Counting",
-            "entity": { "name": "Tally", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "entity": { "name": "Tally", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": counted }] },
             "traits": [trait_of("Runs"), trait_of("Sleeps")]
         }]
     });
@@ -203,22 +203,26 @@ fn two_trait_schema() -> Arc<orbital_core_base::schema::OrbitalSchema> {
 }
 
 fn island_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest() {
-    use orbital_core_eval::evaluator::islands::TraitCompiler;
+    use orbital_core_eval::evaluator::islands::{TraitCompiler, TypingFacts};
     let dir = std::env::temp_dir().join(format!("islands-cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let schema = two_trait_schema();
+    let schema = two_trait_schema("number");
+    let facts = Arc::<TypingFacts>::default();
 
     let first = orbital_core_tier::IslandCompiler::new(Some(dir.clone()));
-    assert!(first.compiled_of(&schema, 0, 0).is_empty(), "nothing is compiled before the trait runs");
+    assert!(first.compiled_of(&schema, &facts, 0, 0).is_empty(), "nothing is compiled before the trait runs");
     assert_eq!(first.typings(), 0, "a trait that never runs compiles nothing");
     let lines = reports(|| {
-        first.first_run(&schema, 0, 0);
-        first.first_run(&schema, 0, 0);
+        first.first_run(&schema, &facts, 0, 0);
+        first.first_run(&schema, &facts, 0, 0);
     });
     assert!(lines.is_empty(), "an absent cache file is not a failure: {lines:?}");
     assert_eq!(first.typings(), 1, "one typing for a trait body, however many first runs");
-    assert!(!first.compiled_of(&schema, 0, 0).is_empty(), "the compiled islands of the trait are answered");
-    assert!(first.compiled_of(&schema, 0, 1).is_empty(), "a trait that never ran has none");
+    assert!(!first.compiled_of(&schema, &facts, 0, 0).is_empty(), "the compiled islands of the trait are answered");
+    assert!(!first.compiled_of(&schema, &TypingFacts::default(), 0, 0).is_empty(), "facts taken again for the same program answer them too");
+    assert!(first.compiled_of(&schema, &facts, 0, 1).is_empty(), "a trait that never ran has none");
+    let retyped = two_trait_schema("string");
+    assert!(first.compiled_of(&retyped, &TypingFacts::default(), 0, 0).is_empty(), "the same trait beside another entity is another key");
     let files = std::fs::read_dir(&dir).expect("cache dir").count();
     assert_eq!(files, 1);
     let answered = orbital_core_eval::evaluator::islands::stage(5);
@@ -234,15 +238,15 @@ fn island_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest() {
     assert!(orbital_core_eval::evaluator::islands::stage(5) > answered, "the run trait's island answered a run that took the publication");
 
     let second = orbital_core_tier::IslandCompiler::new(Some(dir.clone()));
-    second.first_run(&schema, 0, 0);
+    second.first_run(&schema, &facts, 0, 0);
     assert_eq!(second.typings(), 0, "a second compiler on the same cache types nothing");
-    assert!(!second.compiled_of(&schema, 0, 0).is_empty(), "a cache hit answers its islands too");
+    assert!(!second.compiled_of(&schema, &facts, 0, 0).is_empty(), "a cache hit answers its islands too");
 
     for entry in std::fs::read_dir(&dir).expect("cache dir") {
         std::fs::write(entry.expect("entry").path(), b"not islands").expect("breaks the cache file");
     }
     let third = orbital_core_tier::IslandCompiler::new(Some(dir.clone()));
-    let lines = reports(|| third.first_run(&schema, 0, 0));
+    let lines = reports(|| third.first_run(&schema, &facts, 0, 0));
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].starts_with("WARN") && lines[0].contains("islands not read from cache"), "{lines:?}");
     assert_eq!(third.typings(), 1, "a broken cache file is typed again");

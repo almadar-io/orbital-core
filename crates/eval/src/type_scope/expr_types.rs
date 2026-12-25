@@ -69,12 +69,9 @@ pub(super) fn map_callbacks(schema: &OrbitalSchema) -> Vec<(Shared<Vec<SExpressi
 
 /// [`map_callbacks`] of the one inline trait `orbital_index`/`trait_index` of `schema`.
 pub(super) fn map_callbacks_of_trait(schema: &OrbitalSchema, orbital_index: usize, trait_index: usize) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
-    let base = format!("orbitals[{orbital_index}].traits[{trait_index}].");
     let mut out = Out { callbacks: Some(Vec::new()), ..Out::default() };
-    each_unit(schema, None, &mut |at, guard, effects, ctx| {
-        if at.starts_with(&base) {
-            unit(guard, effects.iter().copied(), at, ctx, false, &mut out);
-        }
+    each_unit(schema, Some((orbital_index, trait_index)), &mut |at, guard, effects, ctx| {
+        unit(guard, effects.iter().copied(), at, ctx, false, &mut out);
     });
     out.callbacks.unwrap_or_default()
 }

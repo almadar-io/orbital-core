@@ -312,13 +312,33 @@ pub fn publish_more(specs: &[IslandSpec], factory: Arc<dyn IslandRunnerFactory>)
     Ok(())
 }
 
+/// What typing any trait of one program reads beside the trait itself (entities, named types, expectations), as one hash
+/// taken on first use: every trait of the program is keyed by it, so the program is read once and not once per trait.
+#[derive(Default)]
+pub struct TypingFacts {
+    digest: OnceLock<Result<[u8; 32], String>>,
+}
+
+impl TypingFacts {
+    /// The hash for `schema`, the one program these facts are of.
+    pub fn digest(&self, schema: &OrbitalSchema) -> Result<[u8; 32], String> {
+        self.digest
+            .get_or_init(|| {
+                let declared: Vec<_> =
+                    schema.orbitals.iter().map(|o| (&o.entity, &o.auxiliary_entities, &o.types, &o.expects)).collect();
+                orbital_core_base::def_refs::sha256_of(&(declared, &schema.types)).map_err(|e| e.to_string())
+            })
+            .clone()
+    }
+}
+
 /// Compiles the islands of one trait of a program; a host that wants islands installs one, and none is installed by
-/// default, so a run that should not compile never does.
+/// default, so a run that should not compile never does. `facts` are the facts of `schema`, shared by its traits.
 pub trait TraitCompiler: Send + Sync {
-    fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize);
+    fn first_run(&self, schema: &Arc<OrbitalSchema>, facts: &Arc<TypingFacts>, orbital: usize, trait_index: usize);
 
     /// The islands of the trait compiled so far: none while it is not compiled; never compiles, never waits.
-    fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec>;
+    fn compiled_of(&self, schema: &OrbitalSchema, facts: &TypingFacts, orbital: usize, trait_index: usize) -> Vec<IslandSpec>;
 
     /// Runs `job` off the thread that runs the program, so optimization work never delays an answer.
     fn background(&self, job: Box<dyn FnOnce() + Send>);
@@ -337,16 +357,16 @@ pub fn compiler_installed() -> bool {
 }
 
 /// The islands compiled so far for the trait at `orbital`/`trait_index` of `schema`; none when no compiler is installed.
-pub fn compiled_islands_of(schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
+pub fn compiled_islands_of(schema: &OrbitalSchema, facts: &TypingFacts, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
     let compiler = COMPILER.lock().clone();
-    compiler.map(|compiler| compiler.compiled_of(schema, orbital, trait_index)).unwrap_or_default()
+    compiler.map(|compiler| compiler.compiled_of(schema, facts, orbital, trait_index)).unwrap_or_default()
 }
 
 /// Hands the trait at `orbital`/`trait_index` of `schema` to the installed compiler; nothing when none is installed.
-pub fn trait_first_run(schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
+pub fn trait_first_run(schema: &Arc<OrbitalSchema>, facts: &Arc<TypingFacts>, orbital: usize, trait_index: usize) {
     let compiler = COMPILER.lock().clone();
     if let Some(compiler) = compiler {
-        compiler.first_run(schema, orbital, trait_index);
+        compiler.first_run(schema, facts, orbital, trait_index);
     }
 }
 
@@ -365,18 +385,19 @@ pub fn run_in_background(job: Box<dyn FnOnce() + Send>) -> bool {
 /// One trait body's first step, noted once however many holders share the body.
 pub struct TraitFirstRun {
     schema: Arc<OrbitalSchema>,
+    facts: Arc<TypingFacts>,
     orbital: usize,
     trait_index: usize,
     once: std::sync::OnceLock<()>,
 }
 
 impl TraitFirstRun {
-    pub fn new(schema: Arc<OrbitalSchema>, orbital: usize, trait_index: usize) -> Arc<Self> {
-        Arc::new(Self { schema, orbital, trait_index, once: std::sync::OnceLock::new() })
+    pub fn new(schema: Arc<OrbitalSchema>, facts: Arc<TypingFacts>, orbital: usize, trait_index: usize) -> Arc<Self> {
+        Arc::new(Self { schema, facts, orbital, trait_index, once: std::sync::OnceLock::new() })
     }
 
     pub fn fire(&self) {
-        self.once.get_or_init(|| trait_first_run(&self.schema, self.orbital, self.trait_index));
+        self.once.get_or_init(|| trait_first_run(&self.schema, &self.facts, self.orbital, self.trait_index));
     }
 }
 

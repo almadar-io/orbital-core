@@ -29,13 +29,14 @@ pub(in crate::kernel) fn client_islands(schema: &OrbitalSchema, client: &Value) 
         .flat_map(|orbital| orbital.get("traits").and_then(Value::as_boxed_list).unwrap_or_default())
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
+    let facts = orbital_core_eval::evaluator::islands::TypingFacts::default();
     let mut islands: Vec<orbital_core_base::ir::step::island::IslandSpec> = Vec::new();
     for (orbital, held) in schema.orbitals.iter().enumerate() {
         for (index, reference) in held.traits.iter().enumerate() {
             if !reference.trait_name().is_some_and(|name| carried.contains(name)) {
                 continue;
             }
-            for spec in orbital_core_eval::evaluator::islands::compiled_islands_of(schema, orbital, index) {
+            for spec in orbital_core_eval::evaluator::islands::compiled_islands_of(schema, &facts, orbital, index) {
                 if islands.iter().all(|kept| kept.key != spec.key) {
                     islands.push(spec);
                 }

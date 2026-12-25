@@ -10,9 +10,9 @@ struct Background;
 static JOBS: std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(Vec::new());
 
 impl orbital_core_eval::evaluator::islands::TraitCompiler for Background {
-    fn first_run(&self, _: &std::sync::Arc<orbital_core_base::schema::OrbitalSchema>, _: usize, _: usize) {}
+    fn first_run(&self, _: &std::sync::Arc<orbital_core_base::schema::OrbitalSchema>, _: &std::sync::Arc<orbital_core_eval::evaluator::islands::TypingFacts>, _: usize, _: usize) {}
 
-    fn compiled_of(&self, _: &orbital_core_base::schema::OrbitalSchema, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
+    fn compiled_of(&self, _: &orbital_core_base::schema::OrbitalSchema, _: &orbital_core_eval::evaluator::islands::TypingFacts, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
         Vec::new()
     }
 

@@ -3,7 +3,7 @@
 use crate::os_host::workers::Workers;
 use orbital_core_base::ir::step::island::IslandSpec;
 use orbital_core_base::schema::types::OrbitalSchema;
-use orbital_core_eval::evaluator::islands::TraitCompiler;
+use orbital_core_eval::evaluator::islands::{TraitCompiler, TypingFacts};
 use std::sync::Arc;
 
 /// A synchronous compiler whose compiles and background jobs run on pool workers; its compiled islands are answered
@@ -27,13 +27,13 @@ impl PooledTraitCompiler {
 }
 
 impl TraitCompiler for PooledTraitCompiler {
-    fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
-        let (inner, schema) = (Arc::clone(&self.inner), Arc::clone(schema));
-        self.submit(move || inner.first_run(&schema, orbital, trait_index));
+    fn first_run(&self, schema: &Arc<OrbitalSchema>, facts: &Arc<TypingFacts>, orbital: usize, trait_index: usize) {
+        let (inner, schema, facts) = (Arc::clone(&self.inner), Arc::clone(schema), Arc::clone(facts));
+        self.submit(move || inner.first_run(&schema, &facts, orbital, trait_index));
     }
 
-    fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
-        self.inner.compiled_of(schema, orbital, trait_index)
+    fn compiled_of(&self, schema: &OrbitalSchema, facts: &TypingFacts, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
+        self.inner.compiled_of(schema, facts, orbital, trait_index)
     }
 
     fn background(&self, job: Box<dyn FnOnce() + Send>) {

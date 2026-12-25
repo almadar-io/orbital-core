@@ -3,7 +3,7 @@ use orbital_core_base::language::registry::operator_table_identity;
 use orbital_core_base::logging::ns;
 use orbital_core_base::schema::OrbitalSchema;
 use orbital_core_eval::evaluator::steps::StepMeter;
-use orbital_core_eval::evaluator::islands::{answer_bytes, call_value, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler};
+use orbital_core_eval::evaluator::islands::{answer_bytes, call_value, pow, publish_more, IslandRunner, IslandRunnerFactory, TraitCompiler, TypingFacts};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -316,14 +316,14 @@ impl IslandCompiler {
 }
 
 impl TraitCompiler for IslandCompiler {
-    fn compiled_of(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
-        let Ok(key) = self.key_in(schema, orbital, trait_index) else { return Vec::new() };
+    fn compiled_of(&self, schema: &OrbitalSchema, facts: &TypingFacts, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
+        let Ok(key) = self.key_in(schema, facts, orbital, trait_index) else { return Vec::new() };
         let held = self.compiled.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         held.map(|specs| specs.as_ref().clone()).unwrap_or_default()
     }
 
-    fn first_run(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
-        self.compile_trait(schema, orbital, trait_index);
+    fn first_run(&self, schema: &Arc<OrbitalSchema>, facts: &Arc<TypingFacts>, orbital: usize, trait_index: usize) {
+        self.compile_trait(schema, facts, orbital, trait_index);
     }
 
     fn background(&self, job: Box<dyn FnOnce() + Send>) {
@@ -334,22 +334,16 @@ impl TraitCompiler for IslandCompiler {
 impl IslandCompiler {
     /// What the islands of the trait follow from: the trait, what its typing reads of the program (entities, named
     /// types, expectations), the codegen version and the operator table.
-    fn key_in(&self, schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Result<String, String> {
+    fn key_in(&self, schema: &OrbitalSchema, facts: &TypingFacts, orbital: usize, trait_index: usize) -> Result<String, String> {
         let orbital = schema.orbitals.get(orbital).ok_or("no such orbital")?;
         let held = orbital.traits.get(trait_index).ok_or("no such trait")?;
         let table = operator_table_identity().ok_or("no operator table installed")?;
-        let program: Vec<_> = schema
-            .orbitals
-            .iter()
-            .map(|o| (&o.entity, &o.auxiliary_entities, &o.types, &o.expects))
-            .collect();
-        let bytes = serde_json::to_vec(&(held, program, &schema.types, orbital_core_codegen::VERSION, table))
-            .map_err(|e| e.to_string())?;
-        Ok(orbital_core_base::codec::hex(&orbital_core_base::codec::sha256(&bytes)))
+        let key = (held, facts.digest(schema)?, orbital_core_codegen::VERSION, table);
+        orbital_core_base::def_refs::sha256_of(&key).map(|hash| orbital_core_base::codec::hex(&hash)).map_err(|e| e.to_string())
     }
 
-    fn compile_trait(&self, schema: &Arc<OrbitalSchema>, orbital: usize, trait_index: usize) {
-        let key = match self.key_in(schema, orbital, trait_index) {
+    fn compile_trait(&self, schema: &Arc<OrbitalSchema>, facts: &TypingFacts, orbital: usize, trait_index: usize) {
+        let key = match self.key_in(schema, facts, orbital, trait_index) {
             Ok(key) => key,
             Err(error) => {
                 tracing::warn!(target: "orbital_core_tier", program = %schema.name, %error, "islands of a trait not compiled");

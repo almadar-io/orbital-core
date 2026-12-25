@@ -178,13 +178,14 @@ impl RuntimeKernel {
         runs: &mut HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>>,
         held: &mut HashMap<String, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>>,
     ) {
-        use orbital_core_eval::evaluator::islands::TraitFirstRun;
+        use orbital_core_eval::evaluator::islands::{TraitFirstRun, TypingFacts};
+        let facts = Arc::new(TypingFacts::default());
         for (oi, orbital) in schema.orbitals.iter().enumerate() {
             for (ti, trait_ref) in orbital.traits.iter().enumerate() {
                 let TraitReference::Inline(trait_def) = trait_ref else { continue };
                 let run = runs
                     .entry(Arc::as_ptr(trait_def))
-                    .or_insert_with(|| TraitFirstRun::new(Arc::clone(schema), oi, ti));
+                    .or_insert_with(|| TraitFirstRun::new(Arc::clone(schema), Arc::clone(&facts), oi, ti));
                 held.insert(trait_def.name.to_string(), Arc::clone(run));
             }
         }

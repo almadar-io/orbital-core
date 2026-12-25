@@ -125,9 +125,9 @@ fn a_list_another_binding_holds_is_never_rewritten_in_place() {
 struct Recorder(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
 
 impl orbital_core_eval::evaluator::islands::TraitCompiler for Recorder {
-    fn first_run(&self, _: &std::sync::Arc<orbital_core_base::schema::OrbitalSchema>, _: usize, _: usize) {}
+    fn first_run(&self, _: &std::sync::Arc<orbital_core_base::schema::OrbitalSchema>, _: &std::sync::Arc<orbital_core_eval::evaluator::islands::TypingFacts>, _: usize, _: usize) {}
 
-    fn compiled_of(&self, _: &orbital_core_base::schema::OrbitalSchema, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
+    fn compiled_of(&self, _: &orbital_core_base::schema::OrbitalSchema, _: &orbital_core_eval::evaluator::islands::TypingFacts, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
         Vec::new()
     }
 

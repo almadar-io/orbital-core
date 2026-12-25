@@ -381,12 +381,12 @@ fn thread_name() -> String {
 }
 
 impl orbital_core_eval::evaluator::islands::TraitCompiler for RecordingCompiler {
-    fn first_run(&self, _: &Arc<OrbitalSchema>, _: usize, _: usize) {
+    fn first_run(&self, _: &Arc<OrbitalSchema>, _: &Arc<orbital_core_eval::evaluator::islands::TypingFacts>, _: usize, _: usize) {
         self.gate.lock().unwrap().recv_timeout(Duration::from_secs(10)).expect("the gate opens");
         self.ran_on.lock().unwrap().push(thread_name());
     }
 
-    fn compiled_of(&self, _: &OrbitalSchema, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
+    fn compiled_of(&self, _: &OrbitalSchema, _: &orbital_core_eval::evaluator::islands::TypingFacts, _: usize, _: usize) -> Vec<orbital_core_base::ir::step::island::IslandSpec> {
         self.ran_on
             .lock()
             .unwrap()
@@ -417,11 +417,12 @@ fn compile_jobs_run_on_the_io_pool() {
     let ran_on = Arc::new(Mutex::new(Vec::new()));
     let pooled = PooledTraitCompiler::new(Arc::new(RecordingCompiler { gate: Mutex::new(gate), ran_on: Arc::clone(&ran_on) }));
     let schema = Arc::new(orbital_core_base::schema::parse_schema(r#"{"name":"empty","orbitals":[]}"#).unwrap());
+    let facts = Arc::default();
 
-    pooled.first_run(&schema, 0, 0);
-    assert!(pooled.compiled_of(&schema, 0, 0).is_empty(), "control: neither the first run nor the ask waits for the compile");
+    pooled.first_run(&schema, &facts, 0, 0);
+    assert!(pooled.compiled_of(&schema, &facts, 0, 0).is_empty(), "control: neither the first run nor the ask waits for the compile");
     open.send(()).unwrap();
-    until("the compile", || !pooled.compiled_of(&schema, 0, 0).is_empty());
+    until("the compile", || !pooled.compiled_of(&schema, &facts, 0, 0).is_empty());
 
     let background = Arc::clone(&ran_on);
     pooled.background(Box::new(move || background.lock().unwrap().push(thread_name())));
