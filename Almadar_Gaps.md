@@ -1008,7 +1008,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-629** [mechanical] — A page whose trait sends a delivery to a server trait of an orbital where the page mounted nothing is refused whole: `EmbeddedKernel::session_leg` (`embed.rs`) posts a mount of no seeds with event `""` and no route, and `EventRequest::from_dispatch` (`effects/response.rs`) refuses it ("missing field `event`", 400), which its own test pins. Owner: orbital-core runtime. Seen 2026-12-23 on a Rasm page calling `TimeTrackingAssistantOrbital`. Workaround: the page lists that orbital's server traits. Prevention rung: (3) a kernel test that posts the leg `session_leg` builds.
+- **G-ORBITAL-CORE-629** [mechanical] — A page whose trait sends a delivery to a server trait of an orbital where the page mounted nothing is refused whole: `EmbeddedKernel::session_leg` (`embed.rs`) posts a mount of no seeds with event `""` and no route, and `EventRequest::from_dispatch` (`effects/response.rs`) refuses it ("missing field `event`", 400), which its own test pins. Owner: orbital-core runtime. Seen 2026-12-23 on a Rasm page calling `TimeTrackingAssistantOrbital`. Seen again 2026-12-25 on The Orb's home page: the first history request to the Assistant's chat keeper is refused, so the conversation shows no earlier messages after a reload. Workaround: the page lists that orbital's server traits (no example of a page listing another orbital's trait was found). Prevention rung: (3) a kernel test that posts the leg `session_leg` builds.
   Pillar: none. Severity: medium.
   Root cause: one-off.
   Evidence: observed.
