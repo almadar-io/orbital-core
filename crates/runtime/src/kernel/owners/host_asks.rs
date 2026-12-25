@@ -213,7 +213,19 @@ impl HostParked {
         // An answer that carries a failure is a failed answer, as one that crashed is.
         let failed = self.pool.trace.hops_on() && replies.as_ref().map_or(true, |replies| replies.iter().any(|reply| reply.answer.is_failure()));
         let outcome = if failed { super::hop::HopOutcome::Failed } else { super::hop::HopOutcome::Ok };
-        self.answer_hop(&turn, outcome, None);
+        // Accounted for only when every failed reply answers a call whose effect line declares a failure route; a
+        // crashed answer is accounted for by nothing.
+        let handled_by = replies.as_ref().ok().filter(|_| failed).and_then(|replies| {
+            let mut routes = replies.iter().filter(|reply| reply.answer.is_failure()).map(|reply| {
+                turn.continuation.pending.iter().find(|pending| pending.id == reply.id).and_then(|pending| match &pending.request {
+                    crate::resumable::IoRequest::CallService { site, .. } => site.as_ref().and_then(|site| site.emit.failure.as_deref()),
+                    _ => None,
+                })
+            });
+            let first = routes.next().flatten()?;
+            routes.all(|route| route.is_some()).then_some(first)
+        });
+        self.answer_hop(&turn, outcome, None, handled_by);
         let owed = self.asker.take().and_then(AskerEntry::answered);
         turn.asked = Some(Asked { replies, _hold: self.hold.take() });
         // The ask's hold on the session the turn works for moves into the mailbox with its rest.
@@ -225,7 +237,7 @@ impl HostParked {
     }
 
     /// The hop of the host's answer to the asks `turn` parked on, timed from its park; nothing while hops are off.
-    fn answer_hop(&self, turn: &YieldedTurn, outcome: super::hop::HopOutcome, reason: Option<super::hop::HopReason>) {
+    fn answer_hop(&self, turn: &YieldedTurn, outcome: super::hop::HopOutcome, reason: Option<super::hop::HopReason>, handled_by: Option<&str>) {
         if !self.pool.trace.hops_on() {
             return;
         }
@@ -234,8 +246,6 @@ impl HostParked {
         let parked = Some(turn.parked_ns).filter(|&ns| ns != 0);
         // The call's effect line is named by its trait; the transition that holds it is not at hand here.
         let site = call_site(&turn.continuation.pending);
-        // A failed call whose effect line declares a failure route is taken by that route.
-        let handled_by = site.filter(|_| outcome == super::hop::HopOutcome::Failed).and_then(|site| site.emit.failure.as_deref());
         let facts = super::hop::HopFacts { t_in_ns: parked, t_out_ns: parked.map(|_| super::hop::now_ns()), outcome, reason, declared_by: effect_of(site, None), handled_by, ..Default::default() };
         kernel.hop_of(super::hop::HopKind::Answer, turn.continuation.run.op(), super::hop::HopProcess::of(&self.who), facts);
     }
@@ -258,7 +268,7 @@ impl Drop for HostParked {
             return;
         }
         turn.abandoned = true;
-        self.answer_hop(&turn, super::hop::HopOutcome::Dropped, Some(super::hop::HopReason::TurnAbandoned));
+        self.answer_hop(&turn, super::hop::HopOutcome::Dropped, Some(super::hop::HopReason::TurnAbandoned), None);
         let owed = self.asker.take().and_then(AskerEntry::answered);
         // Ahead of ordinary mail, an end of its session included; `hold` drops after this, so nothing runs in between.
         self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front, owed);

@@ -583,6 +583,16 @@ impl Turn<'_> {
         self.kernel().settings.trace_switch.hops_on().then(now_ns)
     }
 
+    /// The hop of a declared tick's firing as this process begins to step it, named by the tick's declaration.
+    pub(crate) fn tick_hop(&self, trait_name: &str, tick_name: &str) {
+        self.hop(HopKind::Tick, HopFacts {
+            trait_name: Some(trait_name),
+            name: Some(tick_name),
+            declared_by: DeclaredByRef { kind: DeclaredKind::Tick, trait_name: Some(trait_name), event: Some(tick_name), ..Default::default() },
+            ..Default::default()
+        });
+    }
+
     /// Write one hop of the work this turn steps; nothing while hops are off.
     pub(crate) fn hop(&self, kind: HopKind, facts: HopFacts<'_>) {
         if !self.kernel().settings.trace_switch.hops_on() {

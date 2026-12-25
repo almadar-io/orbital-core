@@ -232,6 +232,8 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::process_tick_in_turn`] once the caller has been admitted.
     fn process_tick_admitted(&self, trait_name: &str, entity_id: Option<&str>, tick_name: &str) -> Result<ProcessEventResult, KernelError> {
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        // A host's own firing steps one row here, outside any run: its hop is written where it steps.
+        self.tick_hop(trait_name, tick_name);
         self.process_tick_in_dispatch(trait_name, entity_id, entity_id, tick_name)
             .map_err(Fault::into_kernel)
     }
@@ -569,13 +571,6 @@ impl crate::kernel::Turn<'_> {
         // Held shared: only a tick that makes a leg copies it.
         let pre_tick_row = self.held_frame_entity(trait_name, eid);
 
-        // The firing's own hop, as the server's tick start writes it (`start_dispatch_tick`).
-        self.hop(super::hop::HopKind::Tick, super::hop::HopFacts {
-            trait_name: Some(trait_name),
-            name: Some(tick_name),
-            declared_by: super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Tick, trait_name: Some(trait_name), event: Some(tick_name), ..Default::default() },
-            ..Default::default()
-        });
         let outcome = self.process_tick_admitted(trait_name, Some(eid), tick_name)?;
         let (tick_own, _) = self.kernel().drain_server_leg_collector();
         // The tick's own delegated effects, by where their data lives: browser-stored data

@@ -261,6 +261,8 @@ pub(crate) struct DispatchRun {
     /// One step and no cascade (`kernel/step` on a hosted guest, EXEC-METAL-7): the seed steps on its trait alone, its asks
     /// parking and resuming as any run's, and nothing it emits, releases or drops is queued.
     isolated: bool,
+    /// The run has written the hop of the tick firing it steps: one per run, whatever rows the firing steps here.
+    tick_hopped: bool,
     /// Set on the isolated run of a guest with no host. Boxed: the layout pins hold the run's size.
     pub(in crate::kernel) contained: Option<Box<Contained>>,
     /// Open from the run's start to its end, across every ask it parks on.

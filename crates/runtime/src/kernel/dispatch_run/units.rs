@@ -259,6 +259,7 @@ impl crate::kernel::Turn<'_> {
             continues_program_step,
             delivered_in,
             isolated,
+            tick_hopped,
             contained,
             context,
             ..
@@ -278,6 +279,11 @@ impl crate::kernel::Turn<'_> {
                     let placed = *isolated && !*program && context.session().is_some() && self.kernel().program_wide(&plan.trait_name);
                     let traced = plan.tick.is_none() && self.kernel().settings.trace_switch.wanted();
                     let step_seed = traced.then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
+                    // A tick firing's hop is written by the process that steps it, once, at its first row.
+                    if let Some(tick) = plan.tick.as_ref().filter(|_| !*tick_hopped) {
+                        *tick_hopped = true;
+                        self.tick_hop(&plan.trait_name, &tick.name);
+                    }
                     let mut begun = self.begin_seed(plan)?;
                     if let Some((trait_name, entity_id)) = step_seed {
                         self.record_trace_step(origin.seq, trait_name, entity_id, &begun);

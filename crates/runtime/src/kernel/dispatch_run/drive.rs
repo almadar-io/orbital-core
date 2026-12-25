@@ -916,6 +916,7 @@ impl crate::kernel::Turn<'_> {
                 continues_program_step: false,
                 delivered_in: false,
                 isolated: true,
+                tick_hopped: false,
                 contained: None,
                 span: tracing::Span::none(),
                 context: Box::new(self.starting_context().with_op(c.run.op())),

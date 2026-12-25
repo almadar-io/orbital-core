@@ -150,7 +150,7 @@ impl crate::kernel::Turn<'_> {
                 keep_runs.then_some(&mut nested),
             ) {
                 if let Some(began) = hop_began {
-                    self.effect_hop(index, effect_expr, site, began, HopOutcome::Failed);
+                    self.effect_hop(index, effect_expr, site, began, HopOutcome::Failed, None);
                 }
                 *self.scratch().render_scopes.write() = outer_scopes;
                 return Err(fault.into());
@@ -164,7 +164,11 @@ impl crate::kernel::Turn<'_> {
                 } else {
                     HopOutcome::Ok
                 };
-                self.effect_hop(index, effect_expr, site, began, outcome);
+                // A failure is accounted for only when every failed result of the effect names its declared route.
+                let mut failed = ran.iter().filter(|result| result.is_failed()).peekable();
+                let route = failed.peek().and_then(|first| first.routed_failure());
+                let handled = route.filter(|_| failed.all(|result| result.has_routed_failure()));
+                self.effect_hop(index, effect_expr, site, began, outcome, handled.as_deref());
             }
             if keep_runs {
                 let mut run = effect_run(effect_expr, ran, is_compound(effect_expr).then_some(nested));
@@ -202,7 +206,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The hop of the effect at `index` of a step's effects; `site` is the trait and event that declare it, `None` for
     /// effects no transition declares (a tick).
-    fn effect_hop(&self, index: usize, effect_expr: &SExpression, site: Option<(&str, &str)>, began: u64, outcome: HopOutcome) {
+    fn effect_hop(&self, index: usize, effect_expr: &SExpression, site: Option<(&str, &str)>, began: u64, outcome: HopOutcome, handled_by: Option<&str>) {
         let (trait_name, event) = match site {
             Some((trait_name, event)) => (Some(trait_name.to_string()), Some(event)),
             None => (self.scratch().step_site.read().as_ref().map(|(trait_name, _)| trait_name.clone()), None),
@@ -217,6 +221,7 @@ impl crate::kernel::Turn<'_> {
             t_out_ns: self.hop_clock(),
             outcome,
             declared_by: DeclaredByRef { kind: DeclaredKind::Effect, trait_name, event, ..Default::default() },
+            handled_by,
             ..Default::default()
         });
     }
