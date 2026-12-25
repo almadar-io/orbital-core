@@ -61,6 +61,8 @@ macro_rules! tags {
 tags!(HopKind {
     /// An outside request at the kernel's door: admitted to a run, answered there, or refused.
     Door = "door",
+    /// A declared tick's firing, where its operation begins.
+    Tick = "tick",
     /// A message's wait in its process's mailbox, from its put to the turn that ran it; refused, it never ran.
     Mailbox = "mailbox",
     Step = "step",
@@ -167,6 +169,8 @@ tags!(
         Tick = "tick",
         CallKey = "call-key",
         Mount = "mount",
+        /// The hop is the kernel's own mechanics: nothing is decided there, so no line could state it.
+        Mechanics = "mechanics",
     }
 );
 
@@ -292,6 +296,8 @@ pub struct TraceHop {
     pub declared_by: DeclaredBy,
     /// The browser operation a server door hop answers, as the browser's kernel named it: the join of the two halves.
     pub client_ref: Option<String>,
+    /// The event of the declared failure route that took a failed call: the program accounted for the failure.
+    pub handled_by: Option<String>,
 }
 
 /// What a site knows of its hop. `t_in_ns: None` is the instant the hop is written; `process: None` is the turn's own.
@@ -322,6 +328,7 @@ pub(crate) struct HopFacts<'a> {
     pub(crate) ops: Option<u32>,
     pub(crate) declared_by: DeclaredByRef<'a>,
     pub(crate) client_ref: Option<&'a str>,
+    pub(crate) handled_by: Option<&'a str>,
 }
 
 impl HopFacts<'_> {
@@ -358,13 +365,17 @@ impl HopFacts<'_> {
             listeners: self.listeners,
             ops: self.ops,
             declared_by: DeclaredBy {
-                kind: self.declared_by.kind,
+                kind: match (self.declared_by.kind, kind) {
+                    (DeclaredKind::None, kind) if !kind.decides() => DeclaredKind::Mechanics,
+                    (declared, _) => declared,
+                },
                 trait_name: owned(self.declared_by.trait_name),
                 entity: owned(self.declared_by.entity),
                 page: owned(self.declared_by.page),
                 event: owned(self.declared_by.event),
             },
             client_ref: owned(self.client_ref),
+            handled_by: owned(self.handled_by),
         }
     }
 }
@@ -413,9 +424,19 @@ struct HopQueue {
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
+impl HopKind {
+    /// Whether the kernel decides anything at a hop of this kind. Sealing a frame, applying one in the browser and
+    /// handing a paint to the shell decide nothing.
+    fn decides(self) -> bool {
+        !matches!(self, HopKind::Sealed | HopKind::Applied | HopKind::PaintAsked)
+    }
+}
+
 fn is_bad(hop: &TraceHop) -> bool {
     match hop.outcome {
-        HopOutcome::Refused | HopOutcome::Failed | HopOutcome::Dropped => true,
+        // A failure its program's declared route took is accounted for.
+        HopOutcome::Failed => hop.handled_by.is_none(),
+        HopOutcome::Refused | HopOutcome::Dropped => true,
         HopOutcome::Ok | HopOutcome::Parked | HopOutcome::Withheld | HopOutcome::Declined => false,
     }
 }

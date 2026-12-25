@@ -4372,6 +4372,11 @@ fn a_traced_clients_tick_is_one_operation_of_its_own() {
     let hops = traced_hops(&outs);
     let op = hops.iter().find(|hop| hop.kind == HopKind::Effect).expect("the tick's effect hop").op;
     assert!(op.is_some(), "{hops:?}");
+    // The firing states itself: one tick hop of that operation, named by the tick's declaration.
+    let firing = hops.iter().find(|hop| hop.kind == HopKind::Tick).expect("the firing's tick hop");
+    assert_eq!((firing.op, firing.declared_by.kind), (op, crate::kernel::DeclaredKind::Tick), "{hops:?}");
+    // Sealing decides nothing.
+    assert!(hops.iter().filter(|hop| hop.kind == HopKind::Sealed).all(|hop| hop.declared_by.kind == crate::kernel::DeclaredKind::Mechanics), "{hops:?}");
     // The frame's seal covers every tick of the frame, so it belongs to no one firing.
     assert!(hops.iter().all(|hop| hop.op == op || (hop.kind == HopKind::Sealed && hop.op.is_none())), "{hops:?}");
     let unrooted = Some(crate::kernel::HopReason::Unrooted);

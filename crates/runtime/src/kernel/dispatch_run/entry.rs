@@ -1147,6 +1147,13 @@ impl crate::kernel::Turn<'_> {
         let Some(deadline) = declared.ticks.iter().flatten().find(|tick| tick.name == tick_name).map(|tick| tick.is_deadline()) else {
             return Err(DispatchError::Kernel(KernelError::TickNotFound { trait_name: trait_name.to_string(), tick: tick_name.to_string() }));
         };
+        // The firing's own hop: what this operation is, named by the tick's declaration.
+        self.hop(super::super::hop::HopKind::Tick, super::super::hop::HopFacts {
+            trait_name: Some(trait_name),
+            name: Some(tick_name),
+            declared_by: super::super::hop::DeclaredByRef { kind: super::super::hop::DeclaredKind::Tick, trait_name: Some(trait_name), event: Some(tick_name), ..Default::default() },
+            ..Default::default()
+        });
         drop(defs);
         let due = self.kernel().take_due_rows(trait_name, tick_name, self.kernel().clock_now());
         // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,

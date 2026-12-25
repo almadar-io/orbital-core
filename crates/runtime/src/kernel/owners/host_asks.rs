@@ -233,7 +233,10 @@ impl HostParked {
         // A park nobody stamped has no duration to report.
         let parked = Some(turn.parked_ns).filter(|&ns| ns != 0);
         // The call's effect line is named by its trait; the transition that holds it is not at hand here.
-        let facts = super::hop::HopFacts { t_in_ns: parked, t_out_ns: parked.map(|_| super::hop::now_ns()), outcome, reason, declared_by: effect_of(call_site(&turn.continuation.pending), None), ..Default::default() };
+        let site = call_site(&turn.continuation.pending);
+        // A failed call whose effect line declares a failure route is taken by that route.
+        let handled_by = site.filter(|_| outcome == super::hop::HopOutcome::Failed).and_then(|site| site.emit.failure.as_deref());
+        let facts = super::hop::HopFacts { t_in_ns: parked, t_out_ns: parked.map(|_| super::hop::now_ns()), outcome, reason, declared_by: effect_of(site, None), handled_by, ..Default::default() };
         kernel.hop_of(super::hop::HopKind::Answer, turn.continuation.run.op(), super::hop::HopProcess::of(&self.who), facts);
     }
 
