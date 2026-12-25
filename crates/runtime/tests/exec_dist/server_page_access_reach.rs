@@ -8,6 +8,7 @@ use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse, LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::kernel::request::RequestCaller;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -243,6 +244,77 @@ fn control_a_viewer_with_the_role_who_has_not_opened_the_page() {
     let answered = open_safe(&server);
     assert_eq!(code(&answered), None, "{answered:?}");
     assert_eq!(vault_state(&server).as_deref(), Some("open"), "{answered:?}");
+}
+
+// The `/inputs` door (`ClientInput`): `Vault` (on the `authenticated` page) and `Lobby` (public) each declare the
+// external input `KNOCK`.
+fn knock_served() -> EmbeddedServer {
+    let knocking = |name: &str| {
+        json!({ "name": name, "linkedEntity": "Rec",
+            "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "knocked" }],
+                "events": [{ "key": "KNOCK", "name": "Knock", "input": true }],
+                "transitions": [
+                    { "from": "closed", "to": "closed", "event": "INIT", "effects": [
+                        ["render-ui", "main", { "type": "button", "label": "Knock", "action": "KNOCK" }]] },
+                    { "from": "closed", "to": "knocked", "event": "KNOCK", "effects": [["set", "@entity.went", "knocked"]] }] } })
+    };
+    let schema = from_json_value(&json!({
+        "name": "Door", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": [knocking("Lobby"), knocking("Vault")],
+            "pages": [
+                { "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] },
+                { "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Vault" }] }
+            ]
+        }]
+    }))
+    .expect("the fixture parses");
+    let server = EmbeddedServer::new(schema).unwrap();
+    identity::enable(server.kernel(), &[]);
+    crate::support::mount_session(&server, "Shop", "tab");
+    server
+}
+
+fn knock_input(server: &EmbeddedServer, trait_name: &str) -> EventResponse {
+    let event = EventRequest { event: "KNOCK".to_string(), target_trait: Some(trait_name.to_string()), client_id: Some("tab".to_string()), ..Default::default() };
+    let caller = RequestCaller { wire: true, input: true, client: Some(true) };
+    match server.start_as("Shop", event, caller).expect("the request starts") {
+        ServerProgress::Done(response) => response,
+        _ => panic!("nothing here asks the host"),
+    }
+}
+
+#[test]
+fn a_visitors_input_cannot_step_a_trait_only_a_restricted_page_mounts() {
+    // EXEC-ENDPOINT-6: the input door is no way round the page's access line.
+    let server = knock_served();
+    let answered = knock_input(&server, "Vault");
+    assert_eq!(code(&answered).as_deref(), Some("not-client-sendable"), "{answered:?}");
+    assert_ne!(went(&answered, "Vault"), json!("knocked"), "nothing ran");
+    assert_ne!(vault_state(&server).as_deref(), Some("knocked"), "Vault did not move");
+}
+
+#[test]
+fn control_a_signed_in_viewers_input_steps_it() {
+    // EXEC-ENDPOINT-6
+    let server = knock_served();
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    open_route(&server, "/staff", "Vault");
+    let answered = knock_input(&server, "Vault");
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(vault_state(&server).as_deref(), Some("knocked"), "{answered:?}");
+}
+
+#[test]
+fn control_a_visitors_input_to_a_public_pages_trait_steps_it() {
+    // EXEC-ENDPOINT-6
+    let server = knock_served();
+    let answered = knock_input(&server, "Lobby");
+    assert_eq!(code(&answered), None, "{answered:?}");
+    let lobby = server.kernel().host_turn(Some("tab")).get_state("Lobby", None).map(|state| state.current_state);
+    assert_eq!(lobby.as_deref(), Some("knocked"), "{answered:?}");
 }
 
 #[test]

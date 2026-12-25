@@ -394,15 +394,50 @@ fn ask_name(request: &crate::resumable::IoRequest) -> &'static str {
     }
 }
 
-/// The call site of the first service call among `asks`.
+/// The first call site carried among `asks`.
 fn call_site(asks: &[crate::resumable::PendingRequest]) -> Option<&crate::resumable::CallSite> {
+    use crate::resumable::IoRequest;
     asks.iter().find_map(|pending| match &pending.request {
-        crate::resumable::IoRequest::CallService { site, .. } => site.as_ref(),
-        _ => None,
+        IoRequest::CallService { site, .. }
+        | IoRequest::Substrate { site, .. }
+        | IoRequest::Guest { site, .. }
+        | IoRequest::GuestWork { site, .. }
+        | IoRequest::Os { site, .. } => site.as_ref(),
+        IoRequest::Deliver { site, .. } => Some(site),
+        IoRequest::ReadRow { .. }
+        | IoRequest::ListRows { .. }
+        | IoRequest::QueryRows { .. }
+        | IoRequest::WriteRows { .. }
+        | IoRequest::CommitRows { .. }
+        | IoRequest::CreateRow { .. }
+        | IoRequest::WriteRow { .. }
+        | IoRequest::DeleteRow { .. }
+        | IoRequest::CancelCall { .. }
+        | IoRequest::PageFacts { .. }
+        | IoRequest::Prompt { .. }
+        | IoRequest::Embed { .. }
+        | IoRequest::Tab { .. }
+        | IoRequest::Secret { .. }
+        | IoRequest::SecretSet { .. }
+        | IoRequest::SecretRotate { .. }
+        | IoRequest::Random { .. }
+        | IoRequest::Clock
+        | IoRequest::Sealed { .. }
+        | IoRequest::CredentialStatus { .. }
+        | IoRequest::CredentialForget { .. }
+        | IoRequest::CredentialConnect { .. }
+        | IoRequest::CredentialStoreList
+        | IoRequest::CredentialEnvTails { .. }
+        | IoRequest::CredentialStoreRead { .. }
+        | IoRequest::CredentialStoreWrite { .. }
+        | IoRequest::CredentialStoreRemove { .. }
+        | IoRequest::CredentialStoreRotate
+        | IoRequest::CredentialModeRead
+        | IoRequest::CredentialModeWrite { .. } => None,
     })
 }
 
-/// The effect line that made a service call, with the route `event` its answer takes; none without a call site.
+/// The effect line that made a host ask, with the route `event` its answer takes; none without a call site.
 fn effect_of<'a>(site: Option<&'a crate::resumable::CallSite>, event: Option<&'a str>) -> super::hop::DeclaredByRef<'a> {
     site.map_or_else(Default::default, |s| super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Effect, trait_name: Some(&s.trait_name), event, ..Default::default() })
 }

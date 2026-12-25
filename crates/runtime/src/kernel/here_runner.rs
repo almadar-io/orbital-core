@@ -884,6 +884,11 @@ pub(super) mod tests {
 
     /// `View`'s `HIT` calls the keyed row of `Line`, whose step asks the host; `LOOK` asks nothing.
     pub(in crate::kernel) fn calling_kernel() -> Arc<RuntimeKernel> {
+        calling_kernel_running(serde_json::json!(["call-service", "svc", "work", {}]))
+    }
+
+    /// [`calling_kernel`] with `effect` as the ask of `Line`'s step.
+    fn calling_kernel_running(effect: serde_json::Value) -> Arc<RuntimeKernel> {
         let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::default() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
         kernel.serve_here();
@@ -903,7 +908,7 @@ pub(super) mod tests {
             "traits": [{ "name": "Line", "linkedEntity": "Job",
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "WORK", "effects": [["call-service", "svc", "work", {}]] }] } }],
+                    { "from": "idle", "to": "idle", "event": "WORK", "effects": [effect] }] } }],
             "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }]
         }] });
         kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
@@ -913,6 +918,11 @@ pub(super) mod tests {
     impl RuntimeKernel {
         pub(crate) fn host_asking_kernel() -> Arc<RuntimeKernel> {
             calling_kernel()
+        }
+
+        /// [`Self::host_asking_kernel`] whose `Line` step runs `effect`.
+        pub(crate) fn host_asking_kernel_running(effect: serde_json::Value) -> Arc<RuntimeKernel> {
+            calling_kernel_running(effect)
         }
 
         /// Park a held turn of [`Self::host_asking_kernel`] that nobody posted on `requests`, holding its process.

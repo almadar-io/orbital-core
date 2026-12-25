@@ -793,6 +793,55 @@ mod hop_tests {
         let step = hops.iter().find(|hop| hop.kind == HopKind::Step && hop.trait_name.as_deref() == Some("View")).expect("the request's step");
         assert!(ask.op.is_some(), "{ask:?}");
         assert!(ask.op == step.op && answer.op == step.op, "{hops:?}");
+        // Control: a service call names its effect line's trait. The turn may park first on asks no effect line made
+        // (a row read), so the call's own park is the one looked at.
+        let asked = hops.iter().find(|hop| hop.kind == HopKind::Ask && hop.declared_by.kind == DeclaredKind::Effect);
+        let asked = asked.unwrap_or_else(|| panic!("no ask hop names an effect line: {hops:?}"));
+        let told = hops.iter().find(|hop| hop.kind == HopKind::Answer && hop.t_in_ns == asked.t_in_ns).expect("the call's answer");
+        for hop in [asked, told] {
+            assert_eq!(hop.declared_by.kind, DeclaredKind::Effect, "{hop:?}");
+            assert_eq!(hop.declared_by.trait_name.as_deref(), Some("Line"), "{hop:?}");
+            assert_eq!(hop.declared_by.event, None, "{hop:?}");
+        }
+    }
+
+    #[test]
+    fn an_os_ask_with_a_call_site_names_its_trait_on_the_ask_and_answer_hops() {
+        let kernel = RuntimeKernel::host_asking_kernel_running(json!(["os/wait", 7, { "key": "w", "emit": { "success": "DONE" } }]));
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        let token = kernel.host_token().expect("a host-answered kernel has a runner");
+        let reply = kernel.post_hit(Some(token));
+        let mut sited = false;
+        for _ in 0..8 {
+            let (tell, told) = std::sync::mpsc::channel();
+            kernel
+                .notify_posted(token, reply.landing(), Box::new(move |notice| {
+                    let _ = tell.send(notice);
+                }))
+                .expect("a host-answered kernel is watched");
+            kernel.settle_host_work();
+            let Ok(Notice::Asking(asked)) = told.try_recv() else { break };
+            let replies = kernel
+                .posted_requests(asked)
+                .iter()
+                .map(|pending| {
+                    sited |= matches!(&pending.request, IoRequest::Os { site: Some(_), .. });
+                    IoReply { id: pending.id, answer: crate::resumable::BlockingHost { source: &InMemoryEntityCache::new(), service: None, substrate: None }.answer(&pending.request) }
+                })
+                .collect();
+            assert!(kernel.answer_posted(asked, replies), "no turn was parked under {asked}");
+        }
+        assert!(sited, "control: the os ask carries a call site");
+        let hops = subscription.take_all().expect("hops").hops;
+        // The turn may park first on asks no effect line made (a row read): the os ask's own park names the line.
+        let ask = hops.iter().find(|hop| hop.kind == HopKind::Ask && hop.declared_by.kind == DeclaredKind::Effect);
+        let ask = ask.unwrap_or_else(|| panic!("no ask hop names an effect line: {hops:?}"));
+        let answer = hops.iter().find(|hop| hop.kind == HopKind::Answer && hop.t_in_ns == ask.t_in_ns).expect("the answer, timed from the park");
+        for hop in [ask, answer] {
+            assert_eq!(hop.declared_by.kind, DeclaredKind::Effect, "{hop:?}");
+            assert_eq!(hop.declared_by.trait_name.as_deref(), Some("Line"), "{hop:?}");
+            assert_eq!(hop.declared_by.event, None, "{hop:?}");
+        }
     }
 
     /// `Desk` sends `WORK` to the keyed row `Line`, a program-wide row another process runs.
@@ -826,11 +875,11 @@ mod hop_tests {
             crate::os_host::OsGrants::default(),
             handles.clone(),
         ));
-        let sink = (crate::os_host::completion::KernelCompletionSink::new(
+        let sink = crate::os_host::completion::KernelCompletionSink::new(
             kernel.clone(),
             native,
             Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
-        ));
+        );
         let sink = Arc::new(if here { sink.on_calling_thread() } else { sink });
         handles.completions.set_sink(sink.clone());
         std::mem::forget(sink);
