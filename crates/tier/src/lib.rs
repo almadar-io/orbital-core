@@ -365,7 +365,7 @@ impl IslandCompiler {
             Some(specs) => specs,
             None => {
                 self.typings.fetch_add(1, Ordering::Relaxed);
-                let units = orbital_core_eval::type_scope::expr_types::step_units_of_trait(schema, orbital, trait_index);
+                let units = orbital_core_eval::type_scope::expr_types::step_units_of_trait(schema, &facts.guaranteed, orbital, trait_index);
                 let specs = orbital_core_codegen::policy::islands_of_units(schema, &units);
                 if let Some(path) = &path {
                     if let Err(error) = store(path, &specs) {

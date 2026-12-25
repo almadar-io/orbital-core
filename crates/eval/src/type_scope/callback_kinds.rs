@@ -2,6 +2,7 @@
 //! schema's own allocation of the callback, so a reader holding that list finds it in O(1).
 
 use super::expr_types::{map_callbacks, map_callbacks_of_trait};
+use super::trait_scopes::GuaranteedPayloads;
 use crate::evaluator::literal_list::ListKind;
 use orbital_core_base::ir::OirType;
 use crate::evaluator::operators::array::Callback;
@@ -14,8 +15,13 @@ pub fn callback_result_kinds(schema: &OrbitalSchema) -> Vec<(Shared<Vec<SExpress
 }
 
 /// [`callback_result_kinds`] of the one inline trait `orbital_index`/`trait_index`, typing only that trait's units.
-pub fn callback_result_kinds_of_trait(schema: &OrbitalSchema, orbital_index: usize, trait_index: usize) -> Vec<(Shared<Vec<SExpression>>, ListKind)> {
-    numeric_kinds(map_callbacks_of_trait(schema, orbital_index, trait_index))
+pub fn callback_result_kinds_of_trait(
+    schema: &OrbitalSchema,
+    guaranteed: &GuaranteedPayloads,
+    orbital_index: usize,
+    trait_index: usize,
+) -> Vec<(Shared<Vec<SExpression>>, ListKind)> {
+    numeric_kinds(map_callbacks_of_trait(schema, guaranteed, orbital_index, trait_index))
 }
 
 /// The literal `(fn …)` list of every `array/map` / `array/pmap` call in the trait, found by reading its expressions

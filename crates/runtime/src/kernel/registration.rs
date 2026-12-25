@@ -1,6 +1,7 @@
 //! Registering a program: schema, traits, listeners, stores, credentials, mounts, and the per-request fork.
 
 use orbital_core_base::json_value::from_json_value;
+use orbital_core_eval::evaluator::islands::TypingFacts;
 use super::*;
 use super::program_snapshot::ProgramSnapshot;
 use crate::render_store::Process;
@@ -149,18 +150,19 @@ impl RuntimeKernel {
         };
         let registered = self.program();
         let mut pending: HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::literal_list::PendingTraitTypes>> = HashMap::new();
-        for name in &landed.schemas {
+        let facts: Vec<Arc<TypingFacts>> = landed.schemas.iter().map(|_| Arc::default()).collect();
+        for (name, facts) in landed.schemas.iter().zip(&facts) {
             if let Some(schema) = registered.schemas.get(name) {
-                self.mark_trait_callbacks_pending(schema, &mut pending);
+                self.mark_trait_callbacks_pending(schema, facts, &mut pending);
                 self.bind_program_rows(schema);
             }
         }
         if orbital_core_eval::evaluator::islands::compiler_installed() {
             let mut runs: HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>> = HashMap::new();
             let mut held = self.first_runs.lock();
-            for name in &landed.schemas {
+            for (name, facts) in landed.schemas.iter().zip(&facts) {
                 if let Some(schema) = registered.schemas.get(name) {
-                    Self::mark_trait_first_runs(schema, &mut runs, &mut held);
+                    Self::mark_trait_first_runs(schema, facts, &mut runs, &mut held);
                 }
             }
             self.first_runs_left.store(held.len(), std::sync::atomic::Ordering::Relaxed);
@@ -175,17 +177,17 @@ impl RuntimeKernel {
     /// several holders is one run, keyed by its allocation.
     fn mark_trait_first_runs(
         schema: &Arc<OrbitalSchema>,
+        facts: &Arc<TypingFacts>,
         runs: &mut HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>>,
         held: &mut HashMap<String, Arc<orbital_core_eval::evaluator::islands::TraitFirstRun>>,
     ) {
-        use orbital_core_eval::evaluator::islands::{TraitFirstRun, TypingFacts};
-        let facts = Arc::new(TypingFacts::default());
+        use orbital_core_eval::evaluator::islands::TraitFirstRun;
         for (oi, orbital) in schema.orbitals.iter().enumerate() {
             for (ti, trait_ref) in orbital.traits.iter().enumerate() {
                 let TraitReference::Inline(trait_def) = trait_ref else { continue };
                 let run = runs
                     .entry(Arc::as_ptr(trait_def))
-                    .or_insert_with(|| TraitFirstRun::new(Arc::clone(schema), Arc::clone(&facts), oi, ti));
+                    .or_insert_with(|| TraitFirstRun::new(Arc::clone(schema), Arc::clone(facts), oi, ti));
                 held.insert(trait_def.name.to_string(), Arc::clone(run));
             }
         }
@@ -196,6 +198,7 @@ impl RuntimeKernel {
     fn mark_trait_callbacks_pending(
         &self,
         schema: &Arc<OrbitalSchema>,
+        facts: &Arc<TypingFacts>,
         pending: &mut HashMap<*const TraitDefinition, Arc<orbital_core_eval::evaluator::literal_list::PendingTraitTypes>>,
     ) {
         use orbital_core_eval::evaluator::literal_list::PendingTraitTypes;
@@ -209,8 +212,10 @@ impl RuntimeKernel {
                 }
                 let entry = pending.entry(Arc::as_ptr(trait_def)).or_insert_with(|| {
                     // Weak: the typing is kept beside lists of this very program, so a strong hold would never let it go.
-                    let schema = Arc::downgrade(schema);
-                    PendingTraitTypes::new(move || schema.upgrade().map(|schema| callback_result_kinds_of_trait(&schema, oi, ti)).unwrap_or_default())
+                    let (schema, facts) = (Arc::downgrade(schema), Arc::clone(facts));
+                    PendingTraitTypes::new(move || {
+                        schema.upgrade().map(|schema| callback_result_kinds_of_trait(&schema, &facts.guaranteed, oi, ti)).unwrap_or_default()
+                    })
                 });
                 self.program_memo.mark_pending_callbacks(lists, Arc::clone(entry));
             }

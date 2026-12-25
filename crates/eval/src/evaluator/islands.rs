@@ -312,11 +312,14 @@ pub fn publish_more(specs: &[IslandSpec], factory: Arc<dyn IslandRunnerFactory>)
     Ok(())
 }
 
-/// What typing any trait of one program reads beside the trait itself (entities, named types, expectations), as one hash
-/// taken on first use: every trait of the program is keyed by it, so the program is read once and not once per trait.
+/// What typing any one trait of a program reads of the whole program, each worked out on first use and shared by the
+/// program's traits, so the program is read once and not once per trait.
 #[derive(Default)]
 pub struct TypingFacts {
+    /// Entities, named types and expectations, as one hash every trait is keyed by.
     digest: OnceLock<Result<[u8; 32], String>>,
+    /// Per event, the payload fields every producer of the program sets.
+    pub guaranteed: crate::type_scope::trait_scopes::GuaranteedPayloads,
 }
 
 impl TypingFacts {

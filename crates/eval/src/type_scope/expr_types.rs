@@ -29,7 +29,7 @@ pub fn expression_narrowings(schema: &OrbitalSchema) -> Vec<String> {
 
 fn traced(schema: &OrbitalSchema, narrowings: bool) -> BTreeMap<String, String> {
     let mut out = Out::default();
-    each_unit(schema, None, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, narrowings, &mut out));
+    each_unit(schema, None, &GuaranteedPayloads::new(), &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, narrowings, &mut out));
     out.types
 }
 
@@ -63,14 +63,20 @@ impl Out {
 /// Each literal `(fn …)` callback of an `array/map` or `array/pmap` call, with the type the check gives the call.
 pub(super) fn map_callbacks(schema: &OrbitalSchema) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
     let mut out = Out { callbacks: Some(Vec::new()), ..Out::default() };
-    each_unit(schema, None, &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, false, &mut out));
+    each_unit(schema, None, &GuaranteedPayloads::new(), &mut |at, guard, effects, ctx| unit(guard, effects.iter().copied(), at, ctx, false, &mut out));
     out.callbacks.unwrap_or_default()
 }
 
-/// [`map_callbacks`] of the one inline trait `orbital_index`/`trait_index` of `schema`.
-pub(super) fn map_callbacks_of_trait(schema: &OrbitalSchema, orbital_index: usize, trait_index: usize) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
+/// [`map_callbacks`] of the one inline trait `orbital_index`/`trait_index` of `schema`, whose guaranteed payloads are
+/// `guaranteed`.
+pub(super) fn map_callbacks_of_trait(
+    schema: &OrbitalSchema,
+    guaranteed: &GuaranteedPayloads,
+    orbital_index: usize,
+    trait_index: usize,
+) -> Vec<(Shared<Vec<SExpression>>, OirType)> {
     let mut out = Out { callbacks: Some(Vec::new()), ..Out::default() };
-    each_unit(schema, Some((orbital_index, trait_index)), &mut |at, guard, effects, ctx| {
+    each_unit(schema, Some((orbital_index, trait_index)), guaranteed, &mut |at, guard, effects, ctx| {
         unit(guard, effects.iter().copied(), at, ctx, false, &mut out);
     });
     out.callbacks.unwrap_or_default()
@@ -93,21 +99,28 @@ pub fn step_units_where(
     schema: &OrbitalSchema,
     keep: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, SExpression, OirExpr, StepTrace)> {
-    units_of(schema, None, keep)
+    units_of(schema, None, &GuaranteedPayloads::new(), keep)
 }
 
-/// [`step_units`] of the one trait at `orbital`/`trait_index`; no other trait is scoped or traced.
-pub fn step_units_of_trait(schema: &OrbitalSchema, orbital: usize, trait_index: usize) -> Vec<(String, SExpression, OirExpr, StepTrace)> {
-    units_of(schema, Some((orbital, trait_index)), &|_| true)
+/// [`step_units`] of the one trait at `orbital`/`trait_index`; no other trait is scoped or traced. `guaranteed` are the
+/// guaranteed payloads of `schema`, shared by its traits.
+pub fn step_units_of_trait(
+    schema: &OrbitalSchema,
+    guaranteed: &GuaranteedPayloads,
+    orbital: usize,
+    trait_index: usize,
+) -> Vec<(String, SExpression, OirExpr, StepTrace)> {
+    units_of(schema, Some((orbital, trait_index)), guaranteed, &|_| true)
 }
 
 fn units_of(
     schema: &OrbitalSchema,
     only: Option<(usize, usize)>,
+    guaranteed: &GuaranteedPayloads,
     keep: &dyn Fn(&str) -> bool,
 ) -> Vec<(String, SExpression, OirExpr, StepTrace)> {
     let mut out = Vec::new();
-    each_unit(schema, only, &mut |at, guard, effects, ctx| {
+    each_unit(schema, only, guaranteed, &mut |at, guard, effects, ctx| {
         if !keep(at) {
             return;
         }
@@ -129,7 +142,7 @@ fn units_of(
 
 type Unit<'f> = dyn FnMut(&str, Option<&SExpression>, &[&SExpression], &ExprReturnCtx<'_>) + 'f;
 
-fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut Unit<'_>) {
+fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, guaranteed: &GuaranteedPayloads, visit: &mut Unit<'_>) {
     let linked = crate::link::linked_program(schema);
     let schema = &*linked;
     let entity_definitions: HashMap<String, EntityDefinition> = schema
@@ -138,7 +151,6 @@ fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut U
         .flat_map(|o| o.entity_refs())
         .filter_map(|e| e.as_inline().map(|def| (def.name.clone(), def.clone())))
         .collect();
-    let guaranteed = GuaranteedPayloads::new();
     let declared = crate::type_scope::declared_types::DeclaredTypes::new(schema);
     for (oi, orbital) in schema.orbitals.iter().enumerate() {
         for (ti, trait_ref) in orbital.traits.iter().enumerate() {
@@ -149,7 +161,7 @@ fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, visit: &mut U
                 continue;
             }
             let base = format!("orbitals[{oi}].traits[{ti}]");
-            let scopes = TraitScopes::with_declared(schema, trait_def, &entity_definitions, &guaranteed, &declared);
+            let scopes = TraitScopes::with_declared(schema, trait_def, &entity_definitions, guaranteed, &declared);
             for (k, transition) in trait_def.state_machine.transitions.iter().enumerate() {
                 let payload = scopes.payload_for(&transition.event);
                 let types = scopes.types_for(schema, trait_def, &transition.event);
@@ -415,6 +427,46 @@ mod tests {
     }
 
     const AT: &str = "orbitals[0].traits[0].stateMachine.transitions[0]";
+
+    #[test]
+    fn traits_typed_one_by_one_share_the_programs_guaranteed_payloads() {
+        use crate::type_scope::guaranteed_payload::RUNS;
+        let hearing = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "linkedEntity": "Row",
+                "emits": [{ "event": "GO", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "GO", "name": "Go" }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["set", "@entity.count", "@payload.n"]] }]
+                }
+            })
+        };
+        let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+            "name": "app",
+            "orbitals": [{
+                "name": "O",
+                "entity": { "name": "Row", "persistence": "runtime", "fields": [
+                    { "name": "id", "type": "string", "required": true }, { "name": "count", "type": "number", "required": true }
+                ] },
+                "traits": [hearing("A"), hearing("B")],
+                "pages": []
+            }]
+        }))
+        .expect("program");
+        let runs = |shared: bool| {
+            RUNS.with(|r| r.set(0));
+            let held = GuaranteedPayloads::new();
+            for index in 0..2 {
+                let own = GuaranteedPayloads::new();
+                assert_eq!(step_units_of_trait(&schema, if shared { &held } else { &own }, 0, index).len(), 1);
+            }
+            RUNS.with(|r| r.get())
+        };
+        assert_eq!(runs(false), 2, "control: each trait's typing reads them");
+        assert_eq!(runs(true), 1, "one pass over the program for both traits");
+    }
 
     #[test]
     fn expression_types_label_each_node_by_its_source_path() {
