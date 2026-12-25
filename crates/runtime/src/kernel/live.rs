@@ -2,18 +2,24 @@
 //! items are numbered and replayed after a reopen. A host holds the socket and sends what this hands it.
 
 use orbital_core_base::bus_event::BusEventSource;
+use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopProcess, HopReason};
+use super::process::ProcessId;
 use super::request::RequestCaller;
+use super::row_gate::RowsCut;
 use super::*;
 use crate::effects::{EventResponse, LiveBroadcastItem};
 use orbital_core_base::value_serialize::ValueSerializeError;
 use std::collections::VecDeque;
 
+/// Why a connection is not given an item, and the kind of construct that says so.
+type Held = (HopReason, DeclaredKind);
+
 /// Frames a connection was already sent that stay for a reopen naming an earlier one: what a dying socket swallowed.
 pub const SENT_KEPT: u64 = 256;
 
-/// The rows the run behind a direct answer fixed (EXEC-FIELD-3), when its step had a viewer. The kernel's own record, never on the wire, which names it by reference ([`RuntimeKernel::run_ref`]).
+/// The rows the run behind a direct answer fixed (EXEC-FIELD-3), when its step had a viewer, and the run's operation. The kernel's own record, never on the wire, which names each by reference ([`RuntimeKernel::run_ref`]).
 #[derive(Clone, Default)]
-pub struct RunViewer(Option<Arc<super::identity_session::RunIdentity>>);
+pub struct RunViewer(Option<Arc<super::identity_session::RunIdentity>>, Option<super::OpId>);
 
 impl std::fmt::Debug for RunViewer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -30,7 +36,7 @@ impl PartialEq for RunViewer {
 
 impl RunViewer {
     pub(crate) fn of(identity: Option<Arc<super::identity_session::RunIdentity>>) -> Self {
-        RunViewer(identity)
+        RunViewer(identity, None)
     }
 
     pub(crate) fn is_none(&self) -> bool {
@@ -41,7 +47,7 @@ impl RunViewer {
 impl super::Turn<'_> {
     /// Who the step this turn runs answers as: none for the program's own step, which no session asked for.
     pub(crate) fn run_viewer(&self) -> RunViewer {
-        RunViewer(self.step_viewer().and_then(|_| self.run_identity()))
+        RunViewer(self.step_viewer().and_then(|_| self.run_identity()), self.thread_op())
     }
 }
 
@@ -63,7 +69,17 @@ impl RuntimeKernel {
         self.stamp_emitted_sources(&mut stamped);
         let mut items = LiveBroadcastItem::persisted(&stamped, client_id);
         items.extend(LiveBroadcastItem::program_wide(unpersisted(self.server_run_emits(&stamped)), client_id));
+        let op = self.op_name(response.ran_as.1);
+        items.iter_mut().for_each(|item| item.op = op.clone());
         items
+    }
+
+    /// The name an item carries for its run's operation: the operation itself as text ([`op_of_name`] reads it back), so
+    /// it survives a host handing the item back as JSON however much later.
+    fn op_name(&self, op: Option<super::OpId>) -> Option<String> {
+        let op = op.filter(|_| self.hop_feed().on())?;
+        let untraced = if op.is_untraced() { UNTRACED_OP } else { "" };
+        Some(format!("{OP_NAME}{}.{}{untraced}", op.kernel(), op.number()))
     }
 
     /// [`Self::live_items_of`] across the JSON boundary: `EventResponse` in, `LiveBroadcastItem[]` out.
@@ -95,7 +111,11 @@ impl RuntimeKernel {
         items.extend(LiveBroadcastItem::program_wide(unpersisted(emits), client_id));
         let asked = LiveBroadcastItem::program_wide_completion(boot, client_id);
         items.extend(asked.into_iter().filter(|item| item.target == crate::effects::LiveTarget::Origin));
-        items.iter_mut().for_each(|item| item.ran_as_ref = response.ran_as_ref.clone());
+        let op = self.op_name(response.ran_as.1);
+        items.iter_mut().for_each(|item| {
+            item.ran_as_ref = response.ran_as_ref.clone();
+            item.op = op.clone();
+        });
         items.extend(self.host_dispatch_item(ran, response, client_id));
         items
     }
@@ -137,19 +157,40 @@ impl RuntimeKernel {
         self.stamp_emitted_sources(&mut response);
         self.refer_run(&mut response);
         let orbital = ran.orbital.clone().or_else(|| self.orbital_of_trait(ran.trait_name)).or_else(|| {
-            tracing::debug!(target: "almadar:trace:delivery", trait_name = ran.trait_name, event = ran.event, receiver = "asking-tab", reason = "trait-has-no-orbital", "completion dispatch dropped");
+            tracing::debug!(target: "almadar:trace:delivery", trait_name = ran.trait_name, event = ran.event, receiver = "asking-tab", reason = HopReason::TraitHasNoOrbital.as_str(),"completion dispatch dropped");
             None
         })?;
         let client_id = client_id.or_else(|| {
-            tracing::debug!(target: "almadar:trace:delivery", trait_name = ran.trait_name, event = ran.event, receiver = "none", reason = "no-asking-tab", "completion dispatch dropped");
+            tracing::trace!(target: "almadar:trace:delivery", trait_name = ran.trait_name, event = ran.event, receiver = "none", reason = HopReason::NoAskingTab.as_str(),"completion dispatch dropped");
             None
         })?;
+        let op = response.ran_as.1;
         let response = self.completion_push(ran.trait_name, response)?;
         let mut response = self.client_view(response);
         self.drop_unmounted(&mut response, client_id);
         let payload = self.browser_completion_payload(ran.trait_name, ran.payload);
-        Some(LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, crate::process_result::public_entity_id(ran.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), response, client_id))
+        let item = LiveBroadcastItem::dispatched(orbital, ran.trait_name, ran.event, &payload, crate::process_result::public_entity_id(ran.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON)), response, client_id);
+        Some(LiveBroadcastItem { op: self.op_name(op), ..item })
     }
+}
+
+const OP_NAME: &str = "op:";
+const UNTRACED_OP: &str = ".untraced";
+
+/// The operation `name` spells ([`RuntimeKernel::op_name`]); none for any other text.
+fn op_of_name(name: &str) -> Option<super::OpId> {
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let name = name.strip_prefix(OP_NAME)?;
+    let (name, untraced) = match name.strip_suffix(UNTRACED_OP) {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    let (kernel, number) = name.split_once('.').filter(|(kernel, number)| digits(kernel) && digits(number))?;
+    let kernel: u32 = kernel.parse().ok()?;
+    let number: core::num::NonZeroU64 = number.parse().ok()?;
+    let op = super::OpId::of(number.get()).in_kernel(kernel);
+    // A number with the untraced bit set names no kernel.
+    (op.kernel() == kernel).then(|| if untraced { op.untraced() } else { op })
 }
 
 /// `emits` less the persist successes, which peers receive as [`LiveBroadcastItem::persisted`] rows.
@@ -157,7 +198,7 @@ fn unpersisted(mut emits: Vec<orbital_core_base::bus_event::EmittedEvent>) -> Ve
     emits.retain(|emitted| {
         let persisted = emitted.source.as_ref().is_some_and(|source| source.persist_success == Some(true));
         if persisted {
-            tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, receiver = "peers", reason = "persist-success-resent-as-rows", "emit dropped");
+            tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, receiver = "peers", reason = HopReason::PersistSuccessResentAsRows.as_str(),"emit dropped");
         }
         !persisted
     });
@@ -201,7 +242,7 @@ impl AnonymousLiveStream {
                 let lagged = taken.as_ref().is_some_and(|(_, _, item)| item.event == LIVE_RESYNC_EVENT && item.dispatch.is_none());
                 // A reseed replaces the backlog.
                 if lagged {
-                    tracing::debug!(target: "almadar:trace:delivery", receiver = "anonymous", reason = "stream-lagged-resync", "backlog dropped");
+                    tracing::debug!(target: "almadar:trace:delivery", receiver = "anonymous", reason = HopReason::StreamLaggedResync.as_str(), "backlog dropped");
                     window.frames.clear();
                 }
                 (taken, lagged)
@@ -368,20 +409,27 @@ impl RuntimeKernel {
     /// [`Self::live_item_to`] for an item `minter` built: its run and its client's sign-in are `minter`'s record, the
     /// rows are judged here.
     pub(crate) fn live_item_to_minted_by(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
+        Ok(self.live_item_decided(item, client, minter, None)?.ok())
+    }
+
+    /// [`Self::live_item_to_minted_by`], naming why a withheld item is and adding the rows cut from a given one to `cut`.
+    fn live_item_decided(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel, cut: Option<&RowsCut>) -> Result<Result<LiveBroadcastItem, Held>, KernelError> {
         if !item.addressed_to(Some(client)) {
-            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "not-addressed-to-client", "item dropped");
-            return Ok(None);
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = HopReason::NotAddressedToClient.as_str(), "item dropped");
+            return Ok(Err((HopReason::NotAddressedToClient, DeclaredKind::None)));
         }
-        let Some(item) = self.live_item_for(item, client) else { return Ok(None) };
-        self.judged_item(item, Some(client), minter)
+        match self.page_item_for(item, client) {
+            Ok(item) => self.judged_item(item, Some(client), minter, cut).map(Ok),
+            Err(held) => Ok(Err(held)),
+        }
     }
 
     pub(crate) fn anonymous_item(&self, item: LiveBroadcastItem) -> Result<Option<LiveBroadcastItem>, KernelError> {
         if !item.addressed_to(None) || self.unheard_push(&item, None) {
-            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = "not-addressed-or-unheard", "item dropped");
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = HopReason::NotAddressedOrUnheard.as_str(), "item dropped");
             return Ok(None);
         }
-        self.judged_item(item, None, self)
+        self.judged_item(item, None, self, None).map(Some)
     }
 
     /// The reference a wire item or answer carries for who `ran_as` stepped as.
@@ -394,9 +442,9 @@ impl RuntimeKernel {
         self.run_refs.release(|run| run.holds(session));
     }
 
-    fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
+    fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel, cut: Option<&RowsCut>) -> Result<LiveBroadcastItem, KernelError> {
         let unjudged = |fault: crate::entity_access::ReadFault| KernelError::Internal(fault.to_string());
-        let ran_as = RunViewer(item.ran_as_ref.as_deref().and_then(|key| minter.run_refs.get(key)));
+        let ran_as = RunViewer::of(item.ran_as_ref.as_deref().and_then(|key| minter.run_refs.get(key)));
         self.emitter_resolves(Some(&item.source), &item.event).map_err(unjudged)?;
         let viewer = match client {
             Some(client) if item.origin_client_id.as_deref() == Some(client) => self.direct_viewer(&ran_as, Some(client), minter)?,
@@ -404,11 +452,11 @@ impl RuntimeKernel {
         };
         let viewer = crate::entity_access::Judge { user: &viewer, program: false };
         if let Some(dispatch) = item.dispatch.as_mut() {
-            self.strip_response(&mut dispatch.response, viewer).map_err(unjudged)?;
-            self.strip_payload(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, viewer).map_err(unjudged)?;
+            self.strip_response_counting(&mut dispatch.response, viewer, cut).map_err(unjudged)?;
+            self.strip_payload_counting(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, viewer, cut).map_err(unjudged)?;
         }
-        self.strip_payload(Some(&item.source), &item.event, &mut item.payload, viewer).map_err(unjudged)?;
-        Ok(Some(item))
+        self.strip_payload_counting(Some(&item.source), &item.event, &mut item.payload, viewer, cut).map_err(unjudged)?;
+        Ok(item)
     }
 
     /// The kernel clock and the reconnect window (ms): what an ended session's kept frames are measured against.
@@ -426,25 +474,92 @@ impl RuntimeKernel {
         if let (crate::effects::LiveTarget::Origin, Some(client)) = (item.target, item.origin_client_id.as_deref()) {
             self.hold_live_window(client);
         }
+        let feed = self.hop_feed();
+        let traced = feed.on();
+        let op = if traced { item.op.as_deref().and_then(op_of_name) } else { None };
+        if traced {
+            let declared_by = match (&item.dispatch, item.source.r#trait.as_deref()) {
+                (None, Some(emitter)) => DeclaredByRef { kind: DeclaredKind::Emit, trait_name: Some(emitter), event: Some(&item.event), ..Default::default() },
+                _ => DeclaredByRef::default(),
+            };
+            let facts = HopFacts { trait_name: item.source.r#trait.as_deref(), event: Some(&item.event), declared_by, ..Default::default() };
+            feed.push(facts.record(HopKind::Published, op, None, HopProcess::of(&ProcessId::Program)));
+        }
+        // `client` is the receiving session; an anonymous window has none, and all of them share the unnamed mark.
+        let decided = |client: &str, held: Option<Held>, cut: Option<RowsCut>| {
+            if !traced {
+                return;
+            }
+            let emitter = item.source.r#trait.as_deref();
+            let mut facts = HopFacts { trait_name: emitter, event: Some(&item.event), ..Default::default() };
+            let page = match held {
+                Some((_, DeclaredKind::PagePlacement)) => dispatch_scope::table_key(Some(client)).and_then(|key| self.records.page(&key)).map(|opened| opened.page),
+                _ => None,
+            };
+            let kind = match held {
+                None => HopKind::Delivered,
+                Some((reason, declared)) => {
+                    facts.outcome = HopOutcome::Withheld;
+                    facts.reason = Some(reason);
+                    if declared == DeclaredKind::PagePlacement {
+                        if let Some(page) = page.as_deref() {
+                            facts.declared_by = DeclaredByRef { kind: declared, page: Some(page), ..Default::default() };
+                        }
+                    }
+                    HopKind::Withheld
+                }
+            };
+            let process = HopProcess::session(client);
+            let cut = cut.filter(|_| kind == HopKind::Delivered);
+            if cut.as_ref().is_some_and(RowsCut::unheld) {
+                facts.reason = Some(HopReason::DeletedRowNotHeld);
+            }
+            let by_entity = cut.map(RowsCut::by_entity).unwrap_or_default();
+            if !by_entity.is_empty() {
+                facts.rows_cut = Some(by_entity.iter().fold(0, |sum: u32, (_, rows)| sum.saturating_add(*rows)));
+                // The entity is named only when the whole sum is its own.
+                let entity = match by_entity.as_slice() {
+                    [(entity, _)] => Some(&**entity),
+                    _ => None,
+                };
+                facts.declared_by = DeclaredByRef { kind: DeclaredKind::PolicyRead, entity, ..Default::default() };
+            }
+            // One hop per frame and connection; `delivered` means queued in that connection's window.
+            feed.push(facts.record(kind, op, None, process));
+        };
         if item.target == crate::effects::LiveTarget::Peers {
+            let mut gone = 0usize;
             self.live_anonymous.lock().retain(|window| {
                 let open = window.upgrade().map(|window| window.lock().admit(item.clone())).is_some();
-                if !open {
-                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "anonymous", reason = "window-gone", "item dropped");
-                }
+                gone += usize::from(!open);
                 open
             });
+            for _ in 0..gone {
+                tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "anonymous", reason = HopReason::WindowGone.as_str(), "item dropped");
+                decided("", Some((HopReason::WindowGone, DeclaredKind::None)), None);
+            }
         }
         let mut holders = self.records.live_clients();
         holders.retain(|client| {
             if self.session_lives.end_asked(client) {
-                tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = "session-end-asked", "item not published");
+                tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = HopReason::SessionEndAsked.as_str(), "item not published");
+                decided(client, Some((HopReason::SessionEndAsked, DeclaredKind::None)), None);
                 return false;
             }
-            match self.live_item_to(item, client) {
-                Ok(item) => item.is_some_and(|item| self.records.admit_live(client, item)),
+            let cut = traced.then(RowsCut::default);
+            match self.live_item_decided(item, client, self, cut.as_ref()) {
+                Ok(Ok(item)) => {
+                    let admitted = self.records.admit_live(client, item);
+                    decided(client, (!admitted).then_some((HopReason::WindowGone, DeclaredKind::None)), cut);
+                    admitted
+                }
+                Ok(Err(held)) => {
+                    decided(client, Some(held), None);
+                    false
+                }
                 Err(error) => {
-                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = "viewer-or-row-unjudged", "item withheld, failure kept for the stream");
+                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = HopReason::ViewerOrRowUnjudged.as_str(), "item withheld, failure kept for the stream");
+                    decided(client, Some((HopReason::ViewerOrRowUnjudged, DeclaredKind::None)), None);
                     self.records.fail_live(client, error)
                 }
             }
@@ -550,7 +665,7 @@ impl RuntimeKernel {
             })
             && !client.is_some_and(|client| self.page_hears(client, &item.event, &item.source));
         if unheard {
-            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = if client.is_some() { "client" } else { "anonymous" }, client = ?client, reason = "page-does-not-mount-listener", "pushed emit unheard");
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = if client.is_some() { "client" } else { "anonymous" }, client = ?client, reason = HopReason::PageDoesNotMountListener.as_str(), "pushed emit unheard");
         }
         unheard
     }
@@ -634,7 +749,7 @@ impl RuntimeKernel {
             let trait_name = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
             let lacks = self.page_lacks(client, trait_name);
             if lacks {
-                tracing::trace!(target: "almadar:trace:delivery", trait_name, receiver = "client", client, reason = "page-does-not-mount-trait", "frame op dropped");
+                tracing::trace!(target: "almadar:trace:delivery", trait_name, receiver = "client", client, reason = HopReason::PageDoesNotMountTrait.as_str(),"frame op dropped");
             }
             lacks
         };
@@ -651,7 +766,7 @@ impl RuntimeKernel {
         response.emitted_events.retain(|emitted| {
             let drops = emitted.source.as_ref().is_some_and(|source| self.page_drops(client, &emitted.event, source));
             if drops {
-                tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "client", client, reason = "page-mounts-neither-emitter-nor-listener", "emit dropped");
+                tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "client", client, reason = HopReason::PageMountsNeitherEmitterNorListener.as_str(),"emit dropped");
             }
             !drops
         });
@@ -661,8 +776,12 @@ impl RuntimeKernel {
     /// emit that page does not hear, or its emitter or the trait it dispatched is not on that page and it carries no emit
     /// a trait of that page listens to, else the item with its response's emits and frames cut to it.
     pub fn live_item_for(&self, item: &LiveBroadcastItem, client: &str) -> Option<LiveBroadcastItem> {
+        self.page_item_for(item, client).ok()
+    }
+
+    fn page_item_for(&self, item: &LiveBroadcastItem, client: &str) -> Result<LiveBroadcastItem, Held> {
         if self.unheard_push(item, Some(client)) {
-            return None;
+            return Err((HopReason::PageDoesNotMountListener, DeclaredKind::PagePlacement));
         }
         let lacks = |name: Option<&str>| name.is_some_and(|name| self.page_lacks(client, name));
         let off_page = lacks(item.source.r#trait.as_deref())
@@ -672,21 +791,21 @@ impl RuntimeKernel {
             None => self.page_hears(client, &item.event, &item.source),
         };
         if off_page && !heard() {
-            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "page-does-not-mount-listener", "item dropped");
-            return None;
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = HopReason::PageDoesNotMountListener.as_str(), "item dropped");
+            return Err((HopReason::PageDoesNotMountListener, DeclaredKind::PagePlacement));
         }
         let mut item = item.clone();
         if let Some(dispatch) = item.dispatch.as_mut() {
             self.drop_unmounted(&mut dispatch.response, client);
         }
-        Some(item)
+        Ok(item)
     }
 
     /// Give a live session its window before it opens a stream: a frame addressed to it (a completion of an ask its
     /// page made) is kept there and sent on the stream it opens next.
     fn hold_live_window(&self, client: &str) {
         let Some(key) = dispatch_scope::table_key(Some(client)) else {
-            tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = "client-id-not-a-table-key", "no live window held");
+            tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client, reason = HopReason::ClientIdNotATableKey.as_str(),"no live window held");
             return;
         };
         self.records.open_live_window(dispatch_scope::ProcessRef::of(&key), client, &live_boot_id(), LIVE_FRAME_CAPACITY);
@@ -695,14 +814,14 @@ impl RuntimeKernel {
     /// Whether `client`'s stream has something to read for `item`: the item was published to its window, or a failure was.
     pub fn live_item_reaches(&self, item: &LiveBroadcastItem, client: &str) -> bool {
         if self.session_lives.end_asked(client) {
-            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = "session-end-asked", "item does not reach");
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = HopReason::SessionEndAsked.as_str(), "item does not reach");
             return false;
         }
         self.records.live_failed(client)
             || match self.live_item_to(item, client) {
                 Ok(item) => item.is_some(),
                 Err(_) => {
-                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = "viewer-or-row-unjudged", "item does not reach");
+                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client, reason = HopReason::ViewerOrRowUnjudged.as_str(), "item does not reach");
                     false
                 }
             }
@@ -767,7 +886,7 @@ impl SessionOrder {
     /// `item` with `span` published: it and whatever it frees, in order; or held, and nothing.
     pub(super) fn admit(&mut self, item: LiveBroadcastItem, span: &FrameSpan) -> Vec<LiveBroadcastItem> {
         if !self.ready(span) {
-            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %span.session, from = span.from, released = self.released, reason = "frame-version-gap", "item held");
+            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %span.session, from = span.from, released = self.released, reason = HopReason::FrameVersionGap.as_str(),"item held");
             self.held.push(item);
             return Vec::new();
         }
@@ -846,6 +965,7 @@ fn resync_item() -> LiveBroadcastItem {
         target: crate::effects::LiveTarget::Origin,
         dispatch: None,
         ran_as_ref: None,
+        op: None,
     }
 }
 
@@ -875,7 +995,7 @@ impl LiveFrames {
         while self.frames.len() > self.capacity {
             if let Some((n, _)) = self.frames.pop_front() {
                 if n > self.sent {
-                    tracing::debug!(target: "almadar:trace:delivery", frame = n, capacity = self.capacity, reason = "window-over-capacity", "unsent frame dropped");
+                    tracing::debug!(target: "almadar:trace:delivery", frame = n, capacity = self.capacity, reason = HopReason::WindowOverCapacity.as_str(),"unsent frame dropped");
                     self.lagged = true;
                 }
             }
@@ -885,7 +1005,7 @@ impl LiveFrames {
     /// Keeps the first failure no stream has read.
     pub(super) fn fail(&mut self, error: KernelError) {
         if self.failed.is_some() {
-            tracing::debug!(target: "almadar:trace:delivery", reason = "earlier-failure-unread", "later failure dropped");
+            tracing::debug!(target: "almadar:trace:delivery", reason = HopReason::EarlierFailureUnread.as_str(),"later failure dropped");
         }
         self.failed.get_or_insert(error);
     }
@@ -920,7 +1040,7 @@ impl LiveFrames {
     /// The first frame after `cursor` as `(id, item)`; sending it moves the sent mark and drops the frames sent long ago.
     pub fn next_after(&mut self, _client: &str, cursor: u64) -> Option<(u64, String, LiveBroadcastItem)> {
         if self.lagged {
-            tracing::debug!(target: "almadar:trace:delivery", client = _client, cursor, reason = "stream-lagged-resync", "backlog replaced by resync");
+            tracing::debug!(target: "almadar:trace:delivery", client = _client, cursor, reason = HopReason::StreamLaggedResync.as_str(), "backlog replaced by resync");
             self.lagged = false;
             let before_oldest = self.frames.front().map_or(self.last, |frame| frame.0 - 1);
             let n = cursor.max(before_oldest);
@@ -1017,6 +1137,7 @@ mod tests {
             target: crate::effects::LiveTarget::Peers,
             dispatch: None,
             ran_as_ref: None,
+            op: None,
         };
         let source = serde_json::to_string(&item.source).unwrap();
         assert_eq!(
@@ -1846,7 +1967,7 @@ mod tests {
             assert!(turn.read_viewer_row(&kernel.io).is_ok(), "the run goes on");
             run
         };
-        (kernel, RunViewer(Some(run)))
+        (kernel, RunViewer::of(Some(run)))
     }
 
     fn unread_rows() -> Vec<Value> {
@@ -1953,7 +2074,7 @@ mod tests {
     fn saved(entity: &str, owner: &str, target: crate::effects::LiveTarget) -> LiveBroadcastItem {
         let mut source = lister();
         source.rows = Some(orbital_core_base::bus_event::RowTag::Entity(entity.into()));
-        LiveBroadcastItem { event: "SAVED".to_string(), payload: Some(json(row_of(owner))), source, origin_client_id: Some("writer".to_string()), target, dispatch: None, ran_as_ref: None }
+        LiveBroadcastItem { event: "SAVED".to_string(), payload: Some(json(row_of(owner))), source, origin_client_id: Some("writer".to_string()), target, dispatch: None, ran_as_ref: None, op: None }
     }
 
     fn listed(target: crate::effects::LiveTarget, origin: &str) -> LiveBroadcastItem {
@@ -1965,6 +2086,7 @@ mod tests {
             target,
             dispatch: None,
             ran_as_ref: None,
+            op: None,
         }
     }
 
@@ -2072,6 +2194,7 @@ mod tests {
             target,
             dispatch: None,
             ran_as_ref: None,
+            op: None,
         };
         kernel.live_item_to(&item, "tab-b").unwrap().is_some()
     }
@@ -2165,6 +2288,127 @@ mod tests {
         assert!(bob.next(&kernel).unwrap().is_none(), "nothing was delivered");
         kernel.live_publish(&saved("Secret", "bob", crate::effects::LiveTarget::Peers));
         assert_eq!(payload_of(&kernel, &mut bob), Some(json(row_of("bob"))), "control: a judged row is delivered");
+    }
+
+    /// The hops of one `PING` of the boot trait `Worker` published to two tabs mounting `first` and `second`.
+    fn hops_of_a_ping(first: &str, second: &str) -> (super::super::hop::HopBatch, Vec<String>) {
+        let kernel = delivery_kernel();
+        let _streams = [("tab-ana", first), ("tab-ben", second)].map(|(tab, mounted)| {
+            let stream = kernel.open_live_stream(tab, None).unwrap();
+            kernel.mount_client(tab, "Ui", [mounted]);
+            stream
+        });
+        let subscription = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(16).unwrap(), Box::new(|| {}));
+        let item = LiveBroadcastItem {
+            event: "PING".to_string(),
+            payload: None,
+            source: BusEventSource { orbital: Some("Ui".to_string()), ..BusEventSource::from_trait("Worker") },
+            origin_client_id: Some("tab-writer".to_string()),
+            target: crate::effects::LiveTarget::Peers,
+            dispatch: None,
+            ran_as_ref: None,
+            op: None,
+        };
+        let reached = kernel.live_publish(&item);
+        (subscription.take_all().expect("hops"), reached)
+    }
+
+    /// The push hops of one `GO` of `Worker` run under `op`, its items handed back by the host as JSON after `others`
+    /// more operations were named.
+    fn push_hops_of(op: super::super::OpId, kernel: &RuntimeKernel, others: usize) -> Vec<(HopKind, Option<super::super::OpId>)> {
+        let subscription = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(64).unwrap(), Box::new(|| {}));
+        let turn = kernel.program_turn();
+        let entered = turn.enter_op(op);
+        let outcomes = turn.dispatch("Worker", None, "GO", Value::Null).unwrap();
+        drop(entered);
+        let items = kernel.live_items_of(&EventResponse::from_process_results(&outcomes, "Worker", "GO"), None);
+        for _ in 0..others {
+            assert!(kernel.op_name(Some(kernel.mint_op())).is_some());
+        }
+        for item in items {
+            kernel.live_publish(&through_json(item));
+        }
+        let hops = subscription.take_all().map(|batch| batch.hops).unwrap_or_default();
+        hops.iter().filter(|hop| matches!(hop.kind, HopKind::Published | HopKind::Delivered)).map(|hop| (hop.kind, hop.op)).collect()
+    }
+
+    #[test]
+    fn a_push_keeps_its_runs_operation_and_an_untraced_run_writes_no_push_hop() {
+        let kernel = publishing_kernel();
+        let _stream = kernel.open_live_stream("tab-ana", None).unwrap();
+        kernel.mount_client("tab-ana", "Ui", ["Viewer"]);
+        let op = kernel.mint_op();
+        assert_eq!(push_hops_of(op, &kernel, 0), [(HopKind::Published, Some(op)), (HopKind::Delivered, Some(op))]);
+        assert_eq!(push_hops_of(kernel.mint_op().untraced(), &kernel, 0), []);
+    }
+
+    #[test]
+    fn a_pushs_operation_and_its_untraced_mark_survive_10_000_other_named_items() {
+        let kernel = publishing_kernel();
+        let _stream = kernel.open_live_stream("tab-ana", None).unwrap();
+        kernel.mount_client("tab-ana", "Ui", ["Viewer"]);
+        let op = kernel.mint_op();
+        assert_eq!(push_hops_of(op, &kernel, 10_000), [(HopKind::Published, Some(op)), (HopKind::Delivered, Some(op))]);
+        assert_eq!(push_hops_of(kernel.mint_op().untraced(), &kernel, 10_000), []);
+    }
+
+    #[test]
+    fn edge_a_malformed_or_foreign_op_name_is_no_operation() {
+        for name in ["", "0000000000000000-0", "1.2", "op:1", "op:+1.2", "op:1.0", "op:1.2.x", "op:2147483648.1"] {
+            assert_eq!(op_of_name(name), None, "{name}");
+        }
+        assert!(op_of_name("op:1.2.untraced").is_some_and(|op| op.is_untraced() && (op.kernel(), op.number()) == (1, 2)));
+    }
+
+    #[test]
+    fn a_push_to_two_connections_is_published_once_and_delivered_to_each_by_its_session() {
+        let (batch, reached) = hops_of_a_ping("Board", "Board");
+        assert_eq!(reached.len(), 2);
+        let kinds: Vec<_> = batch.hops.iter().map(|hop| (hop.kind, hop.process)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (HopKind::Published, HopProcess::of(&ProcessId::Program)),
+                (HopKind::Delivered, HopProcess::session(&reached[0])),
+                (HopKind::Delivered, HopProcess::session(&reached[1])),
+            ]
+        );
+        let wire = serde_json::to_string(&batch).unwrap();
+        assert!(!wire.contains("tab-"), "{wire}");
+    }
+
+    #[test]
+    fn a_withheld_delivery_names_its_reason_and_declaring_construct() {
+        let (batch, reached) = hops_of_a_ping("Sender", "Sender");
+        assert!(reached.is_empty());
+        let withheld: Vec<_> = batch.hops.iter().filter(|hop| hop.kind == HopKind::Withheld).collect();
+        assert_eq!(withheld.len(), 2);
+        for hop in withheld {
+            assert_eq!((hop.outcome, hop.reason), (HopOutcome::Withheld, Some(HopReason::PageDoesNotMountListener)));
+            // Neither tab opened a page by a route, so no declaration is named.
+            assert_eq!((hop.declared_by.kind, hop.declared_by.trait_name.as_deref()), (DeclaredKind::None, None));
+        }
+        assert!(!serde_json::to_string(&batch).unwrap().contains("tab-"));
+    }
+
+    #[test]
+    fn a_frame_delivered_with_rows_cut_names_the_read_policy_and_holds_no_row() {
+        let kernel = ruled_kernel();
+        let _carol = signed_in(&kernel, "carol");
+        let subscription = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(16).unwrap(), Box::new(|| {}));
+        let mut item = listed(crate::effects::LiveTarget::Peers, "writer");
+        let row = |id: &str, owner: &str| serde_json::json!({ "id": id, "owner": owner });
+        item.payload = Some(json(serde_json::json!({ "rows": [row("row-1", "bob"), row("row-2", "carol"), row("row-3", "dan")] })));
+        assert_eq!(kernel.live_publish(&item), ["carol"]);
+        let batch = subscription.take_all().expect("hops");
+        let delivered: Vec<_> = batch.hops.iter().filter(|hop| hop.kind == HopKind::Delivered).collect();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].rows_cut, Some(2));
+        assert_eq!((delivered[0].declared_by.kind, delivered[0].declared_by.entity.as_deref()), (DeclaredKind::PolicyRead, Some("Secret")));
+        let wire = serde_json::to_string(&batch).unwrap();
+        for held in ["row-", "bob", "carol", "dan", "writer"] {
+            assert!(!wire.contains(held), "{held}: {wire}");
+        }
     }
 
     #[test]

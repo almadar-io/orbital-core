@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::kernel::cascade::SteppedEvent;
+use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopProcess, HopReason};
 
 /// Which calls to another owner park the run instead of waiting for the reply.
 #[derive(Clone, Copy)]
@@ -15,6 +16,20 @@ struct RunState<'a> {
     visited: &'a mut DispatchVisits,
     memory: &'a mut DispatchMemory,
     outcomes: &'a mut DispatchOutcomes,
+}
+
+/// The event `delivery` was made for: the one its `emit` sent and a `listens` line names, not the one it triggers.
+fn emitted_event(delivery: &Value) -> Option<&str> {
+    delivery.get("event").and_then(Value::as_str)
+}
+
+/// The declaration that put `item` on the worklist: the trait's own emit, else the listener's `listens`.
+fn hop_edge(item: &CascadeItem) -> DeclaredByRef<'_> {
+    let Some(event) = emitted_event(&item.delivery) else {
+        return DeclaredByRef::default();
+    };
+    let kind = if item.own { DeclaredKind::Emit } else { DeclaredKind::Listens };
+    DeclaredByRef { kind, trait_name: Some(&item.trait_name), event: Some(event), ..Default::default() }
 }
 
 /// A delivery leaving for another owner: the row its key named, and who hears a refusal.
@@ -121,9 +136,13 @@ impl RuntimeKernel {
         let (now, program, seam, host) = (context.now(), context.program_step(), context.seam(), context.host().cloned());
         let replied: Arc<orbital_core_base::sync::Mutex<Option<CalledReply>>> = Arc::default();
         let UnitStep { item, row, keyed, queued_row, view, at_cap, delivered, room } = unit;
+        // The unit is its caller's work: its run is built inside the caller's operation.
+        let entered = context.op().map(|op| turn.enter_op(op));
         let mut run = turn.run_of(Vec::new());
-        run.context = Box::new(context.as_run(true, identity));
+        drop(entered);
+        run.root_in(context.as_run(true, identity));
         run.locale = context.locale().cloned();
+        message.hop_unit(&run, &item);
         let span = tracing::trace_span!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, "called", trait_name = %item.trait_name, event = %item.event, row = %row);
         run.seed = Some(SeedRun {
             eid: row.clone(),
@@ -257,7 +276,8 @@ impl crate::kernel::Turn<'_> {
                     // EXEC-DIST-9: a committed step of a boot-only trait taken from a viewer's session steps its one
                     // program-wide instance, as a native delivery to it does.
                     let placed = *isolated && !*program && context.session().is_some() && self.kernel().program_wide(&plan.trait_name);
-                    let step_seed = plan.tick.is_none().then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
+                    let traced = plan.tick.is_none() && self.kernel().settings.trace_switch.wanted();
+                    let step_seed = traced.then(|| (plan.trait_name.clone(), plan.entity_id.clone()));
                     let mut begun = self.begin_seed(plan)?;
                     if let Some((trait_name, entity_id)) = step_seed {
                         self.record_trace_step(origin.seq, trait_name, entity_id, &begun);
@@ -972,6 +992,7 @@ impl crate::kernel::Turn<'_> {
                             }
                             Ok(false) => {
                                 debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked-before-key");
+                                self.hop_guard_refused(&item);
                                 return Ok(true);
                             }
                             Ok(true) => {}
@@ -1073,6 +1094,16 @@ impl crate::kernel::Turn<'_> {
         let token = runner.as_ref().map(|runner| runner.new_token());
         let context = self.carrier_for_item(&scope.context, unit.item.asker.as_ref(), unit.item.asker_row.as_ref());
         let called = CalledUnit { unit, creates, visited: std::mem::take(chain.visited), chain_steps: chain.steps, chain_memory: chain.memory.lend(), context, token };
+        let item = &called.unit.item;
+        if self.hop_clock().is_some() {
+            self.hop(HopKind::Called, HopFacts {
+                process: Some(HopProcess::of(&to)),
+                trait_name: Some(&item.trait_name),
+                event: Some(&item.event),
+                declared_by: hop_edge(item),
+                ..Default::default()
+            });
+        }
         self.send_call(pool, to, called)
     }
 
@@ -1091,6 +1122,10 @@ impl crate::kernel::Turn<'_> {
     ) {
         let Outbound { item, at, emitter } = outbound;
         let (trait_name, event) = (item.trait_name.clone(), item.event.clone());
+        let began = self.hop_clock();
+        // What the hop names is worked out only while hops are read.
+        let traced = began.map(|_| (hop_edge(&item).kind, HopProcess::of(&to)));
+        let delivery = traced.is_some().then(|| Arc::clone(&item.delivery));
         let context = self.carrier_for_item(&scope.context, item.asker.as_ref(), item.asker_row.as_ref());
         let ticket = context.lineage().map(|lineage| lineage.ticket());
         let sent = super::owners::SentUnit {
@@ -1102,7 +1137,22 @@ impl crate::kernel::Turn<'_> {
             context,
             ticket,
         };
-        if pool.mail(to, super::owners::OwnerMessage::Deliver(Box::new(sent))) {
+        let refused = pool.mail_or_reason(to, super::owners::OwnerMessage::Deliver(Box::new(sent))).err();
+        let mailed = refused.is_none();
+        if let Some((declared, target)) = traced {
+            self.hop(HopKind::Sent, HopFacts {
+                process: Some(target),
+                trait_name: Some(&trait_name),
+                event: Some(&event),
+                t_in_ns: began,
+                t_out_ns: self.hop_clock(),
+                outcome: if mailed { HopOutcome::Ok } else { HopOutcome::Refused },
+                reason: refused,
+                declared_by: DeclaredByRef { kind: declared, trait_name: Some(&trait_name), event: delivery.as_deref().and_then(emitted_event), ..Default::default() },
+                ..Default::default()
+            });
+        }
+        if mailed {
             return;
         }
         let Some(emitter) = emitter else { return };
@@ -1112,14 +1162,50 @@ impl crate::kernel::Turn<'_> {
         cascade.queue.extend(heard);
     }
 
+    /// A loaded listener its `listens` guard left out.
+    fn hop_guard_refused(&self, item: &CascadeItem) {
+        if self.hop_clock().is_none() {
+            return;
+        }
+        let listened = emitted_event(&item.delivery);
+        self.hop(HopKind::ListenerSkipped, HopFacts {
+            trait_name: Some(&item.trait_name),
+            event: listened,
+            outcome: HopOutcome::Refused,
+            reason: Some(HopReason::ListenGuardRefused),
+            declared_by: DeclaredByRef { kind: DeclaredKind::Guard, trait_name: Some(&item.trait_name), event: listened, ..Default::default() },
+            ..Default::default()
+        });
+    }
+
+    /// The first hop of `run`, a run another process's unit started here. It is written from the run itself: no unit
+    /// of it is in flight yet, so the turn names neither its operation nor its number. Neither `SentUnit` nor
+    /// `CalledUnit` carries the sender's run number, so `parent` is unset.
+    fn hop_unit(&self, run: &DispatchRun, item: &CascadeItem) {
+        let feed = self.kernel().hop_feed();
+        if !feed.on() {
+            return;
+        }
+        let process = match self.acting() {
+            Some(process) => HopProcess::of(&process),
+            None => match run.context.session() {
+                Some(session) => HopProcess::session(session),
+                None => HopProcess::of(&super::process::ProcessId::Program),
+            },
+        };
+        let facts = HopFacts { trait_name: Some(&item.trait_name), event: Some(&item.event), declared_by: hop_edge(item), ..Default::default() };
+        feed.push(facts.record(HopKind::Unit, run.op(), Some(run.origin.seq), process));
+    }
+
     /// The seed a delivery another owner sent this kernel runs as: the sender's stamp, viewer, asker, identity, locale,
     /// host, step and seam, its visits, path memory and loop counters, so the sent chain is the sender's dispatch (EXEC-SEED-1,
     /// EXEC-FIELD-3, EXEC-QUEUE-4). `run` takes the sender's context and locale.
     pub(super) fn begin_sent(&self, sent: super::owners::SentUnit, run: &mut DispatchRun) -> SeedRun {
         let super::owners::SentUnit { item, at: _, visited, steps, memory, context, ticket: _ } = sent;
         let identity = context.identity().cloned().unwrap_or_else(|| self.starting_identity(context.asker().or(context.session_held())));
-        *run.context = context.as_run(false, identity);
+        run.root_in(context.as_run(false, identity));
         run.locale = context.locale().cloned();
+        self.hop_unit(run, &item);
         SeedRun {
             now: context.now(),
             visited,
@@ -1273,6 +1359,10 @@ impl crate::kernel::Turn<'_> {
                 Err(error) => return Err(UnitFailed { fault: error.into(), requeue: Some(Box::new(item)) }),
                 Ok(false) => {
                     debug!(trait_name = %item.trait_name, event = %item.event, "fanout:listen-guard-blocked");
+                    // With no state the guard was never judged.
+                    if from.is_some() {
+                        self.hop_guard_refused(&item);
+                    }
                     let quiet = keyed.then(|| (item.trait_name.clone(), row.clone()));
                     return Ok(UnitReply::Blocked { quiet, settled: self.take_settled_rows() });
                 }
@@ -1687,6 +1777,10 @@ pub(crate) struct CalledUnit {
 impl CalledUnit {
     pub(crate) fn token(&self) -> Option<u64> {
         self.token
+    }
+
+    pub(crate) fn op(&self) -> Option<viewer_scope::OpId> {
+        self.context.op()
     }
 
     pub(crate) fn trait_name(&self) -> &str {

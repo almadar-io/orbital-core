@@ -224,7 +224,7 @@ pub(crate) mod program_snapshot;
 use program_snapshot::TableView;
 pub mod reply_wait;
 pub mod guest_hosting;
-pub use guests::{GuestSession, GuestTicks};
+pub use guests::{GuestHops, GuestSession, GuestTicks};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) use guests::run_session_later as run_guest_session_later;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -235,6 +235,7 @@ mod guest_snapshots;
 pub mod dispatch_run;
 pub(crate) mod envelope;
 pub(crate) mod handle_slot;
+pub(crate) mod hop;
 pub mod inbound;
 pub(crate) mod run_scratch;
 pub(crate) mod keyed_parks;
@@ -834,7 +835,7 @@ impl RuntimeKernel {
         let kernel = Arc::new_cyclic(|own| {
             *self.self_ref.write() = Some(own.clone());
             let mut kernel = self;
-            kernel.owners = owners::OwnerPool::new(own.clone());
+            kernel.owners = owners::OwnerPool::new(own.clone(), Arc::clone(&kernel.settings.trace_switch));
             kernel
         });
         kernel.introspect.set_owner(Arc::downgrade(&kernel));
@@ -946,6 +947,7 @@ impl RuntimeKernel {
             deleted_rows,
             event_bus,
             registry: Registry::over(program, Arc::default()),
+            owners: owners::OwnerPool::new(std::sync::Weak::new(), Arc::clone(&settings.trace_switch)),
             settings,
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
@@ -975,7 +977,6 @@ impl RuntimeKernel {
             keyed_parks: Arc::default(),
             deadlines,
             run_refs: Default::default(),
-            owners: owners::OwnerPool::new(std::sync::Weak::new()),
             #[cfg(feature = "std")]
             schedule: RwLock::new(None),
             step_costs: (0..STEP_COST_SHARDS).map(|_| orbital_core_base::sync::Mutex::default()).collect(),
@@ -1043,7 +1044,11 @@ impl RuntimeKernel {
         &self,
         observer: Option<Arc<crate::dispatch_trace::DispatchObserver>>,
     ) {
-        self.settings.dispatch_observer.set(observer);
+        self.settings.trace_switch.want(false);
+        self.settings.dispatch_observer.set(observer.clone());
+        if let Some(observer) = observer {
+            (observer.connect)(Arc::clone(&self.settings.trace_switch));
+        }
     }
 
     /// Record every step's `@entity` after its effects next to the one it read at its start (propositions are judged
@@ -1070,6 +1075,10 @@ impl RuntimeKernel {
 
     /// The host's cost meter (EXEC-COST-1); without one, a cost scope measures nothing.
     pub fn set_cost_meter(&self, meter: Option<Arc<dyn orbital_core_base::cost::CostMeter>>) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(meter) = &meter {
+            hop::install_clock(meter);
+        }
         self.settings.cost_meter.set(meter);
     }
 
@@ -1523,7 +1532,11 @@ pub use dispatch_scope::LocaleGuard;
 pub use identity_session::HostViewer;
 pub use identity_session::SessionViewerWire;
 pub(crate) use identity_session::ReplayIdentity;
-pub use viewer_scope::{SessionEntry, Turn, TurnFrame};
+pub use viewer_scope::{OpId, SessionEntry, Turn, TurnFrame};
+pub use hop::{
+    DeclaredBy, DeclaredKind, HopBatch, HopDropped, HopFeed, HopKind, HopOutcome, HopProcess, HopProcessKind, HopReason,
+    HopSubscription, TraceHop,
+};
 pub(crate) use viewer_scope::addresses;
 pub use values::already_delivered_from;
 pub(crate) use values::sexpr_to_value;

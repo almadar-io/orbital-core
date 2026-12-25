@@ -3516,7 +3516,7 @@ fn two_client_dispatches_never_read_each_others_outcomes() {
         .into_iter()
         .map(|name| {
             let (sent, answer) = std::sync::mpsc::channel();
-            kernel.dispatch_with_server_leg_later(super::ClientFire { orbital: "Main", trait_name: name, entity_id: None, event: "BUMP", payload: Value::Null, client_id: None }, Box::new(move |ran| {
+            kernel.dispatch_with_server_leg_later(super::ClientFire { orbital: "Main", trait_name: name, entity_id: None, event: "BUMP", payload: Value::Null, client_id: None, op: None }, Box::new(move |ran| {
                 let _ = sent.send(ran);
             }));
             (name, answer)
@@ -3582,6 +3582,7 @@ fn note_item(payload: Value, persist_before: Option<bool>) -> crate::effects::Li
         target: crate::effects::LiveTarget::Peers,
         dispatch: None,
         ran_as_ref: None,
+        op: None,
     }
 }
 
@@ -3956,6 +3957,7 @@ fn told_to_a_peer() -> crate::effects::LiveBroadcastItem {
         target: crate::effects::LiveTarget::Peers,
         dispatch: None,
         ran_as_ref: None,
+        op: None,
     }
 }
 

@@ -23,6 +23,8 @@ struct Frame {
     tick: bool,
     /// Nobody awaits the cascade the work steps (EXEC-CONC-11).
     detached: bool,
+    /// The frame only names the operation the work belongs to: it enters no run, so it changes nothing a turn decides.
+    names_op: bool,
 }
 
 /// The kernel as one piece of work sees it: the kernel ([`Turn::kernel`]) and the context that work steps in.
@@ -86,14 +88,14 @@ impl RuntimeKernel {
     /// A turn stepping in `context`, detached as the context carries it.
     pub(crate) fn turn(&self, context: Arc<RunContext>) -> Turn<'_> {
         let detached = context.is_detached();
-        Turn::born(self, Frame { context, tick: false, detached })
+        Turn::born(self, Frame { context, tick: false, detached, names_op: false })
     }
 
     /// The turn of a viewer's dispatch run as `thread`.
     pub(crate) fn viewer_turn(&self, thread: &ViewerThread) -> Turn<'_> {
         let context = Arc::clone(&thread.context);
         let detached = context.is_detached();
-        Turn::born(self, Frame { context, tick: false, detached })
+        Turn::born(self, Frame { context, tick: false, detached, names_op: false })
     }
 
     /// The turn of `process`'s mailbox message, as a message of no particular kind: it names its process by value and
@@ -106,7 +108,7 @@ impl RuntimeKernel {
     /// The turn of the mailbox message `mailbox` names.
     pub(crate) fn mailbox_turn(&self, mailbox: Arc<crate::kernel::owners::MailboxTurn>) -> Turn<'_> {
         let context = Arc::new(RunContext::default());
-        let mut turn = Turn::born(self, Frame { context, tick: false, detached: false });
+        let mut turn = Turn::born(self, Frame { context, tick: false, detached: false, names_op: false });
         turn.mailbox = Some(mailbox);
         turn.message_born = true;
         turn
@@ -123,7 +125,7 @@ impl RuntimeKernel {
             return self.program_turn();
         };
         let context = Arc::new(RunContext { session: Some(Arc::from(session)), ..RunContext::default() });
-        Turn::born(self, Frame { context, tick: false, detached: false })
+        Turn::born(self, Frame { context, tick: false, detached: false, names_op: false })
     }
 
     /// A host's turn in `session` for the dispatch its scope `host` serves: a run it starts carries that scope.
@@ -163,7 +165,7 @@ impl RuntimeKernel {
     /// session by value, as it names a tab's with [`Self::host_turn`].
     pub fn program_turn(&self) -> Turn<'_> {
         let context = Arc::new(RunContext::default());
-        Turn::born(self, Frame { context, tick: false, detached: false })
+        Turn::born(self, Frame { context, tick: false, detached: false, names_op: false })
     }
 }
 
@@ -227,7 +229,7 @@ impl<'k> Turn<'k> {
     /// A turn of the same message and answer stepping in `context`: work this turn hands to a turn of its own.
     pub(crate) fn sibling(&self, context: Arc<RunContext>) -> Turn<'k> {
         let detached = context.is_detached();
-        let mut turn = Turn::born(self.kernel, Frame { context, tick: false, detached });
+        let mut turn = Turn::born(self.kernel, Frame { context, tick: false, detached, names_op: false });
         turn.mailbox = self.mailbox.clone();
         turn.answering = self.answering;
         turn.contained.set(self.contained.get());
@@ -331,7 +333,7 @@ impl<'k> Turn<'k> {
 
     /// Whether this turn entered a frame or a unit past its birth.
     pub(in crate::kernel) fn entered_past_birth(&self) -> bool {
-        !self.frames.borrow().is_empty() || self.units_entered.get() > 0
+        self.frames.borrow().iter().any(|frame| !frame.names_op) || self.units_entered.get() > 0
     }
 
     /// Whether a dispatch this turn starts writes the scratch this turn steps in: a host's turn is born in the run it
@@ -359,7 +361,7 @@ impl<'k> Turn<'k> {
     fn push_entered(&self, context: Arc<RunContext>, tick: bool, detached: bool) -> TurnFrame<'_> {
         let mut frames = self.frames.borrow_mut();
         let depth = frames.len();
-        frames.push(Frame { context, tick, detached });
+        frames.push(Frame { context, tick, detached, names_op: false });
         TurnFrame { frames: &self.frames, depth }
     }
 
@@ -375,7 +377,7 @@ impl<'k> Turn<'k> {
         self.kernel.enter_scratch(&scratch);
         let mut frames = self.frames.borrow_mut();
         let depth = frames.len();
-        frames.push(Frame { context, tick: false, detached });
+        frames.push(Frame { context, tick: false, detached, names_op: false });
         self.units_entered.set(self.units_entered.get() + 1);
         TurnUnit { frames: &self.frames, entered: &self.units_entered, depth, kernel: self.kernel, scratch }
     }
@@ -383,7 +385,7 @@ impl<'k> Turn<'k> {
     /// The context of a unit this turn is about to enter ([`RunContext::unit`]), holding the scratch of the run it steps in.
     pub(crate) fn unit_context(&self, session: Option<Arc<str>>, asker: Option<Arc<str>>, identity: Option<Arc<RunIdentity>>, program_step: bool, seam: bool) -> RunContext {
         let (now, locale) = self.stamp();
-        RunContext { session, asker, identity, program_step, seam, now, locale: locale.map(Arc::new), dispatch: self.thread_dispatch(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), ..RunContext::with_scratch(self.scratch()) }
+        RunContext { session, asker, identity, program_step, seam, now, locale: locale.map(Arc::new), op: self.thread_op(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), ..RunContext::with_scratch(self.scratch()) }
     }
 
     /// The traits the outside request this work serves addressed.
@@ -425,9 +427,9 @@ impl<'k> Turn<'k> {
         self.innermost(|frame| frame.context.naming_session())
     }
 
-    /// The dispatch the work this turn steps belongs to.
-    pub(crate) fn thread_dispatch(&self) -> Option<super::DispatchRef> {
-        self.innermost(|frame| frame.context.dispatch)
+    /// The operation the work this turn steps belongs to.
+    pub(crate) fn thread_op(&self) -> Option<super::OpId> {
+        self.innermost(|frame| frame.context.op())
     }
 
     /// The delivery chain the work this turn steps belongs to (EXEC-INBOUND-1).
@@ -549,6 +551,17 @@ impl<'k> Turn<'k> {
             context.program_step = program_step;
             context.seam = true;
         })
+    }
+
+    /// Step as work of the operation `op` until the guard drops.
+    pub fn enter_op(&self, op: super::OpId) -> TurnFrame<'_> {
+        let (tick, detached) = (self.step_is_tick(), self.thread_detached());
+        let mut context = self.thread_context().copied();
+        context.op = Some(op);
+        let mut frames = self.frames.borrow_mut();
+        let depth = frames.len();
+        frames.push(Frame { context: Arc::new(context), tick, detached, names_op: true });
+        TurnFrame { frames: &self.frames, depth }
     }
 
     /// Step in `session` until the guard drops (EXEC-DIST-9).

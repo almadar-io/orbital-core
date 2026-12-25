@@ -408,6 +408,10 @@ impl crate::kernel::Turn<'_> {
     /// changes nothing: no delta, no version bump.
     pub fn seal_frames(&self, response: &mut EventResponse, writes: Vec<(String, FrameWrite)>) {
         response.frames = self.diff_frames(writes);
+        if let Some(delta) = response.frames.as_ref().filter(|delta| !delta.ops.is_empty()) {
+            let ops = u32::try_from(delta.ops.len()).ok();
+            self.hop(super::hop::HopKind::Sealed, super::hop::HopFacts { ops, ..Default::default() });
+        }
     }
 
     /// The diff itself, for a caller that holds no response (a fold reporting what it painted).

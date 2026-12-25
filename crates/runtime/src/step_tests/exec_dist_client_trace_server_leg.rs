@@ -175,3 +175,69 @@ fn control_a_client_tracer_on_a_page_of_browser_traits_only_opens_no_server_trac
         assert!(!answer.text.contains("program/live") && !host_ran_mounted(&answer), "{}", answer.text);
     }
 }
+
+fn asker(dispatch: Option<&str>, options: serde_json::Value) -> serde_json::Value {
+    let mut tracer = serde_json::json!({ "name": "Tracer", "linkedEntity": "Shell", "stateMachine": {
+        "states": [{ "name": "idle", "isInitial": true }],
+        "transitions": [
+            { "from": "idle", "to": "idle", "event": "INIT" },
+            { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/live", options, { "key": "live", "emit": { "onMessage": "ITEM", "failure": "STREAM_FAILED" } }]] }
+        ] } });
+    if let Some(dispatch) = dispatch {
+        tracer["dispatch"] = serde_json::json!(dispatch);
+    }
+    let mut json = program("client");
+    json["orbitals"][0]["traits"] = serde_json::json!([tracer]);
+    json["orbitals"][0]["pages"][0]["traits"] = serde_json::json!([{ "ref": "Tracer" }]);
+    json
+}
+
+/// What the host of a server-run asker, then of a `[client]` asker's server leg, is asked for.
+fn host_asks(options: serde_json::Value) -> [String; 2] {
+    let schema: OrbitalSchema = from_json_value(&asker(None, options.clone())).unwrap();
+    let open = EventRequest {
+        event: "OPEN".to_string(),
+        target_trait: Some("Tracer".to_string()),
+        client_id: Some("tab-a".to_string()),
+        ..Default::default()
+    };
+    let held = EmbeddedServer::new(schema).unwrap();
+    crate::support::mount_session(&held, "Main", "tab-a");
+    let direct = answer_of(held, &open).text;
+
+    let kernel = crate::support::TestKernel::client().build(asker(Some("client"), options.clone()));
+    kernel
+        .program_turn()
+        .dispatch_route_mount(Some("/"), &[MountSeed { r#trait: "Tracer".to_string(), event: LifecycleEvent::Init }], None, Value::Null)
+        .unwrap();
+    let dispatch = kernel.program_turn().dispatch_with_server_leg("Main", "Tracer", None, "OPEN", Value::Null, None).unwrap();
+    assert!(errors(&dispatch).is_empty(), "{:?}", errors(&dispatch));
+    let leg = dispatch.server_legs.iter().find(|leg| leg.event == "OPEN").expect("the ask is a server leg");
+    let legged = answer_of(EmbeddedServer::new(from_json_value(&asker(Some("client"), options)).unwrap()).unwrap(), leg).text;
+    [direct, legged]
+}
+
+#[test]
+fn a_hops_only_trace_reaches_the_host() {
+    for ask in host_asks(serde_json::json!({ "kind": "trace", "hops": true, "capacity": 64 })) {
+        assert!(ask.contains("PendingRequest") && ask.contains("program/live") && ask.contains("hops"), "{ask}");
+    }
+}
+
+#[test]
+fn a_guest_hops_trace_reaches_the_host() {
+    for ask in host_asks(serde_json::json!({ "kind": "trace", "hops": true, "guest": "guest-handle" })) {
+        assert!(ask.contains("PendingRequest") && ask.contains("program/live") && ask.contains("guest-handle"), "{ask}");
+    }
+}
+
+#[test]
+fn control_a_trace_with_neither_traits_nor_hops_is_refused() {
+    let kernel = crate::support::TestKernel::client().build(asker(Some("client"), serde_json::json!({ "kind": "trace", "capacity": 64 })));
+    kernel
+        .program_turn()
+        .dispatch_route_mount(Some("/"), &[MountSeed { r#trait: "Tracer".to_string(), event: LifecycleEvent::Init }], None, Value::Null)
+        .unwrap();
+    let dispatch = kernel.program_turn().dispatch_with_server_leg("Main", "Tracer", None, "OPEN", Value::Null, None).unwrap();
+    assert!(errors(&dispatch).iter().any(|error| error.contains("name the traits it observes")), "{:?}", errors(&dispatch));
+}

@@ -1042,6 +1042,11 @@ fn object_of<const N: usize>(fields: [(&str, Value); N]) -> Value {
 }
 
 impl RuntimeKernel {
+    /// The operation of the step that made the keyed ask `key`, while its dispatch is parked.
+    pub(crate) fn asked_op(&self, key: &str) -> Option<super::viewer_scope::OpId> {
+        self.session_lives.ask_identities.read().get(key).and_then(|held| held.op())
+    }
+
     /// Who `who`, asking in `run`, is to a guest `opener` opened from this kernel.
     pub(super) fn asking_viewer(&self, who: Option<&str>, run: Option<&RunIdentity>, opener: Option<&str>) -> HostViewer {
         let key = table_key(who);

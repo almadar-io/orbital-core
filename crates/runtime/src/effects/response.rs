@@ -263,6 +263,9 @@ pub struct EventRequest {
     /// since the dispatch waits on this request's answer (EXEC-CONC-2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_under: Option<u64>,
+    /// The browser's own name for the operation that posted this leg, so its hops and the server's join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ref: Option<String>,
 }
 
 fn frames_protocol_1(protocol: &u8) -> bool {
@@ -270,9 +273,9 @@ fn frames_protocol_1(protocol: &u8) -> bool {
 }
 
 /// The option keys of a `program/dispatch` event request that become request fields as they are named.
-const DISPATCH_REQUEST_KEYS: [&str; 15] = [
+const DISPATCH_REQUEST_KEYS: [&str; 16] = [
     "event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait",
-    "framesSince", "framesProtocol", "tick",
+    "framesSince", "framesProtocol", "tick", "clientRef",
 ];
 
 /// The option key carrying the traits a delegated leg carries: kept when it is not null, so an empty list stays.

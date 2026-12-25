@@ -703,7 +703,7 @@ mod tests {
         let runner: Arc<dyn OwnerRunner> = Arc::clone(&hears) as Arc<dyn OwnerRunner>;
         let (reply, waiting) = kernel.owner_pool().viewer_dispatches_reply_to();
         let site = CallSite { orbital: None, trait_name: "Clock".to_string(), follow_on: true, entity_id: crate::process_result::RUNTIME_SINGLETON.to_string(), emit: Default::default() };
-        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: true, origin: crate::kernel::process::Origin::root() });
+        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: true, origin: crate::kernel::process::Origin::root(), op: None });
         let mut held = kernel.held(&runner, ReplyTo::Owned { site, event: "tick".to_string(), waiter: Some(waiter), due_tick: Some(None), monitored: false, _ticket: None }, HeldScope::Runner(Box::new(NoAsks)), None);
         let failed = DispatchError::Kernel(KernelError::ProcessBusy { process: "Clock".to_string() });
         let text = failed.to_string();

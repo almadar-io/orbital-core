@@ -2,6 +2,7 @@
 //! only from the program's IR ([`RowSite`]) or the kernel's [`RowTag`], never from a payload's shape.
 
 use super::*;
+use super::hop::HopReason;
 use crate::effects::live_push::StreamItem;
 use crate::effects::response::{response_entry, EventResponse, ServerEffectKind};
 use crate::process_result::ProcessEventResult;
@@ -43,6 +44,70 @@ pub(crate) struct RowSite {
 const ENTITY_SITES: &str = "";
 
 type TypeAliases = std::collections::BTreeMap<String, Vec<PayloadField>>;
+
+/// What a strip removed for one viewer, gathered only while hops are read.
+#[derive(Default)]
+pub(crate) struct RowsCut {
+    /// Removals a read policy made, by entity: occurrences in the frame, so a row it carries twice counts twice.
+    by_policy: core::cell::RefCell<Vec<(Box<str>, u32)>>,
+    /// A delete notice went because its row is no longer held: no policy judged it.
+    unheld: core::cell::Cell<bool>,
+}
+
+impl RowsCut {
+    fn add(&self, entity: &str, rows: usize) {
+        let Ok(rows) = u32::try_from(rows) else { return };
+        if rows == 0 {
+            return;
+        }
+        let mut cut = self.by_policy.borrow_mut();
+        match cut.iter_mut().find(|(held, _)| &**held == entity) {
+            Some((_, held)) => *held = held.saturating_add(rows),
+            None => cut.push((entity.into(), rows)),
+        }
+    }
+
+    pub(crate) fn unheld(&self) -> bool {
+        self.unheld.get()
+    }
+
+    pub(crate) fn by_entity(self) -> Vec<(Box<str>, u32)> {
+        self.by_policy.into_inner()
+    }
+}
+
+/// Why a row is not given to a viewer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    Policy,
+    RowNotHeld,
+}
+
+/// One strip pass: who reads, and what it removed for them.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    viewer: Judge<'a>,
+    cut: Option<&'a RowsCut>,
+}
+
+impl Reading<'_> {
+    fn cut_rows(&self, entity: &str, rows: usize) {
+        if let Some(cut) = self.cut {
+            cut.add(entity, rows);
+        }
+    }
+
+    fn refused(&self, entity: &str, refused: Refused) {
+        match refused {
+            Refused::Policy => self.cut_rows(entity, 1),
+            Refused::RowNotHeld => {
+                if let Some(cut) = self.cut {
+                    cut.unheld.set(true);
+                }
+            }
+        }
+    }
+}
 
 /// The names a trait's declarations may use: its orbital's type aliases, then its program's, and the entities the
 /// programs `expects`.
@@ -408,14 +473,15 @@ impl RuntimeKernel {
 
     /// THE filter: keep only what `viewer` may read of `value`, rows of `entity`. A list loses its refused rows; a
     /// refused single row becomes `Value::Null`. A row that cannot be judged is the fault.
-    pub(crate) fn retain_rows(&self, entity: &str, value: &mut Value, viewer: Judge<'_>) -> Result<(), ReadFault> {
-        self.strip_value(value, &[], entity, &Holds::One, viewer, false)?;
+    pub(crate) fn retain_rows(&self, entity: &str, value: &mut Value, viewer: Judge<'_>, cut: Option<&RowsCut>) -> Result<(), ReadFault> {
+        self.strip_value(value, &[], entity, &Holds::One, Reading { viewer, cut }, false)?;
         Ok(())
     }
 
     /// `rows` without the refused ones, each kept row's own nested rows judged; `None` when nothing changes. A
     /// non-object (a relation's id) is no row.
-    fn rows_kept(&self, entity: &str, rows: &[Value], viewer: Judge<'_>) -> Result<Option<Vec<Value>>, ReadFault> {
+    fn rows_kept(&self, entity: &str, rows: &[Value], to: Reading<'_>) -> Result<Option<Vec<Value>>, ReadFault> {
+        let viewer = to.viewer;
         let objects: Vec<Value> = rows.iter().filter(|row| row.is_object()).cloned().collect();
         if objects.is_empty() {
             return Ok(None);
@@ -424,16 +490,18 @@ impl RuntimeKernel {
         if objects.iter().any(is_keyed_tombstone) {
             judged.clear();
             for object in &objects {
-                if !self.row_unreadable(entity, object, viewer)? {
-                    judged.push(object.clone());
+                match self.row_unreadable(entity, object, viewer)? {
+                    None => judged.push(object.clone()),
+                    Some(refused) => to.refused(entity, refused),
                 }
             }
         } else {
             self.retain_readable_by(entity, &mut judged, viewer)?;
+            to.cut_rows(entity, objects.len().saturating_sub(judged.len()));
         }
         let mut changed = judged.len() != objects.len();
         if changed {
-            tracing::debug!(target: "almadar:trace:access", entity, held = objects.len(), kept = judged.len(), reason = "read-refused", "rows cut");
+            tracing::debug!(target: "almadar:trace:access", entity, held = objects.len(), kept = judged.len(), reason = HopReason::ReadRefused.as_str(), "rows cut");
         }
         if !changed && !self.holds_nested(entity) {
             return Ok(None);
@@ -445,7 +513,7 @@ impl RuntimeKernel {
                 kept.push(row.clone());
             } else if judged.next_if(|next| next == row).is_some() {
                 let mut row = row.clone();
-                changed |= self.strip_nested(entity, &mut row, viewer)?;
+                changed |= self.strip_nested(entity, &mut row, to)?;
                 kept.push(row);
             }
         }
@@ -458,12 +526,12 @@ impl RuntimeKernel {
 
     /// The rows a kept row of `entity` holds, at the positions its declared fields give. Ends because each site
     /// descends at least one field of a finite value.
-    fn strip_nested(&self, entity: &str, row: &mut Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
+    fn strip_nested(&self, entity: &str, row: &mut Value, to: Reading<'_>) -> Result<bool, ReadFault> {
         let program = self.program();
         let sites = program.row_emit_sites.get(ENTITY_SITES).and_then(|by_entity| by_entity.get(entity));
         let mut changed = false;
         for site in sites.into_iter().flatten() {
-            changed |= self.strip_value(row, &site.path, &site.entity, &site.holds, viewer, true)?;
+            changed |= self.strip_value(row, &site.path, &site.entity, &site.holds, to, true)?;
         }
         Ok(changed)
     }
@@ -498,27 +566,27 @@ impl RuntimeKernel {
         path: &[Step],
         entity: &str,
         holds: &Holds,
-        viewer: Judge<'_>,
+        to: Reading<'_>,
         drop_field: bool,
     ) -> Result<bool, ReadFault> {
-        let Some((head, rest)) = path.split_first() else { return self.strip_held(value, entity, holds, viewer) };
+        let Some((head, rest)) = path.split_first() else { return self.strip_held(value, entity, holds, to) };
         match head {
             Step::Each if value.as_boxed_list().is_some() => {
-                Self::strip_items(value, |_, item| self.strip_value(item, rest, entity, holds, viewer, drop_field))
+                Self::strip_items(value, |_, item| self.strip_value(item, rest, entity, holds, to, drop_field))
             }
-            Step::Each => self.strip_value(value, rest, entity, holds, viewer, drop_field),
+            Step::Each => self.strip_value(value, rest, entity, holds, to, drop_field),
             Step::Field(_) if value.as_boxed_list().is_some() => {
-                Self::strip_items(value, |_, item| self.strip_value(item, path, entity, holds, viewer, drop_field))
+                Self::strip_items(value, |_, item| self.strip_value(item, path, entity, holds, to, drop_field))
             }
             Step::At(at) => Self::strip_items(value, |index, item| {
                 if index != *at {
                     return Ok(false);
                 }
-                self.strip_value(item, rest, entity, holds, viewer, drop_field)
+                self.strip_value(item, rest, entity, holds, to, drop_field)
             }),
             Step::Field(name) => {
                 let Some(mut child) = value.get(name).cloned() else { return Ok(false) };
-                if !self.strip_value(&mut child, rest, entity, holds, viewer, drop_field)? {
+                if !self.strip_value(&mut child, rest, entity, holds, to, drop_field)? {
                     return Ok(false);
                 }
                 if let Some(fields) = value.as_object_mut() {
@@ -534,7 +602,7 @@ impl RuntimeKernel {
                 let mut changed = false;
                 for key in Self::map_keys(value, except) {
                     let Some(mut child) = value.get(&key).cloned() else { continue };
-                    if !self.strip_value(&mut child, rest, entity, holds, viewer, drop_field)? {
+                    if !self.strip_value(&mut child, rest, entity, holds, to, drop_field)? {
                         continue;
                     }
                     if let Some(slot) = value.as_object_mut().and_then(|fields| fields.get_mut(key.as_str())) {
@@ -553,9 +621,10 @@ impl RuntimeKernel {
     }
 
     /// The end of a site's path: the container `holds` names, whose rows are judged.
-    fn strip_held(&self, value: &mut Value, entity: &str, holds: &Holds, viewer: Judge<'_>) -> Result<bool, ReadFault> {
+    fn strip_held(&self, value: &mut Value, entity: &str, holds: &Holds, to: Reading<'_>) -> Result<bool, ReadFault> {
+        let viewer = to.viewer;
         if let Some(rows) = value.as_boxed_list() {
-            let Some(kept) = self.rows_kept(entity, rows, viewer)? else { return Ok(false) };
+            let Some(kept) = self.rows_kept(entity, rows, to)? else { return Ok(false) };
             *value = Value::array(kept);
             return Ok(true);
         }
@@ -564,12 +633,13 @@ impl RuntimeKernel {
             for key in Self::map_keys(value, except) {
                 let Some(mut row) = value.get(&key).filter(|row| row.is_object()).cloned() else { continue };
                 let refused = self.row_unreadable(entity, &row, viewer)?;
-                if !refused && !self.strip_nested(entity, &mut row, viewer)? {
+                if refused.is_none() && !self.strip_nested(entity, &mut row, to)? {
                     continue;
                 }
                 let Some(fields) = value.as_object_mut() else { continue };
-                if refused {
-                    tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "map row removed");
+                if let Some(refused) = refused {
+                    to.refused(entity, refused);
+                    tracing::debug!(target: "almadar:trace:access", entity, reason = HopReason::ReadRefused.as_str(), "map row removed");
                     fields.shift_remove(key.as_str());
                 } else if let Some(slot) = fields.get_mut(key.as_str()) {
                     *slot = row;
@@ -580,7 +650,7 @@ impl RuntimeKernel {
         }
         if let Some(mut reference) = crate::row_query::as_row_set_marker(value) {
             let entity = reference.entity_type.clone();
-            if !self.retain_ids(&entity, &mut reference, viewer)? {
+            if !self.retain_ids(&entity, &mut reference, to)? {
                 return Ok(false);
             }
             *value = orbital_core_base::row_set::row_set_marker(&reference).map_err(|message| ReadFault { entity, message })?;
@@ -589,58 +659,61 @@ impl RuntimeKernel {
         if !value.is_object() {
             return Ok(false);
         }
-        if self.row_unreadable(entity, value, viewer)? {
-            tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "single row nulled");
+        if let Some(refused) = self.row_unreadable(entity, value, viewer)? {
+            tracing::debug!(target: "almadar:trace:access", entity, reason = HopReason::ReadRefused.as_str(), "single row nulled");
             *value = Value::Null;
+            to.refused(entity, refused);
             return Ok(true);
         }
-        self.strip_nested(entity, value, viewer)
+        self.strip_nested(entity, value, to)
     }
 
-    /// Whether `viewer` may not read the object `row` of `entity`.
-    fn row_unreadable(&self, entity: &str, row: &Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
+    /// Why `viewer` may not read the object `row` of `entity`, if it may not.
+    fn row_unreadable(&self, entity: &str, row: &Value, viewer: Judge<'_>) -> Result<Option<Refused>, ReadFault> {
         if is_keyed_tombstone(row) {
             return self.notice_unreadable(entity, row, viewer);
         }
         let mut judged = vec![row.clone()];
         self.retain_readable_by(entity, &mut judged, viewer)?;
-        Ok(judged.is_empty())
+        Ok(judged.is_empty().then_some(Refused::Policy))
     }
 
-    /// Whether `viewer` could not read the row a delete notice of `entity` stands for. A row no longer held, or a key
-    /// this kernel did not mint, withholds the notice.
-    fn notice_unreadable(&self, entity: &str, notice: &Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
+    /// Why `viewer` could not read the row a delete notice of `entity` stands for, if it could not. A row no longer held,
+    /// or a key this kernel did not mint, withholds the notice.
+    fn notice_unreadable(&self, entity: &str, notice: &Value, viewer: Judge<'_>) -> Result<Option<Refused>, ReadFault> {
         let scope = self.client_read_gate(entity);
         if matches!(scope, ReadScope::Refused(_)) {
-            tracing::debug!(target: "almadar:trace:access", entity, reason = "read-gate-refused", "delete notice withheld");
-            return Ok(true);
+            tracing::debug!(target: "almadar:trace:access", entity, reason = HopReason::ReadGateRefused.as_str(), "delete notice withheld");
+            return Ok(Some(Refused::Policy));
         }
         if !crate::kernel::deleted_rows::judged_per_row(&scope) {
-            return Ok(false);
+            return Ok(None);
         }
         let kept = notice.get("deletedRef").and_then(Value::as_str).and_then(|key| self.deleted_rows.row(key));
         let Some(kept) = kept.filter(|kept| &*kept.entity == entity) else {
-            tracing::debug!(target: "almadar:trace:access", entity, reason = "deleted-row-not-held", "delete notice withheld");
-            return Ok(true);
+            tracing::debug!(target: "almadar:trace:access", entity, reason = HopReason::DeletedRowNotHeld.as_str(),"delete notice withheld");
+            return Ok(Some(Refused::RowNotHeld));
         };
         let mut judged = vec![kept.row.clone()];
         self.retain_readable_by(entity, &mut judged, viewer)?;
         if judged.is_empty() {
-            tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "delete notice withheld");
+            tracing::debug!(target: "almadar:trace:access", entity, reason = HopReason::ReadRefused.as_str(), "delete notice withheld");
         }
-        Ok(judged.is_empty())
+        Ok(judged.is_empty().then_some(Refused::Policy))
     }
 
     /// Keep the ids of `reference` whose rows `viewer` may read now. Answers whether any was dropped.
-    fn retain_ids(&self, entity: &str, reference: &mut orbital_core_base::row_set::RowSetRef, viewer: Judge<'_>) -> Result<bool, ReadFault> {
+    fn retain_ids(&self, entity: &str, reference: &mut orbital_core_base::row_set::RowSetRef, to: Reading<'_>) -> Result<bool, ReadFault> {
+        let viewer = to.viewer;
         let before = reference.ids.len();
         match self.client_read_gate(entity) {
             ReadScope::Unscoped => return Ok(false),
             ReadScope::Refused(_) => {
                 let changed = before > 0 || reference.total > 0;
                 if changed {
-                    tracing::debug!(target: "almadar:trace:access", entity, ids = before, total = reference.total, reason = "read-gate-refused", "row set cleared");
+                    tracing::debug!(target: "almadar:trace:access", entity, ids = before, total = reference.total, reason = HopReason::ReadGateRefused.as_str(), "row set cleared");
                 }
+                to.cut_rows(entity, before);
                 reference.ids.clear();
                 reference.total = 0;
                 return Ok(changed);
@@ -657,38 +730,47 @@ impl RuntimeKernel {
         }
         let mut judged = rows.clone();
         self.retain_readable_by(entity, &mut judged, viewer)?;
+        to.cut_rows(entity, rows.len().saturating_sub(judged.len()));
         let mut judged = judged.into_iter().peekable();
         let kept: Vec<String> = ids.into_iter().zip(rows).filter(|(_, row)| judged.next_if(|kept| kept == row).is_some()).map(|(id, _)| id).collect();
         if kept.len() == before {
             return Ok(false);
         }
-        tracing::debug!(target: "almadar:trace:access", entity, ids = before, kept = kept.len(), reason = "read-refused-or-missing", "row set ids cut");
+        tracing::debug!(target: "almadar:trace:access", entity, ids = before, kept = kept.len(), reason = HopReason::ReadRefusedOrMissing.as_str(),"row set ids cut");
         reference.total = reference.total.saturating_sub(before - kept.len());
         reference.ids = kept;
         Ok(true)
     }
 
     /// One persisted row or delete notice. Answers whether it was refused.
-    fn row_refused(&self, entity: &str, row: &Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
-        if is_tombstone(row) {
-            return self.notice_unreadable(entity, row, viewer);
+    fn row_refused(&self, entity: &str, row: &Value, to: Reading<'_>) -> Result<bool, ReadFault> {
+        let refused = if is_tombstone(row) {
+            self.notice_unreadable(entity, row, to.viewer)?
+        } else {
+            match row.is_object() {
+                true => self.row_unreadable(entity, row, to.viewer)?,
+                false => None,
+            }
+        };
+        if let Some(refused) = refused {
+            to.refused(entity, refused);
         }
-        Ok(row.is_object() && self.row_unreadable(entity, row, viewer)?)
+        Ok(refused.is_some())
     }
 
     /// A `{ data, before }` envelope: each is one row, a refused one is removed.
-    fn strip_before_envelope(&self, entity: &str, envelope: &mut Value, viewer: Judge<'_>) -> Result<(), ReadFault> {
+    fn strip_before_envelope(&self, entity: &str, envelope: &mut Value, to: Reading<'_>) -> Result<(), ReadFault> {
         for key in ["data", "before"] {
             let Some(row) = envelope.get(key) else { continue };
-            if self.row_refused(entity, row, viewer)? {
-                tracing::debug!(target: "almadar:trace:access", entity, field = key, reason = "read-refused", "persist envelope row removed");
+            if self.row_refused(entity, row, to)? {
+                tracing::debug!(target: "almadar:trace:access", entity, field = key, reason = HopReason::ReadRefused.as_str(), "persist envelope row removed");
                 if let Some(fields) = envelope.as_object_mut() {
                     fields.shift_remove(key);
                 }
                 continue;
             }
             let mut row = row.clone();
-            if self.strip_nested(entity, &mut row, viewer)? {
+            if self.strip_nested(entity, &mut row, to)? {
                 if let Some(slot) = envelope.as_object_mut().and_then(|fields| fields.get_mut(key)) {
                     *slot = row;
                 }
@@ -698,7 +780,7 @@ impl RuntimeKernel {
     }
 
     /// A batch summary loses each refused operation; its counts stay.
-    fn strip_batch(&self, summary: &mut Value, viewer: Judge<'_>) -> Result<(), ReadFault> {
+    fn strip_batch(&self, summary: &mut Value, to: Reading<'_>) -> Result<(), ReadFault> {
         let Some(operations) = summary.get("operations").and_then(Value::as_boxed_list) else { return Ok(()) };
         let mut kept = Vec::with_capacity(operations.len());
         let mut changed = false;
@@ -706,12 +788,12 @@ impl RuntimeKernel {
             let Some(entity) = operation.get("entityType").and_then(Value::as_str) else {
                 return Err(ReadFault { entity: String::new(), message: "a batch operation names no entityType".to_string() });
             };
-            if !self.row_refused(entity, operation, viewer)? {
+            if !self.row_refused(entity, operation, to)? {
                 let mut operation = operation.clone();
-                changed |= self.strip_nested(entity, &mut operation, viewer)?;
+                changed |= self.strip_nested(entity, &mut operation, to)?;
                 kept.push(operation);
             } else {
-                tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "batch operation removed");
+                tracing::debug!(target: "almadar:trace:access", entity, reason = HopReason::ReadRefused.as_str(), "batch operation removed");
             }
         }
         if changed || kept.len() < operations.len() {
@@ -732,24 +814,37 @@ impl RuntimeKernel {
         payload: &mut Option<Value>,
         viewer: Judge<'_>,
     ) -> Result<(), ReadFault> {
+        self.strip_payload_counting(source, event, payload, viewer, None)
+    }
+
+    /// [`Self::strip_payload`], adding the rows it removes to `cut`.
+    pub(crate) fn strip_payload_counting(
+        &self,
+        source: Option<&BusEventSource>,
+        event: &str,
+        payload: &mut Option<Value>,
+        viewer: Judge<'_>,
+        cut: Option<&RowsCut>,
+    ) -> Result<(), ReadFault> {
+        let to = Reading { viewer, cut };
         let Some(value) = payload.as_mut() else { return Ok(()) };
         let Some(source) = source else { return Ok(()) };
         match &source.rows {
-            Some(RowTag::Entity(entity)) if source.persist_before == Some(true) => self.strip_before_envelope(entity, value, viewer)?,
+            Some(RowTag::Entity(entity)) if source.persist_before == Some(true) => self.strip_before_envelope(entity, value, to)?,
             Some(RowTag::Entity(entity)) => {
-                if self.row_refused(entity, value, viewer)? {
-                    tracing::debug!(target: "almadar:trace:access", entity = %entity, event, reason = "read-refused", "emit payload removed");
+                if self.row_refused(entity, value, to)? {
+                    tracing::debug!(target: "almadar:trace:access", entity = %entity, event, reason = HopReason::ReadRefused.as_str(), "emit payload removed");
                     *payload = None;
                 } else {
-                    self.strip_nested(entity, value, viewer)?;
+                    self.strip_nested(entity, value, to)?;
                 }
             }
-            Some(RowTag::Batch) => self.strip_batch(value, viewer)?,
+            Some(RowTag::Batch) => self.strip_batch(value, to)?,
             None => {
                 let program = self.program();
                 let sites = source.r#trait.as_deref().and_then(|t| program.row_emit_sites.get(t)).and_then(|events| events.get(event));
                 for site in sites.into_iter().flatten() {
-                    self.strip_value(value, &site.path, &site.entity, &site.holds, viewer, true)?;
+                    self.strip_value(value, &site.path, &site.entity, &site.holds, to, true)?;
                 }
             }
         }
@@ -758,21 +853,27 @@ impl RuntimeKernel {
 
     /// Strip every row `response` carries to a client viewing as `viewer`.
     pub(crate) fn strip_response(&self, response: &mut EventResponse, viewer: Judge<'_>) -> Result<(), ReadFault> {
+        self.strip_response_counting(response, viewer, None)
+    }
+
+    /// [`Self::strip_response`], adding the rows it removes to `cut`.
+    pub(crate) fn strip_response_counting(&self, response: &mut EventResponse, viewer: Judge<'_>, cut: Option<&RowsCut>) -> Result<(), ReadFault> {
+        let to = Reading { viewer, cut };
         if !viewer.program {
             let before = response.rejections.as_ref().map_or(0, Vec::len);
             response.drop_downstream_refusals();
             let kept = response.rejections.as_ref().map_or(0, Vec::len);
             if kept < before {
-                tracing::debug!(target: "almadar:trace:access", dropped = before - kept, reason = "viewer-is-not-program", "downstream refusals dropped");
+                tracing::debug!(target: "almadar:trace:access", dropped = before - kept, reason = HopReason::ViewerIsNotProgram.as_str(),"downstream refusals dropped");
             }
         }
         for (entity, rows) in response.data.iter_mut().flatten() {
-            if let Some(kept) = self.rows_kept(entity, rows, viewer)? {
+            if let Some(kept) = self.rows_kept(entity, rows, to)? {
                 *rows = kept;
             }
         }
         for (entity, reference) in response.data_refs.iter_mut().flatten() {
-            self.retain_ids(entity, reference, viewer)?;
+            self.retain_ids(entity, reference, to)?;
         }
         for result in response.effect_results.iter_mut().flatten() {
             if !result.success || !matches!(result.effect, ServerEffectKind::Persist | ServerEffectKind::Fetch) {
@@ -780,24 +881,24 @@ impl RuntimeKernel {
             }
             let Some(data) = result.data.as_mut() else { continue };
             if result.action.as_deref() == Some("batch") {
-                self.strip_batch(data, viewer)?;
+                self.strip_batch(data, to)?;
                 continue;
             }
             let Some(entity) = result.entity_type.as_deref() else { continue };
             if result.effect == ServerEffectKind::Fetch {
-                self.retain_rows(entity, data, viewer)?;
+                self.retain_rows(entity, data, viewer, cut)?;
             } else if result.persist_before {
-                self.strip_before_envelope(entity, data, viewer)?;
-            } else if self.row_refused(entity, data, viewer)? {
-                tracing::debug!(target: "almadar:trace:access", entity, reason = "read-refused", "effect result row removed");
+                self.strip_before_envelope(entity, data, to)?;
+            } else if self.row_refused(entity, data, to)? {
+                tracing::debug!(target: "almadar:trace:access", entity, reason = HopReason::ReadRefused.as_str(), "effect result row removed");
                 result.data = None;
             } else {
-                self.strip_nested(entity, data, viewer)?;
+                self.strip_nested(entity, data, to)?;
             }
         }
         for emitted in &mut response.emitted_events {
             self.emitter_resolves(emitted.source.as_ref(), &emitted.event)?;
-            self.strip_payload(emitted.source.as_ref(), &emitted.event, &mut emitted.payload, viewer)?;
+            self.strip_payload_counting(emitted.source.as_ref(), &emitted.event, &mut emitted.payload, viewer, cut)?;
         }
         if let Some(delta) = response.frames.as_mut() {
             use crate::effects::frame_delta::FrameOp;
@@ -807,7 +908,7 @@ impl RuntimeKernel {
                 for site in program.row_frame_sites.get(trait_name).into_iter().flatten() {
                     let Some((Step::Field(head), rest)) = site.path.split_first() else { continue };
                     let Some(mut value) = fields.get(&**head).cloned() else { continue };
-                    if self.strip_value(&mut value, rest, &site.entity, &site.holds, viewer, false)? {
+                    if self.strip_value(&mut value, rest, &site.entity, &site.holds, to, false)? {
                         if let Some(slot) = fields.get_mut(&**head) {
                             *slot = value;
                         }
@@ -866,7 +967,7 @@ impl RuntimeKernel {
         for (trait_name, result) in outcomes {
             for index in 0..result.effect_results.len() {
                 let Some(entry) = response_entry(trait_name, result, index) else {
-                    tracing::debug!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = "effect-has-no-response-entry", "stream item skipped");
+                    tracing::debug!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = HopReason::EffectHasNoResponseEntry.as_str(),"stream item skipped");
                     continue;
                 };
                 let mut one = EventResponse { ran_as: ran_as.clone(), ..entry.alone() };
@@ -876,7 +977,7 @@ impl RuntimeKernel {
                         let before = items.len();
                         items.extend(StreamItem::of_view(view));
                         if items.len() == before {
-                            tracing::trace!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = "view-holds-nothing-for-viewer", "stream item skipped");
+                            tracing::trace!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = HopReason::ViewHoldsNothingForViewer.as_str(),"stream item skipped");
                         }
                     }
                     Err(error) => items.push(StreamItem::error(error.to_string())),
@@ -949,7 +1050,7 @@ mod tests {
 
     fn filtered(entity: &str, json: serde_json::Value) -> Value {
         let mut held = value(json);
-        kernel().retain_rows(entity, &mut held, viewing(&ana())).unwrap();
+        kernel().retain_rows(entity, &mut held, viewing(&ana()), None).unwrap();
         held
     }
 
@@ -1005,7 +1106,7 @@ mod tests {
     #[test]
     fn a_row_that_cannot_be_judged_is_the_fault() {
         let mut held = value(two_rows());
-        assert!(kernel().retain_rows("Broken", &mut held, viewing(&ana())).is_err());
+        assert!(kernel().retain_rows("Broken", &mut held, viewing(&ana()), None).is_err());
     }
 
     fn stripped(source: BusEventSource, json: serde_json::Value) -> Option<Value> {

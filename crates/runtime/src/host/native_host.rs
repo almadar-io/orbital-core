@@ -790,7 +790,7 @@ pub(crate) mod tests {
     struct EndedSessionHost(Arc<RuntimeKernel>);
 
     impl crate::kernel::guest_hosting::GuestHost for EndedSessionHost {
-        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<crate::kernel::OpId>, done: crate::kernel::guest_hosting::GuestLegDone) {
             done(Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")))
         }
         fn kernel(&self) -> Arc<RuntimeKernel> {
@@ -808,19 +808,19 @@ pub(crate) mod tests {
         fn register(&self, _schema: OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, _: Option<&crate::kernel::HostViewer>, done: crate::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: crate::kernel::guest_hosting::GuestMount<'_>, done: crate::kernel::guest_hosting::MountDone) {
             done(Ok(Vec::new()))
         }
         fn dispatch_later(&self, ask: crate::kernel::guest_hosting::GuestDispatch<'_>) {
             (ask.done)(Ok(Vec::new()))
         }
-        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<crate::kernel::OpId>, done: crate::kernel::guest_hosting::GuestLegDone) {
             done(Err(SubstrateFailure {
                 message: "session tab-a ended: mount again with the frames the client holds".to_string(),
                 errors: vec![object(&[("code", Value::string("SESSION_ENDED")), ("status", Value::Int(409))])],
             }))
         }
-        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<crate::kernel::OpId>, done: crate::kernel::guest_hosting::GuestLegDone) {
             done(Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
         }
         fn settle_leg_later(&self, _: &str, done: crate::kernel::guest_hosting::SettleDone) {

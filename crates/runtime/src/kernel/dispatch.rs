@@ -1,6 +1,7 @@
 //! Processing an event on a trait: the composed step and its payload checks.
 
 use super::*;
+use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome};
 use orbital_core_eval::evaluator::context::StepFacts;
 use orbital_core_eval::state_machine::core::StateMachineCore;
 
@@ -436,7 +437,7 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::process_event_in_dispatch`] with an explicit `@callsitePayload` (a repaint of an embedded
     /// child under its composer's payload); `None` reads the payload the trait was last composed with.
     pub(super) fn process_event_composed(&self, step: ComposedStep<'_>) -> Result<ProcessEventResult, Fault> {
-        let ComposedStep { trait_name, event_name, .. } = step;
+        let ComposedStep { trait_name, entity_id, event_name, .. } = step;
         let started = self.cost_begin();
         let notice_mark = self.cost_notice_mark(&started);
         let began = super::scheduler::clock_ns();
@@ -464,12 +465,62 @@ impl crate::kernel::Turn<'_> {
             entry.0 += 1;
             entry.1 += spent;
         }
+        if self.hop_clock().is_some() && !*self.scratch().guards_only.read() {
+            self.step_hop(trait_name, entity_id, event_name, &stepped, began, began + spent);
+        }
         let mut result = stepped?;
         if started.is_some() {
             result.notices = self.cost_notices_since(notice_mark);
         }
         result.cost = started.map(orbital_core_base::cost::CostStart::finish);
         Ok(result)
+    }
+
+    /// The hop of one stepped trait. A parked step names its states only once its transition was committed.
+    fn step_hop(&self, trait_name: &str, entity_id: Option<&str>, event_name: &str, stepped: &Result<ProcessEventResult, Fault>, t_in_ns: u64, t_out_ns: u64) {
+        let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
+        let committed = match stepped {
+            Err(Fault::Suspended) => self
+                .scratch()
+                .suspended_commit
+                .read()
+                .as_ref()
+                .filter(|commit| commit.trait_name == trait_name && commit.entity_id == entity_id)
+                .map(|commit| (commit.from.current_state.clone(), commit.to.clone())),
+            _ => None,
+        };
+        let (outcome, kind, from, to) = match stepped {
+            Ok(result) => {
+                let (outcome, kind) = if result.executed {
+                    (HopOutcome::Ok, DeclaredKind::Transition)
+                } else if result.guards.is_empty() {
+                    (HopOutcome::Dropped, DeclaredKind::None)
+                } else {
+                    (HopOutcome::Refused, DeclaredKind::Guard)
+                };
+                (outcome, kind, Some(result.previous_state.as_str()), Some(result.new_state.as_str()))
+            }
+            Err(Fault::Suspended) => match &committed {
+                Some((from, to)) => (HopOutcome::Parked, DeclaredKind::Transition, Some(from.as_str()), Some(to.as_str())),
+                None => (HopOutcome::Parked, DeclaredKind::None, None, None),
+            },
+            Err(_) => (HopOutcome::Failed, DeclaredKind::None, None, None),
+        };
+        let declared_by = match kind {
+            DeclaredKind::None => DeclaredByRef::default(),
+            kind => DeclaredByRef { kind, trait_name: Some(trait_name), event: Some(event_name), ..Default::default() },
+        };
+        self.hop(HopKind::Step, HopFacts {
+            trait_name: Some(trait_name),
+            event: Some(event_name),
+            from,
+            to,
+            t_in_ns: Some(t_in_ns),
+            t_out_ns: Some(t_out_ns),
+            outcome,
+            declared_by,
+            ..Default::default()
+        });
     }
 
     fn process_event_unmetered(&self, step: ComposedStep<'_>) -> Result<ProcessEventResult, Fault> {
@@ -653,7 +704,7 @@ impl crate::kernel::Turn<'_> {
             ctx.set_state(Value::string(new_state.clone()));
             ctx.from_state = Some(std::sync::Arc::from(current_state.current_state.as_str()));
             ctx.to_state = Some(std::sync::Arc::from(new_state.as_str()));
-            let traced = self.execute_effects_traced(result.effects(), &ctx, Some(trait_name), super::step_effects::RunTrace::Kept);
+            let traced = self.execute_effects_traced(result.effects(), &ctx, Some((trait_name, event_name)), super::step_effects::RunTrace::Kept);
             drop(site);
             let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
             drop(unit_steps);

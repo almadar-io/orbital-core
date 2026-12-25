@@ -138,7 +138,18 @@ impl MountBatch {
 struct MountRun {
     embedded: Arc<EmbeddedKernel>,
     batch: MountBatch,
+    op: Option<crate::kernel::OpId>,
     done: MountWireDone,
+}
+
+/// What [`EmbeddedKernel::dispatch_route_mount_later`] mounts, and the operation asking for it.
+pub(crate) struct MountAsk<'a> {
+    pub(crate) route: Option<&'a str>,
+    pub(crate) crumb: Option<&'a str>,
+    pub(crate) seeds: &'a [MountSeed],
+    pub(crate) entity_id: Option<&'a str>,
+    pub(crate) payload: Value,
+    pub(crate) op: Option<crate::kernel::OpId>,
 }
 
 impl MountRun {
@@ -149,6 +160,7 @@ impl MountRun {
             route,
             crumb.as_deref(),
             Some(&embedded.client_id),
+            self.op,
             Box::new(move |announced| {
                 let mut run = self;
                 let wire = announced.map_err(|e| e.to_string()).and_then(|dispatch| {
@@ -182,7 +194,7 @@ impl MountRun {
         let (entity_id, payload) = (self.batch.entity_id.clone(), self.batch.seed_payload.clone());
         let (trait_name, event) = (seed.r#trait.clone(), seed.event.as_str().to_string());
         embedded.kernel.dispatch_with_server_leg_later(
-            crate::kernel::ClientFire { orbital: &orbital.clone(), trait_name: &trait_name, entity_id: entity_id.as_deref(), event: &event, payload, client_id: Some(&embedded.client_id) },
+            crate::kernel::ClientFire { orbital: &orbital.clone(), trait_name: &trait_name, entity_id: entity_id.as_deref(), event: &event, payload, client_id: Some(&embedded.client_id), op: self.op },
             Box::new(move |dispatch| {
                 let mut run = self;
                 let wire = dispatch.map_err(|e| e.to_string()).and_then(|dispatch| run.embedded.dispatch_wire(&orbital, dispatch));
@@ -886,15 +898,8 @@ impl EmbeddedKernel {
 
     /// [`Self::dispatch_route_mount_crumbed`] as messages of the kernel's mailbox, answered through `done`: for a poster
     /// inside a turn, which nothing may wait in.
-    pub(crate) fn dispatch_route_mount_later(
-        self: &Arc<Self>,
-        route: Option<&str>,
-        crumb: Option<&str>,
-        seeds: &[MountSeed],
-        entity_id: Option<&str>,
-        payload: Value,
-        done: MountWireDone,
-    ) {
+    pub(crate) fn dispatch_route_mount_later(self: &Arc<Self>, ask: MountAsk<'_>, done: MountWireDone) {
+        let MountAsk { route, crumb, seeds, entity_id, payload, op } = ask;
         let embedded = Arc::clone(self);
         let route = route.map(str::to_string);
         let crumb = crumb.map(str::to_string);
@@ -904,9 +909,10 @@ impl EmbeddedKernel {
             None,
             false,
             Box::new(move |turn| {
+                let _op = op.map(|op| turn.enter_op(op));
                 let opened = MountBatch::open(turn, route.as_deref(), crumb.as_deref(), &seeds, entity_id.as_deref(), payload);
                 let run = match opened {
-                    Ok(batch) => MountRun { embedded, batch, done },
+                    Ok(batch) => MountRun { embedded, batch, op, done },
                     Err(error) => return done(Err(error)),
                 };
                 match run.batch.route.clone() {
@@ -1110,7 +1116,7 @@ impl EmbeddedKernel {
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        let mut applied = self.fold_answer(Arc::new(response.clone()), Arc::new(already_delivered.clone()));
+        let mut applied = self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()));
         self.fold_order.end_all();
         if let Ok(applied) = &mut applied {
             applied.resync = applied.resync.take().or_else(|| self.kernel.frames_gap());
@@ -1146,15 +1152,15 @@ impl EmbeddedKernel {
     /// [`Self::apply_server_response`] is for an answer: another client's persist reaches its declared listeners here.
     pub fn apply_peer_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        let applied = self.fold_emit(emitted, fold_order::EmitOrigin::Peer);
+        let applied = self.fold_emit(None, emitted, fold_order::EmitOrigin::Peer);
         self.fold_order.end_all();
         applied
     }
 
     /// [`Self::apply_peer_emit`] for a live message of this client's own running call (its emitter's own arm ran as that call's progress dispatch).
-    pub fn apply_origin_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
+    pub fn apply_origin_emit(&self, op: Option<crate::kernel::OpId>, emitted: EmittedEvent) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        let applied = self.fold_emit(emitted, fold_order::EmitOrigin::Own);
+        let applied = self.fold_emit(op, emitted, fold_order::EmitOrigin::Own);
         self.fold_order.end_all();
         applied
     }
@@ -1253,28 +1259,29 @@ impl EmbeddedKernel {
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        self.fold_answer(Arc::new(response.clone()), Arc::new(already_delivered.clone()))
+        self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()))
     }
 
     /// [`Self::apply_server_response_since`] for a caller that hands the answer over: the whole fold is one message of
     /// the program.
     pub(crate) fn fold_answer(
         &self,
+        op: Option<crate::kernel::OpId>,
         response: Arc<EventResponse>,
         already_delivered: Arc<HashSet<(String, String)>>,
     ) -> Result<AppliedWire, String> {
         let folding = self.folding();
-        self.kernel
-            .program_turn()
-            .as_message(move |turn| folding.answer(turn, &response, &already_delivered))
+        let turn = self.kernel.program_turn();
+        let _op = op.map(|op| turn.enter_op(op));
+        turn.as_message(move |turn| folding.answer(turn, &response, &already_delivered))
             .map_err(|e| e.to_string())?
     }
 
-    fn fold_emit(&self, emitted: EmittedEvent, origin: fold_order::EmitOrigin) -> Result<AppliedWire, String> {
+    fn fold_emit(&self, op: Option<crate::kernel::OpId>, emitted: EmittedEvent, origin: fold_order::EmitOrigin) -> Result<AppliedWire, String> {
         let folding = self.folding();
-        self.kernel
-            .program_turn()
-            .as_message(move |turn| folding.emit(turn, &emitted, origin))
+        let turn = self.kernel.program_turn();
+        let _op = op.map(|op| turn.enter_op(op));
+        turn.as_message(move |turn| folding.emit(turn, &emitted, origin))
             .map_err(|e| e.to_string())?
     }
 
@@ -1374,6 +1381,8 @@ impl EmbeddedKernel {
         let owners = self.trait_owners();
         for crate::tick_clock::TickRef { trait_name, tick } in due {
             let orbital = owners.owning_orbital(&trait_name)?;
+            // Each firing begins an operation of its own.
+            let _op = self.kernel.root_op().map(|op| turn.enter_op(op));
             if self.kernel.is_armed_tick(&tick) {
                 match turn.dispatch_armed_tick(&trait_name, &tick) {
                     Ok(done) if done.is_empty() => {}
@@ -1929,7 +1938,7 @@ mod tests {
         for sidecar in [serde_json::json!("A"), serde_json::json!(["A", 1])] {
             assert_eq!(embedded.dispatch_mount(&[], None, awaiting(sidecar.clone())).err().as_deref(), Some(refusal));
             let (heard, hearing) = std::sync::mpsc::channel();
-            embedded.dispatch_route_mount_later(None, None, &[], None, awaiting(sidecar), Box::new(move |wire| {
+            embedded.dispatch_route_mount_later(MountAsk { route: None, crumb: None, seeds: &[], entity_id: None, payload: awaiting(sidecar), op: None }, Box::new(move |wire| {
                 let _ = heard.send(wire.err());
             }));
             embedded.kernel.settle_host_work();
@@ -1969,6 +1978,7 @@ mod tests {
         let run = MountRun {
             embedded: Arc::clone(&embedded),
             batch: MountBatch::open(&embedded.kernel.program_turn(), None, None, &[], None, Value::Null).unwrap(),
+            op: None,
             done: Box::new(move |wire| {
                 let _ = heard.send(wire.map(|wire| wire.failed.map(|failed| failed.message)));
             }),
@@ -2012,7 +2022,7 @@ mod tests {
         assert!(!here.legs.is_empty(), "the batch posts nothing to compare");
         let embedded = Arc::new(listing());
         let (heard, hearing) = std::sync::mpsc::channel();
-        embedded.dispatch_route_mount_later(None, None, &seeds, None, Value::Null, Box::new(move |wire| {
+        embedded.dispatch_route_mount_later(MountAsk { route: None, crumb: None, seeds: &seeds, entity_id: None, payload: Value::Null, op: None }, Box::new(move |wire| {
             let _ = heard.send(wire);
         }));
         embedded.kernel.settle_host_work();

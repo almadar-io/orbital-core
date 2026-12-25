@@ -35,10 +35,41 @@ pub(crate) struct ProgramSettings {
     /// Whether the client's host holds a credential ([`RuntimeKernel::set_host_credential`]); `None` until it says.
     pub(super) host_credential: RwLock<Option<super::page_circuit::HostCredential>>,
     pub(super) dispatch_observer: super::handle_slot::HandleSlot<crate::dispatch_trace::DispatchObserver>,
+    /// Read before `dispatch_observer` on every dispatch path, so an untraced dispatch takes no lock.
+    pub(super) trace_switch: Arc<crate::dispatch_trace::TraceSwitch>,
     /// Where this kernel's due-tick outcomes go when no waiter hears them (a guest's, set at open).
     pub(super) due_sink: super::handle_slot::HandleSlot<dyn Fn(&super::resumable::DispatchOutcomes) + Send + Sync>,
     /// Every kernel's effect executor lists its client host asks for the opener's viewer when this is set (a guest).
     pub(super) asks_viewer: Arc<AtomicBool>,
     /// The trace and event streams the client host holds, by key: a `cancel-call` from any kernel of the program ends one.
     pub(super) host_streams: Arc<Mutex<std::collections::HashSet<String>>>,
+    hop_feed: std::sync::OnceLock<Arc<super::hop::HopFeed>>,
+    /// The operations this kernel has numbered; written only while someone reads hops.
+    ops: std::sync::atomic::AtomicU64,
+    /// This kernel's number in `OpId` and the counter its guests, and theirs, are numbered from; unset is a host's own, 0.
+    kernel_numbers: std::sync::OnceLock<(u32, Arc<std::sync::atomic::AtomicU32>)>,
+}
+
+impl super::RuntimeKernel {
+    pub(super) fn kernel_number(&self) -> u32 {
+        self.settings.kernel_numbers.get().map_or(0, |(own, _)| *own)
+    }
+
+    /// Number this kernel as a guest of `opener`.
+    pub(super) fn number_under(&self, opener: &super::RuntimeKernel) {
+        let (_, next) = opener.settings.kernel_numbers.get_or_init(Default::default);
+        let own = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        // A guest is numbered once, by its one opener.
+        let _ = self.settings.kernel_numbers.set((own, Arc::clone(next)));
+    }
+}
+
+impl ProgramSettings {
+    pub(super) fn next_op(&self) -> u64 {
+        self.ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    pub(super) fn hop_feed(&self) -> &Arc<super::hop::HopFeed> {
+        self.hop_feed.get_or_init(|| Arc::new(super::hop::HopFeed::new(Arc::clone(&self.trace_switch))))
+    }
 }

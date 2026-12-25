@@ -164,6 +164,8 @@ fn collect_all(cfg: &Config) -> Collect<'_> {
     collect.visit::<crate::step_replay::StepReport>();
     collect.visit::<crate::step_replay::StepRefusal>();
     collect.visit::<crate::effects::LiveBroadcastItem>();
+    collect.visit::<crate::kernel::TraceHop>();
+    collect.visit::<crate::kernel::HopBatch>();
     collect.visit::<crate::client::refusal::RefusalWire>();
     collect.visit::<crate::client::bridge::PlannedDispatch>();
     collect.visit::<crate::client::bridge::SessionHeld>();
@@ -1551,6 +1553,8 @@ fn every_wire_type_is_declared() {
         "DeliverRefusal",
         "DeliverRefusalKind",
         "LiveBroadcastItem",
+        "TraceHop",
+        "HopBatch",
         "HostDispatch",
         "LiveTarget",
         "RefusalWire",

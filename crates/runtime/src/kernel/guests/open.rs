@@ -206,7 +206,12 @@ impl GuestSpec {
         match get("role") {
             None | Some(Value::Null) => {}
             Some(Value::String(role)) if role.as_str() == "server" => {}
-            Some(Value::String(role)) if role.as_str() == "client" => return Ok(GuestOpen::Client),
+            Some(Value::String(role)) if role.as_str() == "client" => {
+                return match trace_option(get("trace"))? {
+                    Some(_) => Err(invalid("program/open: `trace` is for a server guest, not `role: \"client\"`")),
+                    None => Ok(GuestOpen::Client),
+                }
+            }
             Some(_) => return Err(invalid("program/open: `role` is \"server\" or \"client\"")),
         }
         let path = match get("path") {
@@ -238,6 +243,10 @@ impl GuestSpec {
             Some(_) => return Err(invalid("program/open: `kernel` is \"native\" or \"lolo\"")),
         };
         let client_kernel = client_kernel_option(get("clientKernel"), lolo)?;
+        let trace = trace_option(get("trace"))?;
+        if trace.is_some() && lolo {
+            return Err(invalid("program/open: `trace` is for a native guest: a `kernel: \"lolo\"` guest's steps are its .lolo kernel's"));
+        }
         if !matches!(get("seed"), None | Some(Value::Null)) {
             return Err(invalid("program/open: `seed` grants nothing; a guest's rows are `rows`, judged by `@create`"));
         }
@@ -300,8 +309,27 @@ impl GuestSpec {
             env,
             rows: get("rows").cloned(),
             route,
+            trace,
         })))
     }
+}
+
+/// `program/open { trace: { capacity, everyMs } }`. Absent or null: none.
+fn trace_option(value: Option<&Value>) -> Result<Option<ProgramTrace>, AgentPortFailure> {
+    let refused = || invalid("program/open: `trace` is `{ capacity, everyMs }`, two whole numbers above 0, and nothing else");
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(fields)) if fields.len() == 2 => fields,
+        Some(_) => return Err(refused()),
+    };
+    let whole = |key: &str| match fields.get(key) {
+        Some(Value::Int(n)) if *n > 0 => u64::try_from(*n).ok(),
+        Some(Value::Number(n)) if *n > 0.0 && n.fract() == 0.0 => Some(*n as u64),
+        _ => None,
+    };
+    let capacity = whole("capacity").and_then(|n| usize::try_from(n).ok()).and_then(core::num::NonZeroUsize::new).ok_or_else(refused)?;
+    let every_ms = whole("everyMs").ok_or_else(refused)?;
+    Ok(Some(ProgramTrace { capacity, every_ms }))
 }
 
 /// The whole environment a guest starts with (EXEC-CONC-7): the opener's value of each name it grants, under the
@@ -362,9 +390,11 @@ impl GuestBuild {
         let lazy = Arc::new(GuestLazy::new(from, prepare));
         let handle = format!("guest-{}", self.guest_seq.fetch_add(1, Ordering::SeqCst) + 1);
         let (guest, source) = self.guest_kernel_for(host.as_ref(), &handle)?;
+        // Before anything registers or mounts, so the guest's first hop is kept.
+        let hops = self.trace.map(|trace| open_guest_hops(&guest, trace.capacity));
         let client = match self.split && self.give_client {
             false => None,
-            true => Some(split_client_program(&schema, self.client_kernel.as_ref())?),
+            true => Some(split_client_program(&schema, self.client_kernel.as_ref(), self.trace)?),
         };
         let client_islands = client.as_ref().map(|client| client_islands(&schema, client)).transpose()?;
         if has_lazy {
@@ -402,6 +432,7 @@ impl GuestBuild {
             guests: self.guests,
             lives: self.lives,
             settler: self.settler,
+            hops,
         };
         // The guest's kernel may be live already (a host's), so the rest of the open is a message of its process.
         Ok((opening_guest, Box::new(move || boot.run())))
@@ -473,6 +504,7 @@ impl GuestBuild {
             }
         };
         guest.mark_guest();
+        guest.number_under(&self.opener);
         guest.set_runs_client_traits(!self.split);
         if self.lolo {
             guest.hold_mail_for_opener();
@@ -525,6 +557,7 @@ impl GuestBoot {
             guests,
             lives,
             settler,
+            hops,
         } = self;
         let _log_tags = log_tags.clone().map(orbital_core_base::logging::log_tags);
         let viewer = asked.map(|asked| guest.program_turn().fixed_viewer(&asked));
@@ -593,6 +626,7 @@ impl GuestBoot {
             embedded,
             access,
             viewer,
+            hops,
         };
         match later {
             Some((mounter, payload)) => Ok(Opened::Mounting {
@@ -639,6 +673,7 @@ impl OpenedGuest {
             embedded,
             access,
             viewer,
+            hops,
         } = self;
         let _stamp = stamp;
         if !split {
@@ -647,7 +682,7 @@ impl OpenedGuest {
         let orbitals = painter_orbitals(&guest, &outcomes);
         let mounted = seeds.iter().map(|s| s.r#trait.clone()).collect();
         let opened_kernel = guest.clone();
-        let session = GuestSession::new(GuestSessionParts {
+        let mut session = GuestSession::new(GuestSessionParts {
             kernel: guest,
             source,
             host,
@@ -665,6 +700,7 @@ impl OpenedGuest {
             log_tags,
             client: None,
         });
+        session.hops = hops;
         list_opened_guest(&guests, &lives, &handle, session, &opened_kernel);
         let seed_trait = seeds.first().map(|s| s.r#trait.clone()).unwrap_or_default();
         let mut answer = guest_answer(
@@ -777,6 +813,7 @@ impl crate::kernel::Turn<'_> {
             env,
             rows,
             route,
+            trace,
         } = spec;
         let step_budget = asked_budget.unwrap_or(self.kernel().config.step_budget);
         let asker_now = *self.scratch().dispatch_now.read();
@@ -850,8 +887,9 @@ impl crate::kernel::Turn<'_> {
             guests,
             lives,
             settler,
+            trace,
         };
-        let work = self.open_work(path, program, build)?;
+        let work = self.open_work(path, program, build, self.thread_op())?;
         // A host-less guest runs on this kernel's scheduler, so its open is answered within the asking dispatch.
         if hostless {
             return self.guest_work("program/open", args, work);
@@ -866,12 +904,12 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The work that builds the guest from its program, or reads it at `path` first, and opens it.
-    fn open_work(&self, path: Option<String>, program: &Value, build: GuestBuild) -> Result<crate::resumable::GuestWorkLaterFn, AgentPortFailure> {
+    fn open_work(&self, path: Option<String>, program: &Value, build: GuestBuild, op: Option<crate::kernel::OpId>) -> Result<crate::resumable::GuestWorkLaterFn, AgentPortFailure> {
         Ok(match path {
             None => {
                 let (schema, carried, lazy_behavior) = parse_open_program(program)?;
                 Box::new(move |done| match build.build(schema, carried, lazy_behavior, None) {
-                    Ok((guest, body)) => open_in_guest(&guest, body, done),
+                    Ok((guest, body)) => open_in_guest(&guest, body, op, done),
                     Err(refused) => done(Err(guest_failed(refused))),
                 })
             }
@@ -886,7 +924,7 @@ impl crate::kernel::Turn<'_> {
                         build.build(schema, carried, None, Some(path)).map_err(guest_failed)
                     });
                     match opened {
-                        Ok((guest, body)) => open_in_guest(&guest, body, done),
+                        Ok((guest, body)) => open_in_guest(&guest, body, op, done),
                         Err(failed) => done(Err(failed)),
                     }
                 })

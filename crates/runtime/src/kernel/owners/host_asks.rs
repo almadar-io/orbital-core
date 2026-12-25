@@ -210,6 +210,10 @@ impl HostParked {
     /// The replies, or why answering them crashed.
     fn resume_with(mut self, replies: Result<Vec<crate::resumable::IoReply>, String>) {
         let Some(mut turn) = self.turn.take() else { return };
+        // An answer that carries a failure is a failed answer, as one that crashed is.
+        let failed = self.pool.trace.hops_on() && replies.as_ref().map_or(true, |replies| replies.iter().any(|reply| reply.answer.is_failure()));
+        let outcome = if failed { super::hop::HopOutcome::Failed } else { super::hop::HopOutcome::Ok };
+        self.answer_hop(&turn, outcome, None);
         let owed = self.asker.take().and_then(AskerEntry::answered);
         turn.asked = Some(Asked { replies, _hold: self.hold.take() });
         // The ask's hold on the session the turn works for moves into the mailbox with its rest.
@@ -218,6 +222,16 @@ impl HostParked {
 
     pub(crate) fn holds_process(&self) -> bool {
         self.turn.as_ref().is_some_and(|turn| turn.continuation.holds_process())
+    }
+
+    /// The hop of the host's answer to the asks `turn` parked on, timed from its park; nothing while hops are off.
+    fn answer_hop(&self, turn: &YieldedTurn, outcome: super::hop::HopOutcome, reason: Option<super::hop::HopReason>) {
+        if !self.pool.trace.hops_on() {
+            return;
+        }
+        let Some(kernel) = self.pool.kernel() else { return };
+        let facts = super::hop::HopFacts { t_in_ns: Some(turn.parked_ns), t_out_ns: Some(super::hop::now_ns()), outcome, reason, ..Default::default() };
+        kernel.hop_of(super::hop::HopKind::Answer, turn.continuation.run.op(), super::hop::HopProcess::of(&self.who), facts);
     }
 
     pub(crate) fn join(self) -> LaterJoin {
@@ -238,6 +252,7 @@ impl Drop for HostParked {
             return;
         }
         turn.abandoned = true;
+        self.answer_hop(&turn, super::hop::HopOutcome::Dropped, Some(super::hop::HopReason::TurnAbandoned));
         let owed = self.asker.take().and_then(AskerEntry::answered);
         // Ahead of ordinary mail, an end of its session included; `hold` drops after this, so nothing runs in between.
         self.pool.send_front(self.who.clone(), Box::new(turn), self.for_ask, Deposit::Front, owed);
@@ -351,7 +366,28 @@ impl crate::kernel::Turn<'_> {
     }
 }
 
+/// What a hop calls the first ask a turn parked on.
+fn ask_name(request: &crate::resumable::IoRequest) -> &'static str {
+    use crate::resumable::IoRequest;
+    match request {
+        request if request.is_row_ask() => "rows",
+        IoRequest::CallService { .. } | IoRequest::CancelCall { .. } => "service",
+        IoRequest::Os { .. } => "os",
+        IoRequest::Guest { .. } | IoRequest::GuestWork { .. } => "guest",
+        _ => "host",
+    }
+}
+
 impl RuntimeKernel {
+    /// The hop of a turn parking on host asks, at the instant it parked; nothing while hops are off.
+    fn ask_hop(&self, turn: &YieldedTurn, who: &ProcessId, name: Option<&'static str>) {
+        if self.hop_clock().is_none() {
+            return;
+        }
+        let facts = super::hop::HopFacts { name, t_in_ns: Some(turn.parked_ns), outcome: super::hop::HopOutcome::Parked, ..Default::default() };
+        self.hop_of(super::hop::HopKind::Ask, turn.continuation.run.op(), super::hop::HopProcess::of(who), facts);
+    }
+
     /// Park `turn`, whose dispatch waits on `requests`, host asks a scheduler thread does not answer in place (S9, one way
     /// to wait): its process keeps its turn, the asks are answered on the I/O pool, or on this thread by a kernel with
     /// none and no host to hand them to, in the turn's own scope, and the turn goes to the front of its mailbox with the
@@ -364,6 +400,7 @@ impl RuntimeKernel {
         let hold = AskingHold { pool: Arc::clone(&pool), process: who.clone() };
         turn.origin.join(&message.origin());
         turn.parked_ns = super::scheduler::clock_ns();
+        self.ask_hop(&turn, &who, requests.first().map(|pending| ask_name(&pending.request)));
         ParkCounts::note(&pool.parks.on_host_asks);
         // A due tick's chain goes on as this turn's rest: the tick stays open until that rest ends.
         message.note_rest(turn.continuation.dispatch_id(), true);
@@ -426,6 +463,7 @@ impl RuntimeKernel {
         });
         turn.origin.join(&message.origin());
         turn.parked_ns = super::scheduler::clock_ns();
+        self.ask_hop(&turn, &who, None);
         ParkCounts::note(&pool.parks.on_host_asks);
         message.note_rest(turn.continuation.dispatch_id(), true);
         let asked = super::process_drive::Answering::of(super::process_drive::AskId::mint(), turn.continuation.dispatch_id(), Some(pool.id()), true).for_host(turn.held.as_ref().and_then(|held| held.token));

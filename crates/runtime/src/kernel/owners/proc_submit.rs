@@ -53,7 +53,8 @@ fn release_for_drop(id: &ProcessId, proc: &mut Proc) -> Result<(Vec<ProcessId>, 
 pub(crate) enum ProcCommand {
     Create { kind: String, key: String },
     /// `poster` is the trait that posts, which the asking step fills in; the delivery record names it.
-    Post { id: ProcessId, trait_name: Option<String>, event: String, payload: Value, poster: BusEventSource },
+    /// `op` is the operation of the step that posts, filled in with `poster`: the receiver's work is part of it.
+    Post { id: ProcessId, trait_name: Option<String>, event: String, payload: Value, poster: BusEventSource, op: Option<crate::kernel::OpId> },
     Take { id: ProcessId, kind: Option<String>, except: Vec<String> },
     Hold { id: ProcessId },
     Release { id: ProcessId },
@@ -111,7 +112,7 @@ impl ProcCommand {
                 if read.message.as_object().is_some_and(|fields| fields.keys().any(|key| key.as_str() != "event" && key.as_str() != "payload")) {
                     return Err("post: a message has `event` and `payload` only".to_string());
                 }
-                (ProcCommand::Post { id: process(&read.id)?, trait_name: read.r#trait, event, payload, poster: BusEventSource::default() }, read.guest)
+                (ProcCommand::Post { id: process(&read.id)?, trait_name: read.r#trait, event, payload, poster: BusEventSource::default(), op: None }, read.guest)
             }
             "take" => {
                 let read = ProcSubmitTake::read(body).map_err(refused)?;
@@ -154,16 +155,17 @@ impl RuntimeKernel {
         let payload = Value::object(fields.into_iter().map(|(key, value)| (key.into(), value)).collect::<ValueMap>());
         let mut heard = Vec::new();
         self.program_turn().collect_listener_targets(&BusEventSource::default(), "", orbital_core_base::bus_event::PROC_DOWN_EVENT, &payload, &[], &mut heard);
+        let op = if heard.is_empty() { None } else { self.root_op() };
         for monitor in monitors {
             for item in &heard {
                 let trait_name = item.trait_name.as_str();
                 let (at, context, to) = match &monitor {
                     ProcessId::Row(owner, row) if self.row_owner(trait_name) == *owner => {
-                        (Some(Box::new((item.trait_name.clone(), row.to_string()))), Arc::new(crate::kernel::viewer_dispatch::RunContext::detached()), monitor.clone())
+                        (Some(Box::new((item.trait_name.clone(), row.to_string()))), Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op)), monitor.clone())
                     }
-                    ProcessId::Program if self.program_wide(trait_name) => (None, Arc::new(crate::kernel::viewer_dispatch::RunContext::detached()), monitor.clone()),
+                    ProcessId::Program if self.program_wide(trait_name) => (None, Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op)), monitor.clone()),
                     ProcessId::Session(session) if !self.program_wide(trait_name) => {
-                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true);
+                        let context = crate::kernel::viewer_dispatch::RunContext::detached().with_op(op).resumed_as(Some(Arc::clone(session)), None, false, false, true);
                         (None, Arc::new(context), monitor.clone())
                     }
                     _ => continue,
@@ -195,11 +197,12 @@ impl RuntimeKernel {
         let payload = Value::object(fields.into_iter().collect::<ValueMap>());
         let mut heard = Vec::new();
         self.program_turn().collect_listener_targets(&BusEventSource::default(), "", orbital_core_base::bus_event::SESSION_FREED_EVENT, &payload, &[], &mut heard);
+        let op = if heard.is_empty() { None } else { self.root_op() };
         for item in heard {
             if !self.program_wide(item.trait_name.as_str()) {
                 continue;
             }
-            let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::detached());
+            let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op));
             let sent = SentUnit { item, at: None, visited: Default::default(), steps: 0, memory: Default::default(), context, ticket: None };
             self.owners.mail(ProcessId::Program, OwnerMessage::Deliver(Box::new(sent)));
         }
@@ -305,10 +308,12 @@ impl RuntimeKernel {
                 pool.procs.with_or_new(&id, |proc| proc.created = true);
                 Ok(Value::record([("id", Value::string(id.spelled().as_str()))]))
             }
-            ProcCommand::Post { id, trait_name, event, payload, poster } => {
+            ProcCommand::Post { id, trait_name, event, payload, poster, op } => {
                 self.proc_missing(id)?;
-                // The receiver steps as itself: the sender is data, never its `@user`.
-                let detached = || Arc::new(crate::kernel::viewer_dispatch::RunContext::detached());
+                // The receiver steps as itself: the sender is data, never its `@user`. Its work is part of the poster's
+                // operation, untraced where the poster's is; a post no step made begins one.
+                let op = op.or_else(|| self.root_op());
+                let detached = || Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op));
                 let need_trait = || trait_name.as_deref().ok_or_else(|| ProcFailure::new("invalid", format!("post: {} needs a `trait` to deliver to", id.spelled())));
                 let declared = |name: &str| if self.program().trait_definitions.contains_key(name) { Ok(()) } else { Err(ProcFailure::new("invalid", format!("post: `{name}` is no trait of this program"))) };
                 let sent = match id {
@@ -317,7 +322,7 @@ impl RuntimeKernel {
                             return Err(ProcFailure::new("invalid", format!("post: {} is a row of `{owner}`, not of `{}`", id.spelled(), trait_name.as_deref().unwrap_or_default())));
                         }
                         let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
-                        SentUnit::posted(owner, row, event, payload.clone(), delivery)
+                        SentUnit::posted_to(owner, Some(row), event, payload.clone(), delivery, detached())
                     }
                     ProcessId::Program => {
                         let name = need_trait()?;
@@ -329,7 +334,7 @@ impl RuntimeKernel {
                         let name = need_trait()?;
                         declared(name)?;
                         let delivery = crate::effects::response::delivery_record_value(event, payload, poster);
-                        let context =crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true);
+                        let context = crate::kernel::viewer_dispatch::RunContext::detached().resumed_as(Some(Arc::clone(session)), None, false, false, true).with_op(op);
                         SentUnit::posted_to(name, None, event, payload.clone(), delivery, Arc::new(context))
                     }
                     ProcessId::StoreCall(_) => {
@@ -585,7 +590,7 @@ mod tests {
     fn a_drop_of_a_process_with_mail_queued_is_refused_at_once() {
         let (kernel, id) = with_row();
         kernel.proc_command(&ProcCommand::Hold { id: id.clone() }, &ProcessId::Program).expect("held");
-        let post = ProcCommand::Post { id: id.clone(), trait_name: None, event: "PING".into(), payload: Value::Null, poster: Default::default() };
+        let post = ProcCommand::Post { id: id.clone(), trait_name: None, event: "PING".into(), payload: Value::Null, poster: Default::default(), op: None };
         kernel.proc_command(&post, &ProcessId::Program).expect("posted");
         let (done, answered) = mpsc::channel();
         kernel.begin_drop(&id, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
@@ -601,7 +606,7 @@ mod tests {
         kernel.post_host_run(None, false, Box::new(move |_| {
             asking.begin_drop(&dropped, Box::new(move |answer| done.send(answer.map_err(|refused| refused.kind)).expect("the test listens")));
             if mail {
-                let post = ProcCommand::Post { id: dropped, trait_name: None, event: "PING".into(), payload: Value::Null, poster: Default::default() };
+                let post = ProcCommand::Post { id: dropped, trait_name: None, event: "PING".into(), payload: Value::Null, poster: Default::default(), op: None };
                 asking.proc_command(&post, &ProcessId::Program).expect("posted behind the drop");
             }
         }));

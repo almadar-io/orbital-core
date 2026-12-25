@@ -2401,7 +2401,7 @@ mod host_ticks_unwatched_guests {
     }
 
     impl GuestHost for CountingHost {
-        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")))
         }
         fn kernel(&self) -> Arc<RuntimeKernel> {
@@ -2419,13 +2419,13 @@ mod host_ticks_unwatched_guests {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
             (ask.done)(Ok(Default::default()))
         }
-        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Ok(Value::Null))
         }
         fn tick_pass(&self) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
@@ -2438,7 +2438,7 @@ mod host_ticks_unwatched_guests {
                 self.kernel.send_due_tick(trait_name.as_str(), tick.as_str());
             }
         }
-        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
         }
         fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
@@ -4574,7 +4574,7 @@ mod hosted_step {
     }
 
     impl GuestHost for ReadingHost {
-        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")))
         }
         fn kernel(&self) -> Arc<RuntimeKernel> {
@@ -4592,13 +4592,13 @@ mod hosted_step {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
             (ask.done)(Ok(Default::default()))
         }
-        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Ok(Value::Null))
         }
         fn tick_pass(&self) -> Result<DispatchOutcomes, String> {
@@ -4607,7 +4607,7 @@ mod hosted_step {
         fn drive_by_lolo(&self) -> Result<(), String> {
             Ok(())
         }
-        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
         }
         fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
@@ -4998,6 +4998,15 @@ mod hosted_step {
     fn control_a_guest_that_runs_its_client_traits_names_none() {
         let got = opened_faced(json!({}));
         assert!(got.get("browserRuns").is_none(), "{got}");
+    }
+
+    #[test]
+    fn a_traced_split_guests_client_program_carries_its_trace() {
+        let got = opened_faced(json!({ "split": true, "trace": { "capacity": 64, "everyMs": 1000 } }));
+        assert_eq!(got["client"]["trace"], json!({ "capacity": 64, "everyMs": 1000 }), "{got}");
+        let plain = opened_faced(json!({ "split": true }));
+        assert!(plain["client"].is_object(), "{plain}");
+        assert!(plain["client"].get("trace").is_none(), "{plain}");
     }
 
     #[test]
@@ -6948,7 +6957,7 @@ mod navigate_into_a_calling_back_guest {
     }
 
     impl GuestHost for CallingBackHost {
-        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")))
         }
         fn kernel(&self) -> Arc<RuntimeKernel> {
@@ -6966,10 +6975,13 @@ mod navigate_into_a_calling_back_guest {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[orbital_core_runtime::effects::response::MountSeed], payload: Value, viewer: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+            let orbital_core_runtime::kernel::guest_hosting::GuestMount { route, crumb, seeds, payload, viewer, op } = ask;
+            let turn = self.kernel.program_turn();
+            let _op = op.map(|op| turn.enter_op(op));
             let mount = RouteMount { owed: Default::default(), route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: self.locale.map(str::to_string), viewer: viewer.cloned() };
             self.kernel
-                .post_route_mount(&self.kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: true })
+                .post_route_mount(&turn, mount, None, None, PostTo::Guest { calls_back: true })
                 .when_ready(move |landed| done(landed.map_err(|e| e.to_string())));
             // This host's kernel runs on the calling thread, so nothing runs the posted mount unless the host does.
             self.kernel.settle_host_work();
@@ -6977,13 +6989,13 @@ mod navigate_into_a_calling_back_guest {
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
             (ask.done)(Ok(Default::default()))
         }
-        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Ok(Value::Null))
         }
         fn tick_pass(&self) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
         }
         fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
@@ -7303,7 +7315,7 @@ mod guest_credential_read {
     }
 
     impl GuestHost for CredentialHost {
-        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg")))
         }
         fn kernel(&self) -> Arc<RuntimeKernel> {
@@ -7321,19 +7333,19 @@ mod guest_credential_read {
         fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
             self.kernel.register_schema(schema).map_err(|e| e.to_string())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
             (ask.done)(Ok(Default::default()))
         }
-        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Ok(Value::Null))
         }
         fn tick_pass(&self) -> Result<orbital_core_runtime::resumable::DispatchOutcomes, String> {
             Ok(Default::default())
         }
-        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+        fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
             done(Err(orbital_core_runtime::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host delivers no inbound hook")))
         }
         fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {

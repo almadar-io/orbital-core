@@ -16,7 +16,8 @@ use crate::effects::response::{EventRequest, EventResponse, MountSeed, Transitio
 use orbital_core_base::dispatch_mode::DispatchMode;
 use crate::kernel::scheduler::clock::{DeadlineId, Deadlines};
 use crate::kernel::scheduler::pick::RunQueue;
-use crate::kernel::AwaitingTrait;
+use crate::kernel::hop::HopFacts;
+use crate::kernel::{AwaitingTrait, HopBatch, HopKind, HopOutcome, HopSubscription, OpId};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
@@ -372,6 +373,8 @@ pub enum ClientOut {
     KeepTrails { trails: BTreeMap<String, Vec<TrailEntry>> },
     /// The open page's trail changed (a label): the host shows `trail`.
     Trail { input: u64, trail: Vec<Crumb> },
+    /// The hops this client's kernel traced since the last batch, at most once per the program's `everyMs`.
+    Traced { batch: HopBatch },
     /// The session's bound locale changed: keep `locale`, or, absent, drop the kept one.
     KeepLocale {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -705,7 +708,7 @@ enum FeedDue {
 /// What waits for the answer to a post.
 enum Parked {
     /// A job, at its place in the order when it has one.
-    Job { input: u64, number: Option<u64>, job: Box<Job> },
+    Job { input: u64, number: Option<u64>, job: Box<Job>, sent_ns: Option<u64> },
     /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
     Release { orbital: String, traits: Vec<String> },
     /// A navigation (none: a prefetch) waiting for the host to read lazy orbital `orbital`'s file; `rest` are the
@@ -781,6 +784,17 @@ struct PortState {
     beyond: Vec<(u64, ByTopology<Vec<AwaitingTrait>>)>,
     pages: Pages,
     presence: Presence,
+    trace: Option<PortTrace>,
+    /// The operation of each input still open, while hops are on.
+    ops: HashMap<u64, OpId>,
+}
+
+/// This client's own subscription to its hop feed, and when what it holds is posted.
+struct PortTrace {
+    hops: HopSubscription,
+    filled: Arc<AtomicBool>,
+    every_ms: u64,
+    due: Option<u64>,
 }
 
 /// Which `[visible]` ticks the reported outputs pause.
@@ -869,6 +883,7 @@ impl ClientPort {
             if self.draining.swap(true, Ordering::AcqRel) {
                 return;
             }
+            self.arm_trace();
             self.ask_register();
             loop {
                 if let Some((input, item)) = self.release_held() {
@@ -885,11 +900,51 @@ impl ClientPort {
             self.keep();
             self.reenter_on_locale();
             self.open_feed();
+            self.flush_trace(now_ms);
             self.name_next_wake(now_ms);
             self.draining.store(false, Ordering::Release);
             if !self.has_runnable_input() {
                 return;
             }
+        }
+    }
+
+    /// Subscribe this client's own hop feed, once, when its program asks for a trace. In a browser it waits for the
+    /// cost meter the host installs after the kernel is built: the hop clock reads it.
+    fn arm_trace(&self) {
+        let Some(asked) = self.kernel.trace else { return };
+        let kernel = self.kernel.embedded.kernel();
+        #[cfg(target_arch = "wasm32")]
+        if kernel.cost_meter().is_none() {
+            return;
+        }
+        let mut state = self.state.lock();
+        if state.trace.is_some() {
+            return;
+        }
+        let filled = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&filled);
+        let hops = kernel.hop_feed().subscribe(asked.capacity, Box::new(move || told.store(true, Ordering::Release)));
+        state.trace = Some(PortTrace { hops, filled, every_ms: asked.every_ms, due: None });
+    }
+
+    /// Post the traced hops once `everyMs` passed since the feed was first seen filled.
+    fn flush_trace(&self, now_ms: u64) {
+        if self.kernel.trace.is_none() {
+            return;
+        }
+        let mut state = self.state.lock();
+        let Some(trace) = state.trace.as_mut() else { return };
+        // The feed wakes once per fill, so the flag is set again only after `take_all`.
+        if trace.due.is_none() && trace.filled.swap(false, Ordering::AcqRel) {
+            trace.due = Some(now_ms.saturating_add(trace.every_ms));
+        }
+        if trace.due.is_none_or(|due| now_ms < due) {
+            return;
+        }
+        trace.due = None;
+        if let Some(batch) = trace.hops.take_all() {
+            state.outbox.push_back(ClientOut::Traced { batch });
         }
     }
 
@@ -921,11 +976,20 @@ impl ClientPort {
             *locale = self.session_locale().or_else(|| self.kernel.route_locale(path));
         }
         let mut state = self.state.lock();
+        // "Paint asked" is when the port asked the host to paint, not when pixels appeared.
+        let painted = match &out {
+            ClientOut::Local { input, .. } | ClientOut::Folded { input, .. } => state.ops.get(input).copied(),
+            ClientOut::Done { input, responses, .. } if !responses.is_empty() => state.ops.get(input).copied(),
+            _ => None,
+        };
         if let ClientOut::Done { input, item, .. } | ClientOut::Failed { input, item, .. } = &mut out {
             *item = state.folding.remove(input);
             state.locales.remove(input);
+            state.ops.remove(input);
         }
         state.outbox.push_back(out);
+        drop(state);
+        self.kernel.hop(HopKind::PaintAsked, painted, HopFacts::default());
     }
 
     /// Ask the host, once, to register the program, and name the traits it watches: until it answers, every input runs its local half and its posts wait.
@@ -1986,8 +2050,11 @@ impl ClientPort {
             return;
         };
         match parked {
-            Parked::Job { input: owner, number, mut job } => {
+            Parked::Job { input: owner, number, mut job, sent_ns } => {
                 self.joined_by(&answer);
+                let outcome = if matches!(&answer, Ok(response) if response.success) { HopOutcome::Ok } else { HopOutcome::Failed };
+                let t_out_ns = self.kernel.embedded.kernel().hop_clock();
+                self.kernel.hop(HopKind::Answer, job.op(), HopFacts { name: Some("leg"), t_in_ns: sent_ns, t_out_ns, outcome, ..Default::default() });
                 let advance = job.answered(&self.kernel, answer);
                 self.stepped(owner, number, job, advance);
             }
@@ -2038,6 +2105,9 @@ impl ClientPort {
     fn dispatch(&self, input: u64, trait_name: &str, entity_id: Option<&str>, event: &str, payload: Value) {
         match self.kernel.begin(trait_name, entity_id, event, payload) {
             Ok(begun) => {
+                if let Some(op) = begun.op {
+                    self.state.lock().ops.insert(input, op);
+                }
                 self.out(ClientOut::Local { input, responses: vec![begun.local.clone()], awaiting: begun.awaiting().to_vec() });
                 self.note_beyond(input, beyond_of(|topology| begun.awaiting_beyond(topology)));
                 let added = EventResponse { success: true, ..Default::default() };
@@ -2052,6 +2122,9 @@ impl ClientPort {
         let mut job = Box::new(job);
         let locale = self.kernel.embedded.kernel().viewer_locale();
         self.state.lock().locales.insert(input, locale);
+        if let Some(op) = job.op() {
+            self.state.lock().ops.insert(input, op);
+        }
         match flight {
             Some(flight) => {
                 if let Err(e) = self.kernel.flights.claim(flight) {
@@ -2079,13 +2152,19 @@ impl ClientPort {
         }
         match advance {
             Advance::Post { orbital, mut leg } => {
+                let op = job.op();
+                let sent_ns = self.kernel.embedded.kernel().hop_clock();
+                if let Some(op) = op {
+                    leg.client_ref = Some(format!("{}:{}", crate::kernel::live_boot_id(), op.number()));
+                }
+                self.kernel.hop(HopKind::Ask, op, HopFacts { name: Some("leg"), t_in_ns: sent_ns, ..Default::default() });
                 let mut state = self.state.lock();
                 if leg.locale.is_none() {
                     leg.locale = state.locales.get(&input).cloned().flatten();
                 }
                 let ask = state.next_ask;
                 state.next_ask += 1;
-                state.parked.insert(ask, Parked::Job { input, number, job });
+                state.parked.insert(ask, Parked::Job { input, number, job, sent_ns });
                 state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
             }
             Advance::Done(done) => {
@@ -2183,7 +2262,8 @@ impl ClientPort {
         let ticks = self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait));
         let mut state = self.state.lock();
         let kept = state.kept_wait.map(|(_, until)| until);
-        let at = [ticks, state.due.next_due_ms(), kept].into_iter().flatten().min();
+        let traced = state.trace.as_ref().and_then(|trace| trace.due);
+        let at = [ticks, state.due.next_due_ms(), kept, traced].into_iter().flatten().min();
         let in_ms = at.map(|at| at.saturating_sub(now_ms));
         if state.wake != Some(at) {
             state.wake = Some(at);

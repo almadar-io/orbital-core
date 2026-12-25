@@ -701,7 +701,7 @@ fn may_await_with_a_queued_tick(due: bool) -> bool {
         waits_on_frame(&pool, &line("k1"), "f");
         pool.procs.with(&line("k1"), |proc| {
             proc.held = 1;
-            proc.queue.push_back(Queued { message: OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() }, owed: None });
+            proc.queue.push_back(Queued { message: OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() }, owed: None, put_ns: 0 });
         });
         let ask = super::super::process_drive::AskId::mint();
         let _entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, frame("f"), None, None)), viewer(), ask, None);
@@ -824,7 +824,7 @@ fn every_message_kind_has_one_origin() {
         let carried = Origin::root().also(sent_by.clone());
         let waiter = |origin: Origin| {
             let (reply, _waiting) = pool.viewer_dispatches_reply_to();
-            Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin })
+            Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin, op: None })
         };
         let tick_message = |due: bool| OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() };
         let due_tick = |waiter| OwnerMessage::DueTick { trait_name: "Driver".to_string(), tick: "t".to_string(), waiter, asked_by_host: None, context: Arc::default(), join: None };

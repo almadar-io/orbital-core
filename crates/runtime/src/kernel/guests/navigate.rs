@@ -42,19 +42,31 @@ pub(super) fn mounted_as(viewer: Option<&crate::kernel::HostViewer>) -> RanAs<'_
     viewer.map_or(RanAs::PROGRAM, |viewer| RanAs::Session { entered: Some(viewer), held: None, session: None })
 }
 
+/// Who asked a mount and the operation it continues.
+#[derive(Clone, Copy)]
+struct MountAsker<'a> {
+    viewer: Option<&'a crate::kernel::HostViewer>,
+    op: Option<crate::kernel::OpId>,
+}
+
 impl Mounter {
-    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, viewer: Option<&crate::kernel::HostViewer>, done: super::guest_hosting::MountDone) {
+    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, asker: MountAsker<'_>, done: super::guest_hosting::MountDone) {
+        let MountAsker { viewer, op } = asker;
         match self {
             Mounter::Host(host) => {
                 let guest = host.kernel();
-                host.mount_later(route, crumb, seeds, payload, viewer, Box::new(move |mounted| in_guest(&guest, move |_| done(mounted))));
+                let ask = super::guest_hosting::GuestMount { route, crumb, seeds, payload, viewer, op };
+                host.mount_later(ask, Box::new(move |mounted| in_guest(&guest, move |_| done(mounted))));
             }
             Mounter::Kernel(kernel) => {
                 let mount = super::viewer_dispatch::RouteMount { owed: Default::default(), route: route.map(str::to_string), crumb: crumb.map(str::to_string), seeds: seeds.to_vec(), entity_id: None, payload, locale: None, viewer: viewer.cloned() };
                 let guest = Arc::clone(kernel);
-                kernel
-                    .post_route_mount(&kernel.program_turn(), mount, None, None, PostTo::Guest { calls_back: false })
-                    .when_ready(move |mounted| in_guest(&guest, move |_| done(mounted.map_err(|e| e.to_string()))));
+                let reply = {
+                    let turn = kernel.program_turn();
+                    let _op = op.map(|op| turn.enter_op(op));
+                    kernel.post_route_mount(&turn, mount, None, None, PostTo::Guest { calls_back: false })
+                };
+                reply.when_ready(move |mounted| in_guest(&guest, move |_| done(mounted.map_err(|e| e.to_string()))));
             }
         }
     }
@@ -111,9 +123,9 @@ fn restart_mounted_traits(session: &GuestSession, route: &str) -> Result<(), Age
 }
 
 impl Navigation {
-    fn start(self, mounter: Mounter, done: super::guest_hosting::GuestLegDone) {
+    fn start(self, mounter: Mounter, op: Option<crate::kernel::OpId>, done: super::guest_hosting::GuestLegDone) {
         match self.opened(mounter) {
-            Ok(opened) => opened.start(done),
+            Ok(opened) => opened.start(op, done),
             Err(refused) => done(Err(guest_failed(refused))),
         }
     }
@@ -195,7 +207,7 @@ impl Navigation {
 
 impl Opened {
     /// The answer through `done`: the mount lands through its mounter's later form, and no thread waits on it.
-    fn start(self, done: super::guest_hosting::GuestLegDone) {
+    fn start(self, carried: Option<crate::kernel::OpId>, done: super::guest_hosting::GuestLegDone) {
         match self {
             Opened::Answer(answer) => done(Ok(answer)),
             Opened::Mounting { mounter, route, crumb, program_seeds, seeds, viewer, payload, op, then } => {
@@ -204,7 +216,7 @@ impl Opened {
                 let finish: super::guest_hosting::MountDone =
                     Box::new(move |mounted| done(mounted.map_err(|e| mount_failure(op, named.as_deref(), e)).and_then(then).map_err(guest_failed)));
                 if program_seeds.is_empty() {
-                    return mounter.mount_later(route.as_deref(), crumb.as_deref(), &seeds, payload, viewer.as_ref(), finish);
+                    return mounter.mount_later(route.as_deref(), crumb.as_deref(), &seeds, payload, MountAsker { viewer: viewer.as_ref(), op: carried }, finish);
                 }
                 // The program's own seeds run in a mount of their own, ahead of the visitor's: each has one identity.
                 mounter.clone().mount_later(
@@ -212,7 +224,7 @@ impl Opened {
                     None,
                     &program_seeds,
                     payload.clone(),
-                    None,
+                    MountAsker { viewer: None, op: carried },
                     Box::new(move |booted| match booted {
                         Err(refused) => finish(Err(refused)),
                         Ok(mut outcomes) => mounter.mount_later(
@@ -220,7 +232,7 @@ impl Opened {
                             crumb.as_deref(),
                             &seeds,
                             payload,
-                            viewer.as_ref(),
+                            MountAsker { viewer: viewer.as_ref(), op: carried },
                             Box::new(move |mounted| {
                                 finish(mounted.map(|page| {
                                     outcomes.extend(page);
@@ -235,10 +247,10 @@ impl Opened {
     }
 }
 
-pub(super) fn open_in_guest(guest: &Arc<RuntimeKernel>, body: OpenBody, done: super::guest_hosting::GuestLegDone) {
+pub(super) fn open_in_guest(guest: &Arc<RuntimeKernel>, body: OpenBody, op: Option<crate::kernel::OpId>, done: super::guest_hosting::GuestLegDone) {
     let done = owed(done);
     in_guest(guest, move |_| match body() {
-        Ok(opened) => opened.start(done),
+        Ok(opened) => opened.start(op, done),
         Err(refused) => done(Err(guest_failed(refused))),
     });
 }
@@ -296,6 +308,7 @@ impl crate::kernel::Turn<'_> {
         let crumb = crumb_option(options.get("crumb"), "program/navigate")?;
         let name = guest_handle(handle, "program/navigate")?;
         let hosted = session.host.clone();
+        let asking = self.thread_op();
         let navigation = Navigation {
             asked: self.visitor(session.opener_session.as_deref()),
             now: self.guest_now(hosted.is_some()),
@@ -313,12 +326,12 @@ impl crate::kernel::Turn<'_> {
             Some(host) => Box::new(move |done| {
                 let guest = Arc::clone(&navigation.session.kernel);
                 let done = owed(done);
-                in_guest(&guest, move |_| navigation.start(Mounter::Host(host), done));
+                in_guest(&guest, move |_| navigation.start(Mounter::Host(host), asking, done));
             }),
             None => Box::new(move |done| {
                 let guest = Arc::clone(&navigation.session.kernel);
                 let done = owed(done);
-                in_guest(&Arc::clone(&guest), move |_| navigation.start(Mounter::Kernel(guest), done));
+                in_guest(&Arc::clone(&guest), move |_| navigation.start(Mounter::Kernel(guest), asking, done));
             }),
         };
         self.guest_work("program/navigate", args, work)

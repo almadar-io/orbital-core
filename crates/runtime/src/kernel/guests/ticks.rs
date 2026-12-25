@@ -40,6 +40,49 @@ impl crate::kernel::Turn<'_> {
     pub fn follow_guest(&self, handle: &str) -> Result<(), String> {
         self.guest(&Value::string(handle.to_string()), "program/live").map(drop).map_err(|refused| refused.error)
     }
+
+    /// Every hop of the guest `handle`'s kernel since its open (`program/live { kind: "trace", guest }`): refused unless
+    /// this turn's session opened it (EXEC-CONC-7), it was opened with `trace`, and no other reader holds its hops.
+    pub fn guest_trace_source(&self, handle: &str) -> Result<GuestHops, String> {
+        let session = self.guest(&Value::string(handle.to_string()), "program/live").map_err(|refused| refused.error)?;
+        let Some(slot) = session.hops else {
+            return Err(format!("program/live: guest '{handle}' was not opened with `trace: {{ capacity, everyMs }}`"));
+        };
+        let Some(held) = slot.lock().take() else {
+            return Err(format!("program/live: guest '{handle}' already has a reader of its hops"));
+        };
+        Ok(GuestHops { slot, held: Some(held) })
+    }
+}
+
+/// A guest's hop queue between readers: made at open, lent to one reader at a time.
+pub(super) type GuestHopSlot = Arc<orbital_core_base::sync::Mutex<Option<crate::kernel::HopSubscription>>>;
+
+pub(super) fn open_guest_hops(guest: &RuntimeKernel, capacity: core::num::NonZeroUsize) -> GuestHopSlot {
+    let wake = || {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        crate::os_host::stream_pump::wake_streams();
+    };
+    Arc::new(orbital_core_base::sync::Mutex::new(Some(guest.hop_feed().subscribe(capacity, Box::new(wake)))))
+}
+
+/// The opener's hold on a guest's hops; dropping it returns them to the guest, which keeps gathering.
+pub struct GuestHops {
+    slot: GuestHopSlot,
+    held: Option<crate::kernel::HopSubscription>,
+}
+
+impl GuestHops {
+    /// Everything pending, hops in `seq` order; `None` when there is nothing.
+    pub fn take_all(&self) -> Option<crate::kernel::HopBatch> {
+        self.held.as_ref().and_then(crate::kernel::HopSubscription::take_all)
+    }
+}
+
+impl Drop for GuestHops {
+    fn drop(&mut self) {
+        *self.slot.lock() = self.held.take();
+    }
 }
 
 /// Whether a viewer's stream has ticked the guest within [`VIEWER_TICKS_FOR_MS`].
@@ -112,13 +155,13 @@ impl RuntimeKernel {
 }
 
 impl TickPass {
-    fn step(self, done: super::guest_hosting::GuestLegDone) {
+    fn step(self, op: Option<crate::kernel::OpId>, done: super::guest_hosting::GuestLegDone) {
         let guest = Arc::clone(&self.session.kernel);
         let done = owed(done);
-        in_guest(&guest, move |turn| self.advance(turn, done));
+        in_guest(&guest, move |turn| self.advance(turn, op, done));
     }
 
-    fn advance(mut self, turn: &crate::kernel::Turn<'_>, done: super::guest_hosting::GuestLegDone) {
+    fn advance(mut self, turn: &crate::kernel::Turn<'_>, op: Option<crate::kernel::OpId>, done: super::guest_hosting::GuestLegDone) {
         let guest = Arc::clone(&self.session.kernel);
         let deadline_now = self.deadline_now;
         if self.names.is_none() {
@@ -159,6 +202,7 @@ impl TickPass {
         let Firing { trait_name, tick, session, start, rows } = firing;
         let posting = turn.carrying(guest.host_turn(session.as_deref()));
         let _stamp = self.now.map(|now| posting.hold_stamp(now));
+        let _op = op.or_else(|| guest.root_op()).map(|op| posting.enter_op(op));
         let reply = post_to_guest(&posting, session.as_deref(), None, start, None, None);
         reply.when_ready(move |landed| {
             let guest = Arc::clone(&self.session.kernel);
@@ -168,7 +212,7 @@ impl TickPass {
                     self.stepped_in.extend(std::iter::repeat_n(session.clone(), moved.len()));
                     self.outcomes.extend(moved);
                     self.ran.push(ran_row(trait_name, tick, rows, session.as_deref()));
-                    self.advance(turn, done);
+                    self.advance(turn, op, done);
                 }
                 Err(refused) => done(Err(guest_failed(refused))),
             });
@@ -221,7 +265,7 @@ impl Drop for PassQueued {
 }
 
 /// One tick pass of a hosted guest, run in the guest's own turn: what it painted, `Null` when it painted nothing.
-fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost, handle: &str, fault: &mut Option<String>) -> Result<Value, String> {
+fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost, handle: &str, asked_op: Option<crate::kernel::OpId>, fault: &mut Option<String>) -> Result<Value, String> {
     let moved = host.tick_pass()?;
     let mut outcomes = std::mem::take(&mut *session.outbox.lock());
     outcomes.extend(moved);
@@ -235,7 +279,11 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
     let seed_trait = outcomes.first().map(|(t, _)| t.clone()).unwrap_or_default();
     // A tick that changed a field an earlier paint reads repaints it: the guest stands in for the browser
     // (EXEC-ENDPOINT-3a), so its kernel resolves those paints (owner 2026-11-12, G-ORBITAL-CORE-148).
-    let rerenders = session.kernel.host_turn(session.opener_session.as_deref()).rerender_stale();
+    let rerenders = {
+        let turn = session.kernel.host_turn(session.opener_session.as_deref());
+        let _op = asked_op.or_else(|| session.kernel.root_op()).map(|op| turn.enter_op(op));
+        turn.rerender_stale()
+    };
     let mut answer = guest_answer(
         &session.kernel,
         &orbitals,
@@ -342,11 +390,12 @@ impl crate::kernel::Turn<'_> {
             }));
             let (guest, host, handle) = (Arc::clone(&session.kernel), Arc::clone(host), handle.to_string());
             let viewer = session.opener_session.clone();
+            let asked_op = self.thread_op();
             in_owner(&guest, viewer.as_deref(), move |_| {
                 drop(queued);
                 let _log_tags = session.log_tags.clone().map(orbital_core_base::logging::log_tags);
                 let mut fault = None;
-                done(paint_pass(&session, host.as_ref(), &handle, &mut fault).map_err(|refused| guest_failed(failure(refused))));
+                done(paint_pass(&session, host.as_ref(), &handle, asked_op, &mut fault).map_err(|refused| guest_failed(failure(refused))));
                 if let Some(fault) = fault {
                     session.painted.lock().push_back(Err(fault));
                     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -391,6 +440,11 @@ impl crate::kernel::Turn<'_> {
             starts: Vec::new(),
             session,
         };
-        self.guest_work("program/tick", args, Box::new(move |done| pass.step(done)))
+        let asked_op = self.thread_op();
+        self.guest_work(
+            "program/tick",
+            args,
+            Box::new(move |done| pass.step(asked_op, done)),
+        )
     }
 }

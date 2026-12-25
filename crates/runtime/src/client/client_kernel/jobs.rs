@@ -9,6 +9,7 @@ use super::ClientKernel;
 use crate::client::bridge::{ByTopology, PlannedLeg};
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
+use crate::kernel::OpId;
 use orbital_core_base::value::Value;
 use std::collections::VecDeque;
 
@@ -61,6 +62,7 @@ pub(crate) struct Job {
     surfaced: Vec<TransitionRejection>,
     /// The orbital whose request the job failed on.
     failed_on: Option<String>,
+    op: Option<OpId>,
 }
 
 impl Job {
@@ -73,7 +75,17 @@ impl Job {
             folded: Vec::new(),
             surfaced: Vec::new(),
             failed_on: None,
+            op: None,
         }
+    }
+
+    pub(crate) fn under(mut self, op: Option<OpId>) -> Self {
+        self.op = op;
+        self
+    }
+
+    pub(crate) fn op(&self) -> Option<OpId> {
+        self.op
     }
 
     /// This job with `surfaced` as the rejections its folds surfaced so far.
@@ -130,7 +142,7 @@ impl Job {
                             return Advance::Done(Err(e));
                         }
                     };
-                    let mut sequence = Legs::new(legs, base, topology);
+                    let mut sequence = Legs::new(legs, base, topology).under(self.op);
                     let step = sequence.start(client);
                     self.running = Some((sequence, flight));
                     step
@@ -145,11 +157,12 @@ impl Job {
                     };
                     let settled = self.carry();
                     let (sequence, step) = Legs::resync(client, &orbital, client_id, since, settled, topology);
-                    self.running = Some((sequence, None));
+                    self.running = Some((sequence.under(self.op), None));
                     step
                 }
                 Unit::Rerender => {
                     let turn = client.embedded.kernel().program_turn();
+                    let _op = self.op.map(|op| turn.enter_op(op));
                     let mut settled = self.carry();
                     settled.fold_rerenders(&turn.rerender_stale());
                     self.settled = Some(settled);

@@ -87,17 +87,18 @@ impl RuntimeKernel {
     /// Send `session`'s end to its scheduler's mailbox (EXEC-DIST-9), past the bound: an end is never refused. `false`
     /// once the host that served the kernel stopped: it ends where it is.
     pub(crate) fn send_end_session(&self, session: &str) -> bool {
-        self.mail_end_session(session, None)
+        self.mail_end_session(session, None, None)
     }
 
     /// Send `session`'s end without waiting or draining for it: the slot says when it has run. `None` once the host that
     /// served the kernel stopped.
-    pub(crate) fn post_end_session(&self, session: &str) -> Option<Arc<super::call::CallSlot<()>>> {
+    pub(crate) fn post_end_session(&self, session: &str, op: Option<crate::kernel::OpId>) -> Option<Arc<super::call::CallSlot<()>>> {
         let (slot, callee) = end_session_call(session);
-        self.mail_end_session(session, Some(callee)).then_some(slot)
+        self.mail_end_session(session, Some(callee), op).then_some(slot)
     }
 
-    pub(super) fn mail_end_session(&self, session: &str, ended: Option<super::call::Callee<()>>) -> bool {
+    /// `op` is the operation of the step that asked for the end; an end no step asked for begins one.
+    pub(super) fn mail_end_session(&self, session: &str, ended: Option<super::call::Callee<()>>, op: Option<crate::kernel::OpId>) -> bool {
         let pool = self.owner_pool();
         // A dispatch of the session parked on a call is dropped now, as a message to an ended owner is (P5-4).
         if ended.is_none() {
@@ -107,7 +108,7 @@ impl RuntimeKernel {
             return false;
         }
         let to = Some(pool.session_scheduler(session));
-        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session))));
+        let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session))).with_op(op.or_else(|| self.root_op())));
         pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended, context });
         true
     }

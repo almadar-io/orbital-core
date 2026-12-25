@@ -81,6 +81,17 @@ pub(crate) struct Admitted {
 /// The tail of an admitted hosted step's run, run by the turn that ends it.
 pub(crate) type StepEnd = Box<dyn FnOnce(&crate::kernel::Turn<'_>, Result<DispatchOutcomes, String>) + Send>;
 
+/// What [`GuestHost::mount_later`] is asked.
+pub struct GuestMount<'a> {
+    pub route: Option<&'a str>,
+    pub crumb: Option<&'a str>,
+    pub seeds: &'a [MountSeed],
+    pub payload: Value,
+    pub viewer: Option<&'a super::HostViewer>,
+    /// The opener's operation, which the mount's posting turn enters.
+    pub op: Option<super::OpId>,
+}
+
 /// Where a hosted guest's mount is answered.
 pub type MountDone = Box<dyn FnOnce(Result<DispatchOutcomes, String>) + Send + 'static>;
 
@@ -107,6 +118,8 @@ pub struct GuestDispatch<'a> {
     pub cost: bool,
     /// The asking step holds program authority (EXEC-BOUND-7).
     pub program: bool,
+    /// The opener's operation, which the host's posting turn enters ([`super::Turn::enter_op`]).
+    pub op: Option<super::OpId>,
     pub done: DispatchDone,
 }
 
@@ -133,6 +146,8 @@ pub struct GuestStepLater<'a> {
     pub frame: Option<IsolatedFrame>,
     /// Who the kernel fixed this step to run as; a host passes it through, inside [`Self::into_start`].
     pub asker: StepAsker,
+    /// The asking step's operation, which the step's run enters.
+    pub op: Option<super::OpId>,
     pub done: StepDone,
 }
 
@@ -151,8 +166,14 @@ pub enum StepAsker {
 impl GuestStepLater<'_> {
     /// The start a host posts for this step, and where its answer goes.
     pub fn into_start(self) -> (super::viewer_dispatch::DispatchStart, StepDone) {
-        let GuestStepLater { trait_name, row, event, payload, tick, frame, asker, done, .. } = self;
+        let GuestStepLater { trait_name, row, event, payload, tick, frame, asker, op, done, .. } = self;
         let mut start = super::viewer_dispatch::isolated_step_start(trait_name.to_string(), row.map(str::to_string), event.to_string(), payload, tick.map(str::to_string), frame);
+        if let Some(op) = op {
+            start = start.around(move |turn, run| {
+                let _op = turn.enter_op(op);
+                run(turn)
+            });
+        }
         match asker {
             StepAsker::Viewer(viewer) => {
                 start = start.around(move |turn, run| {
@@ -184,19 +205,20 @@ pub trait GuestHost: Send + Sync {
     fn deferred_denials(&self) -> Vec<(String, u64)>;
     fn register(&self, schema: OrbitalSchema) -> Result<(), String>;
     /// The route mount of `route` (`$MOUNT` first, its deferred work settled), then `seeds`, answered through `done` once
-    /// the mount lands (G-ORBITAL-CORE-366). Both dispatches step as `viewer` when the mount was asked by one.
-    fn mount_later(&self, route: Option<&str>, crumb: Option<&str>, seeds: &[MountSeed], payload: Value, viewer: Option<&super::HostViewer>, done: MountDone);
+    /// the mount lands (G-ORBITAL-CORE-366). Both dispatches step as `viewer` when the mount was asked by one, as work of
+    /// the opener's operation `op`.
+    fn mount_later(&self, ask: GuestMount<'_>, done: MountDone);
     /// `event` to `trait_name` on the keyed row `row` names (`None`: its default row), answered through `done` once it
     /// lands. With `viewer`, the run steps as the host's viewer that made the dispatch ([`super::Turn::enter_host_viewer`]);
     /// its binding lives in that run only.
     fn dispatch_later(&self, ask: GuestDispatch<'_>);
     /// A split guest's server leg: `payload` with the request `options` a viewer kernel posts, answered as this host
     /// answers a served program's events request (the `EventResponse` wire for `wire: true`), once its dispatch lands
-    /// (EXEC-CONC-3).
-    fn request_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, done: GuestLegDone);
+    /// (EXEC-CONC-3). `op` is the opener's operation, here and for the other legs.
+    fn request_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, op: Option<super::OpId>, done: GuestLegDone);
     /// One inbound delivery `{ inbound, body, headers }` to this guest, answered as this host answers its own
     /// `/api/hooks/<name>`: the handler's `{ status, body }` (EXEC-INBOUND-1).
-    fn inbound_later(&self, ask: &orbital_core_base::value::ValueMap, done: GuestLegDone);
+    fn inbound_later(&self, ask: &orbital_core_base::value::ValueMap, op: Option<super::OpId>, done: GuestLegDone);
     /// One step of `trait_name` on `row` and no cascade (`event` with `payload`, or the tick `tick`), run by this host
     /// with its I/O answered as this host answers a dispatch's, under the guest's grants: what `kernel/step` hands a
     /// hosted guest's step to (EXEC-METAL-7). A host that runs no single step answers a refusal. Answered through `done`
@@ -212,12 +234,13 @@ pub trait GuestHost: Send + Sync {
     /// { lolo: "begin" }`): answered `{ answered }` when the request is answered before any dispatch, else
     /// `{ leg, run, states }`, the leg left open in its session. A request that mounts into a session with an end pending
     /// is admitted once that end has run.
-    fn begin_leg_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, done: GuestLegDone);
+    fn begin_leg_later(&self, payload: &Value, options: &orbital_core_base::value::ValueMap, op: Option<super::OpId>, done: GuestLegDone);
     /// A plain guest dispatch of `event` to each of `targets` (`program/dispatch ADDRESS payload { guest, lolo:
     /// "begin", plain: true }`) opened as a leg for a `.lolo` kernel to run: `{ leg, run, states }`, the run being
     /// `{ kind: "discover", traits, event, payload, entityId }`, each target its own seed in the guest's program session.
-    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>) -> Result<Value, crate::effects::executor::SubstrateFailure> {
-        let _ = (targets, event, payload, row);
+    /// The leg's steps run as work of the opener's operation `op`.
+    fn begin_plain(&self, targets: &[String], event: &str, payload: Value, row: Option<&str>, op: Option<super::OpId>) -> Result<Value, crate::effects::executor::SubstrateFailure> {
+        let _ = (targets, event, payload, row, op);
         Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: this guest's host opens no .lolo leg"))
     }
     /// A plain leg's outcomes, its first target and its event, for the guest's answer; the leg closes.

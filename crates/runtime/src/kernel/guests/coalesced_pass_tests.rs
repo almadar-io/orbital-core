@@ -1,7 +1,7 @@
-    use super::{GuestSession, KernelConfig, MountSeed, OrbitalSchema, RuntimeEnvironment, RuntimeKernel, Value, ValueMap};
+    use super::{GuestSession, KernelConfig, OrbitalSchema, RuntimeEnvironment, RuntimeKernel, Value, ValueMap};
     use crate::agent_ports::guest_failure;
     use crate::entity_source::InMemoryEntityCache;
-    use crate::kernel::guest_hosting::{GuestDispatch, GuestHost, GuestLegDone, GuestStepLater, MountDone, SettleDone};
+    use crate::kernel::guest_hosting::{GuestDispatch, GuestHost, GuestLegDone, GuestMount, GuestStepLater, MountDone, SettleDone};
     use crate::kernel::owners::ProcCommand;
     use crate::kernel::process::ProcessId;
     use orbital_core_base::os::OsErrorKind;
@@ -34,22 +34,22 @@
         fn register(&self, _: OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[MountSeed], _: Value, _: Option<&crate::kernel::HostViewer>, done: MountDone) {
+        fn mount_later(&self, _: GuestMount<'_>, done: MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: GuestDispatch<'_>) {
             (ask.done)(Ok(Default::default()))
         }
-        fn request_later(&self, _: &Value, _: &ValueMap, done: GuestLegDone) {
+        fn request_later(&self, _: &Value, _: &ValueMap, _op: Option<crate::kernel::OpId>, done: GuestLegDone) {
             done(Err(unsupported()))
         }
-        fn inbound_later(&self, _: &ValueMap, done: GuestLegDone) {
+        fn inbound_later(&self, _: &ValueMap, _op: Option<crate::kernel::OpId>, done: GuestLegDone) {
             done(Err(unsupported()))
         }
         fn step_later(&self, ask: GuestStepLater<'_>) {
             (ask.done)(Err("a pass-counting host".to_string()))
         }
-        fn begin_leg_later(&self, _: &Value, _: &ValueMap, done: GuestLegDone) {
+        fn begin_leg_later(&self, _: &Value, _: &ValueMap, _op: Option<crate::kernel::OpId>, done: GuestLegDone) {
             done(Err(unsupported()))
         }
         fn settle_leg_later(&self, _: &str, done: SettleDone) {

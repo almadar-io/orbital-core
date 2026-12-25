@@ -305,6 +305,8 @@ pub struct InboundPost {
     pub client: Option<String>,
     pub locale: Option<String>,
     pub to: super::viewer_dispatch::PostTo,
+    /// The opener's operation, entered on whichever turn the delivery leaves as.
+    pub op: Option<super::OpId>,
 }
 
 #[cfg(feature = "std")]
@@ -354,7 +356,10 @@ fn deliver_posted(
         Some((sender, origin)) => dispatch.sent_by(*sender, origin),
         None => dispatch,
     };
-    let reply = turn.post_dispatch(dispatch, post.to);
+    let reply = {
+        let _op = post.op.map(|op| turn.enter_op(op));
+        turn.post_dispatch(dispatch, post.to)
+    };
     drop(turn);
     reply.when_ready(move |landed| match landed {
         Err(error) => done(inbound_dispatch_failed(&error)),
@@ -433,6 +438,7 @@ impl crate::kernel::Turn<'_> {
                 client: asker.client().or(asker.session()).map(str::to_string),
                 locale: asker.locale().map(str::to_string),
                 to: super::viewer_dispatch::PostTo::Viewer,
+                op: None,
             };
             let (publishing, asked_by) = (Arc::clone(&kernel), asker.clone());
             let (trait_name, event) = (delivery.route.trait_name.clone(), delivery.route.event.clone());

@@ -80,6 +80,8 @@ pub(super) struct StepKernel {
     run: Option<Arc<super::identity_session::RunIdentity>>,
     /// The session the asking step runs in.
     caller: Option<Arc<str>>,
+    /// The operation the asking step belongs to.
+    op: Option<super::viewer_scope::OpId>,
 }
 
 /// What a step asks with beyond its own session.
@@ -898,6 +900,7 @@ impl StepKernel {
                 // The asker's facts travel in the message: who the step runs as is not decided by where it runs.
                 let (asker, asker_row) = (turn.thread_asker(), turn.thread_asker_row());
                 let (program, identity, steps) = (turn.program_step(), turn.run_identity(), turn.thread_self_steps());
+                let operation = turn.thread_op();
                 Isolated::Elsewhere(crate::resumable::GuestWorkOnce::later(Box::new(move |done| {
                     let start: crate::kernel::dispatch_run::OwnStart = Box::new(move |turn: &crate::kernel::Turn<'_>| {
                         let _session = session.as_deref().map(|name| turn.enter_session(name));
@@ -911,7 +914,7 @@ impl StepKernel {
                             Err(answer) => OwnNext::Done(answer.map_err(submit_failure)),
                         }
                     });
-                    own_kernel.program_turn().post_own_at(None, Some((&target.0, &target.1)), step_name, start, done);
+                    own_kernel.program_turn_of(operation).post_own_at(None, Some((&target.0, &target.1)), step_name, start, done);
                 })))
             });
             let unrun = Box::new(move |done: StepDone| done(Err(format!("{op}: a step of \"self\" is a leg of the asking dispatch"))));
@@ -939,6 +942,7 @@ impl StepKernel {
         };
         let in_leg_host = host.clone();
         let held = held_run.clone();
+        let operation = self.op;
         let run = move |done: StepDone| {
             // A hosted guest's step is posted by its host as the guest's message; any other kernel's step is that
             // kernel's message.
@@ -1025,7 +1029,7 @@ impl StepKernel {
                         None => OwnNext::Done(answered.map_err(submit_failure)),
                     }
                 });
-                kernel.program_turn().post_own(named, step_name, start, Box::new(move |answered| done(answered.map_err(|failure| failure.message))));
+                kernel.program_turn_of(operation).post_own(named, step_name, start, Box::new(move |answered| done(answered.map_err(|failure| failure.message))));
                 return;
             };
             // A hosted guest's step is checked and run in the guest's own message: this thread only hands it to the host.
@@ -1100,7 +1104,7 @@ impl StepKernel {
                     turn.restore_isolated_step(restore);
                     OwnNext::Done(Ok(Value::Null))
                 });
-                kernel.program_turn().post_own(named, step_name, start, Box::new(move |_| done(answer)));
+                kernel.program_turn_of(operation).post_own(named, step_name, start, Box::new(move |_| done(answer)));
             })));
             let ended: super::guest_hosting::StepDone = Box::new(move |outcomes| end.report(outcomes));
             host.step_later(super::guest_hosting::GuestStepLater {
@@ -1113,6 +1117,7 @@ impl StepKernel {
                 held: held.as_deref(),
                 frame: Some(frame),
                 asker: step_asker,
+                op: operation,
                 done: ended,
             });
         };
@@ -2359,7 +2364,7 @@ impl crate::kernel::Turn<'_> {
             (None, true) => Some(Arc::clone(&state.program_ask)),
             (asker, authority) => Some(Arc::new(StepAsk { asker, authority })),
         };
-        StepKernel { state, scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message), ask, run: self.run_identity(), caller: self.thread_session() }
+        StepKernel { state, scratch: self.scratch(), asking: None, mailbox: self.mailbox().cloned().map(StepMailbox::Message), ask, run: self.run_identity(), caller: self.thread_session(), op: self.thread_op() }
     }
 
     /// [`Self::step_kernel`] as a step's `kernel/*` operators read it: it asks through the step's own port.
@@ -2378,6 +2383,11 @@ impl crate::kernel::Turn<'_> {
 }
 
 impl RuntimeKernel {
+    /// A program turn whose posts continue `op`.
+    fn program_turn_of(&self, op: Option<super::viewer_scope::OpId>) -> crate::kernel::Turn<'_> {
+        self.turn(Arc::new(super::viewer_dispatch::RunContext::default().with_op(op)))
+    }
+
     /// Note the scratch of a unit a turn enters, so the introspection counts see it while the unit steps.
     pub(crate) fn enter_scratch(&self, scratch: &Arc<super::run_scratch::RunScratch>) {
         self.introspect.enter_scratch(scratch);
@@ -2758,7 +2768,8 @@ impl crate::kernel::Turn<'_> {
             // Deferred work has no asking dispatch left to be a leg of: it is a new entry of the asker's mailbox.
             let kernel = step.proc_kernel_of("clock/submit", None).map_err(|message| invalid(&message))?;
             let session = chain.session.clone();
-            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn().post_own(session, DispatchName::Kernel(KernelEntry::ClockSubmit), Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
+            let operation = self.thread_op();
+            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn_of(operation).post_own(session, DispatchName::Kernel(KernelEntry::ClockSubmit), Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
         } else {
             crate::resumable::GuestWorkOnce::own(Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()))
         };
@@ -2797,8 +2808,9 @@ impl crate::kernel::Turn<'_> {
         let rest = commands
             .into_iter()
             .map(|(mut command, guest)| {
-                if let ProcStep::Here(ProcCommand::Post { poster: from, .. }) = &mut command {
+                if let ProcStep::Here(ProcCommand::Post { poster: from, op, .. }) = &mut command {
                     *from = poster.clone();
+                    *op = self.thread_op();
                 }
                 let kind = match &command {
                     ProcStep::Here(command) => command.kind(),
@@ -2833,7 +2845,8 @@ impl crate::kernel::Turn<'_> {
         let (key, site) = key.zip(self.step_io().routed_os_site()).map(|(key, site)| (Some(key.to_string()), Some(site))).unwrap_or_default();
         let work = if key.is_some() {
             // Deferred work has no asking dispatch left to be a leg of: it is a new entry of the asker's mailbox.
-            crate::resumable::GuestWorkOnce::later(Box::new(move |done| asking.program_turn().post_own(session, DispatchName::Kernel(KernelEntry::ProcSubmit), Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
+            let operation = self.thread_op();
+            crate::resumable::GuestWorkOnce::later(Box::new(move |done| asking.program_turn_of(operation).post_own(session, DispatchName::Kernel(KernelEntry::ProcSubmit), Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()), done)))
         } else {
             crate::resumable::GuestWorkOnce::own(Box::new(move |_: &crate::kernel::Turn<'_>| chain.next()))
         };
@@ -2911,7 +2924,8 @@ impl crate::kernel::Turn<'_> {
                 super::process::ProcessId::Session(viewer) => Some(viewer.to_string()),
                 _ => None,
             };
-            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn().post_own(session, DispatchName::Kernel(KernelEntry::KernelSubmit), Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)), done)))
+            let operation = self.thread_op();
+            crate::resumable::GuestWorkOnce::later(Box::new(move |done| kernel.program_turn_of(operation).post_own(session, DispatchName::Kernel(KernelEntry::KernelSubmit), Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)), done)))
         } else {
             crate::resumable::GuestWorkOnce::own(Box::new(move |turn: &crate::kernel::Turn<'_>| chain.next(turn)))
         };
@@ -3012,6 +3026,23 @@ mod tests {
             assert!(!left.is_zero(), "the posted write ran");
             bell.sleep(seen, Some(left));
         }
+    }
+
+    #[test]
+    fn a_continuation_posted_for_an_operation_runs_on_it() {
+        let kernel = program(serde_json::json!({ "name": "Posted", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "T", "linkedEntity": "Cell",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }] }));
+        kernel.serve_here();
+        let op = kernel.mint_op();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start: crate::kernel::dispatch_run::OwnStart = Box::new(move |turn: &crate::kernel::Turn<'_>| {
+            let _ = tx.send(turn.thread_op());
+            OwnNext::Done(Ok(Value::Null))
+        });
+        kernel.program_turn_of(Some(op)).post_own(None, DispatchName::Kernel(KernelEntry::KernelSubmit), start, Box::new(|_| {}));
+        assert_eq!(drained(&kernel, &rx), Some(op));
     }
 
     #[test]
@@ -3190,22 +3221,22 @@ mod tests {
         fn register(&self, _: orbital_core_base::schema::types::OrbitalSchema) -> Result<(), String> {
             Ok(())
         }
-        fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[crate::effects::response::MountSeed], _: Value, _: Option<&crate::kernel::HostViewer>, done: crate::kernel::guest_hosting::MountDone) {
+        fn mount_later(&self, _: crate::kernel::guest_hosting::GuestMount<'_>, done: crate::kernel::guest_hosting::MountDone) {
             done(Ok(Default::default()))
         }
         fn dispatch_later(&self, ask: crate::kernel::guest_hosting::GuestDispatch<'_>) {
             (ask.done)(Ok(Default::default()))
         }
-        fn request_later(&self, _: &Value, _: &ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+        fn request_later(&self, _: &Value, _: &ValueMap, _op: Option<crate::kernel::OpId>, done: crate::kernel::guest_hosting::GuestLegDone) {
             done(Ok(Value::Null))
         }
-        fn inbound_later(&self, _: &ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+        fn inbound_later(&self, _: &ValueMap, _op: Option<crate::kernel::OpId>, done: crate::kernel::guest_hosting::GuestLegDone) {
             done(Ok(Value::Null))
         }
         fn step_later(&self, ask: crate::kernel::guest_hosting::GuestStepLater<'_>) {
             (ask.done)(Err("stepped by the host".to_string()))
         }
-        fn begin_leg_later(&self, _: &Value, _: &ValueMap, done: crate::kernel::guest_hosting::GuestLegDone) {
+        fn begin_leg_later(&self, _: &Value, _: &ValueMap, _op: Option<crate::kernel::OpId>, done: crate::kernel::guest_hosting::GuestLegDone) {
             done(Ok(Value::Null))
         }
         fn settle_leg_later(&self, _: &str, done: crate::kernel::guest_hosting::SettleDone) {

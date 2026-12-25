@@ -5,6 +5,7 @@ use std::prelude::v1::*;
 
 use super::*;
 use crate::kernel::session_grant::Act;
+use crate::kernel::viewer_dispatch::RunContext;
 
 /// Run `event` with `payload` to each of `targets` in the guest `session`, its asks answered in `scope`, and answer
 /// `done` with what it moved, painted and emitted: the host side of a guest dispatch. No thread waits on it.
@@ -82,6 +83,7 @@ impl HostedDispatch {
             return done(moved_answer(&self.session, None, None, &self.outcomes, &self.seed_trait, &self.event).map_err(guest_failed));
         };
         let host = Arc::clone(&self.host);
+        let self_op = self.session.op;
         let (row, event, payload, viewer, program) = (self.row.clone(), self.event.clone(), self.payload.clone(), self.session.host_viewer.clone(), self.session.program);
         let ran: super::guest_hosting::DispatchDone = Box::new(move |ran| match ran {
             Ok(ran) => {
@@ -90,7 +92,7 @@ impl HostedDispatch {
             }
             Err(e) => done(Err(crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Io, format!("program/dispatch: {e}")))),
         });
-        host.dispatch_later(super::guest_hosting::GuestDispatch { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, viewer: viewer.as_ref(), cost: false, program, done: ran });
+        host.dispatch_later(super::guest_hosting::GuestDispatch { trait_name: &trait_name, row: row.as_deref(), event: &event, payload, viewer: viewer.as_ref(), cost: false, program, op: self_op, done: ran });
     }
 }
 
@@ -204,7 +206,7 @@ impl GuestRun {
         if self.named_identity.is_none() {
             self.named_identity = viewer.as_deref().map(|name| guest.run_start_identity(Some(name)));
         }
-        let posting = turn.carrying(guest.host_turn(viewer.as_deref()));
+        let posting = turn.carrying(guest.turn(Arc::new(RunContext::unit(viewer.clone(), None, None, false, false).with_op(self.session.op))));
         let _stamp = self.now.map(|now| posting.hold_stamp(now));
         if let Some(request) = self.request.take() {
             return self.post_request(turn, &posting, request, done);
@@ -236,7 +238,7 @@ impl GuestRun {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         let reply = match &self.host {
             Some(host) => post_to_guest(
-                &turn.carrying(guest.program_turn()).answering(&host.answering),
+                &turn.carrying(guest.turn(Arc::new(RunContext::default().with_op(self.session.op)))).answering(&host.answering),
                 None,
                 None,
                 start,
@@ -443,7 +445,7 @@ pub(crate) fn serve_leg_later(session: &GuestSession, payload: &Value, leg: &Val
     let done = owed(done);
     if let (Value::Object(ask), Some(host)) = (leg, &session.host) {
         if ask.contains_key("inbound") {
-            return host.inbound_later(ask, done);
+            return host.inbound_later(ask, session.op, done);
         }
     }
     let (Some(host), true) = (&session.host, session.split) else {
@@ -459,11 +461,11 @@ pub(crate) fn serve_leg_later(session: &GuestSession, payload: &Value, leg: &Val
         }
     }
     match options.get("lolo").and_then(Value::as_str) {
-        None => host.request_later(payload, options, done),
+        None => host.request_later(payload, options, session.op, done),
         Some("begin") => {
             let mut options = options.clone();
             options.shift_remove("lolo");
-            host.begin_leg_later(payload, &options, done)
+            host.begin_leg_later(payload, &options, session.op, done)
         }
         Some("settle") => match leg_option(options, "settle") {
             Ok(leg) => host.settle_leg_later(leg, Box::new(move |settled| done(settled.map_err(|e| guest_failed(failure(format!("program/dispatch: {e}"))))))),
@@ -568,7 +570,7 @@ impl crate::kernel::Turn<'_> {
         };
         self.may_name_at_guest_door("program/dispatch", client_named, Act::Act)?;
         if let Some(client) = &session.client {
-            let work = self.kernel().client_guest_work(&session, client, args)?;
+            let work = self.kernel().client_guest_work(&session, client, args, self.thread_op())?;
             return self.guest_work("program/dispatch", args, work);
         }
         if let Some(Value::Object(options)) = args.get(2) {
@@ -653,6 +655,7 @@ impl crate::kernel::Turn<'_> {
                 let row = guest_row(args)?;
                 let (host, guest, event) = (Arc::clone(host), Arc::clone(&session.kernel), event.to_string());
                 let asker = self.guest_run_viewer(session.opener_session.as_deref());
+                let asked_op = self.thread_op();
                 let (legs, began) = (session.plain_legs.clone(), self.leg_asker());
                 self.guest_work(
                     "program/dispatch",
@@ -662,7 +665,7 @@ impl crate::kernel::Turn<'_> {
                         in_guest(&guest, move |turn| {
                             let viewer = asker.map(|asker| turn.fixed_viewer(&asker));
                             match named.map_or_else(|| turn.traits_handling(&event), Ok) {
-                                Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref()).and_then(|begun| {
+                                Ok(targets) => done(host.begin_plain(&targets, &event, payload, row.as_deref(), asked_op).and_then(|begun| {
                                     let leg = begun.get("leg").and_then(Value::as_str).ok_or_else(|| {
                                         crate::agent_ports::guest_failure(orbital_core_base::os::OsErrorKind::Unsupported, "program/dispatch: a begun plain leg names no leg")
                                     })?;
@@ -749,7 +752,8 @@ impl crate::kernel::Turn<'_> {
     /// dispatch lands with no thread waiting on it (G-ORBITAL-CORE-366): the guest's own waits
     /// (a mount lineage, a child's reply) run where the host answers the ask, never on the opener's scheduler thread.
     fn serve_leg_parked(&self, session: &GuestSession, payload: Value, leg: Value, args: &[Value]) -> Result<Value, AgentPortFailure> {
-        let session = session.clone();
+        let mut session = session.clone();
+        session.op = self.thread_op();
         self.guest_work("program/dispatch", args, Box::new(move |done| serve_leg_later(&session, &payload, &leg, done)))
     }
 
@@ -768,7 +772,7 @@ impl crate::kernel::Turn<'_> {
         let viewer = session_option(args.get(2), "program/dispatch")?;
         // Naming a client session makes the dispatch that client's request.
         let program = viewer.is_none() && self.step_holds_authority();
-        let carried = GuestSession { host_viewer: asker.map(|asker| session.kernel.program_turn().fixed_viewer(&asker)), program, ..session.clone() };
+        let carried = GuestSession { host_viewer: asker.map(|asker| session.kernel.program_turn().fixed_viewer(&asker)), program, op: self.thread_op(), ..session.clone() };
         let session = &carried;
         let guest = &session.kernel;
         let keyed = self.step_io().keyed_call();

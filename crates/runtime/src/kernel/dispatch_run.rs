@@ -289,10 +289,15 @@ impl DispatchRun {
         self.origin.seq
     }
 
-    /// The reference the run's own work is attributed to.
-    #[cfg(test)]
-    pub(crate) fn dispatch(&self) -> Option<viewer_scope::DispatchRef> {
-        self.context.dispatch()
+    /// The operation the run's own work is attributed to.
+    pub(crate) fn op(&self) -> Option<viewer_scope::OpId> {
+        self.context.op()
+    }
+
+    /// Step in `context`, in the operation it carries; one that carries none keeps the one the run began with.
+    fn root_in(&mut self, context: viewer_scope::RunContext) {
+        let op = context.op().or_else(|| self.context.op());
+        *self.context = context.with_op(op);
     }
 
     /// The trait the run's first seed steps, before any seed began.

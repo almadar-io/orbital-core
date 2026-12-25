@@ -259,6 +259,53 @@ fn opened(kernel: &Arc<RuntimeKernel>, request: &EventRequest) -> Box<super::req
 }
 
 #[test]
+fn two_requests_are_two_operations() {
+    let kernel = desk();
+    let _reader = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(4).unwrap(), Box::new(|| {}));
+    let (first, second) = (opened(&kernel, &unnamed_add()).op(), opened(&kernel, &unnamed_add()).op());
+    assert!(first.is_some() && first != second, "{first:?} {second:?}");
+}
+
+#[test]
+fn the_turn_that_runs_an_opened_request_steps_and_posts_in_its_operation() {
+    let kernel = desk();
+    let _reader = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(4).unwrap(), Box::new(|| {}));
+    let run = opened(&kernel, &unnamed_add());
+    let op = run.op().expect("a request opened while hops are read begins an operation");
+    let turn = kernel.host_turn(run.runs_in());
+    let _op = turn.enter_op(op);
+    assert_eq!(turn.thread_op(), Some(op));
+    assert_eq!(turn.thread_context().viewer_entry(false).op(), Some(op));
+}
+
+#[test]
+fn a_request_opened_while_nobody_reads_hops_begins_no_operation() {
+    let kernel = desk();
+    assert_eq!(opened(&kernel, &unnamed_add()).op(), None);
+}
+
+/// An answerer installed for a turn's run is keyed by its scratch, so entering an operation must keep it.
+#[test]
+fn enter_op_keeps_the_turns_scratch_and_its_installed_answerer() {
+    let kernel = desk();
+    let turn = kernel.program_turn();
+    let scratch = turn.scratch();
+    let _now = kernel.answer_kernel_now_in(Arc::clone(&scratch));
+    let _op = turn.enter_op(kernel.mint_op());
+    assert!(Arc::ptr_eq(&scratch, &turn.scratch()));
+}
+
+#[test]
+fn a_request_opened_inside_an_operation_keeps_it() {
+    let kernel = desk();
+    let op = kernel.mint_op();
+    let turn = kernel.program_turn();
+    let _op = turn.enter_op(op);
+    let Ok(Opened::Run(run)) = turn.open_request("Desk", &unnamed_add(), caller()) else { panic!("the request opens a run") };
+    assert_eq!(run.op(), Some(op));
+}
+
+#[test]
 fn only_an_outside_callers_request_records_the_traits_it_addressed() {
     let kernel = desk_mounting(serde_json::json!([["render-ui", "main", { "type": "button", "label": "Add", "action": "ADD" }]]));
     let _mounted = kernel.program_turn().open_request("Desk", &mount("tab-1", 0), caller()).ok();

@@ -74,13 +74,13 @@ fn scheduler_count() -> usize {
 impl OwnerPool {
     /// The program's one pool, made with its kernel (P-058 W19b): every process's mailbox and the scheduler places. A host
     /// serves it ([`RuntimeKernel::serve_owners`]); until then nothing runs its mailboxes.
-    pub(crate) fn new(program: std::sync::Weak<RuntimeKernel>) -> Arc<Self> {
+    pub(crate) fn new(program: std::sync::Weak<RuntimeKernel>, trace: Arc<crate::dispatch_trace::TraceSwitch>) -> Arc<Self> {
         let sessions = scheduler_count();
         let count = 2 * sessions;
         let place_ids = (0..count).map(|_| super::NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).collect();
         let runner: std::sync::Weak<dyn OwnerRunner> = std::sync::Weak::<super::here_runner::HereRunner>::new();
         let id = NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), follows: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), guest_name: Default::default(), record: Default::default(), calls: Default::default(), calls_open: Default::default(), id, due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), askers: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default(), spare_turns: Default::default(), program_work: Origin::root().also(Work::Program) })
+        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), follows: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), guest_name: Default::default(), record: Default::default(), calls: Default::default(), calls_open: Default::default(), id, due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), askers: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default(), spare_turns: Default::default(), program_work: Origin::root().also(Work::Program), trace })
     }
 
     /// This pool's identity among the pools of the process.

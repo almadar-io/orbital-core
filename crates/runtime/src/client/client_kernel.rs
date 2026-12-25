@@ -18,9 +18,10 @@ use crate::client::http::BridgeError;
 use crate::effects::response::EventResponse;
 use crate::embed::wire::{MountLegWire, RoutedLeg};
 use crate::embed::EmbeddedKernel;
-use crate::kernel::{ClientDispatch, TraitSnapshot};
+use crate::kernel::hop::HopFacts;
+use crate::kernel::{ClientDispatch, HopKind, HopOutcome, HopProcess, HopReason, OpId, TraitSnapshot};
 use orbital_core_base::dispatch_mode::DispatchMode;
-use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::schema::types::{OrbitalSchema, ProgramTrace};
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -129,6 +130,8 @@ pub struct ClientKernel {
     no_host: std::sync::atomic::AtomicBool,
     /// The host declared it observes transitions: a local answer carries `transitions[]` only then.
     observes_transitions: AtomicBool,
+    /// The trace the program asks this client to keep of its own hops.
+    trace: Option<ProgramTrace>,
 }
 
 /// A dispatch whose local cascade ran ([`ClientKernel::begin`]) and whose server legs, if any, are still to be posted.
@@ -142,6 +145,8 @@ pub struct BegunDispatch {
     /// What this dispatch posts to the host.
     planned: DispatchPlan,
     flight: Option<Arc<Flight>>,
+    /// The operation this began under; its answers fold under it.
+    op: Option<OpId>,
 }
 
 /// What a dispatch posts to a host of each topology, and the topology its host had declared when it began.
@@ -232,6 +237,8 @@ pub struct BegunMount {
     crumb: Option<String>,
     /// The lifecycle payload every seed ran with, carried again by a mount that revives the session.
     payload: Value,
+    /// The operation the mount began under; its answers fold under it.
+    op: Option<OpId>,
 }
 
 /// A mount that could not begin; `seed` names the seed whose own lifecycle event failed here, when one did.
@@ -320,6 +327,7 @@ impl ClientKernel {
             }
         }
         let lazy = lazy.unwrap_or_else(|| Arc::new(crate::HostReadLazy));
+        let trace = schema.trace;
         let embedded = EmbeddedKernel::with_halves(schema, client_id, Some(lazy), halves)?;
         Ok(Self {
             embedded,
@@ -329,7 +337,34 @@ impl ClientKernel {
             topology: Mutex::new(None),
             no_host: std::sync::atomic::AtomicBool::new(false),
             observes_transitions: AtomicBool::new(false),
+            trace,
         })
+    }
+
+    /// One hop of this client's own work; nothing when the operation is not traced.
+    fn hop(&self, kind: HopKind, op: Option<OpId>, facts: HopFacts<'_>) {
+        if op.is_none() {
+            return;
+        }
+        self.embedded.kernel().hop_of(kind, op, HopProcess::session(self.embedded.client_id()), facts);
+    }
+
+    /// The hop of an input entering this client as `op`; `target` names the trait and event it was accepted for.
+    fn door(&self, op: Option<OpId>, name: &str, began: Option<u64>, accepted: bool, target: Option<(&str, &str)>) {
+        let (outcome, reason) = if accepted { (HopOutcome::Ok, None) } else { (HopOutcome::Refused, Some(HopReason::RequestRefused)) };
+        self.hop(
+            HopKind::Door,
+            op,
+            HopFacts {
+                name: Some(name),
+                trait_name: target.map(|(trait_name, _)| trait_name),
+                event: target.map(|(_, event)| event),
+                t_in_ns: began,
+                outcome,
+                reason,
+                ..Default::default()
+            },
+        );
     }
 
     /// The embedded kernel this client runs, for the reads a host makes directly (state, snapshot, rows, theme).
@@ -477,7 +512,7 @@ impl ClientKernel {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the host it came from".into()));
         }
         let answer = Arc::new(answer);
-        let folded = self.fold(&answer, &Arc::default())?;
+        let folded = self.fold(None, &answer, &Arc::default())?;
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(folded.addition);
         let (owed, resync) = (folded.owed, folded.resync);
@@ -636,7 +671,7 @@ impl ClientKernel {
     /// The job that settles `begun`, folding into `base`.
     fn dispatch_job(begun: &BegunDispatch, base: EventResponse) -> jobs::Job {
         let unit = Self::post_unit(&begun.trait_name, &begun.event, &begun.planned, jobs::Base::Carry);
-        jobs::Job::new(Some(base), vec![unit])
+        jobs::Job::new(Some(base), vec![unit]).under(begun.op)
     }
 
     /// The local half of a dispatch: the cascade runs in-process and its response is
@@ -651,7 +686,10 @@ impl ClientKernel {
         let _turn = self.embedded.kernel().program_turn();
         let _ordered = self.begin_order.lock();
         self.reap();
-        let begun = self.begin_untracked(trait_name, entity_id, event, payload);
+        let op = self.embedded.kernel().root_op();
+        let began = self.embedded.kernel().hop_clock();
+        let begun = self.begin_untracked(op, trait_name, entity_id, event, payload);
+        self.door(op, "client", began, begun.is_ok(), begun.is_ok().then_some((trait_name, event)));
         let flight = begun.as_ref().ok().filter(|begun| begun.has_legs()).map(|_| self.embedded.open_flight());
         let mut begun = begun?;
         begun.planned.set_flight(flight);
@@ -676,12 +714,14 @@ impl ClientKernel {
 
     fn begin_untracked(
         &self,
+        op: Option<OpId>,
         trait_name: &str,
         entity_id: Option<&str>,
         event: &str,
         payload: Value,
     ) -> Result<BegunDispatch, BridgeError> {
         let turn = self.embedded.kernel().program_turn();
+        let _op = op.map(|op| turn.enter_op(op));
         let orbital = &self.owning_orbital(trait_name)?;
         let dispatch = turn
             .dispatch_with_server_leg(
@@ -704,6 +744,7 @@ impl ClientKernel {
             dispatch,
             planned,
             flight: None,
+            op,
         })
     }
 
@@ -741,19 +782,34 @@ impl ClientKernel {
         seeds: &[crate::effects::response::MountSeed],
         payload: Value,
     ) -> Result<BegunMount, MountBeginFailed> {
-        let unseeded = |error| MountBeginFailed { seed: None, error };
         // An empty route names no page (a guest whose viewer may open none): it opens no route (G-CROSS-1206).
         let route = route.filter(|route| !route.is_empty());
         let _ordered = self.begin_order.lock();
+        let op = self.embedded.kernel().root_op();
+        let began = self.embedded.kernel().hop_clock();
+        let begun = self.mount_under(op, route, crumb, seeds, payload);
+        self.door(op, "$MOUNT", began, begun.is_ok(), None);
+        begun
+    }
+
+    fn mount_under(
+        &self,
+        op: Option<OpId>,
+        route: Option<&str>,
+        crumb: Option<&str>,
+        seeds: &[crate::effects::response::MountSeed],
+        payload: Value,
+    ) -> Result<BegunMount, MountBeginFailed> {
+        let unseeded = |error| MountBeginFailed { seed: None, error };
         let announced = match route {
-            Some(route) => self.begin_announce(route, crumb).map_err(unseeded)?,
+            Some(route) => self.begin_announce(op, route, crumb).map_err(unseeded)?,
             None => None,
         };
         let seeds = seeds
             .iter()
             .map(|seed| {
                 let begun = self
-                    .begin_untracked(&seed.r#trait, None, seed.event.as_str(), payload.clone())
+                    .begin_untracked(op, &seed.r#trait, None, seed.event.as_str(), payload.clone())
                     .map_err(|error| MountBeginFailed { seed: Some(seed.clone()), error })?;
                 Ok((seed.clone(), begun))
             })
@@ -778,6 +834,7 @@ impl ClientKernel {
             route: route.map(str::to_string),
             crumb: crumb.map(str::to_string),
             payload,
+            op,
         };
         if begun.has_legs() {
             begun.flight = Some(self.open_uncounted());
@@ -808,19 +865,27 @@ impl ClientKernel {
     }
 
     fn own_emit_job(&self, caller: Option<&str>, emitted: &orbital_core_base::bus_event::EmittedEvent, origin: &str) -> Result<jobs::Job, BridgeError> {
+        let op = self.embedded.kernel().root_op();
+        let began = self.embedded.kernel().hop_clock();
+        let job = self.emit_under(op, caller, emitted, origin);
+        self.door(op, "client", began, job.is_ok(), None);
+        job
+    }
+
+    fn emit_under(&self, op: Option<OpId>, caller: Option<&str>, emitted: &orbital_core_base::bus_event::EmittedEvent, origin: &str) -> Result<jobs::Job, BridgeError> {
         let payload = emitted.payload.clone().unwrap_or(Value::Null);
         let entity_id = payload.get("entityId").and_then(Value::as_str).map(str::to_string);
         let progress = match caller {
             Some(caller) => {
                 let _turn = self.embedded.kernel().program_turn();
                 let _ordered = self.begin_order.lock();
-                Some(self.begin_untracked(caller, entity_id.as_deref(), &emitted.event, payload)?)
+                Some(self.begin_untracked(op, caller, entity_id.as_deref(), &emitted.event, payload)?)
             }
             None => None,
         };
         let applied = {
             let _turn = self.embedded.kernel().program_turn();
-            self.embedded.apply_origin_emit(emitted.clone()).map_err(BridgeError::Server)?
+            self.embedded.apply_origin_emit(op, emitted.clone()).map_err(BridgeError::Server)?
         };
         let mut settled = EventResponse { success: true, ..Default::default() };
         let mut units = Vec::new();
@@ -832,7 +897,7 @@ impl ClientKernel {
         let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
         units.push(Self::owed_unit(owed, origin));
         units.push(jobs::Unit::Rerender);
-        Ok(jobs::Job::new(Some(settled), units))
+        Ok(jobs::Job::new(Some(settled), units).under(op))
     }
 
     /// What `dispatch` painted here, without the emits its cascade already delivered, with the hops it ran.
@@ -849,8 +914,9 @@ impl ClientKernel {
         local
     }
 
-    fn begin_announce(&self, route: &str, crumb: Option<&str>) -> Result<Option<BegunDispatch>, BridgeError> {
+    fn begin_announce(&self, op: Option<OpId>, route: &str, crumb: Option<&str>) -> Result<Option<BegunDispatch>, BridgeError> {
         let turn = self.embedded.kernel().program_turn();
+        let _op = op.map(|op| turn.enter_op(op));
         let Some(dispatch) = turn
             .announce_with_server_leg(route, crumb, Some(self.embedded.client_id()))
             .map_err(|e| BridgeError::Server(e.to_string()))?
@@ -866,6 +932,7 @@ impl ClientKernel {
             dispatch,
             planned,
             flight: None,
+            op,
         }))
     }
 
@@ -907,7 +974,7 @@ impl ClientKernel {
                 origin: mount.clone(),
             });
         }
-        jobs::Job::new(Some(EventResponse { success: true, ..Default::default() }), units)
+        jobs::Job::new(Some(EventResponse { success: true, ..Default::default() }), units).under(begun.op)
     }
 
     /// The unit that posts `plan`, `dispatch`'s legs: a `[client]` seed's leg belongs to a downstream listener that needs
@@ -928,12 +995,13 @@ impl ClientKernel {
     /// surfaced come with it.
     fn fold(
         &self,
+        op: Option<OpId>,
         answer: &Arc<EventResponse>,
         already: &Arc<std::collections::HashSet<(String, String)>>,
     ) -> Result<Folded, BridgeError> {
         let applied = self
             .embedded
-            .fold_answer(Arc::clone(answer), Arc::clone(already))
+            .fold_answer(op, Arc::clone(answer), Arc::clone(already))
             .map_err(BridgeError::Server)?;
         let mut addition = EventResponse { success: true, ..Default::default() };
         addition.append_fold(server_own(answer, already, applied.host_paints));

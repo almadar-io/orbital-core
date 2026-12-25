@@ -128,7 +128,8 @@ impl OwnerPool {
     /// mailbox until here, where the hold is let go and the mailbox it left is looked at ([`Self::let_go`], [`Self::rest`]).
     pub(super) fn refuse_all(self: &Arc<Self>, refused: Vec<(ProcessId, Queued)>) {
         let mut left: Vec<ProcessId> = Vec::new();
-        for (process, Queued { message, owed }) in refused {
+        for (process, Queued { message, owed, .. }) in refused {
+            self.unrun_hop(&process, &message, super::hop::HopReason::WaitCycle);
             match message {
                 OwnerMessage::Dispatch(message) => Self::refuse_wait_cycle(&process, message),
                 OwnerMessage::Call(_, call) => call.refuse(KernelError::SelfWait(format!("a call reached {}, which waits for work the call is part of (EXEC-CONC-14)", process.spelled()))),

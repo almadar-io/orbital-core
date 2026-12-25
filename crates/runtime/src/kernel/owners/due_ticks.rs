@@ -31,6 +31,8 @@ pub(crate) struct DueWaiter {
     pub(crate) report: bool,
     /// The works of the turn that waits on this tick.
     pub(crate) origin: Origin,
+    /// The operation of the turn that waits on this tick; `None` when a host's own pass waits.
+    pub(crate) op: Option<super::viewer_scope::OpId>,
 }
 
 /// What became of a due tick a tick pass sent ([`RuntimeKernel::send_due_tick`]).
@@ -96,6 +98,7 @@ struct WaitedTick {
     asked_by_host: Option<u64>,
     report: bool,
     origin: Origin,
+    op: Option<super::viewer_scope::OpId>,
 }
 
 /// What a chain's end left of its tick's firing.
@@ -457,11 +460,11 @@ impl RuntimeKernel {
 
     /// [`Self::fire_due_tick`] posted, not waited for: a host fires every due tick, then waits on their replies.
     pub fn post_fired_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
-        self.post_waited_tick(trait_name, tick, WaitedTick { lineage, for_ask: None, asked_by_host: None, report: false, origin: Origin::root() })
+        self.post_waited_tick(trait_name, tick, WaitedTick { lineage, for_ask: None, asked_by_host: None, report: false, origin: Origin::root(), op: None })
     }
 
     fn post_waited_tick(&self, trait_name: &str, tick: &str, waited: WaitedTick) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
-        let WaitedTick { lineage, for_ask, asked_by_host, report, origin } = waited;
+        let WaitedTick { lineage, for_ask, asked_by_host, report, origin, op } = waited;
         let pool = self.owner_pool();
         let (reply, run_ended) = pool.viewer_dispatches_reply_to();
         let (answer, waiting) = pool.viewer_dispatches_reply_to();
@@ -471,7 +474,7 @@ impl RuntimeKernel {
             Some(pool) => pool.due_ticks.answer_when_closed(join, answer, result),
             None => answer.send(result),
         });
-        let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()), for_ask, report, origin });
+        let waiter = Box::new(DueWaiter { reply, _ticket: lineage.as_ref().map(|lineage| lineage.ticket()), for_ask, report, origin, op });
         match self.send_due_tick_asked(trait_name, tick, Some(waiter), asked_by_host, Deposit::Bounded, Some(join)) {
             DueTickSent::Sent => (DueTickSent::Sent, Some(waiting)),
             sent => (sent, None),
@@ -483,7 +486,7 @@ impl RuntimeKernel {
     pub(crate) fn post_due_tick(&self, trait_name: &str, tick: &str, token: u64, from: Option<&crate::kernel::Turn<'_>>) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
         let pool = self.owner_pool();
         let (reply, waiting) = pool.viewer_dispatches_reply_to();
-        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin: from.map_or_else(Origin::root, |turn| turn.origin().for_unwaited_send()) });
+        let waiter = Box::new(DueWaiter { reply, _ticket: None, for_ask: None, report: false, origin: from.map_or_else(Origin::root, |turn| turn.origin().for_unwaited_send()), op: from.and_then(|turn| turn.thread_op()) });
         let how = from.map_or(Deposit::Bounded, |turn| turn.deposit_for(pool, &ProcessId::Program));
         match self.send_due_tick_asked(trait_name, tick, Some(waiter), Some(token), how, None) {
             DueTickSent::Sent => (DueTickSent::Sent, Some(waiting)),
@@ -503,7 +506,9 @@ impl RuntimeKernel {
         }
         // No instant here: the tick's run reads the host's clock inside its own turn, where a crash of that read is contained.
         let armed = pool.due_ticks.book.lock().armed.get(&key).and_then(std::sync::Weak::upgrade);
-        let context = Arc::new(super::viewer_dispatch::RunContext::default().in_lineage(armed));
+        // A tick a turn waits on is work of that turn's operation; any other begins one.
+        let op = waiter.as_ref().and_then(|waiter| waiter.op).or_else(|| self.root_op());
+        let context = Arc::new(super::viewer_dispatch::RunContext::default().in_lineage(armed).with_op(op));
         // Only an asked pass's waiter reports: its tick runs after an open firing instead of being coalesced into it.
         let follows = waiter.as_ref().is_some_and(|waiter| waiter.report);
         let message = OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host, context, join };
@@ -626,7 +631,12 @@ impl crate::kernel::Turn<'_> {
             let join = if due { pool.due_ticks.current_join(&key) } else { None };
             // EXEC-DIST-9: a session's tick steps as that session's viewer, never with its sender's program authority.
             let _viewer = self.enter_program_step(false);
-            pool.mail_tick(ProcessId::viewer(&session), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due: join.is_some(), mail, join, context: self.envelope_in(Some(session)) });
+            // Mail an asked pass sends and answers for is work of that pass's operation; any other is its session's own.
+            let context = match join {
+                Some(_) => self.envelope_in(Some(Arc::clone(&session))),
+                None => self.root_envelope_in(Some(Arc::clone(&session))),
+            };
+            pool.mail_tick(ProcessId::viewer(&session), OwnerMessage::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), rows, due: join.is_some(), mail, join, context });
             return Vec::new();
         }
         if !self.kernel().scheduled_rows(trait_name) {
@@ -665,6 +675,6 @@ impl crate::kernel::Turn<'_> {
         if let Some(asker) = for_ask.and_then(|ask| self.kernel().owner_pool().asker_origin(ask)) {
             origin.join(&asker);
         }
-        self.kernel().post_waited_tick(trait_name, tick, WaitedTick { lineage, for_ask, asked_by_host: self.parked_asker_host(), report: true, origin })
+        self.kernel().post_waited_tick(trait_name, tick, WaitedTick { lineage, for_ask, asked_by_host: self.parked_asker_host(), report: true, origin, op: self.thread_op() })
     }
 }

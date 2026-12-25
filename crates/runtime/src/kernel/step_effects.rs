@@ -1,6 +1,7 @@
 //! Running a step's effects: the traced run, effect expressions, and each leaf effect.
 
 use super::*;
+use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome};
 use crate::effects::executor::ArgError;
 
 #[cfg(test)]
@@ -70,7 +71,7 @@ impl crate::kernel::Turn<'_> {
         &self,
         effects: &[SExpression],
         ctx: &BindingContext,
-        trait_name: Option<&str>,
+        site: Option<(&str, &str)>,
         trace: RunTrace,
     ) -> Result<StepRun, KernelError> {
         let keep_runs = trace == RunTrace::Kept;
@@ -95,6 +96,7 @@ impl crate::kernel::Turn<'_> {
             }
             let io = self.step_io();
             io.set_fetch_group(fetch_group(effects, index).map(|start| (effects.as_ptr() as usize, start)));
+            let hop_began = self.hop_clock();
             let started = self.cost_begin();
             let before = effect_results.len();
             let mut nested = Vec::new();
@@ -147,10 +149,23 @@ impl crate::kernel::Turn<'_> {
                 &mut entity_data,
                 keep_runs.then_some(&mut nested),
             ) {
+                if let Some(began) = hop_began {
+                    self.effect_hop(index, effect_expr, site, began, HopOutcome::Failed);
+                }
                 *self.scratch().render_scopes.write() = outer_scopes;
                 return Err(fault.into());
             }
             let ran = &effect_results[before..];
+            if let Some(began) = hop_began {
+                let outcome = if self.step_io().suspended() {
+                    HopOutcome::Parked
+                } else if ran.iter().any(EffectResult::is_failed) {
+                    HopOutcome::Failed
+                } else {
+                    HopOutcome::Ok
+                };
+                self.effect_hop(index, effect_expr, site, began, outcome);
+            }
             if keep_runs {
                 let mut run = effect_run(effect_expr, ran, is_compound(effect_expr).then_some(nested));
                 run.cost = started.map(orbital_core_base::cost::CostStart::finish);
@@ -164,7 +179,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
 
-        if let (Some(trait_name), Some(collector)) = (trait_name, self.kernel().server_leg_collector()) {
+        if let (Some((trait_name, _)), Some(collector)) = (site, self.kernel().server_leg_collector()) {
             if effect_results.iter().any(EffectResult::is_delegated) {
                 collector.attribute(trait_name);
             }
@@ -183,6 +198,27 @@ impl crate::kernel::Turn<'_> {
             failure,
             scopes,
         ))
+    }
+
+    /// The hop of the effect at `index` of a step's effects; `site` is the trait and event that declare it, `None` for
+    /// effects no transition declares (a tick).
+    fn effect_hop(&self, index: usize, effect_expr: &SExpression, site: Option<(&str, &str)>, began: u64, outcome: HopOutcome) {
+        let (trait_name, event) = match site {
+            Some((trait_name, event)) => (Some(trait_name.to_string()), Some(event)),
+            None => (self.scratch().step_site.read().as_ref().map(|(trait_name, _)| trait_name.clone()), None),
+        };
+        let trait_name = trait_name.as_deref();
+        self.hop(HopKind::Effect, HopFacts {
+            effect: u32::try_from(index).ok(),
+            trait_name,
+            event,
+            name: effect_expr.operator(),
+            t_in_ns: Some(began),
+            t_out_ns: self.hop_clock(),
+            outcome,
+            declared_by: DeclaredByRef { kind: DeclaredKind::Effect, trait_name, event, ..Default::default() },
+            ..Default::default()
+        });
     }
 
     /// Execute a single top-level effect expression.
@@ -721,7 +757,7 @@ impl crate::kernel::Turn<'_> {
                         if let Some((trait_name, _)) = site {
                             let row = self.scratch().step_frame.read().clone().unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
                             for key in &keys {
-                                self.end_asks_of_row_key(&trait_name, &row, key);
+                                self.cancel_asks_of_row_key(&trait_name, &row, key);
                             }
                         }
                     }
@@ -778,7 +814,7 @@ impl crate::kernel::Turn<'_> {
                 (result, verdict)
             };
         if verdict == Some(CallVerdict::Deferred) {
-            self.note_deferred_ask(key.as_deref(), emit.map(routes_of).unwrap_or_default());
+            self.note_deferred_ask(key.as_deref(), emit);
         }
         if verdict.is_some_and(|v| shape.settles.is_some_and(|settles| settles.contains(&v))) {
             result = EffectResult::executed(resolved);
@@ -824,7 +860,14 @@ impl crate::kernel::Turn<'_> {
             (result, verdict)
         };
         if verdict == Some(CallVerdict::Deferred) {
-            self.note_deferred_ask(key.as_deref(), emit.as_ref().map(routes_of).unwrap_or_default());
+            self.note_deferred_ask(key.as_deref(), emit.as_ref());
+            // A keyless call is never recorded as an ask, so it gets no `deferred` hop: nothing would pair it.
+            if let (Effect::CallService { service, .. }, Some(_), Some(_)) = (&resolved, &key, self.hop_clock()) {
+                let stepping = self.scratch().step_site.read().as_ref().map(|(trait_name, _)| trait_name.clone());
+                let trait_name = stepping.as_deref();
+                let declared_by = DeclaredByRef { kind: DeclaredKind::CallKey, trait_name, ..Default::default() };
+                self.hop(HopKind::Deferred, HopFacts { trait_name, name: Some(service), declared_by, ..Default::default() });
+            }
         }
         if verdict == Some(CallVerdict::Cancelled) {
             result = EffectResult::executed(resolved);
@@ -875,7 +918,7 @@ impl crate::kernel::Turn<'_> {
         let verdict = io.take_call_verdict();
         io.set_call_site(None);
         if verdict == Some(CallVerdict::Deferred) {
-            self.note_deferred_ask(key.as_deref(), emit.as_ref().map(routes_of).unwrap_or_default());
+            self.note_deferred_ask(key.as_deref(), emit.as_ref());
         }
         if let Effect::Custom { emit: routes, .. } = &mut result.effect {
             routes.clone_from(emit);
@@ -1050,7 +1093,7 @@ impl crate::kernel::Turn<'_> {
         let verdict = io.take_call_verdict();
         io.set_call_site(None);
         if verdict == Some(CallVerdict::Deferred) {
-            self.note_deferred_ask(key.as_deref(), routes_of(op_emit));
+            self.note_deferred_ask(key.as_deref(), Some(op_emit));
         }
         if let Effect::Custom { emit: routes, .. } = &mut result.effect {
             *routes = Some(op_emit.clone());
@@ -1451,7 +1494,7 @@ pub(super) fn push_with_completion(
 }
 
 /// The events that end a keyed ask declared with `emit`: success, failure and cancelled routes.
-fn routes_of(emit: &FetchEmit) -> Vec<String> {
+pub(super) fn routes_of(emit: &FetchEmit) -> Vec<String> {
     [&emit.success, &emit.failure, &emit.cancelled].into_iter().flatten().cloned().collect()
 }
 
@@ -1499,6 +1542,58 @@ mod nested_run_tests {
         assert_eq!(BUILT_RUNS.with(std::cell::Cell::get), before);
         assert!(unkept.is_empty());
         assert_eq!(results.len(), 1, "control: the unkept step still runs the set");
+    }
+}
+
+#[cfg(test)]
+mod hop_tests {
+    use super::*;
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use core::num::NonZeroUsize;
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+
+    fn kernel() -> Arc<RuntimeKernel> {
+        let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({
+            "name": "Hops", "typeContractVersion": 1, "orbitals": [{
+                "name": "Page",
+                "entity": { "name": "View", "fields": [{ "name": "id", "type": "string" }, { "name": "text", "type": "string" }] },
+                "traits": [{ "name": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "saved" }],
+                    "transitions": [{ "from": "idle", "to": "saved", "event": "SAVE",
+                        "effects": [["set", "@entity.text", "a"], ["emit", "DONE", {}]] }] } }] }] }))
+        .unwrap();
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.register_schema(schema).unwrap();
+        kernel
+    }
+
+    fn save(kernel: &RuntimeKernel) {
+        kernel.program_turn().dispatch("Note", None, "SAVE", orbital_core_base::json_value::from_json_value(&serde_json::json!({})).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_dispatch_writes_its_step_and_effect_hops_only_to_a_subscriber() {
+        let unheard = kernel();
+        save(&unheard);
+        let late = unheard.hop_feed().subscribe(NonZeroUsize::new(16).unwrap(), Box::new(|| {}));
+        assert!(late.take_all().is_none(), "a dispatch with no subscriber left a hop");
+
+        let kernel = kernel();
+        let subscription = kernel.hop_feed().subscribe(NonZeroUsize::new(16).unwrap(), Box::new(|| {}));
+        save(&kernel);
+        let mut hops = subscription.take_all().expect("hops").hops;
+        hops.retain(|hop| matches!(hop.kind, HopKind::Step | HopKind::Effect));
+        hops.sort_by_key(|hop| hop.t_in_ns);
+        let named: Vec<_> = hops.iter().map(|hop| (hop.kind, hop.name.as_deref(), hop.effect, hop.outcome)).collect();
+        assert_eq!(named, [
+            (HopKind::Step, None, None, HopOutcome::Ok),
+            (HopKind::Effect, Some("set"), Some(0), HopOutcome::Ok),
+            (HopKind::Effect, Some("emit"), Some(1), HopOutcome::Ok),
+        ]);
+        assert_eq!((hops[0].from.as_deref(), hops[0].to.as_deref()), (Some("idle"), Some("saved")));
+        assert!(hops.iter().all(|hop| hop.trait_name.as_deref() == Some("Note") && hop.event.as_deref() == Some("SAVE")));
+        assert_eq!(hops[0].declared_by.kind, DeclaredKind::Transition);
+        assert_eq!(hops[1].declared_by.kind, DeclaredKind::Effect);
     }
 }
 

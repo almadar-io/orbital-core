@@ -26,7 +26,7 @@ use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::json_value::value_to_json;
 use orbital_core_base::os_grants::{covers, narrow, open_refusals, narrow_program_egress, narrow_program_grants, union, KernelKind, OsGrants};
 use orbital_core_base::protocols::ProtocolSide;
-use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::schema::types::{OrbitalSchema, ProgramTrace};
 use orbital_core_base::sync::RwLock;
 use orbital_core_base::value::{Value, ValueMap};
 use std::collections::VecDeque;
@@ -63,7 +63,8 @@ use options::{client_kernel_option, crumb_needs_route, crumb_option, draw_seed_o
 pub(super) use session::{end_guest_process, in_owner, owed};
 use session::{guest_failed, in_guest, post_to_guest, serve_hosted_by_opener};
 pub(super) use ticks::ran_row;
-use ticks::keep_guest_clock;
+use ticks::{keep_guest_clock, open_guest_hops, GuestHopSlot};
+pub use ticks::GuestHops;
 
 /// One open guest: its kernel and rows, the grants a host answers its asks under (`None`: no host ports), and each shared
 /// arena of the opener it was handed, as `(opener's arena id, the guest's handle)`.
@@ -107,8 +108,12 @@ pub struct GuestSession {
     /// never on the stored one (G-CROSS-939).
     host_viewer: Option<super::HostViewer>,
     program: bool,
+    /// The opener's operation, set on the per-dispatch copy like `host_viewer`.
+    op: Option<super::OpId>,
     /// The open plain `.lolo` legs, shared by every copy of the session.
     pub(crate) plain_legs: PlainLegs,
+    /// Opened with `trace`: the hop queue made at open, which its opener reads; `None` without `trace`.
+    hops: Option<GuestHopSlot>,
 }
 
 /// Who began each open plain leg, and who its steps run as: both fixed at its begin (EXEC-FIELD-3).
@@ -183,7 +188,9 @@ impl GuestSession {
             client,
             host_viewer: None,
             program: false,
+            op: None,
             plain_legs: PlainLegs::default(),
+            hops: None,
         }
     }
 }
@@ -530,6 +537,8 @@ struct GuestSpec {
     env: Vec<(String, Option<String>)>,
     rows: Option<Value>,
     route: Option<String>,
+    /// `trace: { capacity, everyMs }`: the most hops held for the guest's opener, and a split client's batch interval.
+    trace: Option<ProgramTrace>,
 }
 
 /// Which kind of guest `program/open` asked for.
@@ -577,6 +586,7 @@ struct GuestBuild {
     guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
+    trace: Option<ProgramTrace>,
 }
 
 /// A guest's kernel, with the rows it holds when the opener's kernel runs it.
@@ -606,6 +616,7 @@ struct GuestBoot {
     guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
+    hops: Option<GuestHopSlot>,
 }
 
 /// A guest whose mount has been planned: listed and answered once it has run.
@@ -635,6 +646,7 @@ struct OpenedGuest {
     embedded: std::collections::HashSet<String>,
     access: super::page_circuit::PageAccessVerdict,
     viewer: Option<super::HostViewer>,
+    hops: Option<GuestHopSlot>,
 }
 
 #[cfg(test)]

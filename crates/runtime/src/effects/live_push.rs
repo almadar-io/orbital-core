@@ -131,6 +131,11 @@ pub struct LiveBroadcastItem {
     /// and an item with none, or one it no longer holds, is nobody's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_as_ref: Option<String>,
+    /// The operation of the run that made the item, as text only a kernel reads, for its delivery hops; set only while
+    /// hops are read, and in no client's frame.
+    #[serde(default, rename = "opRef", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]
+    pub op: Option<String>,
 }
 
 /// A dispatch the host ran on its own, as the `{ type: dispatch }` `/api/events` frame carries it.
@@ -157,6 +162,7 @@ impl LiveBroadcastItem {
                 target: LiveTarget::Peers,
                 dispatch: None,
                 ran_as_ref: None,
+                op: None,
             })
             .collect()
     }
@@ -189,6 +195,7 @@ impl LiveBroadcastItem {
                     target: LiveTarget::Peers,
                     dispatch: None,
                     ran_as_ref: None,
+                    op: None,
                 })
             })
             .collect()
@@ -221,6 +228,7 @@ impl LiveBroadcastItem {
             origin_client_id: Some(client_id.to_string()),
             target: LiveTarget::Origin,
             ran_as_ref,
+            op: None,
             dispatch: Some(HostDispatch { orbital_name, request, response: Box::new(response) }),
         }
     }
@@ -235,6 +243,7 @@ impl LiveBroadcastItem {
             target: LiveTarget::Origin,
             dispatch: None,
             ran_as_ref: None,
+            op: None,
         }
     }
 
@@ -307,6 +316,7 @@ mod tests {
             target,
             dispatch: None,
             ran_as_ref: None,
+            op: None,
         }
     }
 
@@ -476,6 +486,7 @@ mod tests {
             target: LiveTarget::Peers,
             dispatch: None,
             ran_as_ref: None,
+            op: None,
         };
         let json = serde_json::to_string(&item).unwrap();
         let back: LiveBroadcastItem = from_json_str(&json).unwrap();

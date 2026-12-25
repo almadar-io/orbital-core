@@ -1,6 +1,7 @@
 //! The cascade: a step's follow-ups, listener targets, repaints, and the sources stamped on emits.
 
 use super::*;
+use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopReason};
 use orbital_core_base::identity::{EventId, OrbitalId, TraitId};
 
 /// One event `trait_name` sends from `source`; `facts` are the step's when a step emitted it.
@@ -388,6 +389,26 @@ impl crate::kernel::Turn<'_> {
         listeners.into_iter().filter(|l| !placement.browser_run.contains(&l.trait_name) || open.contains(&l.trait_name)).collect()
     }
 
+    /// A listener of `event` left out of its fan-out; `declared_by` is completed with the listener and the event.
+    fn hop_skipped(&self, listener: &str, event: &str, declared_by: DeclaredByRef<'_>, reason: HopReason) {
+        self.hop(HopKind::ListenerSkipped, HopFacts {
+            trait_name: Some(listener),
+            event: Some(event),
+            outcome: if reason == HopReason::ListenGuardRefused { HopOutcome::Refused } else { HopOutcome::Withheld },
+            reason: Some(reason),
+            declared_by: DeclaredByRef { trait_name: Some(listener), event: Some(event), ..declared_by },
+            ..Default::default()
+        });
+    }
+
+    /// [`Self::hop_skipped`] for each of `before`'s listeners that a filter dropped from `kept`; `before` is `None` while
+    /// hops are off.
+    fn hop_left_out(&self, before: Option<Vec<String>>, kept: &[crate::listener::ListenerInfo], event: &str, declared_by: DeclaredByRef<'_>, reason: HopReason) {
+        for name in before.into_iter().flatten().filter(|name| !kept.iter().any(|l| l.trait_name == *name)) {
+            self.hop_skipped(&name, event, declared_by, reason);
+        }
+    }
+
     /// Find every listener reacting to `event` from `source_trait`, evaluate each guard +
     /// payload mapping against `source_payload`, and push `(listener_trait, triggers, payload)`
     /// targets for the cascade queue.
@@ -407,6 +428,10 @@ impl crate::kernel::Turn<'_> {
                 direct_scopes,
                 &mut fanned,
             );
+            if !fanned.is_empty() {
+                let listeners = u32::try_from(fanned.len()).ok();
+                self.hop(HopKind::Fanout, HopFacts { trait_name: Some(trait_name), event: Some(event), listeners, ..Default::default() });
+            }
         }
         for (index, er) in result
             .map_or(&[][..], |r| &r.effect_results[..])
@@ -430,6 +455,7 @@ impl crate::kernel::Turn<'_> {
                     }
                 }
                 let (own_before, fanned_before) = (own.len(), fanned.len());
+                let began = self.hop_clock();
                 self.emit_followup(
                     Emitted { trait_name, source: &source, event: emitted, payload: ep, facts: facts.as_ref() },
                     handled,
@@ -437,6 +463,14 @@ impl crate::kernel::Turn<'_> {
                     &mut own,
                     &mut fanned,
                 );
+                self.hop(HopKind::Fanout, HopFacts {
+                    trait_name: Some(trait_name),
+                    event: Some(emitted),
+                    t_in_ns: began,
+                    listeners: u32::try_from(fanned.len() - fanned_before).ok(),
+                    declared_by: DeclaredByRef { kind: DeclaredKind::Emit, trait_name: Some(trait_name), event: Some(emitted), ..Default::default() },
+                    ..Default::default()
+                });
                 if own.len() > own_before || fanned.len() > fanned_before {
                     consumed_emits.push(index);
                 }
@@ -524,17 +558,40 @@ impl crate::kernel::Turn<'_> {
         out: &mut Vec<CascadeItem>,
     ) {
         let Emitted { trait_name: source_trait, source, event, payload: source_payload, facts } = emit;
-        let listeners = self.kernel().local_only(self.kernel().program().listeners.matching(event, source));
+        let traced = self.kernel().hop_feed().on();
+        let named = |listeners: &[crate::listener::ListenerInfo]| traced.then(|| listeners.iter().map(|l| l.trait_name.clone()).collect::<Vec<_>>());
+        let listeners = self.kernel().program().listeners.matching(event, source);
+        let before = named(&listeners);
+        let listeners = self.kernel().local_only(listeners);
+        self.hop_left_out(before, &listeners, event, DeclaredByRef::default(), HopReason::ListenerInOtherUnit);
+        let before = named(&listeners);
         let listeners = self.kernel().without_browser_listeners(listeners);
+        // A client kernel leaves a trait out by its dispatch mode, a host by the route page that places it.
+        let kind = if self.kernel().effect_executor.environment().is_client() { DeclaredKind::None } else { DeclaredKind::PagePlacement };
+        self.hop_left_out(before, &listeners, event, DeclaredByRef { kind, ..Default::default() }, HopReason::LeftToOtherHalf);
+        let before = named(&listeners);
         let listeners = self.on_open_page(event, listeners);
+        if before.as_ref().is_some_and(|before| before.len() > listeners.len()) {
+            let page = self.session_page();
+            let placed = DeclaredByRef { kind: DeclaredKind::PagePlacement, page: page.as_deref(), ..Default::default() };
+            self.hop_left_out(before, &listeners, event, placed, HopReason::PageDoesNotMountListener);
+        }
         let islands = self.islands();
         let listeners: Vec<_> = listeners
             .into_iter()
-            .filter(|listener| self.kernel().pending_listener_guard_admits(listener, source_payload, &self.steps(), islands.as_ref()))
+            .filter(|listener| {
+                let admitted = self.kernel().pending_listener_guard_admits(listener, source_payload, &self.steps(), islands.as_ref());
+                if !admitted {
+                    let guard = DeclaredByRef { kind: DeclaredKind::Guard, ..Default::default() };
+                    self.hop_skipped(&listener.trait_name, event, guard, HopReason::ListenGuardRefused);
+                }
+                admitted
+            })
             .filter(|listener| match self.kernel().ensure_trait_loaded(&listener.trait_name) {
                 Ok(()) => true,
                 Err(_) if self.kernel().host_reads_lazy_files() => {
                     tracing::debug!(trait_name = %listener.trait_name, "lazy listener skipped: its host reads the page's file when it opens, and none opened");
+                    self.hop_skipped(&listener.trait_name, event, DeclaredByRef::default(), HopReason::LazyFileNotOpened);
                     false
                 }
                 Err(error) => {
@@ -601,3 +658,302 @@ pub(crate) struct PagePlacement {
 
 /// The host-run listens a client program leaves out, by event: each one's declared source and orbital (EXEC-DIST-2).
 pub(crate) type ServerListenIndex = HashMap<String, Vec<(Option<orbital_core_base::schema::types::ListenSource>, String)>>;
+
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+mod hop_tests {
+    use core::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    use crate::entity_source::{EntitySource, InMemoryEntityCache};
+    use crate::kernel::hop::{DeclaredKind, HopKind, HopOutcome, HopReason, HopSubscription, TraceHop};
+    use crate::effects::response::EventRequest;
+    use crate::kernel::request::{Opened, RequestCaller};
+    use crate::kernel::viewer_dispatch::Notice;
+    use crate::kernel::RuntimeKernel;
+    use crate::resumable::{IoAnswer, IoReply, IoRequest};
+    use crate::{LazyProgram, LazySource};
+
+    fn subscribe(kernel: &RuntimeKernel, wake: Box<dyn Fn() + Send + Sync>) -> HopSubscription {
+        kernel.hop_feed().subscribe(NonZeroUsize::new(256).unwrap(), wake)
+    }
+
+    fn go_request() -> EventRequest {
+        EventRequest {
+            event: "GO".to_string(),
+            target_trait: Some("Desk".to_string()),
+            payload: Some(from_json_value(&json!({ "key": "k1" })).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_request_through_the_door_writes_one_door_hop_with_its_event_and_times() {
+        let kernel = served_rows();
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        let Ok(Opened::Run(run)) = kernel.program_turn().open_request("Work", &go_request(), RequestCaller::default()) else { panic!("a targeted request runs") };
+        {
+            let turn = kernel.program_turn();
+            let _op = run.op().map(|op| turn.enter_op(op));
+            turn.dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
+        }
+        let hops = subscription.take_all().expect("hops").hops;
+        // Everything here runs inside the request's operation, the other process's work included.
+        assert!(hops.iter().all(|hop| hop.reason != Some(HopReason::Unrooted)), "{hops:?}");
+        let doors: Vec<&TraceHop> = hops.iter().filter(|hop| hop.kind == HopKind::Door).collect();
+        let [door] = doors[..] else { panic!("{hops:?}") };
+        assert_eq!(run.op(), door.op, "{door:?}");
+        assert_eq!(door.outcome, HopOutcome::Ok);
+        assert_eq!(door.reason, None);
+        assert_eq!(door.event.as_deref(), Some("GO"));
+        assert_eq!(door.trait_name.as_deref(), Some("Desk"));
+        assert!(door.t_out_ns >= Some(door.t_in_ns), "{door:?}");
+        let step = hops.iter().find(|hop| hop.kind == HopKind::Step && hop.trait_name.as_deref() == Some("Desk")).expect("the request's step");
+        assert!(door.op.is_some(), "{door:?}");
+        assert_eq!(step.op, door.op, "{hops:?}");
+    }
+
+    #[test]
+    fn a_refused_request_writes_a_refused_door_hop() {
+        let kernel = served_rows();
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        let Err(failure) = kernel.program_turn().open_request("Nope", &go_request(), RequestCaller::default()) else { panic!("an unknown orbital opens nothing") };
+        let hops = subscription.take_all().expect("hops").hops;
+        let [door] = &hops[..] else { panic!("{hops:?}") };
+        assert_eq!(door.kind, HopKind::Door);
+        assert_eq!(door.outcome, HopOutcome::Refused);
+        assert_eq!(door.reason, Some(HopReason::RequestRefused));
+        assert_eq!(door.name.as_deref(), Some(failure.code));
+    }
+
+    #[test]
+    fn with_no_subscriber_a_message_is_not_timed() {
+        let kernel = rows_kernel(true);
+        let dispatch = || {
+            kernel.detached_turn().dispatch("Desk", None, "GO", from_json_value(&json!({ "key": "k1" })).unwrap()).unwrap();
+            kernel.settle_host_work();
+        };
+        dispatch();
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        assert!(subscription.take_all().is_none(), "the unwatched run left hops behind");
+        dispatch();
+        let hops = subscription.take_all().expect("hops").hops;
+        // A host calling the kernel directly roots nothing: the run begins its own operation and its first hop says so,
+        // once. It is the kernel's first operation, so the unwatched run numbered none.
+        let first = hops.first().expect("the watched run's hops");
+        assert_eq!((first.kind, first.reason), (HopKind::Door, Some(HopReason::Unrooted)), "{hops:?}");
+        assert_eq!(first.op, Some(crate::kernel::viewer_scope::OpId::of(1)), "{hops:?}");
+        assert_eq!(hops.iter().filter(|hop| hop.kind == HopKind::Door).count(), 1, "{hops:?}");
+        assert!(hops.iter().any(|hop| hop.kind == HopKind::Sent && hop.op == first.op), "{hops:?}");
+    }
+
+    #[test]
+    fn a_turn_parked_on_a_host_ask_writes_an_ask_hop_and_an_answer_hop_timed_from_the_park() {
+        let kernel = RuntimeKernel::host_asking_kernel();
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        let token = kernel.host_token().expect("a host-answered kernel has a runner");
+        let reply = kernel.post_hit(Some(token));
+        let mut answered = false;
+        for _ in 0..8 {
+            let (tell, told) = std::sync::mpsc::channel();
+            kernel
+                .notify_posted(token, reply.landing(), Box::new(move |notice| {
+                    let _ = tell.send(notice);
+                }))
+                .expect("a host-answered kernel is watched");
+            kernel.settle_host_work();
+            let Ok(Notice::Asking(asked)) = told.try_recv() else { break };
+            let replies = kernel
+                .posted_requests(asked)
+                .iter()
+                .map(|pending| IoReply {
+                    id: pending.id,
+                    answer: match &pending.request {
+                        IoRequest::CallService { .. } => {
+                            answered = true;
+                            IoAnswer::Service(Ok(orbital_core_base::value::Value::Null))
+                        }
+                        other => crate::resumable::BlockingHost { source: &InMemoryEntityCache::new(), service: None, substrate: None }.answer(other),
+                    },
+                })
+                .collect();
+            assert!(kernel.answer_posted(asked, replies), "no turn was parked under {asked}");
+        }
+        assert!(answered, "control: the service was asked");
+        let hops = subscription.take_all().expect("hops").hops;
+        let ask = hops.iter().find(|hop| hop.kind == HopKind::Ask).expect("the ask hop");
+        assert_eq!(ask.outcome, HopOutcome::Parked);
+        let answer = hops.iter().find(|hop| hop.kind == HopKind::Answer && hop.t_in_ns == ask.t_in_ns).expect("the answer, timed from the park");
+        assert_eq!(answer.outcome, HopOutcome::Ok);
+        assert!(answer.t_out_ns >= Some(answer.t_in_ns), "{answer:?}");
+        let step = hops.iter().find(|hop| hop.kind == HopKind::Step && hop.trait_name.as_deref() == Some("View")).expect("the request's step");
+        assert!(ask.op.is_some(), "{ask:?}");
+        assert!(ask.op == step.op && answer.op == step.op, "{hops:?}");
+    }
+
+    /// `Desk` sends `WORK` to the keyed row `Line`, a program-wide row another process runs.
+    fn served_rows() -> Arc<RuntimeKernel> {
+        rows_kernel(false)
+    }
+
+    /// [`served_rows`]; `here`, its mailboxes are drained on the calling thread.
+    fn rows_kernel(here: bool) -> Arc<RuntimeKernel> {
+        let schema = from_json_value(&json!({ "name": "rows", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Desk", "linkedEntity": "Job",
+                  "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "WORK", { "key": "@payload.key" }]] }] } },
+                { "name": "Line", "linkedEntity": "Job",
+                  "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "WORK" }] } }],
+            "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Line" }] }] }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+        if here {
+            kernel.serve_here();
+        }
+        kernel.register_schema(schema).unwrap();
+        let handles = Arc::new(crate::os_host::OsHandles::default());
+        let native = Arc::new(crate::native_host::NativeHost::new(
+            store,
+            Arc::new(crate::credentials::Credentials::from_env(Default::default())),
+            crate::os_host::OsGrants::default(),
+            handles.clone(),
+        ));
+        let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(
+            kernel.clone(),
+            native,
+            Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
+        ));
+        handles.completions.set_sink(sink.clone());
+        std::mem::forget(sink);
+        std::mem::forget(handles);
+        kernel
+    }
+
+    #[test]
+    fn hops_of_an_emit_heard_in_another_process_share_one_operation() {
+        let kernel = served_rows();
+        let (tell, told) = std::sync::mpsc::channel();
+        let subscription = subscribe(&kernel, Box::new(move || {
+            let _ = tell.send(());
+        }));
+        let payload = from_json_value(&json!({ "key": "k1" })).unwrap();
+        kernel.detached_turn().dispatch("Desk", None, "GO", payload).unwrap();
+        let mut hops: Vec<TraceHop> = Vec::new();
+        let of_line = |hop: &TraceHop, kind: HopKind| hop.kind == kind && hop.trait_name.as_deref() == Some("Line");
+        while !hops.iter().any(|hop| of_line(hop, HopKind::Step)) {
+            told.recv_timeout(std::time::Duration::from_secs(5)).expect("the receiver's step hop");
+            hops.extend(subscription.take_all().into_iter().flat_map(|batch| batch.hops));
+        }
+        let fanout = hops.iter().find(|hop| hop.kind == HopKind::Fanout && hop.event.as_deref() == Some("WORK")).expect("fanout");
+        assert_eq!(fanout.declared_by.kind, DeclaredKind::Emit);
+        let sent = hops.iter().find(|hop| of_line(hop, HopKind::Sent)).expect("sent");
+        assert_eq!(sent.declared_by.kind, DeclaredKind::Listens);
+        let unit = hops.iter().find(|hop| of_line(hop, HopKind::Unit)).expect("the receiver's unit");
+        let step = hops.iter().find(|hop| of_line(hop, HopKind::Step)).expect("the receiver's step");
+        assert!(fanout.op.is_some(), "{fanout:?}");
+        assert!([sent, unit, step].iter().all(|hop| hop.op == fanout.op), "{hops:?}");
+        let sender = hops.iter().find(|hop| hop.kind == HopKind::Step && hop.trait_name.as_deref() == Some("Desk")).expect("the sender's step");
+        assert!([unit, step].iter().all(|hop| hop.process.kind != sender.process.kind), "{hops:?}");
+    }
+
+    #[test]
+    fn a_message_to_another_process_writes_a_mailbox_hop_between_the_send_and_its_step() {
+        let kernel = served_rows();
+        let (tell, told) = std::sync::mpsc::channel();
+        let subscription = subscribe(&kernel, Box::new(move || {
+            let _ = tell.send(());
+        }));
+        let payload = from_json_value(&json!({ "key": "k1" })).unwrap();
+        kernel.detached_turn().dispatch("Desk", None, "GO", payload).unwrap();
+        let mut hops: Vec<TraceHop> = Vec::new();
+        let line_step = |hop: &TraceHop| hop.kind == HopKind::Step && hop.trait_name.as_deref() == Some("Line");
+        while !hops.iter().any(line_step) {
+            told.recv_timeout(std::time::Duration::from_secs(5)).expect("the receiver's step hop");
+            hops.extend(subscription.take_all().into_iter().flat_map(|batch| batch.hops));
+        }
+        let step = hops.iter().find(|hop| line_step(hop)).expect("the receiver's step");
+        let waited = hops
+            .iter()
+            .find(|hop| hop.kind == HopKind::Mailbox && hop.process.kind == step.process.kind && hop.op == step.op)
+            .expect("the receiver's mailbox hop");
+        assert!(step.op.is_some(), "{step:?}");
+        assert!(waited.t_out_ns >= Some(waited.t_in_ns), "{waited:?}");
+        assert!(waited.seq < step.seq, "{hops:?}");
+    }
+
+    struct Unread;
+
+    impl LazySource for Unread {
+        fn read(&self, file: &str) -> Result<LazyProgram, String> {
+            Err(format!("{file}: not read by this test"))
+        }
+    }
+
+    #[test]
+    fn a_loaded_listener_its_guard_refuses_is_a_refused_hop_beside_the_counted_fanout() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        let schema = from_json_value(&json!({ "name": "guarded", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Emitter", "emits": [{ "event": "PING" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", {}]] }] } },
+                { "name": "Hear",
+                  "listens": [{ "event": "PING", "triggers": "HEARD", "guard": ["=", "@payload.ok", true], "source": { "kind": "any" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "HEARD" }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }, { "ref": "Hear" }] }] }] }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        kernel.program_turn().dispatch("Emitter", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+        let hops = subscription.take_all().expect("hops").hops;
+        let fanout = hops.iter().find(|hop| hop.kind == HopKind::Fanout && hop.event.as_deref() == Some("PING")).expect("fanout");
+        assert_eq!(fanout.listeners, Some(1));
+        let skipped = hops.iter().find(|hop| hop.kind == HopKind::ListenerSkipped).expect("skipped");
+        assert_eq!(skipped.trait_name.as_deref(), Some("Hear"));
+        assert_eq!(skipped.outcome, HopOutcome::Refused);
+        assert_eq!(skipped.reason, Some(HopReason::ListenGuardRefused));
+        assert_eq!(skipped.declared_by.kind, DeclaredKind::Guard);
+        assert_eq!((skipped.event.as_deref(), skipped.declared_by.event.as_deref()), (Some("PING"), Some("PING")));
+    }
+
+    #[test]
+    fn a_listener_its_guard_leaves_out_is_a_skipped_hop_naming_the_guard() {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+        kernel.set_lazy_source(Arc::new(Unread));
+        let listens = json!([{ "event": "PING", "triggers": "HEARD", "guard": ["=", "@payload.ok", true], "source": { "kind": "any" } }]);
+        let schema = from_json_value(&json!({ "name": "App", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Emitter",
+                    "emits": [{ "event": "PING" }],
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", {}]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }] }],
+            "lazyPages": [{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb",
+                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": listens }] }] }))
+        .unwrap();
+        kernel.register_schema(schema).unwrap();
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        kernel.program_turn().dispatch("Emitter", None, "GO", from_json_value(&json!({})).unwrap()).unwrap();
+        let hops = subscription.take_all().expect("hops").hops;
+        let skipped = hops.iter().find(|hop| hop.kind == HopKind::ListenerSkipped).expect("skipped");
+        assert_eq!(skipped.trait_name.as_deref(), Some("Hear"));
+        assert_eq!((skipped.outcome, skipped.reason), (HopOutcome::Refused, Some(HopReason::ListenGuardRefused)));
+        assert_eq!(skipped.declared_by.kind, DeclaredKind::Guard);
+        assert_eq!((skipped.event.as_deref(), skipped.declared_by.event.as_deref()), (Some("PING"), Some("PING")));
+    }
+}

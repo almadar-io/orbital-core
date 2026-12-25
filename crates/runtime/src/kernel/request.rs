@@ -96,9 +96,16 @@ pub struct RequestRun {
     pub(crate) posted_to: Option<Arc<[String]>>,
     /// The admitted session, held for the run's life: a scratch session's frames go when it drops.
     _admitted: RequestSession,
+    op: Option<OpId>,
 }
 
 impl RequestRun {
+    /// The operation the request belongs to, which the turn that steps the run enters ([`crate::kernel::Turn::enter_op`]);
+    /// `None` while nobody reads hops.
+    pub fn op(&self) -> Option<OpId> {
+        self.op
+    }
+
     /// What the turn that steps this run is told of its caller ([`crate::kernel::Turn::posted_to`]).
     pub fn posted_to(&self) -> Option<Arc<[String]>> {
         self.posted_to.clone()
@@ -339,6 +346,65 @@ impl crate::kernel::Turn<'_> {
     /// asks for, the carried states and rows, the payload check, and the plan. A request that fails before the
     /// orbital is known leaves no session and no mount behind.
     pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
+        // A turn already in an operation (a step's own dispatch, a stream item, a completion) keeps it.
+        let op = self.thread_op().or_else(|| self.kernel().root_op());
+        let began = self.kernel().hop_clock();
+        // The run the door builds is the request's own work: it is built inside the request's operation.
+        let entered = op.filter(|_| self.thread_op().is_none()).map(|op| self.enter_op(op));
+        let opened = self.open_request_in(op, orbital, request, caller);
+        drop(entered);
+        if let Some(began) = began {
+            self.door_hop(op, began, request, &opened);
+        }
+        opened
+    }
+
+    /// The door's hop for one request: run, answered at the door, or refused, with the refusal's code.
+    fn door_hop(&self, op: Option<OpId>, began: u64, request: &EventRequest, opened: &Result<Opened, RequestFailure>) {
+        use super::hop::{HopFacts, HopKind, HopOutcome, HopProcess, HopProcessKind, HopReason};
+        let (outcome, name) = match opened {
+            Ok(Opened::Run(_)) => (HopOutcome::Ok, None),
+            Ok(Opened::Answered(answer)) if answer.success => (HopOutcome::Ok, None),
+            Ok(Opened::Answered(_)) => (HopOutcome::Refused, None),
+            Err(failure) => (HopOutcome::Refused, Some(failure.code)),
+        };
+        // The door is before any process: the kind says whose request it is, and it carries no process mark.
+        let kind = if request.client_id.is_some() { HopProcessKind::Session } else { HopProcessKind::Program };
+        let process = HopProcess { kind, ordinal: 0 };
+        let reason = (outcome == HopOutcome::Refused).then_some(HopReason::RequestRefused);
+        // A request's strings are a client's: one is named only when the program declares it.
+        let (trait_name, event) = match opened {
+            Ok(Opened::Run(run)) => {
+                let program = self.kernel().program();
+                let declares = |name: &str| {
+                    program.trait_definitions.get(name).is_some_and(|definition| {
+                        let machine = &definition.state_machine;
+                        machine.transitions.iter().any(|arm| arm.event == request.event)
+                            || machine.events.iter().flatten().any(|declared| declared.key == request.event)
+                    })
+                };
+                let target = request.target_trait.as_deref();
+                let declared = match (target, &run.plan) {
+                    (Some(name), _) => declares(name),
+                    (None, RequestPlan::Discover { handlers, .. }) => handlers.iter().any(|name| declares(name)),
+                    (None, RequestPlan::Mount { seeds, .. }) => seeds.iter().any(|seed| declares(&seed.r#trait)),
+                    (None, _) => false,
+                };
+                (target.filter(|_| declared), declared.then_some(request.event.as_str()))
+            }
+            _ => (None, None),
+        };
+        // The browser chooses this text: only its own shape, `<boot in hex>:<number>`, is ever written into a hop.
+        let client_ref = request.client_ref.as_deref().filter(|text| {
+            text.split_once(':').is_some_and(|(boot, n)| {
+                (1..=16).contains(&boot.len()) && boot.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=20).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+            })
+        });
+        let facts = HopFacts { trait_name, event, name, client_ref, t_in_ns: Some(began), t_out_ns: Some(super::hop::now_ns()), outcome, reason, ..Default::default() };
+        self.kernel().hop_of(HopKind::Door, op, process, facts);
+    }
+
+    fn open_request_in(&self, op: Option<OpId>, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
         let route = || {
             self.kernel().ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
             self.kernel().get_orbital(orbital).ok_or_else(|| RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")))
@@ -445,7 +511,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let posted_to = (outside || !addressed.is_empty()).then(|| Arc::<[String]>::from(addressed));
-        Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, posted_to, _admitted: admitted })))
+        Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, posted_to, _admitted: admitted, op })))
     }
 
     /// The answer to an opened request, from the outcomes its dispatch made: the response folded from them, the frames

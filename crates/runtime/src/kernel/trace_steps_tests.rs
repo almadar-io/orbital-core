@@ -45,6 +45,66 @@ fn save(kernel: &RuntimeKernel, text: &str) {
 }
 
 #[test]
+fn off_an_unwanted_observer_is_never_asked_and_no_steps_are_held() {
+    let kernel = kernel();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = || {
+        let asked = Arc::clone(&asked);
+        Box::new(move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }) as Box<dyn Fn() -> bool + Send + Sync>
+    };
+    kernel.set_dispatch_observer(Some(Arc::new(crate::dispatch_trace::DispatchObserver {
+        connect: Box::new(|_| {}),
+        enabled: counting(),
+        cost: counting(),
+        steps: counting(),
+        completed: Box::new(|_| panic!("nothing wants a record")),
+    })));
+    save(&kernel, "first");
+    assert_eq!(kernel.settings.trace_switch.read(), (false, false));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(kernel.trace_steps.lock().is_empty());
+}
+
+#[test]
+fn off_a_feed_turned_on_records_and_turned_off_clears_the_switch() {
+    let (kernel, feed) = traced();
+    feed.set_steps(true);
+    assert_eq!(kernel.settings.trace_switch.read(), (true, false));
+    save(&kernel, "first");
+    assert_eq!(feed.take_views().len(), 1);
+    assert_eq!(kernel.settings.trace_switch.read(), (true, false), "the dispatch released its steps");
+    feed.set_on(false);
+    assert_eq!(kernel.settings.trace_switch.read(), (false, false));
+}
+
+#[test]
+fn off_a_consumer_gone_mid_dispatch_leaves_no_steps_held() {
+    let kernel = kernel();
+    let switch: Arc<std::sync::OnceLock<Arc<crate::dispatch_trace::TraceSwitch>>> = Arc::default();
+    let connected = Arc::clone(&switch);
+    let leaving = Arc::clone(&switch);
+    kernel.set_dispatch_observer(Some(Arc::new(crate::dispatch_trace::DispatchObserver {
+        connect: Box::new(move |switch| {
+            switch.want(true);
+            assert!(connected.set(switch).is_ok());
+        }),
+        enabled: Box::new(|| true),
+        cost: Box::new(|| false),
+        steps: Box::new(move || {
+            leaving.get().expect("connected").want(false);
+            true
+        }),
+        completed: Box::new(|_| panic!("the consumer left")),
+    })));
+    save(&kernel, "first");
+    assert_eq!(kernel.settings.trace_switch.read(), (false, false));
+    assert!(kernel.trace_steps.lock().is_empty());
+}
+
+#[test]
 fn steps_a_stream_asking_for_steps_sees_each_seed_as_the_request_that_replays_it() {
     let (kernel, feed) = traced();
     feed.set_steps(true);

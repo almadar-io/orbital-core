@@ -8,15 +8,41 @@ pub(crate) use turn::{addresses, step_authority_of};
 
 const SCRATCH_PREFIX: &str = "scratch-";
 
-/// The dispatch a piece of work belongs to: the id its run was started under, the reference a reply is matched by.
+/// The operation a piece of work belongs to: the kernel that numbered it and its number in that kernel's run sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct DispatchRef(u64);
+pub struct OpId {
+    kernel: u32,
+    n: core::num::NonZeroU64,
+}
 
-impl DispatchRef {
-    pub(crate) fn of(id: u64) -> Self {
-        DispatchRef(id)
+impl OpId {
+    pub(crate) fn of(n: u64) -> Self {
+        OpId { kernel: 0, n: core::num::NonZeroU64::new(n).expect("the run sequence starts at 1") }
     }
 
+    /// The same number, minted by the kernel numbered `kernel`.
+    pub(crate) fn in_kernel(self, kernel: u32) -> Self {
+        OpId { kernel, ..self }
+    }
+
+    const UNTRACED: u32 = 1 << 31;
+
+    pub fn kernel(&self) -> u32 {
+        self.kernel & !Self::UNTRACED
+    }
+
+    /// The same operation, writing no hops: whatever inherits the id inherits this.
+    pub(crate) fn untraced(self) -> Self {
+        OpId { kernel: self.kernel | Self::UNTRACED, ..self }
+    }
+
+    pub fn is_untraced(&self) -> bool {
+        self.kernel & Self::UNTRACED != 0
+    }
+
+    pub fn number(&self) -> u64 {
+        self.n.get()
+    }
 }
 
 /// Who a dispatch runs for: the session it was started in and the viewer that asked for it. The run carries it from
@@ -50,8 +76,8 @@ pub(crate) struct RunContext {
     now: f64,
     /// The dispatch's locale when the context was sent or called.
     locale: Option<Arc<String>>,
-    /// The dispatch the work belongs to; a unit a run sends or calls keeps its sender's.
-    dispatch: Option<DispatchRef>,
+    /// The operation the work belongs to; a unit a run sends or calls keeps its sender's.
+    op: Option<OpId>,
     /// The ledger of the step the unit runs in: the asks the unit makes are journaled in it. A context a host keeps, or a
     /// delivery's, holds none; the step that enters it mints its own.
     step: Option<super::resumable::StepHandle>,
@@ -86,7 +112,7 @@ impl std::fmt::Debug for RunContext {
             .field("seam", &self.seam)
             .field("now", &self.now)
             .field("locale", &self.locale)
-            .field("dispatch", &self.dispatch)
+            .field("op", &self.op)
             .finish()
     }
 }
@@ -206,9 +232,9 @@ impl RunContext {
         RunContext { locale: locale.map(Arc::new), ..self }
     }
 
-    /// This context as the work of the dispatch `dispatch`.
-    pub(crate) fn of_dispatch(self, dispatch: DispatchRef) -> Self {
-        RunContext { dispatch: Some(dispatch), ..self }
+    /// This context as the work of the operation `op`.
+    pub(crate) fn with_op(self, op: Option<OpId>) -> Self {
+        RunContext { op, ..self }
     }
 
     /// The context one unit steps in: its session and asker, who the run steps as, and the role of the unit itself.
@@ -312,7 +338,7 @@ impl RunContext {
             seam: self.seam,
             now: self.now,
             locale: self.locale.clone(),
-            dispatch: self.dispatch,
+            op: self.op,
             step: self.step.clone(),
             lineage: self.lineage.clone(),
             self_steps: self.self_steps.clone(),
@@ -366,10 +392,9 @@ impl RunContext {
         self.locale.as_deref()
     }
 
-    /// The dispatch the work belongs to.
-    #[cfg(test)]
-    pub(crate) fn dispatch(&self) -> Option<DispatchRef> {
-        self.dispatch
+    /// The operation the work belongs to.
+    pub(crate) fn op(&self) -> Option<OpId> {
+        self.op
     }
 
     pub(crate) fn host(&self) -> Option<&super::owners::HostHandle> {
@@ -784,7 +809,7 @@ impl crate::kernel::Turn<'_> {
         let identity = self.starting_identity(asker.as_ref().or(session.as_ref()));
         let scratch = if self.starts_in_its_scratch() { std::sync::OnceLock::from(self.scratch()) } else { std::sync::OnceLock::new() };
         let (now, locale) = self.stamp();
-        let context = RunContext { session, asker, asker_row: self.thread_asker_row(), host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale: locale.map(Arc::new), dispatch: self.thread_dispatch(), lineage: self.thread_lineage(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), scratch, ..RunContext::default() };
+        let context = RunContext { session, asker, asker_row: self.thread_asker_row(), host: self.host_handle(), identity: Some(identity), seam: self.on_seam(), now, locale: locale.map(Arc::new), op: self.thread_op(), lineage: self.thread_lineage(), self_steps: self.thread_self_steps(), posted_to: self.thread_posted_to(), scratch, ..RunContext::default() };
         self.kernel().fix_starting_view(&context);
         context
     }
@@ -1113,11 +1138,11 @@ mod program_step_tests {
     }
 
     fn sourced() -> RunContext {
-        RunContext::unit(Some(Arc::from("s1")), None, None, false, false).stamped(7.0, Some("ar".to_string())).of_dispatch(DispatchRef::of(9))
+        RunContext::unit(Some(Arc::from("s1")), None, None, false, false).stamped(7.0, Some("ar".to_string())).with_op(Some(OpId::of(9)))
     }
 
-    fn carried(context: &RunContext) -> (f64, Option<&str>, Option<DispatchRef>) {
-        (context.now(), context.locale().map(String::as_str), context.dispatch())
+    fn carried(context: &RunContext) -> (f64, Option<&str>, Option<OpId>) {
+        (context.now(), context.locale().map(String::as_str), context.op())
     }
 
     #[test]
@@ -1125,7 +1150,7 @@ mod program_step_tests {
         let kernel = kernel();
         let source = Arc::new(sourced());
         let identity = kernel.program_turn().starting_identity(None);
-        let want = (7.0, Some("ar"), Some(DispatchRef::of(9)));
+        let want = (7.0, Some("ar"), Some(OpId::of(9)));
         let built = [
             ("copied", source.copied()),
             ("as_run", source.as_run(false, Arc::clone(&identity))),
@@ -1161,7 +1186,7 @@ mod program_step_tests {
         *turn.scratch().dispatch_now.write() = Some(5.0);
         let _locale = turn.enter_locale(Some("fr")).expect("a program declaring no locales accepts any");
         let unit = RunContext::unit(None, None, None, false, false);
-        let want = (5.0, Some("fr"), Some(DispatchRef::of(9)));
+        let want = (5.0, Some("fr"), Some(OpId::of(9)));
         let built = [
             ("envelope", turn.envelope()),
             ("envelope_in", turn.envelope_in(Some(Arc::from("s2")))),
@@ -1181,7 +1206,7 @@ mod program_step_tests {
         *turn.scratch().dispatch_now.write() = Some(5.0);
         let unit = RunContext::unit(None, None, None, false, false);
         for (builder, context) in [("envelope", turn.envelope()), ("carrier", turn.carrier(&unit)), ("starting_context", Arc::new(turn.starting_context()))] {
-            assert_eq!((context.dispatch(), context.now()), (None, 5.0), "{builder}");
+            assert_eq!((context.op(), context.now()), (None, 5.0), "{builder}");
         }
     }
 
@@ -1204,16 +1229,62 @@ mod program_step_tests {
         let _unit = turn.enter_unit(Arc::new(sourced()));
         let sent = turn.carrier(&RunContext::unit(None, None, None, false, false));
         let called = sent.as_run(true, identity);
-        assert_eq!(called.dispatch(), Some(DispatchRef::of(9)), "the called unit's work is attributed to its caller's dispatch");
+        assert_eq!(called.op(), Some(OpId::of(9)), "the called unit's work is attributed to its caller's operation");
         assert!(called.is_called());
     }
 
     #[test]
-    fn control_a_dispatch_started_fresh_names_its_own() {
+    fn a_run_started_on_a_turn_with_no_operation_is_in_none() {
         let kernel = kernel();
         let (first, second) = (kernel.program_turn().idle_continuation(), kernel.program_turn().idle_continuation());
-        assert_eq!(first.run.dispatch(), Some(DispatchRef::of(first.run.dispatch_id())));
-        assert_ne!(first.run.dispatch(), second.run.dispatch(), "two dispatches share no reference");
+        assert_eq!((first.run.op(), second.run.op()), (None, None), "no number is made up for work nobody rooted");
+        assert_ne!(first.run.dispatch_id(), second.run.dispatch_id(), "control: each run still has its own number");
+    }
+
+    #[test]
+    fn a_root_is_numbered_only_while_someone_reads_hops() {
+        let kernel = kernel();
+        assert_eq!(kernel.root_op(), None);
+        let reader = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(4).unwrap(), Box::new(|| {}));
+        let (first, second) = (kernel.root_op(), kernel.root_op());
+        assert!(first.is_some() && first != second, "control: read, each root is its own operation");
+        drop(reader);
+        assert_eq!(kernel.root_op(), None);
+    }
+
+    #[test]
+    fn a_run_started_on_a_minted_operation_keeps_it_and_is_not_unrooted() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let op = kernel.mint_op();
+        let _root = turn.enter_unit(Arc::new(RunContext::default().with_op(Some(op))));
+        let started = turn.idle_continuation();
+        assert_eq!(started.run.op(), Some(op));
+    }
+
+    #[test]
+    fn a_run_nothing_rooted_begins_its_own_operation_while_hops_are_read_and_says_so() {
+        let kernel = kernel();
+        let reader = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(8).unwrap(), Box::new(|| {}));
+        let (first, second) = (kernel.program_turn().idle_continuation(), kernel.program_turn().idle_continuation());
+        assert!(first.run.op().is_some() && first.run.op() != second.run.op(), "two runs share no operation");
+        let hops: Vec<_> = reader.take_all().into_iter().flat_map(|batch| batch.hops).collect();
+        let flagged: Vec<_> = hops.iter().filter(|hop| hop.reason == Some(super::hop::HopReason::Unrooted)).map(|hop| hop.op).collect();
+        assert_eq!(flagged, vec![first.run.op(), second.run.op()]);
+    }
+
+    #[test]
+    fn a_delivery_a_call_and_a_completion_share_the_roots_operation() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let identity = turn.starting_identity(None);
+        let op = kernel.mint_op();
+        let _root = turn.enter_unit(Arc::new(RunContext::default().with_op(Some(op))));
+        let sent = turn.envelope();
+        let delivered = sent.as_run(false, Arc::clone(&identity));
+        let called = sent.as_run(true, identity);
+        let completed = called.resumed_as(None, None, false, false, false);
+        assert_eq!([delivered.op(), called.op(), completed.op()], [Some(op); 3]);
     }
 }
 
@@ -1281,7 +1352,7 @@ impl crate::kernel::Turn<'_> {
             seam: self.on_seam(),
             now,
             locale: locale.map(Arc::new),
-            dispatch: self.thread_dispatch(),
+            op: self.thread_op(),
             lineage: self.thread_lineage(),
             self_steps: self.thread_self_steps(),
             posted_to: self.thread_posted_to(),
@@ -1297,6 +1368,11 @@ impl crate::kernel::Turn<'_> {
     /// [`Self::envelope`] for a message whose work steps in `session` (`None` the program session), not in this turn's.
     pub(in crate::kernel) fn envelope_in(&self, session: Option<Arc<str>>) -> Arc<RunContext> {
         Arc::new(self.birth_context().in_session(session))
+    }
+
+    /// [`Self::envelope_in`] for work that begins an operation of its own in `session`.
+    pub(in crate::kernel) fn root_envelope_in(&self, session: Option<Arc<str>>) -> Arc<RunContext> {
+        Arc::new(self.birth_context().in_session(session).with_op(self.kernel().root_op()))
     }
 
     /// The context a unit this turn steps sends or calls with: `unit`'s viewer, and the role, identity, host scope, stamp,

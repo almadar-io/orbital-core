@@ -180,7 +180,7 @@
     fn fill_mailbox(pool: &OwnerPool, id: &ProcessId) {
         pool.procs.with_or_new(id, |proc| {
             proc.queued = true;
-            proc.queue.extend((0..MAILBOX_BOUND).map(|_| Queued { message: tick_message(), owed: None }));
+            proc.queue.extend((0..MAILBOX_BOUND).map(|_| Queued { message: tick_message(), owed: None, put_ns: 0 }));
         });
     }
 
@@ -256,8 +256,8 @@
         {
             pool.procs.with_or_new(&id, |proc| {
                 proc.queued = true;
-                proc.queue.push_back(Queued { message: first, owed: None });
-                proc.queue.push_back(Queued { message: second, owed: None });
+                proc.queue.push_back(Queued { message: first, owed: None, put_ns: 0 });
+                proc.queue.push_back(Queued { message: second, owed: None, put_ns: 0 });
             });
         }
         let order: Vec<String> = pool.procs.with(&id, |proc| proc.messages().map(|message| match message {
@@ -434,7 +434,7 @@
             for row in ["k1", other.as_str()] {
                 pool.procs.with_or_new(&line(row), |proc| {
                     proc.queued = true;
-                    proc.queue.push_back(Queued { message: deliver(row), owed: None });
+                    proc.queue.push_back(Queued { message: deliver(row), owed: None, put_ns: 0 });
                 });
             }
         }
@@ -731,7 +731,7 @@
     }
 
     fn fill_store_call(pool: &OwnerPool, messages: usize) {
-        pool.procs.with(&frame("store-full"), |proc| proc.queue.extend((0..messages).map(|_| Queued { message: refused_completion("k"), owed: None }))).expect("the held frame");
+        pool.procs.with(&frame("store-full"), |proc| proc.queue.extend((0..messages).map(|_| Queued { message: refused_completion("k"), owed: None, put_ns: 0 }))).expect("the held frame");
     }
 
     fn clear_store_call(pool: &OwnerPool) {
@@ -769,7 +769,7 @@
             for (id, row) in [(&earlier, "k1"), (&later, "k2")] {
                 pool.procs.with_or_new(id, |proc| {
                     proc.queued = true;
-                    proc.put(OwnerMessage::Deliver(Box::new(SentUnit::resting_at("Line", row))), Deposit::PastBound, None);
+                    proc.put(OwnerMessage::Deliver(Box::new(SentUnit::resting_at("Line", row))), Deposit::PastBound, None, 0);
                 });
             }
         }
@@ -777,7 +777,7 @@
         let ranks = || runs.iter().map(|run| run.rank()).collect::<Vec<u8>>();
         assert_eq!(ranks(), [1, 1]);
         let resume = YieldedTurn { continuation: kernel.program_turn().idle_continuation(), held: None, what: "rest".into(), viewer: false, completion: false, session_turn: None, abandoned: false, resume: Some(Resume { landed_ns: 0 }), parked_ns: 0, asked: None, origin: Origin::root() };
-        pool.procs.with(&later, |proc| proc.put(OwnerMessage::Continue(Box::new(resume), None), Deposit::PastBound, None)).expect("the later mailbox");
+        pool.procs.with(&later, |proc| proc.put(OwnerMessage::Continue(Box::new(resume), None), Deposit::PastBound, None, 0)).expect("the later mailbox");
         assert_eq!(ranks(), [1, 0]);
         assert_eq!(super::super::scheduler::pick::pick((0usize..).zip(ranks().into_iter().zip(0u64..))), Some(1), "the mailbox the resume reached runs before the earlier one");
         pool.procs.with(&later, |proc| proc.take(1)).expect("the later mailbox");
@@ -1012,7 +1012,7 @@
         let row = line("k1");
         pool.procs.with_or_new(&row, |proc| {
             proc.queued = true;
-            proc.put(tick_message(), Deposit::PastBound, None);
+            proc.put(tick_message(), Deposit::PastBound, None, 0);
         });
         let turn = row_turn(&kernel, "k1");
         let rest = parked_turn(kernel.program_turn().idle_continuation());
@@ -2087,7 +2087,7 @@
             kernel.serve_owners(Arc::downgrade(&serving));
             pool.procs.with_or_new(&ProcessId::Program, |proc| {
                 proc.queued = true;
-                proc.put(booked_completion(ProcessId::Program, None), Deposit::PastBound, None);
+                proc.put(booked_completion(ProcessId::Program, None), Deposit::PastBound, None, 0);
             });
             // As a scheduler runs it: again while the turn says more can run.
             if matches!(pool.drain_turn(&ProcessId::Program, 1), TurnEnd::More) {

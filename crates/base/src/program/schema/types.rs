@@ -190,6 +190,18 @@ pub struct OrbitalSchema {
     /// the client kernel runs each dispatch's cascade itself.
     #[serde(rename = "dispatchKernel", default, skip_serializing_if = "Option::is_none")]
     pub dispatch_kernel: Option<DispatchKernel>,
+
+    /// The trace a client of this program keeps of its own hops (`program/open { trace }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<ProgramTrace>,
+}
+
+/// How many hops a client program keeps, and how often it hands them over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProgramTrace {
+    pub capacity: core::num::NonZeroUsize,
+    pub every_ms: u64,
 }
 
 /// The `.lolo` kernel a client program dispatches through: `trait` runs each client dispatch, and `mount` lists the traits

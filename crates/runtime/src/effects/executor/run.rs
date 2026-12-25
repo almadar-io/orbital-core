@@ -2,6 +2,10 @@
 
 use super::*;
 
+fn asks_hops(args: &[Value]) -> bool {
+    args.first().and_then(|o| o.get_path("hops")).as_deref().and_then(Value::as_bool) == Some(true)
+}
+
 impl EffectExecutor {
     /// Execute an effect: through the handlers as the step `ctx` belongs to sees the host, when it belongs to one.
     pub fn execute(&self, effect: &Effect, ctx: &BindingContext) -> EffectResult {
@@ -22,6 +26,13 @@ impl EffectExecutor {
                 let client = self.environment.is_client();
                 match self.trace_site(args) {
                     Err(reason) => return EffectResult::failed(effect.clone(), &reason),
+                    // Refused here, not in `trace_site`: a host replaying the step still reads its site as the browser's.
+                    Ok(RunsOn::Client) if asks_hops(args) => {
+                        return EffectResult::failed(
+                            effect.clone(),
+                            "program/live trace: the traits it observes run in the browser, which serves no hops; `hops: true` observes server traits or none",
+                        )
+                    }
                     Ok(RunsOn::Client) if client => return self.ask_client_host(effect.clone()),
                     Ok(RunsOn::Client) => {
                         return EffectResult::failed(
@@ -193,12 +204,17 @@ impl EffectExecutor {
 
     /// Where a trace subscription runs (EXEC-DIST-14): on the client when every trait it names is client-run, on the
     /// server when every one is server-awaited; a mix, an empty list or a name no trait has is refused by name.
+    /// `hops: true` with no `traits` observes no trait: its host is the server.
     pub(crate) fn trace_site(&self, args: &[Value]) -> Result<RunsOn, String> {
+        let option = |name: &str| args.first().and_then(|o| o.get_path(name));
+        let traits = option("traits");
+        if traits.is_none() && asks_hops(args) {
+            return Ok(RunsOn::Server);
+        }
         let modes = self
             .trait_modes
             .as_ref()
             .ok_or("program/live trace: this kernel has no trait table to place it by")?;
-        let traits = args.first().and_then(|o| o.get_path("traits"));
         let names: Vec<&str> = match traits.as_deref() {
             Some(Value::Array(items)) => items.as_boxed().unwrap_or(&[]).iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),

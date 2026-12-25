@@ -2,6 +2,7 @@ use orbital_core_base::json_value::{from_json_str, from_json_value};
 use super::*;
 use crate::support::client::{Client, Settled};
 use crate::entity_source::EntitySource;
+use crate::kernel::hop::HopKind;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::ValueMap;
 use std::collections::HashMap;
@@ -4259,6 +4260,152 @@ fn merged(responses: Vec<EventResponse>) -> EventResponse {
 /// What an input painted here and everything its answers added.
 fn whole(settled: Settled) -> EventResponse {
     merged(settled.local.into_iter().chain(settled.added).collect())
+}
+
+/// `LocalToggle` owes its persist to the host; `Watcher` hears the host's `SAVED` when the answer folds.
+fn click_answered_to_a_listener() -> Client {
+    let toggle = serde_json::json!({
+        "name": "LocalToggle", "linkedEntity": "Note", "dispatch": "client",
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }, { "name": "created" }],
+            "transitions": [{ "from": "idle", "to": "created", "event": "CREATE",
+                "effects": [["persist", "create", "Note", {}]] }]
+        }
+    });
+    let watcher = serde_json::json!({
+        "name": "Watcher", "dispatch": "client",
+        "listens": [{ "event": "SAVED", "triggers": "HEARD", "source": { "kind": "trait", "trait": "LocalToggle" } }],
+        "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
+            "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD" }]
+        }
+    });
+    let answer = EventResponse {
+        success: true,
+        emitted_events: vec![EmittedEvent {
+            external: None,
+            event: "SAVED".into(),
+            payload: None,
+            source: Some(BusEventSource { orbital: Some("Main".into()), r#trait: Some("LocalToggle".into()), ..Default::default() }),
+        }],
+        ..Default::default()
+    };
+    let bridge: Arc<dyn ServerBridge> = Arc::new(ScriptedBridge::new(vec![Ok(answer)]));
+    Client::new(schema_of(vec![orbital("Main", "Note", vec![toggle, watcher])]), Some(bridge)).unwrap()
+}
+
+#[test]
+fn a_click_and_the_fold_of_its_answer_are_one_operation() {
+    let kernel = click_answered_to_a_listener();
+    let subscription = kernel.embedded().kernel().hop_feed().subscribe(std::num::NonZeroUsize::new(256).unwrap(), Box::new(|| {}));
+    kernel.dispatch("LocalToggle", "CREATE", Value::Null).unwrap();
+    let hops = subscription.take_all().expect("hops").hops;
+    let stepped = |name: &str| hops.iter().find(|hop| hop.kind == HopKind::Step && hop.trait_name.as_deref() == Some(name));
+    let click = stepped("LocalToggle").expect("the click's step");
+    assert!(stepped("Watcher").is_some(), "control: the answer folded to its listener: {hops:?}");
+    assert!(click.op.is_some(), "{hops:?}");
+    assert!(hops.iter().all(|hop| hop.op == click.op), "{hops:?}");
+}
+
+#[test]
+fn control_a_click_nobody_watches_writes_no_hop() {
+    let kernel = click_answered_to_a_listener();
+    kernel.dispatch("LocalToggle", "CREATE", Value::Null).unwrap();
+    assert_eq!(kernel.snapshot_trait("Watcher", None).state, "heard", "control: the sequence ran");
+    let subscription = kernel.embedded().kernel().hop_feed().subscribe(std::num::NonZeroUsize::new(256).unwrap(), Box::new(|| {}));
+    assert!(subscription.take_all().is_none());
+}
+
+fn traced(mut schema: OrbitalSchema) -> OrbitalSchema {
+    schema.trace = Some(orbital_core_base::schema::types::ProgramTrace { capacity: std::num::NonZeroUsize::new(256).unwrap(), every_ms: 100 });
+    schema
+}
+
+/// One click answered on the port: the outs before the trace is due, the leg's `clientRef`, then the outs once due.
+fn clicked_on_the_port(schema: OrbitalSchema) -> (Vec<ClientOut>, Option<String>, Vec<ClientOut>) {
+    let port = ClientPort::new(schema, "port-test").unwrap();
+    port.post(add_invoice());
+    port.run(0);
+    let mut early = taken(&port);
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.run(0);
+    let posted = taken(&port);
+    let (ask, client_ref) = posted
+        .iter()
+        .find_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((*ask, leg.client_ref.clone())) } else { None })
+        .expect("the click posts its leg");
+    early.extend(posted);
+    port.post(ClientIn::Answer { ask, answer: ok_answer() });
+    port.run(0);
+    early.extend(taken(&port));
+    port.run(100);
+    (early, client_ref, taken(&port))
+}
+
+fn traced_hops(outs: &[ClientOut]) -> Vec<&crate::kernel::TraceHop> {
+    outs.iter().filter_map(|out| if let ClientOut::Traced { batch } = out { Some(&batch.hops) } else { None }).flatten().collect()
+}
+
+#[test]
+fn a_program_that_asks_for_a_trace_posts_its_hops_when_due() {
+    let (early, client_ref, due) = clicked_on_the_port(traced(books_schema()));
+    assert!(traced_hops(&early).is_empty(), "{early:?}");
+    assert!(early.iter().any(|out| matches!(out, ClientOut::NextWake { in_ms: Some(100) })), "{early:?}");
+    assert!(client_ref.is_some());
+    let hops = traced_hops(&due);
+    for kind in [HopKind::Door, HopKind::Ask, HopKind::Answer, HopKind::Applied, HopKind::PaintAsked] {
+        assert!(hops.iter().any(|hop| hop.kind == kind), "{kind:?}: {hops:?}");
+    }
+}
+
+#[test]
+fn control_a_program_with_no_trace_posts_no_hops_and_names_no_client_ref() {
+    let (early, client_ref, due) = clicked_on_the_port(books_schema());
+    assert!(!early.iter().chain(&due).any(|out| matches!(out, ClientOut::Traced { .. })), "{early:?} {due:?}");
+    assert_eq!(client_ref, None);
+}
+
+#[test]
+fn a_traced_clients_tick_is_one_operation_of_its_own() {
+    let port = mounted_traced_ticker();
+    let outs = woken_and_flushed(&port, 200);
+    let hops = traced_hops(&outs);
+    let op = hops.iter().find(|hop| hop.kind == HopKind::Effect).expect("the tick's effect hop").op;
+    assert!(op.is_some(), "{hops:?}");
+    // The frame's seal covers every tick of the frame, so it belongs to no one firing.
+    assert!(hops.iter().all(|hop| hop.op == op || (hop.kind == HopKind::Sealed && hop.op.is_none())), "{hops:?}");
+    let unrooted = Some(crate::kernel::HopReason::Unrooted);
+    assert!(hops.iter().all(|hop| hop.reason != unrooted), "{hops:?}");
+}
+
+#[test]
+fn control_two_ticks_are_two_operations() {
+    let port = mounted_traced_ticker();
+    let first = woken_and_flushed(&port, 200);
+    let second = woken_and_flushed(&port, 400);
+    let op = |outs: &[ClientOut]| traced_hops(outs).first().expect("the tick's hops").op.expect("rooted");
+    assert_ne!(op(&first), op(&second), "{first:?} {second:?}");
+}
+
+/// A traced ticker with its mount's hops already flushed.
+fn mounted_traced_ticker() -> ClientPort {
+    let port = ClientPort::new(traced(browser_store_ticker(serde_json::json!([["set", "@entity.saved", 1]]))), "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
+    port.run(0);
+    port.run(100);
+    taken(&port);
+    port
+}
+
+/// One woken tick at `now_ms`, and everything posted until its trace is due.
+fn woken_and_flushed(port: &ClientPort, now_ms: u64) -> Vec<ClientOut> {
+    port.post(ClientIn::Wake);
+    port.run(now_ms);
+    let mut outs = taken(port);
+    port.run(now_ms + 100);
+    outs.extend(taken(port));
+    outs
 }
 
 mod settled_1;

@@ -30,6 +30,7 @@ pub(crate) struct HostAsk {
 pub(crate) struct RunScope {
     pub(crate) session: Option<String>,
     pub(crate) locale: Option<String>,
+    pub(crate) op: Option<crate::kernel::OpId>,
 }
 
 /// A turn parked on the host's answers to its asks, by the token its flight names: it is parked in its process's
@@ -111,6 +112,7 @@ impl AskedTurn {
         askable.join.parked.turn.as_ref().map_or_else(RunScope::default, |turn| RunScope {
             session: turn.continuation.run.session().map(str::to_string),
             locale: turn.continuation.run.locale().map(str::to_string),
+            op: turn.continuation.run.op(),
         })
     }
 
@@ -856,6 +858,14 @@ pub(super) mod tests {
         let turn = kernel.program_turn();
         let _program = turn.enter_program_step(true);
         assert!(turn.hostless_completion_context(&turn.thread_context(), "k").program_step());
+    }
+
+    #[test]
+    fn a_host_less_completion_context_keeps_its_askers_operation() {
+        let kernel = kernel();
+        let op = kernel.mint_op();
+        let asking = crate::kernel::viewer_dispatch::RunContext::default().with_op(Some(op));
+        assert_eq!(kernel.program_turn().hostless_completion_context(&asking, "k").op(), Some(op));
     }
 
     #[test]

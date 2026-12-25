@@ -353,19 +353,19 @@ impl GuestHost for SteppingHost {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
         self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
-    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+    fn mount_later(&self, _: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
         done(Ok(Default::default()))
     }
     fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
         (ask.done)(Ok(Default::default()))
     }
-    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Ok(Value::Null))
     }
-    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
-    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
     fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
@@ -529,19 +529,19 @@ impl GuestHost for LaterHost {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
         self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
-    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+    fn mount_later(&self, _: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
         done(Ok(Default::default()))
     }
     fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
         *self.dispatched.lock().unwrap() = Some(ask.done);
     }
-    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         *self.held.lock().unwrap() = Some(done);
     }
-    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
-    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
     fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
@@ -674,19 +674,19 @@ impl GuestHost for MountLaterHost {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
         self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
-    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+    fn mount_later(&self, _: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
         *self.held.lock().unwrap() = Some(done);
     }
     fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
         (ask.done)(Ok(Default::default()))
     }
-    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Ok(Value::Null))
     }
-    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
-    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
     fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
@@ -976,11 +976,16 @@ fn walker_request() -> Value {
 
 /// `opener`'s `event`, dispatched on a thread of its own.
 fn act(opener: &Arc<RuntimeKernel>, event: &'static str, payload: Value) {
+    let entity = answered(opener, event, payload);
+    assert!(entity["refused"].is_null(), "{event}: {entity}");
+}
+
+/// [`act`], answering the opener's entity whether or not the ask was refused.
+fn answered(opener: &Arc<RuntimeKernel>, event: &'static str, payload: Value) -> serde_json::Value {
     let kernel = Arc::clone(opener);
     bounded(event, move || crate::support::door::run(&kernel.program_turn(), "Opener", None, event, payload).map(|_| ()).map_err(|e| e.to_string()))
         .unwrap_or_else(|why| panic!("{event}: {why}"));
-    let entity = opener_entity(opener);
-    assert!(entity["refused"].is_null(), "{event}: {entity}");
+    opener_entity(opener)
 }
 
 fn opened_guest(opener: &Arc<RuntimeKernel>) -> Arc<RuntimeKernel> {
@@ -1502,6 +1507,7 @@ fn row_item(entity: &str, row: serde_json::Value, target: LiveTarget, origin: &s
         target,
         dispatch: None,
         ran_as_ref: None,
+        op: None,
     }
 }
 
@@ -1698,7 +1704,7 @@ impl GuestHost for RunningHost {
     fn register(&self, schema: OrbitalSchema) -> Result<(), String> {
         self.kernel.reregister_schema(schema).map_err(|e| e.to_string())
     }
-    fn mount_later(&self, _: Option<&str>, _: Option<&str>, _: &[orbital_core_runtime::effects::response::MountSeed], _: Value, _: Option<&orbital_core_runtime::kernel::HostViewer>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
+    fn mount_later(&self, _: orbital_core_runtime::kernel::guest_hosting::GuestMount<'_>, done: orbital_core_runtime::kernel::guest_hosting::MountDone) {
         done(Ok(Default::default()))
     }
     fn dispatch_later(&self, ask: orbital_core_runtime::kernel::guest_hosting::GuestDispatch<'_>) {
@@ -1717,13 +1723,13 @@ impl GuestHost for RunningHost {
             Err(_) => done(Err("the dispatch was not sent".to_string())),
         }
     }
-    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn request_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
-    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn begin_leg_later(&self, _: &Value, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
-    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
+    fn inbound_later(&self, _: &orbital_core_base::value::ValueMap, _op: Option<orbital_core_runtime::kernel::OpId>, done: orbital_core_runtime::kernel::guest_hosting::GuestLegDone) {
         done(Err(no_leg()))
     }
     fn settle_leg_later(&self, _: &str, done: orbital_core_runtime::kernel::guest_hosting::SettleDone) {
@@ -1743,7 +1749,7 @@ impl GuestHost for RunningHost {
             Err(_) => done(Err("the step was not sent".to_string())),
         }
     }
-    fn begin_plain(&self, _: &[String], _: &str, _: Value, _: Option<&str>) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
+    fn begin_plain(&self, _: &[String], _: &str, _: Value, _: Option<&str>, _: Option<orbital_core_runtime::kernel::OpId>) -> Result<Value, orbital_core_runtime::effects::executor::SubstrateFailure> {
         self.legs.lock().unwrap().insert("leg-0".to_string(), Default::default());
         Ok(from_json_value(&json!({ "leg": "leg-0" })).unwrap())
     }
@@ -2105,7 +2111,7 @@ fn a_plain_leg_is_finished_only_by_the_asker_that_began_it() {
 fn a_plain_leg_the_kernel_never_began_is_refused_and_not_consumed() {
     let (opener, _handles, host) = telling_opener_with(None, None, true, false);
     let host = host.expect("a hosted guest");
-    host.begin_plain(&[], "WRITE", Value::Null, None).expect("the host opens a leg");
+    host.begin_plain(&[], "WRITE", Value::Null, None, None).expect("the host opens a leg");
     let answered = finished_by(&opener, "ana");
     assert!(answered["refused"].to_string().contains("no open plain leg"), "{answered}");
     assert!(host.legs.lock().unwrap().contains_key("leg-0"), "the host's leg was consumed");
@@ -2434,6 +2440,138 @@ fn a_frame_that_cannot_park_is_still_refused_guest_work_naming_its_op() {
         let got = opener_entity(&opener)["got"].clone();
         assert!(got.to_string().contains("kernel/submit: this host starts no guest kernels"), "{got}");
         assert_ne!(inner.program_turn().snapshot_trait("Walker", None).state, "touched", "{got}");
+    });
+}
+
+type TracedOpener = (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>, String);
+
+/// A served opener that asked to open `program` with `program/open`'s `trace` as given (`None`: no such option).
+fn opening_with_trace(program: serde_json::Value, trace: Option<serde_json::Value>) -> (Arc<RuntimeKernel>, Arc<KernelCompletionSink>, Arc<orbital_core_runtime::os_host::OsHandles>) {
+    let mut options = json!({ "integrations": "live" });
+    if let Some(trace) = trace {
+        options["trace"] = trace;
+    }
+    let on = |event: &str, effects: serde_json::Value| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    let routes = |success: &str| json!({ "emit": { "success": success, "failure": "REFUSED" } });
+    let opener: OrbitalSchema = from_json_value(&json!({
+        "name": "Opener", "typeContractVersion": 1,
+        "orbitals": [{ "name": "Main",
+            "entity": { "name": "Run", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Opener", "linkedEntity": "Run",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    on("OPEN", json!([["program/open", "@payload.program", options, routes("OPENED")]])),
+                    on("OPENED", json!([["set", "@entity.guest", "@payload.value.guest"]])),
+                    on("REFUSED", json!([["set", "@entity.refused", "@payload"]])),
+                    on("TELL", json!([["program/dispatch", "Sender.SEND_TOUCH", { "key": "k" }, { "guest": "@entity.guest" }, routes("TOLD")]])),
+                    on("TOLD", json!([["set", "@entity.told", true]]))
+                ] } }] }]
+    }))
+    .unwrap();
+    let (opener, sink, handles) = served(opener);
+    answered(&opener, "OPEN", from_json_value(&json!({ "program": program })).unwrap());
+    (opener, sink, handles)
+}
+
+/// [`opening_with_trace`] for an open that succeeds, and the guest's handle.
+fn traced_opener(program: serde_json::Value, trace: Option<serde_json::Value>) -> TracedOpener {
+    let (opener, sink, handles) = opening_with_trace(program, trace);
+    let entity = opener_entity(&opener);
+    let handle = entity["guest"].as_str().unwrap_or_else(|| panic!("the guest opened: {entity}")).to_string();
+    (opener, sink, handles, handle)
+}
+
+fn plain_guest() -> serde_json::Value {
+    serde_json::to_value(guest_program()).unwrap()
+}
+
+fn traced() -> Option<serde_json::Value> {
+    Some(json!({ "capacity": 64, "everyMs": 1000 }))
+}
+
+// The opener reads its guest's hops: a dispatch it sends keeps the opener's operation, and one begun in the guest is
+// numbered by the guest's kernel.
+#[test]
+fn an_opener_reads_the_hops_of_the_guest_it_opened_with_trace() {
+    within_five_seconds(|| {
+        let (opener, _sink, _handles, handle) = traced_opener(plain_guest(), traced());
+        let hops = opener.program_turn().guest_trace_source(&handle).unwrap();
+        // What the open itself wrote.
+        hops.take_all();
+        // The opener's work is numbered only while its own hops are read.
+        let opener_reader = opener.hop_feed().subscribe(std::num::NonZeroUsize::new(64).unwrap(), Box::new(|| {}));
+        act(&opener, "TELL", Value::Null);
+        let told = hops.take_all().expect("the guest's dispatch wrote hops").hops;
+        let opener_ops: Vec<_> = opener_reader.take_all().into_iter().flat_map(|batch| batch.hops).filter_map(|hop| hop.op).collect();
+        assert!(!told.is_empty(), "the guest's dispatch wrote hops");
+        assert!(told.iter().all(|hop| hop.op.is_some_and(|op| op.kernel() == 0 && opener_ops.contains(&op))), "{told:?} opener: {opener_ops:?}");
+
+        let guest = opener.guest_kernel(&handle).expect("the guest is open");
+        crate::support::door::run(&guest.program_turn(), "Sender", None, "SEND_TOUCH", from_json_value(&json!({ "key": "own" })).unwrap()).unwrap();
+        let own = hops.take_all().expect("the guest's own dispatch wrote hops").hops;
+        assert!(own.iter().all(|hop| hop.op.is_some_and(|op| op.kernel() == 1)), "{own:?}");
+    });
+}
+
+#[test]
+fn a_reader_that_subscribes_after_the_open_reads_the_hops_of_the_boot_mount() {
+    within_five_seconds(|| {
+        let mut program = plain_guest();
+        program["orbitals"][0]["traits"][0]["stateMachine"]["transitions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "from": "idle", "to": "idle", "event": "INIT" }));
+        let (opener, _sink, _handles, handle) = traced_opener(program, traced());
+        let hops = opener.program_turn().guest_trace_source(&handle).unwrap();
+        let opened = hops.take_all().expect("the open wrote hops").hops;
+        assert!(opened.iter().any(|hop| hop.trait_name.as_deref() == Some("Sender") && hop.event.as_deref() == Some("INIT")), "{opened:?}");
+    });
+}
+
+#[test]
+fn a_guests_hops_are_refused_to_another_session_a_second_reader_and_without_trace() {
+    within_five_seconds(|| {
+        let (opener, _sink, _handles, handle) = traced_opener(plain_guest(), traced());
+        let Err(refused) = opener.host_turn(Some("other")).guest_trace_source(&handle) else {
+            panic!("another session read the guest's hops");
+        };
+        assert!(refused.contains("belongs to the session that opened it"), "{refused}");
+        let reader = opener.program_turn().guest_trace_source(&handle).unwrap();
+        let Err(refused) = opener.program_turn().guest_trace_source(&handle) else {
+            panic!("two readers took the guest's hops");
+        };
+        assert!(refused.contains("already has a reader"), "{refused}");
+        drop(reader);
+        assert!(opener.program_turn().guest_trace_source(&handle).is_ok());
+
+        let (opener, _sink, _handles, handle) = traced_opener(plain_guest(), None);
+        let Err(refused) = opener.program_turn().guest_trace_source(&handle) else {
+            panic!("a guest opened without trace gave its hops");
+        };
+        assert!(refused.contains("not opened with `trace: { capacity, everyMs }`"), "{refused}");
+    });
+}
+
+#[test]
+fn a_trace_option_without_a_positive_capacity_opens_no_guest() {
+    within_five_seconds(|| {
+        let bad = [
+            json!({ "capacity": 0 }),
+            json!({ "capacity": -1 }),
+            json!({ "capacity": 1.5 }),
+            json!({}),
+            json!({ "capacity": 64 }),
+            json!({ "capacity": 64, "everyMs": 0 }),
+            json!({ "capacity": 0, "everyMs": 1 }),
+            json!({ "capacity": 64, "everyMs": 1, "extra": 1 }),
+            json!(true),
+        ];
+        for trace in bad {
+            let (opener, _sink, _handles) = opening_with_trace(plain_guest(), Some(trace.clone()));
+            let entity = opener_entity(&opener);
+            assert_eq!(entity["refused"]["kind"], "invalid", "{trace}: {entity}");
+            assert!(entity["refused"].to_string().contains("`trace` is `{ capacity, everyMs }`"), "{trace}: {entity}");
+            assert!(entity["guest"].is_null(), "{trace}: {entity}");
+        }
     });
 }
 

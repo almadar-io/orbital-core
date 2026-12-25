@@ -88,6 +88,7 @@ fn a_push_to_a_session_omits_an_unmounted_traits_frame_and_keeps_a_mounted_one()
         target: LiveTarget::Peers,
         dispatch: Some(HostDispatch { orbital_name: "Desk".to_string(), request: EventRequest::default(), response: Box::new(response()) }),
         ran_as_ref: None,
+        op: None,
     };
     assert!(kernel.live_item_for(&item("Hidden"), "page-1").is_none(), "an emit of an unmounted trait was pushed");
     let kept = kernel.live_item_for(&item("Shown"), "page-1").expect("the mounted trait's item is pushed");

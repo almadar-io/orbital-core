@@ -127,6 +127,38 @@ impl OwnerMessage {
         }
     }
 
+    /// The operation this message is part of, from the context it carries; `None` for a message that carries none.
+    pub(super) fn op(&self) -> Option<super::viewer_scope::OpId> {
+        match self {
+            OwnerMessage::Deliver(unit) => unit.context.op(),
+            OwnerMessage::Tick { context, .. } | OwnerMessage::DueTick { context, .. } | OwnerMessage::HostRun { context, .. } | OwnerMessage::Answer { context, .. } | OwnerMessage::EndSession { context, .. } => context.op(),
+            OwnerMessage::Completion(completion) => completion.context.op(),
+            OwnerMessage::Call(unit, _) => unit.op(),
+            OwnerMessage::Continue(turn, _) => turn.continuation.run.op(),
+            OwnerMessage::Dispatch(message) => message.thread.context.op(),
+            OwnerMessage::Pass(pass) => pass.context.op(),
+            OwnerMessage::Drop { .. } => None,
+        }
+    }
+
+    /// The message's kind, as a hop names it.
+    pub(super) fn kind_name(&self) -> &'static str {
+        match self {
+            OwnerMessage::Deliver(_) => "deliver",
+            OwnerMessage::Tick { .. } => "tick",
+            OwnerMessage::Completion(_) => "completion",
+            OwnerMessage::Call(..) => "call",
+            OwnerMessage::DueTick { .. } => "due-tick",
+            OwnerMessage::Continue(..) => "continue",
+            OwnerMessage::EndSession { .. } => "end-session",
+            OwnerMessage::Dispatch(_) => "dispatch",
+            OwnerMessage::Pass(_) => "pass",
+            OwnerMessage::HostRun { .. } => "host-run",
+            OwnerMessage::Answer { .. } => "answer",
+            OwnerMessage::Drop { .. } => "drop",
+        }
+    }
+
     /// The schedule point that records this message's start on the process `id` (P-058 recorded schedule).
     pub(super) fn point_in(&self, id: &ProcessId) -> String {
         self.recorded(id, true).point()
@@ -373,6 +405,8 @@ impl Drop for Owed {
 pub(super) struct Queued {
     pub(super) message: OwnerMessage,
     pub(super) owed: Option<Owed>,
+    /// When it was put, read only while hops are on; 0 otherwise.
+    pub(super) put_ns: u64,
 }
 
 /// One process's mailbox: its messages in arrival order, whether it is on a run queue or in a turn (it is on at most one,
@@ -482,11 +516,11 @@ impl Proc {
     }
 
     /// Put `message` in the mailbox where `how` says, with the hold it keeps on the session it works for.
-    pub(super) fn put(&mut self, message: OwnerMessage, how: Deposit, owed: Option<Owed>) {
+    pub(super) fn put(&mut self, message: OwnerMessage, how: Deposit, owed: Option<Owed>, put_ns: u64) {
         if Self::ranks_first(&message) {
             self.rank.store(RANK_FIRST, std::sync::atomic::Ordering::Release);
         }
-        let queued = Queued { message, owed };
+        let queued = Queued { message, owed, put_ns };
         let at = match how {
             Deposit::Bounded | Deposit::PastBound => return self.queue.push_back(queued),
             Deposit::Front => self.ahead,
@@ -945,7 +979,7 @@ impl OwnerPool {
     pub(super) fn turn_away(self: &Arc<Self>, id: &ProcessId, message: OwnerMessage, why: Turned) {
         match why {
             Turned::Full => self.end_unrun(None, id, message, Unrun::Refused),
-            Turned::Cycle => self.refuse_all(vec![(id.clone(), Queued { message, owed: None })]),
+            Turned::Cycle => self.refuse_all(vec![(id.clone(), Queued { message, owed: None, put_ns: 0 })]),
         }
     }
 
@@ -962,7 +996,7 @@ impl OwnerPool {
             }
         });
         // Off every lock: the dispatch is over for the session it named and for the mailbox it left.
-        for Queued { message, owed } in taken {
+        for Queued { message, owed, .. } in taken {
             drop(message);
             self.let_go(owed);
         }
@@ -1003,6 +1037,14 @@ impl OwnerPool {
     /// Put `message` in the mailbox of process `id`; `false` when the mailbox turned it away ([`Self::turn_away`]).
     pub(crate) fn mail(self: &Arc<Self>, id: ProcessId, message: OwnerMessage) -> bool {
         self.mail_as(id, message, Deposit::Bounded).is_ok()
+    }
+
+    /// [`Self::mail`], saying why a refused message was refused.
+    pub(crate) fn mail_or_reason(self: &Arc<Self>, id: ProcessId, message: OwnerMessage) -> Result<(), crate::kernel::hop::HopReason> {
+        self.mail_as(id, message, Deposit::Bounded).map_err(|why| match why {
+            Turned::Full => crate::kernel::hop::HopReason::MailboxFull,
+            Turned::Cycle => crate::kernel::hop::HopReason::WaitCycle,
+        })
     }
 
     pub(super) fn mail_as(self: &Arc<Self>, id: ProcessId, message: OwnerMessage, how: Deposit) -> Result<(), Turned> {
@@ -1117,7 +1159,8 @@ impl OwnerPool {
         if matches!(message, OwnerMessage::Pass(_)) {
             proc.pass_sent_ns = Some(super::scheduler::clock_ns());
         }
-        proc.put(message, how, owed);
+        let put_ns = if self.trace.hops_on() { super::hop::now_ns() } else { 0 };
+        proc.put(message, how, owed, put_ns);
         !std::mem::replace(&mut proc.queued, true)
     }
 
@@ -1125,10 +1168,10 @@ impl OwnerPool {
     pub(crate) fn take_event(&self, id: &ProcessId, except: &[String]) -> Option<(String, Value)> {
         let opener = self.held_for_opener.load(std::sync::atomic::Ordering::Acquire);
         let delivery = |message: &OwnerMessage| matches!(message, OwnerMessage::Deliver(sent) if !except.contains(&sent.item.event));
-        let Queued { message: taken, owed } = self.procs.with(id, |proc| {
+        let Queued { message: taken, owed, .. } = self.procs.with(id, |proc| {
             if opener {
                 let at = proc.opener_mail.iter().position(delivery)?;
-                proc.opener_mail.remove(at).map(|message| Queued { message, owed: None })
+                proc.opener_mail.remove(at).map(|message| Queued { message, owed: None, put_ns: 0 })
             } else {
                 let at = proc.messages().position(delivery)?;
                 proc.take(at)

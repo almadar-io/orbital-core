@@ -46,14 +46,14 @@ pub(crate) struct Kept<T> {
 pub(crate) type DeletedRows = Kept<DeletedRow>;
 
 #[cfg(feature = "std")]
-fn nonce() -> Option<u64> {
+pub(crate) fn nonce() -> Option<u64> {
     let mut bytes = [0u8; 8];
     getrandom::getrandom(&mut bytes).ok()?;
     Some(u64::from_le_bytes(bytes))
 }
 
 #[cfg(not(feature = "std"))]
-fn nonce() -> Option<u64> {
+pub(crate) fn nonce() -> Option<u64> {
     None
 }
 

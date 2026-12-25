@@ -319,6 +319,7 @@ fn a_panic_in_the_hosts_answerer_leaves_the_kernel_serving() {
 fn observer(armed: &Arc<AtomicBool>) -> Arc<DispatchObserver> {
     let armed = Arc::clone(armed);
     Arc::new(DispatchObserver {
+        connect: Box::new(|switch| switch.want(true)),
         enabled: Box::new(|| true),
         cost: Box::new(|| false),
         steps: Box::new(|| false),
@@ -477,6 +478,7 @@ fn a_crashed_dispatch_is_reported_to_the_dispatch_observer() {
     let seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
     let record = Arc::clone(&seen);
     bare.kernel.set_dispatch_observer(Some(Arc::new(DispatchObserver {
+        connect: Box::new(|switch| switch.want(true)),
         enabled: Box::new(|| true),
         cost: Box::new(|| false),
         steps: Box::new(|| false),

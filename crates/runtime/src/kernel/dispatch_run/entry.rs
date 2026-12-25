@@ -98,6 +98,9 @@ impl RuntimeKernel {
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, cause = %cause, "crashed: a dispatch panicked; it is dropped and the kernel serves the next one");
         let error = crate::kernel::call::Down::Crashed(format!("the dispatch panicked and was dropped: {cause}"));
         let observer = self.settings.dispatch_observer.get();
+        if let Some(dispatch_id) = crashed.filter(|_| self.settings.trace_switch.read().1) {
+            self.take_trace_steps(dispatch_id);
+        }
         if let (Some(dispatch_id), Some(observer)) = (crashed, observer) {
             let record = crate::dispatch_trace::DispatchTraceRecord { dispatch_id, seeds: Vec::new(), outcomes: Vec::new(), steps: None, error: Some(error.to_string()) };
             if let Err(again) = crate::kernel::owners::contained(|| if (observer.enabled)() { (observer.completed)(record) }) {
@@ -105,6 +108,14 @@ impl RuntimeKernel {
             }
         }
         error
+    }
+
+    fn take_trace_steps(&self, dispatch_id: u64) -> Option<Vec<crate::dispatch_trace::TraceStep>> {
+        let taken = self.trace_steps.lock().remove(&dispatch_id);
+        if taken.is_some() {
+            self.settings.trace_switch.release();
+        }
+        taken
     }
 
     /// The dispatches that crashed on the program's kernels.
@@ -201,13 +212,14 @@ impl RuntimeKernel {
                 waiting.resend = Some(resend.clone());
                 waiting.origin = by.origin();
                 let origin = waiting.origin.clone();
+                let op = by.thread_op();
                 announce.when_ready(move |announced| {
                     let announced = match announced {
                         Err(error) => return outer.send(Err(error)),
                         Ok(announced) => announced,
                     };
                     let session = match &resend.to { crate::kernel::process::ProcessId::Session(id) => Some(id.clone()), _ => None };
-                    announce_lineage.post_when_settled(kernel, session, Box::new(move |_| {
+                    announce_lineage.post_when_settled(kernel, session, op, Box::new(move |_| {
                         drop(announcing);
                         let mut dispatch = ViewerDispatch::new(client_id, lineage, seeding).in_locale(locale.as_deref());
                         dispatch.origin = origin;
@@ -360,6 +372,9 @@ pub(super) fn require_awaiting_sidecar(payload: &Value) -> Result<(), KernelErro
 impl crate::kernel::Turn<'_> {
     /// A cost scope for a dispatch an enabled observer wants measured (EXEC-COST-1, EXEC-DIST-14).
     pub(super) fn observed_cost_scope(&self) -> Option<crate::kernel::CostScope> {
+        if !self.kernel().settings.trace_switch.wanted() {
+            return None;
+        }
         let observer = self.kernel().settings.dispatch_observer.get()?;
         ((observer.enabled)() && (observer.cost)()).then(|| self.cost_scope())
     }
@@ -620,6 +635,7 @@ impl crate::kernel::Turn<'_> {
             None => VecDeque::new(),
         };
         let mut outcomes = Vec::new();
+        let _op = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
         if let Some(route) = route {
             if !announced.is_empty() {
                 let _announcing = Announcing::enter(&self.kernel().records, self.session_key());
@@ -1122,6 +1138,7 @@ impl crate::kernel::Turn<'_> {
         if self.kernel().is_armed_tick(tick_name) {
             return self.start_armed_events(trait_name, tick_name, firing);
         }
+        let _op = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
         self.kernel().ensure_trait_loaded(trait_name)?;
         let defs = self.kernel().program().trait_definitions.clone();
         let declared = defs.get(trait_name).ok_or_else(|| {
@@ -1222,13 +1239,18 @@ impl crate::kernel::Turn<'_> {
                 Some(session) => self.enter_session(session),
                 None => self.enter_program_session(),
             };
+            // Each session's event run in place begins its own operation, unless the caller already carries one.
+            let _op = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
             runs.push(self.run_of_dispatch(trait_name, None, &event, Value::object(orbital_core_base::value::ValueMap::default()), None, None));
         }
         if runs.len() == 1 {
             let run = runs.remove(0);
             return self.drive_entry(RuntimeKernel::continuation_of(run));
         }
+        // The run that only holds the events' runs is a firing's own work, not unrooted work.
+        let entered = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
         let mut continuation = RuntimeKernel::continuation_of(self.run_of(Vec::new()));
+        drop(entered);
         continuation.children.extend(runs.into_iter().map(RuntimeKernel::continuation_of));
         self.drive_entry(continuation)
     }
@@ -1237,7 +1259,10 @@ impl crate::kernel::Turn<'_> {
     /// in the sender's context, from its stamp, visits and loop counters, a cascade of its own from there.
     pub(crate) fn start_crossing(&self, sent: super::owners::SentUnit) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
+        // The delivery is its sender's work: its run is built inside the sender's operation.
+        let entered = sent.context.op().map(|op| self.enter_op(op));
         let mut run = self.run_of(Vec::new());
+        drop(entered);
         run.seed = Some(self.begin_sent(sent, &mut run));
         self.drive_entry(RuntimeKernel::continuation_of(run))
     }
@@ -1485,8 +1510,20 @@ impl crate::kernel::Turn<'_> {
             }
         };
         let origin = self.kernel().next_dispatch_origin();
-        let dispatch = crate::kernel::viewer_scope::DispatchRef::of(origin.seq);
-        let context = self.starting_context().of_dispatch(dispatch);
+        let mut context = self.starting_context();
+        // A run nothing rooted begins its own operation while hops are read, and says so: its first hop is the flag.
+        if context.op().is_none() {
+            if let Some(op) = self.kernel().root_op() {
+                context = context.with_op(Some(op));
+                let facts = super::hop::HopFacts { reason: Some(super::hop::HopReason::Unrooted), ..Default::default() };
+                let process = match (self.acting(), self.thread_session()) {
+                    (Some(process), _) => super::hop::HopProcess::of(&process),
+                    (None, Some(session)) => super::hop::HopProcess::session(&session),
+                    (None, None) => super::hop::HopProcess::of(&super::process::ProcessId::Program),
+                };
+                self.kernel().hop_of(super::hop::HopKind::Door, Some(op), process, facts);
+            }
+        }
         let mut run = DispatchRun {
             trace_seeds: plans
                 .iter()
@@ -1511,8 +1548,9 @@ impl crate::kernel::Turn<'_> {
             isolated: false,
             contained: None,
             span,
-            context: Box::new(context),
+            context: Box::default(),
         };
+        run.root_in(context);
         if peaks_tracked() {
             run.context.hold_peak(DispatchPeak::open(&self.kernel().dispatch_peaks));
         }
@@ -1551,6 +1589,9 @@ impl crate::kernel::Turn<'_> {
 
     /// A seed beginning, as the `program/step` request that replays it, when an enabled observer asks for steps.
     pub(super) fn record_trace_step(&self, dispatch_id: u64, trait_name: String, entity_id: Option<String>, begun: &SeedRun) {
+        if !self.kernel().settings.trace_switch.wanted() {
+            return;
+        }
         let Some(observer) = self.kernel().settings.dispatch_observer.get() else {
             return;
         };
@@ -1570,11 +1611,17 @@ impl crate::kernel::Turn<'_> {
             seeds: crate::program_machine::StepSeeds { now: Some(begun.now), ..Default::default() },
         };
         let entity_id = entity_id.filter(|id| id != crate::process_result::RUNTIME_SINGLETON);
-        self.kernel().trace_steps.lock().entry(dispatch_id).or_default().push(crate::dispatch_trace::TraceStep { entity_id, request });
+        let mut steps = self.kernel().trace_steps.lock();
+        let held = steps.entry(dispatch_id).or_insert_with(|| {
+            self.kernel().settings.trace_switch.hold();
+            Vec::new()
+        });
+        held.push(crate::dispatch_trace::TraceStep { entity_id, request });
     }
 
     fn record_dispatch(&self, run: &DispatchRun, error: Option<String>) {
-        let recorded_steps = self.kernel().trace_steps.lock().remove(&run.origin.seq);
+        let (wanted, holding) = self.kernel().settings.trace_switch.read();
+        let recorded_steps = if holding { self.kernel().take_trace_steps(run.origin.seq) } else { None };
         self.kernel().end_dispatch_mem(run.dispatch_id());
         if let Some(peak_bytes) = run.context.peak().and_then(DispatchPeak::close) {
             let seed = run.trace_seeds.first();
@@ -1586,7 +1633,7 @@ impl crate::kernel::Turn<'_> {
                 "dispatch peak"
             );
         }
-        if run.context.is_called() {
+        if run.context.is_called() || !wanted {
             return;
         }
         let Some(observer) = self.kernel().settings.dispatch_observer.get() else {

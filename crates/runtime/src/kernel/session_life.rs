@@ -804,7 +804,7 @@ impl RuntimeKernel {
     pub(super) fn end_session_then(&self, session: &str, then: Box<dyn FnOnce(bool) + Send>) {
         self.bind_session_ends();
         self.session_lives.ending.lock().entry(session.to_string()).or_insert(None);
-        let Some(slot) = self.post_end_session(session) else {
+        let Some(slot) = self.post_end_session(session, None) else {
             let (lives, asked) = (Arc::clone(&self.session_lives), session.to_string());
             self.session_lives.end_asked_for(session, Some(Box::new(move || then(!lives.end_asked(&asked)))));
             return;
@@ -826,13 +826,18 @@ impl RuntimeKernel {
         orbital: String,
         request: EventRequest,
         caller: RequestCaller,
+        op: Option<super::OpId>,
         then: Box<dyn FnOnce(Result<Opened, RequestFailure>) + Send>,
     ) {
         let mounting = request.client_id.clone().filter(|_| Self::request_mounts(&request));
         let kernel = Arc::clone(self);
         let open: Box<dyn FnOnce(bool) + Send> = Box::new(move |ended| match request.client_id.as_deref() {
             Some(client) if !ended => then(Err(SessionEnded::ended(client).into())),
-            _ => then(kernel.program_turn().open_request(&orbital, &request, caller)),
+            _ => {
+                let turn = kernel.program_turn();
+                let _op = op.map(|op| turn.enter_op(op));
+                then(turn.open_request(&orbital, &request, caller))
+            }
         });
         match mounting {
             Some(client) => self.after_session_end(&client, open),
@@ -905,7 +910,7 @@ impl crate::kernel::Turn<'_> {
         {
             return None;
         }
-        self.kernel().post_end_session(session)
+        self.kernel().post_end_session(session, self.thread_op())
     }
 
     /// For a synchronous host entry outside any turn (EXEC-CONC-9a): post the end and take its result through the host

@@ -1028,6 +1028,47 @@ pub struct PageFacts {
 }
 
 impl IoAnswer {
+    /// Whether the host answered with an error or refused the ask outright.
+    pub(crate) fn is_failure(&self) -> bool {
+        match self {
+            Self::Row(answer) => answer.is_err(),
+            Self::Rows(answer) => answer.is_err(),
+            Self::Page(answer) => answer.is_err(),
+            Self::IdPage(answer) => answer.is_err(),
+            Self::Wrote(answer) => answer.is_err(),
+            Self::Committed(answer) => answer.is_err(),
+            Self::Deleted(answer) => answer.is_err(),
+            Self::Service(answer) => answer.is_err(),
+            Self::Cancelled(answer) => answer.is_err(),
+            Self::Substrate(answer) => answer.is_err(),
+            Self::PageFacts(answer) => answer.is_err(),
+            Self::Prompt(answer) => answer.is_err(),
+            Self::Embed(answer) => answer.is_err(),
+            Self::Tab(answer) => answer.is_err(),
+            Self::Secret(answer) => answer.is_err(),
+            Self::SecretSet(answer) => answer.is_err(),
+            Self::SecretRotate(answer) => answer.is_err(),
+            Self::Random(answer) => answer.is_err(),
+            Self::Clock(answer) => answer.is_err(),
+            Self::Sealed(answer) => answer.is_err(),
+            Self::Os(answer) => answer.is_err(),
+            Self::CredentialStatus(answer) => answer.is_err(),
+            Self::CredentialForget(answer) => answer.is_err(),
+            Self::CredentialConnect(answer) => answer.is_err(),
+            Self::CredentialStoreList(answer) => answer.is_err(),
+            Self::CredentialEnvTails(answer) => answer.is_err(),
+            Self::CredentialStoreRead(answer) => answer.is_err(),
+            Self::CredentialStoreWrite(answer) => answer.is_err(),
+            Self::CredentialStoreRemove(answer) => answer.is_err(),
+            Self::CredentialStoreRotate(answer) => answer.is_err(),
+            Self::CredentialModeRead(answer) => answer.is_err(),
+            Self::CredentialModeWrite(answer) => answer.is_err(),
+            Self::Deliver(answer) => answer.is_err(),
+            Self::Unprovided => true,
+            Self::QueryUnsupported(_) | Self::WriteUnsupported(_) | Self::ServiceCancelled | Self::ServiceDeferred => false,
+        }
+    }
+
     pub(super) fn answers(&self, request: &IoRequest) -> bool {
         if let (IoRequest::Os { op, key, site, .. }, IoAnswer::ServiceDeferred) = (request, self) {
             return key.is_some() && (site.is_some() || !op.defers_completion());
@@ -1206,6 +1247,22 @@ mod call_completion_tests {
         let at = site(Some("DONE"), None, None);
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Failed("x".into())).is_none());
         assert!(call_completion_event(&at, Some("k"), CallOutcome::Cancelled).is_none());
+    }
+
+    #[test]
+    fn only_an_error_or_a_host_that_provides_nothing_is_a_failed_answer() {
+        assert!(!IoAnswer::Clock(Ok(0)).is_failure());
+        assert!(!IoAnswer::Committed(Ok(false)).is_failure(), "edge: a conflict is an answer");
+        assert!(IoAnswer::Clock(Err("no".into())).is_failure());
+        assert!(IoAnswer::Unprovided.is_failure());
+        for answer in [
+            IoAnswer::QueryUnsupported("q".into()),
+            IoAnswer::WriteUnsupported("w".into()),
+            IoAnswer::ServiceCancelled,
+            IoAnswer::ServiceDeferred,
+        ] {
+            assert!(!answer.is_failure(), "control: {answer:?}");
+        }
     }
 
     #[test]

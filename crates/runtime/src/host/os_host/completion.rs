@@ -75,7 +75,9 @@ pub trait OsCompletionSink: Send + Sync {
     /// The host settled a dropped ask's key: no answer to it can arrive, so the kernel's refusal of it goes.
     fn dropped_ask_settled(&self, _key: &str) {}
 
-    /// One event of a keyed stream: the completion of the call's `onMessage` route, the call staying open.
+    /// The host opened a stream source for the substrate ask under `key`: its items answer a subscription.
+    fn subscribed(&self, _key: &str) {}
+
     /// The sink was installed on a host's completions: a sink that runs a kernel's dispatches may offer to run its
     /// owners' too (EXEC-CONC-12).
     fn attached(self: Arc<Self>) {}
@@ -85,6 +87,7 @@ pub trait OsCompletionSink: Send + Sync {
         None
     }
 
+    /// One event of a keyed stream: the completion of the call's `onMessage` route, the call staying open.
     fn message(&self, site: &CallSite, key: &str, event: Value) {
         let routed = CallSite {
             emit: CallRoutes {
@@ -365,6 +368,9 @@ impl Completions {
                 errors: Vec::new(),
             }));
         };
+        if let Some(sink) = this.sink() {
+            sink.subscribed(key);
+        }
         super::stream_pump::open(this, key, lease, site, Box::new(next));
         IoAnswer::ServiceDeferred
     }
@@ -792,14 +798,14 @@ struct HeldRun {
 }
 
 enum HeldWork {
-    Tick { trait_name: String, tick: String },
+    Tick { trait_name: String, tick: String, op: Option<crate::kernel::OpId> },
     /// `offered`: a `.lolo` kernel was told of it, so it no longer counts as held on its lineage.
     Completion { parked: Box<ParkedCompletion>, offered: bool },
 }
 
 /// A held run taken to be begun.
 pub enum TakenRun {
-    Tick { trait_name: String, tick: String },
+    Tick { trait_name: String, tick: String, op: Option<crate::kernel::OpId> },
     Completion(Box<ParkedCompletion>),
 }
 
@@ -845,6 +851,10 @@ pub struct Requester {
     /// The process whose mailbox takes this booking's completion, decided once when the ask is booked; `None` for a
     /// requester no booking made.
     pub(crate) receiver: Option<crate::kernel::process::ProcessId>,
+    /// An open-ended subscription (an `os/` stream, a substrate stream the host opened): nobody waits on its items.
+    pub(crate) subscription: bool,
+    /// The ask is a trace subscription: receiving one of its items is never itself traced.
+    pub(crate) trace_stream: bool,
 }
 
 impl Requester {
@@ -996,7 +1006,9 @@ impl DispatchScope {
         // A row's owner steps under no dispatch scope of the delivery: its ask's chain is the one its run carries.
         let lineage = requester.lineage.clone().or_else(|| requester.context.lineage().cloned());
         let context = Arc::new(requester.context.in_lineage(lineage.clone()));
-        let requester = Arc::new(Requester { receiver, context, lineage, ..(*requester).clone() });
+        let subscription = matches!(request, IoRequest::Os { op, .. } if op.is_stream());
+        let trace_stream = matches!(request, IoRequest::Substrate { op, args, .. } if orbital_core_base::runs_on::is_trace_subscription(op, args));
+        let requester = Arc::new(Requester { receiver, context, lineage, subscription, trace_stream, ..(*requester).clone() });
         let ticket = if stream { None } else { requester.lineage.as_ref().map(|lineage| lineage.ticket()) };
         let request = held.as_ref().map_or(request, |(_, _, alone)| alone);
         let served = serving(request, &requester);
@@ -1065,7 +1077,7 @@ impl DispatchScope {
                 return self.requester.clone();
             }
             let context = Arc::new(self.requester.context.resumed_as(session, asker, false, false, self.requester.context.is_detached()));
-            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None });
+            return Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None, subscription: false, trace_stream: false });
         };
         let asked = match session.as_deref() { Some(stepped) => kernel.host_turn(Some(stepped)), None => kernel.program_turn() }.ask_context(key);
         let asker = if session.is_none() { asked.viewer().or_else(viewer) } else { None };
@@ -1077,7 +1089,7 @@ impl DispatchScope {
         if same {
             return self.requester.clone();
         }
-        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None })
+        Arc::new(Requester { client_id, lineage: self.requester.lineage.clone(), store_call: None, context, receiver: None, subscription: false, trace_stream: false })
     }
 
     /// The store call the asking call site steps in, when the ask is a store driver's work (EXEC-STORE-4).
@@ -1179,7 +1191,7 @@ impl KernelCompletionSink {
             let (ticks, kept): (Vec<_>, Vec<_>) = std::mem::take(held).into_iter().partition(|held| matches!(held.what, HeldWork::Tick { .. }));
             *held = kept;
             ticks.into_iter().filter_map(|held| match held.what {
-                HeldWork::Tick { trait_name, tick } => Some((trait_name, tick)),
+                HeldWork::Tick { trait_name, tick, .. } => Some((trait_name, tick)),
                 HeldWork::Completion { .. } => None,
             }).collect()
         };
@@ -1202,7 +1214,7 @@ impl KernelCompletionSink {
         }
         let held = match self.parked.lock().as_mut() {
             Some(held) => {
-                held.push(HeldRun { run: self.next_run(), what: HeldWork::Tick { trait_name: trait_name.to_string(), tick: tick.to_string() } });
+                held.push(HeldRun { run: self.next_run(), what: HeldWork::Tick { trait_name: trait_name.to_string(), tick: tick.to_string(), op: kernel.root_op() } });
                 true
             }
             None => false,
@@ -1221,7 +1233,7 @@ impl KernelCompletionSink {
             let Some(held) = parked.as_mut() else { return Vec::new() };
             held.iter_mut()
                 .map(|HeldRun { run, what }| match what {
-                    HeldWork::Tick { trait_name, tick } => Value::record([
+                    HeldWork::Tick { trait_name, tick, .. } => Value::record([
                         ("run", Value::from(run.clone())),
                         ("kind", Value::from("tick")),
                         ("trait", Value::from(trait_name.clone())),
@@ -1257,7 +1269,7 @@ impl KernelCompletionSink {
             held.remove(at)
         };
         Some(match taken.what {
-            HeldWork::Tick { trait_name, tick } => TakenRun::Tick { trait_name, tick },
+            HeldWork::Tick { trait_name, tick, op } => TakenRun::Tick { trait_name, tick, op },
             HeldWork::Completion { mut parked, .. } => {
                 parked.held = None;
                 TakenRun::Completion(parked)
@@ -1387,6 +1399,8 @@ impl KernelCompletionSink {
                 None => crate::kernel::viewer_dispatch::RunContext::unit(session, None, None, false, false),
             }.in_lineage(lineage.clone())),
             receiver: None,
+            subscription: false,
+            trace_stream: false,
         }))
     }
 
@@ -1606,6 +1620,12 @@ impl OsCompletionSink for KernelCompletionSink {
         self.kernel.upgrade().map(|kernel| kernel.host_wake())
     }
 
+    fn subscribed(&self, key: &str) {
+        if let Some((requester, _, _)) = self.requesters.lock().get_mut(key) {
+            Arc::make_mut(requester).subscription = true;
+        }
+    }
+
     fn attached(self: Arc<Self>) {
         let _ = self.me.set(Arc::downgrade(&self));
         if let Some(kernel) = self.kernel.upgrade() {
@@ -1704,8 +1724,13 @@ impl KernelCompletionSink {
             },
         };
         let context = match &requester {
-            Some(requester) => Arc::clone(&requester.context),
-            None => Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(crate::resumable::call_key_session(key).flatten().map(Arc::from))),
+            // A subscription's item is a root; a streaming call's answers are its asker's work.
+            Some(requester) => match requester.subscription.then(|| kernel.root_op()).flatten() {
+                // `in_lineage(None)` is the context's own copy, host scope included.
+                Some(op) => Arc::new(requester.context.in_lineage(None).with_op(Some(if requester.trace_stream { op.untraced() } else { op }))),
+                None => Arc::clone(&requester.context),
+            },
+            None => Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(crate::resumable::call_key_session(key).flatten().map(Arc::from)).with_op(kernel.root_op())),
         };
         let completion = crate::kernel::owners::OwnerCompletion {
             site: site.clone(),
@@ -1843,7 +1868,7 @@ fn holds_session(requester: &Requester, session: &str) -> bool {
 /// result. A viewer's own step's ask completes in that viewer's session (EXEC-DIST-9, G-ORBITAL-CORE-236).
 fn program_wide_requester(kernel: &RuntimeKernel, site: &CallSite, requester: Arc<Requester>) -> Arc<Requester> {
     let Some(context) = kernel.program_wide_context(site, &requester.context) else { return requester };
-    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_call: requester.store_call.clone(), context, receiver: requester.receiver.clone() })
+    Arc::new(Requester { client_id: requester.client_id.clone(), lineage: requester.lineage.clone(), store_call: requester.store_call.clone(), context, receiver: requester.receiver.clone(), subscription: requester.subscription, trace_stream: requester.trace_stream })
 }
 
 impl KernelCompletionSink {
@@ -2420,7 +2445,17 @@ mod tests {
     }
 
     fn requester(session: Option<&str>, asker: Option<&str>) -> Requester {
-        Requester { client_id: None, lineage: None, store_call: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)), receiver: None }
+        Requester { client_id: None, lineage: None, store_call: None, context: Arc::new(crate::kernel::viewer_dispatch::RunContext::unit(session.map(Arc::from), asker.map(Arc::from), None, false, false)), receiver: None, subscription: false, trace_stream: false }
+    }
+
+    #[test]
+    fn a_program_wide_requester_keeps_its_askers_operation() {
+        let (_sink, kernel) = served_sink();
+        let op = kernel.mint_op();
+        let context = crate::kernel::viewer_dispatch::RunContext::unit(Some(Arc::from("tab-a")), None, None, false, false).with_op(Some(op));
+        let asked = Arc::new(Requester { context: Arc::new(context), ..requester(None, None) });
+        let completing = program_wide_requester(&kernel, &rows_site(), asked);
+        assert_eq!((completing.session(), completing.context.op()), (None, Some(op)));
     }
 
     fn held_for(session: &str) -> ParkedCompletion {
@@ -2434,7 +2469,7 @@ mod tests {
         kernel.set_session_pending(Arc::new(OsSessionPending::new(crate::os_host::OsHandles::default().completions.clone(), sink.clone())));
         kernel.free_session("ana");
         // The end runs in the session's owner turn (EXEC-CONC-11): a second end queued behind it answers once it has run.
-        kernel.post_end_session("ana").expect("served").wait_for(std::time::Duration::from_secs(5)).expect("ana's end ran");
+        kernel.post_end_session("ana", None).expect("served").wait_for(std::time::Duration::from_secs(5)).expect("ana's end ran");
         take_offered(&sink).into_iter().map(|held| held.key).collect()
     }
 
@@ -2461,7 +2496,7 @@ mod tests {
     }
 
     fn held_tick() -> HeldWork {
-        HeldWork::Tick { trait_name: "Pulse".to_string(), tick: "beat".to_string() }
+        HeldWork::Tick { trait_name: "Pulse".to_string(), tick: "beat".to_string(), op: None }
     }
 
     #[test]
@@ -3451,6 +3486,145 @@ mod tests {
             let (_, client, ran_as) = asked.recv_timeout(std::time::Duration::from_secs(5)).expect("dispatched");
             assert_eq!((client.as_deref(), ran_as), (Some("tab-1"), Some(viewer_read("ada"))));
         }
+    }
+
+    /// Rebooks `key` under an asker that runs a known operation, and names it.
+    fn asked_under_an_op(sink: &KernelCompletionSink, key: &str) -> crate::kernel::OpId {
+        let op = sink.kernel.upgrade().expect("the sink's kernel is alive").mint_op();
+        let mut requesters = sink.requesters.lock();
+        let (requester, _, _) = requesters.get_mut(key).expect("booked");
+        let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::at_boundary(None).with_op(Some(op)));
+        *requester = Arc::new(Requester { context, ..(**requester).clone() });
+        op
+    }
+
+    fn parked_ops(sink: &KernelCompletionSink, count: usize) -> Vec<Option<crate::kernel::OpId>> {
+        wait_parked(sink, count);
+        sink.parked.lock().iter().flatten().filter_map(waiting_completion).map(|parked| parked.requester.context.op()).collect()
+    }
+
+    #[test]
+    fn each_item_of_a_stream_is_an_operation_of_its_own() {
+        let (sink, kernel, _asked) = requester_sink();
+        let _reader = kernel.hop_feed().subscribe(std::num::NonZeroUsize::MIN, Box::new(|| {}));
+        sink.park_completions();
+        let scope = sink.begin_dispatch();
+        assert!(matches!(scope.answer(&|_| IoAnswer::Os(Ok(Value::Null.into())), &listens("s1")), IoAnswer::Os(Ok(_))));
+        let opening = asked_under_an_op(&sink, "s1");
+        drop(scope);
+        for _ in 0..2 {
+            complete_on_a_thread(&sink, "s1", "MSG").join().expect("s1");
+        }
+        let ops = parked_ops(&sink, 2);
+        assert!(ops.iter().all(|op| op.is_some_and(|op| op != opening)), "no item runs under the opening ask's operation: {ops:?}");
+        assert_ne!(ops[0], ops[1]);
+    }
+
+    // A `program/live` trace stream over the kernel's own hops, heard by a trait that steps on every batch: were the
+    // delivery traced, each batch would make the next one for ever. The click's own steps are still traced.
+    #[test]
+    fn receiving_a_hop_batch_writes_no_hop_and_the_programs_other_steps_still_do() {
+        use crate::entity_source::{EntitySource, InMemoryEntityCache};
+        use crate::os_host::{stream_pump, OsHandles};
+        let schema = from_json_value(&serde_json::json!({ "name": "hops", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "osGrants": { "proc": [{ "target": "introspect", "kinds": ["read"] }] },
+            "entity": { "name": "Feed", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "count", "type": "number", "default": 0 }] },
+            "traits": [{ "name": "Watch", "linkedEntity": "Feed", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [
+                    { "from": "idle", "to": "idle", "event": "OPEN", "effects": [["program/live", { "kind": "trace", "traits": ["Watch"] }, { "key": "live", "emit": { "onMessage": "ITEM", "failure": "LIVE_FAILED" } }]] },
+                    { "from": "idle", "to": "idle", "event": "ITEM", "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] },
+                    { "from": "idle", "to": "idle", "event": "CLICK", "effects": [["set", "@entity.count", ["+", "@entity.count", 1]]] },
+                    { "from": "idle", "to": "idle", "event": "STOP", "effects": [["cancel-call", "live"]] },
+                    { "from": "idle", "to": "idle", "event": "LIVE_FAILED", "effects": [] }
+                ] } }]
+        }] }))
+        .unwrap();
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let config = crate::config::KernelConfig {
+            substrate_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::SubstrateHandler>),
+            ..Default::default()
+        };
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store, config);
+        kernel.register_schema(schema).unwrap();
+        let handles = Arc::new(OsHandles::default());
+        let completions = handles.completions.clone();
+        let hops = Arc::downgrade(&kernel);
+        let answer = answers(move |_: &_, request: &IoRequest| match request {
+            IoRequest::Substrate { key: Some(key), site: Some(site), .. } => {
+                let kernel = hops.upgrade().expect("the kernel is alive");
+                let subscription = kernel.hop_feed().subscribe(std::num::NonZeroUsize::new(256).unwrap(), Box::new(stream_pump::wake_streams));
+                Completions::open_substrate_stream(&completions, key, site, move || match subscription.take_all() {
+                    Some(batch) => StreamPoll::Item(from_json_value(&serde_json::to_value(&batch).expect("a batch serializes")).expect("JSON values")),
+                    None => StreamPoll::Waiting,
+                })
+            }
+            IoRequest::CancelCall { key } => {
+                completions.cancel(key);
+                IoAnswer::Cancelled(Ok(()))
+            }
+            _ => IoAnswer::Service(Err("no host".to_string())),
+        });
+        let (told, delivered) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let done: Arc<CompletionDone> = Arc::new(move |_, _, payload, _, _| {
+            let _ = told.lock().send(serde_json::to_value(payload).expect("a payload serializes"));
+        });
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+        handles.completions.set_sink(sink.clone());
+        let send = |event: &str| {
+            let started = kernel.program_turn().start_dispatch("Watch", None, event, Value::Null, None, None).unwrap();
+            sink.drive(started).unwrap();
+        };
+        let drain = || {
+            let mut hops = Vec::new();
+            for _ in 0..8 {
+                match delivered.recv_timeout(std::time::Duration::from_millis(500)) {
+                    Ok(payload) => hops.extend(payload["value"]["hops"].as_array().cloned().unwrap_or_default()),
+                    Err(_) => return hops,
+                }
+            }
+            panic!("the batches never stopped: {hops:?}");
+        };
+        send("OPEN");
+        let mut seen = drain();
+        send("CLICK");
+        seen.extend(drain());
+        assert!(seen.iter().any(|hop| hop["trait"] == "Watch" && hop["event"] == "CLICK"), "the click is traced: {seen:?}");
+        assert!(seen.iter().all(|hop| hop["event"] != "ITEM"), "no delivery step is traced: {seen:?}");
+        let ops: std::collections::HashSet<String> = seen.iter().filter(|hop| !hop["op"].is_null()).map(|hop| hop["op"].to_string()).collect();
+        assert!(ops.len() <= 2, "only the opening and the click made hops: {seen:?}");
+        send("STOP");
+    }
+
+    #[test]
+    fn control_a_streaming_calls_answers_run_under_its_askers_operation() {
+        let (sink, _kernel, _asked) = requester_sink();
+        sink.park_completions();
+        let scope = sink.begin_dispatch();
+        let mut streaming = site(Some("OK"), None);
+        streaming.emit.on_message = Some("MSG".to_string());
+        let call = IoRequest::CallService { service: "s".into(), method: "m".into(), args: Value::Null, key: Some("c1".to_string()), caller: None, site: Some(streaming.clone()) };
+        assert!(matches!(scope.answer(&deferred, &call), IoAnswer::ServiceDeferred));
+        let asking = asked_under_an_op(&sink, "c1");
+        drop(scope);
+        sink.message(&streaming, "c1", Value::Null);
+        sink.settle(&streaming, "c1", Ok(Value::Null));
+        assert_eq!(parked_ops(&sink, 2), vec![Some(asking), Some(asking)]);
+    }
+
+    #[test]
+    fn control_a_finite_completion_runs_under_its_askers_operation() {
+        let (sink, _kernel, _asked) = requester_sink();
+        sink.park_completions();
+        let scope = sink.begin_dispatch();
+        assert!(matches!(scope.answer(&deferred, &defers("k1")), IoAnswer::ServiceDeferred));
+        let asking = asked_under_an_op(&sink, "k1");
+        drop(scope);
+        complete_on_a_thread(&sink, "k1", "DONE").join().expect("k1");
+        assert_eq!(parked_ops(&sink, 1), vec![Some(asking)]);
     }
 
     #[test]

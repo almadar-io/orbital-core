@@ -409,6 +409,8 @@ pub(crate) struct OwnerPool {
     spare_turns: orbital_core_base::sync::Mutex<Vec<Arc<MailboxTurn>>>,
     /// What every message of the program's process is part of, made once and shared.
     program_work: Origin,
+    /// The program's trace switch: read once per put, so a mailbox times a message only while hops are on.
+    trace: Arc<crate::dispatch_trace::TraceSwitch>,
 }
 
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]

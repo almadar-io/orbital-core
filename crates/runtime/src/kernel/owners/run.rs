@@ -122,6 +122,11 @@ impl OwnerPool {
             Unrun::Refused => tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, owner = %id.spelled(), message = %message.point_in(id), bound = MAILBOX_BOUND, "an owner's mailbox is full: the message is refused"),
             Unrun::SessionEnded => tracing::debug!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, message = %message.point_in(id), "owner message: a message of an ended session dropped unrun"),
         }
+        let reason = match why {
+            Unrun::Refused => super::hop::HopReason::MailboxFull,
+            Unrun::SessionEnded => super::hop::HopReason::SessionEndAsked,
+        };
+        self.unrun_hop(id, &message, reason);
         match (why, id, message) {
             (Unrun::Refused, _, OwnerMessage::Pass(pass)) => self.refuse_call_of(pass.call.key(), refused_text()),
             (Unrun::Refused, _, OwnerMessage::Call(_, call)) => call.end(super::call::Down::Refused(refused_text())),
@@ -140,6 +145,20 @@ impl OwnerPool {
             },
             (_, _, message) => drop(message),
         }
+    }
+
+    /// The hop of a message that ends without running; nothing while hops are off.
+    pub(super) fn unrun_hop(&self, id: &ProcessId, message: &OwnerMessage, reason: super::hop::HopReason) {
+        if !self.trace.hops_on() {
+            return;
+        }
+        let Some(kernel) = self.kernel() else { return };
+        let outcome = match reason {
+            super::hop::HopReason::SessionEndAsked => super::hop::HopOutcome::Dropped,
+            _ => super::hop::HopOutcome::Refused,
+        };
+        let facts = super::hop::HopFacts { name: Some(message.kind_name()), outcome, reason: Some(reason), ..Default::default() };
+        kernel.hop_of(super::hop::HopKind::Mailbox, message.op(), super::hop::HopProcess::of(id), facts);
     }
 
     /// Start a drain of every idle mailbox that holds messages, in the order their mail arrived: a scheduler let a queued
@@ -439,7 +458,7 @@ impl OwnerPool {
     /// Run `next`, just taken from `to`'s mailbox.
     fn run_taken(self: &Arc<Self>, id: &ProcessId, to: Option<usize>, runner: Option<Arc<dyn OwnerRunner>>, next: Queued) {
         // The message's hold on the session it works for lasts until its run has ended.
-        let Queued { message: next, owed: held } = next;
+        let Queued { message: next, owed: held, put_ns } = next;
         let (Some(kernel), Some(runner)) = (self.kernel(), runner) else { return };
         super::scheduler::note_message();
         // Taken once: a schedule followed while this message runs records neither its start nor its end.
@@ -482,6 +501,11 @@ impl OwnerPool {
             if dropped {
                 self.end_unrun(Some(&kernel),id, next, Unrun::SessionEnded);
                 return None;
+            }
+            // A message of no operation (the kernel's own housekeeping) is in no operation's chain.
+            if let Some(op) = next.op().filter(|_| put_ns != 0) {
+                let facts = super::hop::HopFacts { name: Some(next.kind_name()), t_in_ns: Some(put_ns), t_out_ns: Some(super::hop::now_ns()), ..Default::default() };
+                kernel.hop_of(super::hop::HopKind::Mailbox, Some(op), super::hop::HopProcess::of(id), facts);
             }
             #[cfg(feature = "std")]
             if tap.is_some() {
@@ -772,9 +796,9 @@ impl OwnerPool {
                     (first, started)
                 }
                 OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } | OwnerMessage::Drop { .. } => return,
-                OwnerMessage::EndSession { session, ended, .. } => {
+                OwnerMessage::EndSession { session, ended, context } => {
                     if let Err(ended) = kernel.end_session_now(&session, ended) {
-                        kernel.mail_end_session(&session, ended);
+                        kernel.mail_end_session(&session, ended, context.op());
                     }
                     return;
                 }

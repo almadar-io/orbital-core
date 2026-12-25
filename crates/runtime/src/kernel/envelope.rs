@@ -182,6 +182,17 @@ impl RuntimeKernel {
             .collect()
     }
 
+    /// A new operation, numbered by this kernel.
+    pub(crate) fn mint_op(&self) -> super::viewer_scope::OpId {
+        super::viewer_scope::OpId::of(self.settings.next_op()).in_kernel(self.kernel_number())
+    }
+
+    /// The operation of work that begins one: numbered only while someone reads this kernel's hops, so with no reader a
+    /// root costs one load and its work carries none.
+    pub(crate) fn root_op(&self) -> Option<super::viewer_scope::OpId> {
+        self.settings.trace_switch.hops_on().then(|| self.mint_op())
+    }
+
     pub(super) fn next_dispatch_origin(&self) -> Origin {
         let mut deliveries = self.deliveries.write();
         deliveries.seq += 1;

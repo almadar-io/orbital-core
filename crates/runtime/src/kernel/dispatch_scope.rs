@@ -1296,7 +1296,9 @@ impl ProcessRecords {
 
     /// Ends the asks of `trait_name`'s `row` that `event` answers under the payload key `answer`; answers whether that
     /// left the row with none, `None` when it held none.
-    pub(super) fn settle_deferred(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, event: &str, answer: Option<&str>) -> Option<bool> {
+    /// Whether the slot's last ask ended, and, when `named`, the service of a deferred call this completion ended with
+    /// whether `event` is that call's failure route.
+    pub(super) fn settle_deferred(&self, process: ProcessRef<'_>, trait_name: &str, row: &str, event: &str, answer: Option<&str>, named: bool) -> Option<(bool, Option<(String, bool)>)> {
         if !self.read_at(process, |record| !record.deferred_asks.is_empty()).unwrap_or(false) {
             return None;
         }
@@ -1304,12 +1306,21 @@ impl ProcessRecords {
             let asks = &mut record.deferred_asks;
             let slot = (trait_name.to_string(), row.to_string());
             let list = asks.get_mut(&slot)?;
-            list.retain(|ask| !(ask.routes.iter().any(|r| r == event) && answer == Some(ask.key.as_str())));
+            let ends = |ask: &super::keyed_rows::DeferredAsk| ask.routes.iter().any(|r| r == event) && answer == Some(ask.key.as_str());
+            let service = if named {
+                list.iter().find(|ask| ends(ask) && ask.call.operator == "call-service").and_then(|ask| {
+                    let service = ask.call.args.first().and_then(Value::as_str)?.to_string();
+                    Some((service, ask.failure.as_deref() == Some(event)))
+                })
+            } else {
+                None
+            };
+            list.retain(|ask| !ends(ask));
             let emptied = list.is_empty();
             if emptied {
                 asks.remove(&slot);
             }
-            Some(emptied)
+            Some((emptied, service))
         })
         .flatten()
     }
@@ -1622,6 +1633,7 @@ mod session_end_tests {
         let ask = super::super::keyed_rows::DeferredAsk {
             program: false,
             posted_to: None,
+            failure: None,
             key: "k1".to_string(),
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
@@ -2435,6 +2447,7 @@ mod fact_index_tests {
         super::super::keyed_rows::DeferredAsk {
             program: false,
             posted_to: None,
+            failure: None,
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },

@@ -186,8 +186,60 @@ impl DispatchTraceRecord {
     }
 }
 
+/// Zero while nothing owes tracing work: one bit for an observer that wants records, one for hop subscribers, the rest a
+/// count of dispatches holding replay steps.
+#[derive(Default)]
+pub struct TraceSwitch(core::sync::atomic::AtomicUsize);
+
+const WANTED: usize = 1;
+const HOPS: usize = 2;
+const HELD: usize = 4;
+
+impl TraceSwitch {
+    pub(crate) fn hops(&self, on: bool) {
+        if on {
+            self.0.fetch_or(HOPS, core::sync::atomic::Ordering::Release);
+        } else {
+            self.0.fetch_and(!HOPS, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(crate) fn hops_on(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire) & HOPS != 0
+    }
+
+    pub fn want(&self, wanted: bool) {
+        if wanted {
+            self.0.fetch_or(WANTED, core::sync::atomic::Ordering::Release);
+        } else {
+            self.0.fetch_and(!WANTED, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn wanted(&self) -> bool {
+        self.read().0
+    }
+
+    /// `(wanted, holding)` from one load.
+    pub(crate) fn read(&self) -> (bool, bool) {
+        let word = self.0.load(core::sync::atomic::Ordering::Acquire);
+        (word & WANTED != 0, word >= HELD)
+    }
+
+    pub(crate) fn hold(&self) {
+        self.0.fetch_add(HELD, core::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn release(&self) {
+        self.0.fetch_sub(HELD, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Runs before the dispatch ends; observers must not dispatch into the kernel.
 pub struct DispatchObserver {
+    /// Run once at install: the observer keeps the switch wanted exactly while a consumer wants records. The kernel
+    /// asks nothing below while it is not.
+    pub connect: Box<dyn Fn(std::sync::Arc<TraceSwitch>) + Send + Sync>,
     pub enabled: Box<dyn Fn() -> bool + Send + Sync>,
     /// Whether an enabled observer's subscribers asked for cost (EXEC-COST-1): the kernel then measures the dispatch.
     pub cost: Box<dyn Fn() -> bool + Send + Sync>,
@@ -225,6 +277,7 @@ pub struct TraceFeed {
     steps: core::sync::atomic::AtomicBool,
     seq: core::sync::atomic::AtomicU64,
     items: orbital_core_base::sync::Mutex<Vec<TraceItemViews>>,
+    switch: orbital_core_base::sync::Mutex<Option<std::sync::Arc<TraceSwitch>>>,
 }
 
 /// One recorded dispatch as a stream without cost sees it, and, when it was measured, as a cost stream sees it.
@@ -242,7 +295,9 @@ impl TraceFeed {
         let completed = std::sync::Arc::clone(self);
         let costed = std::sync::Arc::clone(self);
         let stepped = std::sync::Arc::clone(self);
+        let connected = std::sync::Arc::clone(self);
         DispatchObserver {
+            connect: Box::new(move |switch| connected.connect(switch)),
             enabled: Box::new(move || enabled.on.load(core::sync::atomic::Ordering::SeqCst)),
             cost: Box::new(move || costed.cost.load(core::sync::atomic::Ordering::SeqCst)),
             steps: Box::new(move || stepped.steps.load(core::sync::atomic::Ordering::SeqCst)),
@@ -252,10 +307,20 @@ impl TraceFeed {
 
     /// Start or stop recording; stopping drops what the host has not taken.
     pub fn set_on(&self, on: bool) {
+        let switch = self.switch.lock();
         self.on.store(on, core::sync::atomic::Ordering::SeqCst);
+        if let Some(switch) = switch.as_ref() {
+            switch.want(on);
+        }
         if !on {
             self.items.lock().clear();
         }
+    }
+
+    fn connect(&self, switch: std::sync::Arc<TraceSwitch>) {
+        let mut held = self.switch.lock();
+        switch.want(self.on.load(core::sync::atomic::Ordering::SeqCst));
+        *held = Some(switch);
     }
 
     /// Measure each recorded dispatch (EXEC-COST-1) while on.

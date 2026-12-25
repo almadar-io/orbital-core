@@ -918,7 +918,7 @@ impl crate::kernel::Turn<'_> {
                 isolated: true,
                 contained: None,
                 span: tracing::Span::none(),
-                context: Box::new(self.starting_context().of_dispatch(crate::kernel::viewer_scope::DispatchRef::of(id))),
+                context: Box::new(self.starting_context().with_op(c.run.op())),
             };
             c.children.push_back(RuntimeKernel::continuation_of(held));
             return;

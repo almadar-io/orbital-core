@@ -8,6 +8,8 @@ use super::ClientKernel;
 use crate::client::bridge::{plan_reseed, resync_leg, HostTopology, PlannedLeg, ReseedPlan, SessionHeld};
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, TransitionRejection};
+use crate::kernel::hop::HopFacts;
+use crate::kernel::{HopKind, OpId};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -64,7 +66,7 @@ impl Posting {
     }
 
     /// Take the answer to the last post: the next post to make, or the request's answer.
-    fn answered(&mut self, client: &ClientKernel, topology: HostTopology, answer: Answer) -> Posted {
+    fn answered(&mut self, client: &ClientKernel, topology: HostTopology, op: Option<OpId>, answer: Answer) -> Posted {
         match std::mem::replace(&mut self.phase, Phase::First) {
             Phase::First => match answer {
                 Err(BridgeError::SessionEnded(reason)) => {
@@ -80,7 +82,7 @@ impl Posting {
                     Err(e) => return Posted::done(Err(e)),
                 };
                 if answer.success || !plan.legs[at].fold_only_on_success {
-                    if let Err(e) = client.embedded.fold_answer(Arc::new(answer), Arc::default()) {
+                    if let Err(e) = client.embedded.fold_answer(op, Arc::new(answer), Arc::default()) {
                         return Posted::done(Err(BridgeError::Server(e)));
                     }
                 }
@@ -130,9 +132,15 @@ pub(crate) struct Legs {
     surfaced: Vec<TransitionRejection>,
     /// The orbital of the last request posted: the one a failure names.
     orbital: Option<String>,
+    op: Option<OpId>,
 }
 
 impl Legs {
+    pub(crate) fn under(mut self, op: Option<OpId>) -> Self {
+        self.op = op;
+        self
+    }
+
     /// `legs` posted; each fold's addition goes out on its own, and `settled` keeps the outcome.
     pub(crate) fn new(legs: Vec<PlannedLeg>, settled: EventResponse, topology: HostTopology) -> Self {
         // What was settled before the first post goes out ahead of the folds it leads to.
@@ -145,6 +153,7 @@ impl Legs {
             folded: carried.into_iter().collect(),
             surfaced: Vec::new(),
             orbital: None,
+            op: None,
         }
     }
 
@@ -194,7 +203,7 @@ impl Legs {
         let Some((mut posting, purpose)) = self.posting.take() else {
             return Step::done(Err(BridgeError::InvalidRequest("an answer came for no post in flight".into())));
         };
-        match posting.answered(client, self.topology, answer) {
+        match posting.answered(client, self.topology, self.op, answer) {
             Posted::Ask(step) => {
                 self.posting = Some((posting, purpose));
                 step
@@ -241,16 +250,19 @@ impl Legs {
         answer: Answer,
     ) -> Option<Step> {
         let turn = client.embedded.kernel().program_turn();
+        let _op = self.op.map(|op| turn.enter_op(op));
         let answer = match answer {
             Ok(answer) => answer,
             Err(e) => return Some(Step::done(Err(e))),
         };
         let already: Arc<HashSet<(String, String)>> = Arc::new(already.into_iter().collect());
         let answer = Arc::new(answer);
-        let mut folded = match client.fold(&answer, &already) {
+        let mut folded = match client.fold(self.op, &answer, &already) {
             Ok(folded) => folded,
             Err(e) => return Some(Step::done(Err(e))),
         };
+        let applied = answer.frames.as_ref().map(|frames| frames.ops.len() as u32);
+        client.hop(HopKind::Applied, self.op, HopFacts { name: Some(&orbital), ops: applied, ..Default::default() });
         self.surfaced.append(&mut folded.surfaced);
         self.queue.extend(folded.owed.into_iter().map(PlannedLeg::follow_on));
         if let Some(resync) = folded.resync {
@@ -278,7 +290,7 @@ impl Legs {
         };
         let mut addition = None;
         if answer.success {
-            match client.fold(&Arc::new(answer), &Arc::default()) {
+            match client.fold(self.op, &Arc::new(answer), &Arc::default()) {
                 Ok(mut folded) => {
                     self.surfaced.append(&mut folded.surfaced);
                     addition = Some(folded.addition);
@@ -288,6 +300,7 @@ impl Legs {
         }
         if rerender {
             let turn = client.embedded.kernel().program_turn();
+            let _op = self.op.map(|op| turn.enter_op(op));
             addition.get_or_insert_with(|| EventResponse { success: true, ..Default::default() }).fold_rerenders(&turn.rerender_stale());
         }
         if let Some(addition) = addition {

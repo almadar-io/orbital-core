@@ -111,6 +111,7 @@ fn minimal_schema(app_theme: Option<ThemeRef>, orbitals: Vec<Orbital>) -> Orbita
         schema_version: None,
         ledger: None,
         dispatch_kernel: None,
+        trace: None,
         egress: None,
         inbound: None,
         hosts: None,

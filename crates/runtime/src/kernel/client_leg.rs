@@ -498,6 +498,8 @@ pub(crate) struct ClientFire<'a> {
     pub(crate) event: &'a str,
     pub(crate) payload: Value,
     pub(crate) client_id: Option<&'a str>,
+    /// The operation the dispatch belongs to.
+    pub(crate) op: Option<crate::kernel::OpId>,
 }
 
 enum ClientCascade {
@@ -533,7 +535,7 @@ impl RuntimeKernel {
     /// [`crate::kernel::Turn::dispatch_with_server_leg`] as messages of the program's mailbox, answered through `done`
     /// once the last has run: nothing waits in place for any of them.
     pub(crate) fn dispatch_with_server_leg_later(self: &Arc<Self>, fire: ClientFire<'_>, done: ClientDispatchDone) {
-        let ClientFire { orbital, trait_name, entity_id, event, payload, client_id } = fire;
+        let ClientFire { orbital, trait_name, entity_id, event, payload, client_id, op } = fire;
         let kernel = Arc::clone(self);
         let (orbital, trait_name, event) = (orbital.to_string(), trait_name.to_string(), event.to_string());
         let (entity_id, client_id) = (entity_id.map(str::to_string), client_id.map(str::to_string));
@@ -541,6 +543,7 @@ impl RuntimeKernel {
             None,
             false,
             Box::new(move |turn| {
+                let _op = op.map(|op| turn.enter_op(op));
                 let begun = match turn.begin_client_dispatch(&orbital, &trait_name, entity_id.as_deref(), &event, payload, client_id.as_deref()) {
                     Ok(begun) => begun,
                     Err(error) => return done(Err(error)),
@@ -548,6 +551,8 @@ impl RuntimeKernel {
                 let cascade = turn.client_cascade(&begun);
                 let steps = matches!(cascade, ClientCascade::Through(_)).then(|| SelfSteps::new(orbital_core_base::sync::Mutex::new(Some(Vec::new()))));
                 let collecting = steps.clone();
+                let op = turn.thread_op();
+                // `post_step` copies the turn's context, so the operation travels with the step.
                 let reply = match cascade {
                     ClientCascade::HostRuns => return done(Ok(turn.finish_begun_client_dispatch(begun, &[]))),
                     ClientCascade::Native => {
@@ -576,7 +581,10 @@ impl RuntimeKernel {
                         Err(error) => done(Err(RuntimeKernel::kernel_error(error))),
                         Ok(ran) => {
                             let outcomes = stepped.unwrap_or(ran);
-                            kernel.post_host_run(None, false, Box::new(move |turn| done(Ok(turn.finish_begun_client_dispatch(begun, &outcomes)))));
+                            kernel.post_host_run(None, false, Box::new(move |turn| {
+                                let _op = op.map(|op| turn.enter_op(op));
+                                done(Ok(turn.finish_begun_client_dispatch(begun, &outcomes)))
+                            }));
                         }
                     }
                 });
@@ -585,13 +593,14 @@ impl RuntimeKernel {
     }
 
     /// [`crate::kernel::Turn::announce_with_server_leg`] as messages of the program's mailbox, answered through `done`.
-    pub(crate) fn announce_with_server_leg_later(self: &Arc<Self>, route: &str, crumb: Option<&str>, client_id: Option<&str>, done: AnnounceDone) {
+    pub(crate) fn announce_with_server_leg_later(self: &Arc<Self>, route: &str, crumb: Option<&str>, client_id: Option<&str>, op: Option<crate::kernel::OpId>, done: AnnounceDone) {
         let kernel = Arc::clone(self);
         let (route, crumb, client_id) = (route.to_string(), crumb.map(str::to_string), client_id.map(str::to_string));
         self.post_host_run(
             None,
             false,
             Box::new(move |turn| {
+                let _op = op.map(|op| turn.enter_op(op));
                 let browser_run = turn.kernel().browser_run_traits();
                 let deliveries: std::collections::VecDeque<_> = match turn.route_mount_deliveries(&route, crumb.as_deref()) {
                     Ok(deliveries) => deliveries.into_iter().filter(|d| browser_run.contains(&d.trait_name)).collect(),
@@ -601,6 +610,7 @@ impl RuntimeKernel {
                     return done(Ok(None));
                 };
                 let announcing = super::dispatch_scope::Announcing::enter(&turn.kernel().records, turn.session_key());
+                let op = turn.thread_op();
                 let reply = post_step(turn, None, DispatchStart::new(DispatchName::Announce { route: route.clone() }, move |turn| turn.start_dispatch_announce(deliveries, None)));
                 reply.when_ready(move |ran| {
                     drop(announcing);
@@ -609,7 +619,10 @@ impl RuntimeKernel {
                         Ok(outcomes) => kernel.post_host_run(
                             None,
                             false,
-                            Box::new(move |turn| done(Ok(Some(turn.finish_announced(&first, &outcomes, client_id.as_deref()))))),
+                            Box::new(move |turn| {
+                                let _op = op.map(|op| turn.enter_op(op));
+                                done(Ok(Some(turn.finish_announced(&first, &outcomes, client_id.as_deref()))))
+                            }),
                         ),
                     }
                 });

@@ -212,7 +212,7 @@ fn an_origin_emit_does_not_run_a_self_listening_emitter_a_second_time() {
     let k = self_listening_kernel();
     k.dispatch("Caller", None, "PROGRESS", orbital_core_base::value::Value::Null).unwrap();
     assert_eq!(state(&k, "Caller"), "once", "the call's own progress dispatch ran the arm");
-    k.apply_origin_emit(caller_progress()).unwrap();
+    k.apply_origin_emit(None, caller_progress()).unwrap();
     assert_eq!(state(&k, "Caller"), "once", "the listener route back to the emitter is that arm again");
     assert_eq!(state(&k, "Watcher"), "seen", "every other listener still hears it");
 }

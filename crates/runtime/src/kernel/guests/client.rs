@@ -346,7 +346,7 @@ impl RuntimeKernel {
     /// legs carry, and a dispatch's `seedRow` the row its seed held before it ran. The work
     /// answers once the guest's own messages have run: the asking turn parks on it (EXEC-CONC-7).
     #[cfg(feature = "std")]
-    pub(super) fn client_guest_work(&self, session: &GuestSession, client: &ClientGuest, args: &[Value]) -> Result<crate::resumable::GuestWorkLaterFn, AgentPortFailure> {
+    pub(super) fn client_guest_work(&self, session: &GuestSession, client: &ClientGuest, args: &[Value], op: Option<crate::kernel::OpId>) -> Result<crate::resumable::GuestWorkLaterFn, AgentPortFailure> {
         let option = |name: &str| match args.get(2) {
             Some(Value::Object(options)) => options.get(name).filter(|v| !matches!(v, Value::Null)).cloned(),
             _ => None,
@@ -367,11 +367,7 @@ impl RuntimeKernel {
                     let done = owed(done);
                     let planning = Arc::clone(&embedded);
                     embedded.dispatch_route_mount_later(
-                        route.as_deref(),
-                        crumb.as_deref(),
-                        &seeds,
-                        None,
-                        payload,
+                        crate::embed::MountAsk { route: route.as_deref(), crumb: crumb.as_deref(), seeds: &seeds, entity_id: None, payload, op },
                         Box::new(move |wire| {
                             let answered = wire
                                 .map_err(|e| failure(format!("program/dispatch: {e}")))
@@ -396,7 +392,7 @@ impl RuntimeKernel {
                         let step = ClientStep { route, orbital: orbital.clone(), trait_name: trait_name.clone(), event: event.clone(), seed_row };
                         let planning = Arc::clone(&embedded);
                         embedded.kernel_arc().dispatch_with_server_leg_later(
-                            super::ClientFire { orbital: &orbital, trait_name: &trait_name, entity_id: None, event: &event, payload, client_id: Some(embedded.client_id()) },
+                            super::ClientFire { orbital: &orbital, trait_name: &trait_name, entity_id: None, event: &event, payload, client_id: Some(embedded.client_id()), op },
                             Box::new(move |dispatch| {
                                 let answered = dispatch
                                     .map_err(|e| failure(format!("program/dispatch: {e}")))
@@ -413,13 +409,14 @@ impl RuntimeKernel {
     }
 
     #[cfg(not(feature = "std"))]
-    pub(super) fn client_guest_work(&self, _: &GuestSession, _: &ClientGuest, _: &[Value]) -> Result<crate::resumable::GuestWorkLaterFn, AgentPortFailure> {
+    pub(super) fn client_guest_work(&self, _: &GuestSession, _: &ClientGuest, _: &[Value], _: Option<crate::kernel::OpId>) ->Result<crate::resumable::GuestWorkLaterFn, AgentPortFailure> {
         Err(failure("program/dispatch: a client-role guest plans legs for a host topology, and this build carries no client host"))
     }
 }
 
-/// The client program a split guest's viewer runs, with the `.lolo` kernel it dispatches through when one was named.
-pub(super) fn split_client_program(schema: &OrbitalSchema, client_kernel: Option<&(orbital_core_base::schema::DispatchKernel, Option<Value>)>) -> Result<Value, AgentPortFailure> {
+/// The client program a split guest's viewer runs, with the `.lolo` kernel it dispatches through when one was named
+/// and the trace its opener asked for.
+pub(super) fn split_client_program(schema: &OrbitalSchema, client_kernel: Option<&(orbital_core_base::schema::DispatchKernel, Option<Value>)>, trace: Option<ProgramTrace>) -> Result<Value, AgentPortFailure> {
     let mut client = client_program_of(schema)?;
     if let Some((kernel, program)) = client_kernel {
         if let Some(program) = program {
@@ -429,6 +426,13 @@ pub(super) fn split_client_program(schema: &OrbitalSchema, client_kernel: Option
             let kernel = orbital_core_base::value_serialize::to_canonical_value(kernel)
                 .map_err(|e| failure(format!("program/open: `clientKernel` does not serialize: {e}")))?;
             fields.insert("dispatchKernel".into(), kernel);
+        }
+    }
+    if let Some(trace) = trace {
+        if let Value::Object(fields) = &mut client {
+            let trace = orbital_core_base::value_serialize::to_canonical_value(&trace)
+                .map_err(|e| failure(format!("program/open: `trace` does not serialize: {e}")))?;
+            fields.insert("trace".into(), trace);
         }
     }
     Ok(client)
@@ -481,6 +485,7 @@ impl crate::kernel::Turn<'_> {
             };
             let kernel = embedded.kernel_arc();
             kernel.mark_guest();
+            kernel.number_under(&opener);
             if let Some(seed) = &draw_seed {
                 kernel.seed_draws(seed);
             }

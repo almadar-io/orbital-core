@@ -142,9 +142,16 @@ impl MountLineage {
 
     /// Once no ticket is open, post `work` ahead of the starts waiting in `session`'s mailbox: the thread that closed the
     /// last ticket runs none of it.
-    pub(super) fn post_when_settled(&self, kernel: std::sync::Weak<super::RuntimeKernel>, session: Option<Arc<str>>, work: super::owners::HostWork) {
+    pub(super) fn post_when_settled(&self, kernel: std::sync::Weak<super::RuntimeKernel>, session: Option<Arc<str>>, op: Option<super::OpId>, work: super::owners::HostWork) {
         self.when_settled(Box::new(move || {
             if let Some(kernel) = kernel.upgrade() {
+                let work: super::owners::HostWork = match op {
+                    None => work,
+                    Some(op) => Box::new(move |turn| {
+                        let _op = turn.enter_op(op);
+                        work(turn)
+                    }),
+                };
                 kernel.post_host_run(session.as_deref(), true, work);
             }
         }));
@@ -333,7 +340,7 @@ mod tests {
         let ticket = lineage.ticket();
         let ran = Arc::new(AtomicUsize::new(0));
         let follow_up = counting(&ran);
-        lineage.post_when_settled(Arc::downgrade(&kernel), None, Box::new(move |_| follow_up()));
+        lineage.post_when_settled(Arc::downgrade(&kernel), None, None, Box::new(move |_| follow_up()));
         let wakes = Arc::new(AtomicUsize::new(0));
         let into = Arc::clone(&wakes);
         kernel.on_landed(Arc::new(move || {
@@ -347,6 +354,18 @@ mod tests {
     }
 
     // Control: open tickets beyond the held completions keep the waiter through every notify.
+    #[test]
+    fn a_settled_posts_work_runs_on_the_posters_operation() {
+        let kernel = crate::kernel::RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
+        let lineage = Arc::new(MountLineage::default());
+        let op = kernel.mint_op();
+        let seen = Arc::new(Mutex::new(None));
+        let into = Arc::clone(&seen);
+        lineage.post_when_settled(Arc::downgrade(&kernel), None, Some(op), Box::new(move |turn| *into.lock() = Some(turn.thread_op())));
+        kernel.settle_host_work();
+        assert_eq!(*seen.lock(), Some(Some(op)));
+    }
+
     #[test]
     fn an_unmet_waiter_stays() {
         let lineage = Arc::new(MountLineage::default());

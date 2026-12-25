@@ -114,7 +114,7 @@
         }))
         .expect("the client kernel");
         let kernel = orbital_core_base::schema::DispatchKernel { trait_name: "ClientKernel".into(), mount: vec!["ClientKernel".into()] };
-        let client = super::split_client_program(&schema, Some(&(kernel, Some(client_kernel)))).unwrap_or_else(|refused| panic!("{}", refused.error));
+        let client = super::split_client_program(&schema, Some(&(kernel, Some(client_kernel))), None).unwrap_or_else(|refused| panic!("{}", refused.error));
         let client = super::value_to_json(&client);
         let joined = client["orbitals"].as_array().and_then(|all| all.iter().find(|o| o["name"] == "ClientKernelOrbital")).expect("joined");
         assert_eq!(grants(joined["osGrants"].clone()), grants(json!({ "env": ["OWN"] })));

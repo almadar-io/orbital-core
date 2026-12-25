@@ -28,6 +28,8 @@ pub(super) fn end_asks_of_host_keys(records: &dispatch_scope::ProcessRecords, ho
 pub(super) struct DeferredAsk {
     pub(super) key: String,
     pub(super) routes: Vec<String>,
+    /// The one of `routes` that reports the call failed.
+    pub(super) failure: Option<String>,
     pub(super) call: DeferredCall,
     pub(super) seq: u64,
     pub(super) program: bool,
@@ -623,7 +625,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Record a keyed ask the step in flight deferred, to be ended by an event of `routes` carrying its `key`.
-    pub(super) fn note_deferred_ask(&self, key: Option<&str>, routes: Vec<String>) {
+    pub(super) fn note_deferred_ask(&self, key: Option<&str>, emit: Option<&FetchEmit>) {
         let call = self.step_io().take_deferred_call();
         let Some(key) = key else { return };
         let Some((trait_name, _)) = self.scratch().step_site.read().clone() else {
@@ -640,6 +642,9 @@ impl crate::kernel::Turn<'_> {
             return;
         };
         let Some(process) = self.row_process(&trait_name, &row) else { return };
+        let routes = emit.map(super::step_effects::routes_of).unwrap_or_default();
+        // Kept only for the hop that says how the call ended.
+        let failure = self.hop_clock().and_then(|_| emit.and_then(|emit| emit.failure.clone()));
         let held = routes.clone();
         let program = self.step_holds_authority();
         let posted_to = self.thread_posted_to();
@@ -650,6 +655,7 @@ impl crate::kernel::Turn<'_> {
             || DeferredAsk {
                 key: key.to_string(),
                 routes,
+                failure,
                 call,
                 seq: self.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 program,
@@ -683,6 +689,25 @@ impl crate::kernel::Turn<'_> {
         let Some(process) = self.row_process(trait_name, row) else { return };
         if self.kernel().records.end_deferred_ask(process.borrowed(), trait_name, row, key).is_some_and(|(_, emptied)| emptied) {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
+        }
+    }
+
+    /// `cancel-call` of `key`: as [`Self::end_asks_of_row_key`], with the `completed` hop a deferred service call owes.
+    pub(super) fn cancel_asks_of_row_key(&self, trait_name: &str, row: &str, key: &str) {
+        let service = self.hop_clock().and_then(|_| {
+            self.with_row_process(trait_name, row, |process| {
+                self.kernel().records.read_at(process, |record| {
+                    let asks = record.deferred_asks.get(&(trait_name.to_string(), row.to_string()))?;
+                    let ask = asks.iter().find(|ask| ask.key == key && ask.call.operator == "call-service")?;
+                    ask.call.args.first().and_then(Value::as_str).map(str::to_string)
+                })
+            })
+            .flatten()
+            .flatten()
+        });
+        self.end_asks_of_row_key(trait_name, row, key);
+        if let Some(service) = &service {
+            self.hop(super::hop::HopKind::Completed, super::hop::HopFacts { trait_name: Some(trait_name), name: Some(service), outcome: super::hop::HopOutcome::Dropped, ..Default::default() });
         }
     }
 
@@ -755,7 +780,18 @@ impl crate::kernel::Turn<'_> {
     ) {
         let key = payload.get_path("key");
         let key = key.as_deref().and_then(|k| k.as_str());
-        let settled = self.with_row_process(trait_name, row, |process| (self.kernel().records.settle_deferred(process, trait_name, row, event, key) == Some(true)).then(|| process.owned()).flatten());
+        let named = self.hop_clock().is_some();
+        let mut service = None;
+        let settled = self.with_row_process(trait_name, row, |process| {
+            let (emptied, ended) = self.kernel().records.settle_deferred(process, trait_name, row, event, key, named)?;
+            service = ended;
+            emptied.then(|| process.owned()).flatten()
+        });
+        // The pair of the call's `deferred` hop: same service, and the operation the completion carries.
+        if let Some((service, failed)) = &service {
+            let outcome = if *failed { super::hop::HopOutcome::Failed } else { super::hop::HopOutcome::Ok };
+            self.hop(super::hop::HopKind::Completed, super::hop::HopFacts { trait_name: Some(trait_name), event: Some(event), name: Some(service), outcome, ..Default::default() });
+        }
         if let Some(Some(process)) = settled.filter(|_| self.kernel().records.frame_retired(row)) {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
         }
@@ -777,6 +813,7 @@ mod session_end_tests {
         let ask = DeferredAsk {
             key: key.to_string(),
             routes: vec!["DONE".to_string()],
+            failure: None,
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.kernel().deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             program: false,
@@ -788,6 +825,33 @@ mod session_end_tests {
 
     fn defer_in(kernel: &RuntimeKernel, session: &str, key: &str) {
         defer_in_thread_session(&kernel.host_turn(Some(session)), key);
+    }
+
+    #[test]
+    fn a_completed_hop_says_how_the_call_ended() {
+        use super::super::hop::{HopKind, HopOutcome};
+        let kernel = kernel();
+        let subscription = kernel.hop_feed().subscribe(core::num::NonZeroUsize::new(16).unwrap(), Box::new(|| {}));
+        let turn = kernel.host_turn(Some("ana"));
+        let session = turn.session_key().expect("a session is entered");
+        for key in ["ok", "bad", "cut"] {
+            let ask = DeferredAsk {
+                key: key.to_string(),
+                routes: vec!["DONE".to_string(), "FAILED".to_string()],
+                failure: Some("FAILED".to_string()),
+                call: crate::resumable::DeferredCall { operator: "call-service".to_string(), args: vec![Value::string("mail".to_string())] },
+                seq: 0,
+                program: false,
+                posted_to: None,
+            };
+            kernel.records.push_deferred_ask(&session, ("Fetch".to_string(), "row-1".to_string()), ask);
+        }
+        let keyed = |key: &str| Value::record([("key", Value::string(key.to_string()))]);
+        turn.settle_deferred_asks("Fetch", "row-1", "DONE", &keyed("ok"));
+        turn.settle_deferred_asks("Fetch", "row-1", "FAILED", &keyed("bad"));
+        turn.cancel_asks_of_row_key("Fetch", "row-1", "cut");
+        let outcomes: Vec<_> = subscription.take_all().expect("hops").hops.iter().filter(|hop| hop.kind == HopKind::Completed).map(|hop| hop.outcome).collect();
+        assert_eq!(outcomes, [HopOutcome::Ok, HopOutcome::Failed, HopOutcome::Dropped]);
     }
 
     // EXEC-CONC-1
@@ -1115,6 +1179,7 @@ mod session_end_tests {
         let ask = DeferredAsk {
             key: "k1".to_string(),
             routes: vec!["DONE".to_string()],
+            failure: None,
             call: crate::resumable::DeferredCall { operator: "os/http".to_string(), args: Vec::new() },
             seq: kernel.deferred_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             program: false,
