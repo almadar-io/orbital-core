@@ -1201,7 +1201,7 @@ fn wire_checks(declared: &BTreeMap<String, String>, rust: &BTreeMap<String, Stri
 }
 
 /// The program types the language names, by the Rust type they are read from.
-const PROGRAM_TYPE_ROOTS: &[&str] = &["BehaviorRef", "MachineRow", "OrbitalValue", "PlayedStep", "TraitValue", "Viewer"];
+const PROGRAM_TYPE_ROOTS: &[&str] = &["BehaviorRef", "LogLevelEntry", "MachineRow","OrbitalValue", "PlayedStep", "TraitValue", "Viewer"];
 
 /// What the language holds as `SExpr` and never reads member by member: an expression, a JSON-shaped config value, a
 /// page title that is a literal or an `i18n/t` call, a JSON value or event payload, a trace path, the nested effects
@@ -1424,6 +1424,14 @@ fn program_data_is_held_as_sexpr_and_a_nullable_option_is_told_from_an_optional_
     assert_eq!(viewer["role"], serde_json::json!({ "type": "string" }));
     assert_eq!(step["credentials"], serde_json::json!({ "type": "object", "items": { "type": "string" } }), "ts(type) declares the items");
     assert!(table["OrbitalValue"]["properties"]["name"].get("required").is_none(), "a flattened body member is read through the flatten");
+}
+
+#[test]
+fn a_log_level_entry_is_a_program_type_whose_level_is_one_of_the_five() {
+    let table: serde_json::Value = orbital_core_base::json_value::from_json_str(&program_types_json()).unwrap();
+    let entry = &table["LogLevelEntry"]["properties"];
+    assert_eq!(entry["name"], serde_json::json!({ "type": "string", "required": true }));
+    assert_eq!(entry["level"], serde_json::json!({ "type": "enum", "values": ["trace", "debug", "info", "warn", "error"], "required": true }));
 }
 
 fn committed_path() -> PathBuf {

@@ -876,7 +876,7 @@ impl RuntimeKernel {
                         let before = items.len();
                         items.extend(StreamItem::of_view(view));
                         if items.len() == before {
-                            tracing::debug!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = "view-holds-nothing-for-viewer", "stream item skipped");
+                            tracing::trace!(target: "almadar:trace:delivery", trait_name = %trait_name, index, reason = "view-holds-nothing-for-viewer", "stream item skipped");
                         }
                     }
                     Err(error) => items.push(StreamItem::error(error.to_string())),

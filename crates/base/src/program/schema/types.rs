@@ -375,8 +375,8 @@ pub use orbital::{
     OrbitalRefObject, OrbitalRefTraitOverride, PageRef, PageRefObject, UseDeclaration,
 };
 pub use page::{
-    nav_entries, NavEntry,
-    is_host_sign_in_route, DesignHints, DomainContext, I18nHead, LocaleAlternate, PageAccess, PageDefinition,
+    address_value_problem, nav_entries, NavEntry,
+    is_host_sign_in_route, DesignHints, DomainContext, I18nHead, LocaleAlternate, LogLevelEntry, PageAccess, PageDefinition,
     PageHead, PageIndexing, PageMessage, PageMeta, PageModifiers, PatternDefinition, SectionDefinition,
     SiteMeta, HOST_SIGN_IN_ROUTE,
 };

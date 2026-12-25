@@ -225,7 +225,7 @@ impl RuntimeKernel {
                 let keep = defs.get(&e.trait_name)
                     .is_none_or(|d| self.dispatch_mode_of(d) != DispatchMode::HybridClientOnly);
                 if !keep {
-                    tracing::debug!(target: "almadar:trace:delivery", trait_name = %e.trait_name, receiver = "browser", reason = "client-only-trait-paints-itself", "host paint dropped");
+                    tracing::trace!(target: "almadar:trace:delivery", trait_name = %e.trait_name, receiver = "browser", reason = "client-only-trait-paints-itself", "host paint dropped");
                 }
                 keep
             });
@@ -246,7 +246,7 @@ impl RuntimeKernel {
                         .contains(&e.event),
                 };
                 if !heard {
-                    tracing::debug!(target: "almadar:trace:delivery", event = %e.event, emitter = ?e.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "browser", reason = "no-browser-listener-or-pattern-prop", "emit dropped");
+                    tracing::trace!(target: "almadar:trace:delivery", event = %e.event, emitter = ?e.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "browser", reason = "no-browser-listener-or-pattern-prop", "emit dropped");
                 }
                 heard
             })
@@ -254,9 +254,9 @@ impl RuntimeKernel {
         for e in &mut response.emitted_events {
             let Some(keep) = self.browser_payload_reads(e) else { continue };
             if let Some(fields) = e.payload.as_mut().and_then(|p| p.as_object_mut()) {
-                if tracing::enabled!(target: "almadar:trace:delivery", tracing::Level::DEBUG) {
+                if tracing::enabled!(target: "almadar:trace:delivery", tracing::Level::TRACE) {
                     for field in fields.keys().filter(|field| !keep.contains(field.as_str())) {
-                        tracing::debug!(target: "almadar:trace:delivery", event = %e.event, field = field.as_str(), receiver = "browser", reason = "payload-field-not-read-by-browser", "payload field dropped");
+                        tracing::trace!(target: "almadar:trace:delivery", event = %e.event, field = field.as_str(), receiver = "browser", reason = "payload-field-not-read-by-browser", "payload field dropped");
                     }
                 }
                 fields.retain(|field, _| keep.contains(field.as_str()));
@@ -292,9 +292,9 @@ impl RuntimeKernel {
         if held.is_empty() {
             return;
         }
-        if tracing::enabled!(target: "almadar:trace:delivery", tracing::Level::DEBUG) {
+        if tracing::enabled!(target: "almadar:trace:delivery", tracing::Level::TRACE) {
             for entity in &held {
-                tracing::debug!(target: "almadar:trace:delivery", entity = %entity, receiver = "browser", reason = "no-browser-trait-fetches-or-binds-entity", "fetched rows dropped");
+                tracing::trace!(target: "almadar:trace:delivery", entity = %entity, receiver = "browser", reason = "no-browser-trait-fetches-or-binds-entity", "fetched rows dropped");
             }
         }
         if let Some(data) = response.data.as_mut() {
@@ -374,7 +374,7 @@ impl RuntimeKernel {
                     })
                 });
                 if !server_run {
-                    tracing::debug!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "live", reason = "emitter-unknown-or-browser-run", "not a live candidate");
+                    tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "live", reason = "emitter-unknown-or-browser-run", "not a live candidate");
                 }
                 server_run
             })
@@ -450,7 +450,7 @@ impl RuntimeKernel {
         response.emitted_events.retain(|emitted| {
             let program_wide = emitted.source.as_ref().and_then(|source| source.r#trait.as_deref()).is_some_and(|emitter| self.program_wide(emitter));
             if program_wide {
-                tracing::debug!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "asking-tab", reason = "program-wide-emit-sent-on-its-own", "emit dropped from completion push");
+                tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "asking-tab", reason = "program-wide-emit-sent-on-its-own", "emit dropped from completion push");
             }
             !program_wide
         });
@@ -1424,7 +1424,6 @@ impl crate::kernel::Turn<'_> {
             let now_ms = self.entry_ms();
             for (trait_name, state_name) in &response.states {
                 if versioned && !self.kernel().committed_here(trait_name) {
-                    tracing::debug!(target: "almadar:trace:delivery", trait_name = %trait_name, receiver = "browser", reason = "versioned-state-arrives-as-state-ops", "host state skipped");
                     continue;
                 }
                 let frame_id = frames_applied.ids.get(&self.kernel().trait_frame_key(trait_name));
@@ -1438,7 +1437,7 @@ impl crate::kernel::Turn<'_> {
                     && response.transitions.is_some()
                     && RuntimeKernel::host_ran_from(trait_name, response).is_none()
                 {
-                    tracing::debug!(target: "almadar:trace:delivery", trait_name = %trait_name, receiver = "browser", reason = "host-did-not-run-trait", "host state skipped");
+                    tracing::trace!(target: "almadar:trace:delivery", trait_name = %trait_name, receiver = "browser", reason = "host-did-not-run-trait", "host state skipped");
                     continue;
                 }
                 if self
@@ -1464,7 +1463,6 @@ impl crate::kernel::Turn<'_> {
             let source = ev.source.clone().unwrap_or_default();
             let source_trait = source.r#trait.clone().unwrap_or_default();
             if echoes.remove(&(source_trait.clone(), ev.event.clone())) {
-                tracing::debug!(target: "almadar:trace:delivery", trait_name = %source_trait, event = %ev.event, receiver = "browser", reason = "echo-already-delivered", "emit skipped");
                 continue;
             }
             let payload = ev.payload.clone().unwrap_or(Value::Null);
@@ -1522,8 +1520,6 @@ impl crate::kernel::Turn<'_> {
                         });
                     if unrun {
                         host_left.push(item.trait_name.clone());
-                    } else {
-                        tracing::debug!(target: "almadar:trace:delivery", trait_name = %item.trait_name, event = %item.event, receiver = "browser", reason = "host-already-ran-listener", "listener delivery skipped");
                     }
                     unrun
                 });

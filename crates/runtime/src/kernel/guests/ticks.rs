@@ -67,7 +67,7 @@ pub(super) fn keep_guest_clock(
                 outbox.lock().extend(outcomes.iter().cloned());
                 crate::os_host::stream_pump::wake_streams();
             } else {
-                tracing::debug!(target: "almadar:trace:delivery", outcomes = outcomes.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "due tick outcomes dropped");
+                tracing::trace!(target: "almadar:trace:delivery", outcomes = outcomes.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "due tick outcomes dropped");
             }
         })));
         let kernel = Arc::downgrade(guest);
@@ -104,7 +104,7 @@ impl RuntimeKernel {
             let Some(host) = &session.host else { continue };
             match host.tick_pass() {
                 Ok(moved) if viewer_watching(&session.viewer_ticked_ms) => session.outbox.lock().extend(moved),
-                Ok(moved) => tracing::debug!(target: "almadar:trace:delivery", outcomes = moved.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "tick pass outcomes dropped"),
+                Ok(moved) => tracing::trace!(target: "almadar:trace:delivery", outcomes = moved.len(), receiver = "guest-viewer", reason = "no-viewer-watching", "tick pass outcomes dropped"),
                 Err(error) => tracing::error!("guest tick pass failed: {error}"),
             }
         }
@@ -228,7 +228,6 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
     let dispatches = host.take_host_dispatches();
     let runs = host.take_parked_runs();
     if outcomes.is_empty() && dispatches.is_empty() && runs.is_empty() {
-        tracing::debug!(target: "almadar:trace:delivery", receiver = "guest-opener", reason = "nothing-moved", "guest pass yields no item");
         return Ok(Value::Null);
     }
     let embedded = session.route.read().embedded.clone();
@@ -259,7 +258,6 @@ fn paint_pass(session: &GuestSession, host: &dyn super::guest_hosting::GuestHost
             .is_none_or(|items| items.is_empty())
     };
     if empty("rendered") && empty("emitted") && empty("hostAsks") && empty("dispatches") && empty("runs") {
-        tracing::debug!(target: "almadar:trace:delivery", receiver = "guest-opener", reason = "no-paint-emit-ask-dispatch-or-run", "guest pass yields no item");
         return Ok(Value::Null);
     }
     Ok(answer)
@@ -281,7 +279,7 @@ fn judged_items(session: &GuestSession, minter: &crate::kernel::RuntimeKernel, i
             match judged {
                 Ok(item) => {
                     if item.is_none() {
-                        tracing::debug!(target: "almadar:trace:delivery", receiver = "guest-viewer", client = ?viewer, reason = "filtered-for-guest-viewer", "live item dropped");
+                        tracing::trace!(target: "almadar:trace:delivery", receiver = "guest-viewer", client = ?viewer, reason = "filtered-for-guest-viewer", "live item dropped");
                     }
                     item.and_then(|item| item.host_item_value())
                 }

@@ -157,7 +157,7 @@ fn unpersisted(mut emits: Vec<orbital_core_base::bus_event::EmittedEvent>) -> Ve
     emits.retain(|emitted| {
         let persisted = emitted.source.as_ref().is_some_and(|source| source.persist_success == Some(true));
         if persisted {
-            tracing::debug!(target: "almadar:trace:delivery", event = %emitted.event, receiver = "peers", reason = "persist-success-resent-as-rows", "emit dropped");
+            tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, receiver = "peers", reason = "persist-success-resent-as-rows", "emit dropped");
         }
         !persisted
     });
@@ -369,7 +369,7 @@ impl RuntimeKernel {
     /// rows are judged here.
     pub(crate) fn live_item_to_minted_by(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
         if !item.addressed_to(Some(client)) {
-            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "not-addressed-to-client", "item dropped");
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "not-addressed-to-client", "item dropped");
             return Ok(None);
         }
         let Some(item) = self.live_item_for(item, client) else { return Ok(None) };
@@ -378,7 +378,7 @@ impl RuntimeKernel {
 
     pub(crate) fn anonymous_item(&self, item: LiveBroadcastItem) -> Result<Option<LiveBroadcastItem>, KernelError> {
         if !item.addressed_to(None) || self.unheard_push(&item, None) {
-            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = "not-addressed-or-unheard", "item dropped");
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = "not-addressed-or-unheard", "item dropped");
             return Ok(None);
         }
         self.judged_item(item, None, self)
@@ -484,7 +484,6 @@ impl RuntimeKernel {
             let mut orders = self.live_order.lock();
             let Some(order) = orders.get_mut(session) else { return (released, clients) };
             if std::mem::replace(&mut order.publishing, true) {
-                tracing::debug!(target: "almadar:trace:delivery", receiver = "client", client = session, reason = "another-caller-publishing", "publish skipped here");
                 return (released, clients);
             }
         }
@@ -551,7 +550,7 @@ impl RuntimeKernel {
             })
             && !client.is_some_and(|client| self.page_hears(client, &item.event, &item.source));
         if unheard {
-            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = if client.is_some() { "client" } else { "anonymous" }, client = ?client, reason = "page-does-not-mount-listener", "pushed emit unheard");
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = if client.is_some() { "client" } else { "anonymous" }, client = ?client, reason = "page-does-not-mount-listener", "pushed emit unheard");
         }
         unheard
     }
@@ -635,7 +634,7 @@ impl RuntimeKernel {
             let trait_name = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
             let lacks = self.page_lacks(client, trait_name);
             if lacks {
-                tracing::debug!(target: "almadar:trace:delivery", trait_name, receiver = "client", client, reason = "page-does-not-mount-trait", "frame op dropped");
+                tracing::trace!(target: "almadar:trace:delivery", trait_name, receiver = "client", client, reason = "page-does-not-mount-trait", "frame op dropped");
             }
             lacks
         };
@@ -652,7 +651,7 @@ impl RuntimeKernel {
         response.emitted_events.retain(|emitted| {
             let drops = emitted.source.as_ref().is_some_and(|source| self.page_drops(client, &emitted.event, source));
             if drops {
-                tracing::debug!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "client", client, reason = "page-mounts-neither-emitter-nor-listener", "emit dropped");
+                tracing::trace!(target: "almadar:trace:delivery", event = %emitted.event, emitter = ?emitted.source.as_ref().and_then(|s| s.r#trait.as_deref()), receiver = "client", client, reason = "page-mounts-neither-emitter-nor-listener", "emit dropped");
             }
             !drops
         });
@@ -673,7 +672,7 @@ impl RuntimeKernel {
             None => self.page_hears(client, &item.event, &item.source),
         };
         if off_page && !heard() {
-            tracing::debug!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "page-does-not-mount-listener", "item dropped");
+            tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = "page-does-not-mount-listener", "item dropped");
             return None;
         }
         let mut item = item.clone();

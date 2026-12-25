@@ -154,7 +154,8 @@ mod tests {
                     { "name": "port", "type": "number", "required": true },
                     { "name": "path", "type": "string", "required": false },
                     { "name": "origin", "type": "string", "required": false },
-                    { "name": "originFromEnv", "type": "string", "required": false }
+                    { "name": "originFromEnv", "type": "string", "required": false },
+                    { "name": "logLevels", "type": "[LogLevelEntry]", "required": false }
                 ]),
                 false,
                 json!("net-listen"),
@@ -202,7 +203,8 @@ mod tests {
                 ("port", "number", true),
                 ("path", "string", false),
                 ("origin", "string", false),
-                ("originFromEnv", "string", false)
+                ("originFromEnv", "string", false),
+                ("logLevels", "[LogLevelEntry]", false)
             ]
         );
         assert_eq!(

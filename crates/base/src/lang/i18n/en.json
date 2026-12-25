@@ -424,6 +424,7 @@
     "kinds": "kinds",
     "knob": "knob",
     "label": "label",
+    "level": "level",
     "lazy": "lazy",
     "lazyPages": "lazyPages",
     "after": "after",

@@ -45,6 +45,8 @@ pub mod ns {
     pub const SHELL: &str = "almadar:shell";
     /// A running program's own `(log …)` lines.
     pub const PROGRAM: &str = "almadar:program";
+    pub const TRACE_DELIVERY: &str = "almadar:trace:delivery";
+    pub const TRACE_ACCESS: &str = "almadar:trace:access";
 }
 
 /// The span field a phase records its outcome in (`"ok"` or `"failed"`), see [`record_outcome`].

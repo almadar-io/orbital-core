@@ -110,6 +110,25 @@ pub struct PageDefinition {
     pub head: Option<PageHead>,
 }
 
+/// One entry of an `http` address's `logLevels`: the level a log namespace fires from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogLevelEntry {
+    pub name: String,
+    pub level: crate::ir::effects::OirLogLevel,
+}
+
+/// Why `value` is not the record list an address field of type `ty` declares; `None` for every other type.
+pub fn address_value_problem(ty: &str, value: &SExpression) -> Option<String> {
+    if ty != "[LogLevelEntry]" {
+        return None;
+    }
+    serde_json::to_value(value)
+        .and_then(|json| crate::json_value::from_json_value::<Vec<LogLevelEntry>>(&json))
+        .err()
+        .map(|e| e.to_string())
+}
+
 /// One `@pages` nav entry: a root route page that declares its nav `@label`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NavEntry {
@@ -325,7 +344,18 @@ pub fn is_host_sign_in_route(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_host_sign_in_route;
+    use super::{address_value_problem, is_host_sign_in_route, SExpression};
+    use crate::json_value::from_json_value;
+
+    #[test]
+    fn a_log_level_list_takes_debug_and_control_loud_is_refused_by_name() {
+        let list = |level: &str| -> SExpression {
+            from_json_value(&serde_json::json!([{ "name": "almadar:trace:delivery", "level": level }])).unwrap()
+        };
+        assert_eq!(address_value_problem("[LogLevelEntry]", &list("debug")), None);
+        let problem = address_value_problem("[LogLevelEntry]", &list("loud")).expect("loud is no level");
+        assert!(problem.contains("loud"), "{problem}");
+    }
 
     #[test]
     fn the_sign_in_route_is_recognized_with_a_query_and_control_another_path_is_not() {
