@@ -1901,6 +1901,35 @@ fn control_a_run_time_batch_without_targets_owes_every_entity() {
     assert!(matches!(only(&schema), Verdict::Violated { .. }));
 }
 
+/// A mapped batch whose op names its entity at run time, over an `Order` invariant.
+fn run_time_entity_batch(options: J) -> OrbitalSchema {
+    program(
+        json!([{ "from": "open", "to": "open", "event": "ADD", "effects": [
+            ["persist", "batch", ["array/map", "@payload.ops", ["fn", "h", ["create", ["object/get", "@h", "entity"], ["object/get", "@h", "row"]]]], options]
+        ] }]),
+        J::Null,
+        row_invariant(json!([">=", "@entity.total", 0])),
+    )
+}
+
+#[test]
+fn a_run_time_entity_batch_owes_only_the_entities_its_targets_declare() {
+    let schema = run_time_entity_batch(json!({ "targets": ["Invoice", "Payment"] }));
+    assert!(verdicts(&schema).is_empty(), "{:#?}", verdicts(&schema));
+}
+
+#[test]
+fn control_a_run_time_entity_batch_still_owes_a_listed_target() {
+    let owed = verdicts(&run_time_entity_batch(json!({ "targets": ["Invoice", "Payment", "Order"] })));
+    assert!(!owed.is_empty() && owed.iter().all(|(_, v)| matches!(v, Verdict::Unproved { .. })), "{owed:#?}");
+}
+
+#[test]
+fn control_a_run_time_entity_batch_without_targets_owes_every_entity() {
+    let schema = run_time_entity_batch(json!({ "emit": { "success": "INIT" } }));
+    assert!(matches!(only(&schema), Verdict::Violated { .. }));
+}
+
 #[test]
 fn a_run_time_batch_reads_its_targets_through_a_config_knob() {
     use orbital_core_base::schema::types::ConfigField;

@@ -178,23 +178,25 @@ pub(super) fn exec(
             match args.first().and_then(|a| a.as_str()) {
                 Some("batch") => match args.get(1).and_then(batch_tuples) {
                     // Built at run time: what it writes is unknown, but which entities is known when every op is a
-                    // template naming its entity; the others' invariants owe it nothing.
-                    None => match args.get(1).and_then(batch_written_entities).or_else(|| declared_targets(&items[1..], td)) {
-                        Some(entities) => {
-                            for entity in entities {
-                                path.writes.push(Write {
-                                    op: WriteOp::Upsert,
-                                    entity: entity.to_string(),
-                                    id: None,
-                                    data: Data::Whole(unresolved(&format!(
-                                        "a {entity} row a built batch writes"
-                                    ))),
-                                    at: format!("{at} (batch)"),
-                                });
+                    // template naming its entity or the options declare `targets`; other invariants owe it nothing.
+                    None => {
+                        let named = args.get(1).and_then(batch_written_entities).map(owned);
+                        match batch_may_write(named, declared_targets(&items[1..], td)) {
+                            Some(entities) => {
+                                for entity in entities {
+                                    let data = Data::Whole(unresolved(&format!("a {entity} row a built batch writes")));
+                                    path.writes.push(Write {
+                                        op: WriteOp::Upsert,
+                                        entity,
+                                        id: None,
+                                        data,
+                                        at: format!("{at} (batch)"),
+                                    });
+                                }
                             }
+                            None => unknown(&mut path, format!("{at} (batch)")),
                         }
-                        None => unknown(&mut path, format!("{at} (batch)")),
-                    },
+                    }
                     Some(tuples) => {
                         for t in tuples {
                             let (op, id, data) = match t.first().and_then(|a| a.as_str()) {
@@ -205,20 +207,23 @@ pub(super) fn exec(
                                 }
                                 _ => continue,
                             };
-                            let Some(entity) = t.get(1).and_then(|e| target_entity(td, e)) else {
+                            let named = t.get(1).and_then(|e| target_entity(td, e)).map(|e| BTreeSet::from([e]));
+                            let Some(entities) = batch_may_write(named, declared_targets(&items[1..], td)) else {
                                 unknown(&mut path, format!("{at} (batch)"));
                                 continue;
                             };
                             let data = data
                                 .map(|d| data_of(&mut path, d, linked))
                                 .unwrap_or(Data::Fields(BTreeMap::new()));
-                            path.writes.push(Write {
-                                op,
-                                entity,
-                                id,
-                                data,
-                                at: format!("{at} (batch)"),
-                            });
+                            for entity in entities {
+                                path.writes.push(Write {
+                                    op,
+                                    entity,
+                                    id: id.clone(),
+                                    data: data.clone(),
+                                    at: format!("{at} (batch)"),
+                                });
+                            }
                         }
                     }
                 },
@@ -372,19 +377,36 @@ impl WriteReach {
                 Some(tuples) => {
                     for t in tuples {
                         if matches!(t.first().and_then(|a| a.as_str()), Some("create" | "update" | "upsert")) {
-                            name(self, t.get(1));
+                            let named = t.get(1).and_then(|e| target_entity(td, e)).map(|e| BTreeSet::from([e]));
+                            self.reach(batch_may_write(named, declared.clone()));
                         }
                     }
                 }
-                None => match args.get(1).and_then(batch_written_entities).or(declared) {
-                    Some(entities) => self.entities.extend(entities.into_iter().map(str::to_string)),
-                    None => self.unknown = true,
-                },
+                None => {
+                    let named = args.get(1).and_then(batch_written_entities).map(owned);
+                    self.reach(batch_may_write(named, declared));
+                }
             },
             Some("create" | "update" | "upsert") => name(self, args.get(1)),
             _ => {}
         }
     }
+
+    fn reach(&mut self, entities: Option<BTreeSet<String>>) {
+        match entities {
+            Some(entities) => self.entities.extend(entities),
+            None => self.unknown = true,
+        }
+    }
+}
+
+fn owned(entities: BTreeSet<&str>) -> BTreeSet<String> {
+    entities.into_iter().map(str::to_string).collect()
+}
+
+/// The entities a batch may write: those its ops statically name, else its declared `targets`; `None` is any entity.
+fn batch_may_write(named: Option<BTreeSet<String>>, declared: Option<BTreeSet<&str>>) -> Option<BTreeSet<String>> {
+    named.or_else(|| declared.map(owned))
 }
 
 /// The entity a write names: a literal, or `@config.<knob>` read through the trait's resolved config (call-site
