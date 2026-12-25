@@ -1099,7 +1099,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-693`
+Next code: `G-ORBITAL-CORE-695`
 
 - **G-ORBITAL-CORE-643** [architectural] — Owner class is recomputed per call and about nineteen kernel sites decide which process steps an instance from run-time context instead of one lookup computed at load (`owners/calls.rs`, `owners/mailbox.rs` `process_of`, `dispatch_run/units.rs`, `owners/due_ticks.rs`, `mount_ledger.rs`, `dispatch_run/entry.rs`, `deadlines.rs`, `keyed_parks.rs`, guests `session.rs`). Owner: orbital-core runtime. Symptom: a completion of a program-wide instance was stepped in the asking session's process since commit a316199c (2026-12-06). Reproduction: `os_host::completion::tests::a_request_whose_message_waits_behind_a_running_one_gets_its_own_answer` failed 4 runs in 20. Prevention rung: (3) verifiers, kernel parity compares the stepping process. P-097 item 8.11a.
   Pillar: 1. Severity: medium.
@@ -1713,3 +1713,18 @@ Next code: `G-ORBITAL-CORE-693`
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
+
+- **G-ORBITAL-CORE-693** [owner-decision] — One person's server emits reach every other person's open page, so a chat shows and can confirm a colleague's assistant. EXEC-DIST-8 (as changed in 437e2d513, 2026-12-24) sends every emit a server-run step makes to each client whose mounted browser-run trait listens, whichever session made it; only rows are judged (`@read`), a payload field is not. `std-agent-session`'s conversation is `[client]` and listens to `*.ASSISTANT_STEP`, `*.ASSISTANT_CONFIRM_REQUESTED` and `*.ASSISTANT_REPLIED` with no guard on the asker, while `std-agent-tool-loop` documents ASSISTANT_STEP as "delivered to the asking tab only". Owner: orbital-core (`kernel/live.rs` `live_items_of`, `page_hears`), almadar-std (`std-agent-session`, `std-agent-tool-loop`). Observed 2026-12-25 on the local box, The Orb: (1) one tab asked for a workflow; an idle second tab showed its steps and its confirm card with working Confirm and Cancel; (2) a new account finished its setup (`OrbWelcome.WELCOME_SAY -> ASK`) and another account's open page asked the assistant the same question as its own user, kept in that account's chat. About 40 organisms compose this chat. A hosted program with strangers would show one stranger's work to another. Cause: the delivery rule has no way to say an emit is for the asking session, and its default is everyone.
+  Pillar: 1. Severity: critical.
+  Root cause: one-off.
+  Evidence: observed.
+  Prevention rung: (1) the rule: a session trait's emit stays in its session unless the program declares otherwise; else (2) a lint on a [client] listener of a session trait's emit.
+  Validate-preventable: yes.
+
+- **G-ORBITAL-CORE-694** [mechanical] — A saved-row event does not reach another tab's page that listens to it. EXEC-DIST-8 says a persist success reaches every listening connection. On The Orb, `WorkflowBench` (one instance per session) copies a workflow (`persist create OrbWorkflow`, success `WF_COPIED`) and the browser-run `WorkflowRail` listens `WorkflowBench.WF_COPIED -> REFETCH_QUERY`; the writer's own tab lists the copy, a second open tab lists it only after a reload. Observed 2026-12-25 on the local box (test Orb release 22, kernel image 20261225183817): the second page's live stream was open and received no frame at all across the copy, so the loss is before the browser. Cause not known. Two things to check first: the row is written through the file store driver (`store: Rows`) while the kernel's own test (`control_a_session_traits_persisted_row_still_reaches_a_peer`) sets the persist mark by hand; and `WF_COPIED` is not declared `external`. Owner: orbital-core runtime (`kernel/live.rs`), sent to the P-097 session.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Prevention rung: (3) a kernel test that persists through a store driver and reads a second connection's stream; if an external event is required, (2) a lint on a listener of another session's internal event.
+  Validate-preventable: no.
+
