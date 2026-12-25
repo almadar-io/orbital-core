@@ -707,7 +707,7 @@ impl crate::kernel::Turn<'_> {
         });
         self.end_asks_of_row_key(trait_name, row, key);
         if let Some(service) = &service {
-            self.hop(super::hop::HopKind::Completed, super::hop::HopFacts { trait_name: Some(trait_name), name: Some(service), outcome: super::hop::HopOutcome::Dropped, declared_by: super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Effect, trait_name: Some(trait_name), ..Default::default() }, ..Default::default() });
+            self.hop(super::hop::HopKind::Completed, super::hop::HopFacts { trait_name: Some(trait_name), name: Some(service), outcome: super::hop::HopOutcome::Withheld, declared_by: super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Effect, trait_name: Some(trait_name), ..Default::default() }, ..Default::default() });
         }
     }
 
@@ -790,7 +790,7 @@ impl crate::kernel::Turn<'_> {
         // The pair of the call's `deferred` hop: same service, and the operation the completion carries.
         if let Some((service, failed)) = &service {
             let outcome = if *failed { super::hop::HopOutcome::Failed } else { super::hop::HopOutcome::Ok };
-            self.hop(super::hop::HopKind::Completed, super::hop::HopFacts { trait_name: Some(trait_name), event: Some(event), name: Some(service), outcome, declared_by: super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Effect, trait_name: Some(trait_name), event: Some(event), ..Default::default() }, ..Default::default() });
+            self.hop(super::hop::HopKind::Completed, super::hop::HopFacts { trait_name: Some(trait_name), event: Some(event), name: Some(service), outcome, declared_by: super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Effect, trait_name: Some(trait_name), ..Default::default() }, ..Default::default() });
         }
         if let Some(Some(process)) = settled.filter(|_| self.kernel().records.frame_retired(row)) {
             self.queue_quiet_checks(vec![(process, trait_name.to_string(), row.to_string())]);
@@ -851,7 +851,8 @@ mod session_end_tests {
         turn.settle_deferred_asks("Fetch", "row-1", "FAILED", &keyed("bad"));
         turn.cancel_asks_of_row_key("Fetch", "row-1", "cut");
         let outcomes: Vec<_> = subscription.take_all().expect("hops").hops.iter().filter(|hop| hop.kind == HopKind::Completed).map(|hop| hop.outcome).collect();
-        assert_eq!(outcomes, [HopOutcome::Ok, HopOutcome::Failed, HopOutcome::Dropped]);
+        // A cancel the program wrote is its own decision, not a failure.
+        assert_eq!(outcomes, [HopOutcome::Ok, HopOutcome::Failed, HopOutcome::Withheld]);
     }
 
     // EXEC-CONC-1

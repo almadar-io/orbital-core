@@ -495,6 +495,9 @@ impl crate::kernel::Turn<'_> {
             Ok(result) => {
                 let (outcome, kind) = if result.executed {
                     (HopOutcome::Ok, DeclaredKind::Transition)
+                } else if result.guards.iter().any(|arm| arm.guard.error.is_some()) {
+                    // A guard that could not be evaluated is a fault of the program, not its declared no.
+                    (HopOutcome::Failed, DeclaredKind::Guard)
                 } else if result.guards.is_empty() {
                     (HopOutcome::Declined, DeclaredKind::None)
                 } else {

@@ -430,7 +430,7 @@ impl crate::kernel::Turn<'_> {
             );
             if !fanned.is_empty() {
                 let listeners = u32::try_from(fanned.len()).ok();
-                let declared_by = DeclaredByRef { kind: DeclaredKind::Listens, trait_name: Some(trait_name), event: Some(event), ..Default::default() };
+                let declared_by = DeclaredByRef { kind: DeclaredKind::Emit, trait_name: Some(trait_name), event: Some(event), ..Default::default() };
                 self.hop(HopKind::Fanout, HopFacts { trait_name: Some(trait_name), event: Some(event), listeners, declared_by, ..Default::default() });
             }
         }

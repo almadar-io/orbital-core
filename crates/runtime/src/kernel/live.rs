@@ -498,12 +498,7 @@ impl RuntimeKernel {
                 _ => None,
             };
             let kind = match held {
-                None => {
-                    if let Some(page) = page.as_deref() {
-                        facts.declared_by = DeclaredByRef { kind: DeclaredKind::PagePlacement, page: Some(page), ..Default::default() };
-                    }
-                    HopKind::Delivered
-                }
+                None => HopKind::Delivered,
                 Some((reason, declared)) => {
                     // A frame held back because its viewer or row could not be judged is a failure, not a declared decision.
                     facts.outcome = if reason == HopReason::ViewerOrRowUnjudged { HopOutcome::Failed } else { HopOutcome::Withheld };

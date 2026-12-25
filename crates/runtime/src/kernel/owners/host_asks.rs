@@ -232,9 +232,8 @@ impl HostParked {
         let Some(kernel) = self.pool.kernel() else { return };
         // A park nobody stamped has no duration to report.
         let parked = Some(turn.parked_ns).filter(|&ns| ns != 0);
-        let site = call_site(&turn.continuation.pending);
-        let route = site.and_then(|s| if outcome == super::hop::HopOutcome::Failed { s.emit.failure.as_deref() } else { s.emit.success.as_deref() });
-        let facts = super::hop::HopFacts { t_in_ns: parked, t_out_ns: parked.map(|_| super::hop::now_ns()), outcome, reason, declared_by: effect_of(site, route), ..Default::default() };
+        // The call's effect line is named by its trait; the transition that holds it is not at hand here.
+        let facts = super::hop::HopFacts { t_in_ns: parked, t_out_ns: parked.map(|_| super::hop::now_ns()), outcome, reason, declared_by: effect_of(call_site(&turn.continuation.pending), None), ..Default::default() };
         kernel.hop_of(super::hop::HopKind::Answer, turn.continuation.run.op(), super::hop::HopProcess::of(&self.who), facts);
     }
 
@@ -416,7 +415,7 @@ impl RuntimeKernel {
         pool.procs.with_or_new(&who, |proc| proc.asking += 1);
         let hold = AskingHold { pool: Arc::clone(&pool), process: who.clone() };
         turn.origin.join(&message.origin());
-        turn.parked_ns = super::hop::now_ns();
+        turn.parked_ns = self.hop_clock().unwrap_or(0);
         self.ask_hop(&turn, &who, requests.first().map(|pending| ask_name(&pending.request)));
         ParkCounts::note(&pool.parks.on_host_asks);
         // A due tick's chain goes on as this turn's rest: the tick stays open until that rest ends.
@@ -479,7 +478,7 @@ impl RuntimeKernel {
             AskingHold { pool: Arc::clone(&pool), process: who.clone() }
         });
         turn.origin.join(&message.origin());
-        turn.parked_ns = super::hop::now_ns();
+        turn.parked_ns = self.hop_clock().unwrap_or(0);
         self.ask_hop(&turn, &who, None);
         ParkCounts::note(&pool.parks.on_host_asks);
         message.note_rest(turn.continuation.dispatch_id(), true);
