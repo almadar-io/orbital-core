@@ -1728,3 +1728,426 @@ fn a_sign_in_after_a_park_does_not_hold_the_row_read_before_another_sessions_wri
     let next = frames(&finish_writing(&server, request("WHO", "tab-a", json!({})), &mut store));
     assert_eq!(next["Gate"]["who"], json!("user-1/member"), "{next}");
 }
+
+// Several requests of one new subject arrive before its identity row exists. std-identity-binding's shape: sign in, on a
+// refusal create the row, and whether the create succeeded or was refused, sign in again.
+fn racing_first_sign_in_arms() -> Vec<serde_json::Value> {
+    let fixture_sign_in_or = |failure: &str| {
+        json!(["let", [["v", ["jws/verify", fixture()["tokens"]["rs256_valid"].clone(), fixture()["keys"].clone(), { "issuer": "https://issuer.test", "audience": "app-1" }]]],
+            ["identity/sign-in", "@v", { "emit": { "success": "IN_OK", "failure": failure } }]])
+    };
+    let create = |id: &str, routes: serde_json::Value| json!(["persist", "create", "Person", { "id": id, "email": "u@example.com", "role": "member" }, routes]);
+    vec![
+        idle_arm("FIRST", vec![fixture_sign_in_or("NO_ROW")]),
+        idle_arm("NO_ROW", vec![create("user-1", json!({ "emit": { "success": "AGAIN", "failure": "AGAIN" } }))]),
+        idle_arm("AGAIN", vec![fixture_sign_in_or("IN_FAIL")]),
+        idle_arm("MAKE_OTHER", vec![create("user-2", json!({ "emit": { "success": "MADE_OTHER" } }))]),
+    ]
+}
+
+/// `Person` is kept by a driver that waits on the host before each write lands, and refuses a second row of one id. With
+/// `misses_park` a read that found no row also waits, so its answer is as old as the moment it looked.
+fn parking_rows_driver_schema(misses_park: bool) -> OrbitalSchema {
+    let on_miss = if misses_park {
+        json!(["call-service", "svc", "look", {}, { "emit": { "success": "LOOKED_MISS" } }])
+    } else {
+        json!(["emit", "ROW_FOUND", { "key": "@entity.key" }])
+    };
+    let mut app = serde_json::to_value(identity_schema_with(racing_first_sign_in_arms())).unwrap();
+    app["orbitals"][0]["entity"]["store"] = json!("Rows");
+    let written_id = json!(["object/get", ["object/get", ["array/nth", "@payload.batch.ops", 0], "data"], "id"]);
+    let found = json!({ "id": "@entity.asked", "email": "u@example.com", "role": "member" });
+    let kept = json!({ "id": "@entity.asked", "email": "u@example.com" });
+    let driver = json!({ "name": "RowsDriver", "linkedEntity": "Mirror",
+        "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+            "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "ROWS_WRITE", "name": "ROWS_WRITE" },
+                { "key": "KEPT", "name": "KEPT" }, { "key": "NOT_KEPT", "name": "NOT_KEPT" }, { "key": "WAITED", "name": "WAITED" },
+                { "key": "THERE", "name": "THERE" }, { "key": "ABSENT", "name": "ABSENT" }, { "key": "LOOKED_MISS", "name": "LOOKED_MISS" }],
+            "transitions": [
+                { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": [
+                    ["set", "@entity.key", "@payload.key"],
+                    ["set", "@entity.asked", "@payload.id"],
+                    ["fetch", "Verdict", { "id": "@payload.id", "emit": { "success": "KEPT", "failure": "NOT_KEPT" } }]] },
+                { "from": "ready", "to": "ready", "event": "KEPT",
+                  "effects": [["emit", "ROW_FOUND", { "key": "@entity.key", "row": found }]] },
+                { "from": "ready", "to": "ready", "event": "NOT_KEPT", "effects": [on_miss] },
+                { "from": "ready", "to": "ready", "event": "LOOKED_MISS",
+                  "effects": [["emit", "ROW_FOUND", { "key": "@entity.key" }]] },
+                { "from": "ready", "to": "ready", "event": "ROWS_WRITE", "effects": [
+                    ["set", "@entity.key", "@payload.key"],
+                    ["set", "@entity.asked", written_id],
+                    ["call-service", "svc", "keep", {}, { "emit": { "success": "WAITED" } }]] },
+                { "from": "ready", "to": "ready", "event": "WAITED", "effects": [
+                    ["fetch", "Verdict", { "id": "@entity.asked", "emit": { "success": "THERE", "failure": "ABSENT" } }]] },
+                { "from": "ready", "to": "ready", "event": "THERE",
+                  "effects": [["emit", "ROWS_WRITTEN", { "key": "@entity.key", "outcomes": [{ "kind": "duplicate-id" }] }]] },
+                { "from": "ready", "to": "ready", "event": "ABSENT", "effects": [
+                    ["persist", "create", "Verdict", { "id": "@entity.asked", "kind": "kept" }],
+                    ["emit", "ROWS_WRITTEN", { "key": "@entity.key", "outcomes": [{ "kind": "created", "row": kept }] }]] }] } });
+    let verdicts = json!({ "name": "Verdicts", "entity": open_entity("Verdict", "persistent", &["id", "kind"]), "traits": [], "pages": [] });
+    let rows = boot_orbital("Rows", open_entity("Mirror", "runtime", &["id", "key", "asked"]), driver);
+    app["orbitals"].as_array_mut().unwrap().extend([verdicts, rows]);
+    from_json_value(&app).unwrap()
+}
+
+/// Requests driven by hand, so that one can be left waiting on the host while another runs.
+struct Race {
+    server: EmbeddedServer,
+    rows: orbital_core_runtime::entity_source::InMemoryEntityCache,
+    held: Vec<(&'static str, ServerProgress)>,
+    queued: std::collections::HashMap<u64, &'static str>,
+    outcomes: std::collections::HashMap<&'static str, serde_json::Value>,
+    who: Option<serde_json::Value>,
+}
+
+/// A request's own final answer, from the events it emitted: the subject it signed in as, the kind it was refused with, or
+/// what it emitted when it reported neither. Frames cannot say this: a value the session already holds is not sent again.
+fn sign_in_answer(response: &EventResponse) -> serde_json::Value {
+    let payload_of = |event: &str| {
+        let found = response.emitted_events.iter().find(|emitted| emitted.event == event)?;
+        Some(serde_json::to_value(found).unwrap()["payload"].clone())
+    };
+    if let Some(payload) = payload_of("IN_OK") {
+        return payload["subject"].clone();
+    }
+    if let Some(payload) = payload_of("IN_FAIL") {
+        return payload["kind"].clone();
+    }
+    json!({ "nothing_reported": response.emitted_events.iter().map(|emitted| emitted.event.to_string()).collect::<Vec<_>>() })
+}
+
+/// The host ask a racing request is left waiting on: `write` is the default store's row create or the driver's wait before
+/// a write; `look` is the driver's wait after a read that found no row.
+fn is_ask(request: &IoRequest, hold: &str) -> bool {
+    match request {
+        IoRequest::CreateRow { entity_type, .. } => hold == "write" && entity_type == "Person",
+        IoRequest::CallService { method, .. } => method == if hold == "write" { "keep" } else { hold },
+        _ => false,
+    }
+}
+
+impl Race {
+    fn new(schema: OrbitalSchema, sessions: &[&str]) -> Race {
+        let server = EmbeddedServer::new(schema).unwrap();
+        let mut mounted = std::collections::HashSet::new();
+        for session in sessions.iter().filter(|session| mounted.insert(**session)) {
+            crate::support::mount_session(&server, "Main", session);
+        }
+        Race { server, rows: identity_rows(&[]), held: Vec::new(), queued: Default::default(), outcomes: Default::default(), who: None }
+    }
+
+    /// Send `name`'s request and run it, and the work the server then hands out, until each is done, waits on other work,
+    /// or makes the ask `hold` names.
+    fn start(&mut self, name: &'static str, session: &str, event: &str, hold: Option<&str>) {
+        let progress = self.server.start("Main", request(event, session, json!({}))).unwrap();
+        self.run(name, progress, hold);
+    }
+
+    fn run(&mut self, name: &'static str, mut progress: ServerProgress, hold: Option<&str>) {
+        loop {
+            progress = match progress {
+                ServerProgress::Done(response) => {
+                    if name == "who" {
+                        self.who = Some(frames(&response)["Gate"]["who"].clone());
+                    } else {
+                        self.outcomes.insert(name, sign_in_answer(&response));
+                    }
+                    return;
+                }
+                ServerProgress::Queued { ticket } => {
+                    // A driver-bound entity's request finishes behind the driver's own work, which `next` hands out.
+                    self.queued.insert(ticket, name);
+                    self.pump(hold);
+                    return;
+                }
+                ServerProgress::Await { flight, requests } => {
+                    if hold.is_some_and(|hold| requests.iter().any(|p| is_ask(&p.request, hold))) {
+                        self.held.push((name, ServerProgress::Await { flight, requests }));
+                        return;
+                    }
+                    let host = orbital_core_runtime::resumable::BlockingHost { source: &self.rows, service: None, substrate: None };
+                    let replies = requests
+                        .into_iter()
+                        .map(|p| {
+                            let answer = match &p.request {
+                                IoRequest::CallService { .. } => IoAnswer::Service(Ok(Value::Null)),
+                                other => host.answer(other),
+                            };
+                            IoReply { id: p.id, answer }
+                        })
+                        .collect();
+                    self.server.resume(flight, replies).unwrap()
+                }
+            };
+        }
+    }
+
+    /// Run what the server hands out, under `name` when it is a queued request's ticket.
+    fn pump(&mut self, hold: Option<&str>) {
+        while let Some((ticket, progress)) = self.server.next() {
+            let name = self.queued.get(&ticket).copied().unwrap_or("other");
+            self.run(name, progress.unwrap(), hold);
+        }
+    }
+
+    /// Answer the held asks in the order they were asked, and run everything queued behind them.
+    fn release(&mut self) {
+        loop {
+            self.pump(None);
+            if self.held.is_empty() {
+                return;
+            }
+            let (name, progress) = self.held.remove(0);
+            self.run(name, progress, None);
+        }
+    }
+
+    fn who(&mut self, session: &str) -> serde_json::Value {
+        self.start("who", session, "WHO", None);
+        self.release();
+        self.who.take().expect("WHO is answered")
+    }
+}
+
+/// `a` and `b` (a session each) both miss the row and both set out to create it; then both writes are answered.
+fn two_first_requests_race(schema: OrbitalSchema, a: &str, b: &str) {
+    let mut race = Race::new(schema, &[a, b]);
+    race.start("a", a, "FIRST", Some("write"));
+    race.start("b", b, "FIRST", Some("write"));
+    assert!(!race.held.is_empty(), "control: a request is waiting on its write");
+    race.release();
+    assert_eq!(race.outcomes.get("a"), Some(&json!("user-1")), "the request that created the row: {:?}", race.outcomes);
+    assert_eq!(race.outcomes.get("b"), Some(&json!("user-1")), "the request whose create was refused: {:?}", race.outcomes);
+    assert_eq!(race.who(a), json!("user-1/member"));
+    // One session's second identical read sends no frame, so it is asked once.
+    if b != a {
+        assert_eq!(race.who(b), json!("user-1/member"));
+    }
+}
+
+#[test]
+fn two_first_requests_of_one_session_for_a_new_subject_both_answer_signed_in() {
+    two_first_requests_race(identity_schema_with(racing_first_sign_in_arms()), "tab-a", "tab-a");
+}
+
+#[test]
+fn two_first_requests_of_two_sessions_for_a_new_subject_both_answer_signed_in() {
+    two_first_requests_race(identity_schema_with(racing_first_sign_in_arms()), "tab-a", "tab-b");
+}
+
+#[test]
+fn two_first_requests_of_one_session_for_a_new_subject_both_answer_signed_in_with_a_parking_store_driver() {
+    two_first_requests_race(parking_rows_driver_schema(false), "tab-a", "tab-a");
+}
+
+#[test]
+fn a_request_arriving_while_the_first_rows_write_is_parked_on_the_store_answers_signed_in_once_it_lands() {
+    two_first_requests_race(parking_rows_driver_schema(false), "tab-a", "tab-b");
+}
+
+// `c` looks before `a`'s row lands and is still waiting on that look when `a` signs in again.
+#[test]
+fn a_sign_in_after_a_refusal_is_not_answered_by_another_requests_look_from_before_the_row_landed() {
+    let mut race = Race::new(parking_rows_driver_schema(true), &["tab-a", "tab-c"]);
+    race.start("a", "tab-a", "FIRST", Some("write"));
+    race.start("c", "tab-c", "FIRST", Some("look"));
+    assert_eq!(race.held.len(), 2, "control: one request waits on its write and one on its look: {:?}", race.outcomes);
+    race.release();
+    assert_eq!(race.outcomes.get("a"), Some(&json!("user-1")), "the request that created the row: {:?}", race.outcomes);
+    assert_eq!(race.outcomes.get("c"), Some(&json!("user-1")), "the request that looked too early: {:?}", race.outcomes);
+}
+
+#[test]
+fn control_another_subjects_row_being_created_signs_nobody_else_in() {
+    let mut race = Race::new(identity_schema_with(racing_first_sign_in_arms()), &["tab-a", "tab-b"]);
+    race.start("a", "tab-a", "MAKE_OTHER", Some("write"));
+    assert!(!race.held.is_empty(), "control: the other row's create is waiting");
+    // `AGAIN` signs in with the fixture's credential and reports a refusal as `IN_FAIL`.
+    race.start("b", "tab-b", "AGAIN", None);
+    race.release();
+    assert_eq!(race.outcomes.get("b"), Some(&json!("no-identity")), "{:?}", race.outcomes);
+    assert_ne!(race.who("tab-b"), json!("user-1/member"));
+}
+
+#[test]
+fn control_a_deleted_identity_row_still_signs_its_session_out() {
+    let drop_row = idle_arm("DROP", vec![json!(["persist", "delete", "Person", "@payload.id"])]);
+    let mut app = serde_json::to_value(identity_schema_with(vec![drop_row])).unwrap();
+    app["orbitals"][0]["entity"]["access_waivers"]["delete_anyone"] = json!(true);
+    let server = EmbeddedServer::new(from_json_value(&app).unwrap()).unwrap();
+    let rows = identity_rows(&["user-1"]);
+    let mut a = Client::mounted(&server, &rows, "tab-a");
+    a.post("SIGN_IN", credential("rs256_valid"));
+    assert_eq!(a.user, json!("user-1"), "control: signed in");
+    let mut b = Client::mounted(&server, &rows, "tab-b");
+    b.post("DROP", json!({ "id": "user-1" }));
+    let next = a.post("WHO", json!({}));
+    assert_ne!(next["Gate"]["who"], json!("user-1/member"), "the deleted row is not held: {next}");
+}
+
+/// The file driver's shape: each driver pass ends waiting on booked work (`os/wait` here, `os/open` there), so its read
+/// is one other askers may follow. The parking driver above waits on a `call-service`, which suspends its pass without
+/// ending it, so its reads are never followed.
+mod a_read_still_in_flight_from_before_the_rows_write_landed {
+    use super::*;
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchStart, PostTo, ViewerDispatch};
+    use orbital_core_runtime::kernel::RuntimeKernel;
+    use orbital_core_runtime::os_host::completion::{CompletionAnswerer, CompletionDone, KernelCompletionSink, OsCompletionSink};
+    use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes};
+    use std::sync::mpsc::Receiver;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    fn program() -> OrbitalSchema {
+        let said = |kind: serde_json::Value| json!(["emit", "SAID", { "outcome": kind }]);
+        let wait = |then: &str| json!(["os/wait", 7, { "key": "@payload.key", "emit": { "success": then, "failure": then } }]);
+        let gate = json!({ "name": "Gate", "linkedEntity": "Asking",
+            "emits": [{ "event": "SAID", "scope": "external", "payloadSchema": [{ "name": "outcome", "type": "string" }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "LOOK", "effects": [fixture_sign_in()] },
+                { "from": "idle", "to": "idle", "event": "SIGN_UP", "effects": [
+                    ["persist", "create", "Person", { "id": "user-1", "email": "u@example.com", "role": "member" },
+                        { "emit": { "success": "MADE", "failure": "MADE" } }]] },
+                { "from": "idle", "to": "idle", "event": "MADE", "effects": [fixture_sign_in()] },
+                { "from": "idle", "to": "idle", "event": "IN_OK", "effects": [said(json!("@payload.subject"))] },
+                { "from": "idle", "to": "idle", "event": "IN_FAIL", "effects": [said(json!("@payload.kind"))] }] } });
+        let row = json!({ "id": "user-1", "email": "u@example.com", "role": "member" });
+        let events: Vec<serde_json::Value> = ["ROW_READ", "ROWS_WRITE", "KEPT", "NOT_KEPT", "SAW_ROW", "SAW_NONE", "WRITE_DUE"]
+            .iter().map(|key| json!({ "key": key, "name": key })).collect();
+        // A read looks first and answers later, with what it saw when it looked.
+        let driver = json!({ "name": "RowsDriver", "linkedEntity": "Mirror",
+            "stateMachine": { "states": [{ "name": "ready", "isInitial": true }], "events": events, "transitions": [
+                { "from": "ready", "to": "ready", "event": "ROW_READ", "effects": [
+                    ["set", "@entity.key", "@payload.key"],
+                    ["fetch", "Verdict", { "id": "user-1", "emit": { "success": "KEPT", "failure": "NOT_KEPT" } }]] },
+                { "from": "ready", "to": "ready", "event": "KEPT", "effects": [
+                    ["os/wait", 7, { "key": "@entity.key", "emit": { "success": "SAW_ROW", "failure": "SAW_ROW" } }]] },
+                { "from": "ready", "to": "ready", "event": "NOT_KEPT", "effects": [
+                    ["os/wait", 7, { "key": "@entity.key", "emit": { "success": "SAW_NONE", "failure": "SAW_NONE" } }]] },
+                { "from": "ready", "to": "ready", "event": "SAW_ROW",
+                  "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": row }]] },
+                { "from": "ready", "to": "ready", "event": "SAW_NONE",
+                  "effects": [["emit", "ROW_FOUND", { "key": "@payload.key" }]] },
+                { "from": "ready", "to": "ready", "event": "ROWS_WRITE", "effects": [wait("WRITE_DUE")] },
+                { "from": "ready", "to": "ready", "event": "WRITE_DUE", "effects": [
+                    ["persist", "create", "Verdict", { "id": "user-1", "kind": "kept" }],
+                    ["emit", "ROWS_WRITTEN", { "key": "@payload.key", "outcomes": [{ "kind": "created", "row": row }] }]] }] } });
+        let mut person = open_entity("Person", "persistent", &["id", "email", "role"]);
+        person["identity"] = json!(true);
+        person["store"] = json!("Rows");
+        from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [
+            { "name": "Ui", "entity": open_entity("Asking", "runtime", &["id"]), "traits": [gate], "pages": [] },
+            { "name": "People", "entity": person, "traits": [], "pages": [] },
+            { "name": "Verdicts", "entity": open_entity("Verdict", "persistent", &["id", "kind"]), "traits": [], "pages": [] },
+            boot_orbital("Rows", open_entity("Mirror", "runtime", &["id", "key"]), driver),
+        ] }))
+        .unwrap()
+    }
+
+    struct Served {
+        kernel: Arc<RuntimeKernel>,
+        sink: Arc<KernelCompletionSink>,
+        asked: Arc<Mutex<Vec<(String, CallSite)>>>,
+        _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+    }
+
+    fn served() -> Served {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        let kernel = RuntimeKernel::new(orbital_core_base::effect_types::RuntimeEnvironment::Server, store.clone(), Default::default());
+        kernel.register_schema(program()).unwrap();
+        let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+        let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
+            store,
+            Arc::new(orbital_core_runtime::credentials::Credentials::from_env(Default::default())),
+            orbital_core_runtime::os_host::OsGrants::default(),
+            handles.clone(),
+        ));
+        let asked: Arc<Mutex<Vec<(String, CallSite)>>> = Arc::default();
+        let answer: Arc<dyn CompletionAnswerer> = {
+            let asked = Arc::clone(&asked);
+            crate::support::answers(move |ask: &_, request: &IoRequest| match request {
+                IoRequest::Os { key: Some(key), site: Some(site), .. } => {
+                    asked.lock().unwrap().push((key.clone(), site.clone()));
+                    IoAnswer::ServiceDeferred
+                }
+                other => native.answer(ask, other),
+            })
+        };
+        let done: Arc<CompletionDone> = Arc::new(|_: &CallSite, _: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {});
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done));
+        handles.completions.set_sink(sink.clone());
+        Served { kernel, sink, asked, _handles: handles }
+    }
+
+    /// `event` in `session` on a thread of its own; answers what its sign-in said.
+    fn send(served: &Served, session: &'static str, event: &'static str) -> Receiver<Option<serde_json::Value>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let kernel = Arc::clone(&served.kernel);
+        std::thread::spawn(move || {
+            let turn = kernel.host_turn(Some(session));
+            let start: DispatchStart = event_start("Gate".into(), None, event.into(), Value::Null, None, None, None);
+            let result = turn.post_dispatch(ViewerDispatch::new(None, None, start), PostTo::Viewer).wait();
+            let said = result.map_err(|error| error.to_string()).expect("the dispatch ends").iter()
+                .flat_map(|(_, r)| r.effect_results.iter())
+                .find_map(|er| match &er.effect {
+                    orbital_core_base::effect_types::Effect::Emit { event, payload } if event == "SAID" => serde_json::to_value(payload).ok().map(|p| p["outcome"].clone()),
+                    _ => None,
+                });
+            let _ = tx.send(said);
+        });
+        rx
+    }
+
+    fn asks(served: &Served, count: usize, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while served.asked.lock().unwrap().len() < count {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
+    }
+
+    /// Complete the driver's `n`th deferred wait.
+    fn complete(served: &Served, n: usize) {
+        let (key, site) = served.asked.lock().unwrap()[n].clone();
+        served.sink.complete(&site, &key, Ok(from_json_value(&json!({ "code": 0 })).unwrap()));
+    }
+
+    #[test]
+    fn a_sign_in_after_its_own_rows_write_landed_is_not_answered_by_a_read_that_looked_before_it() {
+        let served = served();
+        let signing_up = send(&served, "tab-a", "SIGN_UP");
+        assert!(asks(&served, 1, BOUND), "control: the write waits in the driver");
+        let other = send(&served, "tab-c", "LOOK");
+        assert!(asks(&served, 2, BOUND), "control: a read opened after the write was issued looked and waits");
+        complete(&served, 0);
+        // A fixed kernel asks the driver again here; today the sign-in follows the waiting read and asks nothing.
+        let asked_again = asks(&served, 3, Duration::from_secs(1));
+        complete(&served, 1);
+        if asked_again || asks(&served, 3, Duration::from_secs(1)) {
+            complete(&served, 2);
+        }
+        assert_eq!(signing_up.recv_timeout(BOUND).expect("the sign-up ends"), Some(json!("user-1")));
+        other.recv_timeout(BOUND).expect("the other request ends");
+    }
+
+    #[test]
+    fn control_a_read_opened_before_the_write_was_issued_is_not_followed_by_the_sign_in_after_it() {
+        let served = served();
+        let other = send(&served, "tab-c", "LOOK");
+        assert!(asks(&served, 1, BOUND), "control: the early read looked and waits");
+        let signing_up = send(&served, "tab-a", "SIGN_UP");
+        assert!(asks(&served, 2, BOUND), "control: the write waits in the driver");
+        complete(&served, 1);
+        assert!(asks(&served, 3, BOUND), "the sign-in after the write asks the driver itself");
+        complete(&served, 0);
+        complete(&served, 2);
+        assert_eq!(signing_up.recv_timeout(BOUND).expect("the sign-up ends"), Some(json!("user-1")));
+        other.recv_timeout(BOUND).expect("the other request ends");
+    }
+}

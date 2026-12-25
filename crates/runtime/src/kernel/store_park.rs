@@ -251,6 +251,13 @@ fn entity_of(request: &IoRequest) -> Option<&str> {
     }
 }
 
+/// A write of the entity `request` reads is open: it may land before or after that read looks.
+fn under_write(open: &[OpenCall], request: &IoRequest) -> bool {
+    entity_of(request).is_some_and(|entity| {
+        open.iter().any(|call| matches!(&call.request, IoRequest::WriteRows { batch, .. } if batch.ops.iter().any(|op| op.entity_type() == entity)))
+    })
+}
+
 fn deliver(mut call: OpenCall, outcomes: &Arc<DispatchOutcomes>) {
     tracing::debug!(key = %call.key, callers = call.callers.len(), replied = carries_reply(&call.key, outcomes), "store-call: landed");
     for slot in std::mem::take(&mut call.callers) {
@@ -343,7 +350,8 @@ impl StoreCalls {
     }
 
     /// The call for a step's `ask`: a follower of an identical read whose driver has parked on its own work, or a call
-    /// of its own. A write stops every call reading an entity it writes from taking followers. The call's frame is then
+    /// of its own. A write stops every call reading an entity it writes from taking followers, and a read opened while that
+    /// write is open takes none either. The call's frame is then
     /// part of `origin`'s works too. A join is a wait: when `declines` says the open call's frame waits on `origin`,
     /// the asker takes a call of its own (EXEC-CONC-14).
     pub(crate) fn call_for(&self, ask: &StoreAsk, origin: &Origin, declines: impl Fn(&str) -> bool) -> StoreCall {
@@ -359,7 +367,9 @@ impl StoreCalls {
             }
             self.kept.lock().reads.retain(|kept| !entity_of(&kept.request).is_some_and(|entity| batch.ops.iter().any(|op| op.entity_type() == entity)));
         }
-        let shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some();
+        // A read opened while a write of its entity is still open may look before or after that write lands, so it is
+        // nobody else's answer and is not kept.
+        let mut shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some() && !under_write(&open, &ask.request);
         let mut judged: Option<String> = None;
         if shares {
             loop {
@@ -385,6 +395,11 @@ impl StoreCalls {
                         drop(open);
                         let declined = declines(&key);
                         open = self.open.lock();
+                        // A write issued while the lock was away did not see this read.
+                        if under_write(&open, &ask.request) {
+                            shares = false;
+                            break;
+                        }
                         if declined {
                             break;
                         }
@@ -490,13 +505,17 @@ impl StoreCalls {
 
     /// Every caller of `key` has `outcomes`: the driver replied in its own run, or failed (no reply).
     pub(crate) fn land(&self, key: &str, outcomes: &DispatchOutcomes) {
+        // Kept under the calls' lock, so a write issued next finds the kept read and drops it.
         let landed = {
             let mut open = self.open.lock();
-            open.iter().position(|call| call.key == key).map(|at| open.remove(at))
+            open.iter().position(|call| call.key == key).map(|at| {
+                let call = open.remove(at);
+                let outcomes = Arc::new(outcomes.clone());
+                self.keep(&call, &outcomes);
+                (call, outcomes)
+            })
         };
-        if let Some(call) = landed {
-            let outcomes = Arc::new(outcomes.clone());
-            self.keep(&call, &outcomes);
+        if let Some((call, outcomes)) = landed {
             deliver(call, &outcomes);
         }
     }
@@ -533,19 +552,21 @@ impl StoreCalls {
         if keys.is_empty() {
             return;
         }
-        let landed: Vec<OpenCall> = {
+        let (landed, outcomes) = {
             let mut open = self.open.lock();
             let (landed, kept): (Vec<OpenCall>, Vec<OpenCall>) =
                 std::mem::take(&mut *open).into_iter().partition(|call| keys.contains(&call.key.as_str()));
             *open = kept;
-            landed
+            if landed.is_empty() {
+                return;
+            }
+            let outcomes = Arc::new(outcomes.clone());
+            for call in &landed {
+                self.keep(call, &outcomes);
+            }
+            (landed, outcomes)
         };
-        if landed.is_empty() {
-            return;
-        }
-        let outcomes = Arc::new(outcomes.clone());
         for call in landed {
-            self.keep(&call, &outcomes);
             deliver(call, &outcomes);
         }
     }
@@ -1223,5 +1244,57 @@ mod tests {
         assert!(!calls.call_for(&ask("x0", read("Project", "p0")), &Origin::root(), |_| false).follows());
         let last = format!("p{READ_CACHE_ENTRIES}");
         assert!(calls.call_for(&ask("x1", read("Project", &last)), &Origin::root(), |_| false).follows());
+    }
+
+    #[test]
+    fn a_read_opened_while_a_write_is_open_takes_no_followers() {
+        let calls = StoreCalls::default();
+        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| false);
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        calls.land("w1", &DispatchOutcomes::default());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| false).follows());
+    }
+
+    #[test]
+    fn a_read_opened_while_a_write_is_open_is_not_kept() {
+        let calls = StoreCalls::default();
+        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| false);
+        landed_read(&calls, "s1", "Project", "p1", &found("s1"));
+        calls.land("w1", &DispatchOutcomes::default());
+        assert!(!calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| false).follows());
+    }
+
+    #[test]
+    fn a_write_issued_while_a_join_is_judged_leaves_the_new_read_unshared() {
+        let calls = StoreCalls::default();
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        let own = calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| {
+            let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| false);
+            false
+        });
+        assert!(!own.follows());
+        calls.book("s2", "w-s2");
+        calls.park(&own);
+        calls.land("w1", &DispatchOutcomes::default());
+        assert!(!calls.call_for(&ask("s3", read("Project", "p1")), &Origin::root(), |_| false).follows());
+    }
+
+    #[test]
+    fn control_a_read_opened_after_the_write_landed_is_shared_and_kept() {
+        let calls = StoreCalls::default();
+        let _write = calls.call_for(&ask("w1", write("Project")), &Origin::root(), |_| false);
+        calls.land("w1", &DispatchOutcomes::default());
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        assert!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| false).follows());
+        calls.land("s1", &found("s1"));
+        assert!(calls.call_for(&ask("s3", read("Project", "p1")), &Origin::root(), |_| false).follows());
+    }
+
+    #[test]
+    fn control_an_open_write_of_another_entity_leaves_a_new_read_shared() {
+        let calls = StoreCalls::default();
+        let _write = calls.call_for(&ask("w1", write("Task")), &Origin::root(), |_| false);
+        let _lead = parked_read(&calls, "s1", "Project", "p1");
+        assert!(calls.call_for(&ask("s2", read("Project", "p1")), &Origin::root(), |_| false).follows());
     }
 }
