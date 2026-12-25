@@ -820,13 +820,13 @@ pub struct ClientPort {
 impl ClientPort {
     /// A port over a fresh client kernel for `schema`, whose session the host names `client_id`.
     pub fn new(schema: OrbitalSchema, client_id: impl Into<String>) -> Result<Self, crate::kernel::EntryError> {
-        Self::reading_lazy(schema, client_id, None)
+        Self::reading_lazy(schema, client_id, None, crate::config::ProgramHalves::Whole)
     }
 
     /// A port whose kernel reads the program's lazy files through `lazy` where it stands (a native host's files); with
     /// none, each one is asked of the host ([`ClientOut::ReadLazy`]).
-    pub fn reading_lazy(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { kernel: ClientKernel::new(schema, client_id.into(), lazy)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
+    pub fn reading_lazy(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>, halves: crate::config::ProgramHalves) -> Result<Self, crate::kernel::EntryError> {
+        Ok(Self { kernel: ClientKernel::new(schema, client_id.into(), lazy, halves)?, state: Mutex::new(PortState::default()), draining: AtomicBool::new(false) })
     }
 
     /// The kernel behind the port, for the direct reads (state, circuits, theme).

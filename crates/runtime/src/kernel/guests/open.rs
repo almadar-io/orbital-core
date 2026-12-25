@@ -442,6 +442,7 @@ impl GuestBuild {
                         runtime_rows_in_kernel: true,
                         step_budget: self.step_budget,
                         clock: self.opener_clock.clone(),
+                        halves: if self.split { crate::config::ProgramHalves::Split } else { crate::config::ProgramHalves::Whole },
                         ..KernelConfig::default()
                     },
                 );

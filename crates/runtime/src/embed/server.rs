@@ -14,7 +14,7 @@ use crate::kernel::reply_wait::{reply_ask, CallGate};
 use crate::row_query::RowPage;
 use orbital_core_base::js_readable::to_js_readable_json;
 use orbital_core_base::row_set::RowSetRef;
-use crate::config::KernelConfig;
+use crate::config::{KernelConfig, ProgramHalves};
 use crate::tick_clock::Calendar;
 use crate::kernel::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
 use crate::kernel::viewer_dispatch::{AnswerThen, DispatchName, DispatchStart, Notice, PostTo, ViewerDispatch, ViewerReply};
@@ -1049,17 +1049,26 @@ impl EmbeddedServer {
         schema: OrbitalSchema,
         lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
     ) -> Result<Self, EntryError> {
-        Self::built(schema, lazy, KernelConfig::default().load_check, None, None)
+        Self::built(schema, lazy, KernelConfig::default().load_check, None, None, ProgramHalves::Whole)
+    }
+
+    /// [`Self::new`] on a host that states whether another kernel runs the other half of the program (EXEC-TICK-3).
+    pub fn with_halves(
+        schema: OrbitalSchema,
+        halves: ProgramHalves,
+        lazy: Option<Arc<dyn crate::kernel::lazy::LazySource>>,
+    ) -> Result<Self, EntryError> {
+        Self::built(schema, lazy, KernelConfig::default().load_check, None, None, halves)
     }
 
     /// [`Self::new`] whose kernel answers row asks from `source` itself; service and substrate asks stay the host's.
     pub fn with_source(schema: OrbitalSchema, source: Arc<dyn EntitySource>) -> Result<Self, EntryError> {
-        Self::built(schema, None, KernelConfig::default().load_check, None, Some(source))
+        Self::built(schema, None, KernelConfig::default().load_check, None, Some(source), ProgramHalves::Whole)
     }
 
     /// [`Self::new`] whose dispatches stamp `@now` from `clock` instead of the wall clock.
     pub fn with_clock(schema: OrbitalSchema, clock: crate::config::DispatchClock) -> Result<Self, EntryError> {
-        Self::built(schema, None, KernelConfig::default().load_check, Some(clock), None)
+        Self::built(schema, None, KernelConfig::default().load_check, Some(clock), None, ProgramHalves::Whole)
     }
 
     /// The entries the schedule this server's kernel follows recorded, as the kernel recorded them
@@ -1071,7 +1080,7 @@ impl EmbeddedServer {
 
     /// [`Self::new`] whose registration runs the check at load in `load_check` mode (EXEC-LOAD-3).
     pub fn with_load_check(schema: OrbitalSchema, load_check: crate::config::LoadCheck) -> Result<Self, EntryError> {
-        Self::built(schema, None, load_check, None, None)
+        Self::built(schema, None, load_check, None, None, ProgramHalves::Whole)
     }
 
     fn built(
@@ -1080,6 +1089,7 @@ impl EmbeddedServer {
         load_check: crate::config::LoadCheck,
         clock: Option<crate::config::DispatchClock>,
         rows: Option<Arc<dyn EntitySource>>,
+        halves: ProgramHalves,
     ) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
@@ -1087,7 +1097,7 @@ impl EmbeddedServer {
         orbital_core_eval::language_loader::preflight().map_err(EntryError::Language)?;
         let (host, config) = host_answered(rows);
         let source = host.clone();
-        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, clock, ..config });
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, host, KernelConfig { load_check, clock, halves, ..config });
         kernel.answer_calls_by_host();
         kernel.collect_published_live();
         // A wasm build has no process environment to read (std::env::vars panics there).

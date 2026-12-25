@@ -218,7 +218,7 @@ struct AwaitingEntry {
 impl ClientCore {
     /// A core for `schema` on the kernel's client port, its legs posted through `bridge` (none: a host with no server).
     pub fn new(schema: OrbitalSchema, server_bridge: Option<Arc<dyn crate::client::bridge::ServerBridge>>) -> Self {
-        Self::reading(schema, server_bridge, None)
+        Self::reading(schema, server_bridge, None, crate::config::ProgramHalves::Whole)
     }
 
     /// [`Self::new`] reading the program's lazy pages through `lazy` (EXEC-LOAD-2; none: they cannot open here, and say
@@ -227,8 +227,9 @@ impl ClientCore {
         schema: OrbitalSchema,
         server_bridge: Option<Arc<dyn crate::client::bridge::ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
+        halves: crate::config::ProgramHalves,
     ) -> Self {
-        let driver = PortDriver::new(schema.clone(), crate::client::client_kernel::next_client_id(), server_bridge, lazy);
+        let driver = PortDriver::with_halves(schema.clone(), crate::client::client_kernel::next_client_id(), server_bridge, lazy, halves);
         Self::over(schema, driver)
     }
 

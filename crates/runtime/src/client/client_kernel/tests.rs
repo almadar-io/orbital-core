@@ -3920,7 +3920,7 @@ fn resync_job() -> super::jobs::Job {
 
 #[test]
 fn a_leg_with_no_declared_topology_fails_by_name() {
-    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None).unwrap();
+    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None, crate::config::ProgramHalves::Whole).unwrap();
     let advance = resync_job().advance(&kernel);
     assert!(
         matches!(&advance, super::jobs::Advance::Done(Err(BridgeError::InvalidRequest(message))) if message.contains("register")),
@@ -3930,7 +3930,7 @@ fn a_leg_with_no_declared_topology_fails_by_name() {
 
 #[test]
 fn control_a_leg_with_a_declared_topology_is_posted() {
-    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None).unwrap();
+    let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None, crate::config::ProgramHalves::Whole).unwrap();
     kernel.registered(HostTopology::CarriesCircuitState);
     assert!(matches!(resync_job().advance(&kernel), super::jobs::Advance::Post { .. }));
 }

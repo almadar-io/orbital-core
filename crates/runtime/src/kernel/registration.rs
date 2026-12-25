@@ -728,6 +728,7 @@ impl RuntimeKernel {
                 }
             }
         }
+        let config = KernelConfig { halves: self.config.halves, ..config };
         let child = Self::new(config.environment, entity_source, config);
         child.publish_program(ProgramSnapshot {
             entity_policies: Arc::clone(&parent.entity_policies),
@@ -750,6 +751,7 @@ impl RuntimeKernel {
         entity_source: Arc<dyn EntitySource>,
         config: KernelConfig,
     ) -> Result<Arc<RuntimeKernel>, KernelError> {
+        let config = KernelConfig { halves: self.config.halves, ..config };
         let fork = RuntimeKernel::assemble(config.environment, entity_source, config);
         #[cfg(feature = "wire-drivers")]
         let fork = RuntimeKernel { tls: self.tls.clone(), ..fork };

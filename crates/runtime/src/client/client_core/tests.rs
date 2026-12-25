@@ -1660,7 +1660,7 @@ fn navigating_to_a_lazy_page_loads_its_program_once_and_enters_its_page() {
     let schema = schema_with_a_lazy_blog();
     let source = Arc::new(BlogFile(std::sync::atomic::AtomicUsize::new(0)));
     let lazy: Arc<dyn crate::LazySource> = source.clone();
-    let mut core = ClientCore::reading(schema, None, Some(lazy));
+    let mut core = ClientCore::reading(schema, None, Some(lazy), crate::config::ProgramHalves::Whole);
     core.start(None);
     core.run_blocking();
     go(&mut core, "/blog", None);

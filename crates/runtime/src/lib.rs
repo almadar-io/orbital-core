@@ -139,7 +139,7 @@ pub mod embed;
 #[path = "verify/render_report.rs"]
 pub mod render_report;
 
-pub use config::{DispatchClock, KernelConfig};
+pub use config::{DispatchClock, KernelConfig, ProgramHalves};
 pub use orbital_core_base::dispatch_mode::{compute as compute_dispatch_mode, DispatchMode};
 pub use embed_index::EmbedIndex;
 pub use entity_access::{apply_read_access, check_mutation_access, collect_user_field_literals, role_satisfying_policy, AccessDenied, Denied, scope_fetched_rows, EntityAccessPolicies, EntityAccessTable};

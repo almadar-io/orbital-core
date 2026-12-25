@@ -329,6 +329,12 @@ impl RuntimeKernel {
         self.host_leaves(&defs, defs.keys().map(String::as_str))
     }
 
+    /// Whether a route page places `trait_name` as a trait a browser runs: [`Self::host_browser_traits`] for one trait,
+    /// read from the placement built once per program.
+    pub(crate) fn browser_placed(&self, trait_name: &str) -> bool {
+        self.page_placement().browser_run.contains(trait_name)
+    }
+
     fn is_client_only_in(&self, defs: &HashMap<String, Arc<TraitDefinition>>, name: &str) -> bool {
         let mode = match defs.get(name) {
             Some(d) => Some(self.dispatch_mode_of(d)),

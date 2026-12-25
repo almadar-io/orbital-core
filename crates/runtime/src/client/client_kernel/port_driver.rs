@@ -115,6 +115,7 @@ pub struct PortDriver {
     bridge: Option<Arc<dyn ServerBridge>>,
     schema: OrbitalSchema,
     lazy: Option<Arc<dyn crate::LazySource>>,
+    halves: crate::config::ProgramHalves,
     keeper: Option<Arc<dyn PortKeeper>>,
     feed: Mutex<FeedSlot>,
     /// The host's wake, held so a client started afresh tells it too.
@@ -138,7 +139,18 @@ impl PortDriver {
         bridge: Option<Arc<dyn ServerBridge>>,
         lazy: Option<Arc<dyn crate::LazySource>>,
     ) -> Result<Self, crate::kernel::EntryError> {
-        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone())?, bridge, schema, lazy, keeper: None, feed: Mutex::default(), landed: Default::default() })
+        Self::with_halves(schema, client_id, bridge, lazy, crate::config::ProgramHalves::Whole)
+    }
+
+    /// [`Self::new`] on a host that states the program's halves (EXEC-TICK-3).
+    pub fn with_halves(
+        schema: OrbitalSchema,
+        client_id: impl Into<String>,
+        bridge: Option<Arc<dyn ServerBridge>>,
+        lazy: Option<Arc<dyn crate::LazySource>>,
+        halves: crate::config::ProgramHalves,
+    ) -> Result<Self, crate::kernel::EntryError> {
+        Ok(Self { port: ClientPort::reading_lazy(schema.clone(), client_id, lazy.clone(), halves)?, bridge, schema, lazy, halves, keeper: None, feed: Mutex::default(), landed: Default::default() })
     }
 
     /// The one hook of a host that drives this port from its own loop: `told` is called on the answering thread when an
@@ -154,7 +166,7 @@ impl PortDriver {
     /// A new client of the same program on the same bridge, holding what this one's host kept and the credential it told:
     /// no row, state or answer of the last viewer's is in it (EXEC-IDENTITY-4).
     pub fn afresh(&self) -> Result<Self, crate::kernel::EntryError> {
-        let mut next = Self::new(self.schema.clone(), super::next_client_id(), self.bridge.clone(), self.lazy.clone())?;
+        let mut next = Self::with_halves(self.schema.clone(), super::next_client_id(), self.bridge.clone(), self.lazy.clone(), self.halves)?;
         if let Some(keeper) = &self.keeper {
             next.post(keeper.kept());
             next = next.keeping(Arc::clone(keeper));

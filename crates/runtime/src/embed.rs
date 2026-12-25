@@ -21,7 +21,7 @@ pub use server::{
 #[cfg(feature = "std")]
 pub use server::os_glob_matches;
 
-use crate::config::KernelConfig;
+use crate::config::{KernelConfig, ProgramHalves};
 use crate::effects::response::{ClientEffectByTrait, EventRequest, EventResponse};
 use crate::effects::response::MountSeed;
 use orbital_core_base::bus_event::EmittedEvent;
@@ -522,7 +522,12 @@ impl EmbeddedKernel {
 
     /// [`Self::new`] with `lazy` installed before the program registers, so its lazy orbitals stay stubs that load on
     /// first use (EXEC-LOAD-2).
-    pub fn with_lazy_source(mut schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, EntryError> {
+    pub fn with_lazy_source(schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, EntryError> {
+        Self::with_halves(schema, client_id, lazy, ProgramHalves::Whole)
+    }
+
+    /// [`Self::with_lazy_source`] on a host that states the program's halves (EXEC-TICK-3).
+    pub fn with_halves(mut schema: OrbitalSchema, client_id: impl Into<String>, lazy: Option<Arc<dyn crate::LazySource>>, halves: ProgramHalves) -> Result<Self, EntryError> {
         if schema.orbitals.is_empty() {
             return Err(EntryError::NoOrbitals);
         }
@@ -533,6 +538,7 @@ impl EmbeddedKernel {
         let config = KernelConfig {
             environment: RuntimeEnvironment::Client,
             delegate: Some(collector as Arc<dyn crate::effects::executor::EffectDelegate>),
+            halves,
             ..KernelConfig::for_role(crate::config::KernelRole::Served)
         };
         let kernel = RuntimeKernel::new(

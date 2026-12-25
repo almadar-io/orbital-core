@@ -469,7 +469,7 @@ impl crate::kernel::Turn<'_> {
         let work: crate::resumable::GuestWorkLaterFn = Box::new(move |done| {
             let done = owed(done);
             let handle = format!("guest-{}", guest_seq.fetch_add(1, Ordering::SeqCst) + 1);
-            let made = crate::embed::EmbeddedKernel::new(schema, client_id)
+            let made = crate::embed::EmbeddedKernel::with_halves(schema, client_id, None, crate::config::ProgramHalves::Split)
                 .map_err(|e| failure(format!("program/open: {e}")))
                 .and_then(|embedded| {
                     embedded.kernel_arc().serve_as_guest_of(&opener, &handle).map_err(|e| failure(format!("program/open: {e}")))?;

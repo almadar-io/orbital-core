@@ -14,6 +14,8 @@ use {
     orbital_core_runtime::effects::response::{EventRequest, EventResponse, LifecycleEvent, MountSeed},
 };
 use orbital_core_base::bus_event::UNMOUNT_EVENT;
+use orbital_core_base::effect_types::RuntimeEnvironment;
+use orbital_core_runtime::config::{KernelConfig, ProgramHalves};
 
 #[path = "../support/mod.rs"]
 mod support;
@@ -259,6 +261,98 @@ fn an_unmount_request_that_names_its_trait_as_the_target_is_refused_and_releases
     assert!(!refused.success);
     assert!(refused.error.as_deref().unwrap_or("").contains("`unmount`"), "{:?}", refused.error);
     assert!(server.kernel().trait_mounted("Scoped"));
+}
+
+/// `Browser` is a `[client]` trait a route page places, `Headless` one only the boot page places, `Server` a server
+/// trait's `[background]` tick and `Mounted` a server trait's plain one.
+fn placed() -> OrbitalSchema {
+    let client = |name: &str, emit: &str| {
+        let mut def = trait_with_tick(name, emit, false, None);
+        def["dispatch"] = json!("client");
+        def
+    };
+    from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Board",
+            "entity": { "name": "Cell", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                client("Browser", "BROWSER_PULSE"),
+                client("Headless", "HEADLESS_PULSE"),
+                trait_with_tick("Server", "SERVER_PULSE", true, None),
+                trait_with_tick("Mounted", "MOUNTED_PULSE", false, None),
+            ],
+            "pages": [
+                { "name": "Home", "path": "/", "traits": [{ "ref": "Browser" }, { "ref": "Mounted" }] },
+                { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Headless" }] }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+fn passed(server: &EmbeddedServer) -> Vec<String> {
+    server.mount_client("tab-1", "Board", vec!["Browser".to_string()]);
+    server.tick_pass(0);
+    server.tick_pass(10).into_iter().flat_map(|(_, ticks)| ticks).map(|f| f.trait_name).collect()
+}
+
+fn split_server() -> EmbeddedServer {
+    EmbeddedServer::with_halves(placed(), ProgramHalves::Split, None).unwrap()
+}
+
+// EXEC-TICK-3: a tick is fired by the one kernel that steps its trait.
+#[test]
+fn a_split_server_leaves_a_route_placed_client_traits_tick_to_the_browser() {
+    let names = passed(&split_server());
+    assert!(!names.iter().any(|n| n == "Browser"), "{names:?}");
+    for name in ["Headless", "Server"] {
+        assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+    }
+}
+
+#[test]
+fn control_a_whole_program_server_fires_server_and_client_ticks() {
+    let names = passed(&EmbeddedServer::new(placed()).unwrap());
+    for name in ["Browser", "Headless", "Server"] {
+        assert!(names.iter().any(|n| n == name), "{name}: {names:?}");
+    }
+}
+
+#[test]
+fn a_split_servers_forked_session_stays_split() {
+    let names = passed(&split_server().fork_session().unwrap());
+    assert!(!names.iter().any(|n| n == "Browser"), "{names:?}");
+}
+
+#[test]
+fn a_split_server_answers_a_posted_client_tick_without_running_it_whoever_asks() {
+    let server = split_server();
+    start_done(&server, mount_request("tab-1", "Browser"));
+    for client_id in [Some("tab-1".to_string()), None] {
+        let response = drive(&server, EventRequest { client_id, ..tick("Browser", None) }, &["a"]);
+        assert!(response.success);
+        assert!(emitted(&response).is_empty());
+    }
+}
+
+/// The ticks of `Browser` and `Mounted` a browser's kernel over [`placed`] runs while its page holds both.
+fn browser_runs(halves: ProgramHalves) -> (bool, bool) {
+    let mut config = KernelConfig::default();
+    config.environment = RuntimeEnvironment::Client;
+    config.halves = halves;
+    let kernel = support::TestKernel::client().config(config).register(placed());
+    kernel.mount_client("tab-1", "Board", ["Browser", "Mounted"]);
+    (kernel.tick_runs("Browser", "beat"), kernel.tick_runs("Mounted", "beat"))
+}
+
+#[test]
+fn a_split_browser_kernel_fires_its_client_ticks_and_no_server_traits() {
+    assert_eq!(browser_runs(ProgramHalves::Split), (true, false));
+}
+
+#[test]
+fn control_a_whole_program_browser_kernel_fires_both() {
+    assert_eq!(browser_runs(ProgramHalves::Whole), (true, true));
 }
 
 // EXEC-TICK-6: the kernel keeps who has mounted what; a tick fires while some client holds its trait.

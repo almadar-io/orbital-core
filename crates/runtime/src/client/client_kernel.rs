@@ -308,7 +308,7 @@ impl BegunMount {
 }
 
 impl ClientKernel {
-    fn new(schema: OrbitalSchema, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>) -> Result<Self, crate::kernel::EntryError> {
+    fn new(schema: OrbitalSchema, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>, halves: crate::config::ProgramHalves) -> Result<Self, crate::kernel::EntryError> {
         let mut server_hosted = std::collections::HashSet::new();
         for orbital in &schema.orbitals {
             for entity in orbital.entity_refs() {
@@ -320,7 +320,7 @@ impl ClientKernel {
             }
         }
         let lazy = lazy.unwrap_or_else(|| Arc::new(crate::HostReadLazy));
-        let embedded = EmbeddedKernel::with_lazy_source(schema, client_id, Some(lazy))?;
+        let embedded = EmbeddedKernel::with_halves(schema, client_id, Some(lazy), halves)?;
         Ok(Self {
             embedded,
             server_hosted,

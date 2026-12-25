@@ -224,6 +224,9 @@ impl RuntimeKernel {
     /// while a client holds its trait or while the trait is endpoint-mounted ([`Self::endpoint_mounted`]). A browser's
     /// kernel runs the ticks a browser fires (EXEC-TICK-3) of the traits its page holds.
     pub fn tick_runs(&self, trait_name: &str, tick: &str) -> bool {
+        if self.fired_by_other_half(trait_name) {
+            return false;
+        }
         if self.effect_executor.environment().is_client() {
             return self.trait_mounted(trait_name) && (self.is_armed_tick(tick) || self.browser_fires_tick(trait_name, tick));
         }
@@ -231,5 +234,19 @@ impl RuntimeKernel {
             || self.tick_of(trait_name, tick).is_some_and(|t| t.background)
             || self.trait_mounted(trait_name)
             || self.endpoint_mounted(trait_name)
+    }
+
+    /// Whether the other kernel of a split program fires `trait_name`'s ticks (EXEC-TICK-3, [`ProgramHalves::Split`]): a
+    /// server's browser fires those of the traits a browser runs, and a browser's server fires every other trait's.
+    fn fired_by_other_half(&self, trait_name: &str) -> bool {
+        if self.config.halves != crate::config::ProgramHalves::Split {
+            return false;
+        }
+        let browser_run = self.browser_placed(trait_name);
+        if self.effect_executor.environment().is_client() {
+            !browser_run
+        } else {
+            browser_run && !self.runs_client_traits()
+        }
     }
 }

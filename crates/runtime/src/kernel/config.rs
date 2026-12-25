@@ -53,6 +53,21 @@ pub struct KernelConfig {
     /// How long (ms) the frames an ended session had not yet sent are kept for a stream it reopens after it mounts again
     /// (EXEC-DIST-9, G-ORBITAL-CORE-291); past it they are dropped and the client reseeds.
     pub live_reconnect_window_ms: u64,
+
+    /// Whether another kernel runs the other half of this program, stated by the host that creates the kernel
+    /// (EXEC-TICK-3); the kernel looks it up and never works it out from who asked.
+    pub halves: ProgramHalves,
+}
+
+/// How many kernels run a program on its host (EXEC-TICK-3): what decides which kernel's clock fires a tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProgramHalves {
+    /// No other kernel runs any of this program: this one fires every tick its environment fires.
+    #[default]
+    Whole,
+    /// Another kernel runs the other half: a server leaves a browser-run trait's ticks to the browser's kernel, and a
+    /// browser's kernel fires only the ticks of the `[client]` traits it runs.
+    Split,
 }
 
 /// What registration does with a program's check at load (EXEC-LOAD-3, `kernel/load_check.rs`).
@@ -92,6 +107,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("load_check", &self.load_check)
             .field("test_hosts", &self.test_hosts)
             .field("live_reconnect_window_ms", &self.live_reconnect_window_ms)
+            .field("halves", &self.halves)
             .finish()
     }
 }
@@ -110,6 +126,7 @@ impl Default for KernelConfig {
             load_check: LoadCheck::default(),
             test_hosts: false,
             live_reconnect_window_ms: 30_000,
+            halves: ProgramHalves::default(),
         }
     }
 }

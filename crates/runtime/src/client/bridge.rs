@@ -571,7 +571,7 @@ impl KernelBridge {
         let kernel = RuntimeKernel::new(
             orbital_core_base::effect_types::RuntimeEnvironment::Server,
             Arc::clone(&entities) as Arc<dyn EntitySource>,
-            KernelConfig::default(),
+            KernelConfig { halves: crate::config::ProgramHalves::Whole, ..KernelConfig::default() },
         );
         kernel
             .register_schema(schema.clone())
