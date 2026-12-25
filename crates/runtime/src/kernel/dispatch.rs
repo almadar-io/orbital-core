@@ -367,7 +367,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The facts of a step of `trait_def` in `state` at `now`: `payload` is the event's, `user` the viewer, the config the
     /// trait's resolved defaults with its `@user` forwards bound.
-    pub(super) fn step_facts(&self, trait_def: &TraitDefinition, state: &str, payload: Value, user: &Value, now: f64) -> StepFacts {
+    pub(super) fn step_facts(&self, trait_def: &TraitDefinition, row: Option<&str>, state: &str, payload: Value, user: &Value, now: f64) -> StepFacts {
         StepFacts {
             now,
             payload,
@@ -375,7 +375,7 @@ impl crate::kernel::Turn<'_> {
             user: user.clone(),
             current_theme: Value::String(self.current_theme_key_for_trait(&trait_def.name).into()),
             pages: self.kernel().program().nav_pages.0.clone(),
-            config: self.step_config(trait_def, user),
+            config: self.step_config(trait_def, user, row),
         }
     }
 
@@ -599,6 +599,7 @@ impl crate::kernel::Turn<'_> {
         let user = if has_arm { self.arm_user_value(Some(trait_name), trait_def.declared_step_owner())? } else { Default::default() };
         let mut ctx = self.step_context(self.step_facts(
             &trait_def,
+            Some(entity_id),
             &current_state.current_state,
             effective_payload.clone(),
             &user,
@@ -611,7 +612,7 @@ impl crate::kernel::Turn<'_> {
         }
         let capture = callsite
             .cloned()
-            .or_else(|| self.composed_of(trait_name));
+            .or_else(|| self.composed_of(trait_name, entity_id));
         if let Some(capture) = &capture {
             ctx.set_callsite_payload(capture.clone());
         }

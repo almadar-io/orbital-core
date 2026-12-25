@@ -634,7 +634,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
-            self.with_frames(|frames| {
+            self.with_session_frames(|frames| {
                 let mut held: Vec<(&String, &SharedEntity)> = frames
                     .iter()
                     .filter(|((_, frame_eid), frame)| {
@@ -674,7 +674,7 @@ impl crate::kernel::Turn<'_> {
             {
                 let look = |own: bool, field: &str, wrote: &Value| -> Value {
                     RuntimeKernel::with_frame_key(trait_name, &outcome.linked_entity, shared_slot && !own, |frame_key| {
-                        self.with_frames(|frames| frames.get_at(frame_key, &outcome.entity_id).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone())
+                        self.with_frames(trait_name, &outcome.entity_id, |frames| frames.get_at(frame_key, &outcome.entity_id).and_then(|frame| frame.get(field)).unwrap_or(wrote).clone())
                     })
                 };
                 let fields = written.entry(shared_key.clone()).or_default();
@@ -732,7 +732,7 @@ impl crate::kernel::Turn<'_> {
                         let mut slot: (String, String) = (String::new(), String::new());
                         super::frames::frame_slot_into(&mut slot, sibling, entity_type, &outcome.entity_id, shared);
                         let (key, eid) = (&slot.0, &slot.1);
-                        self.with_frames_mut(|frames| {
+                        self.with_frames_mut(sibling, &outcome.entity_id, |frames| {
                             let mut next = match frames.get_at(key, eid) {
                                 Some(held) if held.get("id").is_some_and(|held_id| *held_id != id) => return false,
                                 Some(held) => held.clone(),
@@ -1189,7 +1189,7 @@ impl crate::kernel::Turn<'_> {
         let mut writes = Vec::with_capacity(paint.len());
         // `here` reads held state, which the write of the frames' record excludes: it is decided before the write for
         // each field a removed frame holds, and a field that arrives meanwhile is kept.
-        let owned: std::collections::HashMap<(String, String), bool> = self.with_frames(|frames| {
+        let owned: std::collections::HashMap<(String, String), bool> = self.with_session_frames(|frames| {
             paint
                 .iter()
                 .filter(|(_, painted)| matches!(painted, Paint::Remove))
@@ -1209,7 +1209,7 @@ impl crate::kernel::Turn<'_> {
             ((frame, field), owned)
         })
         .collect();
-        self.with_frames_mut(|frames| {
+        self.with_session_frames_mut(|frames| {
         for (frame, painted) in paint {
             let slot = match frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
                 Some((key, row)) => (key.to_string(), row.to_string()),

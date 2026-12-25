@@ -1828,7 +1828,7 @@ impl crate::kernel::Turn<'_> {
                 continue;
             }
             let slot = self.kernel().frame_slot(trait_name, &entity_type, eid);
-            self.set_carried_row(slot.clone(), carried_id);
+            self.set_carried_row(trait_name, slot.clone(), carried_id);
             let held = self.kernel().browser_held(trait_name, row);
             self.write_trait_frame(
                 trait_name,

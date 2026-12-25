@@ -1049,7 +1049,57 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-669`
+- **G-ORBITAL-CORE-683** [architectural] — Ticks are started in two separate places: the server's `start_dispatch_tick` and the browser's `dispatch_tick_own_in_turn`, so anything done at tick start (the `tick` trace hop) has to be written twice. Owner: orbital-core runtime. Symptom (by reading): two paths for one thing; armed-event firings write no tick hop. Reproduction: none run. Prevention rung: none in validate; one tick start (planned with PL3 -> PL5, Phase C).
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-684** [architectural] — Mailbox, request-door and some ask hops name no declaration, because the fact they decide from is not declared or is not carried. Owner: orbital-core runtime. Occurrences: (1) the placement of a viewer dispatch is undeclared, so the `mailbox` hop says "nothing declares this"; which record a turn locks is decided by three selectors that never consult the declared owner (`session_key`, `with_row_process`, `record_session`), and `with_row_process` can disagree with `owner_of_instance` (by reading); (2) the request door's hop names no declaration: it admits from derived browser facts (it consulted no page access line when the traces were taken; a page access refusal has since been added in `kernel/request.rs`); (3) a `$MOUNT` door has no resolved page; (4) ask and answer hops now name their call site's trait for every ask kind that carries one (orbital-core a8dfef6a); what remains is that the event is not named (`CallSite` holds no event) and row asks carry no site. Symptom: seen on the first real traces on :4790 (hops read "nothing declares this"). Reproduction: open a traced operation on the launchpad's Home. Related: GL5 drafts 676 (record/mailbox choice) and 680 (trace log lines). Prevention rung: none in validate; one record selector (`owner_of_instance`) and a declared-by on every hop (PL2).
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-685** [mechanical] — The boot mount runs under no operation, so its hops are flagged `unrooted`; the first step (`INIT`) of a row made for a delivery also carries no operation. Owner: orbital-core runtime. Symptom: the boot mount's operation reads unrooted on the launchpad trace (seen 2026-12-25). Reproduction: open an app traced and read its first operation. Prevention rung: none in validate; a trace test that a mount has a root.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-686** [mechanical] — A `listens` guard that errors is turned into a plain "no" by the kernel's older guard path before the trace sees it, so the failure is silent (a step guard that errors is already recorded `failed`). Owner: orbital-core runtime. Symptom (by reading): the listener is skipped as if the guard said no. Reproduction: none run; a `listens` guard that errors. Prevention rung: none in validate; a kernel test expecting `failed` with the reason.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-687** [mechanical] — `callNs` is always 0 in the trace fold (predates the trace review). Owner: orbital-core runtime with almadar-std (the fold); which side drops it is not established. Symptom (by reading): call time cannot be read from the figures. Reproduction: none run. Prevention rung: none in validate; a fold golden with a non-zero call time.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-688** [mechanical] — The store's "upsert-with-update-rules" path writes one `kernel.write.per-op` warn line for every row. Owner: orbital-core runtime (store upsert path). Symptom: on the launchpad, 37 warn lines per trace figure window; before the recorder was batched, 7,415 upserts wrote 7,415 warn lines in about 90 minutes. Reproduction: open std-board on the launchpad with tracing on, click once, count `kernel.write.per-op` in the log. Prevention rung: none in validate (planned in Phase P).
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-689** [mechanical] — A client-supplied `runTick` names a trait that the page-access gate never reads. Owner: orbital-core runtime (the gate in `open_request`). Symptom (by reading, not reproduced): the trait named by `runTick` is not checked against the viewer's pages; `runTick` is host-only for `program/dispatch`, so it is not reachable through std-http-dispatch. Other client doors were not checked. Reproduction: none run. Prevention rung: none in validate; an exec_dist refusal test beside `server_page_access_reach`.
+  Pillar: 3. Severity: high.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-690** [mechanical] — A delegated client leg with a public target trait seeds the carried `traits` / `entityByTrait` state of OTHER traits unfiltered. Owner: orbital-core runtime (`kernel/client_leg.rs` `seed_leg`); the stateful refusal only requires some target. Symptom (by reading, not reproduced): a client can carry state for a trait the gate did not admit. Reproduction: none run. Prevention rung: none in validate; a kernel test that a carried record for a barred trait is refused or dropped.
+  Pillar: 3. Severity: high.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-691** [mechanical] — The route-page table holds registered programs only, so a restricted page in a still-pending lazy orbital that binds a trait of a loaded one is not seen: the trait reads as unbound and is admitted. Owner: orbital-core runtime (`kernel/page_circuit.rs` `route_pages`). Symptom (by reading, unverified): a signed-out event could step a trait only that restricted page mounts. Reproduction: none run. Prevention rung: none in validate; an exec_dist test with the restricted page in a lazy orbital.
+  Pillar: 3. Severity: high.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-692** [owner-decision] — (16, process list; replaces GL5's 677 draft.) `auth/dev-personas-identity` parity is red on main: 5 of 7 cases differ only in `processes`. Both kernels step `PersonaBearerKeys`; Rust reaches the keyed row by a call whose emit comes back in the reply and the program steps it with no mailbox message, so the process list the comparison reads misses that leg, while the `.lolo` kernel records a send. Owner: orbital-core runtime with almadar-std (`std-kernel-dispatch`). EXEC-CONC-10 supports the `.lolo`-side fix (a return to the waiting caller is a reply, not a send). Fixing this alone would turn the gate falsely green (see G-STD-895). Reproduction: the CLI suite / `orb goldens --parity` on that golden. Prevention rung: (3) the parity gate, run in every whole-tree check.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+Next code: `G-ORBITAL-CORE-693`
 
 - **G-ORBITAL-CORE-643** [architectural] — Owner class is recomputed per call and about nineteen kernel sites decide which process steps an instance from run-time context instead of one lookup computed at load (`owners/calls.rs`, `owners/mailbox.rs` `process_of`, `dispatch_run/units.rs`, `owners/due_ticks.rs`, `mount_ledger.rs`, `dispatch_run/entry.rs`, `deadlines.rs`, `keyed_parks.rs`, guests `session.rs`). Owner: orbital-core runtime. Symptom: a completion of a program-wide instance was stepped in the asking session's process since commit a316199c (2026-12-06). Reproduction: `os_host::completion::tests::a_request_whose_message_waits_behind_a_running_one_gets_its_own_answer` failed 4 runs in 20. Prevention rung: (3) verifiers, kernel parity compares the stepping process. P-097 item 8.11a.
   Pillar: 1. Severity: medium.
@@ -1406,6 +1456,7 @@ Next code: `G-ORBITAL-CORE-669`
 - **G-ORBITAL-CORE-250** [mechanical] — Concurrency tests that compare elapsed times fail under load. `exec_conc::owner_kernels::control_two_rows_on_one_kernel_run_one_after_the_other` failed in two of three module runs on 2026-11-30 and passed alone; the same shape is in `fair_kernels`, `owner_kernels`, `owner_races`, `keyed_store_overlap` and the "nothing arrives within 200 ms" checks of `os_host::completion`. Fix: assert on order through the controlled schedule (`kernel/schedule.rs`, P-058 Phase 0). orbital-core runtime. Prevention rung: none (test design). Pillar: none. Severity: medium. Root cause: OK7.
   2026-12-23 sweep: stale suspect, to confirm before work: control_two_rows_on_one_kernel_run... no longer exists.
   2026-12-23 severity re-judged by one rubric, low to medium: Timing-based concurrency tests fail under load; developer tooling.
+  2026-12-25 more timing-sensitive tests under machine load (cause not proven for each): `a_first_delivery_to_a_new_row_is_one_call` (1 fail in 5 full runs, 12 of 12 alone); `control_a_list_of_only_own_commands_answers_in_place` (1 fail, 8 of 8 alone); `a_dispatch_waiting_on_its_store_lets_another_session_on_its_kernel_run_and_keeps_its_own_queued` (4 of 5 alone at load 53); and in the web suite, OrbPreview `tick-browser-store` (3 of 3 alone). To rerun on a quiet machine.
 - **G-ORBITAL-CORE-257** [mechanical] — An allocation pin fails only when the machine is busy. `tests/dispatch_alloc_count.rs` `an_unchanged_large_field_allocation_per_step_is_pinned` (bytes a 30-step loop over a 64 KiB field allocates beyond the same loop over a small one, pinned at 0) read 6280 and 12552 in three checkpoint runs on 2026-11-30 while other builds or a container ran, and 0 in nine runs in a row on a quiet machine, with the same code. The difference is a multiple of about 6,280 bytes, so something on the measured thread allocates a fixed block a different number of times depending on how long the loop takes; what it is was not found. Until it is, the pin cannot tell a regression from load. orbital-core runtime. Prevention rung: none (test design). Pillar: none. Severity: medium. Root cause: OK7.
   2026-12-23 severity re-judged by one rubric, low to medium: Allocation pin fails on busy machines; developer tooling, no app effect.
 - **G-ORBITAL-CORE-259** [architectural] — After any load a served orb's memory climbs in steps of about 38 MB while idle and levels off near 700 MB. Measured on the orb-erlang box 2026-11-30 (4 GB limit, two apps): 194 to 221 MB fresh and flat for eight idle minutes; about 325 MB right after a 160-user ramp; then, idle, steps of about 38 MB a minute or so apart up to 690 to 740 MB, the same level after one ramp or six, with all 72 kernel table counts constant (so it is in no kernel map) and no report asks needed to cause it. Hypothesis, not proven: a periodic job of the host program (the fleet report sampler or the release check) makes one large transient allocation on whichever worker thread runs it, the allocator (mimalloc) keeps freed blocks per thread, and each of the roughly twelve workers the ramp started pays it once. Whether the unchanged code does the same after a ramp was not measured on the same box. To settle: read the allocator's per-thread statistics, or pin the periodic jobs to one worker and watch the steps stop. orbital-core runtime and the host shell. Prevention rung: none (a host cost; the fleet report's `tables` and process memory are the instrument). Pillar: none. Severity: medium. Root cause: OK9.

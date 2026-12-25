@@ -144,14 +144,14 @@ impl crate::kernel::Turn<'_> {
                 let slot = self.kernel().frame_slot(trait_name, &entity_type, entity_id);
                 let own = self.kernel().shared_intrinsic_fields(&entity_type).map(|_| self.kernel().own_frame_slot(trait_name, entity_id));
                 let now = {
-                    let (frame, own) = self.with_frames(|frames| {
+                    let (frame, own) = self.with_frames(trait_name, entity_id, |frames| {
                         (frames.version_at(&slot.0, &slot.1), own.as_ref().and_then(|own| frames.version_at(&own.0, &own.1)))
                     });
                     Seen {
                         frame,
                         own,
                         epoch: self.kernel().records.frame_epoch(),
-                        row: self.instance_row_at(&slot, &entity_type, entity_id),
+                        row: self.instance_row_at(trait_name, &slot, &entity_type, entity_id),
                     }
                 };
                 let moved = self.kernel().records.note_repaint_seen(&session_key, trait_name, entity_id, now);
@@ -165,7 +165,7 @@ impl crate::kernel::Turn<'_> {
                 ctx.set_user(user.clone());
                 let def = registered.trait_definitions.get(trait_name).cloned();
                 if let Some(def) = def {
-                    ctx.set_config(self.step_config(&def, user));
+                    ctx.set_config(self.step_config(&def, user, None));
                 }
                 ctx
             },

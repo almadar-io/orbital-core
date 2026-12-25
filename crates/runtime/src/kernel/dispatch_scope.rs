@@ -64,17 +64,28 @@ impl crate::kernel::Turn<'_> {
         table_key(self.thread_session().as_deref())
     }
 
-    /// The payload `trait_name` was last composed with in this thread's session.
-    pub(super) fn composed_of(&self, trait_name: &str) -> Option<Value> {
+    /// The record holding the composed payload of `trait_name`'s instance `row`: step 4/6 of the placement work reads these.
+    fn composed_record_of(&self, _trait_name: &str, _row: &str) -> Option<SessionKey> {
+        self.session_key()
+    }
+
+    /// The payload `trait_name`'s instance `row` was last composed with.
+    pub(super) fn composed_of(&self, trait_name: &str, row: &str) -> Option<Value> {
+        self.kernel().records.composed(&self.composed_record_of(trait_name, row)?, trait_name)
+    }
+
+    /// The payload `trait_name` was last composed with in this thread's session, for a read that names no one instance.
+    pub(super) fn session_composed_of(&self, trait_name: &str) -> Option<Value> {
         self.kernel().records.composed(&self.session_key()?, trait_name)
     }
 
-    pub(super) fn has_composed(&self, trait_name: &str) -> bool {
+    /// Whether this thread's session holds a composed payload for `trait_name`, for a read that names no one instance.
+    pub(super) fn session_has_composed(&self, trait_name: &str) -> bool {
         self.session_key().is_some_and(|key| self.kernel().records.has_composed(&key, trait_name))
     }
 
-    pub(super) fn set_composed(&self, trait_name: &str, payload: Option<Value>) {
-        if let Some(key) = self.session_key() {
+    pub(super) fn set_composed(&self, trait_name: &str, row: &str, payload: Option<Value>) {
+        if let Some(key) = self.composed_record_of(trait_name, row) {
             self.kernel().records.set_composed(&key, trait_name, payload);
         }
     }

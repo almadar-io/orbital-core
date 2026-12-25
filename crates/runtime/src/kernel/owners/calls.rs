@@ -229,6 +229,16 @@ impl RuntimeKernel {
             (owner, _) => owner,
         }
     }
+
+    /// The process whose record holds `trait_name`'s instance `row` for a step on a thread in `thread_session`: a held
+    /// store call's frame, else the instance's owner. Never the asker's.
+    #[cfg(test)]
+    pub(in crate::kernel) fn instance_record(&self, trait_name: &str, row: &str, thread_session: Option<&str>) -> ProcessId {
+        if self.records.holds(super::process::ProcessRef::StoreCall(row)) {
+            return ProcessId::store_call(row);
+        }
+        self.owner_of_instance(trait_name, row, thread_session)
+    }
 }
 
 impl crate::kernel::Turn<'_> {

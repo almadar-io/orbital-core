@@ -450,7 +450,7 @@ impl crate::kernel::Turn<'_> {
         let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
             return Ok(false);
         };
-        let mut ctx = self.step_context(self.step_facts(&trait_def, from, source_payload.clone(), user, now));
+        let mut ctx = self.step_context(self.step_facts(&trait_def, Some(row), from, source_payload.clone(), user, now));
         ctx.from_state = Some(std::sync::Arc::from(from));
         view.apply(&mut ctx);
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);

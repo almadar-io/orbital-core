@@ -205,6 +205,7 @@ impl crate::kernel::Turn<'_> {
         let user = self.arm_user_value(None, program_owner)?;
         let mut ctx = self.step_context(self.step_facts(
             trait_def,
+            Some(entity_id),
             current_state,
             Value::object(ValueMap::default()),
             &user,

@@ -2136,7 +2136,7 @@ impl crate::kernel::Turn<'_> {
             reached
                 .iter()
                 .map(|child| {
-                    let composed = self.composed_of(child);
+                    let composed = self.composed_of(child, row);
                     let mut snapshot = self.snapshot_trait(child, entity_id);
                     let unmounted = snapshot.state.is_empty();
                     if unmounted {
@@ -2153,7 +2153,7 @@ impl crate::kernel::Turn<'_> {
             if unmounted {
                 self.remove_instance(&child, row);
             }
-            self.set_composed(&child, composed);
+            self.set_composed(&child, row, composed);
             self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, [child.as_str()]));
         }
         walked

@@ -228,9 +228,14 @@ impl RuntimeKernel {
 
     /// The instance ended: its postponed deliveries go with it.
     pub(crate) fn forget_postponed(&self, session: Option<&str>, trait_name: &str, row: &str) {
-        if let Some(session) = table_key(self.record_session(trait_name, row, session)) {
+        if let Some(session) = self.postponed_record_of(trait_name, row, session) {
             self.records.forget_postponed(&session, &(trait_name.to_string(), row.to_string()));
         }
+    }
+
+    /// Which process record holds the postponed deliveries of `trait_name`'s instance `row`; placement step 4/6 replaces this body with the one lookup.
+    fn postponed_record_of(&self, trait_name: &str, row: &str, session: Option<&str>) -> Option<SessionKey> {
+        table_key(self.record_session(trait_name, row, session))
     }
 
     /// `messagesPostponed` and `messagesPostponedDropped`: the deliveries ever postponed and the oldest dropped at the bound.
@@ -783,7 +788,7 @@ impl crate::kernel::Turn<'_> {
             return Ok(());
         }
         let composed_with = if job.keep_composed {
-            self.composed_of(&child)
+            self.composed_of(&child, eid)
                 .unwrap_or_else(|| job.composed_with.clone())
         } else {
             job.composed_with.clone()
@@ -822,7 +827,7 @@ impl crate::kernel::Turn<'_> {
         job.visited.lock().insert(child.clone());
         let (keep_composed, composed_by) = match (&result, &def) {
             (Some(result), Some(def)) => {
-                self.set_composed(&child, Some(composed_with.clone()));
+                self.set_composed(&child, eid, Some(composed_with.clone()));
                 (job.keep_composed, Some(self.kernel().composed_children(def, result)))
             }
             _ => (true, None),
@@ -1525,7 +1530,7 @@ impl crate::kernel::Turn<'_> {
 
     /// Where `trait_name`'s instance `row`, as this turn steps it, keeps its postponed deliveries: with its record.
     fn postponed_key(&self, trait_name: &str, row: &str) -> Option<SessionKey> {
-        table_key(self.kernel().record_session(trait_name, row, self.thread_session().as_deref()))
+        self.kernel().postponed_record_of(trait_name, row, self.thread_session().as_deref())
     }
 
     /// The deliveries postponed for `trait_name`'s instance `row`, in arrival order, now that it changed state. One of

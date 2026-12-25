@@ -205,7 +205,7 @@ impl crate::kernel::Turn<'_> {
         let Some(initial) = orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(&trait_def) else {
             return Err(format!("internal: the registered trait `{trait_name}` has no initial state"));
         };
-        let ctx = self.step_context(self.step_facts(&trait_def, initial, source_payload.clone(), &user, self.stamp_now()));
+        let ctx = self.step_context(self.step_facts(&trait_def, None, initial, source_payload.clone(), &user, self.stamp_now()));
         match Evaluator::new().evaluate(&key.expr, &ctx) {
             Ok(value) => match value.as_str() {
                 Some(row) if !row.is_empty() => Ok(row.to_string()),
@@ -512,7 +512,12 @@ impl crate::kernel::Turn<'_> {
     /// keyed row of the program the keyed row, else the thread's session. A keyed row of a `[shared]` entity is the
     /// entity's row, so every trait bound to the entity is one process there.
     pub(super) fn row_process(&self, trait_name: &str, row: &str) -> Option<ProcessId> {
-        self.with_row_process(trait_name, row, |process| process.owned()).flatten()
+        self.state_record_of(trait_name, row, |process| process.owned()).flatten()
+    }
+
+    /// Which process record holds the state of `trait_name`'s instance `row`; placement step 4/6 replaces this body with the one lookup.
+    fn state_record_of<R>(&self, trait_name: &str, row: &str, read: impl FnOnce(ProcessRef<'_>) -> R) -> Option<R> {
+        self.with_row_process(trait_name, row, read)
     }
 
     /// [`Self::row_process`], read by a borrowed key: a lookup that finds nothing to do allocates no key.
@@ -529,7 +534,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     fn has_deferred_asks(&self, trait_name: &str, row: &str) -> bool {
-        self.with_row_process(trait_name, row, |process| self.kernel().records.has_deferred(process, trait_name, row)).unwrap_or(false)
+        self.state_record_of(trait_name, row, |process| self.kernel().records.has_deferred(process, trait_name, row)).unwrap_or(false)
     }
 
     /// A trait of an answered store ask whose deferred I/O settled: it goes, and the frame's record with the last one.
@@ -695,7 +700,7 @@ impl crate::kernel::Turn<'_> {
     /// `cancel-call` of `key`: as [`Self::end_asks_of_row_key`], with the `completed` hop a deferred service call owes.
     pub(super) fn cancel_asks_of_row_key(&self, trait_name: &str, row: &str, key: &str) {
         let service = self.hop_clock().and_then(|_| {
-            self.with_row_process(trait_name, row, |process| {
+            self.state_record_of(trait_name, row, |process| {
                 self.kernel().records.read_at(process, |record| {
                     let asks = record.deferred_asks.get(&(trait_name.to_string(), row.to_string()))?;
                     let ask = asks.iter().find(|ask| ask.key == key && ask.call.operator == "call-service")?;
@@ -782,7 +787,7 @@ impl crate::kernel::Turn<'_> {
         let key = key.as_deref().and_then(|k| k.as_str());
         let named = self.hop_clock().is_some();
         let mut service = None;
-        let settled = self.with_row_process(trait_name, row, |process| {
+        let settled = self.state_record_of(trait_name, row, |process| {
             let (emptied, ended) = self.kernel().records.settle_deferred(process, trait_name, row, event, key, named)?;
             service = ended;
             emptied.then(|| process.owned()).flatten()

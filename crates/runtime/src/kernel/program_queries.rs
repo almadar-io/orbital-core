@@ -197,7 +197,7 @@ impl crate::kernel::Turn<'_> {
         {
             return false;
         }
-        if self.has_composed(trait_name) {
+        if self.session_has_composed(trait_name) {
             return false;
         }
         let Some(def) = self.kernel()
@@ -346,6 +346,6 @@ impl crate::kernel::Turn<'_> {
         let Some(def) = def else {
             return Ok(None);
         };
-        Ok(Some(self.step_config(&def, &user)))
+        Ok(Some(self.step_config(&def, &user, None)))
     }
 }

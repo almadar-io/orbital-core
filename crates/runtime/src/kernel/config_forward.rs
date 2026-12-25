@@ -40,12 +40,13 @@ impl RuntimeKernel {
 impl crate::kernel::Turn<'_> {
     /// The `@config` a step of `trait_def` binds: its defaults, each wired field whose knobs the trait that composes it
     /// (its direct embedding host) declares evaluated with that trait's config as `@config` and the payload that
-    /// composed this one as `@callsitePayload`; then `@user` forwards bound.
-    pub(super) fn step_config(&self, trait_def: &TraitDefinition, user: &Value) -> Value {
-        bind_user_forwards(self.composed_config(trait_def, user, 0), user)
+    /// composed this one as `@callsitePayload`; then `@user` forwards bound. `row` is the instance's, when the caller
+    /// works on one.
+    pub(super) fn step_config(&self, trait_def: &TraitDefinition, user: &Value, row: Option<&str>) -> Value {
+        bind_user_forwards(self.composed_config(trait_def, user, row, 0), user)
     }
 
-    fn composed_config(&self, trait_def: &TraitDefinition, user: &Value, depth: usize) -> Value {
+    fn composed_config(&self, trait_def: &TraitDefinition, user: &Value, row: Option<&str>, depth: usize) -> Value {
         let defaults = self.kernel().trait_config_defaults(trait_def);
         let wired: Vec<(&String, &SExpression)> = trait_def
             .config
@@ -60,11 +61,14 @@ impl crate::kernel::Turn<'_> {
         let Some(composer) = self.composer_of(&trait_def.name) else {
             return defaults;
         };
-        let composer_config = bind_user_forwards(self.composed_config(&composer, user, depth + 1), user);
+        let composer_config = bind_user_forwards(self.composed_config(&composer, user, row, depth + 1), user);
         let ctx_config = composer_config.clone();
         let mut ctx = BindingContextBuilder::new().config(composer_config).user(user.clone()).build();
-        let callsite = self
-            .composed_of(trait_def.name.as_str())
+        let callsite = match row {
+            Some(row) => self.composed_of(trait_def.name.as_str(), row),
+            None => self.session_composed_of(trait_def.name.as_str()),
+        };
+        let callsite = callsite
             .unwrap_or_else(|| Value::object(ValueMap::default()));
         self.meter(&mut ctx);
         ctx.set_callsite_payload(callsite);

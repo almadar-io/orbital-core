@@ -935,7 +935,7 @@ impl crate::kernel::Turn<'_> {
         if let Some(session) = &session {
             self.kernel().records.drop_instances_of_traits(session, traits);
         }
-        self.with_frames_mut(|frames| frames.retain(|(key, _), _| !traits.contains(key)));
+        self.with_session_frames_mut(|frames| frames.retain(|(key, _), _| !traits.contains(key)));
         self.with_session_mount(|mount| mount.ran.retain(|t| !traits.contains(t)));
         if let Some(session) = &session {
             self.kernel().records.forget_deadlines_of(session, traits);

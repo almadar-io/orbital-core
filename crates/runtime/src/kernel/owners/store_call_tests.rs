@@ -1195,6 +1195,117 @@
         assert_eq!(placed().record_session("Tab", crate::process_result::RUNTIME_SINGLETON, Some("ana")), Some("ana"));
     }
 
+    /// `instance_record` of each `(trait, row, thread session, expected)` line.
+    fn assert_instance_records(kernel: &RuntimeKernel, table: &[(&str, &str, Option<&str>, ProcessId)]) {
+        for (trait_name, row, session, expected) in table {
+            assert_eq!(kernel.instance_record(trait_name, row, *session), *expected, "{trait_name} row {row} session {session:?}");
+        }
+    }
+
+    /// Traits on a route page, an `http` page, both, and `boot` with each `stepOwner`; `per` ones listen to `Desk`.
+    fn declared() -> Arc<RuntimeKernel> {
+        let plain = |name: &str, owner: Option<&str>| {
+            let mut declared = json!({ "name": name, "linkedEntity": "Job", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "WORK" }] } });
+            if let Some(owner) = owner {
+                declared["config"] = json!({ "stepOwner": { "type": "string", "default": owner } });
+            }
+            declared
+        };
+        let keyed = |name: &str, owner: Option<&str>| {
+            let mut declared = plain(name, owner);
+            declared["listens"] = json!([{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "trait", "trait": "Desk" } }]);
+            declared
+        };
+        let desk = json!({ "name": "Desk", "linkedEntity": "Job",
+            "emits": [{ "event": "WORK", "scope": "external", "payloadSchema": [{ "name": "key", "type": "string" }] }],
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } });
+        served_with(json!({ "name": "declared", "typeContractVersion": 1, "orbitals": [{
+            "name": "Work",
+            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                desk,
+                keyed("Routed", None),
+                keyed("Both", None),
+                plain("Poll", None),
+                keyed("Hook", None),
+                plain("Owned", Some("program")),
+                keyed("OwnedKeyed", Some("program")),
+                plain("Viewed", Some("viewer")),
+                keyed("ViewedKeyed", Some("viewer")),
+                plain("Rowed", Some("row"))],
+            "pages": [
+                { "name": "Front", "path": "/", "traits": [{ "ref": "Routed" }, { "ref": "Both" }] },
+                { "name": "Api", "path": "", "protocol": "http", "traits": [{ "ref": "Poll" }, { "ref": "Hook" }, { "ref": "Both" }] },
+                { "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Desk" }, { "ref": "Owned" }, { "ref": "OwnedKeyed" }, { "ref": "Viewed" }, { "ref": "ViewedKeyed" }, { "ref": "Rowed" }] }] }] }))
+    }
+
+    #[test]
+    fn instance_record_of_route_boot_and_per_boot_traits() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let ana = ProcessId::viewer("ana");
+        assert_instance_records(&placed(), &[
+            ("Tab", one, Some("ana"), ana.clone()),
+            ("Tab", one, None, ProcessId::Program),
+            ("Line", one, Some("ana"), ProcessId::Program),
+            ("Line", one, None, ProcessId::Program),
+        ]);
+        assert_instance_records(&keyed_rows(), &[
+            ("Line", "k1", Some("ana"), line("k1")),
+            ("Line", "k1", None, line("k1")),
+            ("Line", one, Some("ana"), ProcessId::Program),
+        ]);
+    }
+
+    #[test]
+    fn instance_record_of_route_per_and_endpoint_traits() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let ana = ProcessId::viewer("ana");
+        assert_instance_records(&declared(), &[
+            // The ruling (key decides: one Row per key, shared) lands with step 6; today this answers Program.
+            ("Routed", "k1", Some("ana"), ProcessId::Program),
+            ("Routed", "k1", None, ProcessId::Program),
+            ("Routed", one, Some("ana"), ProcessId::Program),
+            // A route page and an endpoint page: not endpoint only, so as the route one.
+            ("Both", "k1", Some("ana"), ProcessId::Program),
+            ("Poll", one, Some("ana"), ana),
+            ("Poll", one, None, ProcessId::Program),
+            ("Hook", "k1", Some("ana"), ProcessId::row("Hook", "k1")),
+            ("Hook", "k1", None, ProcessId::row("Hook", "k1")),
+        ]);
+    }
+
+    #[test]
+    fn instance_record_of_stated_step_owners() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let ana = ProcessId::viewer("ana");
+        assert_instance_records(&declared(), &[
+            ("Owned", one, Some("ana"), ProcessId::Program),
+            ("OwnedKeyed", "k1", Some("ana"), ProcessId::row("OwnedKeyed", "k1")),
+            ("OwnedKeyed", one, Some("ana"), ProcessId::Program),
+            ("Viewed", one, Some("ana"), ana.clone()),
+            ("Viewed", one, None, ProcessId::Program),
+            ("ViewedKeyed", "k1", Some("ana"), ProcessId::row("ViewedKeyed", "k1")),
+            ("ViewedKeyed", one, Some("ana"), ana),
+            ("Rowed", one, Some("ana"), ProcessId::Program),
+        ]);
+    }
+
+    #[test]
+    fn instance_record_of_a_store_driver_trait_and_a_held_store_calls_row() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        assert_instance_records(&served_with(tick_store_program()), &[
+            ("RowsDriver", one, Some("ana"), ProcessId::Program),
+            ("RowsDriver", one, None, ProcessId::Program),
+        ]);
+        let kernel = served();
+        kernel.open_store_call_for_test("store-9");
+        assert_instance_records(&kernel, &[
+            ("Driver", "store-9", Some("ana"), ProcessId::store_call("store-9")),
+            ("Driver", "store-9", None, ProcessId::store_call("store-9")),
+            ("Driver", one, Some("ana"), ProcessId::Program),
+        ]);
+    }
+
     #[test]
     fn a_visitors_ask_on_a_program_wide_instance_completes_in_the_process_that_owns_it() {
         assert_eq!(receiver_of("Line"), ProcessId::Program);
