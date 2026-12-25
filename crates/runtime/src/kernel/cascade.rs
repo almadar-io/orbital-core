@@ -818,9 +818,6 @@ mod hop_tests {
         .unwrap();
         let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
-        if here {
-            kernel.serve_here();
-        }
         kernel.register_schema(schema).unwrap();
         let handles = Arc::new(crate::os_host::OsHandles::default());
         let native = Arc::new(crate::native_host::NativeHost::new(
@@ -829,11 +826,12 @@ mod hop_tests {
             crate::os_host::OsGrants::default(),
             handles.clone(),
         ));
-        let sink = Arc::new(crate::os_host::completion::KernelCompletionSink::new(
+        let sink = (crate::os_host::completion::KernelCompletionSink::new(
             kernel.clone(),
             native,
             Arc::new(|_: &crate::resumable::CallSite, _: &str, _: &orbital_core_base::value::Value, _: Option<&str>, _: Result<crate::resumable::DispatchOutcomes, crate::resumable::DispatchError>| {}),
         ));
+        let sink = Arc::new(if here { sink.on_calling_thread() } else { sink });
         handles.completions.set_sink(sink.clone());
         std::mem::forget(sink);
         std::mem::forget(handles);

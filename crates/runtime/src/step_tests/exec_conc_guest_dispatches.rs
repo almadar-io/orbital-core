@@ -1596,7 +1596,7 @@ fn hosted_dispatch_of_ana(change: impl FnOnce(&RuntimeKernel)) -> serde_json::Va
     let response = EventResponse {
         data: Some(std::collections::HashMap::from([("Note".to_string(), rows)])),
         frames: Some(FrameDelta { from: 3, to: 4, ..Default::default() }),
-        ran_as_ref: host.kernel.run_ref(&outcomes[0].1.ran_as),
+        ran_as_ref: host.kernel.run_ref(&outcomes[0].1.ran_as).map(Into::into),
         ..Default::default()
     };
     change(&host.kernel);

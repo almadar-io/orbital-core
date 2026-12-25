@@ -502,6 +502,19 @@ impl crate::kernel::Turn<'_> {
             RequestPlan::Mount { seeds, .. } => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
             RequestPlan::Discover { handlers, .. } => handlers.clone(),
         };
+        // A client's event reaches only a trait some page this viewer may open binds, however the request named it (by
+        // target, as an input, or by leaving the kernel to find its handlers): the pages' access lines decide
+        // (EXEC-ENDPOINT-6). The request is refused naming the trait; a handler is never dropped silently.
+        if outside && !matches!(plan, RequestPlan::Mount { .. }) {
+            if let Some(barred) = addressed.iter().find(|named| self.barred_from_trait(named)) {
+                return Ok(Opened::Answered(Box::new(EventResponse::refused(
+                    crate::effects::response::TransitionRejectionCode::NotClientSendable,
+                    barred,
+                    &request.event,
+                    format!("{barred}.{}: no page this viewer may open mounts {barred}, so a client cannot send to it", request.event),
+                ))));
+            }
+        }
         // An inbound hook event is an outside caller's, whatever door carried it (EXEC-INBOUND-1).
         // Its mark is added to the outer outside request's, never put in its place.
         if !outside {

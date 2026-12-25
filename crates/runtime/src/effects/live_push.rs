@@ -213,7 +213,7 @@ impl LiveBroadcastItem {
         mut response: EventResponse,
         client_id: &str,
     ) -> Self {
-        let ran_as_ref = response.ran_as_ref.take();
+        let ran_as_ref = response.ran_as_ref.take().map(String::from);
         let request = EventRequest {
             event: event.to_string(),
             payload: (!matches!(payload, Value::Null)).then(|| payload.clone()),

@@ -133,6 +133,118 @@ fn control_a_signed_in_client_mounts_a_trait_of_an_authenticated_page() {
     assert_eq!(went(&admitted, "Admin"), json!("admin"));
 }
 
+// An ordinary event (no mount, no lifecycle) addressed to a trait that only a restricted page mounts. Page access has
+// two spellings, `public` and `authenticated`, so "may not open `/staff`" is a signed-out client.
+fn vault_served() -> EmbeddedServer {
+    let schema = from_json_value(&json!({
+        "name": "Safe", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": [
+                init("Lobby", "lobby"),
+                { "name": "Vault", "linkedEntity": "Rec",
+                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                      "transitions": [
+                          { "from": "closed", "to": "closed", "event": "INIT", "effects": [
+                              ["render-ui", "main", { "type": "button", "label": "Open safe", "action": "OPEN_SAFE" }]] },
+                          { "from": "closed", "to": "open", "event": "OPEN_SAFE", "effects": [["set", "@entity.went", "opened"]] }] } }
+            ],
+            "pages": [
+                { "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] },
+                { "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Vault" }] }
+            ]
+        }]
+    }))
+    .expect("the fixture parses");
+    let server = EmbeddedServer::new(schema).unwrap();
+    identity::enable(server.kernel(), &[]);
+    crate::support::mount_session(&server, "Shop", "tab");
+    server
+}
+
+fn open_route(server: &EmbeddedServer, route: &str, trait_name: &str) {
+    let opened = finish(server, EventRequest { route: Some(route.to_string()), ..mount(trait_name) });
+    assert_eq!(code(&opened), None, "{route}: {opened:?}");
+}
+
+fn open_safe(server: &EmbeddedServer) -> EventResponse {
+    let event = EventRequest { event: "OPEN_SAFE".to_string(), target_trait: Some("Vault".to_string()), client_id: Some("tab".to_string()), ..Default::default() };
+    finish(server, event)
+}
+
+fn vault_state(server: &EmbeddedServer) -> Option<String> {
+    server.kernel().host_turn(Some("tab")).get_state("Vault", None).map(|state| state.current_state)
+}
+
+fn assert_vault_refused(server: &EmbeddedServer, answered: EventResponse) {
+    assert_eq!(code(&answered).as_deref(), Some("not-client-sendable"), "{answered:?}");
+    assert_ne!(went(&answered, "Vault"), json!("opened"), "nothing ran");
+    // A viewer who could not open the page never started Vault, so it has no state; it must not be open.
+    assert_ne!(vault_state(server).as_deref(), Some("open"), "Vault did not move");
+}
+
+#[test]
+fn a_viewer_who_may_not_open_a_page_cannot_step_a_trait_only_that_page_mounts() {
+    // EXEC-ENDPOINT-3: page access guards the event endpoint (the rule names starts; none names an ordinary event).
+    let server = vault_served();
+    open_route(&server, "/open", "Lobby");
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+}
+
+#[test]
+fn a_visitor_cannot_step_a_trait_only_a_restricted_page_mounts() {
+    // EXEC-ENDPOINT-6: `access` on a route gates the viewer (no rule names an ordinary event).
+    let server = vault_served();
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+}
+
+#[test]
+fn a_visitors_event_naming_no_trait_cannot_step_a_trait_only_a_restricted_page_mounts() {
+    // EXEC-ENDPOINT-6: the kernel finding the handlers itself is no way round the page's access line.
+    let server = vault_served();
+    let event = EventRequest { event: "OPEN_SAFE".to_string(), client_id: Some("tab".to_string()), ..Default::default() };
+    let answered = finish(&server, event);
+    assert_vault_refused(&server, answered);
+}
+
+#[test]
+fn control_a_signed_in_viewers_event_naming_no_trait_steps_it() {
+    // EXEC-ENDPOINT-6
+    let server = vault_served();
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    open_route(&server, "/staff", "Vault");
+    let event = EventRequest { event: "OPEN_SAFE".to_string(), client_id: Some("tab".to_string()), ..Default::default() };
+    let answered = finish(&server, event);
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(vault_state(&server).as_deref(), Some("open"), "{answered:?}");
+}
+
+#[test]
+fn control_a_viewer_with_the_role_who_opened_the_page_steps_it() {
+    // EXEC-ENDPOINT-6: `access` on a route gates the viewer; `authenticated` admits a signed-in one.
+    let server = vault_served();
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    open_route(&server, "/staff", "Vault");
+    let answered = open_safe(&server);
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(vault_state(&server).as_deref(), Some("open"), "{answered:?}");
+}
+
+#[test]
+fn control_a_viewer_with_the_role_who_has_not_opened_the_page() {
+    // no spec rule states this yet
+    // Today an ordinary targeted event needs no mount of its trait: it steps.
+    let server = vault_served();
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    open_route(&server, "/open", "Lobby");
+    let answered = open_safe(&server);
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(vault_state(&server).as_deref(), Some("open"), "{answered:?}");
+}
+
 #[test]
 fn control_the_programs_own_mount_of_a_boot_trait_still_runs() {
     let server = served();

@@ -1012,7 +1012,7 @@ impl Core {
         response.client_view = Some(Box::new(view));
         if !caller.wire && client.is_some() {
             // The host may hand this answer back as JSON to make its live items (`liveItemsCompletion`).
-            response.ran_as_ref = self.kernel.run_ref(&response.ran_as);
+            response.ran_as_ref = self.kernel.run_ref(&response.ran_as).map(Into::into);
         }
         Ok(ServerProgress::Done(response))
     }

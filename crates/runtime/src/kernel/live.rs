@@ -19,7 +19,7 @@ pub const SENT_KEPT: u64 = 256;
 
 /// The rows the run behind a direct answer fixed (EXEC-FIELD-3), when its step had a viewer, and the run's operation. The kernel's own record, never on the wire, which names each by reference ([`RuntimeKernel::run_ref`]).
 #[derive(Clone, Default)]
-pub struct RunViewer(Option<Arc<super::identity_session::RunIdentity>>, Option<super::OpId>);
+pub struct RunViewer(Option<Arc<super::identity_session::RunIdentity>>, Option<Box<super::OpId>>);
 
 impl std::fmt::Debug for RunViewer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -42,12 +42,17 @@ impl RunViewer {
     pub(crate) fn is_none(&self) -> bool {
         self.0.is_none()
     }
+
+    /// The run's operation: held only while hops are read, so an untraced answer carries none and allocates nothing.
+    pub(crate) fn op(&self) -> Option<super::OpId> {
+        self.1.as_deref().copied()
+    }
 }
 
 impl super::Turn<'_> {
     /// Who the step this turn runs answers as: none for the program's own step, which no session asked for.
     pub(crate) fn run_viewer(&self) -> RunViewer {
-        RunViewer(self.step_viewer().and_then(|_| self.run_identity()), self.thread_op())
+        RunViewer(self.step_viewer().and_then(|_| self.run_identity()), self.thread_op().map(Box::new))
     }
 }
 
@@ -69,7 +74,7 @@ impl RuntimeKernel {
         self.stamp_emitted_sources(&mut stamped);
         let mut items = LiveBroadcastItem::persisted(&stamped, client_id);
         items.extend(LiveBroadcastItem::program_wide(unpersisted(self.server_run_emits(&stamped)), client_id));
-        let op = self.op_name(response.ran_as.1);
+        let op = self.op_name(response.ran_as.op());
         items.iter_mut().for_each(|item| item.op = op.clone());
         items
     }
@@ -111,9 +116,9 @@ impl RuntimeKernel {
         items.extend(LiveBroadcastItem::program_wide(unpersisted(emits), client_id));
         let asked = LiveBroadcastItem::program_wide_completion(boot, client_id);
         items.extend(asked.into_iter().filter(|item| item.target == crate::effects::LiveTarget::Origin));
-        let op = self.op_name(response.ran_as.1);
+        let op = self.op_name(response.ran_as.op());
         items.iter_mut().for_each(|item| {
-            item.ran_as_ref = response.ran_as_ref.clone();
+            item.ran_as_ref = response.ran_as_ref.as_deref().map(str::to_string);
             item.op = op.clone();
         });
         items.extend(self.host_dispatch_item(ran, response, client_id));
@@ -141,7 +146,7 @@ impl RuntimeKernel {
     /// Names a response's run for the wire; one read back from JSON keeps the name it carries.
     fn refer_run(&self, response: &mut EventResponse) {
         if let Some(named) = self.run_ref(&response.ran_as) {
-            response.ran_as_ref = Some(named);
+            response.ran_as_ref = Some(named.into());
         }
     }
 
@@ -164,7 +169,7 @@ impl RuntimeKernel {
             tracing::trace!(target: "almadar:trace:delivery", trait_name = ran.trait_name, event = ran.event, receiver = "none", reason = HopReason::NoAskingTab.as_str(),"completion dispatch dropped");
             None
         })?;
-        let op = response.ran_as.1;
+        let op = response.ran_as.op();
         let response = self.completion_push(ran.trait_name, response)?;
         let mut response = self.client_view(response);
         self.drop_unmounted(&mut response, client_id);
@@ -1588,7 +1593,7 @@ mod tests {
         let outcomes = kernel.host_turn(Some("tab-a")).dispatch("Teller", None, "TELL", Value::Null).unwrap();
         let mut response = composed_by_hand(&kernel, "Teller", "TELL", &outcomes, Some("tab-a"));
         let named = kernel.run_ref(&response.ran_as).expect("a signed-in run has a name");
-        response.ran_as_ref = Some(named.clone());
+        response.ran_as_ref = Some(named.clone().into());
         let parsed: EventResponse = orbital_core_base::json_value::parse_deep_json(&serde_json::to_string(&response).unwrap(), "response_json").unwrap();
         let ran = HostRan { orbital: None, trait_name: "Teller", event: "TELL", payload: &Value::Null, entity_id: None };
         let items = kernel.live_items_of_completion(&ran, parsed, Some("tab-a"));

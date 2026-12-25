@@ -543,7 +543,7 @@ pub struct EventResponse {
     pub client_view: Option<Box<EventResponse>>,
     /// The kernel's opaque name for who the run stepped as (EXEC-FIELD-3), so an answer handed back as JSON can still name it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ran_as_ref: Option<String>,
+    pub ran_as_ref: Option<Box<str>>,
     /// Who the run stepped as: the kernel's own record, never sent, which the answer's doors judge rows with.
     #[serde(skip)]
     #[cfg_attr(all(test, feature = "ts-export"), ts(skip))]

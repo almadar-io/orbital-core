@@ -89,6 +89,8 @@ pub(super) struct RoutePage {
     name: String,
     path: String,
     traits: Vec<String>,
+    /// The traits the listed ones embed through `@trait.X`, transitively: with `traits`, everything the page binds.
+    embeds: Vec<String>,
     label: Option<String>,
     is_initial: bool,
     is_not_found: bool,
@@ -114,11 +116,13 @@ impl RuntimeKernel {
             let mut pages = Vec::new();
             program.each_inline_page_of(|orbital, page| {
                 if page.is_route() {
+                    let traits: Vec<String> = page.listed_traits().map(str::to_string).collect();
                     pages.push(RoutePage {
                         orbital: orbital.to_string(),
                         name: page.name.clone(),
                         path: page.path.clone(),
-                        traits: page.listed_traits().map(str::to_string).collect(),
+                        embeds: program.trait_refs_from(&traits),
+                        traits,
                         label: page.label.clone(),
                         is_initial: page.is_initial == Some(true),
                         is_not_found: page.is_not_found == Some(true),
@@ -137,7 +141,7 @@ impl RuntimeKernel {
             .iter()
             .map(|page| {
                 let mut placed = page.traits.clone();
-                placed.extend(self.trait_refs_from(&page.traits));
+                placed.extend(page.embeds.iter().cloned());
                 (page.name.clone(), placed)
             })
             .collect()
@@ -262,7 +266,7 @@ impl crate::kernel::Turn<'_> {
             });
         };
         let owners = TraitOwners::from_kernel(self.kernel());
-        let embedded_by = self.kernel().trait_refs_from(&resolved.traits);
+        let embedded_by = resolved.embeds.clone();
         let embedded: Vec<String> = embedded_by
             .iter()
             .filter(|t| !resolved.traits.contains(t))
@@ -304,6 +308,21 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
+    /// Whether this session's viewer may not send a client event to `trait_name`: some route page binds the trait and
+    /// the viewer may open none of the pages that do. A trait no route page binds is not a page's to gate. One walk of
+    /// the pages built at load; nothing is collected.
+    pub(crate) fn barred_from_trait(&self, trait_name: &str) -> bool {
+        let pages = self.kernel().route_pages();
+        let mut bound = false;
+        for page in pages.iter().filter(|page| page.traits.iter().chain(&page.embeds).any(|bound| bound == trait_name)) {
+            if !matches!(self.page_access(page, None), PageAccessVerdict::Denied { .. }) {
+                return false;
+            }
+            bound = true;
+        }
+        bound
+    }
+
     /// Every trait a route page this session's viewer may open binds, its own and the ones it embeds (EXEC-ENDPOINT-3):
     /// what a client may start (G-ORBITAL-CORE-351).
     pub(crate) fn viewer_mountable_traits(&self) -> BTreeSet<String> {
@@ -312,7 +331,7 @@ impl crate::kernel::Turn<'_> {
             if matches!(self.page_access(page, None), PageAccessVerdict::Denied { .. }) {
                 continue;
             }
-            mountable.extend(self.kernel().trait_refs_from(&page.traits));
+            mountable.extend(page.embeds.iter().cloned());
             mountable.extend(page.traits.iter().cloned());
         }
         mountable
