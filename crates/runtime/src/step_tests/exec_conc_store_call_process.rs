@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 const BOUND: Duration = Duration::from_secs(30);
 
+/// The instant the last round of `Handshake`'s login is answered at.
+const PROOF_AT: &str = "1970-01-01T00:00:09.000Z";
+
 type Looked = Result<Option<String>, String>;
 
 fn payload(value: serde_json::Value) -> Value {
@@ -76,6 +79,7 @@ fn program() -> OrbitalSchema {
                   { "from": "idle", "to": "idle", "event": "SLOW", "effects": [["fetch", "Slowpoke", { "id": "s1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "SLOW_LIST", "effects": [["fetch", "Slowpoke", { "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "SEND_READ", "effects": [["fetch", "Sent", { "id": "x1", "emit": { "success": "QSEEN", "failure": "QSEEN" } }]] },
+                  { "from": "idle", "to": "idle", "event": "SIGN_IN", "effects": [["fetch", "Login", { "id": "l1", "emit": { "success": "SEEN", "failure": "UNSEEN" } }]] },
                   { "from": "idle", "to": "idle", "event": "QSEEN" },
                   { "from": "idle", "to": "idle", "event": "QUNSEEN" }] } },
             { "name": "Poller", "linkedEntity": "Job",
@@ -120,6 +124,37 @@ fn program() -> OrbitalSchema {
                         "effects": [["kv/put", "slow-pool", "s1", { "sock": 3 }, { "emit": { "success": "POOLED", "failure": "POOLED" } }]] },
                       { "from": "ready", "to": "ready", "event": "POOLED" }] } }],
           "pages": [{ "name": "Slow", "path": "", "protocol": "boot", "traits": [{ "ref": "SlowDriver" }] }] },
+        { "name": "Logins",
+          "entity": { "name": "Login", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "store": "Handshake",
+              "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "LoginAudits",
+          "entity": { "name": "LoginAudit", "persistence": "persistent", "read_policy": true, "create_policy": ["=", "@user.program", true], "update_policy": true, "delete_policy": true,
+              "fields": [{ "name": "id", "type": "string" }] },
+          "traits": [], "pages": [] },
+        { "name": "Handshake",
+          "entity": { "name": "HandshakeMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "asked", "type": "string" }] },
+          "traits": [{ "name": "HandshakeDriver", "linkedEntity": "HandshakeMirror",
+              "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                  "events": [{ "key": "ROW_READ", "name": "ROW_READ" }, { "key": "WAITED", "name": "WAITED" }, { "key": "DRAWN", "name": "DRAWN" },
+                             { "key": "PROVED", "name": "PROVED" }, { "key": "KEPT", "name": "KEPT" }, { "key": "REFUSED", "name": "REFUSED" }],
+                  "transitions": [
+                      { "from": "ready", "to": "ready", "event": "ROW_READ",
+                        "effects": [["set", "@entity.asked", "@payload.key"],
+                                    ["os/wait", 7, { "key": "@payload.key", "emit": { "success": "WAITED", "failure": "WAITED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "WAITED",
+                        "effects": [["kv/scan", "handshake", "", 4, { "emit": { "success": "DRAWN", "failure": "DRAWN" } }]] },
+                      { "from": "ready", "to": "ready", "event": "DRAWN",
+                        "effects": [["os/wait", 7, { "key": "proof", "emit": { "success": "PROVED", "failure": "PROVED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "PROVED", "guard": ["=", "@now", PROOF_AT],
+                        "effects": [["persist", "create", "LoginAudit", { "id": "a1" }, { "emit": { "success": "KEPT", "failure": "REFUSED" } }]] },
+                      { "from": "ready", "to": "ready", "event": "PROVED", "guard": ["!=", "@now", PROOF_AT],
+                        "effects": [["emit", "STORE_FAILED", { "key": "@entity.asked", "message": ["str/concat", "the step read the clock at ", "@now"] }]] },
+                      { "from": "ready", "to": "ready", "event": "REFUSED",
+                        "effects": [["emit", "STORE_FAILED", { "key": "@entity.asked", "message": "@payload.error" }]] },
+                      { "from": "ready", "to": "ready", "event": "KEPT",
+                        "effects": [["emit", "ROW_FOUND", { "key": "@entity.asked", "row": { "id": "l1" } }]] }] } }],
+          "pages": [{ "name": "Handshake", "path": "", "protocol": "boot", "traits": [{ "ref": "HandshakeDriver" }] }] },
         { "name": "Quick",
           "entity": { "name": "QuickMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
           "traits": [{ "name": "QuickDriver", "linkedEntity": "QuickMirror",
@@ -144,8 +179,12 @@ struct Served {
 /// The program on a kernel whose host runs its owners: every keyed, routed `os/*` ask defers and is recorded with its
 /// call site, and every completion's dispatch is reported by its event.
 fn served() -> Served {
+    served_as(Default::default())
+}
+
+fn served_as(config: orbital_core_runtime::config::KernelConfig) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
-    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), config);
     kernel.register_schema(program()).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
@@ -182,7 +221,11 @@ fn looked(outcomes: &DispatchOutcomes) -> Option<String> {
 }
 
 fn within_bound(ready: impl Fn() -> bool) -> bool {
-    let deadline = Instant::now() + BOUND;
+    within(BOUND, ready)
+}
+
+fn within(bound: Duration, ready: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
     while !ready() {
         if Instant::now() >= deadline {
             return false;
@@ -547,4 +590,37 @@ fn a_frame_exit_drops_an_instance_a_tick_created_under_its_key() {
     until("the frame's record is gone", || table(&served, "storeAskFrames") == 0 && table(&served, "retiredStoreAsks") == 0);
     assert!(served.kernel.program_turn().get_state("Beat", Some(&frame(0))).is_none(), "the tick's instance outlived the frame");
     assert!(served.kernel.program_turn().get_state("Beat", Some("other")).is_some(), "an instance under another key went with the frame");
+}
+
+/// `Desk` reads through the driver whose answer takes two rounds of host work, a step after each, and a write only the
+/// program may make, while `awaiting` have not started in the program session. The clock moves between the rounds.
+fn handshake_while_awaiting(awaiting: &[&str]) -> Looked {
+    let now = Arc::new(std::sync::atomic::AtomicU32::new(1_000));
+    let read = Arc::clone(&now);
+    let clock: orbital_core_runtime::config::DispatchClock = Arc::new(move || f64::from(read.load(std::sync::atomic::Ordering::SeqCst)));
+    let served = served_as(orbital_core_runtime::config::KernelConfig { clock: Some(clock), ..Default::default() });
+    let boot = payload(json!({ "_awaitingInit": awaiting }));
+    crate::support::door::run(&served.kernel.host_turn(None), "Desk", None, "QSEEN", boot).expect("the program's mount was posted");
+    let asker = desk_on_a_thread(&served, "tab-a", "SIGN_IN");
+    let first = deferred_for(&served, &frame(0));
+    complete_on_a_thread(&served, first).join().unwrap();
+    let round = |n: usize| served.asked.lock().unwrap().iter().filter(|(_, site)| site.entity_id == frame(0)).nth(n).cloned();
+    if within(Duration::from_secs(2), || round(1).is_some()) {
+        now.store(9_000, std::sync::atomic::Ordering::SeqCst);
+        complete_on_a_thread(&served, round(1).unwrap()).join().unwrap();
+    }
+    asker.recv_timeout(BOUND).expect("the asker ended")
+}
+
+// EXEC-STORE-4, EXEC-FIELD-3: a driver's host work resumes as the driver's run that asked for it, on the store seam: a step
+// it takes next waits for no `INIT`, may do what the program may, and reads the clock as it is then. Held there, a login
+// ended its call with no reply and left its connection open.
+#[test]
+fn a_driver_goes_on_after_its_host_work_while_the_programs_mount_is_pending() {
+    assert_eq!(handshake_while_awaiting(&["HandshakeDriver"]), Ok(Some("seen".to_string())));
+}
+
+#[test]
+fn control_a_driver_goes_on_after_its_host_work_once_the_mount_is_done() {
+    assert_eq!(handshake_while_awaiting(&[]), Ok(Some("seen".to_string())));
 }

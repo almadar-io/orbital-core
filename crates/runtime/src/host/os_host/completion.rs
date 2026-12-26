@@ -1068,9 +1068,14 @@ impl DispatchScope {
 
     /// Who asked for `key`: the dispatch's client, in the session of the step that made the ask, which the kernel wrote
     /// into the key ([`crate::resumable::host_call_key`]); a key the kernel did not scope keeps the dispatch's session.
+    ///
+    /// A store driver's ask is its own process's work, for no viewer and no awaiting dispatch: it resumes as the driver's
+    /// run that made it, on the store seam (EXEC-STORE-4, EXEC-FIELD-3).
     fn requester_of_ask(&self, key: &str, store_call: Option<String>) -> Arc<Requester> {
         if store_call.is_some() {
-            return Arc::new(Requester { store_call, ..Requester::detached() });
+            let Some(kernel) = self.kernel.upgrade() else { return Arc::new(Requester { store_call, ..Requester::detached() }) };
+            let context = Arc::new(kernel.program_turn().ask_context(key).as_driver_work());
+            return Arc::new(Requester { store_call, context, ..Requester::default() });
         }
         let session = match crate::resumable::call_key_session(key) {
             Some(stepped) => stepped.map(Arc::<str>::from),

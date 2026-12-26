@@ -376,6 +376,16 @@ impl RunContext {
         }
     }
 
+    /// This context as the host work a store driver's step asked for resumes it (EXEC-STORE-4, EXEC-FIELD-3): who the
+    /// driver steps as and whether it is the program's own step, on the store seam, for no viewer. It reads the clock when it
+    /// resumes, and holds nothing of the dispatch that asked the store: no mount, no locale, no instant.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn as_driver_work(&self) -> Self {
+        let carried = std::sync::OnceLock::new();
+        let _ = carried.set(Carried { detached: true });
+        RunContext { carried, identity: self.identity.clone(), program_step: self.program_step, posted_to: self.posted_to.clone(), seam: true, ..RunContext::default() }.with_op(self.op())
+    }
+
     pub(crate) fn seam(&self) -> bool {
         self.seam
     }
