@@ -345,7 +345,8 @@ impl RuntimeKernel {
         self.page_placement().browser_run.contains(trait_name)
     }
 
-    fn is_client_only_in(&self, defs: &HashMap<String, Arc<TraitDefinition>>, name: &str) -> bool {
+    /// Whether a browser runs `name`, by its definition or, on a page not loaded yet, by what its stub states.
+    pub(super) fn is_client_only_in(&self, defs: &HashMap<String, Arc<TraitDefinition>>, name: &str) -> bool {
         let mode = match defs.get(name) {
             Some(d) => Some(self.dispatch_mode_of(d)),
             None => self.lazy_trait_mode(name),

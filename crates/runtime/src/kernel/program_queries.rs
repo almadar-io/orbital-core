@@ -106,13 +106,14 @@ impl RuntimeKernel {
         }
         let browser_run = self.browser_run_traits();
         let mount = crate::effects::response::LifecycleEvent::Mount.as_str();
+        let defs = self.program().trait_definitions.clone();
         Ok(self
             .program()
             .listeners
             .matching(mount, &orbital_core_base::bus_event::BusEventSource::default())
             .into_iter()
             .map(|listener| listener.trait_name)
-            .find(|name| !browser_run.contains(name) && self.trait_dispatch_mode(name) != Some(DispatchMode::HybridClientOnly)))
+            .find(|name| !browser_run.contains(name) && !self.is_client_only_in(&defs, name)))
     }
 
     /// The entity a registered trait is bound to.

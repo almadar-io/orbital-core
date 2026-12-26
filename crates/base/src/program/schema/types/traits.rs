@@ -841,6 +841,16 @@ impl TraitDefinition {
     }
 }
 
+/// The knobs of a store driver only the kernel reads: how many asks it answers at the same time (EXEC-STORE-4). A trait is
+/// a store driver when it states what its writes honour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreDriverKnobs;
+
+impl StoreDriverKnobs {
+    pub const MAX_OPEN: &'static str = "maxOpen";
+    pub const WRITE_CAPABILITIES: &'static str = "writeCapabilities";
+}
+
 /// Who a trait's steps run as, stated by the trait's `stepOwner` config knob (EXEC-OWNER-1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepOwner {

@@ -976,13 +976,22 @@ impl crate::kernel::Turn<'_> {
     }
 
     pub(crate) fn seed_leg_for(&self, origin: String, ask: StoreAsk) -> Option<Box<StoreLeg>> {
+        // Another run's leg landed it while this run was on the seeds before it.
+        if !self.kernel().store_seeds.lock().iter().any(|registered| registered.key == origin) {
+            return None;
+        }
+        let call = self.kernel().store_calls.own(&ask);
+        if call.follows() {
+            self.kernel().store_calls.join_origin(call.key(), &self.origin());
+            return Some(Box::new(StoreLeg { ask, driver: None, seed: Some(origin), call, round: None }));
+        }
         match self.store_driver_run(&ask) {
             Ok(driver) => {
-                let call = self.kernel().store_calls.own(&ask);
                 Some(Box::new(self.kernel().store_leg(ask, driver, Some(origin), call, self.envelope(), self.origin())))
             }
             Err(message) => {
                 tracing::warn!(driver = %ask.driver, %message, "kernel: store seed not sent");
+                self.kernel().store_calls.land(call.key(), &DispatchOutcomes::default());
                 self.kernel().ensure_retries.lock().remove(&origin);
                 if let Some(ensure) = &ask.ensure {
                     self.kernel().io.set_index_failure(

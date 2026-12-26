@@ -983,7 +983,10 @@ impl EmbeddedKernel {
                     None => self.kernel.route_heard_server_emitter(route)?,
                 };
                 if let Some(server_trait) = heard {
-                    let orbital = self.owning_orbital(&server_trait)?;
+                    let orbital = match self.kernel.lazy_trait_orbital(&server_trait) {
+                        Some(unloaded) => unloaded,
+                        None => self.owning_orbital(&server_trait)?,
+                    };
                     for posted in [&mut legs, &mut stateful_legs] {
                         if unserved(posted) {
                             posted.push(self.route_only_leg(&orbital, route, crumb, entity_id));

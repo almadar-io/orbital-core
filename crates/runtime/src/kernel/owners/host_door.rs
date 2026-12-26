@@ -78,10 +78,12 @@ impl RuntimeKernel {
         self.owner_pool().mail(owner, OwnerMessage::Completion(run));
     }
 
-    /// Send `pass` in its turn: a write to stores its driver writes one at a time waits for the earlier ones
-    /// ([`super::store_park::StoreCalls::send_in_turn`]); every other pass is sent now.
+    /// Send `pass` in its turn: a write to stores its driver writes one at a time waits for the earlier ones, and any ask
+    /// of a driver that states `maxOpen` waits for a place ([`super::store_park::StoreCalls::send_in_turn`]); every other
+    /// pass is sent now.
     pub(crate) fn send_driver_pass_in_turn(&self, pass: super::store_park::DriverPass, request: &crate::resumable::IoRequest) {
-        if !(self.store_calls.declares_serial() && matches!(request, crate::resumable::IoRequest::WriteRows { .. })) {
+        let writes = matches!(request, crate::resumable::IoRequest::WriteRows { .. });
+        if !(self.store_calls.bounds_a_driver() || self.store_calls.declares_serial() && writes) {
             return self.send_driver_pass(pass);
         }
         let pool = Arc::clone(self.owner_pool());
