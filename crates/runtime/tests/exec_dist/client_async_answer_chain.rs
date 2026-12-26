@@ -323,3 +323,33 @@ mod browser {
         assert_eq!(host.state("Listener").as_deref(), Some("second"), "the second PROGRESS reached the server Listener");
     }
 }
+
+// Ruling (4) on in-flight calls: a second click is sent when made; it never waits for the first answer.
+#[test]
+fn a_ported_second_click_is_posted_before_the_first_is_answered() {
+    use orbital_core_runtime::client::{ClientIn, ClientOut, ClientPort, LegAnswer};
+    let books: OrbitalSchema = from_json_value(&json!({
+        "name": "books", "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "persistent", "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true, "collection": "invoices",
+                "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice",
+                "emits": [{ "event": "ADDED", "scope": "external" }],
+                "stateMachine": {
+                    "states": [{ "name": "browsing", "isInitial": true }],
+                    "transitions": [
+                        { "from": "browsing", "to": "browsing", "event": "INIT", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADDED", "effects": [] },
+                        { "from": "browsing", "to": "browsing", "event": "ADD", "effects": [["persist", "create", "Invoice", {}, { "emit": { "success": "ADDED" } }]] }] } }]
+        }]
+    }))
+    .unwrap();
+    let add = || ClientIn::Dispatch { trait_name: "InvoiceList".into(), entity_id: None, event: "ADD".into(), payload: None };
+    let port = ClientPort::new(books, "port-test").unwrap();
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(add());
+    port.post(add());
+    port.run(0);
+    let posts = std::iter::from_fn(|| port.take()).filter(|out| matches!(out, ClientOut::Post { .. })).count();
+    assert_eq!(posts, 2, "the second click waited for the first answer");
+}

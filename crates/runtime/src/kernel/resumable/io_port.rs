@@ -1042,8 +1042,18 @@ impl IoPort {
         }
     }
 
+    /// Whether the step's latest ask got no answer: nothing was asked of the store that the step heard back.
+    pub(crate) fn ask_withheld(&self) -> bool {
+        self.ledger().is_some_and(|ledger| ledger.last_ask == LastAsk::Withheld)
+    }
+
+    /// Whether the step's latest ask was answered to an earlier run of this step too.
+    pub(crate) fn answered_again(&self) -> bool {
+        self.ledger().is_some_and(|ledger| ledger.last_ask == LastAsk::Again)
+    }
+
     /// The kernel wrote `entity_type`: what the dispatch read of it is no longer what the host holds.
-    pub(super) fn forget_reads(&self, entity_type: &str) {
+    pub(crate) fn forget_reads(&self, entity_type: &str) {
         if let Some(mut ledger) = self.ledger() {
             ledger.reads.forget(entity_type);
         }
@@ -1063,7 +1073,9 @@ impl IoPort {
         let ledger = &mut *slot;
         let group = *self.scratch().fetch_group.lock();
         let in_group = ledger.blocked && group.is_some() && ledger.group == group;
+        ledger.last_ask = LastAsk::Answered;
         if ledger.diverged.is_some() || (ledger.blocked && !in_group && ledger.claimed.covers(ledger.journal.len())) {
+            ledger.last_ask = LastAsk::Withheld;
             return Asked::Withheld;
         }
         let request = request();
@@ -1102,6 +1114,7 @@ impl IoPort {
             }
             ledger.store_asks.push(StoreAsk { driver, key: self.next_store_key(), request, ensure: None });
             ledger.blocked = true;
+            ledger.last_ask = LastAsk::Withheld;
             return Asked::Withheld;
         }
         if at.is_none()
@@ -1136,6 +1149,9 @@ impl IoPort {
                 let recorded = &ledger.journal[i];
                 if recorded.request == request {
                     let answer = recorded.answer.clone();
+                    if recorded.replayed {
+                        ledger.last_ask = LastAsk::Again;
+                    }
                     ledger.claimed.claim(i);
                     Asked::Answer(answer)
                 } else {
@@ -1143,6 +1159,7 @@ impl IoPort {
                         recorded: Box::new(recorded.request.clone()),
                         got: Box::new(request),
                     });
+                    ledger.last_ask = LastAsk::Withheld;
                     Asked::Withheld
                 }
             }
@@ -1165,6 +1182,7 @@ impl IoPort {
                     ledger.pending.push(request);
                 }
                 ledger.blocked = true;
+                ledger.last_ask = LastAsk::Withheld;
                 Asked::Withheld
             }
         }

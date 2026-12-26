@@ -354,3 +354,251 @@ fn g_cross_686_control_a_live_session_with_its_own_dispatch_held_is_admitted_and
     assert!(!refused, "a request to a live session was refused");
     assert_eq!(restored, Ok(Vec::new()));
 }
+
+/// Owner rulings 2026-12-25 on in-flight calls: a key names one open call, and an answer with no transition is dropped
+/// and says so.
+mod in_flight {
+    use super::{until, BOUND};
+    use orbital_core_base::effect_types::RuntimeEnvironment;
+    use orbital_core_base::json_value::from_json_value;
+    use orbital_core_base::schema::types::OrbitalSchema;
+    use orbital_core_base::value::Value;
+    use orbital_core_runtime::effects::response::{EventRequest, LifecycleEvent, MountSeed};
+    use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
+    use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchStart, PostTo, ViewerDispatch, ViewerReply};
+    use orbital_core_runtime::kernel::RuntimeKernel;
+    use orbital_core_runtime::os_host::completion::{CompletionDone, Completions, KernelCompletionSink};
+    use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const TAB: &str = "tab";
+
+    fn payload(value: serde_json::Value) -> Value {
+        from_json_value(&value).unwrap()
+    }
+
+    fn replied(reply: ViewerReply) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(reply.wait().map(|_| ()).map_err(|error| error.to_string())));
+        rx.recv_timeout(BOUND).expect("the posted dispatch was never answered")
+    }
+
+    fn call(key: &str, success: &str) -> serde_json::Value {
+        json!(["call-service", "svc", "work", {}, { "key": key, "emit": { "success": success, "failure": "FAILED" } }])
+    }
+
+    fn pages() -> OrbitalSchema {
+        from_json_value(&json!({ "name": "in-flight", "typeContractVersion": 1, "orbitals": [{
+            "name": "Ui",
+            "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string", "default": "" }] },
+            "traits": [
+                { "name": "View", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }, { "name": "done" }, { "name": "refused" }, { "name": "moved" }],
+                    "transitions": [
+                        { "from": "idle", "to": "asking", "event": "ASK", "effects": [call("k", "ANSWERED")] },
+                        { "from": "asking", "to": "asking", "event": "ASK", "effects": [call("k", "ANSWERED")] },
+                        { "from": "asking", "to": "done", "event": "ANSWERED" },
+                        { "from": "refused", "to": "done", "event": "ANSWERED" },
+                        { "from": "asking", "to": "refused", "event": "FAILED", "effects": [["set", "@entity.note", "@payload.error"]] },
+                        { "from": "asking", "to": "moved", "event": "MOVE" },
+                        { "from": "idle", "to": "asking", "event": "ASKA", "effects": [call("a", "A")] },
+                        { "from": "asking", "to": "asking", "event": "ASKB", "effects": [call("b", "B")] },
+                        { "from": "asking", "to": "asking", "event": "A", "effects": [["set", "@entity.note", ["str/concat", "@entity.note", "a"]]] },
+                        { "from": "asking", "to": "asking", "event": "B", "effects": [["set", "@entity.note", ["str/concat", "@entity.note", "b"]]] }
+                    ] } }
+            ],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
+        }] }))
+        .unwrap()
+    }
+
+    type Gate = std::sync::mpsc::Sender<Result<Value, String>>;
+
+    struct Served {
+        kernel: Arc<RuntimeKernel>,
+        completions: Arc<Completions>,
+        gates: Arc<Mutex<Vec<(String, Gate)>>>,
+        ran: Arc<Mutex<Vec<String>>>,
+        _sink: Arc<KernelCompletionSink>,
+        _handles: Arc<orbital_core_runtime::os_host::OsHandles>,
+    }
+
+    fn served() -> Served {
+        let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
+        // With no service handler the kernel fails a `call-service` itself and the host is never asked.
+        let mut config = orbital_core_runtime::config::KernelConfig::default();
+        config.service_handler = Some(Arc::new(orbital_core_runtime::resumable::HostAnswered) as Arc<dyn orbital_core_runtime::effects::ServiceHandler>);
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store, config);
+        kernel.register_schema(pages()).unwrap();
+        let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
+        let completions = Arc::clone(&handles.completions);
+        let gates: Arc<Mutex<Vec<(String, Gate)>>> = Arc::default();
+        let answer = {
+            let (completions, gates) = (Arc::clone(&completions), Arc::clone(&gates));
+            crate::support::answers(move |_: &_, request: &IoRequest| match request {
+                IoRequest::CallService { key: Some(key), site: Some(site), .. } => {
+                    let (tx, rx) = std::sync::mpsc::channel::<Result<Value, String>>();
+                    let answer = Completions::defer_service(&completions, key, site, move || {
+                        rx.recv().unwrap_or_else(|_| Err("gate dropped".to_string()))
+                    });
+                    if matches!(answer, IoAnswer::ServiceDeferred) {
+                        gates.lock().unwrap().push((key.clone(), tx));
+                    }
+                    answer
+                }
+                other => panic!("unexpected ask {other:?}"),
+            })
+        };
+        let ran: Arc<Mutex<Vec<String>>> = Arc::default();
+        let done: Arc<CompletionDone> = {
+            let ran = Arc::clone(&ran);
+            Arc::new(move |_: &CallSite, event: &str, _: &Value, _: Option<&str>, _: Result<DispatchOutcomes, DispatchError>| {
+                ran.lock().unwrap().push(event.to_string());
+            })
+        };
+        let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done).on_calling_thread());
+        handles.completions.set_sink(sink.clone());
+        let served = Served { kernel, completions, gates, ran, _sink: sink, _handles: handles };
+        open(&served);
+        served
+    }
+
+    /// What a server host runs for a page mount before its seeds.
+    fn open(s: &Served) {
+        let request = EventRequest {
+            event: "INIT".to_string(),
+            client_id: Some(TAB.to_string()),
+            mount: Some(vec![MountSeed { r#trait: "View".to_string(), event: LifecycleEvent::Init }]),
+            route: Some("/".to_string()),
+            ..Default::default()
+        };
+        s.kernel.host_turn(Some(TAB)).seed_carried_request(&request);
+    }
+
+    fn send(s: &Served, event: &str) {
+        let turn = s.kernel.host_turn(Some(TAB));
+        let start: DispatchStart = event_start("View".into(), None, event.into(), payload(json!({})), None, None, None);
+        replied(turn.post_dispatch(ViewerDispatch::new(Some(TAB.to_string()), None, start), PostTo::Viewer)).unwrap();
+    }
+
+    /// Release the oldest gate and wait for its route to run.
+    fn answer(s: &Served) {
+        let (key, gate) = s.gates.lock().unwrap().remove(0);
+        answer_gate(s, key, gate);
+    }
+
+    fn answer_gate(s: &Served, key: String, gate: Gate) {
+        assert!(s.completions.live_keys().contains(&key), "no open call under {key}");
+        let before = s.ran.lock().unwrap().len();
+        let _ = gate.send(Ok(payload(json!({ "ok": true }))));
+        until("the answer ran", || {
+            s.kernel.settle_host_work();
+            s.ran.lock().unwrap().len() > before && !s.kernel.owner_work_in_flight()
+        });
+    }
+
+    fn state(s: &Served) -> String {
+        s.kernel.host_turn(Some(TAB)).get_state("View", None).map(|t| t.current_state).unwrap_or_else(|| "idle".into())
+    }
+
+    fn note(s: &Served) -> String {
+        let entity = serde_json::to_value(&s.kernel.host_turn(Some(TAB)).snapshot_trait("View", None).entity).unwrap();
+        entity["note"].as_str().unwrap_or_default().to_string()
+    }
+
+    // Ruling (2): a second call under an open key is refused by name and the first keeps running.
+    #[test]
+    fn the_same_key_asked_while_open_is_refused_by_name_and_the_first_is_kept() {
+        let s = served();
+        send(&s, "ASK");
+        send(&s, "ASK");
+        assert_eq!(state(&s), "refused");
+        assert!(note(&s).contains("already has a completion pending"), "{}", note(&s));
+        assert_eq!(s.completions.live_keys().len(), 1, "the first call stays open");
+        answer(&s);
+        assert_eq!(state(&s), "done");
+    }
+
+    // Ruling (3), control: an answer with no transition steps nothing.
+    #[test]
+    fn control_an_answer_with_no_transition_steps_nothing() {
+        let s = served();
+        send(&s, "ASK");
+        send(&s, "MOVE");
+        answer(&s);
+        assert_eq!(state(&s), "moved");
+    }
+
+    struct Traced(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Traced {
+        fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    self.0.push_str(&format!("{}={value:?};", field.name()));
+                }
+            }
+            if event.metadata().target() == "almadar:trace:delivery" {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+    }
+
+    /// The `completion dropped` delivery lines written while the open call's answer runs.
+    fn dropped_while_answering(s: &Served) -> Vec<String> {
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        tracing::subscriber::with_default(Traced(lines.clone()), || answer(s));
+        let lines = lines.lock().unwrap();
+        lines.iter().filter(|line| line.contains("completion dropped")).cloned().collect()
+    }
+
+    // Ruling (3): the dropped answer says so, with one delivery trace line.
+    #[test]
+    fn an_answer_with_no_transition_writes_one_delivery_trace_line() {
+        let s = served();
+        send(&s, "ASK");
+        send(&s, "MOVE");
+        let dropped = dropped_while_answering(&s);
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].contains("ANSWERED") && dropped[0].contains("View") && dropped[0].contains("no-matching-transition"), "{dropped:?}");
+    }
+
+    #[test]
+    fn control_a_handled_answer_writes_no_dropped_line() {
+        let s = served();
+        send(&s, "ASK");
+        let dropped = dropped_while_answering(&s);
+        assert_eq!(state(&s), "done");
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    // Ruling (4): each request is sent when made, and answers run in the order they arrive.
+    #[test]
+    fn two_keyed_asks_back_to_back_are_both_sent_and_handled_in_arrival_order() {
+        let s = served();
+        send(&s, "ASKA");
+        send(&s, "ASKB");
+        assert_eq!(s.completions.live_keys().len(), 2, "the second is sent as made");
+        let second = s.gates.lock().unwrap().remove(1);
+        answer_gate(&s, second.0, second.1);
+        answer(&s);
+        assert_eq!(note(&s), "ba");
+    }
+}

@@ -63,6 +63,10 @@ pub enum ContractQuery {
         payload: Option<Value>,
         #[serde(default)]
         entity_id: Option<String>,
+        #[serde(default)]
+        asked_under: Option<u64>,
+        #[serde(default)]
+        client_id: Option<String>,
     },
     /// The declared input a `listens`-addressed event names from the calling trait's position, or null.
     FindInputByAddress {
@@ -322,11 +326,14 @@ impl RuntimeKernel {
                     .iter()
                     .find_map(|schema| find_external_input(schema, &orbital, &trait_name, &event)),
             ),
-            ContractQuery::AdmitInput { orbital, trait_name, event, payload, entity_id } => {
+            ContractQuery::AdmitInput { orbital, trait_name, event, payload, entity_id, asked_under, client_id } => {
+                if let Err(error) = self.ensure_orbital_loaded(&orbital) {
+                    tracing::debug!(target: "almadar:trace:delivery", orbital, trait_name, event, %error, "admitInput: lazy load failed");
+                }
                 let declared = self
-                    .registered_programs()
+                    .external_inputs()
                     .iter()
-                    .any(|schema| find_external_input(schema, &orbital, &trait_name, &event).is_some());
+                    .any(|i| i.orbital == orbital && i.trait_name == trait_name && i.event == event);
                 if !declared {
                     return json(&serde_json::json!({
                         "refused": crate::effects::response::EventResponse::not_an_external_input(&trait_name, &event)
@@ -337,6 +344,8 @@ impl RuntimeKernel {
                     payload: Some(payload.unwrap_or_else(|| Value::object(orbital_core_base::value::ValueMap::default()))),
                     entity_id,
                     target_trait: Some(trait_name),
+                    asked_under,
+                    client_id,
                     ..Default::default()
                 };
                 json(&serde_json::json!({ "admitted": admitted }))
@@ -1230,6 +1239,14 @@ mod tests {
         assert_eq!(
             ask(&k, json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "ADD", "payload": { "title": "t" }, "entityId": "n1" })),
             json!({ "admitted": { "event": "ADD", "payload": { "title": "t" }, "entityId": "n1", "targetTrait": "Push" } })
+        );
+    }
+
+    #[test]
+    fn an_admitted_input_carries_the_dispatch_and_client_that_asked_for_it() {
+        assert_eq!(
+            ask(&kernel(), json!({ "kind": "admitInput", "orbital": "Cal", "trait": "Push", "event": "ADD", "askedUnder": 7, "clientId": "tab-1" })),
+            json!({ "admitted": { "event": "ADD", "payload": {}, "targetTrait": "Push", "askedUnder": 7, "clientId": "tab-1" } })
         );
     }
 

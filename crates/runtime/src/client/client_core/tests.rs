@@ -1142,6 +1142,7 @@ fn picked_completion(key: Option<&str>) -> HostAskCompletion {
         on_message: None,
         cancelled: None,
         reply: None,
+        os_answer: None,
     }
 }
 
@@ -1180,6 +1181,7 @@ fn host_asks_preserve_order_args_and_kernel_completion_for_the_client_host() {
         on_message: None,
         cancelled: None,
         reply: None,
+        os_answer: None,
     };
     core.execute_client_effect(
         ClientEffect::HostAsk {

@@ -245,14 +245,12 @@ fn an_unsettled_flight_holds_no_later_one_and_a_dropped_one_is_ended_once() {
     let abandoned = ClientKernel::begin(&kernel, "InvoiceList", None, "ADD", Value::Null).unwrap();
     let later = kernel.begin("InvoiceList", "ADD", Value::Null);
     let abandoned_number = abandoned.flight.as_ref().unwrap().number;
-    let later_number = kernel.flights.state.lock().open.last().copied().unwrap();
+    let later_number = kernel.embedded.fold_order().newest().unwrap();
     assert_eq!(kernel.asked().len(), 1, "the later leg waits for no other flight");
     drop(abandoned);
     kernel.wake(0).unwrap();
     kernel.settle(later).unwrap();
     assert_eq!(bridge.calls.lock().len(), 1);
-    // The embedded kernel ends a dropped flight when the next dispatch begins.
-    drop(ClientKernel::begin(&kernel, "InvoiceList", None, "ADD", Value::Null).unwrap());
     assert!(!kernel.embedded.end_flight(abandoned_number), "the dropped flight is ended once");
     assert!(!kernel.embedded.end_flight(later_number), "the settled flight is ended once");
 }
@@ -268,6 +266,18 @@ fn a_dispatchs_planned_flight_and_its_place_in_the_order_are_one_number() {
     assert!(first_number < second_number);
     assert!(kernel.embedded.end_flight(first_number), "the flight's number is an open flight of the embedded kernel");
     assert!(kernel.embedded.end_flight(second_number), "the flight's number is an open flight of the embedded kernel");
+}
+
+/// An emit folded for the client port ends no flight: the dispatch still out keeps the resync gate and live pushes waiting.
+#[test]
+fn a_peer_emit_folded_by_the_client_leaves_the_open_flight_open() {
+    let bridge = Arc::new(ScriptedBridge::new(vec![]));
+    let kernel = Client::new(books_schema(), Some(bridge as Arc<dyn ServerBridge>)).unwrap();
+    let begun = ClientKernel::begin(&kernel, "InvoiceList", None, "ADD", Value::Null).unwrap();
+    let number = begun.flight.as_ref().unwrap().number;
+    let emitted = orbital_core_base::bus_event::EmittedEvent { external: None, event: "PING".into(), payload: None, source: None };
+    kernel.peer_emit_job(&emitted).unwrap();
+    assert!(kernel.embedded.end_flight(number), "the dispatch's flight is still open");
 }
 
 #[test]

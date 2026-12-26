@@ -147,7 +147,7 @@ impl Drop for Starting {
 type Watch = Box<dyn FnOnce(Notice) + Send>;
 
 /// The asks of a dispatch on a kernel no host drives: answered by the kernel's own port.
-struct KernelAnswers;
+pub(super) struct KernelAnswers;
 
 impl AskScope for KernelAnswers {
     fn answer(&self, kernel: &RuntimeKernel, _ask: &super::Answering, request: &IoRequest) -> IoAnswer {

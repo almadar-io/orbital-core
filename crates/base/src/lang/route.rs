@@ -83,6 +83,7 @@ pub fn route_params(pattern: &str, path: &str) -> Option<crate::value::ValueMap>
     let mut params = crate::value::ValueMap::default();
     for (r, a) in route.iter().zip(&actual) {
         match r.strip_prefix(':') {
+            Some(_) if a.is_empty() => return None,
             Some(name) => {
                 params.insert(name.to_string().into(), crate::value::Value::string((*a).to_string()));
             }
@@ -123,6 +124,19 @@ pub fn extract_static_path_prefix(expr: &SExpression) -> Option<String> {
 mod tests {
     use super::*;
     use core::cmp::Ordering;
+
+    #[test]
+    fn a_param_takes_no_value_from_an_empty_segment() {
+        assert!(route_params("/:slug", "/").is_none());
+        assert!(route_params("/:slug?tab", "/?tab=1").is_none());
+    }
+
+    #[test]
+    fn control_a_param_takes_the_segment_the_path_has() {
+        let params = route_params("/:slug", "/a").expect("matches");
+        assert_eq!(params.get("slug").and_then(|v| v.as_str()), Some("a"));
+        assert!(route_params("/", "/").is_some());
+    }
 
     #[test]
     fn route_precedence_literal_beats_param_at_the_first_disagreeing_segment() {

@@ -208,7 +208,7 @@ fn a_host_write_replaces_a_value_no_flight_predicted() {
     let echo = answer(ValueMap::from([("Loader".into(),
         row(json!({ "id": "singleton", "note": "old" })),
     )]));
-    k.apply_server_response_since(&echo, &HashSet::new())
+    k.apply_server_response_since(&echo, &HashSet::new(), None)
         .unwrap();
     assert_eq!(frame(&k, "Loader")["note"], json!("old"));
 }
@@ -219,7 +219,7 @@ fn a_row_with_no_carried_counterpart_folds_whole() {
     let echo = answer(ValueMap::from([("Loader".into(),
         row(json!({ "id": "singleton", "note": "fresh" })),
     )]));
-    k.apply_server_response_since(&echo, &HashSet::new())
+    k.apply_server_response_since(&echo, &HashSet::new(), None)
         .unwrap();
     assert_eq!(frame(&k, "Loader")["note"], json!("fresh"));
 }
@@ -476,7 +476,7 @@ fn mounted(schema: OrbitalSchema) -> (EmbeddedKernel, Option<u64>) {
 #[test]
 fn a_mounts_host_echo_of_the_shared_frame_keeps_a_client_only_seeds_write() {
     let (k, _) = mounted_composer();
-    k.apply_server_response_since(&host_answer(""), &HashSet::new())
+    k.apply_server_response_since(&host_answer(""), &HashSet::new(), None)
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }
@@ -486,7 +486,7 @@ fn a_mounts_host_echo_of_the_shared_frame_keeps_a_client_only_seeds_write() {
 #[test]
 fn edge_a_host_write_to_a_shared_field_only_client_traits_set_does_not_fold() {
     let (k, _) = mounted_composer();
-    k.apply_server_response_since(&host_answer("random"), &HashSet::new())
+    k.apply_server_response_since(&host_answer("random"), &HashSet::new(), None)
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }
@@ -496,7 +496,7 @@ fn a_mount_seed_that_delegates_a_fetch_also_carries_its_shared_frame_to_a_statef
     let (k, _) = mounted(composer_schema_with(
         json!([["fetch", "Message", { "emit": { "success": "LOADED" } }]]),
     ));
-    k.apply_server_response_since(&host_answer(""), &HashSet::new())
+    k.apply_server_response_since(&host_answer(""), &HashSet::new(), None)
         .unwrap();
     assert_eq!(frame(&k, "Composer")["activeChannel"], json!("general"));
 }

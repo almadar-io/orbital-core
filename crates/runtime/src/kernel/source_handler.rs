@@ -88,18 +88,26 @@ impl EntitySourceHandler {
             .is_some_and(|def| def.identity && def.persistence != Some(orbital_core_base::schema::Persistence::Runtime))
     }
 
-    /// A row the kernel wrote past [`PersistenceHandler`] (a keyed or store-call row): noted as any write is when it is
-    /// the persistent identity's (EXEC-IDENTITY-1).
-    pub(super) fn note_row_written(&self, entity_type: &str) {
+    /// A row the kernel wrote past [`PersistenceHandler`] (a keyed or store-call row) through `io`, the step's view:
+    /// noted as any asked write is when it is the persistent identity's (EXEC-IDENTITY-1).
+    pub(super) fn note_row_written(&self, io: IoPort, entity_type: &str, failed: bool) {
         if self.persistent_identity(entity_type) {
-            self.note_write(entity_type);
+            Self { io: Arc::new(io), ..self.clone() }.note_asked_write(entity_type, failed);
         }
     }
 
     pub(super) fn note_write(&self, entity_type: &str) {
         self.written.lock().insert(entity_type.to_string());
-        if self.persistent_identity(entity_type) {
+        // Once per write, not once per replay of the step that made it.
+        if self.persistent_identity(entity_type) && !self.io.answered_again() {
             self.records.note_identity_write();
+        }
+    }
+
+    /// A store may apply a write and still answer an error. A withheld ask asked nothing yet.
+    fn note_asked_write(&self, entity_type: &str, failed: bool) {
+        if !failed || !self.io.ask_withheld() {
+            self.note_write(entity_type);
         }
     }
 }
@@ -122,9 +130,9 @@ impl PersistenceHandler for EntitySourceHandler {
         if let Some(misfit) = self.outgoing_misfit(entity_type, super::row_intake::row_id(data), data) {
             return Err(misfit);
         }
-        let created = self.source.create(entity_type, data)?;
-        self.note_write(entity_type);
-        Ok(created)
+        let created = self.source.create(entity_type, data);
+        self.note_asked_write(entity_type, created.is_err());
+        created
     }
     fn read(&self, entity_type: &str, id: &str) -> Result<Value, String> {
         self.source.read(entity_type, id).map(|row| (*row).clone())
@@ -139,14 +147,14 @@ impl PersistenceHandler for EntitySourceHandler {
         if let Some(misfit) = self.outgoing_misfit(entity_type, id, data) {
             return Err(misfit);
         }
-        let written = self.source.write(entity_type, id, data)?;
-        self.note_write(entity_type);
-        Ok(written)
+        let written = self.source.write(entity_type, id, data);
+        self.note_asked_write(entity_type, written.is_err());
+        written
     }
     fn delete(&self, entity_type: &str, id: &str) -> Result<(), String> {
-        self.source.delete(entity_type, id)?;
-        self.note_write(entity_type);
-        Ok(())
+        let deleted = self.source.delete(entity_type, id);
+        self.note_asked_write(entity_type, deleted.is_err());
+        deleted
     }
     fn list(&self, entity_type: &str) -> Result<Vec<Value>, String> {
         self.source
@@ -165,10 +173,10 @@ impl PersistenceHandler for EntitySourceHandler {
             return Some(Err(misfit));
         }
         let written = self.source.write_where(op);
-        if let Some(Ok(outcome)) = &written {
-            if outcome.applied() {
-                self.note_write(op.entity_type());
-            }
+        match &written {
+            Some(Ok(outcome)) if outcome.applied() => self.note_write(op.entity_type()),
+            Some(Err(_)) => self.note_asked_write(op.entity_type(), true),
+            _ => {}
         }
         written
     }
@@ -184,12 +192,20 @@ impl PersistenceHandler for EntitySourceHandler {
             return Some(Err(misfit));
         }
         let written = self.source.write_batch(batch);
-        if let Some(Ok(outcomes)) = &written {
-            for (op, outcome) in batch.ops.iter().zip(outcomes) {
-                if outcome.applied() {
-                    self.note_write(op.entity_type());
+        match &written {
+            Some(Ok(outcomes)) => {
+                for (op, outcome) in batch.ops.iter().zip(outcomes) {
+                    if outcome.applied() {
+                        self.note_write(op.entity_type());
+                    }
                 }
             }
+            Some(Err(_)) => {
+                for op in &batch.ops {
+                    self.note_asked_write(op.entity_type(), true);
+                }
+            }
+            None => {}
         }
         written
     }

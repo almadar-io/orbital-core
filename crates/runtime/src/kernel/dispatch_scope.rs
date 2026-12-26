@@ -2101,7 +2101,7 @@ mod session_end_tests {
         let finished = kernel.records.read(&key("cara"), |_| {
             let kernel = Arc::clone(&kernel);
             std::thread::spawn(move || {
-                kernel.rows.note_row_written("Row");
+                kernel.rows.note_row_written(kernel.io.view(None), "Row", false);
                 done.send(()).expect("the test still listens");
             });
             waited.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
@@ -2117,6 +2117,81 @@ mod session_end_tests {
         open_row(&kernel, "ana", "made");
         assert!(entity_row(&kernel, "made"), "control: the row was made");
         assert!(held());
+    }
+
+    /// Run `op` as one step, replayed until it asks its host nothing more; `failing` writes are answered as errors. When
+    /// `waits_after`, the step asks its host one more thing after `op`. Answers the identity writes counted.
+    fn identity_writes_of(
+        waits_after: bool,
+        failing: bool,
+        op: impl Fn(&crate::kernel::Turn<'_>) -> Result<(), crate::kernel::Fault>,
+    ) -> u32 {
+        use crate::kernel::viewer_scope::RunContext;
+        use crate::resumable::{Exchange, IoAnswer, IoRequest};
+        use orbital_core_base::value::Value;
+        let kernel = keyed_identity_rows("persistent");
+        let before = kernel.records.identity_writes();
+        let turn = kernel.host_turn(Some("ana"));
+        let mut journal = Vec::new();
+        let mut writes = 0;
+        for _ in 0..6 {
+            let ((), end) = kernel.io.run_step(journal, |io| {
+                let _frame = turn.enter_context(&RunContext::default().in_step(io.step_handle().cloned()));
+                let _ = op(&turn);
+                if waits_after && !io.suspended() {
+                    let _ = io.find("Row", "later");
+                }
+            });
+            journal = end.journal;
+            if end.pending.is_empty() {
+                assert_eq!(writes, 1, "control: the step asked its store one write");
+                return kernel.records.identity_writes() - before;
+            }
+            for request in end.pending {
+                let dropped = || "the connection dropped after the write".to_string();
+                let answer = match &request {
+                    IoRequest::ReadRow { .. } => IoAnswer::Row(Ok(Value::Null)),
+                    IoRequest::CreateRow { data, .. } => {
+                        writes += 1;
+                        IoAnswer::Row(if failing { Err(dropped()) } else { Ok(data.clone()) })
+                    }
+                    IoRequest::DeleteRow { .. } => {
+                        writes += 1;
+                        IoAnswer::Deleted(if failing { Err(dropped()) } else { Ok(()) })
+                    }
+                    other => panic!("an unexpected ask: {other:?}"),
+                };
+                journal.push(Exchange::new(request, answer));
+            }
+        }
+        panic!("the step never stopped asking");
+    }
+
+    fn make_k1(turn: &crate::kernel::Turn<'_>) -> Result<(), crate::kernel::Fault> {
+        turn.create_keyed_row("SessionRow", "k1")
+    }
+
+    fn drop_k1(turn: &crate::kernel::Turn<'_>) -> Result<(), crate::kernel::Fault> {
+        turn.drop_keyed_row("SessionRow", "k1")
+    }
+
+    // EXEC-IDENTITY-1: a keyed row's write counts once however often its step replays, whatever the store answered.
+    #[test]
+    fn a_replayed_keyed_identity_write_is_counted_once() {
+        assert_eq!(identity_writes_of(true, false, make_k1), 1, "create");
+        assert_eq!(identity_writes_of(true, false, drop_k1), 1, "delete");
+    }
+
+    #[test]
+    fn a_keyed_identity_write_answered_as_an_error_is_counted() {
+        assert_eq!(identity_writes_of(false, true, make_k1), 1, "create");
+        assert_eq!(identity_writes_of(false, true, drop_k1), 1, "delete");
+    }
+
+    #[test]
+    fn control_a_keyed_identity_write_answered_ok_with_no_replay_is_counted_once() {
+        assert_eq!(identity_writes_of(false, false, make_k1), 1, "create");
+        assert_eq!(identity_writes_of(false, false, drop_k1), 1, "delete");
     }
 
     /// An entity source that records, at each delete, whether its kernel already reads `session` as ended.

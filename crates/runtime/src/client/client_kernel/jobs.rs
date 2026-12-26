@@ -96,6 +96,13 @@ pub(crate) struct Job {
     op: Option<OpId>,
 }
 
+/// The kernel that answered, and the flight the answered job settles.
+#[derive(Clone, Copy)]
+pub(crate) struct AnsweredBy {
+    pub from: LegResidence,
+    pub flight: Option<u64>,
+}
+
 impl Job {
     /// `units` run in order, folding into `settled` (none: the first unit brings its own).
     pub(crate) fn new(settled: Option<EventResponse>, units: Vec<Unit>) -> Self {
@@ -170,20 +177,20 @@ impl Job {
         }
     }
 
-    /// `orbital`'s answer to `ask`, from the kernel at `from`; the next step.
-    pub(crate) fn answered(&mut self, client: &ClientKernel, from: LegResidence, orbital: &str, ask: Ask, answer: Answer) -> Advance {
+    /// `orbital`'s answer to `ask`; the next step.
+    pub(crate) fn answered(&mut self, client: &ClientKernel, by: AnsweredBy, orbital: &str, ask: Ask, answer: Answer) -> Advance {
         let part = match &ask {
             Ask::Leg(LegAsk { part, .. }) | Ask::Frames { part, .. } => *part,
         };
         let mut posts = Vec::new();
         let folded = answer.and_then(|answer| match ask {
-            Ask::Leg(asked) => self.leg_answered(client, from, orbital, asked, answer, &mut posts),
-            Ask::Frames { rerender, .. } => self.frames_answered(client, from, part, answer, rerender),
+            Ask::Leg(asked) => self.leg_answered(client, by, orbital, asked, answer, &mut posts),
+            Ask::Frames { rerender, .. } => self.frames_answered(client, by, part, answer, rerender),
         });
         if let Err(e) = folded {
             self.failed.push_back((Some(orbital.to_string()), e));
             // The last answer that could close a gap is not coming, so no fold will ask for it (EXEC-DIST-7).
-            if let Some(gap) = client.flights.last().then(|| client.embedded.kernel().frames_gap()).flatten() {
+            if let Some(gap) = (!client.embedded.fold_order().open_before(by.flight)).then(|| client.embedded.kernel().frames_gap()).flatten() {
                 posts.push(self.frames(client, orbital, &gap, part, true));
             }
         }
@@ -323,13 +330,13 @@ impl Job {
     }
 
     /// Fold one leg's answer; the frames it found missing and the legs it owes are asked for now.
-    fn leg_answered(&mut self, client: &ClientKernel, from: LegResidence, orbital: &str, asked: LegAsk, answer: EventResponse, posts: &mut Vec<Post>) -> Result<(), BridgeError> {
+    fn leg_answered(&mut self, client: &ClientKernel, by: AnsweredBy, orbital: &str, asked: LegAsk, answer: EventResponse, posts: &mut Vec<Post>) -> Result<(), BridgeError> {
         let LegAsk { part, already, client_id } = asked;
         let turn = client.embedded.kernel().program_turn();
         let _op = self.op.map(|op| turn.enter_op(op));
         let already: Arc<HashSet<(String, String)>> = Arc::new(already.into_iter().collect());
         let answer = Arc::new(answer);
-        let mut folded = client.fold(self.op, &answer, &already, from)?;
+        let mut folded = client.fold(self.op, &answer, &already, by.from, by.flight)?;
         let applied = answer.frames.as_ref().map(|frames| frames.ops.len() as u32);
         client.hop(HopKind::Applied, self.op, HopFacts { name: Some(orbital), ops: applied, ..Default::default() });
         self.surfaced.append(&mut folded.surfaced);
@@ -350,10 +357,10 @@ impl Job {
         asked
     }
 
-    fn frames_answered(&mut self, client: &ClientKernel, from: LegResidence, part: usize, answer: EventResponse, rerender: bool) -> Result<(), BridgeError> {
+    fn frames_answered(&mut self, client: &ClientKernel, by: AnsweredBy, part: usize, answer: EventResponse, rerender: bool) -> Result<(), BridgeError> {
         let mut addition = None;
         if answer.success {
-            let mut folded = client.fold(self.op, &Arc::new(answer), &Arc::default(), from)?;
+            let mut folded = client.fold(self.op, &Arc::new(answer), &Arc::default(), by.from, by.flight)?;
             self.surfaced.append(&mut folded.surfaced);
             addition = Some(folded.addition);
         }

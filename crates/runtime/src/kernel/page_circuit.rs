@@ -4,6 +4,7 @@ use orbital_core_base::effect_row::EffectSite;
 use crate::trait_owners::TraitOwners;
 use serde::{Deserialize, Serialize};
 use orbital_core_base::schema::types::PageAccess;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The circuit a client mounts for one page: which page the kernel resolved, what mounts, and the owning
@@ -184,19 +185,51 @@ impl RuntimeKernel {
         self.program().trait_refs_from(roots)
     }
 
-    /// The route pattern `route` resolves to: the most specific one among the registered route pages (EXEC-ENDPOINT-3). Every
-    /// route lookup (the page circuit, what mounts, the route's params, which lazy orbital loads) reads it.
+    /// The route page `route` opens (EXEC-ENDPOINT-3): the most specific match, else for an undeclared "/" the opening page.
+    fn route_page<'p>(&self, pages: &'p [RoutePage], route: &str) -> Option<&'p RoutePage> {
+        orbital_core_base::route::best_path_match(route, pages.iter().map(|p| p.path.as_str()))
+            .and_then(|best| pages.iter().find(|p| p.path == best))
+            .or_else(|| self.root_opening_page(pages, route))
+    }
+
+    /// The `[initial]` page, else the first, when `route` is "/" and no page, loaded or pending, declares it.
+    fn root_opening_page<'p>(&self, pages: &'p [RoutePage], route: &str) -> Option<&'p RoutePage> {
+        use orbital_core_base::route::path_matches_pattern;
+        let undeclared = path_matches_pattern(route, "/")
+            && !pages.iter().any(|p| path_matches_pattern(route, &p.path))
+            && !self.pending_route_matches(route);
+        if !undeclared {
+            return None;
+        }
+        orbital_core_base::ir::types::initial_of(pages, |p| p.is_initial)
+    }
+
+    /// The address `route` opens: the opening page's path (declared query names dropped, the route's own query and
+    /// fragment kept) when "/" was answered by it and that path has no `:param`; else `route` unchanged.
+    pub(crate) fn route_address<'r>(&self, route: &'r str) -> Cow<'r, str> {
+        let pages = self.route_pages();
+        let Some(opening) = self.root_opening_page(&pages, route) else { return Cow::Borrowed(route) };
+        let path = opening.path.split(['?', '#']).next().unwrap_or("");
+        if path.split('/').any(|segment| segment.starts_with(':')) {
+            return Cow::Borrowed(route);
+        }
+        let suffix = route.find(['?', '#']).map_or("", |at| &route[at..]);
+        Cow::Owned([path, suffix].concat())
+    }
+
+    /// The route pattern `route` resolves to. Every route lookup by pattern (what mounts, the route's params) reads it.
     pub(super) fn resolved_route_pattern(&self, route: &str) -> Option<String> {
-        orbital_core_base::route::best_path_match(route, self.route_patterns().iter().map(String::as_str)).map(str::to_string)
+        self.route_page(&self.route_pages(), route).map(|page| page.path.clone())
     }
 
     /// The INIT payload a page mount of `route` carries: the route params of the page it resolves to (EXEC-ENDPOINT-3),
     /// as a client's `page_mount_payload`; `null` when the page has none or no page matches. A mount that names no
     /// route opens the page on its own path: the path gives no values, its parameter names are never values.
     pub fn route_mount_payload(&self, route: &str) -> Value {
-        self.resolved_route_pattern(route)
-            .filter(|pattern| pattern != route)
-            .and_then(|pattern| orbital_core_base::route::route_params(&pattern, route))
+        let route = self.route_address(route);
+        self.resolved_route_pattern(&route)
+            .filter(|pattern| *pattern != route)
+            .and_then(|pattern| orbital_core_base::route::route_params(&pattern, &route))
             .filter(|params| !params.is_empty())
             .map_or(Value::Null, Value::object)
     }
@@ -254,13 +287,19 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Which page a client shows and what mounts for it: the named page, else the most specific page a route matches,
-    /// else the `[initial]` page, else the first route page in declaration order; an unmatched route resolves to the `[notFound]` page.
+    /// else the `[initial]` page, else the first route page in declaration order; an undeclared "/" opens that same page
+    /// and any other unmatched route resolves to the `[notFound]` page.
     pub fn page_circuit(
         &self,
         page: Option<&str>,
         route: Option<&str>,
     ) -> Result<PageCircuit, String> {
         let pages = self.kernel().route_pages();
+        let address = match (page, route) {
+            (None, Some(route)) => Some(self.kernel().route_address(route)),
+            _ => route.map(Cow::Borrowed),
+        };
+        let route = address.as_deref();
         let mut not_found = false;
         let resolved = match (page, route) {
             (Some(name), _) => Some(
@@ -269,8 +308,7 @@ impl crate::kernel::Turn<'_> {
                     .find(|p| p.name == name)
                     .ok_or_else(|| format!("unknown page: {name}"))?,
             ),
-            (None, Some(route)) => orbital_core_base::route::best_path_match(route, pages.iter().map(|p| p.path.as_str()))
-                .and_then(|best| pages.iter().find(|p| p.path == best))
+            (None, Some(route)) => self.kernel().route_page(&pages, route)
                 .or_else(|| {
                     not_found = true;
                     pages.iter().find(|p| p.is_not_found)
@@ -368,7 +406,8 @@ impl crate::kernel::Turn<'_> {
             .filter(|(_, page)| seeds.clone().all(|seed| page.binds(seed)) && !matches!(self.page_access(page, None), PageAccessVerdict::Denied { .. }))
             .map(|(at, _)| at);
         let first = opens.next()?;
-        let at = match (opens.next(), route) {
+        let address = route.map(|route| self.kernel().route_address(route));
+        let at = match (opens.next(), address.as_deref()) {
             (None, _) => first,
             (Some(second), Some(route)) => [first, second].into_iter().chain(opens).find(|at| pages[*at].path == route)?,
             (Some(_), None) => return None,

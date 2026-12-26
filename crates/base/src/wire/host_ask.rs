@@ -138,7 +138,11 @@ pub fn return_route(completion: &HostAskCompletion, outcome: &RelayedAnswer) -> 
     let mut payload = ValueMap::default();
     let event = match outcome {
         RelayedAnswer::Ok { ok } => {
-            if let Value::Object(fields) = ok {
+            if completion.os_answer == Some(true) {
+                if !matches!(ok, Value::Null) {
+                    payload.insert(crate::emit_contract::ANSWER_FIELD.into(), ok.clone());
+                }
+            } else if let Value::Object(fields) = ok {
                 for (name, value) in fields.iter() {
                     payload.insert(name.clone(), value.clone());
                 }
@@ -191,6 +195,26 @@ mod tests {
         assert_eq!(event, "TICKED");
         assert_eq!(field(&payload, "audio"), Some(Value::from(5)));
         assert_eq!(field(&payload, "key"), Some(Value::string("k1".to_string())));
+    }
+
+    #[test]
+    fn an_os_answer_reaches_its_route_under_value_beside_the_key() {
+        let mut routed = ask(Some("READ"), None, Some("theme"));
+        routed.completion.as_mut().unwrap().os_answer = Some(true);
+        let outcome = answer(r#"{"ok":{"found":true}}"#).unwrap();
+        let (_, payload) = route(&routed, &outcome).unwrap();
+        let value = field(&payload, "value").expect("the answer");
+        assert_eq!(field(&value, "found"), Some(Value::Bool(true)));
+        assert_eq!(field(&payload, "found"), None);
+        assert_eq!(field(&payload, "key"), Some(Value::string("theme".to_string())));
+    }
+
+    #[test]
+    fn control_a_device_ask_answer_keeps_its_fields_flat() {
+        let outcome = answer(r#"{"ok":{"found":true}}"#).unwrap();
+        let (_, payload) = route(&ask(Some("READ"), None, None), &outcome).unwrap();
+        assert_eq!(field(&payload, "found"), Some(Value::Bool(true)));
+        assert_eq!(field(&payload, "value"), None);
     }
 
     #[test]

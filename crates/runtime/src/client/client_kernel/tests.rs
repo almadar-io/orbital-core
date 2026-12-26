@@ -1192,6 +1192,119 @@ fn gap_then_snapshot(request: &crate::effects::response::EventRequest) -> EventR
     EventResponse { success: true, frames: Some(frames), ..Default::default() }
 }
 
+/// [`writer_schema`] whose writer also loads on mount.
+fn mounting_writer_schema() -> OrbitalSchema {
+    let mut schema = serde_json::to_value(writer_schema()).unwrap();
+    let transitions = schema["orbitals"][0]["traits"][0]["stateMachine"]["transitions"].as_array_mut().unwrap();
+    let mut init = transitions[0].clone();
+    init["event"] = serde_json::json!("INIT");
+    transitions.push(init);
+    from_json_value(&schema).unwrap()
+}
+
+/// The `$FRAMES` requests posted on folding a mount answer past the version held, with `older` flights opened before the
+/// mount and `newer` dispatches after it still out.
+fn resyncs_on_a_gapped_mount_answer(older: usize, newer: usize) -> usize {
+    let port = ClientPort::new(mounting_writer_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    for _ in 0..older {
+        port.kernel().embedded.open_flight();
+    }
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Writer", "INIT")], payload: None });
+    for _ in 0..newer {
+        port.post(ClientIn::Dispatch { trait_name: "Writer".into(), entity_id: None, event: "LOAD".into(), payload: None });
+    }
+    port.run(0);
+    let outs = taken(&port);
+    let (ask, leg) = outs.iter().find_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((*ask, leg)) } else { None }).unwrap();
+    let after = answer(&port, ask, as_http(Ok(gap_then_snapshot(leg))));
+    places(&after).iter().filter(|(event, ..)| event == "$FRAMES").count()
+}
+
+/// EXEC-DIST-7: only a flight opened before the folding one can still close its gap, a mount's included.
+#[test]
+fn a_mount_answer_past_the_version_held_asks_though_a_later_dispatch_is_out() {
+    assert_eq!(resyncs_on_a_gapped_mount_answer(0, 1), 1);
+}
+
+#[test]
+fn control_a_mount_answer_past_the_version_held_waits_for_the_flight_opened_before_it() {
+    assert_eq!(resyncs_on_a_gapped_mount_answer(1, 0), 0);
+}
+
+/// The `$FRAMES` requests posted on folding the first of two overlapping frame legs past the version held, with `older`
+/// flights opened before both.
+fn resyncs_on_overlapping_frame_legs(older: usize) -> usize {
+    let effects = serde_json::json!([["persist", "create", "Notes", { "text": "x" }]]);
+    let port = ClientPort::new(browser_store_ticker(effects), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
+    for _ in 0..older {
+        port.kernel().embedded.open_flight();
+    }
+    let mut legs = Vec::new();
+    for now_ms in [0, 16] {
+        port.post(ClientIn::Wake);
+        port.run(now_ms);
+        legs.extend(taken(&port).into_iter().filter_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((ask, *leg)) } else { None }));
+    }
+    assert_eq!(legs.len(), 2, "both frames' legs are out: {legs:?}");
+    let gap = crate::effects::FrameDelta {
+        session: Some("host-session".into()),
+        from: 2,
+        to: 3,
+        ops: vec![crate::effects::FrameOp::Set { frames: vec![("Editor".to_string(), ValueMap::default())] }],
+        ..Default::default()
+    };
+    let outs = answer(&port, legs[0].0, as_http(Ok(EventResponse { success: true, frames: Some(gap), ..Default::default() })));
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Failed { .. })), "the gapped answer folds: {outs:?}");
+    frames_posts(&outs).len()
+}
+
+/// EXEC-DIST-7: frame legs that overlap at every fold still ask for a gap.
+#[test]
+fn the_oldest_of_overlapping_frame_legs_asks_for_the_frames_it_misses() {
+    assert_eq!(resyncs_on_overlapping_frame_legs(0), 1);
+}
+
+#[test]
+fn control_a_frame_leg_behind_an_older_open_flight_waits() {
+    assert_eq!(resyncs_on_overlapping_frame_legs(1), 0);
+}
+
+/// Whether a push two versions ahead folds once leg A is answered, with leg B dispatched before or after it arrived.
+fn push_folds_after_leg_a(b_before_the_push: bool) -> bool {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let (_, ask_a) = leg_a_open(&port);
+    let dispatch_b = || {
+        port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "GO".into(), payload: None });
+        port.run(0);
+    };
+    if b_before_the_push {
+        dispatch_b();
+    }
+    let push = port.post(pushed_at_version(2));
+    port.run(0);
+    if !b_before_the_push {
+        dispatch_b();
+    }
+    taken(&port);
+    answer(&port, ask_a, answer_of_leg_a())
+        .iter()
+        .any(|out| matches!(out, ClientOut::Folded { input, .. } | ClientOut::Done { input, .. } if *input == push))
+}
+
+/// EXEC-DIST-9: a request made after a push arrived does not hold it.
+#[test]
+fn a_push_ahead_does_not_wait_for_a_request_made_after_it_arrived() {
+    assert!(push_folds_after_leg_a(false));
+}
+
+#[test]
+fn control_a_push_ahead_waits_for_every_request_made_before_it_arrived() {
+    assert!(!push_folds_after_leg_a(true));
+}
+
 fn frames_at_version_one() -> LegAnswer {
     let delta = crate::effects::FrameDelta {
         session: Some("port-test".into()),
@@ -2749,6 +2862,42 @@ fn a_ported_navigate_to_a_lazy_page_asks_the_host_to_read_it_then_opens_it() {
     assert_eq!(pages_opened(&outs).len(), 1, "{outs:?}");
 }
 
+fn lazy_page_opened(program: String) -> ClientPort {
+    let port = lazy_routed_port();
+    port.post(navigate("/late"));
+    port.run(0);
+    let ask = taken(&port).iter().find_map(|out| if let ClientOut::ReadLazy { ask, .. } = out { Some(*ask) } else { None }).unwrap();
+    port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Read { text: program, islands: Vec::new() } });
+    port.run(0);
+    taken(&port);
+    port
+}
+
+fn memo_reference() -> orbital_core_base::row_set::RowSetRef {
+    orbital_core_base::row_set::RowSetRef { entity_type: "Memo".into(), ids: vec!["m1".into()], total: 1, query: Default::default() }
+}
+
+/// A lazy page's server-held entity is the server's once its program loads, as a boot entity is.
+#[test]
+fn a_lazy_pages_server_held_rows_are_resolved_by_the_server() {
+    let port = lazy_page_opened(late_program_text());
+    let refused = port.kernel().resolve_rows_through(&memo_reference(), None).unwrap_err();
+    assert!(refused.contains("held by a server"), "{refused}");
+    assert!(port.kernel().held_rows("Memo").is_none());
+    assert!(!port.kernel().held_tables().iter().any(|(name, _)| name == "Memo"));
+}
+
+#[test]
+fn control_a_lazy_pages_client_resident_rows_are_resolved_here() {
+    let mut program: serde_json::Value = serde_json::from_str(&late_program_text()).unwrap();
+    program["orbitals"][0]["entity"]["persistence"] = serde_json::json!("runtime");
+    let port = lazy_page_opened(program.to_string());
+    let row = Value::object([("id".to_string().into(), Value::string("m1".to_string()))].into_iter().collect::<ValueMap>());
+    port.kernel().seed("Memo", vec![row]).unwrap();
+    assert_eq!(port.kernel().resolve_rows_through(&memo_reference(), None).unwrap().rows.len(), 1);
+    assert!(port.kernel().held_tables().iter().any(|(name, rows)| name == "Memo" && rows.len() == 1));
+}
+
 /// Edge: a lazy file the host could not read fails the navigation by name and opens nothing; control: an eager page
 /// asks for no file.
 #[test]
@@ -3812,10 +3961,10 @@ fn a_counted_on_mount_lost_before_another_refusal_comes_is_made_once_for_both() 
     assert_eq!(places(&again).iter().map(|(event, ..)| event.as_str()).collect::<Vec<_>>(), ["LOAD", "LOAD"], "{again:?}");
 }
 
-/// EXEC-DIST-7: a fold leaves a gap to the answers still out; when the last of them is lost, its input asks for the frames
-/// and paints them before it is told failed.
+/// EXEC-DIST-7: a push folded while requests are out leaves its gap to them; when the oldest is lost, its input asks for
+/// the frames and paints them before it is told failed.
 #[test]
-fn the_last_open_input_asks_for_the_frames_a_loss_leaves_missing() {
+fn a_lost_oldest_input_asks_for_the_frames_a_push_left_missing() {
     let port = ClientPort::new(writer_schema(), "port-test").unwrap();
     port.post_registered(Ok(HostTopology::CarriesCircuitState));
     let load = || ClientIn::Dispatch { trait_name: "Writer".into(), entity_id: None, event: "LOAD".into(), payload: None };
@@ -3823,15 +3972,16 @@ fn the_last_open_input_asks_for_the_frames_a_loss_leaves_missing() {
     port.run(0);
     let outs = taken(&port);
     let legs: Vec<_> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((*ask, leg.clone())) } else { None }).collect();
-    let gapped = answer(&port, legs[0].0, as_http(Ok(gap_then_snapshot(&legs[0].1))));
-    assert!(frames_posts(&gapped).is_empty() && done_at(&gapped, inputs[0]).is_some(), "control: the answer still out could close the gap: {gapped:?}");
-    let asked = answer(&port, legs[1].0, lost());
+    let pushed = port.kernel().embedded.apply_server_response_since(&gap_then_snapshot(&legs[0].1), &Default::default(), None).unwrap();
+    assert!(pushed.resync.is_none(), "control: the requests still out could close the gap");
+    let asked = answer(&port, legs[0].0, lost());
     assert_eq!(frames_posts(&asked).len(), 1, "{asked:?}");
     assert!(told_of(&asked).is_empty(), "{asked:?}");
     let ClientOut::Post { ask, leg, .. } = asked.iter().find(|out| matches!(out, ClientOut::Post { .. })).unwrap() else { unreachable!() };
+    answer(&port, legs[1].0, lost());
     let painted = answer(&port, *ask, as_http(Ok(gap_then_snapshot(leg))));
-    assert_eq!(told_of(&painted).last(), Some(&("failed", inputs[1])), "{painted:?}");
-    assert!(told_of(&painted).contains(&("folded", inputs[1])), "{painted:?}");
+    assert_eq!(told_of(&painted).last(), Some(&("failed", inputs[0])), "{painted:?}");
+    assert!(told_of(&painted).contains(&("folded", inputs[0])), "{painted:?}");
 }
 
 /// EXEC-DIST-19: requests refused together revive the session once and go again in their order, under new numbers.

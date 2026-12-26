@@ -17,6 +17,7 @@ use crate::client::bridge::{seed_into, seed_trait_into, ByTopology, HostTopology
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventResponse, LegResidence};
 use crate::embed::wire::{MountLegWire, RoutedLeg};
+use crate::embed::fold_order::FoldOrder;
 use crate::embed::EmbeddedKernel;
 use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts};
 use crate::kernel::{ClientDispatch, HopKind, HopOutcome, HopProcess, HopReason, OpId, TraitSnapshot};
@@ -27,29 +28,12 @@ use orbital_core_base::value::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// The flights whose answers are still to fold: a live push ahead of the frames held waits while one is open
-/// (EXEC-DIST-9). A begun dispatch is open until it is settled or dropped. Posts wait for none of them, and answers fold
-/// in the order their requests were posted (`legs.rs`).
-#[derive(Default)]
-struct Order {
-    state: Mutex<OrderState>,
-}
-
-#[derive(Default)]
-struct OrderState {
-    /// The flights begun and not done, oldest first.
-    open: std::collections::BTreeSet<u64>,
-    /// Flights dropped unsettled: the client ends them in the embedded kernel ([`ClientKernel::reap`]).
-    dropped: Vec<u64>,
-}
-
-/// A begun dispatch whose answers are still to fold.
+/// A begun dispatch, frame or mount whose answers are still to fold: open in the embedded kernel's registry until its
+/// job is done, or until it is dropped unsettled.
 struct Flight {
-    order: Arc<Order>,
+    order: Arc<FoldOrder>,
     number: u64,
     claimed: AtomicBool,
-    /// The number is an open flight of the embedded kernel, ended when the flight is dropped unsettled.
-    counted: bool,
 }
 
 impl std::fmt::Debug for Flight {
@@ -58,43 +42,20 @@ impl std::fmt::Debug for Flight {
     }
 }
 
-impl Order {
-    fn open(self: &Arc<Self>, number: u64, counted: bool) -> Arc<Flight> {
-        self.state.lock().open.insert(number);
-        Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false), counted })
-    }
-
-    /// Settle `flight` with a job its caller holds: it stays open until [`Self::finish`].
-    fn claim(&self, flight: &Flight) -> Result<(), BridgeError> {
-        if flight.claimed.swap(true, Ordering::AcqRel) {
+impl Flight {
+    /// Settle with a job its caller holds: the flight stays open until [`ClientKernel::finish_flight`].
+    fn claim(&self) -> Result<(), BridgeError> {
+        if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(BridgeError::InvalidRequest("a server flight was already settled".into()));
         }
         Ok(())
-    }
-
-    /// Whether a begun dispatch's answer is still to fold.
-    fn pending(&self) -> bool {
-        !self.state.lock().open.is_empty()
-    }
-
-    /// Whether no more than one begun dispatch is open: the caller's own is the last whose answer could still fold.
-    fn last(&self) -> bool {
-        self.state.lock().open.len() <= 1
-    }
-
-    fn finish(&self, number: u64) {
-        self.state.lock().open.remove(&number);
     }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
-        if self.claimed.load(Ordering::Acquire) {
-            return;
-        }
-        let mut state = self.order.state.lock();
-        if state.open.remove(&self.number) && self.counted {
-            state.dropped.push(self.number);
+        if !self.claimed.load(Ordering::Acquire) {
+            self.order.end(self.number);
         }
     }
 }
@@ -118,11 +79,7 @@ pub(crate) fn next_client_id() -> String {
 /// delegate.
 pub struct ClientKernel {
     embedded: EmbeddedKernel,
-    /// The entities whose rows live in the server's database (not client-resident): a row-set reference
-    /// to one is resolved by the server that holds the rows, never against this client's cache.
-    server_hosted: std::collections::HashSet<String>,
     begin_order: Mutex<()>,
-    flights: Arc<Order>,
     /// What the host declared in answer to it; read once, before the first leg is planned.
     topology: Mutex<Option<HostTopology>>,
     /// The host declared there is no host (a preview, an offline page): planned legs are dropped.
@@ -310,24 +267,12 @@ impl BegunMount {
 
 impl ClientKernel {
     fn new(schema: OrbitalSchema, client_id: String, lazy: Option<Arc<dyn crate::LazySource>>, halves: crate::config::ProgramHalves) -> Result<Self, crate::kernel::EntryError> {
-        let mut server_hosted = std::collections::HashSet::new();
-        for orbital in &schema.orbitals {
-            for entity in orbital.entity_refs() {
-                if let orbital_core_base::schema::types::EntityRef::Inline(def) = entity {
-                    if !def.is_client_resident() {
-                        server_hosted.insert(def.name.clone());
-                    }
-                }
-            }
-        }
         let lazy = lazy.unwrap_or_else(|| Arc::new(crate::HostReadLazy));
         let trace = schema.trace;
         let embedded = EmbeddedKernel::with_halves(schema, client_id, Some(lazy), halves)?;
         Ok(Self {
             embedded,
-            server_hosted,
             begin_order: Mutex::new(()),
-            flights: Arc::new(Order::default()),
             topology: Mutex::new(None),
             no_host: std::sync::atomic::AtomicBool::new(false),
             observes_transitions: AtomicBool::new(false),
@@ -400,21 +345,31 @@ impl ClientKernel {
         reference: &orbital_core_base::row_set::RowSetRef,
         bridge: Option<&dyn ServerBridge>,
     ) -> Result<crate::row_query::RowPage, String> {
-        match bridge {
-            Some(bridge) if self.server_hosted.contains(&reference.entity_type) => {
-                bridge.resolve_rows(reference).map_err(|e| e.to_string())
-            }
-            None if self.server_hosted.contains(&reference.entity_type) => {
-                Err(format!("{}'s rows are held by a server, and this client has none", reference.entity_type))
-            }
-            _ => self.embedded.resolve_rows(reference),
+        if !self.server_holds(&reference.entity_type) {
+            return self.embedded.resolve_rows(reference);
         }
+        match bridge {
+            Some(bridge) => bridge.resolve_rows(reference).map_err(|e| e.to_string()),
+            None => Err(format!("{}'s rows are held by a server, and this client has none", reference.entity_type)),
+        }
+    }
+
+    /// Whether `entity_type`'s rows live in a server's database, by its definition in the program loaded now (a lazy
+    /// page's entities among them).
+    fn server_holds(&self, entity_type: &str) -> bool {
+        self.embedded.kernel().program().entity_definitions.get(entity_type).is_some_and(|def| !def.is_client_resident())
+    }
+
+    /// Each client-resident entity of the program loaded now, with the rows this client's kernel holds.
+    pub fn held_tables(&self) -> Vec<(String, Vec<Arc<Value>>)> {
+        let program = self.embedded.kernel().program();
+        program.entity_definitions.keys().filter_map(|name| self.held_rows(name).map(|rows| (name.clone(), rows))).collect()
     }
 
     /// The rows of `entity_type` this client's kernel holds; `None` for an entity a server holds, whose rows only reach
     /// the client in a response.
     pub fn held_rows(&self, entity_type: &str) -> Option<Vec<Arc<Value>>> {
-        if self.server_hosted.contains(entity_type) {
+        if self.server_holds(entity_type) {
             return None;
         }
         match crate::entity_source::EntitySource::list(self.embedded.entities().as_ref(), entity_type) {
@@ -464,7 +419,7 @@ impl ClientKernel {
         if !self.online() {
             return Err(BridgeError::InvalidRequest("a peer's emit needs the host it came from".into()));
         }
-        let applied = self.embedded.apply_peer_emit(emitted.clone()).map_err(BridgeError::Server)?;
+        let applied = self.embedded.fold_peer_emit(emitted.clone()).map_err(BridgeError::Server)?;
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(applied.response);
         let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
@@ -506,7 +461,7 @@ impl ClientKernel {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the host it came from".into()));
         }
         let answer = Arc::new(answer);
-        let folded = self.fold(None, &answer, &Arc::default(), LegResidence::Server)?;
+        let folded = self.fold(None, &answer, &Arc::default(), LegResidence::Server, None)?;
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(folded.addition);
         let (owed, resync) = (folded.owed, folded.resync);
@@ -586,7 +541,7 @@ impl ClientKernel {
             .iter()
             .map(|(_, (_, dispatch))| self.plan(dispatch))
             .collect::<Result<Vec<_>, BridgeError>>()?;
-        let flight = (!parts.browser_legs.is_empty() || planned.iter().any(DispatchPlan::posts)).then(|| self.open_uncounted());
+        let flight = (!parts.browser_legs.is_empty() || planned.iter().any(DispatchPlan::posts)).then(|| self.open_flight());
         for error in &parts.errors {
             tracing::error!(target: orbital_core_base::logging::ns::BRIDGE, %error, "frame tick failed");
         }
@@ -678,36 +633,23 @@ impl ClientKernel {
     ) -> Result<BegunDispatch, BridgeError> {
         let _turn = self.embedded.kernel().program_turn();
         let _ordered = self.begin_order.lock();
-        self.reap();
         let op = self.embedded.kernel().root_op();
         let began = self.embedded.kernel().hop_clock();
         let begun = self.begin_untracked(op, trait_name, entity_id, event, payload);
         self.door(op, "client", began, begun.is_ok(), begun.is_ok().then_some((trait_name, event)));
-        let flight = begun.as_ref().ok().filter(|begun| begun.has_legs()).map(|_| self.embedded.open_flight());
         let mut begun = begun?;
-        begun.flight = flight.map(|number| self.flights.open(number, true));
+        begun.flight = begun.has_legs().then(|| self.open_flight());
         Ok(begun)
     }
 
     /// Every answer of `flight`'s job folded, or it failed.
     fn finish_flight(&self, flight: u64) {
-        self.flights.finish(flight);
         self.embedded.end_flight(flight);
     }
 
-    /// A flight whose number comes from the embedded kernel's counter and holds no open flight there: a frame or a mount.
-    fn open_uncounted(&self) -> Arc<Flight> {
+    fn open_flight(&self) -> Arc<Flight> {
         let number = self.embedded.open_flight();
-        self.embedded.end_flight(number);
-        self.flights.open(number, false)
-    }
-
-    /// End, in the embedded kernel, the flights dropped unsettled.
-    fn reap(&self) {
-        let dropped = std::mem::take(&mut self.flights.state.lock().dropped);
-        for flight in dropped {
-            self.embedded.end_flight(flight);
-        }
+        Arc::new(Flight { order: Arc::clone(self.embedded.fold_order()), number, claimed: AtomicBool::new(false) })
     }
 
     fn begin_untracked(
@@ -835,7 +777,7 @@ impl ClientKernel {
             op,
         };
         if begun.has_legs() {
-            begun.flight = Some(self.open_uncounted());
+            begun.flight = Some(self.open_flight());
         }
         Ok(begun)
     }
@@ -883,7 +825,7 @@ impl ClientKernel {
         };
         let applied = {
             let _turn = self.embedded.kernel().program_turn();
-            self.embedded.apply_origin_emit(op, emitted.clone()).map_err(BridgeError::Server)?
+            self.embedded.fold_origin_emit(op, emitted.clone()).map_err(BridgeError::Server)?
         };
         let mut settled = EventResponse { success: true, ..Default::default() };
         let mut units = Vec::new();
@@ -994,10 +936,11 @@ impl ClientKernel {
         answer: &Arc<EventResponse>,
         already: &Arc<std::collections::HashSet<(String, String)>>,
         from: LegResidence,
+        flight: Option<u64>,
     ) -> Result<Folded, BridgeError> {
         let applied = self
             .embedded
-            .fold_answer(op, Arc::clone(answer), Arc::clone(already), from)
+            .fold_answer(op, Arc::clone(answer), Arc::clone(already), from, flight)
             .map_err(BridgeError::Server)?;
         let mut addition = EventResponse { success: true, ..Default::default() };
         addition.append_fold(server_own(answer, already, applied.host_paints));

@@ -269,6 +269,7 @@ fn a_host_ask_that_declares_emit_routes_carries_its_return_address() {
             on_message: None,
             cancelled: None,
             reply: None,
+            os_answer: None,
         })
     );
     assert_eq!(statuses, vec![orbital_core_runtime::EffectRunStatus::Executed]);
@@ -391,6 +392,7 @@ fn an_auth_consent_ask_hands_the_authorize_url_to_the_host_with_its_return_addre
             on_message: None,
             cancelled: None,
             reply: None,
+            os_answer: None,
         })
     );
     assert_eq!(statuses, vec![orbital_core_runtime::EffectRunStatus::Executed]);

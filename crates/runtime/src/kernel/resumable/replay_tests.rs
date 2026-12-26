@@ -918,3 +918,27 @@ fn control_a_commit_into_a_guest_from_a_kernel_with_a_host_is_the_host_s_ask_and
     assert_eq!(out, Err(AWAITING_HOST.to_string()));
     assert!(!ran);
 }
+
+fn delete_row() -> IoRequest {
+    IoRequest::DeleteRow { entity_type: "T".to_string(), collection: "t".to_string(), id: "1".to_string() }
+}
+
+fn ask_delete(port: &IoPort) -> (bool, bool) {
+    let _ = port.ask(delete_row);
+    (port.answered_again(), port.ask_withheld())
+}
+
+#[test]
+fn an_answer_an_earlier_run_of_the_step_claimed_is_answered_again() {
+    let journal = vec![Exchange::new(delete_row(), IoAnswer::Deleted(Ok(())))];
+    let (first, end) = port().run_step(journal, ask_delete);
+    assert_eq!(first, (false, false), "control: the first claim is new");
+    let (second, _) = port().run_step(end.journal, ask_delete);
+    assert_eq!(second, (true, false));
+}
+
+#[test]
+fn control_an_ask_with_no_answer_is_withheld_and_not_answered_again() {
+    let (asked, _) = port().run_step(Vec::new(), ask_delete);
+    assert_eq!(asked, (false, true));
+}

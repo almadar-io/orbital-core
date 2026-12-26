@@ -10,11 +10,23 @@ pub(crate) struct Exchange {
     pub(super) answer: IoAnswer,
     /// Answered in a round of several asks (EXEC-QUEUE-8a): a replayed ask claims it only by an equal request.
     pub(super) ahead: bool,
+    /// An earlier run of the step already claimed it.
+    pub(super) replayed: bool,
+}
+
+/// What the step's latest ask got.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LastAsk {
+    #[default]
+    Answered,
+    /// Answered by an exchange an earlier run of the step already claimed.
+    Again,
+    Withheld,
 }
 
 impl Exchange {
     pub(crate) fn new(request: IoRequest, answer: IoAnswer) -> Self {
-        Self { request, answer, ahead: false }
+        Self { request, answer, ahead: false, replayed: false }
     }
 
     /// This exchange, marked as answered in a round of several asks when `ahead` (EXEC-QUEUE-8a).
@@ -148,6 +160,7 @@ pub(super) struct StepLedger {
     pub(super) diverged: Option<ResumeError>,
     /// The fetch group of the ask the step blocked on: later asks of that group join its round (EXEC-QUEUE-8a).
     pub(super) group: Option<(usize, usize)>,
+    pub(super) last_ask: LastAsk,
 }
 
 /// The call facts one step stamps on the asks it makes: the call site, how the host settled the last call, the call the host
@@ -210,6 +223,9 @@ impl StepHandle {
             if let Some(left) = l.journal.iter().enumerate().find(|(i, e)| e.ahead && !l.claimed.has(*i)) {
                 l.diverged = Some(ResumeError::Unclaimed(Box::new(left.1.request.clone())));
             }
+        }
+        for (at, exchange) in l.journal.iter_mut().enumerate() {
+            exchange.replayed |= l.claimed.has(at);
         }
         StepEnd {
             reads: if l.pending.is_empty() && l.store_asks.is_empty() && l.diverged.is_none() { l.reads } else { l.reads_at_start },

@@ -476,6 +476,11 @@ impl RuntimeKernel {
         self.program().lazy_pending.iter().any(|stub| stub.orbital == orbital)
     }
 
+    /// Whether a route page of a lazy orbital not loaded yet matches `route`.
+    pub(super) fn pending_route_matches(&self, route: &str) -> bool {
+        self.program().lazy_pending.iter().flat_map(Stub::route_patterns).any(|pattern| orbital_core_base::route::path_matches_pattern(route, pattern))
+    }
+
     /// The pending lazy orbitals the route page `route_path` resolves to, with the file each is read from: the most
     /// specific pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3). Empty when it resolves to a
     /// loaded page or to none.

@@ -203,6 +203,13 @@ impl crate::kernel::Turn<'_> {
     /// A run of `route` ended with `result`: a refused success payload, or a success step whose own effect threw, goes on to
     /// the failure route; anything else is the route's end.
     pub(crate) fn finish_route(&self, site: &CallSite, key: &str, route: &mut RouteRun, result: Result<DispatchOutcomes, DispatchError>) -> RouteEnd {
+        if let Ok(outcomes) = &result {
+            let own = || outcomes.iter().filter(|(name, _)| *name == site.trait_name).map(|(_, step)| step);
+            if !own().any(|step| step.executed) {
+                let reason = if own().any(|step| step.guard_rejected()) { super::hop::HopReason::GuardRejected } else { super::hop::HopReason::NoMatchingTransition };
+                tracing::debug!(target: "almadar:trace:delivery", trait_name = %site.trait_name, event = %route.event, reason = reason.as_str(), "completion dropped");
+            }
+        }
         let RoutePhase::First { before, superseded, .. } = std::mem::replace(&mut route.phase, RoutePhase::Failure) else {
             return RouteEnd::Done(result);
         };

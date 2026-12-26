@@ -649,10 +649,17 @@ enum Stream {
     Open,
 }
 
+struct HeldItem {
+    input: u64,
+    /// The next flight's number when the item arrived: a later request cannot answer what the item came after.
+    arrived_before: u64,
+    item: FeedItem,
+}
+
 /// The client's one live stream, as the port drives it.
 struct FeedState {
     /// Live items waiting for the answer of an earlier dispatch, or behind one of the same sender, in stream order.
-    held: VecDeque<(u64, FeedItem)>,
+    held: VecDeque<HeldItem>,
     wanted: bool,
     /// The host accepted a leg of this client, so it has the session a stream belongs to (EXEC-DIST-19). Until then a
     /// stream waits for what the opening page still has on its way.
@@ -1379,6 +1386,11 @@ impl ClientPort {
     /// says, follow the route's locale, enter the page and mount it. A denied page mounts nothing and opens its
     /// declared sign-in page instead, once.
     fn open_page(&self, input: u64, path: &str, explicit: Option<&Value>, crumb: Option<&str>, step: HistoryStep, redirected: bool) {
+        // "/" answered by the opening page takes that page's address: replaced, so Back never passes through "/".
+        let address = self.kernel.embedded.kernel().route_address(path);
+        let readdressed = address != path;
+        let step = if readdressed && step == HistoryStep::Keep { HistoryStep::Replace } else { step };
+        let path: &str = &address;
         if !self.load_route_files(input, path, explicit, crumb, step, redirected) {
             return;
         }
@@ -1406,7 +1418,12 @@ impl ClientPort {
         if step == HistoryStep::Replace && !redirected && self.rewrite_in_place(&opening, &visit) {
             return;
         }
-        if self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params) {
+        let already_open = self.state.lock().pages.current.as_ref().is_some_and(|current| current.page == visit.page && current.params == visit.params);
+        if already_open {
+            // The host's bar still shows "/".
+            if readdressed {
+                return self.answer_rewritten(&opening, &visit);
+            }
             return self.out(ClientOut::done(input, Vec::new(), Vec::new()));
         }
         if circuit.access == crate::kernel::page_circuit::PageAccessVerdict::Pending {
@@ -1534,19 +1551,24 @@ impl ClientPort {
             current.page == visit.page && current.path != visit.path && query_less(&current.path) == query_less(&visit.path)
         });
         if rewritten {
-            let trail = {
-                let mut state = self.state.lock();
-                state.pages.current = Some(visit.clone());
-                state.pages.crumbs()
-            };
-            let mut page = opening.page(&visit.params, HistoryStep::Replace, Vec::new(), trail);
-            if let ClientOut::Page { rewritten, .. } = &mut page {
-                *rewritten = true;
-            }
-            self.out(page);
-            self.out(ClientOut::done(opening.input, Vec::new(), Vec::new()));
+            self.answer_rewritten(opening, visit);
         }
         rewritten
+    }
+
+    /// Take `visit` as the open page without remounting, and have the host replace its address.
+    fn answer_rewritten(&self, opening: &Opening<'_>, visit: &Visit) {
+        let trail = {
+            let mut state = self.state.lock();
+            state.pages.current = Some(visit.clone());
+            state.pages.crumbs()
+        };
+        let mut page = opening.page(&visit.params, HistoryStep::Replace, Vec::new(), trail);
+        if let ClientOut::Page { rewritten, .. } = &mut page {
+            *rewritten = true;
+        }
+        self.out(page);
+        self.out(ClientOut::done(opening.input, Vec::new(), Vec::new()));
     }
 
     /// Enter the admitted page and mount its seeds.
@@ -2000,8 +2022,14 @@ impl ClientPort {
             return;
         }
         match feed::item_of_frame(data) {
-            Ok(Some(item)) if self.holds(&item) => self.state.lock().feed.held.push_back((input, item)),
-            Ok(Some(item)) => self.fold_feed(input, item),
+            Ok(Some(item)) => {
+                let arrived_before = self.kernel.embedded.fold_order().next();
+                if self.holds(&item, arrived_before) {
+                    self.state.lock().feed.held.push_back(HeldItem { input, arrived_before, item });
+                } else {
+                    self.fold_feed(input, item);
+                }
+            }
             Ok(None) => self.out(ClientOut::done(input, Vec::new(), Vec::new())),
             Err(e) => self.out(ClientOut::failed_by(input, None, &BridgeError::Parse(format!("a live frame was not understood: {e}")))),
         }
@@ -2009,10 +2037,10 @@ impl ClientPort {
 
     /// Whether `item` is a dispatch the host ran after one whose answer is still to fold (EXEC-DIST-9): the client
     /// folds answers and pushes in the order the host sealed them.
-    fn awaits_earlier(&self, item: &FeedItem) -> bool {
+    fn awaits_earlier(&self, item: &FeedItem, arrived_before: u64) -> bool {
         match item {
             FeedItem::Dispatch(pushed) => {
-                self.kernel.flights.pending()
+                self.kernel.embedded.fold_order().open_before(Some(arrived_before))
                     && pushed.response.frames.as_ref().is_some_and(|delta| self.kernel.embedded.kernel().frames_ahead(delta))
             }
             _ => false,
@@ -2021,7 +2049,7 @@ impl ClientPort {
 
     /// Whether `item` waits: for an earlier answer, or behind a waiting item of the same sender. A live message of this
     /// client's own running call is part of that call and never waits.
-    fn holds(&self, item: &FeedItem) -> bool {
+    fn holds(&self, item: &FeedItem, arrived_before: u64) -> bool {
         if let FeedItem::Origin(emitted) = item {
             if self.kernel.origin_caller(emitted).is_some() {
                 return false;
@@ -2031,20 +2059,20 @@ impl ClientPort {
             let state = self.state.lock();
             !state.feed.held.is_empty() && {
                 let from = senders(item);
-                state.feed.held.iter().any(|(_, held)| !senders(held).is_disjoint(&from))
+                state.feed.held.iter().any(|held| !senders(&held.item).is_disjoint(&from))
             }
         };
-        behind || self.awaits_earlier(item)
+        behind || self.awaits_earlier(item, arrived_before)
     }
 
     /// The oldest held item, once nothing it waits on is open: a gap still left is the fold's to resync.
     fn release_held(&self) -> Option<(u64, FeedItem)> {
-        let (input, item) = self.state.lock().feed.held.pop_front()?;
-        if self.awaits_earlier(&item) {
-            self.state.lock().feed.held.push_front((input, item));
+        let held = self.state.lock().feed.held.pop_front()?;
+        if self.awaits_earlier(&held.item, held.arrived_before) {
+            self.state.lock().feed.held.push_front(held);
             return None;
         }
-        Some((input, item))
+        Some((held.input, held.item))
     }
 
     fn fold_feed(&self, input: u64, item: FeedItem) {
@@ -2169,7 +2197,7 @@ impl ClientPort {
             (answer, Purpose::Job { input, ask }) => self.job_answered(input, to, &request.orbital, ask, answer),
             (Ok(answer), Purpose::Reseed { fold_only_on_success }) => {
                 if answer.success || !fold_only_on_success {
-                    if let Err(e) = self.kernel.embedded.fold_answer(request.op, Arc::new(answer), Arc::default(), to) {
+                    if let Err(e) = self.kernel.embedded.fold_answer(request.op, Arc::new(answer), Arc::default(), to, None) {
                         self.revival_failed(to, BridgeError::Server(e));
                     }
                 }
@@ -2336,7 +2364,7 @@ impl ClientPort {
             self.state.lock().ops.insert(input, op);
         }
         if let Some(flight) = flight {
-            if let Err(e) = self.kernel.flights.claim(flight) {
+            if let Err(e) = flight.claim() {
                 self.out(ClientOut::failed_by(input, None, &e));
                 return;
             }
@@ -2366,7 +2394,7 @@ impl ClientPort {
         let Some((flight, mut job)) = waiting else {
             return self.out(ClientOut::failed(input, None, format!("an answer of {orbital} came for a job that is over")));
         };
-        let advance = job.answered(&self.kernel, from, orbital, ask, answer);
+        let advance = job.answered(&self.kernel, super::jobs::AnsweredBy { from, flight }, orbital, ask, answer);
         self.stepped(input, flight, job, advance);
     }
 

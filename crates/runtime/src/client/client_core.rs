@@ -1206,17 +1206,7 @@ impl ClientCore {
         }
         // Rows the client kernel holds are its own: a fold lands a server's rows there, not in the response it presents.
         if let Some(kernel) = self.driver.as_ref().map(|driver| driver.port().kernel()) {
-            let held: Vec<(String, Vec<Arc<Value>>)> = self
-                .schema
-                .orbitals
-                .iter()
-                .flat_map(|o| o.entity_refs())
-                .filter_map(|entity| match entity {
-                    orbital_core_base::schema::types::EntityRef::Inline(def) => kernel.held_rows(&def.name).map(|rows| (def.name.clone(), rows)),
-                    _ => None,
-                })
-                .collect();
-            self.entities.extend(held);
+            self.entities.extend(kernel.held_tables());
         }
 
         // The trait that produced each client effect: `clientEffectsByTrait` is the one spelling of source attribution.

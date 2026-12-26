@@ -244,13 +244,13 @@ fn enter_and_answer(kept_first: bool) -> orbital_core_runtime::embed::EmbeddedKe
         kept_answer = Some((flight, response, delivered));
     }
     for response in mount_answers {
-        browser.apply_server_response_since(&response, &std::collections::HashSet::new()).unwrap();
+        browser.apply_server_response_since(&response, &std::collections::HashSet::new(), None).unwrap();
     }
     for w in &mount.seeds {
         if let Some(f) = w.flight { browser.end_flight(f); }
     }
     if let Some((flight, response, delivered)) = kept_answer {
-        browser.apply_server_response_since(&response, &delivered).unwrap();
+        browser.apply_server_response_since(&response, &delivered, None).unwrap();
         browser.end_flight(flight);
     }
     browser

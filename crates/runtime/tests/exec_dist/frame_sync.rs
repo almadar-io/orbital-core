@@ -129,7 +129,7 @@ fn legs_of(client: &EmbeddedKernel, wire: &DispatchWire) -> Vec<Posted> {
 }
 
 fn fold(client: &EmbeddedKernel, posted: &Posted, answer: &EventResponse) {
-    client.apply_server_response_since(answer, &posted.delivered).unwrap();
+    client.apply_server_response_since(answer, &posted.delivered, None).unwrap();
 }
 
 /// Fold `answer` as a push and follow a resync it asks for with the host's `$FRAMES` answer, as every client does.
@@ -884,9 +884,9 @@ impl World {
 
     fn deliver(&mut self, message: Message) {
         let (applied, response) = match &message {
-            Message::Push(push) => (self.client.apply_server_response_since(push, &HashSet::new()).unwrap(), push.clone()),
+            Message::Push(push) => (self.client.apply_server_response_since(push, &HashSet::new(), None).unwrap(), push.clone()),
             Message::Answer(posted, answer) => {
-                let applied = self.client.apply_server_response_since(answer, &posted.delivered).unwrap();
+                let applied = self.client.apply_server_response_since(answer, &posted.delivered, None).unwrap();
                 if let Some(flight) = posted.flight {
                     self.client.end_flight(flight);
                 }
@@ -896,7 +896,7 @@ impl World {
         if let Some(resync) = applied.resync.or_else(|| self.client.frames_resync()) {
             let asked = EventRequest { client_id: Some(resync.session.clone()), frames_since: Some(resync.since), frames_protocol: 2, ..Default::default() };
             if let Ok(snapshot) = drive(&self.host, "Main", asked) {
-                self.client.apply_server_response_since(&snapshot, &HashSet::new()).unwrap();
+                self.client.apply_server_response_since(&snapshot, &HashSet::new(), None).unwrap();
             }
         }
         self.delivered.push(response);

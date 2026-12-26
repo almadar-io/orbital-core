@@ -84,6 +84,9 @@ pub struct HostAskCompletion {
     /// host's `{ ok }` against before the route fires (EXEC-DIST-13b).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
+    /// Set for an `os/` or `kv/` ask: its `{ ok }` reaches the route as `{ value, key }` (EXEC-QUEUE-10).
+    #[serde(default, rename = "osAnswer", skip_serializing_if = "Option::is_none")]
+    pub os_answer: Option<bool>,
 }
 
 impl HostAskCompletion {
@@ -115,6 +118,7 @@ impl HostAskCompletion {
             cancelled,
             on_message,
             reply,
+            os_answer: matches!(effect, Effect::Os { .. }).then_some(true),
         })
     }
 
@@ -139,6 +143,11 @@ impl HostAskCompletion {
             cancelled: text("cancelled")?,
             on_message: text("onMessage")?,
             reply: text("reply")?,
+            os_answer: match value.get_path("osAnswer").as_deref() {
+                None => None,
+                Some(Value::Bool(flag)) => Some(*flag),
+                Some(_) => return Err("host-ask tuple: completion osAnswer must be a boolean".to_string()),
+            },
         })
     }
 }
@@ -694,6 +703,7 @@ mod tests {
                 on_message: None,
                 cancelled: None,
                 reply: None,
+                os_answer: None,
             }),
         };
         roundtrip(
@@ -731,6 +741,7 @@ mod tests {
                     on_message: None,
                     cancelled: None,
                     reply: None,
+                    os_answer: None,
                 }),
             })
         );

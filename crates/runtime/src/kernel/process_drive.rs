@@ -3,6 +3,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::completion_route::{RouteEnd, RouteRun};
+use super::here_runner::{HereRunner, KernelAnswers};
 use super::owners::{CalledAnswer,ChildWait, HostHandle, OwnerRunner, YieldedTurn};
 use super::process::Sender;
 use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
@@ -522,11 +523,11 @@ impl RuntimeKernel {
             Asking::Turn(Turn::Ended(result)) => return self.end_held(message, runner, held, result),
             Asking::Turn(Turn::Yielded(continuation)) => (continuation, false),
             Asking::Turn(Turn::Parked(continuation)) => (continuation, true),
-            Asking::Asked(continuation, requests) if flight.is_none() => {
-                return self.park_held_on_host_asks(message, runner, held, continuation, requests);
-            }
             Asking::Asked(continuation, requests) => {
-                let Some((token, here)) = flight else { return self.end_held(message, runner, held, Err(DispatchError::Kernel(super::KernelError::Internal("a turn that answers every ask stopped on the host".to_string())))) };
+                if self.answered_here(&held, flight.is_some(), &requests) {
+                    return self.answer_without_io(message, runner, held, continuation, &requests);
+                }
+                let Some((token, here)) = flight else { return self.park_held_on_host_asks(message, held, continuation, requests) };
                 let (holds, frame) = (continuation.holds_process(), held.frame());
                 return here.park_asked(self, message, YieldedTurn::of(message, continuation, held), frame, crate::kernel::here_runner::HostAsk { token, holds, requests });
             }
@@ -534,15 +535,23 @@ impl RuntimeKernel {
         self.yield_held(message, held, continuation, parked);
     }
 
-    /// A turn stopped on host asks. A host that hears unposted turns takes every one, as it does a posted turn's; else
-    /// asks that never wait, and row asks the kernel is its own answerer of, are answered here and any other parks the
-    /// turn while they are answered off it (EXEC-CONC-3).
-    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
-        let hearer = held.program.upgrade().and_then(|program| program.host_runner()).filter(|here| here.hears_unposted());
+    /// Whether no host is asked for `requests`: rows this kernel holds are its own to answer, whoever posted the turn; an
+    /// ask that never waits is answered here when no host hears the turn (EXEC-CONC-3).
+    fn answered_here(&self, held: &Held, flighted: bool, requests: &[PendingRequest]) -> bool {
         let rows_here = self.io.kernel_answers();
-        if hearer.is_none() && requests.iter().all(|pending| pending.request.answers_without_io() || (rows_here && pending.request.is_row_ask())) {
-            return self.answer_without_io(message, runner, held, continuation, &requests);
-        }
+        let unheard = || !flighted && Self::unposted_hearer(held).is_none();
+        requests.iter().all(|pending| (rows_here && pending.request.is_row_ask()) || (pending.request.answers_without_io() && unheard()))
+    }
+
+    /// The host that hears the asks of a turn nobody posted.
+    fn unposted_hearer(held: &Held) -> Option<Arc<HereRunner>> {
+        held.program.upgrade().and_then(|program| program.host_runner()).filter(|here| here.hears_unposted())
+    }
+
+    /// A turn stopped on host asks. A host that hears unposted turns takes every one, as it does a posted turn's; else the
+    /// turn parks while they are answered off it (EXEC-CONC-3).
+    fn park_held_on_host_asks(&self, message: &crate::kernel::Turn<'_>, held: Held, continuation: DispatchContinuation, requests: Vec<PendingRequest>) {
+        let hearer = Self::unposted_hearer(&held);
         #[cfg(not(target_arch = "wasm32"))]
         let mut held = held;
         #[cfg(not(target_arch = "wasm32"))]
@@ -560,13 +569,15 @@ impl RuntimeKernel {
         self.park_on_host_asks(message, turn, frame, requests);
     }
 
-    /// Answer `requests`, none of which waits on I/O, on this thread and drive the cascade on.
+    /// Answer `requests`, none of which waits on I/O, on this thread and drive the cascade on. A row the kernel holds is
+    /// the kernel's answer, never the turn's host's.
     fn answer_without_io(&self, message: &crate::kernel::Turn<'_>, runner: &Arc<dyn OwnerRunner>, held: Held, continuation: DispatchContinuation, requests: &[PendingRequest]) {
         let replies = super::scheduler::off_budget(|| {
             let scope = &held.scope;
+            let rows_here = self.io.kernel_answers();
             let _unwound = message.answer_unwound(continuation.dispatch_id());
             let answering = Answering::of(AskId::mint(), continuation.dispatch_id(), message.own_mailbox().map(|mailbox| mailbox.pool), false);
-            requests.iter().map(|p| IoReply { id: p.id, answer: scope.answer(self, &answering, &p.request) }).collect()
+            requests.iter().map(|p| IoReply { id: p.id, answer: if rows_here && p.request.is_row_ask() { KernelAnswers.answer(self, &answering, &p.request) } else { scope.answer(self, &answering, &p.request) } }).collect()
         });
         match self.resume_as(message, continuation, replies) {
             Err(error) => self.end_held(message, runner, held, Err(error)),

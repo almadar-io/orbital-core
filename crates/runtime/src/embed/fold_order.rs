@@ -1,6 +1,6 @@
-//! The client role's open flights (EXEC-CONC-8): a dispatch that owes the host a leg opens a flight in the order the
-//! kernel ran it. The order the answers fold in is the client port's own (`client_kernel.rs`, `Order`); this set only
-//! names the flights still open, for the resync gate and the predictions a flight's end closes.
+//! The client role's open flights (EXEC-CONC-8), the one registry of them: whatever owes the host an answer (a
+//! dispatch, a frame, a mount, a flight a host opened) is open here until that answer folded or was given up on. The
+//! resync gate and a live push's wait read it (EXEC-DIST-7, EXEC-DIST-9). The order answers fold in is `legs.rs`'s.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
@@ -23,12 +23,12 @@ struct Open {
 }
 
 #[derive(Default)]
-pub(super) struct FoldOrder {
+pub(crate) struct FoldOrder {
     state: Mutex<Open>,
 }
 
 impl FoldOrder {
-    pub(super) fn open(&self) -> u64 {
+    pub(crate) fn open(&self) -> u64 {
         let mut s = self.state.lock();
         let flight = s.next_flight;
         s.next_flight += 1;
@@ -37,12 +37,24 @@ impl FoldOrder {
     }
 
     /// The flight ended (its legs are folded, or the host gave up on them).
-    pub(super) fn end(&self, flight: u64) -> bool {
+    pub(crate) fn end(&self, flight: u64) -> bool {
         self.state.lock().open.remove(&flight)
     }
 
-    pub(super) fn open_count(&self) -> usize {
-        self.state.lock().open.len()
+    /// The number the next flight opens under: every flight opened before now is below it.
+    pub(crate) fn next(&self) -> u64 {
+        self.state.lock().next_flight
+    }
+
+    /// Whether a flight opened before `flight` still owes an answer: only such a flight's answer can close a gap below
+    /// what `flight`'s own answer holds. `None` names a fold of no flight, which every open flight came before.
+    pub(crate) fn open_before(&self, flight: Option<u64>) -> bool {
+        self.state.lock().open.first().is_some_and(|oldest| flight.is_none_or(|flight| *oldest < flight))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn newest(&self) -> Option<u64> {
+        self.state.lock().open.last().copied()
     }
 
     /// Every open flight ends: a host that posts and folds synchronously has no overlapping dispatch.

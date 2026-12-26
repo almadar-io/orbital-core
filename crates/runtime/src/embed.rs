@@ -7,7 +7,7 @@ use std::prelude::v1::*;
 
 pub mod eval_wire;
 mod client_gpu;
-mod fold_order;
+pub(crate) mod fold_order;
 pub mod host_port;
 pub mod memory;
 pub mod server;
@@ -418,6 +418,7 @@ impl Folding {
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
         from: LegResidence,
+        flight: Option<u64>,
     ) -> Result<AppliedWire, String> {
         let stale = turn.stale_host_paints(response);
         let mut host_paints: Vec<ClientEffectByTrait> = response
@@ -448,8 +449,8 @@ impl Folding {
             }
             merged.frames = Some(painted);
         }
-        // A gap is asked for only while no other flight's answer could still close it (EXEC-DIST-7).
-        let resync = (self.fold_order.open_count() <= 1)
+        // A gap is asked for only once no flight opened before this one can still close it (EXEC-DIST-7).
+        let resync = (!self.fold_order.open_before(flight))
             .then(|| frames.resync.and_then(|resync| self.kernel.claim_resync(resync)).or_else(|| self.kernel.frames_gap()))
             .flatten();
         let wire = self.applied_wire(turn, outcomes, merged, false, &frames.host_left)?;
@@ -1182,7 +1183,7 @@ impl EmbeddedKernel {
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        let mut applied = self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()), LegResidence::Server);
+        let mut applied = self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()), LegResidence::Server, None);
         self.fold_order.end_all();
         if let Ok(applied) = &mut applied {
             applied.resync = applied.resync.take().or_else(|| self.kernel.frames_gap());
@@ -1193,7 +1194,11 @@ impl EmbeddedKernel {
     /// The `framesSince` this client owes now (EXEC-DIST-7): a delta is held behind a gap and no flight is open whose
     /// answer could close it. A host that ends flights itself asks after each [`Self::end_flight`].
     pub fn frames_resync(&self) -> Option<crate::kernel::FramesResync> {
-        (self.fold_order.open_count() == 0).then(|| self.kernel.frames_gap()).flatten()
+        (!self.fold_order.open_before(None)).then(|| self.kernel.frames_gap()).flatten()
+    }
+
+    pub(crate) fn fold_order(&self) -> &Arc<fold_order::FoldOrder> {
+        &self.fold_order
     }
 
     /// Each session record this client holds, as the resync that asks for its frames since the version held.
@@ -1218,15 +1223,27 @@ impl EmbeddedKernel {
     /// [`Self::apply_server_response`] is for an answer: another client's persist reaches its declared listeners here.
     pub fn apply_peer_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        let applied = self.fold_emit(None, emitted, fold_order::EmitOrigin::Peer);
+        let applied = self.fold_peer_emit(emitted);
         self.fold_order.end_all();
         applied
+    }
+
+    /// [`Self::apply_peer_emit`] for the client port, which ends its own flights.
+    pub(crate) fn fold_peer_emit(&self, emitted: EmittedEvent) -> Result<AppliedWire, String> {
+        let _call = self.kernel.host_drain();
+        self.fold_emit(None, emitted, fold_order::EmitOrigin::Peer)
+    }
+
+    /// [`Self::apply_origin_emit`] for the client port.
+    pub(crate) fn fold_origin_emit(&self, op: Option<crate::kernel::OpId>, emitted: EmittedEvent) -> Result<AppliedWire, String> {
+        let _call = self.kernel.host_drain();
+        self.fold_emit(op, emitted, fold_order::EmitOrigin::Own)
     }
 
     /// [`Self::apply_peer_emit`] for a live message of this client's own running call (its emitter's own arm ran as that call's progress dispatch).
     pub fn apply_origin_emit(&self, op: Option<crate::kernel::OpId>, emitted: EmittedEvent) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        let applied = self.fold_emit(op, emitted, fold_order::EmitOrigin::Own);
+        let applied = self.fold_origin_emit(op, emitted);
         self.fold_order.end_all();
         applied
     }
@@ -1318,29 +1335,31 @@ impl EmbeddedKernel {
     }
 
     /// Fold a server response (an answer or a push), skipping every `(trait, event)` in
-    /// `already_delivered`: its delta folds by version into what the client acknowledged.
+    /// `already_delivered`: its delta folds by version into what the client acknowledged. `flight` is the one it answers.
     pub fn apply_server_response_since(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
+        flight: Option<u64>,
     ) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()), LegResidence::Server)
+        self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()), LegResidence::Server, flight)
     }
 
     /// [`Self::apply_server_response_since`] for a caller that hands the answer over: the whole fold is one message of
-    /// the program. `from` is the kernel that answered ([`Self::leg_destination`]).
+    /// the program. `from` is the kernel that answered ([`Self::leg_destination`]), `flight` the one the answer settles.
     pub(crate) fn fold_answer(
         &self,
         op: Option<crate::kernel::OpId>,
         response: Arc<EventResponse>,
         already_delivered: Arc<HashSet<(String, String)>>,
         from: LegResidence,
+        flight: Option<u64>,
     ) -> Result<AppliedWire, String> {
         let folding = self.folding();
         let turn = self.kernel.program_turn();
         let _op = op.map(|op| turn.enter_op(op));
-        turn.as_message(move |turn| folding.answer(turn, &response, &already_delivered, from))
+        turn.as_message(move |turn| folding.answer(turn, &response, &already_delivered, from, flight))
             .map_err(|e| e.to_string())?
     }
 

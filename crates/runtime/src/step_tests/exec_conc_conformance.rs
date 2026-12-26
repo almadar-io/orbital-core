@@ -502,7 +502,7 @@ mod client_fold_order {
         kernel.apply_server_response(&answer(), &HashSet::new()).unwrap();
         assert!(!kernel.end_flight(first) && !kernel.end_flight(second), "the synchronous fold already ended both");
         let third = flight(&kernel, "ADD");
-        kernel.apply_server_response_since(&answer(), &HashSet::new()).unwrap();
+        kernel.apply_server_response_since(&answer(), &HashSet::new(), None).unwrap();
         assert!(kernel.end_flight(third), "no stale flight stands in front of the next dispatch's");
     }
 

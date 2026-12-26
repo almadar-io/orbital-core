@@ -1028,6 +1028,8 @@ impl crate::kernel::Turn<'_> {
             Some(subject_user(&subject, Some(&row)))
         } else {
             let io = self.step_io();
+            // A sign-in asks the store, never an earlier step's copy of the row.
+            io.forget_reads(&decl.name);
             // A row its store answers now is held against the writes counted before the ask (EXEC-IDENTITY-1).
             if let Some(run) = self.run_identity().filter(|_| !io.rereads(&decl.name, &subject)) {
                 run.note_row_ask(&subject, self.kernel().records.identity_writes());

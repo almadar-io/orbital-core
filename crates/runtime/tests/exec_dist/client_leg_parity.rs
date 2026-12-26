@@ -273,8 +273,8 @@ impl Web {
         }
     }
 
-    fn fold(&self, _flight: u64, answer: EventResponse, already: &[(String, String)]) -> AppliedWire {
-        match self.client.apply_server_response_since(&answer, &already.iter().cloned().collect()) {
+    fn fold(&self, flight: u64, answer: EventResponse, already: &[(String, String)]) -> AppliedWire {
+        match self.client.apply_server_response_since(&answer, &already.iter().cloned().collect(), Some(flight)) {
             Ok(applied) => applied,
             Err(e) => panic!("the fold failed: {e}"),
         }
