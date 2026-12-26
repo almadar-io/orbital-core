@@ -431,6 +431,23 @@ fn a_guests_program_is_read_by_its_handle_not_the_openers() {
 }
 
 #[test]
+fn a_second_program_self_of_a_guest_shares_the_first_answer() {
+    let (kernel, _, _) = opened();
+    let read = || {
+        crate::support::door::run(&kernel.program_turn(), "Opener", None, "READ_PROGRAM", Value::Null).unwrap();
+        kernel.program_turn().snapshot_trait("Opener", None).entity.get("got").cloned().expect("program/self answered")
+    };
+    let (first, second) = (read(), read());
+    match (&first, &second) {
+        (Value::Object(a), Value::Object(b)) => assert!(
+            orbital_core_base::value::Shared::ptr_eq(a, b),
+            "the second answer is a clone of the first, not a new serialization"
+        ),
+        other => panic!("program/self answers an object: {other:?}"),
+    }
+}
+
+#[test]
 fn control_the_program_of_an_unknown_guest_is_refused_by_name() {
     let (kernel, _, _) = opened();
     let after = run(&kernel, "STRAY_PROGRAM");

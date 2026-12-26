@@ -131,6 +131,9 @@ struct TickSeed {
     due: bool,
     /// The kernel that fired it judged it ([`RuntimeKernel::judged_where_fired`]): it is not judged again.
     judged: bool,
+    /// A browser frame's firing: the frame seals its own writes and takes its emits through the cascade itself, one tick
+    /// after the other (K5).
+    caller_cascades: bool,
 }
 
 struct SeedPlan {
@@ -231,7 +234,8 @@ impl RuntimeKernel {
 }
 
 pub(crate) struct DispatchRun {
-    trace_seeds: Vec<crate::dispatch_trace::TraceSeed>,
+    /// What the dispatch's trace says it began from: `None` where nobody asked for it when the run started.
+    trace_seeds: Option<Vec<crate::dispatch_trace::TraceSeed>>,
     plans: VecDeque<SeedPlan>,
     /// The `$MOUNT` deliveries of a route mount (EXEC-SEED-7): they settle, asks included, before the first seed begins its own step.
     preamble: Option<Box<Preamble>>,

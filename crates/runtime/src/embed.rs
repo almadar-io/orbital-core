@@ -420,6 +420,8 @@ impl Folding {
         from: LegResidence,
         flight: Option<u64>,
     ) -> Result<AppliedWire, String> {
+        let kept = turn.without_left_visits(response, flight);
+        let response = kept.as_ref().unwrap_or(response);
         let stale = turn.stale_host_paints(response);
         let mut host_paints: Vec<ClientEffectByTrait> = response
             .client_effects_by_trait
@@ -580,6 +582,7 @@ impl EmbeddedKernel {
         let trait_owners = TraitOwners::from_kernel(&kernel);
         let gpu = std::sync::Arc::new(client_gpu::ClientGpu::default());
         kernel.set_direct_os(Some(gpu.clone() as std::sync::Arc<dyn crate::resumable::DirectOs>));
+        let fold_order = Arc::new(fold_order::FoldOrder::counting(Arc::clone(&kernel.flights_opened)));
         Self {
             kernel,
             entities,
@@ -588,7 +591,7 @@ impl EmbeddedKernel {
             frame_effect_results: std::sync::atomic::AtomicBool::new(false),
             browser_store: std::sync::atomic::AtomicBool::new(false),
             stored: Mutex::default(),
-            fold_order: Arc::default(),
+            fold_order,
             entered: Mutex::new(std::collections::BTreeMap::new()),
             mount_key: Mutex::new(None),
             departed: Mutex::new(None),
@@ -1346,6 +1349,11 @@ impl EmbeddedKernel {
         self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()), LegResidence::Server, flight)
     }
 
+    /// `answer` as it may still land: without what it says for a trait whose visit ended since `flight` opened.
+    pub(crate) fn answer_in_visit(&self, answer: &Arc<EventResponse>, flight: Option<u64>) -> Arc<EventResponse> {
+        self.kernel.program_turn().without_left_visits(answer, flight).map_or_else(|| Arc::clone(answer), Arc::new)
+    }
+
     /// [`Self::apply_server_response_since`] for a caller that hands the answer over: the whole fold is one message of
     /// the program. `from` is the kernel that answered ([`Self::leg_destination`]), `flight` the one the answer settles.
     pub(crate) fn fold_answer(
@@ -1747,8 +1755,9 @@ impl EmbeddedKernel {
         self.record_page_mount(&traits)?;
         turn.remount_traits(traits.clone());
         let mut entered = self.entered.lock();
-        let gone = std::mem::take(&mut *entered);
-        Ok(self.release_legs(gone.into_iter().filter(|(name, _)| !traits.contains(name))))
+        let gone: Vec<(String, String)> = std::mem::take(&mut *entered).into_iter().filter(|(name, _)| !traits.contains(name)).collect();
+        turn.end_visits(&gone.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
+        Ok(self.release_legs(gone))
     }
 
     /// The page identified by `mount_key` now holds `traits`, opened at `route_path` (`None`: no route, nothing seeded).
@@ -1757,7 +1766,7 @@ impl EmbeddedKernel {
     /// seeds the kernel mounts them by (route order, a child awaiting its composer left out), and the traits entered
     /// earlier that are no longer in the set leave. Every leave carries the leg that releases the trait on its host.
     /// A key re-entered right after [`Self::leave`] with no other page between is the same mount continuing: the traits it
-    /// had entered are entered again without their seeds, so a lifecycle event never runs twice for one mount.
+    /// had entered are entered again as they stood, without their seeds, so nothing starts over and a lifecycle event never runs twice for one mount.
     /// A page entered under another bound locale than the one it was mounted under is a new mount (EXEC-SEED-9).
     pub fn enter(&self, route_path: Option<&str>, mount_key: &str, traits: Vec<String>) -> Result<Entered, String> {
         let _call = self.kernel.host_drain();
@@ -1773,14 +1782,18 @@ impl EmbeddedKernel {
         }
         let resumed = match self.departed.lock().take() {
             Some((key, held)) if key == mount_key => held,
-            _ => std::collections::BTreeMap::new(),
+            Some((_, held)) => {
+                turn.end_visits(&held.into_keys().filter(|name| !traits.contains(name)).collect::<Vec<_>>());
+                std::collections::BTreeMap::new()
+            }
+            None => std::collections::BTreeMap::new(),
         };
-        let fresh = self.mount_key.lock().replace(mount_key.to_string()).as_deref() != Some(mount_key);
-        let mut left = if fresh { self.remount(traits.clone())? } else { Vec::new() };
         let resumed: Vec<String> = resumed.into_keys().filter(|name| traits.contains(name)).collect();
+        let fresh = self.mount_key.lock().replace(mount_key.to_string()).as_deref() != Some(mount_key);
+        let mut left = if fresh && resumed.is_empty() { self.remount(traits.clone())? } else { Vec::new() };
         if !resumed.is_empty() {
+            self.record_page_mount(&resumed)?;
             self.entered.lock().extend(owned.iter().filter(|(name, _)| resumed.contains(name)).cloned());
-            turn.unmount_traits(resumed.clone());
         }
         let (entering, leaving) = {
             let mut entered = self.entered.lock();
@@ -1790,6 +1803,7 @@ impl EmbeddedKernel {
             entered.extend(owned);
             (entering, leaving)
         };
+        turn.end_visits(&leaving.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
         left.extend(self.unmount_owned(leaving));
         if !entering.is_empty() {
             self.mount(entering.clone())?;

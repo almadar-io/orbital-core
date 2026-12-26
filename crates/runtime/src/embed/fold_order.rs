@@ -6,6 +6,8 @@ use std::prelude::v1::*;
 
 use orbital_core_base::sync::Mutex;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Who has already run an emit that is delivered to its listeners alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +20,8 @@ pub(super) enum EmitOrigin {
 
 #[derive(Default)]
 struct Open {
-    next_flight: u64,
+    /// The kernel's count of flights opened: a visit that ends is stamped with it.
+    next_flight: Arc<AtomicU64>,
     open: BTreeSet<u64>,
 }
 
@@ -28,10 +31,13 @@ pub(crate) struct FoldOrder {
 }
 
 impl FoldOrder {
+    pub(crate) fn counting(next_flight: Arc<AtomicU64>) -> Self {
+        Self { state: Mutex::new(Open { next_flight, open: BTreeSet::new() }) }
+    }
+
     pub(crate) fn open(&self) -> u64 {
         let mut s = self.state.lock();
-        let flight = s.next_flight;
-        s.next_flight += 1;
+        let flight = s.next_flight.fetch_add(1, Ordering::SeqCst);
         s.open.insert(flight);
         flight
     }
@@ -43,7 +49,7 @@ impl FoldOrder {
 
     /// The number the next flight opens under: every flight opened before now is below it.
     pub(crate) fn next(&self) -> u64 {
-        self.state.lock().next_flight
+        self.state.lock().next_flight.load(Ordering::SeqCst)
     }
 
     /// Whether a flight opened before `flight` still owes an answer: only such a flight's answer can close a gap below

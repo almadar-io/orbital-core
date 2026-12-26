@@ -267,10 +267,11 @@ impl RuntimeKernel {
     /// The edge a dispatch nested in place on the program's kernel would wait on: the asking step and the store call.
     fn nested_store_crossing(parked: &DispatchContinuation, key: &str) -> crate::kernel::owners::NestedCrossing {
         let asking = Self::asking_run(parked);
-        let (trait_name, row) = match (asking.run.provisional.as_deref().and_then(super::ParkedCommit::commit), asking.run.trace_seeds.first()) {
-            (Some(step), _) => (step.trait_name.clone(), Some(step.entity_id.clone())),
-            (None, Some(seed)) => (seed.trait_name.clone(), seed.entity_id.clone()),
-            (None, None) => (String::new(), None),
+        let (trait_name, row) = match (asking.run.provisional.as_deref().and_then(super::ParkedCommit::commit), &asking.run.seed, asking.run.plans.front()) {
+            (Some(step), ..) => (step.trait_name.clone(), Some(step.entity_id.clone())),
+            (None, Some(seed), _) => (seed.seed_scopes.first().cloned().unwrap_or_default(), Some(seed.eid.clone())),
+            (None, None, Some(plan)) => (plan.trait_name.clone(), plan.entity_id.clone()),
+            (None, None, None) => (String::new(), None),
         };
         let driver = asking.store.as_ref().map_or("", |leg| leg.ask.driver.as_str());
         crate::kernel::owners::NestedCrossing { trait_name, row, to: format!("store driver {driver} (ask {key})"), from: "program".to_string() }
@@ -355,6 +356,7 @@ impl RuntimeKernel {
                 all_rows: entity_id.is_none(),
                 due,
                 judged: false,
+                caller_cascades: false,
             }),
             program: false,
         }
@@ -1124,6 +1126,11 @@ impl crate::kernel::Turn<'_> {
         self.contain_dispatch(move || self.start_dispatch_tick_uncontained(trait_name, entity_id, tick_name, false))
     }
 
+    /// One firing on the instance `entity_id`, its emits left to the caller ([`TickSeed::caller_cascades`]).
+    pub(crate) fn start_tick_step(&self, trait_name: &str, entity_id: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.contain_dispatch(move || self.start_tick(trait_name, Some(entity_id), tick_name, false, true))
+    }
+
     /// The write leg of a firing another kernel judged ([`RuntimeKernel::judged_where_fired`]): its effects run on the
     /// instance and row it carried.
     pub(crate) fn start_judged_tick(&self, trait_name: &str, entity_id: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
@@ -1151,6 +1158,10 @@ impl crate::kernel::Turn<'_> {
         tick_name: &str,
         firing: bool,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.start_tick(trait_name, entity_id, tick_name, firing, false)
+    }
+
+    fn start_tick(&self, trait_name: &str, entity_id: Option<&str>, tick_name: &str, firing: bool, caller_cascades: bool) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         if self.kernel().is_armed_tick(tick_name) {
             return self.start_armed_events(trait_name, tick_name, firing);
@@ -1165,7 +1176,7 @@ impl crate::kernel::Turn<'_> {
             return Err(DispatchError::Kernel(KernelError::TickNotFound { trait_name: trait_name.to_string(), tick: tick_name.to_string() }));
         };
         drop(defs);
-        let due = self.kernel().take_due_rows(trait_name, tick_name, self.kernel().clock_now());
+        let due = self.kernel().take_due_rows(trait_name, tick_name, self.kernel().clock_now(), entity_id);
         // EXEC-TICK-9: a deadline tick over the trait's rows steps only the rows whose instant has come, never every row,
         // each in the session that armed it; a row a scheduler owns fires there (EXEC-CONC-10).
         if !(deadline && entity_id.is_none()) {
@@ -1175,7 +1186,11 @@ impl crate::kernel::Turn<'_> {
             };
             let plan = || RuntimeKernel::tick_plan(trait_name, entity_id, tick_name, firing);
             let Some(sessions) = sessions else {
-                let run = self.run_of(vec![plan()]);
+                let mut plan = plan();
+                if let Some(tick) = plan.tick.as_mut() {
+                    tick.caller_cascades = caller_cascades;
+                }
+                let run = self.run_of(vec![plan]);
                 return self.drive_entry(RuntimeKernel::continuation_of(run));
             };
             // A viewer's beat is a message to its own process (no rows: every row); only the program's own steps here.
@@ -1541,15 +1556,9 @@ impl crate::kernel::Turn<'_> {
                 self.kernel().hop_of(super::hop::HopKind::Door, Some(op), process, facts);
             }
         }
+        let seeds = || plans.iter().map(|p| crate::dispatch_trace::TraceSeed { trait_name: p.trait_name.clone(), entity_id: p.entity_id.clone(), event: p.event_name.clone() }).collect();
         let mut run = DispatchRun {
-            trace_seeds: plans
-                .iter()
-                .map(|p| crate::dispatch_trace::TraceSeed {
-                    trait_name: p.trait_name.clone(),
-                    entity_id: p.entity_id.clone(),
-                    event: p.event_name.clone(),
-                })
-                .collect(),
+            trace_seeds: (self.kernel().settings.trace_switch.wanted() || (peaks_tracked() && tracing::enabled!(target: "almadar:runtime:mem", tracing::Level::DEBUG))).then(seeds),
             plans: plans.into(),
             preamble: None,
             seed: None,
@@ -1642,7 +1651,7 @@ impl crate::kernel::Turn<'_> {
         let recorded_steps = if holding { self.kernel().take_trace_steps(run.origin.seq) } else { None };
         self.kernel().end_dispatch_mem(run.dispatch_id());
         if let Some(peak_bytes) = run.context.peak().and_then(DispatchPeak::close) {
-            let seed = run.trace_seeds.first();
+            let seed = run.trace_seeds.as_ref().and_then(|seeds| seeds.first());
             tracing::debug!(
                 target: "almadar:runtime:mem",
                 trait_name = seed.map_or("", |s| s.trait_name.as_str()),
@@ -1651,9 +1660,8 @@ impl crate::kernel::Turn<'_> {
                 "dispatch peak"
             );
         }
-        if run.context.is_called() || !wanted {
-            return;
-        }
+        // A run that began before anyone asked for the trace is not part of it.
+        let Some(seeds) = run.trace_seeds.as_ref().filter(|_| wanted && !run.context.is_called()) else { return };
         let Some(observer) = self.kernel().settings.dispatch_observer.get() else {
             return;
         };
@@ -1686,7 +1694,7 @@ impl crate::kernel::Turn<'_> {
         drop(defs);
         (observer.completed)(crate::dispatch_trace::DispatchTraceRecord {
             dispatch_id: run.origin.seq,
-            seeds: run.trace_seeds.clone(),
+            seeds: seeds.clone(),
             outcomes,
             error,
             steps: (observer.steps)().then(|| recorded_steps.unwrap_or_default()),

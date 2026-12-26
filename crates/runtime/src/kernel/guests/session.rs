@@ -237,12 +237,13 @@ impl crate::kernel::Turn<'_> {
     /// `program/self { guest }`: the program the guest was opened from, as its kernel registered it, so an opener reads
     /// it by handle instead of holding a copy.
     pub(in crate::kernel) fn program_of_guest(&self, handle: &Value) -> Result<Value, AgentPortFailure> {
-        let programs = self.guest(handle, "program/self")?.kernel.registered_programs();
-        match programs.as_slice() {
-            [program] => orbital_core_base::value_serialize::to_value(program.as_ref())
-                .map_err(|e| e.to_string())
+        let held = self.guest(handle, "program/self")?.kernel.program();
+        let mut programs = held.schemas.iter();
+        match (programs.next(), programs.next()) {
+            (Some((key, program)), None) => held
+                .program_value(key, program)
                 .map_err(|e| AgentPortFailure::plain(format!("program/self: the guest's program does not serialize: {e}"))),
-            other => Err(AgentPortFailure::plain(format!("program/self: the guest holds {} programs, not one", other.len()))),
+            _ => Err(AgentPortFailure::plain(format!("program/self: the guest holds {} programs, not one", held.schemas.len()))),
         }
     }
 }

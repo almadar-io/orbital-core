@@ -5,12 +5,9 @@ use super::*;
 impl RuntimeKernel {
     /// The key of the frame `trait_name` reads: its own name, or the shared entity's group key.
     pub fn trait_frame_key(&self, trait_name: &str) -> String {
-        let entity_type = self
-            .program().trait_definitions
-            .get(trait_name)
-            .and_then(|d| d.linked_entity.clone())
-            .unwrap_or_else(|| trait_name.to_string());
-        self.frame_key_for(trait_name, &entity_type).into_owned()
+        let program = self.program();
+        let entity_type = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
+        self.frame_key_for(trait_name, entity_type).into_owned()
     }
 
     /// The key of the frame `trait_name` reads when it is bound to `entity_type`.
@@ -72,11 +69,6 @@ impl RuntimeKernel {
         let def = defs.get(entity_type).filter(|d| d.shared)?;
         let names = crate::entity_access::intrinsic_field_names(def);
         (!names.is_empty()).then_some(names)
-    }
-
-    /// The slot holding `trait_name`'s own `@intrinsic` fields of a `[shared]` entity: the trait's own frame key.
-    pub(super) fn own_frame_slot(&self, trait_name: &str, entity_id: &str) -> (String, String) {
-        (trait_name.to_string(), entity_id.to_string())
     }
 
     /// `fields` split into what the `[shared]` frame holds and what `trait_name`'s own frame holds.
@@ -232,17 +224,6 @@ impl crate::kernel::Turn<'_> {
         self.read_entity_under(&self.kernel().frame_key_for(trait_name, entity_type), trait_name, entity_type, entity_id)
     }
 
-    /// [`Self::read_trait_entity`] for the frame slot already found.
-    pub(super) fn read_trait_entity_at(
-        &self,
-        slot: &(String, String),
-        trait_name: &str,
-        entity_type: &str,
-        entity_id: &str,
-    ) -> SharedEntity {
-        self.read_entity_under(&slot.0, trait_name, entity_type, entity_id)
-    }
-
     /// A trait's `@entity` with its frame found under `key`.
     fn read_entity_under(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) -> SharedEntity {
         self.stamp_new_instance(key, trait_name, entity_type, entity_id);
@@ -260,11 +241,11 @@ impl crate::kernel::Turn<'_> {
         self.unframed_entity_under(&self.kernel().frame_key_for(trait_name, entity_type), trait_name, entity_type, entity_id)
     }
 
-    /// The store row `trait_name`'s instance at frame `slot` reads under its frame, as the store holds it.
-    pub(super) fn instance_row_at(&self, trait_name: &str, slot: &(String, String), entity_type: &str, entity_id: &str) -> Option<Arc<Value>> {
-        let carried = self.carried_row(trait_name, &slot.0, &slot.1);
+    /// The store row `trait_name`'s instance under frame `key` reads under its frame, as the store holds it.
+    pub(super) fn instance_row_at(&self, trait_name: &str, key: &str, entity_type: &str, entity_id: &str) -> Option<Arc<Value>> {
+        let carried = self.carried_row(trait_name, key, entity_id);
         let row_id = carried.as_deref().unwrap_or(store_row_id(entity_id));
-        self.step_io().read(entity_type, row_id).ok()
+        crate::entity_source::EntitySource::find(&self.step_io(), entity_type, row_id).ok().flatten()
     }
 
     /// [`Self::unframed_trait_entity`] for the frame found under `key`.
@@ -275,11 +256,9 @@ impl crate::kernel::Turn<'_> {
             .cloned()
             .unwrap_or_default();
         let row_id = self.carried_row(trait_name, key, entity_id);
-        let Some(row) = self
-            .step_io()
-            .read(entity_type, row_id.as_deref().unwrap_or(store_row_id(entity_id)))
-            .ok()
-        else {
+        // `find`, not `read`: an absent row is dropped here, so no error text is built for it.
+        let found = crate::entity_source::EntitySource::find(&self.step_io(), entity_type, row_id.as_deref().unwrap_or(store_row_id(entity_id)));
+        let Some(row) = found.ok().flatten() else {
             return defaults;
         };
         if let Some(hit) = self.with_frames(trait_name, entity_id, |frames| frames.row_merge_at(key, entity_id, &row, &defaults)) {
@@ -340,12 +319,18 @@ impl crate::kernel::Turn<'_> {
 
     /// The trait's `@entity` as the step about to run reads it, as the kernel holds it.
     pub(super) fn step_frame(&self, trait_name: &str, entity_id: &str) -> SharedEntity {
-        let entity_type = self
-            .kernel().program().trait_definitions
-            .get(trait_name)
-            .and_then(|d| d.linked_entity.clone())
-            .unwrap_or_else(|| trait_name.to_string());
-        self.read_trait_entity(trait_name, &entity_type, entity_id)
+        let program = self.kernel().program();
+        let entity_type = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
+        self.read_trait_entity(trait_name, entity_type, entity_id)
+    }
+
+    /// Every ask [`Self::step_frame`] makes, without laying the frame over the row for a caller that reads neither.
+    pub(super) fn ask_step_row(&self, trait_name: &str, entity_id: &str) {
+        let program = self.kernel().program();
+        let entity_type = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
+        let key = self.kernel().frame_key_for(trait_name, entity_type);
+        self.stamp_new_instance(&key, trait_name, entity_type, entity_id);
+        self.unframed_entity_under(&key, trait_name, entity_type, entity_id);
     }
 
     /// Merge `set` writes into a trait's frame; the row store is never touched.
@@ -397,13 +382,10 @@ impl crate::kernel::Turn<'_> {
 
     /// The entity `trait_name`'s frames hold for `eid`, shared and uncopied; null when no frame holds it.
     pub(super) fn held_frame_entity(&self, trait_name: &str, eid: &str) -> SharedEntity {
-        let entity_type = self
-            .kernel().program().trait_definitions
-            .get(trait_name)
-            .and_then(|d| d.linked_entity.clone())
-            .unwrap_or_else(|| trait_name.to_string());
-        let key = self.kernel().frame_key_for(trait_name, &entity_type);
-        let intrinsic = self.kernel().shared_intrinsic_fields(&entity_type).is_some();
+        let program = self.kernel().program();
+        let entity_type = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
+        let key = self.kernel().frame_key_for(trait_name, entity_type);
+        let intrinsic = self.kernel().shared_intrinsic_fields(entity_type).is_some();
         self.with_frames(trait_name, eid, |frames| {
             let shared = frames.get_at(&key, eid);
             let own = intrinsic.then(|| frames.get_at(trait_name, eid)).flatten();

@@ -143,6 +143,22 @@ impl Default for NavPages {
 }
 
 impl ProgramSnapshot {
+    /// The program registered under `key` as a value: serialized on the first ask, shared by every later one.
+    pub(crate) fn program_value(
+        &self,
+        key: &str,
+        schema: &Arc<OrbitalSchema>,
+    ) -> Result<orbital_core_base::value::Value, String> {
+        if let Some((held, value)) = self.program_values.read().get(key) {
+            if Arc::ptr_eq(held, schema) {
+                return Ok(value.clone());
+            }
+        }
+        let value = orbital_core_base::value_serialize::to_value(schema.as_ref()).map_err(|e| e.to_string())?;
+        self.program_values.write().insert(key.to_string(), (Arc::clone(schema), value.clone()));
+        Ok(value)
+    }
+
     /// The draft a registration builds on: every table of this snapshot, no cache.
     pub(crate) fn next(&self) -> Self {
         Self {

@@ -612,15 +612,9 @@ impl crate::kernel::Turn<'_> {
                 .map(|(key, schema)| (key.clone(), std::sync::Arc::clone(schema)))
                 .ok_or_else(|| format!("program/self: '{orbital}' belongs to no registered program"))?
         };
-        if let Some((held, value)) = program.program_values.read().get(&key) {
-            if std::sync::Arc::ptr_eq(held, &schema) {
-                return Ok(value.clone());
-            }
-        }
-        let value = orbital_core_base::value_serialize::to_value(schema.as_ref())
-            .map_err(|e| format!("program/self: the program does not serialize: {e}"))?;
-        program.program_values.write().insert(key, (schema, value.clone()));
-        Ok(value)
+        program
+            .program_value(&key, &schema)
+            .map_err(|e| format!("program/self: the program does not serialize: {e}"))
     }
 
     fn run_dispatch(&self, effect: &Effect, args: &[Value]) -> EffectResult {

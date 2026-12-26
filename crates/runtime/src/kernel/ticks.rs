@@ -3,7 +3,9 @@
 use super::*;
 use super::drawing::Painted;
 use super::owners::DueTickSent;
+use super::scheduler::host_wait::{keep_value, take_value, EntryValue};
 use super::viewer_dispatch::{DispatchName, KernelEntry};
+use crate::resumable::{DispatchOutcomes, Progress};
 use orbital_core_base::agent_ports::AgentPortFailure;
 
 /// One row a firing of a tick covers: the row it frames (none for a `[runtime]` entity with no rows) and the entity id
@@ -12,6 +14,13 @@ use orbital_core_base::agent_ports::AgentPortFailure;
 pub struct TickRow {
     pub entity_id: Option<String>,
     pub state_entity: String,
+}
+
+/// A frame tick once its message ended: what the frame takes from it, or, where the step parked on an ask, what that
+/// answer still needs.
+enum SteppedTick {
+    Done(TickDispatch),
+    Parked { eid: String, pre_tick_row: SharedEntity },
 }
 
 impl RuntimeKernel {
@@ -529,7 +538,7 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    /// The tick's own effects only: no emit of it has run through the cascade yet ([`Self::dispatch_tick_emits`]).
+    /// The tick's own effects only, through the one tick start (EXEC-TICK-1): no emit of it has run through the cascade yet ([`Self::dispatch_tick_emits`]).
     /// A host frame seals each tick's own writes against the view record before that tick's cascade reads them,
     /// keeping the server-role order: one tick's own effects, then its cascade, then the next tick (K5).
     pub(crate) fn dispatch_tick_own(
@@ -549,31 +558,53 @@ impl crate::kernel::Turn<'_> {
         tick_name: &str,
         client_id: Option<&str>,
     ) -> Result<TickDispatch, KernelError> {
-        let (trait_name, entity_id, tick_name, client_id) = (trait_name.to_string(), entity_id.map(str::to_string), tick_name.to_string(), client_id.map(str::to_string));
-        self.host_entry()?.value_tick(trait_name, tick_name, move |kernel, trait_name, tick_name| kernel.dispatch_tick_own_in_turn(&trait_name, entity_id.as_deref(), &tick_name, client_id.as_deref()))
+        let stepped: EntryValue<SteppedTick> = Arc::default();
+        let (put, entity_id) = (Arc::clone(&stepped), entity_id.map(str::to_string));
+        let outcomes = self.host_entry()?.tick(trait_name.to_string(), tick_name.to_string(), move |turn, trait_name, tick_name| {
+            turn.kernel().ensure_trait_loaded(&trait_name)?;
+            let Some(eid) = entity_id.or_else(|| turn.kernel().fired_instance(&trait_name).map(str::to_string)) else {
+                return Err(KernelError::Internal(format!("tick {tick_name} of {trait_name} steps each of its rows, and this firing names none")).into());
+            };
+            // The leg replays the tick from the pre-tick row, so the store applies its writes once.
+            // Held shared: only a tick that makes a leg copies it.
+            let pre_tick_row = turn.held_frame_entity(&trait_name, &eid);
+            match turn.start_tick_step(&trait_name, &eid, &tick_name)? {
+                Progress::Done(outcomes) => {
+                    let done = turn.tick_dispatched(&trait_name, &eid, &tick_name, pre_tick_row, outcomes)?;
+                    Ok(keep_value(&put, SteppedTick::Done(done)))
+                }
+                parked => {
+                    keep_value(&put, SteppedTick::Parked { eid, pre_tick_row });
+                    Ok(parked)
+                }
+            }
+        })?;
+        let mut dispatched = match take_value(&stepped)? {
+            SteppedTick::Done(done) => done,
+            SteppedTick::Parked { eid, pre_tick_row } => {
+                let (trait_name, tick_name) = (trait_name.to_string(), tick_name.to_string());
+                let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
+                self.host_entry()?.value(name, move |turn| turn.tick_dispatched(&trait_name, &eid, &tick_name, pre_tick_row, outcomes))?
+            }
+        };
+        if let Some(leg) = &mut dispatched.browser_leg {
+            leg.client_id = client_id.map(str::to_string);
+        }
+        Ok(dispatched)
     }
 
-    fn dispatch_tick_own_in_turn(
+    /// What a frame takes from a tick that stepped `eid`, whose row stood as `pre_tick_row` before it.
+    fn tick_dispatched(
         &self,
         trait_name: &str,
-        entity_id: Option<&str>,
+        eid: &str,
         tick_name: &str,
-        client_id: Option<&str>,
+        pre_tick_row: SharedEntity,
+        outcomes: DispatchOutcomes,
     ) -> Result<TickDispatch, KernelError> {
-        self.admit_entry()?;
-        let _restore = self.restore_on_crash();
-        self.kernel().ensure_trait_loaded(trait_name)?;
-        if !self.kernel().program().trait_definitions.contains_key(trait_name) {
-            return Err(KernelError::TraitNotFound(trait_name.to_string()));
-        }
-        let Some(eid) = entity_id.or_else(|| self.kernel().fired_instance(trait_name)) else {
-            return Err(KernelError::Internal(format!("tick {tick_name} of {trait_name} steps each of its rows, and this firing names none")));
+        let Some((_, outcome)) = outcomes.into_iter().find(|(name, _)| name == trait_name) else {
+            return Err(KernelError::Internal(format!("tick {tick_name} of {trait_name} answered no step")));
         };
-        // The leg replays the tick from the pre-tick row, so the store applies its writes once.
-        // Held shared: only a tick that makes a leg copies it.
-        let pre_tick_row = self.held_frame_entity(trait_name, eid);
-
-        let outcome = self.process_tick_admitted(trait_name, Some(eid), tick_name)?;
         let (tick_own, _) = self.kernel().drain_server_leg_collector();
         // The tick's own delegated effects, by where their data lives: browser-stored data
         // leaves as one `runTick` leg; server-owned work in a browser-run tick is an
@@ -607,7 +638,6 @@ impl crate::kernel::Turn<'_> {
             tick: Some(tick_name.to_string()),
             entity_id: Some(eid.to_string()),
             target_trait: Some(trait_name.to_string()),
-            client_id: client_id.map(str::to_string),
             source_trait: Some(trait_name.to_string()),
             traits: Some(vec![TraitFrom {
                 r#trait: trait_name.to_string(),
@@ -618,16 +648,6 @@ impl crate::kernel::Turn<'_> {
                 .then(|| ValueMap::from_iter([(trait_name.into(), pre_tick_row.to_value())])),
             ..Default::default()
         });
-        if !outcome.executed {
-            return Ok(TickDispatch {
-                outcome,
-                discarded_server_effects,
-                browser_leg,
-                emits: Vec::new(),
-                rerenders: Vec::new(),
-            });
-        }
-
         Ok(TickDispatch {
             outcome,
             discarded_server_effects,
@@ -667,6 +687,10 @@ impl crate::kernel::Turn<'_> {
             orbital = %orbital, trait_name = %trait_name, tick = %tick_name,
             "dispatch_tick",
         );
+        if let Some(refusal) = self.kernel().emit_rejection(trait_name, Some(outcome)) {
+            self.kernel().refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
+            return Err(KernelError::PayloadInvalid(refusal));
+        }
         let mut emits = Vec::new();
         let mut names = None;
         for er in outcome.effect_results.iter().filter(|er| !er.is_failed()) {

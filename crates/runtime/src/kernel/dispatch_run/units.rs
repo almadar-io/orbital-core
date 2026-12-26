@@ -495,24 +495,23 @@ impl crate::kernel::Turn<'_> {
         // originated emits. A trait with no ancestors runs this loop exactly
         // once, byte-identical to the pre-bubble single-scope dispatch.
         // EXEC-SEED-3: a lifecycle seed is a mount, not a UI event; it runs on the trait it names only (G-CROSS-716).
-        let mut seed_scopes = vec![trait_name.clone()];
-        if tick.is_none() && crate::effects::response::LifecycleEvent::parse(&event_name).is_none() {
-            seed_scopes.extend(
-                self.kernel().program().embed_index
-                    .ancestors(&trait_name)
-                    .iter()
-                    .cloned(),
-            );
-        }
         let mut memory = DispatchMemory::default();
         if let Some(log) = &log {
             let keyed = self.kernel().is_keyed_row(&trait_name, &eid);
             memory.seed(&keyed_rows::memory_scope(&trait_name, &eid, keyed), log);
         }
-        let seed_delivery = Arc::new(match &delivery {
-            Some(d) => d.value(),
-            None => delivery_record_value(&event_name, &payload, &BusEventSource::default()),
-        });
+        let mut seed_scopes = vec![trait_name];
+        if tick.is_none() && crate::effects::response::LifecycleEvent::parse(&event_name).is_none() {
+            let program = self.kernel().program();
+            let ancestors = program.embed_index.ancestors(&seed_scopes[0]);
+            seed_scopes.extend(ancestors.iter().cloned());
+        }
+        // A tick records no delivery and reads no view of one.
+        let seed_delivery = match (&tick, &delivery) {
+            (Some(_), _) => crate::process_result::null_payload(),
+            (None, Some(d)) => Arc::new(d.value()),
+            (None, None) => Arc::new(delivery_record_value(&event_name, &payload, &BusEventSource::default())),
+        };
         let stage = if released.is_empty() {
             Stage::MakeRows
         } else {
@@ -527,7 +526,7 @@ impl crate::kernel::Turn<'_> {
         Ok(SeedRun {
             eid,
             event_name,
-            payload: Arc::new(payload),
+            payload: if payload.is_null() { crate::process_result::null_payload() } else { Arc::new(payload) },
             now,
             seed_scopes,
             seed_delivery,
@@ -635,7 +634,7 @@ impl crate::kernel::Turn<'_> {
                         return Ok(Flow::More);
                     };
                     // The instance's row is asked for ahead of the step, so a turn parks here before the step begins.
-                    self.step_frame(scope, eid);
+                    self.ask_step_row(scope, eid);
                     if self.step_io().suspended() {
                         return Err(Fault::Suspended);
                     }
@@ -669,8 +668,10 @@ impl crate::kernel::Turn<'_> {
                         Err(Fault::Kernel(KernelError::TraitNotFound(_))) => None,
                         Err(fault) => return Err(fault),
                     };
-                    // A host-less step answers a rejected emit as data, in its answer's `rejected`.
-                    if let Some(refusal) = self.kernel().emit_rejection(scope, result.as_ref()).filter(|_| contained.is_none()) {
+                    // A host-less step answers a rejected emit as data, in its answer's `rejected`; a caller that cascades
+                    // the tick's emits itself checks them there, with the tick's own writes already on their way.
+                    let caller_cascades = tick.as_ref().is_some_and(|tick| tick.caller_cascades);
+                    if let Some(refusal) = self.kernel().emit_rejection(scope, result.as_ref()).filter(|_| contained.is_none() && !caller_cascades) {
                         self.kernel().refusals.note(crate::kernel::refusals::RefusalKind::EmitPayload);
                         return Err(Fault::Kernel(KernelError::PayloadInvalid(refusal)));
                     }
@@ -685,15 +686,18 @@ impl crate::kernel::Turn<'_> {
                         Some(r) if self.reads_emitting_viewer(scope, event_name, r) => Some(self.arm_user_value(None, None)?),
                         _ => None,
                     };
-                    let followups = self.step_followups(SteppedEvent {
-                        trait_name: scope,
-                        event: event_name,
-                        payload,
-                        result: result.as_ref(),
-                        direct_scopes: seed_scopes,
-                        fans_out: tick.is_none(),
-                        viewer: emitting_viewer.as_ref(),
-                    });
+                    let followups = match caller_cascades {
+                        true => super::StepFollowups::default(),
+                        false => self.step_followups(SteppedEvent {
+                            trait_name: scope,
+                            event: event_name,
+                            payload,
+                            result: result.as_ref(),
+                            direct_scopes: seed_scopes,
+                            fans_out: tick.is_none(),
+                            viewer: emitting_viewer.as_ref(),
+                        }),
+                    };
                     let directed = self.take_queue_directives();
                     if *isolated {
                         self.scratch().isolated_directives.write().extend(directed);
@@ -1320,7 +1324,7 @@ impl crate::kernel::Turn<'_> {
         // `None` is a source that only emits and is no registered trait: it steps nothing.
         let from = self.current_state_of(&item.trait_name, Some(eid));
         // The instance's row is asked for ahead of the step, so a turn parks here before the step begins.
-        self.step_frame(&item.trait_name, eid);
+        self.ask_step_row(&item.trait_name, eid);
         if self.step_io().suspended() {
             return Err(UnitFailed { fault: Fault::Suspended, requeue: Some(Box::new(item)) });
         }

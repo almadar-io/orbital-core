@@ -4231,3 +4231,167 @@ fn control_a_wire_stream_keeps_the_emit_of_a_trait_its_page_mounted() {
     let (_, (events, effects), _) = painted("page-1");
     assert!(events.iter().any(|e| e.event == "KEPT") && !effects.is_empty(), "{events:?} {effects:?}");
 }
+
+#[test]
+fn a_ticks_emit_a_server_listener_hears_is_not_counted_as_a_discarded_server_effect() {
+    let (kernel, _collector) = booted_ticker(false);
+    let tick = kernel.program_turn()
+        .dispatch_tick("Main", "Ticker", None, "beat", Some("c1"))
+        .unwrap();
+    assert_eq!(tick.discarded_server_effects, 0);
+}
+
+/// `T`'s tick emits BEAT `{ n }`, declared a number; `L` counts each one it hears.
+fn counted_beat_schema(n: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Count", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 }
+            ] },
+            "traits": [
+                { "name": "T", "linkedEntity": "Count", "dispatch": "client",
+                  "emits": [{ "event": "BEAT", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+                  "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+                  "ticks": [{ "name": "beat", "interval": 1000, "effects": [["emit", "BEAT", { "n": n }]] }] },
+                { "name": "L", "linkedEntity": "Count", "dispatch": "client",
+                  "listens": [{ "event": "BEAT", "triggers": "HEARD", "source": { "kind": "trait", "trait": "T" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "HEARD",
+                          "effects": [["set", "@entity.n", ["+", "@entity.n", 1]]] }] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_tick_emit_reaches_its_listener_once() {
+    let (kernel, _collector) = client_kernel_with(counted_beat_schema(serde_json::json!(1)));
+    kernel.program_turn().dispatch_tick("Main", "T", None, "beat", None).unwrap();
+    let row = serde_json::to_value(&kernel.program_turn().snapshot_trait("L", None).entity).unwrap();
+    assert_eq!(row["n"].as_f64(), Some(1.0), "{row}");
+}
+
+type HopShape = (&'static str, Option<String>, Option<String>, Option<String>, &'static str, Option<&'static str>);
+
+/// The hops one firing of `tick` on a booted `Ticker`'s one instance writes, through the server's start or the browser's.
+fn hops_of_start(tick: &str, server_start: bool) -> Vec<HopShape> {
+    let (kernel, _collector) = booted_ticker(false);
+    let subscription = kernel.hop_feed().subscribe(std::num::NonZeroUsize::new(256).unwrap(), Box::new(|| {}));
+    if server_start {
+        let turn = kernel.program_turn();
+        turn.host_entry()
+            .unwrap()
+            .tick("Ticker".to_string(), tick.to_string(), |turn, trait_name, tick| {
+                turn.start_dispatch_tick(&trait_name, Some(crate::process_result::RUNTIME_SINGLETON), &tick)
+            })
+            .unwrap();
+    } else {
+        kernel.program_turn().dispatch_tick("Main", "Ticker", None, tick, None).unwrap();
+    }
+    // What an emit reaches is its cascade's: the browser drives that itself, after the start has answered.
+    let mut hops: Vec<HopShape> = subscription
+        .take_all()
+        .expect("hops")
+        .hops
+        .into_iter()
+        .filter(|hop| matches!(hop.kind.as_str(), "tick" | "effect"))
+        .map(|hop| (hop.kind.as_str(), hop.trait_name, hop.name, hop.event, hop.outcome.as_str(), hop.reason.map(|r| r.as_str())))
+        .collect();
+    hops.sort();
+    hops
+}
+
+#[test]
+fn the_two_tick_starts_write_the_same_hops() {
+    let server = hops_of_start("beat", true);
+    assert!(server.iter().any(|hop| hop.2.as_deref() == Some("emit")), "{server:?}");
+    assert_eq!(hops_of_start("beat", false), server);
+}
+
+#[test]
+fn control_the_two_tick_starts_write_the_same_hops_for_a_tick_with_no_emit() {
+    let server = hops_of_start("quiet", true);
+    assert!(server.iter().any(|hop| hop.0 == "tick"), "{server:?}");
+    assert_eq!(hops_of_start("quiet", false), server);
+}
+
+/// What one firing of `T.beat` emitting `n` counts as refused, through the server's start or the browser's.
+fn refused_by_start(n: serde_json::Value, server_start: bool) -> std::collections::BTreeMap<String, u32> {
+    let (kernel, _collector) = client_kernel_with(counted_beat_schema(n));
+    let mark = kernel.refusals_mark();
+    // Each start's own answer to a refusal is not what is compared here.
+    let _ = if server_start {
+        kernel.program_turn().dispatch_armed_tick("T", "beat").map(drop)
+    } else {
+        kernel.program_turn().dispatch_tick("Main", "T", None, "beat", None).map(drop)
+    };
+    kernel.refused_since(mark)
+}
+
+#[test]
+fn the_two_tick_starts_count_the_same_refusals() {
+    let server = refused_by_start(serde_json::json!("x"), true);
+    assert!(!server.is_empty(), "control: the server's start refuses the payload");
+    assert_eq!(refused_by_start(serde_json::json!("x"), false), server);
+}
+
+#[test]
+fn control_the_two_tick_starts_refuse_nothing_of_a_good_payload() {
+    assert!(refused_by_start(serde_json::json!(1), true).is_empty());
+    assert!(refused_by_start(serde_json::json!(1), false).is_empty());
+}
+
+/// The program's `Poller` fetches a `Quick`-stored row in its tick, so the firing waits on the store's process.
+fn parking_tick_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [
+            { "name": "Notes",
+              "entity": { "name": "Note", "persistence": "persistent", "read_policy": true, "store": "Quick",
+                  "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [], "pages": [] },
+            { "name": "Work",
+              "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "Poller", "linkedEntity": "Job",
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "POLLED" }] },
+                  "ticks": [
+                      { "name": "poll", "interval": 1000, "effects": [["fetch", "Note", { "id": "q1", "emit": { "success": "POLLED", "failure": "POLLED" } }]] },
+                      { "name": "beat", "interval": 1000, "effects": [["log", "tick"]] }] }],
+              "pages": [] },
+            { "name": "Quick",
+              "entity": { "name": "QuickMirror", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+              "traits": [{ "name": "QuickDriver", "linkedEntity": "QuickMirror",
+                  "stateMachine": { "states": [{ "name": "ready", "isInitial": true }],
+                      "events": [{ "key": "ROW_READ", "name": "ROW_READ" }],
+                      "transitions": [{ "from": "ready", "to": "ready", "event": "ROW_READ",
+                          "effects": [["emit", "ROW_FOUND", { "key": "@payload.key", "row": { "id": "q1" } }]] }] } }],
+              "pages": [{ "name": "Quick", "path": "", "protocol": "boot", "traits": [{ "ref": "QuickDriver" }] }] }
+        ]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_tick_that_must_park_runs_through_the_browsers_start() {
+    let kernel = server_kernel_with(parking_tick_schema());
+    let ran = kernel.program_turn().dispatch_tick("Work", "Poller", None, "poll", None);
+    assert!(ran.as_ref().is_ok_and(|tick| tick.outcome.executed), "{:?}", ran.err());
+}
+
+#[test]
+fn control_a_tick_that_must_park_runs_through_the_servers_start() {
+    let kernel = server_kernel_with(parking_tick_schema());
+    let ran = kernel.program_turn().dispatch_armed_tick("Poller", "poll").unwrap();
+    assert!(ran.iter().any(|(name, outcome)| name == "Poller" && outcome.executed), "the tick ran");
+}
+
+#[test]
+fn control_a_tick_that_waits_on_nothing_runs_through_the_browsers_start() {
+    let kernel = server_kernel_with(parking_tick_schema());
+    let ran = kernel.program_turn().dispatch_tick("Work", "Poller", None, "beat", None).unwrap();
+    assert!(ran.outcome.executed);
+}

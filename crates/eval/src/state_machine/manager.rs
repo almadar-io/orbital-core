@@ -5,7 +5,7 @@
 use std::prelude::v1::*;
 
 use super::core::StateMachineCore;
-use super::types::{TraitInstanceId, TraitState};
+use super::types::{InstanceName, TraitInstanceId, TraitState};
 use orbital_core_base::error::OrbitalError;
 use orbital_core_base::schema::types::TraitDefinition;
 use orbital_core_base::value::Value;
@@ -40,9 +40,9 @@ impl StateMachineManager {
         now_ms: i64,
     ) -> Result<&TraitState, OrbitalError> {
         let trait_name = trait_def.name.as_str();
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
+        let instance = (trait_name, entity_id);
 
-        if !self.states.contains_key(&instance_id) {
+        if !self.states.contains_key(&instance as &dyn InstanceName) {
             let initial_state =
                 StateMachineCore::get_trait_initial_state(trait_def).ok_or_else(|| {
                     OrbitalError::StateMachine(format!(
@@ -57,16 +57,15 @@ impl StateMachineManager {
                 TraitState::new(trait_name, initial_state, now_ms)
             };
 
-            self.states.insert(instance_id.clone(), state);
+            self.states.insert(TraitInstanceId::new(trait_name, entity_id), state);
         }
 
-        Ok(self.states.get(&instance_id).unwrap())
+        Ok(self.states.get(&instance as &dyn InstanceName).unwrap())
     }
 
     /// Get a trait state (read-only)
     pub fn get_state(&self, trait_name: &str, entity_id: Option<&str>) -> Option<&TraitState> {
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
-        self.states.get(&instance_id)
+        self.states.get(&(trait_name, entity_id) as &dyn InstanceName)
     }
 
     /// Get a mutable trait state
@@ -75,8 +74,7 @@ impl StateMachineManager {
         trait_name: &str,
         entity_id: Option<&str>,
     ) -> Option<&mut TraitState> {
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
-        self.states.get_mut(&instance_id)
+        self.states.get_mut(&(trait_name, entity_id) as &dyn InstanceName)
     }
 
     /// Move an instance of `trait_def` to the state its caller's evaluation chose (P-057).
@@ -88,7 +86,7 @@ impl StateMachineManager {
         at_millis: i64,
     ) -> Result<(), OrbitalError> {
         self.get_or_create_state(trait_def, entity_id, at_millis)?;
-        if let Some(state) = self.states.get_mut(&TraitInstanceId::new(&trait_def.name, entity_id)) {
+        if let Some(state) = self.states.get_mut(&(trait_def.name.as_str(), entity_id) as &dyn InstanceName) {
             state.transition_to(new_state, at_millis);
         }
         Ok(())
@@ -107,8 +105,7 @@ impl StateMachineManager {
                 OrbitalError::StateMachine(format!("No initial state for trait: {}", trait_name))
             })?;
 
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
-        if let Some(state) = self.states.get_mut(&instance_id) {
+        if let Some(state) = self.states.get_mut(&(trait_name, entity_id) as &dyn InstanceName) {
             state.transition_to(initial_state, now_ms);
         }
 
@@ -117,8 +114,7 @@ impl StateMachineManager {
 
     /// Remove a trait instance
     pub fn remove_trait_instance(&mut self, trait_name: &str, entity_id: Option<&str>) {
-        let instance_id = TraitInstanceId::new(trait_name, entity_id);
-        self.states.remove(&instance_id);
+        self.states.remove(&(trait_name, entity_id) as &dyn InstanceName);
     }
 
     /// Put `state` back as the instance it names, replacing any held under the same id.

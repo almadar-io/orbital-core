@@ -350,13 +350,64 @@ impl EventPayload {
 }
 
 /// Unique identifier for a trait instance
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TraitInstanceId {
     /// Trait name
     pub trait_name: String,
 
     /// Entity ID (empty for singleton traits)
     pub entity_id: Option<String>,
+}
+
+/// A trait instance by its trait and row, borrowed: what a held [`TraitInstanceId`] is found by, so a lookup copies neither.
+pub(super) trait InstanceName {
+    fn parts(&self) -> (&str, Option<&str>);
+}
+
+impl InstanceName for TraitInstanceId {
+    fn parts(&self) -> (&str, Option<&str>) {
+        (&self.trait_name, self.entity_id.as_deref())
+    }
+}
+
+impl InstanceName for (&str, Option<&str>) {
+    fn parts(&self) -> (&str, Option<&str>) {
+        *self
+    }
+}
+
+impl core::hash::Hash for dyn InstanceName + '_ {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn InstanceName + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn InstanceName + '_ {}
+
+impl core::hash::Hash for TraitInstanceId {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for TraitInstanceId {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for TraitInstanceId {}
+
+impl<'a> core::borrow::Borrow<dyn InstanceName + 'a> for TraitInstanceId {
+    fn borrow(&self) -> &(dyn InstanceName + 'a) {
+        self
+    }
 }
 
 impl TraitInstanceId {

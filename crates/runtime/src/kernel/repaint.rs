@@ -129,38 +129,38 @@ impl crate::kernel::Turn<'_> {
         let registered = self.kernel().program();
         let steps = self.steps();
         let islands = self.islands();
-        let entity_type_of = |trait_name: &str| {
-            self.kernel().linked_entity_of(trait_name).unwrap_or_else(|| trait_name.to_string())
-        };
+        fn entity_type_of<'a>(program: &'a super::program_snapshot::ProgramSnapshot, trait_name: &'a str) -> &'a str {
+            program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name)
+        }
         let stale = self.kernel().renders.stale(&session_key, crate::render_store::StaleReads {
             meter: Some(&steps),
             islands: islands.as_ref(),
             mine,
             reads_live: |trait_name: &str| {
-                let entity_type = entity_type_of(trait_name);
+                let entity_type = entity_type_of(&registered, trait_name);
                 registered.entity_definitions
-                    .get(&entity_type)
+                    .get(entity_type)
                     .is_none_or(|d| d.shared || d.is_client_resident())
             },
             entity_now: |trait_name: &str, entity_id: &str| {
-                let entity_type = entity_type_of(trait_name);
-                let slot = self.kernel().frame_slot(trait_name, &entity_type, entity_id);
-                let own = self.kernel().shared_intrinsic_fields(&entity_type).map(|_| self.kernel().own_frame_slot(trait_name, entity_id));
+                let entity_type = entity_type_of(&registered, trait_name);
+                let key = self.kernel().frame_key_for(trait_name, entity_type);
+                let intrinsic = self.kernel().shared_intrinsic_fields(entity_type).is_some();
                 let now = {
                     let (frame, own) = self.with_frames(trait_name, entity_id, |frames| {
-                        (frames.version_at(&slot.0, &slot.1), own.as_ref().and_then(|own| frames.version_at(&own.0, &own.1)))
+                        (frames.version_at(&key, entity_id), intrinsic.then(|| frames.version_at(trait_name, entity_id)).flatten())
                     });
                     Seen {
                         frame,
                         own,
                         epoch: self.kernel().records.frame_epoch(),
-                        row: self.instance_row_at(trait_name, &slot, &entity_type, entity_id),
+                        row: self.instance_row_at(trait_name, &key, entity_type, entity_id),
                     }
                 };
                 let moved = self.kernel().records.note_repaint_seen(&session_key, trait_name, entity_id, now);
-                (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
+                (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(entity_type)))
                     .then(|| {
-                        let entity = self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id);
+                        let entity = self.read_trait_entity(trait_name, entity_type, entity_id);
                         match self.repainted_entity(trait_name, entity, reader.as_ref()) {
                             Ok(entity) => entity.to_value(),
                             Err(fault) => {
@@ -171,9 +171,7 @@ impl crate::kernel::Turn<'_> {
                     })
             },
             entity_for_viewer: |trait_name: &str, entity_id: &str| {
-                let entity_type = entity_type_of(trait_name);
-                let slot = self.kernel().frame_slot(trait_name, &entity_type, entity_id);
-                let entity = self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id);
+                let entity = self.read_trait_entity(trait_name, entity_type_of(&registered, trait_name), entity_id);
                 self.repainted_entity(trait_name, entity, reader.as_ref()).map(|entity| entity.to_value()).unwrap_or_else(|fault| {
                     tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, %fault, "repaint: the rows drawn could not be judged");
                     Value::Null

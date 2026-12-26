@@ -772,7 +772,7 @@ impl RuntimeKernel {
 impl RuntimeKernel {
     /// Whether `tick` names an armed event and no declared tick.
     pub fn is_armed_tick(&self, tick: &str) -> bool {
-        matches!(DeadlineKey::parse(tick), DeadlineKey::Armed(_))
+        tick.starts_with(ARMED_PREFIX)
     }
 
     /// Arm `event` for `trait_name` at the epoch instant `at` under `key`, held by the process of `session` (`None`: the
@@ -822,7 +822,7 @@ impl RuntimeKernel {
         }
         let mut taken: Vec<(Option<Arc<str>>, DeadlineRow)> = self
             .records
-            .take_due_deadlines(trait_name, held.clone(), now)
+            .take_due_deadlines(trait_name, held.clone(), now, |_| true)
             .into_iter()
             .map(|(session, row)| (session.viewer_arc().cloned(), row))
             .collect();
@@ -892,11 +892,15 @@ impl RuntimeKernel {
 
     /// Take the rows of `tick` whose instant has come off the table as the tick is dispatched: each fires once at its
     /// instant, and a step re-arms it only for another instant.
+    /// `row` names the one row the firing steps: every other due row stays armed.
     /// Answers the rows taken, each with the session that owns it, in row order.
-    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str, now: f64) -> Vec<ArmedRow> {
+    pub(super) fn take_due_rows(&self, trait_name: &str, tick_name: &str, now: f64, row: Option<&str>) -> Vec<ArmedRow> {
         let mut taken: Vec<ArmedRow> = self
             .records
-            .take_due_deadlines(trait_name, tick_name, now)
+            .take_due_deadlines(trait_name, tick_name, now, |due| match (row, due) {
+                (Some(row), DeadlineRow::Instance(_, id)) => **id == *row,
+                _ => true,
+            })
             .into_iter()
             .filter_map(|(session, row)| match row {
                 DeadlineRow::Instance(state_entity, entity_id) => Some((session.viewer_arc().cloned(), state_entity, entity_id)),
@@ -973,7 +977,7 @@ impl RuntimeKernel {
             return taken;
         }
         let mut by_session: Vec<SessionRows> = Vec::new();
-        for (armed, state_entity, row) in self.take_due_rows(&trait_name, &tick, deadline_now) {
+        for (armed, state_entity, row) in self.take_due_rows(&trait_name, &tick, deadline_now, None) {
             match by_session.iter_mut().find(|(held, _)| *held == armed) {
                 Some((_, rows)) => rows.push((state_entity, row)),
                 None => by_session.push((armed, vec![(state_entity, row)])),
@@ -1414,6 +1418,31 @@ mod clock_tests {
         kernel.arm_event(None, "k", "Pulse", "DONE", 1.0).unwrap();
         let taken = kernel.take_due_events("Pulse", &format!("{ARMED_PREFIX}k"), 2.0);
         assert_eq!(taken, (vec![(None, "DONE".to_string())], Vec::new()));
+    }
+
+    fn rows_a_and_b_due() -> Arc<RuntimeKernel> {
+        let kernel = registered(serde_json::json!([]));
+        let table = table_key(None).unwrap();
+        for id in ["a", "b"] {
+            kernel.records.rearm_deadline(&table, "Pulse", DeadlineKey::Declared("beat".into()), (id.to_string(), id.to_string()), Some(1.0));
+        }
+        kernel
+    }
+
+    fn taken_ids(kernel: &RuntimeKernel, row: Option<&str>) -> Vec<String> {
+        kernel.take_due_rows("Pulse", "beat", 2.0, row).into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    #[test]
+    fn a_firing_that_names_a_row_takes_that_rows_deadline_alone() {
+        let kernel = rows_a_and_b_due();
+        assert_eq!(taken_ids(&kernel, Some("a")), ["a"]);
+        assert_eq!(taken_ids(&kernel, Some("b")), ["b"]);
+    }
+
+    #[test]
+    fn control_a_firing_that_names_no_row_takes_every_due_row() {
+        assert_eq!(taken_ids(&rows_a_and_b_due(), None), ["a", "b"]);
     }
 
     fn described(taken: Vec<DueTick>) -> Vec<String> {

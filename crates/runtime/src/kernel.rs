@@ -332,6 +332,9 @@ struct SessionMount {
     /// Route mounts whose `$MOUNT` work is running for this session: it precedes every seed's lifecycle step (EXEC-SEED-7), so
     /// nothing is held while one is.
     announcing: usize,
+    /// Each trait whose instances started again, with the number the next flight opened under then: an answer of an earlier
+    /// flight was asked by an instance that has ended. Written by `start_from_initial` alone.
+    began: std::collections::BTreeMap<String, u64>,
 }
 
 impl SessionMount {
@@ -606,6 +609,8 @@ pub struct RuntimeKernel {
     pub(crate) store_calls: crate::kernel::store_park::StoreCalls,
     /// The order the kernel recorded its deferred asks in.
     deferred_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// How many flights this kernel's embedding has opened; stays 0 in a kernel that posts none.
+    pub(crate) flights_opened: Arc<std::sync::atomic::AtomicU64>,
     /// The deliveries from other traits that reached an instance with no transition for their event, kept until its next
     /// state change (EXEC-QUEUE-12).
     postponed: Arc<RwLock<PostponedMail>>,
@@ -771,6 +776,7 @@ pub struct TickEmit {
 
 /// What a processed step queues next: the same-trait cascade items, the listener deliveries, and the
 /// positions of the `emit` results those consumed.
+#[derive(Default)]
 pub(super) struct StepFollowups {
     own: Vec<CascadeItem>,
     fanned: Vec<CascadeItem>,
@@ -998,6 +1004,7 @@ impl RuntimeKernel {
                 theme_mode: Arc::default(),
             },
             deferred_seq: Arc::default(),
+            flights_opened: Arc::default(),
             postponed,
             records,
             guests,

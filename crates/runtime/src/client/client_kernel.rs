@@ -938,6 +938,8 @@ impl ClientKernel {
         from: LegResidence,
         flight: Option<u64>,
     ) -> Result<Folded, BridgeError> {
+        // Cut once, so the fold and what rides along to the host read the same answer.
+        let answer = &self.embedded.answer_in_visit(answer, flight);
         let applied = self
             .embedded
             .fold_answer(op, Arc::clone(answer), Arc::clone(already), from, flight)

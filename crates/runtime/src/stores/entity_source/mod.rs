@@ -440,6 +440,12 @@ impl InMemoryEntityCache {
         self.data.read().get(key).cloned()
     }
 
+    /// [`Self::table`] of [`Self::store_key`], which builds no key for an entity bound to no collection.
+    fn table_of(&self, entity_type: &str) -> Option<Table> {
+        let bound = self.collections.read().get(entity_type).cloned();
+        self.table(bound.as_deref().unwrap_or(entity_type))
+    }
+
     fn table_or_create(&self, key: &str) -> Table {
         if let Some(table) = self.table(key) {
             return table;
@@ -664,15 +670,13 @@ impl InMemoryEntityCache {
 
 impl EntitySource for InMemoryEntityCache {
     fn read(&self, entity_type: &str, id: &str) -> Result<Arc<Value>, String> {
-        self.table(&self.store_key(entity_type))
+        self.table_of(entity_type)
             .and_then(|type_cache| type_cache.read().get(id).cloned())
             .ok_or_else(|| format!("Entity not found in cache: {}:{}", entity_type, id))
     }
 
     fn find(&self, entity_type: &str, id: &str) -> Result<Option<Arc<Value>>, String> {
-        Ok(self
-            .table(&self.store_key(entity_type))
-            .and_then(|type_cache| type_cache.read().get(id).cloned()))
+        Ok(self.table_of(entity_type).and_then(|type_cache| type_cache.read().get(id).cloned()))
     }
 
     fn write(&self, entity_type: &str, id: &str, data: &Value) -> Result<Value, String> {

@@ -24,8 +24,10 @@ impl crate::kernel::Turn<'_> {
             .ok_or_else(|| OrbitalError::StateMachine(format!("Trait not found: {}", trait_name)))?;
         let (created, applied) = self
             .write_states(trait_name, row, |states| {
-                let created = states.get_state(trait_name, Some(row)).is_none();
-                states.get_or_create_state(&trait_def, Some(row), now_ms)?;
+                let created = states.get_state_mut(trait_name, Some(row)).is_none();
+                if created {
+                    states.get_or_create_state(&trait_def, Some(row), now_ms)?;
+                }
                 let state = states
                     .get_state_mut(trait_name, Some(row))
                     .ok_or_else(|| OrbitalError::StateMachine(format!("Trait instance not held: {}", trait_name)))?;

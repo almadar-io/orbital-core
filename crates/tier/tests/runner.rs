@@ -212,6 +212,10 @@ fn island_compiler_publishes_a_run_trait_once_caches_it_and_skips_the_rest() {
     let first = orbital_core_tier::IslandCompiler::new(Some(dir.clone()));
     assert!(first.compiled_of(&schema, &facts, 0, 0).is_empty(), "nothing is compiled before the trait runs");
     assert_eq!(first.typings(), 0, "a trait that never runs compiles nothing");
+    let unread = TypingFacts::default();
+    assert!(first.compiled_of(&schema, &unread, 0, 0).is_empty());
+    let other = two_trait_schema("string");
+    assert_eq!(unread.digest(&other), TypingFacts::default().digest(&other), "a compiler holding no island takes no key: the facts are still unread");
     let lines = reports(|| {
         first.first_run(&schema, &facts, 0, 0);
         first.first_run(&schema, &facts, 0, 0);

@@ -1175,8 +1175,8 @@ impl crate::kernel::Turn<'_> {
         let linked = registered
             .trait_definitions
             .get(trait_name)
-            .and_then(|def| def.linked_entity.clone())
-            .unwrap_or_else(|| trait_name.to_string());
+            .and_then(|def| def.linked_entity.as_deref())
+            .unwrap_or(trait_name);
         let defs = &registered.entity_definitions;
         // A form whose fields a knob names reaches here as bare names the compiler's resolve-time stamp never saw.
         // Built on the first render of the step: a step that renders nothing reads no field meta.
@@ -1184,15 +1184,15 @@ impl crate::kernel::Turn<'_> {
         for result in results {
             if let Effect::RenderUi { content, .. } = &mut result.effect {
                 let stamps = stamps.get_or_insert_with(|| {
-                    if let Some(kept) = registered.field_stamps.read().get(&linked) {
+                    if let Some(kept) = registered.field_stamps.read().get(linked) {
                         return Ok(kept.clone());
                     }
                     let built = defs
-                        .get(&linked)
+                        .get(linked)
                         .map(|entity| orbital_core_base::language::field_stamp::EntityFieldStamps::of(entity))
                         .transpose()?
                         .map(Arc::new);
-                    registered.field_stamps.write().insert(linked.clone(), built.clone());
+                    registered.field_stamps.write().insert(linked.to_string(), built.clone());
                     Ok::<_, orbital_core_base::language::field_stamp::FieldStampError>(built)
                 });
                 match stamps {

@@ -264,14 +264,14 @@ pub fn declared_theme_keys(schema: &OrbitalSchema) -> Vec<String> {
 /// the key never builds them.
 struct ThemeChoice<'a> {
     key: String,
-    base: String,
+    base: std::borrow::Cow<'a, str>,
     mode: ThemeMode,
     definition: Option<&'a ThemeDefinition>,
 }
 
 impl<'a> ThemeChoice<'a> {
     fn of(definition: &'a ThemeDefinition, mode: ThemeMode) -> Self {
-        ThemeChoice { key: format!("{}-{}", definition.name, mode.as_str()), base: definition.name.to_string(), mode, definition: Some(definition) }
+        ThemeChoice { key: format!("{}-{}", definition.name, mode.as_str()), base: definition.name.as_str().into(), mode, definition: Some(definition) }
     }
 
     fn build(self) -> ResolvedTheme {
@@ -282,7 +282,7 @@ impl<'a> ThemeChoice<'a> {
             }
             None => empty_tokens(),
         };
-        ResolvedTheme { key: self.key, base: self.base, mode: self.mode, tokens }
+        ResolvedTheme { key: self.key, base: self.base.into_owned(), mode: self.mode, tokens }
     }
 }
 
@@ -405,7 +405,7 @@ fn choose_preset<'a>(presets: &'a ThemePresets, key: &str, requested_mode: Optio
     let mode = requested_mode.unwrap_or(key_mode);
     match presets.get(&base) {
         Some(def) => ThemeChoice::of(def, mode),
-        None => ThemeChoice { key: format!("{base}-{}", mode.as_str()), base, mode, definition: None },
+        None => ThemeChoice { key: format!("{base}-{}", mode.as_str()), base: base.into(), mode, definition: None },
     }
 }
 
@@ -433,7 +433,7 @@ pub fn resolve_theme_default_key(presets: &ThemePresets, mode: ThemeMode) -> Str
 fn choose_theme_default(presets: &ThemePresets, mode: ThemeMode) -> ThemeChoice<'_> {
     match presets.get(DEFAULT_THEME_BASE) {
         Some(def) => ThemeChoice::of(def, mode),
-        None => ThemeChoice { key: DEFAULT_THEME_KEY.to_string(), base: DEFAULT_THEME_BASE.to_string(), mode, definition: None },
+        None => ThemeChoice { key: DEFAULT_THEME_KEY.to_string(), base: DEFAULT_THEME_BASE.into(), mode, definition: None },
     }
 }
 

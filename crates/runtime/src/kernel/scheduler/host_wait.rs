@@ -193,14 +193,14 @@ pub(in crate::kernel) struct HostEntry<'a, 'k> {
 }
 
 /// Where an entry's body leaves its value for the thread that waits on the entry.
-type EntryValue<R> = Arc<std::sync::Mutex<Option<R>>>;
+pub(in crate::kernel) type EntryValue<R> = Arc<std::sync::Mutex<Option<R>>>;
 
-fn keep_value<R>(slot: &EntryValue<R>, value: R) -> Progress<DispatchOutcomes> {
+pub(in crate::kernel) fn keep_value<R>(slot: &EntryValue<R>, value: R) -> Progress<DispatchOutcomes> {
     *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(value);
     Progress::Done(Vec::new())
 }
 
-fn take_value<R>(slot: &EntryValue<R>) -> Result<R, KernelError> {
+pub(in crate::kernel) fn take_value<R>(slot: &EntryValue<R>) -> Result<R, KernelError> {
     let taken = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     taken.ok_or_else(|| KernelError::Internal("an entry ended before it made its value".to_string()))
 }
@@ -259,7 +259,7 @@ impl HostEntry<'_, '_> {
     }
 
     /// [`Self::run`] for a tick whose work takes the trait and tick back ([`DispatchStart::tick`]).
-    fn tick(
+    pub(in crate::kernel) fn tick(
         &self,
         trait_name: String,
         tick: String,
@@ -298,22 +298,6 @@ impl HostEntry<'_, '_> {
         let put = Arc::clone(&slot);
         self.event(None, trait_name, event, move |turn, trait_name, event| {
             let value = body(turn, trait_name, event)?;
-            Ok(keep_value(&put, value))
-        })?;
-        take_value(&slot)
-    }
-
-    /// [`Self::value`] for a tick's body that takes the trait and tick back.
-    pub(in crate::kernel) fn value_tick<R: Send + 'static>(
-        &self,
-        trait_name: String,
-        tick: String,
-        body: impl for<'t> FnOnce(&Turn<'t>, String, String) -> Result<R, KernelError> + Send + 'static,
-    ) -> Result<R, KernelError> {
-        let slot: EntryValue<R> = Arc::default();
-        let put = Arc::clone(&slot);
-        self.tick(trait_name, tick, move |turn, trait_name, tick| {
-            let value = body(turn, trait_name, tick)?;
             Ok(keep_value(&put, value))
         })?;
         take_value(&slot)

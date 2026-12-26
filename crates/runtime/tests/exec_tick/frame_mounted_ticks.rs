@@ -759,3 +759,87 @@ fn an_armed_event_is_not_a_visible_tick_and_fires_while_the_viewer_is_away() {
     assert!(k.next_wake_in_ms(16).is_some());
     assert_eq!(fired(&k, 16), ["W"]);
 }
+
+/// `Delay`'s deadline armed one second in the past; its tick runs `effects`.
+fn overdue(effects: serde_json::Value) -> EmbeddedKernel {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "dueAt", "type": "string" }, { "name": "n", "type": "number", "default": 0 }
+            ] },
+            "traits": [{
+                "name": "Delay", "linkedEntity": "E", "dispatch": "client",
+                "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "waiting" }],
+                    "transitions": [{ "from": "idle", "to": "waiting", "event": "START", "effects": [["set", "@entity.dueAt", ["time/add", "@now", -1000, "ms"]]] }]
+                },
+                "ticks": [{ "name": "due", "at": "@entity.dueAt", "appliesTo": ["waiting"], "effects": effects }]
+            }]
+        }]
+    }))
+    .unwrap();
+    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["Delay"]);
+    k.dispatch("Delay", None, "START", orbital_core_base::value::Value::Null).unwrap();
+    k
+}
+
+// EXEC-TICK-9: once per instant.
+#[test]
+fn a_browser_deadline_tick_fires_once_per_instant() {
+    let k = overdue(json!([["set", "@entity.n", 1]]));
+    assert_eq!(fired(&k, 0), ["Delay"]);
+    assert_eq!(fired(&k, 16), Vec::<String>::new());
+}
+
+#[test]
+fn control_a_browser_deadline_tick_that_moves_its_instant_fires_again() {
+    let k = overdue(json!([["set", "@entity.dueAt", ["time/add", "@entity.dueAt", 1, "ms"]]]));
+    assert_eq!(fired(&k, 0), ["Delay"]);
+    assert_eq!(fired(&k, 16), ["Delay"]);
+}
+
+/// One frame in which `T`'s tick counts and then emits BEAT `{ n }`, declared a number: its errors, the state `L` hears
+/// it into, the ticks it fired and whether it carries the count.
+fn beat_frame(n: serde_json::Value) -> (Vec<String>, String, usize, bool) {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "count", "type": "number" }] },
+            "traits": [
+                { "name": "T", "linkedEntity": "E", "dispatch": "client",
+                  "emits": [{ "event": "BEAT", "payloadSchema": [{ "name": "n", "type": "number" }] }],
+                  "stateMachine": { "states": [{ "name": "on", "isInitial": true }], "transitions": [] },
+                  "ticks": [{ "name": "beat", "interval": "frame", "effects": [["set", "@entity.count", 1], ["emit", "BEAT", { "n": n }]] }] },
+                { "name": "L", "linkedEntity": "E", "dispatch": "client",
+                  "listens": [{ "event": "BEAT", "triggers": "HEARD", "source": { "kind": "trait", "trait": "T" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }, { "name": "heard" }],
+                      "transitions": [{ "from": "idle", "to": "heard", "event": "HEARD" }] } }
+            ]
+        }]
+    }))
+    .unwrap();
+    let k = mounted(EmbeddedKernel::new(schema, "c").unwrap(), &["T", "L"]);
+    let frame = k.frame(0).unwrap().expect("a fired tick answers a frame");
+    let fired = frame.fired.values().map(Vec::len).sum();
+    let counted = serde_json::to_string(&frame.response.frames).unwrap().contains("\"count\":1");
+    (frame.errors, k.get_state("L", None), fired, counted)
+}
+
+#[test]
+fn a_browser_ticks_bad_emit_payload_is_refused_as_on_the_server() {
+    let (errors, heard, fired, counted) = beat_frame(json!("x"));
+    assert!(!errors.is_empty(), "the refusal is reported");
+    assert_eq!((fired, counted), (1, true), "the tick fired and what it wrote is on the frame");
+    assert_eq!(heard, "idle", "a refused emit reaches no listener");
+}
+
+#[test]
+fn control_a_browser_ticks_good_emit_payload_reaches_its_listener() {
+    let (errors, heard, fired, counted) = beat_frame(json!(1));
+    assert_eq!((fired, counted), (1, true));
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(heard, "heard");
+}

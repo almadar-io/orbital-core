@@ -1139,17 +1139,21 @@ impl ProcessRecords {
         table
     }
 
-    /// Takes the rows of `tick` due by `now` off every process's table, each recorded as fired at its instant.
-    pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, now: f64) -> Vec<(ProcessId, super::deadlines::DeadlineRow)> {
-        let key: TickKey = (trait_name.into(), tick.into());
+    /// Takes the rows of `tick` due by `now` that `fires` names off every process's table, each recorded as fired at
+    /// its instant.
+    pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, now: f64, fires: impl Fn(&super::deadlines::DeadlineRow) -> bool) -> Vec<(ProcessId, super::deadlines::DeadlineRow)> {
         let mut taken = Vec::new();
+        if self.armed_by.read().is_empty() {
+            return taken;
+        }
+        let key: TickKey = (trait_name.into(), tick.into());
         for session in self.armed_on(&key) {
             self.write_existing(session.borrowed(), |record| {
                 #[cfg(test)]
                 self.deadline_visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let deadlines = &mut record.deadlines;
                 let Some(armed) = deadlines.rows.get_mut(&key) else { return };
-                let due: Vec<(super::deadlines::DeadlineRow, f64)> = armed.iter().filter(|(_, at)| **at <= now).map(|(row, at)| (row.clone(), *at)).collect();
+                let due: Vec<(super::deadlines::DeadlineRow, f64)> = armed.iter().filter(|(row, at)| **at <= now && fires(row)).map(|(row, at)| (row.clone(), *at)).collect();
                 for (row, at) in due {
                     armed.remove(&row);
                     deadlines.fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
@@ -2637,7 +2641,7 @@ mod deadline_index_tests {
         }
         armed(&records, "armed", "r1", 10.0);
         records.deadline_visits.store(0, SeqCst);
-        let taken = records.take_due_deadlines("Line", "due", 20.0);
+        let taken = records.take_due_deadlines("Line", "due", 20.0, |_| true);
         assert_eq!(taken.len(), 1);
         assert_eq!(records.deadline_visits.load(SeqCst), 1, "a tick's take locked records holding no row of it");
     }
@@ -2648,9 +2652,9 @@ mod deadline_index_tests {
         armed(&records, "a", "r1", 10.0);
         armed(&records, "b", "r2", 30.0);
         assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), crate::kernel::deadlines::DeadlineKey::from("due")))), Some(&10.0));
-        assert_eq!(records.take_due_deadlines("Line", "due", 20.0).len(), 1);
-        assert!(records.take_due_deadlines("Line", "due", 20.0).is_empty(), "a row fires once per instant");
-        assert_eq!(records.take_due_deadlines("Line", "due", 40.0).len(), 1);
+        assert_eq!(records.take_due_deadlines("Line", "due", 20.0, |_| true).len(), 1);
+        assert!(records.take_due_deadlines("Line", "due", 20.0, |_| true).is_empty(), "a row fires once per instant");
+        assert_eq!(records.take_due_deadlines("Line", "due", 40.0, |_| true).len(), 1);
         assert!(records.due_deadline_ticks(50.0).is_empty());
         armed(&records, "a", "r3", 60.0);
         assert_eq!(records.next_deadlines().get(&TickKey::from((orbital_core_base::value::Shared::from("Line"), crate::kernel::deadlines::DeadlineKey::from("due")))), Some(&60.0),"a process emptied once is armed again");

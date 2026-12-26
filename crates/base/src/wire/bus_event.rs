@@ -163,7 +163,7 @@ pub const SESSION_FREED_EVENT: &str = "$SESSION_FREED";
 /// The event a tick firing carries on the wire (a `runTick` leg's `event`). Twin of
 /// `@almadar/runtime` `tickEventKey`.
 pub fn tick_event_key(tick: &str) -> String {
-    format!("$TICK_{tick}")
+    ["$TICK_", tick].concat()
 }
 #[cfg(test)]
 mod kernel_produced_tests {

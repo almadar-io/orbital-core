@@ -317,6 +317,10 @@ impl IslandCompiler {
 
 impl TraitCompiler for IslandCompiler {
     fn compiled_of(&self, schema: &OrbitalSchema, facts: &TypingFacts, orbital: usize, trait_index: usize) -> Vec<IslandSpec> {
+        // A key is a hash over the trait and the program: not taken when nothing can be found under it.
+        if self.compiled.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return Vec::new();
+        }
         let Ok(key) = self.key_in(schema, facts, orbital, trait_index) else { return Vec::new() };
         let held = self.compiled.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         held.map(|specs| specs.as_ref().clone()).unwrap_or_default()

@@ -767,13 +767,13 @@ fn list_opened_guest(
 /// its opener passes on unread (EXEC-DIST-16), the
 /// digest of that program and its compiled islands.
 fn add_client_fields(fields: &mut ValueMap, client: Value, client_islands: Option<Value>) -> Result<(), AgentPortFailure> {
-    let digest = orbital_core_base::program_ref::ProgramDigest::of_value(&client).map_err(|e| failure(format!("program/open: {e}")))?;
-    fields.insert("clientDigest".into(), Value::string(digest.to_hex()));
+    orbital_core_base::js_readable::js_readable(&client).map_err(|e| failure(format!("program/open: {e}")))?;
+    let text = orbital_core_base::json_value::program_json_string_with_defs(&client);
+    fields.insert("clientDigest".into(), Value::string(orbital_core_base::program_ref::ProgramDigest::of_text(&text).to_hex()));
     if let Some(islands) = client_islands.filter(|islands| !matches!(islands, Value::Null)) {
         fields.insert("islands".into(), islands);
     }
-    orbital_core_base::js_readable::js_readable(&client).map_err(|e| failure(format!("program/open: {e}")))?;
-    fields.insert("client".into(), Value::string(orbital_core_base::json_value::program_json_string_with_defs(&client)));
+    fields.insert("client".into(), Value::string(text));
     Ok(())
 }
 

@@ -961,10 +961,20 @@ impl crate::kernel::Turn<'_> {
         }
         self.with_session_frames_mut(|frames| frames.retain(|(key, _), _| !traits.contains(key)));
         self.with_session_mount(|mount| mount.ran.retain(|t| !traits.contains(t)));
+        self.end_visits(traits);
         if let Some(session) = &session {
             self.kernel().records.forget_deadlines_of(session, traits);
         }
         self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, traits.iter().map(String::as_str)));
+    }
+
+    /// The visit each of `traits` was in is over: an answer to a request made in it no longer lands on them
+    /// ([`Self::without_left_visits`]).
+    pub(crate) fn end_visits(&self, traits: &[String]) {
+        let began = self.kernel().flights_opened.load(std::sync::atomic::Ordering::SeqCst);
+        if began > 0 {
+            self.with_session_mount(|mount| mount.began.extend(traits.iter().map(|t| (t.clone(), began))));
+        }
     }
 
     /// `session` opens `page`: its instances of the traits only the page it left places end, with their open calls. A page
@@ -985,6 +995,42 @@ impl crate::kernel::Turn<'_> {
         if !ended.is_empty() {
             self.start_from_initial(&ended);
         }
+    }
+
+    /// `response`, the answer of `flight`, without what it says for a trait whose visit ended since the flight opened:
+    /// its emits, states and paints. `None` when it says nothing such, or is no flight's answer.
+    ///
+    /// Its frames stay, so the version record and the answering kernel stay in step (EXEC-DIST-7): a value left out here
+    /// is never sent again. Its transitions stay as the evidence of what the host ran; nothing is delivered by them.
+    pub(crate) fn without_left_visits(&self, response: &crate::effects::response::EventResponse, flight: Option<u64>) -> Option<crate::effects::response::EventResponse> {
+        let flight = flight?;
+        let session = self.session_key()?;
+        let emits = response.emitted_events.iter().filter_map(|e| Some((e.source.as_ref()?.r#trait.as_deref()?, e.event.as_str())));
+        let paints = response.client_effects_by_trait.iter().flatten().map(|p| (p.trait_name.as_str(), p.event.as_deref().unwrap_or_default()));
+        let states = response.states.keys().map(|t| (t.as_str(), ""));
+        let dropped = self.kernel().records.read(&session, |record| {
+            let mut dropped = std::collections::BTreeMap::new();
+            for (trait_name, event) in emits.chain(paints).chain(states) {
+                if record.mount.began.get(trait_name).is_some_and(|began| flight < *began) {
+                    dropped.entry(trait_name).or_insert(event);
+                }
+            }
+            dropped
+        })?;
+        if dropped.is_empty() {
+            return None;
+        }
+        for (trait_name, event) in &dropped {
+            tracing::debug!(target: "almadar:trace:delivery", trait_name, event, receiver = "browser", reason = super::hop::HopReason::AnswerPredatesVisit.as_str(), "answer dropped");
+        }
+        let lands = |trait_name: &str| !dropped.contains_key(trait_name);
+        let mut kept = response.clone();
+        kept.emitted_events.retain(|e| e.source.as_ref().and_then(|s| s.r#trait.as_deref()).is_none_or(lands));
+        kept.states.retain(|trait_name, _| lands(trait_name));
+        if let Some(paints) = kept.client_effects_by_trait.as_mut() {
+            paints.retain(|p| lands(&p.trait_name));
+        }
+        Some(kept)
     }
 
     /// The instances of `traits` `session` holds end: so do their open keyed calls, whose late answers reach nobody

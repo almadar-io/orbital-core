@@ -163,7 +163,16 @@ impl RuntimeKernel {
 
     /// The orbital that declares `trait_name`.
     pub fn orbital_of_trait(&self, trait_name: &str) -> Option<String> {
-        self.emit_source(trait_name).orbital
+        self.with_orbital_of_trait(trait_name, |orbital| orbital.map(str::to_string))
+    }
+
+    /// `f` over [`Self::orbital_of_trait`], borrowed from the kept envelope.
+    pub(super) fn with_orbital_of_trait<R>(&self, trait_name: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+        let program = self.program();
+        if let Some(source) = program.emit_sources.read().get(trait_name) {
+            return f(source.orbital.as_deref());
+        }
+        f(self.emit_source(trait_name).orbital.as_deref())
     }
 
     /// Record which payload fields each of `trait_def`'s emit contracts declares as a sealed type, once at load.

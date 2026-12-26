@@ -138,6 +138,8 @@ tags!(HopReason {
     LazyFileNotOpened = "lazy-file-not-opened",
     GuardRejected = "guard-rejected",
     NoMatchingTransition = "no-matching-transition",
+    /// An answer to a request made before the trait's current visit began.
+    AnswerPredatesVisit = "answer-predates-visit",
 });
 
 tags!(HopProcessKind {

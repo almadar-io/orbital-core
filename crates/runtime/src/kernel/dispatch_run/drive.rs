@@ -469,7 +469,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             // A store driver's own work writes no seeds: an ensure's I/O would send another ensure (EXEC-STORE-4).
-            let driver_work = c.seeds.is_none() && c.run.first_trait().and_then(|t| self.kernel().orbital_of_trait(t)).is_some_and(|orbital| self.kernel().io.is_store_driver(&orbital));
+            let driver_work = c.seeds.is_none() && c.run.first_trait().is_some_and(|t| self.kernel().with_orbital_of_trait(t, |orbital| orbital.is_some_and(|orbital| self.kernel().io.is_store_driver(orbital))));
             let seeds = c.seeds.get_or_insert_with(|| if driver_work { Default::default() } else { self.kernel().pending_store_seeds() });
             // EXEC-FIELD-3: a viewer's row nothing holds is read before the run's first step, and before it splits into
             // runs of their own, which take it from this one. A store driver's run is the store seam and reads none.
@@ -902,7 +902,7 @@ impl crate::kernel::Turn<'_> {
     fn finish_child(&self, c: &mut DispatchContinuation, id: u64, outcomes: DispatchOutcomes) {
         if c.children.iter().any(|sibling| sibling.dispatch_id() < id) {
             let held = DispatchRun {
-                trace_seeds: Vec::new(),
+                trace_seeds: None,
                 plans: VecDeque::new(),
                 preamble: None,
                 seed: None,
