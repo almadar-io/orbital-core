@@ -294,7 +294,7 @@ impl RuntimeKernel {
             .with(&ProcessId::viewer(session), |proc| {
                 proc.messages()
                     .filter_map(|message| match message {
-                        OwnerMessage::EndSession { session: queued, ended, .. } if queued == session => Some(ended.is_some()),
+                        OwnerMessage::EndSession { session: queued, ended, if_quiet: false, .. } if queued == session => Some(ended.is_some()),
                         _ => None,
                     })
                     .collect()
@@ -322,6 +322,11 @@ impl RuntimeKernel {
     /// not quiet.
     pub(crate) fn session_owes(&self, session: &str) -> bool {
         self.owners.procs.owes(session)
+    }
+
+    /// [`Self::session_owes`] asked from inside the session's own quiet check.
+    pub(crate) fn session_owes_beside_check(&self, session: &str) -> bool {
+        self.owners.procs.owes_beside_check(session)
     }
 
     /// Whether a dispatch of `session` waits on a call: that session's completions and ticks wait in its mailbox.

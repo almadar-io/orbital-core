@@ -444,7 +444,7 @@ impl SessionLives {
     /// The guard of the scratch session `session` dropped: it ends now, or, while work it started has not settled,
     /// once it is quiet (EXEC-DIST-9).
     pub(super) fn end_scratch(&self, session: &str) {
-        if !self.working()(session) {
+        if !self.working(false)(session) {
             return self.retire_scratch(session);
         }
         self.held_scratch.lock().insert(session.to_string());
@@ -457,7 +457,7 @@ impl SessionLives {
         }
         // The work may have settled between the check and the mark: whoever let the last hold go before the mark did
         // not look, so this does.
-        self.free_quiet_one(session);
+        self.may_be_quiet(session);
     }
 
     /// Recorded first, so a message checked from here on is dropped, then ended with no ended mark (a scratch id is
@@ -605,19 +605,33 @@ impl SessionLives {
     /// Work `session` was owed ended, or its own process came to rest: a session whose lifetime is over and that is
     /// owed nothing else ends now, with no timer.
     pub(super) fn owed_work_ended(&self, session: &str) {
-        self.free_quiet_one(session);
+        self.may_be_quiet(session);
+    }
+
+    /// Something that may have held `session` ended. A session with a process is told so by message and decides in its
+    /// own turn (EXEC-DIST-9); with no mailbox or no host running one, the caller looks here. Called off every mailbox lock.
+    fn may_be_quiet(&self, session: &str) {
+        let bounds = self.idle_bounds();
+        let now = orbital_core_base::time_util::now_millis();
+        let begun = self.lives.lock().get(session).filter(|life| life.over(bounds, now)).map(Life::begun);
+        let Some(begun) = begun else { return };
+        if begun && self.kernel().is_some_and(|kernel| kernel.send_quiet_check(session)) {
+            return;
+        }
+        self.free_quiet_one(session, false);
     }
 
     /// Ask for `session`'s end if its lifetime is over and nothing is owed to it (EXEC-DIST-9, EXEC-CONC-11). Read under
     /// the lives lock, asked for its owed work with that lock released (a mailbox's lock is never taken under it), then
     /// marked ending under the lives lock only if no request was admitted and no stream opened in between: such a
-    /// request keeps the session, and its own end looks again. Called off every mailbox lock.
-    fn free_quiet_one(&self, session: &str) {
+    /// request keeps the session, and its own end looks again. `own_turn`: the session's quiet check is the message
+    /// running, so it is not counted as the session's work. Called off every mailbox lock.
+    fn free_quiet_one(&self, session: &str, own_turn: bool) {
         let bounds = self.idle_bounds();
         let now = orbital_core_base::time_util::now_millis();
         let read = self.lives.lock().get(session).filter(|life| life.over(bounds, now)).map(|life| (life.seq, life.begun()));
         let Some((seq, begun)) = read else { return };
-        if begun && self.working()(session) {
+        if begun && self.working(own_turn)(session) {
             return;
         }
         let (begun, unopened) = {
@@ -665,12 +679,15 @@ impl SessionLives {
 
     /// Whether work of a session's own has not settled: what its host reports pending, a guest it opened that works,
     /// or mail for one of its owners.
-    fn working(&self) -> impl Fn(&str) -> bool + '_ {
+    fn working(&self, own_turn: bool) -> impl Fn(&str) -> bool + '_ {
         let pending = self.pending.get();
         let kernel = self.kernel();
         move |session: &str| {
-            pending.as_ref().is_some_and(|p| p.pending(session))
-                || kernel.as_ref().is_some_and(|kernel| kernel.session_owes(session))
+            // The mailbox is read first: a quiet check marks its mailbox to be looked at again when its own work is found.
+            kernel.as_ref().is_some_and(|kernel| match own_turn {
+                true => kernel.session_owes_beside_check(session),
+                false => kernel.session_owes(session),
+            }) || pending.as_ref().is_some_and(|p| p.pending(session))
                 || !self.guests.is_empty() && self.guests.read().values().any(|guest| guest.opener_session.as_deref() == Some(session) && guest.kernel.work_in_flight())
         }
     }
@@ -710,7 +727,7 @@ impl SessionLives {
             .filter_map(|(session, life)| Some((session.clone(), life.begun(), life.idle_since_ms.saturating_add(life.may_idle(bounds)?))))
             .collect();
         // A session past its expiry is asked for its owed work with the lives lock released.
-        let working = self.working();
+        let working = self.working(false);
         let mut busy = false;
         let waits = unconnected
             .into_iter()
@@ -783,7 +800,7 @@ impl SessionLives {
             return;
         }
         for session in lapsed {
-            self.free_quiet_one(&session);
+            self.may_be_quiet(&session);
         }
         self.renote_unbegun(&self.lives.lock());
     }
@@ -851,7 +868,7 @@ impl Drop for SessionStream {
             }
         }
         // Set, then read: a hold let go before the mark did not look.
-        self.lives.free_quiet_one(&self.session);
+        self.lives.may_be_quiet(&self.session);
     }
 }
 
@@ -884,7 +901,7 @@ impl Drop for SessionActive {
                 }
             }
         }
-        self.lives.free_quiet_one(&self.session);
+        self.lives.may_be_quiet(&self.session);
         self.lives.expiry_moved();
     }
 }
@@ -1087,7 +1104,7 @@ impl RuntimeKernel {
                 return self.open_next(session, by);
             }
             Taken::Done => {
-                self.session_lives.free_quiet_one(session);
+                self.session_lives.may_be_quiet(session);
                 return self.session_lives.expiry_moved();
             }
         };
@@ -1162,6 +1179,12 @@ impl RuntimeKernel {
             return then(true);
         }
         self.end_session_then(client, then)
+    }
+
+    /// The quiet check `session`'s mailbox runs: the session decides about its own end.
+    pub(super) fn session_checks_quiet(&self, session: &str) {
+        self.bind_session_ends();
+        self.session_lives.free_quiet_one(session, true);
     }
 
     /// The end message `session`'s mailbox runs on this, its scheduler kernel: it runs only if no dispatch of the session
@@ -1898,9 +1921,8 @@ mod tests {
         ask_in(&kernel, "ana");
         let wakes = told(&kernel);
         std::thread::spawn(move || drop(stream)).join().expect("the drop returns");
-        // An asked-for end already refuses the session, so `session_ended` holds before it runs: the mark shows it ran.
         assert!(tombstone(&kernel, "ana").is_none(), "the end ran on the dropping thread");
-        assert!(kernel.session_lives.end_asked("ana"), "control: the end is asked for and still to run");
+        assert!(!kernel.session_ended("ana"), "control: the session has still to look for itself");
         assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) > 0, "the host was not told");
         kernel.settle_host_work();
         assert!(tombstone(&kernel, "ana").is_some(), "the host's drain ran the end");

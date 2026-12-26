@@ -83,7 +83,7 @@ impl RuntimeKernel {
             let held = kernel.records.read_at(key.borrowed(), |record| RecordCopy {
                 key: key.clone(),
                 states: record.states.instances().cloned().collect(),
-                frames: key.session().map(|_| record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect()),
+                frames: (!key.is_store_call()).then(|| record.frames.iter().map(|(slot, frame)| (slot.clone(), frame.clone())).collect()),
             });
             if let Some(held) = held {
                 copied.lock().push(held);
@@ -129,9 +129,9 @@ impl RuntimeKernel {
 
     fn restore_record(&self, key: &ProcessId, copy: Option<&RecordCopy>) {
         self.records.restore_instances(key, copy.map_or(&[], |copy| copy.states.as_slice()));
-        let Some(session) = key.session() else {
+        if key.is_store_call() {
             return;
-        };
+        }
         let frames_held = match copy {
             Some(copy) => match &copy.frames {
                 Some(held) => Some(held.as_slice()),
@@ -139,7 +139,7 @@ impl RuntimeKernel {
             },
             None => None,
         };
-        self.records.write_frames_with(&session, |frames| {
+        self.records.write_frames_with(key.borrowed(), |frames| {
             frames.retain(|_, _| false);
             for (slot, frame) in frames_held.into_iter().flatten() {
                 frames.insert(slot.clone(), frame.clone());

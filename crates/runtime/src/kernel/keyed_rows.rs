@@ -101,11 +101,11 @@ impl RuntimeKernel {
         }
     }
 
-    /// Forget the frames and the carried row of `trait_name`'s instance `row` in the record of `session`.
-    fn forget_row_frames(&self, session: &SessionKey, trait_name: &str, entity_type: &str, row: &str) {
+    /// Forget the frames and the carried row of `trait_name`'s instance `row` in the record of `process`.
+    fn forget_row_frames(&self, process: ProcessRef<'_>, trait_name: &str, entity_type: &str, row: &str) {
         let key = self.frame_key_for(trait_name, entity_type).into_owned();
         let own = self.shared_intrinsic_fields(entity_type).is_some();
-        self.records.remove_row_frames(session, &key, trait_name, row, own);
+        self.records.remove_row_frames(process, &key, trait_name, row, own);
     }
 
     /// The frame a step of `trait_name` on `row` writes: the trait's own, or for a keyed row the trait's qualified by it.
@@ -521,15 +521,7 @@ impl crate::kernel::Turn<'_> {
 
     /// [`Self::row_process`], read by a borrowed key: a lookup that finds nothing to do allocates no key.
     pub(super) fn with_row_process<R>(&self, trait_name: &str, row: &str, read: impl FnOnce(ProcessRef<'_>) -> R) -> Option<R> {
-        if self.kernel().records.holds(ProcessRef::StoreCall(row)) {
-            return Some(read(ProcessRef::StoreCall(row)));
-        }
-        let session = self.thread_session();
-        if session.is_none() && self.kernel().is_keyed_row(trait_name, row) {
-            return Some(read(ProcessRef::Row(&self.kernel().row_owner(trait_name), row)));
-        }
-        let key = table_key(session.as_deref())?;
-        Some(read(ProcessRef::of(&key)))
+        self.kernel().with_instance_record(trait_name, row, self.thread_session().as_deref(), read)
     }
 
     fn has_deferred_asks(&self, trait_name: &str, row: &str) -> bool {
@@ -560,7 +552,7 @@ impl crate::kernel::Turn<'_> {
             return Err(Fault::Suspended);
         }
         self.kernel().records.remove_state(ProcessRef::StoreCall(key), trait_name, key);
-        self.kernel().forget_row_frames(&SessionKey::Program, trait_name, &entity_type, key);
+        self.kernel().forget_row_frames(ProcessRef::Program, trait_name, &entity_type, key);
         #[cfg(feature = "wire-drivers")]
         self.kernel().tls.end_holders(&super::tls_sockets::HolderEnd::Row { session: None, trait_name, row: key }, false);
         deleted.map_err(KernelError::Internal)?;
@@ -604,8 +596,8 @@ impl crate::kernel::Turn<'_> {
         if let Some(session) = self.session_key() {
             self.kernel().records.push_removed_row(&session, frame);
         }
-        if let Some(session) = self.session_key() {
-            self.kernel().forget_row_frames(&session, trait_name, &entity_type, row);
+        if let Some(holder) = self.instance_holder(trait_name, row) {
+            self.kernel().forget_row_frames(holder.at(row), trait_name, &entity_type, row);
         }
         if let Some(process @ ProcessId::Row(..)) = &here {
             self.kernel().session_lives.close_guests_of(process.borrowed());
@@ -723,7 +715,7 @@ impl crate::kernel::Turn<'_> {
         for (process, trait_name, row) in slots {
             let ours = match &process {
                 ProcessId::StoreCall(_) => true,
-                ProcessId::Row(..) => here == SessionKey::Program,
+                ProcessId::Row(..) => here == SessionKey::Program || self.kernel().scheduled_rows(&trait_name),
                 _ => process.session().is_some_and(|session| session == here),
             };
             if ours && !checks.iter().any(|(t, r)| *t == trait_name && *r == row) {

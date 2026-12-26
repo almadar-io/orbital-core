@@ -133,15 +133,34 @@ impl RuntimeKernel {
         }
         let to = Some(pool.session_scheduler(session));
         let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session))).with_op(op.or_else(|| self.root_op())));
-        pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended, context });
+        pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended, if_quiet: false, context });
         true
+    }
+
+    /// Ask `session`'s own turn to look whether it is quiet (EXEC-DIST-9). `false` when it has no mailbox or no host runs
+    /// one: the caller looks itself.
+    pub(crate) fn send_quiet_check(&self, session: &str) -> bool {
+        let pool = self.owner_pool();
+        if pool.runner().is_none() {
+            return false;
+        }
+        match pool.procs.ask_quiet(session) {
+            None => false,
+            Some(false) => true,
+            Some(true) => {
+                let to = Some(pool.session_scheduler(session));
+                let context = Arc::new(super::viewer_dispatch::RunContext::at_boundary(Some(Arc::from(session))));
+                pool.send_past_bound(to, OwnerMessage::EndSession { session: session.to_string(), ended: None, if_quiet: true, context });
+                true
+            }
+        }
     }
 
     /// A host dropped the parked dispatch of `session` whose process hold kept the session's end queued: on the calling-thread
     /// scheduler the end runs only when a thread drains, so the host drains it now. Nothing is dropped or waited for beyond
     /// the end already asked for.
     pub fn run_session_end(&self, session: &str) {
-        super::scheduler::drain_if_outside_turn(self.owner_pool(), || self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session));
+        super::scheduler::drain_if_outside_turn(self.owner_pool(), || self.queued_session_ends(session).is_empty() && !self.session_lives.end_asked(session) && !self.owners.procs.quiet_asked(session));
     }
 
     /// Whether a host's raw run for `session`'s process (the program's for `None`) must wait: a host run holds the process,

@@ -195,8 +195,8 @@ pub(crate) struct CallSlot<T> {
     token: Option<u64>,
     /// The open calls this one is listed in, set before the call is shared ([`OpenCalls::open`]).
     listed: Option<std::sync::Weak<Listing<T>>>,
-    /// What the waits name the call by, when it is one between owners.
-    chain: Option<Arc<super::process::CallChain>>,
+    /// What the waits name the call by: set when it is sent between owners, else made by the first wait on it.
+    chain: std::sync::OnceLock<Arc<super::process::CallChain>>,
 }
 
 impl<T> Default for CallSlot<T> {
@@ -217,7 +217,7 @@ impl<T> Drop for CallSlot<T> {
 impl<T> CallSlot<T> {
     pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
         let serial = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        CallSlot { serial, state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None, listed: None, chain: None }
+        CallSlot { serial, state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None, listed: None, chain: std::sync::OnceLock::new() }
     }
 
     /// The call has ended: it leaves the open calls it is listed in, with no other call looked at.
@@ -236,13 +236,18 @@ impl<T> CallSlot<T> {
     /// This slot as a call a turn of `caller` sent another owner, and the work a wait on it names.
     pub(crate) fn asked_by(mut self, caller: super::process::ProcessId) -> (Self, super::process::Work) {
         let chain = Arc::new(super::process::CallChain::of(self.serial, caller));
-        self.chain = Some(Arc::clone(&chain));
+        self.chain = std::sync::OnceLock::from(Arc::clone(&chain));
         (self, super::process::Work::Call(chain))
     }
 
     /// The work a wait on this call names; `None` for a call that is not between owners.
     pub(crate) fn work(&self) -> Option<super::process::Work> {
-        self.chain.clone().map(super::process::Work::Call)
+        self.chain.get().cloned().map(super::process::Work::Call)
+    }
+
+    /// The chain of this call, made with `holder` as its asker when no send made one.
+    pub(crate) fn chain_of(&self, holder: impl FnOnce() -> super::process::ProcessId) -> Arc<super::process::CallChain> {
+        Arc::clone(self.chain.get_or_init(|| Arc::new(super::process::CallChain::of(self.serial, holder()))))
     }
 
     pub(crate) fn token(&self) -> Option<u64> {

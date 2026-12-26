@@ -95,6 +95,11 @@ fn hold_mailbox(pool: &OwnerPool, id: &ProcessId) {
     pool.procs.with_or_new(id, |proc| proc.queued = true);
 }
 
+/// The judgment `id`'s next turn makes of its mailbox, which a held mailbox never runs.
+fn judged(pool: &Arc<OwnerPool>, id: &ProcessId) {
+    pool.refuse_all(pool.judge(id));
+}
+
 fn queue_len(pool: &OwnerPool, id: &ProcessId) -> usize {
     pool.procs.with(id, |proc| proc.queue.len()).unwrap_or(0)
 }
@@ -182,8 +187,40 @@ fn call_from(sender: ProcessId, serves: Option<&'static str>, wait: impl FnOnce(
         pool.procs.with(&line("k1"), wait);
         let turn = kernel.mailbox_turn(mailbox(&pool, sender, serves, None));
         let sent = call_row(&turn, "k1");
+        judged(&pool, &line("k1"));
         Reached { queued: queue_len(&pool, &line("k1")), told: call_told(&sent) }
     })
+}
+
+/// What a call from work of ask `sent` meets at row `k1`, whose turn is blocked on its host's answer to ask `blocked`.
+/// Nothing judges for the row: its own turn never comes back to its mailbox.
+fn call_to_a_blocked_row(same_ask: bool, asking: u32) -> Reached {
+    bounded(move || {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        let blocked = super::super::process_drive::AskId::of_parked(line("k1"));
+        let sent = if same_ask { blocked.clone() } else { super::super::process_drive::AskId::of_parked(line("k1")) };
+        hold_mailbox(&pool, &line("k1"));
+        pool.procs.with(&line("k1"), move |proc| {
+            proc.asking = asking as _;
+            proc.answering.push(blocked);
+        });
+        let mut from = mailbox(&pool, viewer(), None, None);
+        let tags = Arc::get_mut(&mut from).expect("unshared");
+        tags.origin = tags.origin.also(Work::Ask(sent));
+        let call = call_row(&kernel.mailbox_turn(from), "k1");
+        Reached { queued: queue_len(&pool, &line("k1")), told: call_told(&call) }
+    })
+}
+
+#[test]
+fn a_call_from_an_asks_work_to_the_process_blocked_on_that_ask_is_refused_where_it_lands() {
+    call_to_a_blocked_row(true, 1).assert_refused();
+}
+
+#[test]
+fn control_a_call_from_another_asks_work_to_a_blocked_process_is_queued() {
+    call_to_a_blocked_row(false, 1).assert_queued();
 }
 
 fn asking_on_frame(proc: &mut Proc) {
@@ -391,7 +428,9 @@ fn guest_dispatch_from_frame(sender: &'static str) -> Reached {
         pool.procs.with(&viewer(), |proc| proc.held = 1);
         waits_on_frame(&pool, &viewer(), "f");
         let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, frame(sender), None, None)));
-        let told = reply_told(turn.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false }));
+        let reply = turn.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false });
+        judged(&pool, &viewer());
+        let told = reply_told(reply);
         Reached { queued: queue_len(&pool, &viewer()), told }
     })
 }
@@ -418,8 +457,8 @@ fn route_post_from_frame(sender: &'static str) -> String {
         kernel.answer_calls_by_host();
         kernel.register_schema(from_json_value(&rows_program()).expect("the program parses")).expect("the program registers");
         let pool = Arc::clone(kernel.owner_pool());
-        hold_mailbox(&pool, &line("k1"));
-        pool.procs.with(&line("k1"), |proc| proc.held = 1);
+        // Left idle: the post starts it, and the drain the poster waits in is the judgment.
+        pool.procs.with_or_new(&line("k1"), |proc| proc.held = 1);
         waits_on_frame(&pool, &line("k1"), "f");
         let turn = kernel.mailbox_turn(mailbox(&pool, frame(sender), None, None));
         let answer = |_: &crate::resumable::IoRequest| -> crate::resumable::IoAnswer { unreachable!("a held row asks nothing") };
@@ -439,7 +478,9 @@ fn boot_page_dispatch_from_frame(sender: &'static str) -> Reached {
         waits_on_frame(&pool, &ProcessId::Program, "f");
         let before = queue_len(&pool, &ProcessId::Program);
         let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, frame(sender), None, None)));
-        let told = reply_told(turn.post_dispatch(never_run(), PostTo::Viewer));
+        let reply = turn.post_dispatch(never_run(), PostTo::Viewer);
+        judged(&pool, &ProcessId::Program);
+        let told = reply_told(reply);
         Reached { queued: queue_len(&pool, &ProcessId::Program) - before, told }
     })
 }
@@ -480,7 +521,9 @@ fn call_from_v(kernel: &RuntimeKernel) -> (crate::kernel::Turn<'_>, DispatchCont
 
 fn post_to_v(kernel: &RuntimeKernel, from: Mailbox, sender: Sender) -> Reached {
     let turn = kernel.host_turn(Some("v")).in_message(Some(from));
-    let told = reply_told(turn.post_dispatch(session_dispatch().sent_by(sender, &Origin::root()), PostTo::Viewer));
+    let reply = turn.post_dispatch(session_dispatch().sent_by(sender, &Origin::root()), PostTo::Viewer);
+    judged(kernel.owner_pool(), &viewer());
+    let told = reply_told(reply);
     Reached { queued: queue_len(kernel.owner_pool(), &viewer()), told }
 }
 
@@ -515,7 +558,9 @@ fn guest_work_post_to_a_parked_caller(answered: fn(crate::kernel::Answering) -> 
         let _entry = pool.note_asking(&kernel.mailbox_turn(called), &ProcessId::viewer("probe"), ask.clone(), None);
         let answering = answered(crate::kernel::Answering::of(ask, 1, Some(pool.id()), true));
         let posting = kernel.host_turn(Some("v")).answering(&answering);
-        let told = reply_told(posting.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false }));
+        let reply = posting.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false });
+        judged(&pool, &viewer());
+        let told = reply_told(reply);
         Reached { queued: queue_len(&pool, &viewer()), told }
     })
 }
@@ -558,7 +603,9 @@ fn unwaited_post_serving(serves: &'static str) -> Reached {
         waits_on_frame(&pool, &viewer(), "f");
         let turn = kernel.host_turn(Some("v")).in_message(Some(mailbox(&pool, line("k1"), None, None)));
         let dispatch = session_dispatch().sent_by(Sender::DoesNotWait, &Origin::root().also(frame_work(serves)));
-        let told = reply_told(turn.post_dispatch(dispatch, PostTo::Viewer));
+        let reply = turn.post_dispatch(dispatch, PostTo::Viewer);
+        judged(&pool, &viewer());
+        let told = reply_told(reply);
         Reached { queued: queue_len(&pool, &viewer()), told }
     })
 }
@@ -612,6 +659,7 @@ fn call_to_a_held_instance(serves: Option<&'static str>) -> Reached {
         });
         let turn = kernel.mailbox_turn(mailbox(&pool, viewer(), serves, None));
         let sent = call_row(&turn, "k1");
+        judged(&pool, &line("k1"));
         Reached { queued: queue_len(&pool, &line("k1")), told: call_told(&sent) }
     })
 }
@@ -642,7 +690,9 @@ fn dispatch_one_hop_from(origin: ProcessId) -> Reached {
         let turn = kernel.mailbox_turn(mailbox(&pool, origin, None, None));
         let _sent = call_row(&turn, "k2").expect("the call is sent and its sender parks");
         let (called, _call) = taken(&pool, &line("k2"));
-        let told = reply_told(kernel.mailbox_turn(called).post_dispatch(never_run().addressed_to("Line", "k1"), PostTo::Program));
+        let reply = kernel.mailbox_turn(called).post_dispatch(never_run().addressed_to("Line", "k1"), PostTo::Program);
+        judged(&pool, &line("k1"));
+        let told = reply_told(reply);
         Reached { queued: queue_len(&pool, &line("k1")), told }
     })
 }
@@ -867,7 +917,7 @@ fn every_message_kind_has_one_origin() {
         assert_origin(&due_tick(Some(waiter(carried.clone()))), &[sent_by.clone(), tick_work()]);
         let completion = OwnerCompletion { site: crate::resumable::CallSite { orbital: None, trait_name: "RowsDriver".into(), follow_on: true, entity_id: "f".into(), emit: Default::default() }, key: "k".into(), kind: CompletionKind::Ended, receipt: None, receiver: frame("f"), context: Arc::default() };
         assert_origin(&OwnerMessage::Completion(completion), &[]);
-        assert_origin(&OwnerMessage::EndSession { session: "v".to_string(), ended: None, context: Arc::default() }, &[]);
+        assert_origin(&OwnerMessage::EndSession { session: "v".to_string(), ended: None, if_quiet: false, context: Arc::default() }, &[]);
         assert_origin(&OwnerMessage::Drop { id: line("k1"), done: Box::new(|_| {}) }, &[]);
         assert_origin(&OwnerMessage::HostRun { work: Box::new(|_| {}), context: Arc::default(), kind: MessageKind::HostRun, origin: carried.clone() }, &[sent_by.clone()]);
 

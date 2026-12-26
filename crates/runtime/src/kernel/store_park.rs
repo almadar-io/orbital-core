@@ -68,6 +68,8 @@ type StoreSlot = CallSlot<Arc<DispatchOutcomes>>;
 pub(crate) struct StoreCall {
     key: String,
     slot: Arc<StoreSlot>,
+    /// The leader's slot: its chain is the open call's, shared by every asker of it.
+    frame: Arc<StoreSlot>,
     follows: bool,
 }
 
@@ -95,6 +97,11 @@ impl std::fmt::Debug for StoreCall {
 impl StoreCall {
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// What a wait on this call rests on: the waits the frame answering it publishes.
+    pub(crate) fn frame_work(&self) -> super::process::Work {
+        super::process::Work::Call(self.frame.chain_of(|| ProcessId::store_call(&self.key)))
     }
 
     /// A follower runs no driver: its reply is the one the read it shares lands.
@@ -127,6 +134,7 @@ impl StoreCall {
 }
 
 struct OpenCall {
+    frame: Arc<StoreSlot>,
     key: String,
     driver: String,
     request: IoRequest,
@@ -436,7 +444,7 @@ impl StoreCalls {
                         let slot = Arc::new(StoreSlot::new(String::new(), landing));
                         call.callers.push((Arc::clone(&slot), asker));
                         call.origin.join(origin);
-                        return StoreCall { key, slot, follows: true };
+                        return StoreCall { key, slot, frame: Arc::clone(&call.frame), follows: true };
                     }
                     _ => {
                         // Judged off the calls' lock, which is never held over a process's.
@@ -465,6 +473,11 @@ impl StoreCalls {
         self.open.lock().iter().find(|call| call.key == key).map_or_else(Origin::root, |call| call.origin.clone())
     }
 
+    /// The chain the open call `key`'s frame publishes its waits on.
+    pub(crate) fn frame_chain(&self, key: &str) -> Option<Arc<super::process::CallChain>> {
+        self.open.lock().iter().find(|call| call.key == key).map(|call| call.frame.chain_of(|| ProcessId::store_call(key)))
+    }
+
     /// The processes whose turns asked the open call `key`.
     pub(crate) fn askers(&self, key: &str) -> Vec<ProcessId> {
         self.open.lock().iter().filter(|call| call.key == key).flat_map(|call| &call.callers).map(|(_, asker)| asker.clone()).collect()
@@ -490,7 +503,7 @@ impl StoreCalls {
         let slot = Arc::new(StoreSlot::new(String::new(), self.landing_of(&ask.key)));
         slot.fill(Ok(Arc::clone(&read.reply)));
         tracing::debug!(key = %ask.key, kept = %read.key, "store-call: answered by a kept read");
-        Some(StoreCall { key: read.key.clone(), slot, follows: true })
+        Some(StoreCall { key: read.key.clone(), frame: Arc::clone(&slot), slot, follows: true })
     }
 
     /// Keep `call`'s landed read for the `maxAgeMs` its reply carries, when it may be kept (EXEC-STORE-8).
@@ -542,7 +555,7 @@ impl StoreCalls {
             if let Some(call) = open.iter_mut().find(|call| call.driver == ask.driver && call.ensure == ask.ensure) {
                 let slot = Arc::new(StoreSlot::new(String::new(), landing));
                 call.callers.push((Arc::clone(&slot), asker));
-                return StoreCall { key: call.key.clone(), slot, follows: true };
+                return StoreCall { key: call.key.clone(), slot, frame: Arc::clone(&call.frame), follows: true };
             }
         }
         Self::open(&mut open, ask, asker, false, now, landing, Origin::root(), serial)
@@ -552,6 +565,7 @@ impl StoreCalls {
     fn open(open: &mut Vec<OpenCall>, ask: &StoreAsk, asker: ProcessId, shares: bool, opened_ms: f64, landing: Option<Landing>, origin: Origin, serial: Vec<Box<str>>) -> StoreCall {
         let slot = Arc::new(StoreSlot::new(String::new(), landing));
         open.push(OpenCall {
+            frame: Arc::clone(&slot),
             key: ask.key.clone(),
             driver: ask.driver.clone(),
             request: ask.request.clone(),
@@ -570,7 +584,7 @@ impl StoreCalls {
             counted: true,
             ensure: ask.ensure.clone(),
         });
-        StoreCall { key: ask.key.clone(), slot, follows: false }
+        StoreCall { key: ask.key.clone(), frame: Arc::clone(&slot), slot, follows: false }
     }
 
     /// `entity_type`'s driver declared (or no longer declares) that its writes to one store run one at a time

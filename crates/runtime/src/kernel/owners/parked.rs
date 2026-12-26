@@ -107,7 +107,7 @@ const PARK_LOG: usize = 64;
 
 /// A dispatch of a process parked on a call, kept by that process ([`Proc::parked`]).
 pub(super) struct ParkedTurn {
-    id: u64,
+    pub(super) id: u64,
     pub(super) turn: YieldedTurn,
     /// The hold on the session the turn works for in another process's mailbox: it goes back into that mailbox with the
     /// rest. A session's own parked turn is read off its own process ([`Proc::waits_parked`]).
@@ -223,18 +223,17 @@ impl OwnerPool {
         let origin = turn.origin.clone();
         let owed = turn.continuation.run.step_viewer().filter(|session| who.viewer_id() != Some(session.as_ref())).and_then(|session| self.procs.owed(session));
         let id = self.next_wait();
-        origin.note_parked(&who);
+        origin.note_parked(id, &on);
         let parked = ParkedTurn { id, turn, owed, hold, for_ask };
         let holders = parked.holders();
         self.procs.with_or_new(&who, |proc| proc.parked.push(parked));
-        let refused = self.record_wait(id, &holders, on, &origin);
+        self.record_wait(id, &holders, on, &origin);
         let pool = Arc::downgrade(self);
         when_ready(Box::new(move || {
             if let Some(pool) = pool.upgrade() {
                 pool.unpark(&who, id);
             }
         }));
-        self.refuse_all(refused);
     }
 
     /// The call turn `id` of `who` waited on has its reply: its wait ends, then the turn moves from the process's parked
@@ -256,7 +255,7 @@ impl OwnerPool {
             Some((start, resumes, origin, waited, hold))
         });
         let Some((start, resumes, origin, waited, hold)) = moved.flatten() else { return };
-        origin.note_unparked(who);
+        origin.note_unparked(id);
         if let Some(parked_ns) = waited {
             self.viewer_dispatches.times.parked.since(parked_ns);
         }

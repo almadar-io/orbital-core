@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::kernel::cascade::SteppedEvent;
+use crate::kernel::dispatch_scope::Holder;
 use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopProcess, HopReason};
 
 /// Which calls to another owner park the run instead of waiting for the reply.
@@ -230,14 +231,17 @@ impl RuntimeKernel {
 
     /// The instance ended: its postponed deliveries go with it.
     pub(crate) fn forget_postponed(&self, session: Option<&str>, trait_name: &str, row: &str) {
-        if let Some(session) = self.postponed_record_of(trait_name, row, session) {
-            self.records.forget_postponed(&session, &(trait_name.to_string(), row.to_string()));
+        if let Some(holder) = self.postponed_record_of(trait_name, row, session) {
+            self.records.forget_postponed(holder.at(row), &(trait_name.to_string(), row.to_string()));
         }
     }
 
-    /// Which process record holds the postponed deliveries of `trait_name`'s instance `row`; placement step 4/6 replaces this body with the one lookup.
-    fn postponed_record_of(&self, trait_name: &str, row: &str, session: Option<&str>) -> Option<SessionKey> {
-        table_key(self.record_session(trait_name, row, session))
+    /// Which process record holds the postponed deliveries of `trait_name`'s instance `row`: a scheduled row's own.
+    fn postponed_record_of(&self, trait_name: &str, row: &str, session: Option<&str>) -> Option<Holder> {
+        if self.a_scheduled_row(trait_name, row) {
+            return Some(Holder::Row(self.row_owner(trait_name)));
+        }
+        table_key(self.record_session(trait_name, row, session)).map(Holder::Session)
     }
 
     /// `messagesPostponed` and `messagesPostponedDropped`: the deliveries ever postponed and the oldest dropped at the bound.
@@ -1546,7 +1550,8 @@ impl crate::kernel::Turn<'_> {
     /// waits (EXEC-INBOUND-1). At the bound the oldest goes, counted. Only the owner's turn that judged it calls this.
     fn postpone_message(&self, item: CascadeItem, steps: usize, memory: DispatchMemory) {
         let instance = (item.trait_name.clone(), item.row.clone().unwrap_or_default());
-        let Some(session) = self.postponed_key(&instance.0, &instance.1) else { return };
+        let Some(holder) = self.postponed_key(&instance.0, &instance.1) else { return };
+        let row = instance.1.clone();
         let context = self.carrier_for_item(&self.envelope(), item.asker.as_ref(), item.asker_row.as_ref());
         let ticket = context.lineage().and_then(|lineage| lineage.postponed_ticket());
         let sent = super::owners::SentUnit {
@@ -1557,7 +1562,7 @@ impl crate::kernel::Turn<'_> {
             context,
             ticket,
         };
-        let dropped = self.kernel().records.postpone(&session, instance, Box::new(sent));
+        let dropped = self.kernel().records.postpone(holder.at(&row), instance, Box::new(sent));
         let mail = &self.kernel().postponed;
         mail.postponed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if dropped.is_some() {
@@ -1566,7 +1571,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Where `trait_name`'s instance `row`, as this turn steps it, keeps its postponed deliveries: with its record.
-    fn postponed_key(&self, trait_name: &str, row: &str) -> Option<SessionKey> {
+    fn postponed_key(&self, trait_name: &str, row: &str) -> Option<Holder> {
         self.kernel().postponed_record_of(trait_name, row, self.thread_session().as_deref())
     }
 
@@ -1574,8 +1579,8 @@ impl crate::kernel::Turn<'_> {
     /// another session or delivery chain is mailed to its process as its sender's own run, so it steps as its sender and
     /// what it answers reaches the request that sent it (EXEC-QUEUE-14, EXEC-INBOUND-1).
     fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
-        let Some(session) = self.postponed_key(trait_name, row) else { return Vec::new() };
-        let released = self.kernel().records.take_postponed(&session, &(trait_name.to_string(), row.to_string()));
+        let Some(holder) = self.postponed_key(trait_name, row) else { return Vec::new() };
+        let released = self.kernel().records.take_postponed(holder.at(row),&(trait_name.to_string(), row.to_string()));
         if released.is_empty() {
             return Vec::new();
         }
@@ -1602,7 +1607,7 @@ impl crate::kernel::Turn<'_> {
 
     /// Whether `trait_name`'s instance `row`, as this turn steps it, holds postponed deliveries: it is no quiet row.
     pub(in crate::kernel) fn postponed_holds(&self, trait_name: &str, row: &str) -> bool {
-        self.postponed_key(trait_name, row).is_some_and(|session| self.kernel().records.postponed_holds(&session, &(trait_name.to_string(), row.to_string())))
+        self.postponed_key(trait_name, row).is_some_and(|holder| self.kernel().records.postponed_holds(holder.at(row),&(trait_name.to_string(), row.to_string())))
     }
 
     /// Apply what stepping one delivery produced to the dispatch that popped it, in the order the step's effects on

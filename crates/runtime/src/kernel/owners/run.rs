@@ -340,12 +340,28 @@ impl OwnerPool {
     /// Lock `slot`'s process and find its first runnable message; `None` once it is dead. Whether a completion waits is
     /// the program's and the host's to say, asked with no process lock held (EXEC-CONC-15). The last answer is `false`
     /// when nothing can run by facts a wake has since overtaken: the mailbox is not to go idle on them.
-    fn lock_runnable<'p>(&self, id: &ProcessId, slot: &'p Slot, runner: Option<&Arc<dyn OwnerRunner>>) -> Option<(orbital_core_base::sync::MutexGuard<'p, Proc>, Option<usize>, bool)> {
+    fn lock_runnable<'p>(self: &Arc<Self>, id: &ProcessId, slot: &'p Slot, runner: Option<&Arc<dyn OwnerRunner>>) -> Option<(orbital_core_base::sync::MutexGuard<'p, Proc>, Option<usize>, bool)> {
         let mut facts = CompletionFacts::default();
+        let mut behind = super::admission::Behind::default();
         loop {
-            let proc = slot.proc.lock();
+            let mut proc = slot.proc.lock();
             if proc.dead || slot.vacant() {
                 return None;
+            }
+            // The receiver alone judges what its waits refuse (EXEC-CONC-14). A wait recorded further along while it
+            // walks wakes this mailbox, so the walk is dated here.
+            let mut refused = Vec::new();
+            if let Some(from) = self.take_cycles(id, &mut proc, &behind, &mut refused) {
+                facts.wakes.get_or_insert(proc.wakes);
+                drop(proc);
+                self.refuse_all(refused);
+                behind = self.walk(from);
+                continue;
+            }
+            if !refused.is_empty() {
+                drop(proc);
+                self.refuse_all(refused);
+                continue;
             }
             let unread: Vec<(ProcessId, String)> = match runner {
                 Some(_) => proc
@@ -509,11 +525,14 @@ impl OwnerPool {
                 let facts = super::hop::HopFacts { name: Some(next.kind_name()), t_in_ns: Some(put_ns), t_out_ns: Some(super::hop::now_ns()), declared_by: next.chosen_by(&program, id), ..Default::default() };
                 kernel.hop_of(super::hop::HopKind::Mailbox, Some(op), super::hop::HopProcess::of(id), facts);
             }
-            #[cfg(feature = "std")]
-            if tap.is_some() {
-                kernel.schedule_message_as(to, &entry);
+            // A quiet check ends nothing by itself: the end it decides on is sent, and recorded, as its own message.
+            if !next.is_quiet_check() {
+                #[cfg(feature = "std")]
+                if tap.is_some() {
+                    kernel.schedule_message_as(to, &entry);
+                }
+                self.record.note(to, &entry);
             }
-            self.record.note(to, &entry);
             // A cascade a message starts or continues yields at a unit boundary once its turn's budget is spent (P5-1b), and
             // parks on a call it must wait for (P-058 L1-L5, P5-3, P5-4).
             let turn = budgeted.then(|| super::scheduler::TurnBudget::arm_parking(UNITS_PER_TURN));
@@ -640,10 +659,18 @@ impl OwnerPool {
                             let (waiting, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut proc.queue).into_iter().partition(|queued| matches!(&queued.message, OwnerMessage::Call(unit, _) if unit.trait_name() == trait_name.as_str()));
                             proc.queue = kept.into();
                             proc.refresh_rank();
-                            waiting.into_iter().map(|queued| queued.message).collect::<Vec<_>>()
+                            waiting
                         })
                         .unwrap_or_default()
                 };
+                // Off the program's lock: each hold is let go, so its session is looked at.
+                let waiting: Vec<_> = waiting
+                    .into_iter()
+                    .map(|Queued { message, owed, .. }| {
+                        self.let_go(owed);
+                        message
+                    })
+                    .collect();
                 (format!("{trait_name}:{tick}"), waiting.into_iter().map(|message| (message, down.clone())).collect::<Vec<_>>())
             }
         };
@@ -799,8 +826,10 @@ impl OwnerPool {
                     (first, started)
                 }
                 OwnerMessage::Dispatch(_) | OwnerMessage::DueTick { .. } | OwnerMessage::Pass(_) | OwnerMessage::HostRun { .. } | OwnerMessage::Answer { .. } | OwnerMessage::Drop { .. } => return,
-                OwnerMessage::EndSession { session, ended, context } => {
-                    if let Err(ended) = kernel.end_session_now(&session, ended) {
+                OwnerMessage::EndSession { session, ended, if_quiet, context } => {
+                    if if_quiet {
+                        kernel.session_checks_quiet(&session);
+                    } else if let Err(ended) = kernel.end_session_now(&session, ended) {
                         kernel.mail_end_session(&session, ended, context.op());
                     }
                     return;

@@ -377,11 +377,13 @@ impl OwnerPool {
         let Some(process) = ask.asker() else { return true };
         let tick_work = Work::Tick(tick.0.clone(), tick.1.clone());
         let id = self.next_wait();
+        let mut replaced = None;
         let published = self.procs.with(process, |proc| {
             let at = proc.host_parks.iter().position(|park| park.ask == *ask)?;
             let before = proc.host_parks[at].wait.replace((id, tick.clone()));
             if let Some((before, _)) = before {
                 proc.waits.retain(|(wait, _)| *wait != before);
+                replaced = Some(before);
             }
             let origin = proc.host_parks[at].origin.clone();
             // Part of the firing itself: refused before anything is published.
@@ -399,16 +401,23 @@ impl OwnerPool {
             self.due_ticks.await_firing(ask);
             Some(Some(origin))
         });
+        if let Some(before) = replaced {
+            self.retract_frame_wait(process, before);
+        }
         let Some(Some(asked)) = published else { return true };
         let Some(origin) = asked else { return false };
+        // A frame's waits are read off its chain alone, so the chain says it before anything is read.
+        self.publish_frame_wait(process, id, &[tick_work.clone(), Work::Program]);
         let behind = self.behind(tick, id);
         if behind.iter().any(|work| origin.part_of(work)) {
             self.end_tick_wait(process, ask, id);
             return false;
         }
-        self.procs.with(process, |proc| proc.extend_tick_wait(ask, id, &behind));
-        let refused = self.sweep_resting(process);
-        self.refuse_all(refused);
+        if self.procs.with(process, |proc| proc.extend_tick_wait(ask, id, &behind)) == Some(true) {
+            let mut on = behind;
+            on.extend([tick_work, Work::Program]);
+            self.publish_frame_wait(process, id, &on);
+        }
         self.wake_process(process);
         true
     }
@@ -416,6 +425,7 @@ impl OwnerPool {
     /// Wait `id` of `ask`'s turn for a firing is over: it holds back nothing of its process any more. A later wait of
     /// the same ask stays.
     fn end_tick_wait(&self, process: &ProcessId, ask: &super::process_drive::AskId, id: u64) {
+        self.retract_frame_wait(process, id);
         self.procs.with(process, |proc| {
             proc.waits.retain(|(wait, _)| *wait != id);
             let ended = proc.host_parks.iter_mut().find(|park| park.ask == *ask && park.wait.as_ref().is_some_and(|(wait, _)| *wait == id));
@@ -596,9 +606,6 @@ impl RuntimeKernel {
             return DueTickSent::Sent;
         }
         let sent = pool.mail_as(pool.process_of(None, &message), message, how);
-        if let Err(Turned::Cycle) = sent {
-            return DueTickSent::SelfWait;
-        }
         if sent.is_ok() {
             // A host holding a token serves through its own drive.
             if asked_by_host.is_none() {

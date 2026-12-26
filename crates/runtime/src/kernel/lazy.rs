@@ -499,7 +499,7 @@ impl RuntimeKernel {
     fn refuse_held_frames_that_misfit(&self, traits: &[String]) {
         let mut held: Vec<(ProcessId, String, String, Value)> = Vec::new();
         self.records.each(|key, record| {
-            if !matches!(key, ProcessId::Session(_) | ProcessId::Program) {
+            if key.is_store_call() {
                 return;
             }
             for (slot, frame) in record.frames.iter().filter(|(slot, _)| traits.contains(&slot.0)) {

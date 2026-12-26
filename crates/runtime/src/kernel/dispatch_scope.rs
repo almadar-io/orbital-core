@@ -65,21 +65,37 @@ pub(super) struct Composed {
     pub(super) rows: Option<Arc<[super::row_gate::RowSite]>>,
 }
 
+/// The record that holds what is kept of one instance: a session's, or the scheduled row's own.
+pub(super) enum Holder {
+    Session(SessionKey),
+    Row(Arc<str>),
+}
+
+impl Holder {
+    pub(super) fn at<'a>(&'a self, row: &'a str) -> ProcessRef<'a> {
+        match self {
+            Holder::Session(session) => ProcessRef::of(session),
+            Holder::Row(owner) => ProcessRef::Row(owner, row),
+        }
+    }
+}
+
 impl crate::kernel::Turn<'_> {
-    /// Whether `trait_name`, or a trait that composes it, was composed in this session over a payload that holds rows
-    /// some viewer may be refused.
-    pub(super) fn composed_over_judged_rows(&self, trait_name: &str) -> bool {
-        let Some(key) = self.session_key() else { return false };
+    /// Whether `trait_name`, or a trait that composes it, was composed over a payload that holds rows some viewer may be
+    /// refused: in this session, or for the scheduled row `row` in the row's record.
+    pub(super) fn composed_over_judged_rows(&self, trait_name: &str, row: Option<&str>) -> bool {
         let program = self.program();
-        self.kernel()
-            .records
-            .read(&key, |record| {
-                !record.composed.is_empty()
-                    && std::iter::once(trait_name)
-                        .chain(program.embed_index.ancestors(trait_name).iter().map(String::as_str))
-                        .any(|name| record.composed.get(name).is_some_and(|composed| self.kernel().any_judged(&composed.rows)))
-            })
-            .unwrap_or(false)
+        let judged = |record: &ProcessState| {
+            !record.composed.is_empty()
+                && std::iter::once(trait_name)
+                    .chain(program.embed_index.ancestors(trait_name).iter().map(String::as_str))
+                    .any(|name| record.composed.get(name).is_some_and(|composed| self.kernel().any_judged(&composed.rows)))
+        };
+        let records = &self.kernel().records;
+        let of_the_row = row.filter(|row| self.kernel().a_scheduled_row(trait_name, row)).is_some_and(|row| {
+            records.read_at(ProcessRef::Row(&self.kernel().row_owner(trait_name), row), &judged).unwrap_or(false)
+        });
+        of_the_row || self.session_key().is_some_and(|key| records.read(&key, &judged).unwrap_or(false))
     }
 
     /// This thread's session as the tables key it.
@@ -87,14 +103,27 @@ impl crate::kernel::Turn<'_> {
         table_key(self.thread_session().as_deref())
     }
 
-    /// The record holding the composed payload of `trait_name`'s instance `row`: step 4/6 of the placement work reads these.
-    fn composed_record_of(&self, _trait_name: &str, _row: &str) -> Option<SessionKey> {
-        self.session_key()
+    /// The record holding the frames and carried row of `trait_name`'s instance `row`: a scheduled row's own, the
+    /// program's for a program-owned instance, else this thread's session's.
+    pub(super) fn instance_holder(&self, trait_name: &str, row: &str) -> Option<Holder> {
+        if self.kernel().a_programs_instance(trait_name, row) {
+            return Some(Holder::Session(SessionKey::Program));
+        }
+        self.composed_holder(trait_name, row)
+    }
+
+    /// Where the composed payload of `trait_name`'s instance `row` is: a scheduled row's own record, else its composer's
+    /// session's.
+    fn composed_holder(&self, trait_name: &str, row: &str) -> Option<Holder> {
+        if self.kernel().a_scheduled_row(trait_name, row) {
+            return Some(Holder::Row(self.kernel().row_owner(trait_name)));
+        }
+        self.session_key().map(Holder::Session)
     }
 
     /// The payload `trait_name`'s instance `row` was last composed with.
     pub(super) fn composed_of(&self, trait_name: &str, row: &str) -> Option<Composed> {
-        self.kernel().records.composed(&self.composed_record_of(trait_name, row)?, trait_name)
+        self.kernel().records.composed(self.composed_holder(trait_name, row)?.at(row), trait_name)
     }
 
     /// The payload `trait_name` was last composed with in this thread's session, for a read that names no one instance.
@@ -108,8 +137,8 @@ impl crate::kernel::Turn<'_> {
     }
 
     pub(super) fn set_composed(&self, trait_name: &str, row: &str, payload: Option<Composed>) {
-        if let Some(key) = self.composed_record_of(trait_name, row) {
-            self.kernel().records.set_composed(&key, trait_name, payload);
+        if let Some(holder) = self.composed_holder(trait_name, row) {
+            self.kernel().records.set_composed(holder.at(row), trait_name, payload);
         }
     }
 }
@@ -378,8 +407,8 @@ impl ProcessRecords {
     }
 
     /// [`Self::read`] for a process with no record yet: `f` sees a record that holds nothing.
-    pub(super) fn read_or_empty<R>(&self, session: &SessionKey, f: impl FnOnce(&ProcessState) -> R) -> R {
-        let Some(slot) = self.slot(&ProcessRef::of(session)) else { return f(&ProcessState::default()) };
+    pub(super) fn read_or_empty<'a, R>(&self, key: impl Into<ProcessRef<'a>>, f: impl FnOnce(&ProcessState) -> R) -> R {
+        let Some(slot) = self.slot(&key.into()) else { return f(&ProcessState::default()) };
         let record = slot.read();
         if record.gone {
             drop(record);
@@ -472,15 +501,38 @@ impl ProcessRecords {
         self.write(session, |record| record.page = Some(Box::new(page)));
     }
 
-    /// Forgets the frames at `key` and, when `own`, at `trait_name`, and the carried row, for `row` in `session`'s record.
-    pub(super) fn remove_row_frames(&self, session: &SessionKey, key: &str, trait_name: &str, row: &str, own: bool) {
-        self.write(session, |record| {
+    /// Forgets the frames at `key` and, when `own`, at `trait_name`, and the carried row, for `row` in the record of
+    /// `process`; a row's own record also forgets what the trait was composed with.
+    pub(super) fn remove_row_frames(&self, process: ProcessRef<'_>, key: &str, trait_name: &str, row: &str, own: bool) {
+        self.write_at(process, |record| {
             record.frames.remove_at(key, row);
             if own {
                 record.frames.remove_at(trait_name, row);
             }
             record.carried_rows.remove(&(key.to_string(), row.to_string()));
+            if matches!(process, ProcessRef::Row(..)) {
+                record.composed.remove(trait_name);
+            }
         });
+    }
+
+    /// `f` over the record of the process `key` names, made when it has none; a record already there builds no id.
+    fn write_at<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+        if let Some(slot) = self.slot(&key) {
+            let mut record = slot.write();
+            if !record.gone {
+                let answer = f(&mut record);
+                self.reindex(key, &mut record);
+                return answer;
+            }
+        }
+        let id = match key {
+            ProcessRef::Program => ProcessId::Program,
+            ProcessRef::Session(viewer) => ProcessId::viewer(viewer),
+            ProcessRef::Row(owner, row) => ProcessId::row(owner, row),
+            ProcessRef::StoreCall(frame) => ProcessId::store_call(frame),
+        };
+        self.write_key(&id, f)
     }
 
     /// Notes `frame` as a removed row of `session`.
@@ -592,9 +644,9 @@ impl ProcessRecords {
         })
     }
 
-    /// `f` over the frame table of `session`'s record, made when it has none.
-    pub(super) fn write_frames_with<R>(&self, session: &SessionKey, f: impl FnOnce(&mut super::frame_table::FrameTable) -> R) -> R {
-        self.write(session, |record| f(&mut record.frames))
+    /// `f` over the frame table of the record of `key`, made when it has none.
+    pub(super) fn write_frames_with<'a, R>(&self, key: impl Into<ProcessRef<'a>>, f: impl FnOnce(&mut super::frame_table::FrameTable) -> R) -> R {
+        self.write_at(key.into(), |record| f(&mut record.frames))
     }
 
     /// `f` over the states of the record of `key`, made when it has none, to change `trait_name`'s instance `row`.
@@ -629,9 +681,9 @@ impl ProcessRecords {
         self.write_key(key, |record| f(&mut record.states))
     }
 
-    /// Notes `slot` as reading the row `id` named, or as reading its own when `id` is `None`, in `session`'s record.
-    pub(super) fn set_carried_row(&self, session: &SessionKey, slot: super::frame_table::FrameSlot, id: Option<String>) {
-        self.write(session, |record| match id {
+    /// Notes `slot` as reading the row `id` named, or as reading its own when `id` is `None`, in the record of `key`.
+    pub(super) fn set_carried_row<'a>(&self, key: impl Into<ProcessRef<'a>>, slot: super::frame_table::FrameSlot, id: Option<String>) {
+        self.write_at(key.into(), |record| match id {
             Some(id) => record.carried_rows.insert(slot, id),
             None => record.carried_rows.remove(&slot),
         });
@@ -751,8 +803,8 @@ impl ProcessRecords {
         }
     }
 
-    pub(super) fn composed(&self, session: &SessionKey, trait_name: &str) -> Option<Composed> {
-        self.read(session, |record| record.composed.get(trait_name).cloned()).flatten()
+    pub(super) fn composed<'a>(&self, key: impl Into<ProcessRef<'a>>, trait_name: &str) -> Option<Composed> {
+        self.read_at(key.into(), |record| record.composed.get(trait_name).cloned()).flatten()
     }
 
     /// Reads the identity binding of `session` in place; `None` when it has none.
@@ -839,14 +891,15 @@ impl ProcessRecords {
         self.read(session, |record| record.composed.contains_key(trait_name)).unwrap_or(false)
     }
 
-    /// Records the payload `trait_name` was composed with in `session`; `None` forgets it and creates no record.
-    pub(super) fn set_composed(&self, session: &SessionKey, trait_name: &str, payload: Option<Composed>) {
+    /// Records the payload `trait_name` was composed with in the record of `key`; `None` forgets it and creates no record.
+    pub(super) fn set_composed<'a>(&self, key: impl Into<ProcessRef<'a>>, trait_name: &str, payload: Option<Composed>) {
+        let key = key.into();
         match payload {
-            Some(payload) => self.write(session, |record| {
+            Some(payload) => self.write_at(key, |record| {
                 record.composed.insert(trait_name.to_string(), payload);
             }),
             None => {
-                self.write_existing(ProcessRef::of(session), |record| {
+                self.write_existing(key, |record| {
                     record.composed.remove(trait_name);
                 });
             }
@@ -1118,8 +1171,8 @@ impl ProcessRecords {
 
     /// Keeps `sent` for its instance until its next state change; at the bound the oldest goes, handed back: ending it
     /// closes its chain's ticket, which must not happen under the record's lock.
-    pub(super) fn postpone(&self, session: &SessionKey, instance: (String, String), sent: Box<super::owners::SentUnit>) -> Option<Box<super::owners::SentUnit>> {
-        self.write(session, |record| {
+    pub(super) fn postpone<'a>(&self, key: impl Into<ProcessRef<'a>>, instance: (String, String), sent: Box<super::owners::SentUnit>) -> Option<Box<super::owners::SentUnit>> {
+        self.write_at(key.into(), |record| {
             let held = record.postponed.entry(instance).or_default();
             let dropped = if held.len() >= super::POSTPONED_BOUND { held.pop_front() } else { None };
             held.push_back(sent);
@@ -1128,19 +1181,20 @@ impl ProcessRecords {
     }
 
     /// The deliveries postponed for `instance`, in arrival order.
-    pub(super) fn take_postponed(&self, session: &SessionKey, instance: &(String, String)) -> VecDeque<Box<super::owners::SentUnit>> {
-        if !self.read(session, |record| !record.postponed.is_empty()).unwrap_or(false) {
+    pub(super) fn take_postponed<'a>(&self, key: impl Into<ProcessRef<'a>>, instance: &(String, String)) -> VecDeque<Box<super::owners::SentUnit>> {
+        let key = key.into();
+        if !self.read_at(key, |record| !record.postponed.is_empty()).unwrap_or(false) {
             return VecDeque::new();
         }
-        self.write(session, |record| record.postponed.remove(instance).unwrap_or_default())
+        self.write_at(key, |record| record.postponed.remove(instance).unwrap_or_default())
     }
 
-    pub(super) fn postponed_holds(&self, session: &SessionKey, instance: &(String, String)) -> bool {
-        self.read(session, |record| record.postponed.contains_key(instance)).unwrap_or(false)
+    pub(super) fn postponed_holds<'a>(&self, key: impl Into<ProcessRef<'a>>, instance: &(String, String)) -> bool {
+        self.read_at(key.into(), |record| record.postponed.contains_key(instance)).unwrap_or(false)
     }
 
-    pub(super) fn forget_postponed(&self, session: &SessionKey, instance: &(String, String)) {
-        let ended = self.write_existing(ProcessRef::of(session), |record| record.postponed.remove(instance));
+    pub(super) fn forget_postponed<'a>(&self, key: impl Into<ProcessRef<'a>>, instance: &(String, String)) {
+        let ended = self.write_existing(key.into(), |record| record.postponed.remove(instance));
         drop(ended);
     }
 

@@ -114,24 +114,20 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// The record holding the frames of `trait_name`'s instance `row`: step 4/6 of the placement work reads these.
-    fn frame_record_of(&self, _trait_name: &str, _row: &str) -> Option<SessionKey> {
-        self.session_key()
-    }
-
-    /// The record holding the carried row of `trait_name`'s instance `row`: step 4/6 of the placement work reads these.
-    fn carried_record_of(&self, _trait_name: &str, _row: &str) -> Option<SessionKey> {
-        self.session_key()
-    }
-
     /// `f` over the frame table holding `trait_name`'s instance `row`: an empty one when no record holds it.
     pub(super) fn with_frames<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&frame_table::FrameTable) -> R) -> R {
-        self.read_frames_at(self.frame_record_of(trait_name, row), f)
+        match self.instance_holder(trait_name, row) {
+            Some(holder) => self.kernel().records.read_or_empty(holder.at(row), |record| f(&record.frames)),
+            None => f(&frame_table::FrameTable::default()),
+        }
     }
 
     /// `f` over the frame table holding `trait_name`'s instance `row`, which it holds the record to write.
     pub(super) fn with_frames_mut<R>(&self, trait_name: &str, row: &str, f: impl FnOnce(&mut frame_table::FrameTable) -> R) -> R {
-        self.write_frames_at(self.frame_record_of(trait_name, row), f)
+        match self.instance_holder(trait_name, row) {
+            Some(holder) => self.kernel().records.write_frames_with(holder.at(row), f),
+            None => f(&mut frame_table::FrameTable::default()),
+        }
     }
 
     /// `f` over this thread's session's frame table, for a read that names no one instance.
@@ -160,14 +156,15 @@ impl crate::kernel::Turn<'_> {
 
     /// The row id a carried row named for `trait_name`'s frame at `(key, row)`, if one did.
     pub(super) fn carried_row(&self, trait_name: &str, key: &str, row: &str) -> Option<String> {
-        let session = self.carried_record_of(trait_name, row)?;
-        self.kernel().records.read_or_empty(&session, |record| frame_table::slot_get(&record.carried_rows, key, row).cloned())
+        let holder = self.instance_holder(trait_name, row)?;
+        self.kernel().records.read_or_empty(holder.at(row), |record| frame_table::slot_get(&record.carried_rows, key, row).cloned())
     }
 
     /// Note that `trait_name`'s frame at `slot` reads the row `id` named, or that it reads its own.
     pub(super) fn set_carried_row(&self, trait_name: &str, slot: (String, String), id: Option<String>) {
-        if let Some(session) = self.carried_record_of(trait_name, &slot.1) {
-            self.kernel().records.set_carried_row(&session, slot, id);
+        if let Some(holder) = self.instance_holder(trait_name, &slot.1) {
+            let row = slot.1.clone();
+            self.kernel().records.set_carried_row(holder.at(&row), slot, id);
         }
     }
 
@@ -265,7 +262,7 @@ impl crate::kernel::Turn<'_> {
             return hit;
         }
         let merged = defaults.merged(&SharedEntity::from_value_ref(&row));
-        if self.frame_record_of(trait_name, entity_id).is_some() {
+        if self.instance_holder(trait_name, entity_id).is_some() {
             self.with_frames_mut(trait_name, entity_id, |frames| frames.keep_row_merge_at(key, entity_id, row, defaults, merged.clone()));
         }
         merged

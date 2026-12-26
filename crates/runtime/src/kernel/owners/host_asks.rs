@@ -410,7 +410,8 @@ impl Drop for AskerEntry {
                 Some(park)
             });
             // The record drops off the lock, with whatever turn it still held.
-            if removed.flatten().is_some_and(|park| park.wait.is_some()) {
+            if let Some((id, _)) = removed.flatten().and_then(|park| park.wait) {
+                self.pool.retract_frame_wait(process, id);
                 self.pool.due_ticks.unawait(&self.ask);
             }
             self.pool.rest(process);

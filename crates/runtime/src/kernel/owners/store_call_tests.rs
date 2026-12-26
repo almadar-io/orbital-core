@@ -476,11 +476,16 @@
         let ask = super::process_drive::AskId::mint();
         let told = reaching_an_asking_row(ask.clone(), Some(ask), |turn| {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
+            let pool = turn.kernel().owner_pool();
+            held_mailbox(pool, &line("k1"));
             match turn.start_dispatch("Line", Some("k1"), "WORK", Value::Null, None, None) {
-                Ok(crate::resumable::Progress::Await { continuation, .. }) => match continuation.parked_on_owner_call().and_then(|slot| slot.take()) {
-                    Some(Ok(Err(error))) => format!("{error:?}"),
-                    _ => String::new(),
-                },
+                Ok(crate::resumable::Progress::Await { continuation, .. }) => {
+                    pool.refuse_all(pool.judge(&line("k1")));
+                    match continuation.parked_on_owner_call().and_then(|slot| slot.take()) {
+                        Some(Ok(Err(error))) => format!("{error:?}"),
+                        _ => String::new(),
+                    }
+                }
                 Ok(crate::resumable::Progress::Done(outcomes)) => format!("{outcomes:?}"),
                 Err(error) => format!("{error:?}"),
             }
@@ -514,6 +519,7 @@
         dispatch.for_ask = Some(ask);
         let thread = super::super::viewer_dispatch::ViewerThread { context: Arc::default() };
         let waiting = pool.resend(&super::super::viewer_dispatch::Resend { to: line("k1"), viewer: "ana".to_string(), thread }, dispatch);
+        pool.refuse_all(pool.judge(&line("k1")));
         let (told, heard) = std::sync::mpsc::channel();
         waiting.when_ready(move |result| {
             let _ = told.send(result.is_err());
@@ -1195,6 +1201,47 @@
     #[test]
     fn control_a_session_placed_instance_keeps_its_record_in_its_session() {
         assert_eq!(placed().record_session("Tab", crate::process_result::RUNTIME_SINGLETON, Some("ana")), Some("ana"));
+    }
+
+    #[test]
+    fn a_viewers_turn_reads_a_program_and_a_scheduled_rows_state_from_their_owner() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        assert_eq!(placed().host_turn(Some("ana")).row_process("Line", one), Some(ProcessId::Program));
+        assert_eq!(keyed_rows().host_turn(Some("ana")).row_process("Line", "k1"), Some(line("k1")));
+    }
+
+    #[test]
+    fn a_scheduled_rows_frames_composed_and_carried_row_are_read_from_the_rows_record() {
+        let kernel = keyed_rows();
+        let ana = kernel.host_turn(Some("ana"));
+        ana.with_frames_mut("Line", "k1", |frames| frames.insert_at("Line", "k1", crate::shared_entity::SharedEntity::empty_object()));
+        ana.set_carried_row("Line", ("Line".to_string(), "k1".to_string()), Some("r1".to_string()));
+        ana.set_composed("Line", "k1", Some(Default::default()));
+        let ben = kernel.host_turn(Some("ben"));
+        assert!(ben.with_frames("Line", "k1", |frames| frames.get_at("Line", "k1").is_some()), "the row's frame is in ana's record");
+        assert_eq!(ben.carried_row("Line", "Line", "k1").as_deref(), Some("r1"));
+        assert!(ben.composed_of("Line", "k1").is_some(), "the row's composed payload is in ana's record");
+    }
+
+    #[test]
+    fn a_scheduled_rows_postponed_delivery_is_kept_in_the_rows_record() {
+        let kernel = keyed_rows();
+        kernel.records.postpone(crate::kernel::process::ProcessRef::Row("Line", "k1"), ("Line".to_string(), "k1".to_string()), Box::new(super::SentUnit::resting_at("Line", "k1")));
+        assert!(kernel.host_turn(Some("ana")).postponed_holds("Line", "k1"));
+    }
+
+    #[test]
+    fn control_a_sessions_frame_is_not_read_by_another_session() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        let kernel = placed();
+        kernel.host_turn(Some("ana")).with_frames_mut("Tab", one, |frames| frames.insert_at("Tab", one, crate::shared_entity::SharedEntity::empty_object()));
+        assert!(!kernel.host_turn(Some("ben")).with_frames("Tab", one, |frames| frames.get_at("Tab", one).is_some()));
+    }
+
+    #[test]
+    fn control_a_viewers_turn_reads_its_own_instances_state_from_its_session() {
+        let one = crate::process_result::RUNTIME_SINGLETON;
+        assert_eq!(placed().host_turn(Some("ana")).row_process("Tab", one), Some(ProcessId::viewer("ana")));
     }
 
     /// `instance_record` of each `(trait, row, thread session, expected)` line.

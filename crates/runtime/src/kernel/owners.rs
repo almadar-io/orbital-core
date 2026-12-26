@@ -337,7 +337,8 @@ pub(crate) enum OwnerMessage {
     Continue(Box<YieldedTurn>, Option<super::process_drive::AskId>),
     /// The end of a session this scheduler runs (EXEC-DIST-9): run in the owner's turn, never refused by the bound.
     /// `ended` is told once it has run, for a host's thread that waits on it (P-058 L8).
-    EndSession { session: String, ended: Option<super::call::Callee<()>>, context: Arc<super::viewer_dispatch::RunContext> },
+    /// `if_quiet`: the session's last piece of ended work asks it to look whether it is quiet; its own turn decides.
+    EndSession { session: String, ended: Option<super::call::Callee<()>>, if_quiet: bool, context: Arc<super::viewer_dispatch::RunContext> },
     /// A viewer's dispatch begun off the scheduler threads (P-058 P5-3), run as its session's message; its caller waits.
     Dispatch(Box<super::viewer_dispatch::ViewerMessage>),
     /// A store ask's driver pass, the first message of its frame (EXEC-STORE-4): every completion of the frame's asks

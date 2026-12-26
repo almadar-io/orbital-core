@@ -651,7 +651,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
-            self.with_session_frames(|frames| {
+            let mut seed = |frames: &super::frame_table::FrameTable, eid: &str| {
                 let mut held: Vec<(&String, &SharedEntity)> = frames
                     .iter()
                     .filter(|((_, frame_eid), frame)| {
@@ -668,7 +668,14 @@ impl crate::kernel::Turn<'_> {
                             .extend(fields.iter().map(|(k, v)| (k.clone(), (**v).clone())));
                     }
                 }
-            });
+            };
+            self.with_session_frames(|frames| seed(frames, eid));
+            // A scheduled row's frames are in its own record, not the session's.
+            let viewer = self.thread_session().is_some();
+            let seeded = |trait_name: &str, row: &str| self.kernel().a_scheduled_row(trait_name, row) && !(viewer && self.kernel().program_wide(trait_name));
+            for (trait_name, outcome) in outcomes.iter().filter(|(trait_name, outcome)| seeded(trait_name, &outcome.entity_id)) {
+                self.with_frames(trait_name, &outcome.entity_id, |frames| seed(frames, &outcome.entity_id));
+            }
             let mut writes: Vec<(String, FrameWrite)> = whole
                 .into_iter()
                 .map(|(key, fields)| (key, FrameWrite::Fields(fields)))
@@ -740,8 +747,11 @@ impl crate::kernel::Turn<'_> {
                     if def.linked_entity.as_deref() != Some(entity_type.as_str()) || self.kernel().program_wide(sibling) {
                         continue;
                     }
-                    let in_session = self.session_key().is_some_and(|session| self.kernel().records.holds_state(ProcessRef::of(&session), sibling, &outcome.entity_id));
-                    if !in_session {
+                    let held = self
+                        .kernel()
+                        .with_instance_record(sibling, &outcome.entity_id, self.thread_session().as_deref(), |process| self.kernel().records.holds_state(process, sibling, &outcome.entity_id))
+                        .unwrap_or(false);
+                    if !held {
                         continue;
                     }
                     let shared = self.kernel().entity_is_shared(entity_type);

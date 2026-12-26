@@ -189,7 +189,7 @@ impl OwnerPool {
 impl RuntimeKernel {
     /// Whether `trait_name`'s rows are owners a scheduler runs: a keyed trait mounted on a server endpoint (`boot`,
     /// `http`, `stdio`), so one instance per row for the program's life.
-    pub(super) fn scheduled_rows(&self, trait_name: &str) -> bool {
+    pub(in crate::kernel) fn scheduled_rows(&self, trait_name: &str) -> bool {
         self.program().listeners.is_keyed(trait_name) && self.program().server_endpoint_traits.contains(trait_name)
     }
 
@@ -215,10 +215,44 @@ impl RuntimeKernel {
         self.owner_pool().row_id(trait_name, row)
     }
 
-    /// The session whose record holds `trait_name`'s instance `row` for a step in `session`: none for a program-wide trait
-    /// or a scheduled row, which are one instance for every session.
+    /// The session whose record holds `trait_name`'s instance `row` for a step in `session`: none for a program-owned
+    /// trait or a scheduled row, which are one instance for every session.
     pub(in crate::kernel) fn record_session<'s>(&self, trait_name: &str, row: &str, session: Option<&'s str>) -> Option<&'s str> {
-        session.filter(|_| !self.program_wide(trait_name) && self.owner_of_site(trait_name, row) == ProcessId::Program)
+        session.filter(|_| {
+            !self.program_wide(trait_name) && self.owner_class(trait_name) != OwnerClass::Shared && self.owner_of_site(trait_name, row) == ProcessId::Program
+        })
+    }
+
+    /// A row trait on no scheduled row (`per` on a route page, `stepOwner row` outside an endpoint): no declaration
+    /// places it yet, so its record is still the stepping session's.
+    fn unplaced_row(&self, trait_name: &str) -> bool {
+        self.owner_class(trait_name) == OwnerClass::Row && !self.scheduled_rows(trait_name)
+    }
+
+    /// Whether `trait_name`'s instance `row` is the program's by declaration, whoever's thread reads it.
+    pub(in crate::kernel) fn a_programs_instance(&self, trait_name: &str, row: &str) -> bool {
+        self.owner_class(trait_name) == OwnerClass::Shared && matches!(self.owner_of_site(trait_name, row), ProcessId::Program)
+    }
+
+    /// Whether `trait_name`'s instance `row` is a scheduled row: a process of its own, whose record holds all it keeps.
+    pub(in crate::kernel) fn a_scheduled_row(&self, trait_name: &str, row: &str) -> bool {
+        !row.is_empty() && row != crate::process_result::RUNTIME_SINGLETON && self.scheduled_rows(trait_name)
+    }
+
+    /// `read` over the process whose record holds `trait_name`'s instance `row` for a step on a thread in
+    /// `thread_session`: a held store call's frame, else the instance's owner ([`Self::owner_of_instance`], borrowed).
+    pub(in crate::kernel) fn with_instance_record<R>(&self, trait_name: &str, row: &str, thread_session: Option<&str>, read: impl FnOnce(crate::kernel::process::ProcessRef<'_>) -> R) -> Option<R> {
+        use crate::kernel::process::ProcessRef;
+        if self.records.holds(ProcessRef::StoreCall(row)) {
+            return Some(read(ProcessRef::StoreCall(row)));
+        }
+        let unplaced = self.unplaced_row(trait_name);
+        if self.a_scheduled_row(trait_name, row) || (unplaced && thread_session.is_none() && self.is_keyed_row(trait_name, row)) {
+            return Some(read(ProcessRef::Row(&self.row_owner(trait_name), row)));
+        }
+        let session = thread_session.filter(|_| unplaced || self.a_sessions_instance(trait_name, row));
+        let key = crate::kernel::dispatch_scope::table_key(session)?;
+        Some(read(ProcessRef::of(&key)))
     }
 
     /// The process that owns `trait_name`'s instance on `row`: a scheduled row's own, `session`'s for a trait with one

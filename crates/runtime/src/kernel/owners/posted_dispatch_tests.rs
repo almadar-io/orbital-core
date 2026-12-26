@@ -162,8 +162,24 @@
         drop(stream);
     }
 
-    // A hold taken before a session's end is counted again once a mount revives the session: its new mailbox takes the
-    // same count, so the revived session does not end under work begun in its earlier life (EXEC-DIST-9).
+    // An ended session still owed work keeps its mailbox, holding the count alone; the last hold let go takes it out.
+    #[test]
+    fn the_last_hold_of_an_ended_session_takes_its_mailbox_out() {
+        let kernel = mounting_desk_on(true);
+        let first = kernel.open_session_stream("ana");
+        let owed = kernel.owners.procs.owed("ana");
+        kernel.session_lives.free("ana");
+        drop(first);
+        kernel.settle_host_work();
+        let ana = ProcessId::viewer("ana");
+        assert!(kernel.owners.procs.placed(&ana) && !kernel.owners.procs.has(&ana));
+        kernel.owners.let_go(owed);
+        kernel.settle_host_work();
+        assert!(!kernel.owners.procs.placed(&ana), "an ended session left its mailbox in the table");
+    }
+
+    // A hold taken before a session's end is still counted once a mount revives the session: its mailbox kept the count,
+    // so the revived session does not end under work begun in its earlier life (EXEC-DIST-9).
     #[test]
     fn a_hold_from_before_an_end_keeps_the_revived_session_until_it_is_let_go() {
         let kernel = mounting_desk_on(true);
@@ -173,7 +189,7 @@
         kernel.session_lives.free("ana");
         drop(first);
         kernel.settle_host_work();
-        assert!(kernel.session_ended("ana") && !kernel.owners.procs.placed(&ProcessId::viewer("ana")));
+        assert!(kernel.session_ended("ana") && !kernel.owners.procs.has(&ProcessId::viewer("ana")));
         let request = kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount revives the session");
         assert!(kernel.session_owes("ana"), "the revived session forgot work begun before its end");
         let stream = kernel.open_session_stream("ana");
@@ -307,3 +323,94 @@
         let _rested = procs.retire(&ana);
         assert!(!procs.placed(&ana));
     }
+
+    /// A host that reports session work as the test sets it, and counts what the kernel asks and tells it.
+    #[derive(Default)]
+    struct WatchedHost {
+        busy: std::sync::atomic::AtomicBool,
+        /// One call per quiet check that found the session's mailbox owed nothing.
+        checks: std::sync::atomic::AtomicUsize,
+        freed: std::sync::atomic::AtomicUsize,
+        /// Armed: the next check sees a stream open and drop again while it looks.
+        reconnect: orbital_core_base::sync::Mutex<Option<std::sync::Weak<RuntimeKernel>>>,
+    }
+
+    impl crate::kernel::SessionPending for WatchedHost {
+        fn pending(&self, session: &str) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            // A check that asks for itself again would never let `settle_host_work` return.
+            let spun = self.checks.fetch_add(1, SeqCst) > 50;
+            let armed = self.reconnect.lock().take();
+            if let Some(kernel) = armed.and_then(|kernel| kernel.upgrade()) {
+                drop(kernel.open_session_stream(session));
+            }
+            !spun && self.busy.load(SeqCst)
+        }
+
+        fn session_freed(&self, _: &str) {
+            self.freed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// `ana` mounted with one stream open, on a calling-thread kernel watched by its host.
+    fn watched_ana() -> (Arc<RuntimeKernel>, Arc<WatchedHost>, crate::kernel::SessionStream) {
+        let kernel = mounting_desk_on(true);
+        let host = Arc::new(WatchedHost::default());
+        kernel.set_session_pending(host.clone());
+        let stream = kernel.open_session_stream("ana");
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("the mount sets the session up"));
+        mounted_as(&kernel, "ana");
+        host.checks.store(0, std::sync::atomic::Ordering::SeqCst);
+        (kernel, host, stream)
+    }
+
+    // EXEC-DIST-9: a dropped session its host still works for is checked once and then left alone until the host says the
+    // work ended. Its own check coming to rest asks for no other.
+    #[test]
+    fn a_dropped_session_with_host_work_is_checked_once_and_ends_when_the_host_frees_it() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (kernel, host, stream) = watched_ana();
+        host.busy.store(true, SeqCst);
+        drop(stream);
+        kernel.settle_host_work();
+        assert_eq!(host.checks.load(SeqCst), 1, "one check for one dropped stream");
+        kernel.settle_host_work();
+        assert_eq!(host.checks.load(SeqCst), 1, "an idle session was checked again");
+        assert!(!kernel.owners.procs.quiet_asked("ana") && !kernel.session_ended("ana"));
+        kernel.free_quiet_sessions();
+        assert_eq!(host.checks.load(SeqCst), 2, "one check for one host call");
+        assert!(!kernel.session_ended("ana"), "a session ended under work its host reports");
+        host.busy.store(false, SeqCst);
+        kernel.free_quiet_sessions();
+        assert!(kernel.session_ended("ana"), "the session did not end once its host's work had");
+        assert_eq!(host.freed.load(SeqCst), 1);
+    }
+
+    // A stream that opens and drops while the check looks makes that check's reading stale: it ends nothing, the drop
+    // asks for another, and the session ends once.
+    #[test]
+    fn a_stream_dropped_during_a_quiet_check_ends_the_session_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (kernel, host, stream) = watched_ana();
+        *host.reconnect.lock() = Some(Arc::downgrade(&kernel));
+        drop(stream);
+        kernel.settle_host_work();
+        assert_eq!(host.checks.load(SeqCst), 2, "the drop during the check asked for one more");
+        assert!(kernel.session_ended("ana"));
+        assert_eq!(host.freed.load(SeqCst), 1, "the session's end ran more than once");
+        assert!(kernel.queued_session_ends("ana").is_empty() && !kernel.session_lives.end_asked("ana"));
+    }
+
+    // Control: a stream that reconnects before the check runs keeps the session.
+    #[test]
+    fn control_a_reconnect_before_the_quiet_check_keeps_the_session() {
+        let (kernel, host, stream) = watched_ana();
+        drop(stream);
+        assert!(kernel.owners.procs.quiet_asked("ana"), "the drop sent no quiet check");
+        let again = kernel.open_session_stream("ana");
+        kernel.settle_host_work();
+        assert!(!kernel.session_ended("ana") && !kernel.session_lives.end_asked("ana"));
+        assert_eq!(host.freed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(again);
+    }
+

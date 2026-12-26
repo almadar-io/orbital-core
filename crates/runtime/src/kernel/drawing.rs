@@ -145,7 +145,7 @@ impl crate::kernel::Turn<'_> {
             let Some((trait_name, _)) = site.as_ref() else { return Ok(None) };
             let delivered = event.is_some_and(|event| kernel.delivers_judged_rows(trait_name, event, &ctx.event));
             let holds = kernel.holds_judged_rows(trait_name);
-            let composed = kernel.any_judged(&scratch.composed_rows.read()) || self.composed_over_judged_rows(trait_name);
+            let composed = kernel.any_judged(&scratch.composed_rows.read()) || self.composed_over_judged_rows(trait_name, scratch.step_frame.read().as_deref());
             if !delivered && !holds && !composed {
                 return Ok(None);
             }

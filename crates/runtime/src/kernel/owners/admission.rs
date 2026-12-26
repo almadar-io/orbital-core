@@ -37,10 +37,6 @@ impl Behind {
             &[]
         }
     }
-
-    pub(super) fn taken(&self) -> bool {
-        !self.from.is_empty()
-    }
 }
 
 /// The ask the message `turn` runs was admitted for ([`OwnerMessage::for_ask`]).
@@ -70,7 +66,7 @@ impl OwnerPool {
 
     /// What `run` is parked on: its store calls with no reply yet and the owner calls it waits for.
     pub(super) fn waited(run: &crate::resumable::DispatchContinuation) -> Vec<Work> {
-        let mut on: Vec<Work> = run.open_store_calls().into_iter().filter(|(call, _)| !call.ready()).map(|(call, _)| Work::Frame(Arc::from(call.key()))).collect();
+        let mut on: Vec<Work> = run.open_store_calls().into_iter().filter(|(call, _)| !call.ready()).flat_map(|(call, _)| [Work::Frame(Arc::from(call.key())), call.frame_work()]).collect();
         let children = RuntimeKernel::child_waits(run);
         let calls: Vec<&Arc<CalledSlot>> = if children.is_empty() {
             run.parked_on_owner_call().into_iter().collect()
@@ -87,23 +83,21 @@ impl OwnerPool {
         on
     }
 
-    /// Record that wait `id` holds `holders` until the work `on` answers, and extend to every tick pass that waits on
-    /// the parked turn of `parked` or on a holder; the refused messages are answered off every lock ([`Self::refuse_all`]).
-    pub(super) fn record_wait(&self, id: u64, holders: &[ProcessId], on: Vec<Work>, parked: &Origin) -> Vec<(ProcessId, Queued)> {
-        let mut refused = Vec::new();
+    /// Record that wait `id` holds `holders` until the work `on` answers, extend it to every tick pass that waits on
+    /// the parked turn of `parked` or on a holder, and wake each process whose queued mail it may now refuse.
+    pub(super) fn record_wait(self: &Arc<Self>, id: u64, holders: &[ProcessId], on: Vec<Work>, parked: &Origin) {
         if on.is_empty() {
-            return refused;
+            return;
         }
         for process in holders {
-            refused.extend(self.wait_on(process, id, on.clone()));
+            self.publish_frame_wait(process, id, &on);
+            self.procs.with_or_new(process, |proc| proc.waits.push((id, on.clone())));
+            self.wake_process(process);
         }
         // A caller parked on a call this turn is part of now waits, through it, on what this turn waits on.
         if on.iter().any(Work::rests) {
             for caller in self.askers_of(parked) {
-                let waits = |proc: &mut Proc| proc.parked.iter().any(|caller| caller.turn.origin != *parked && Self::waited(&caller.turn.continuation).iter().any(|work| parked.part_of(work)));
-                if self.procs.with(&caller, waits).unwrap_or(false) {
-                    refused.extend(self.sweep_resting(&caller));
-                }
+                self.wake_process(&caller);
             }
         }
         for ask in self.due_ticks.awaited() {
@@ -116,10 +110,10 @@ impl OwnerPool {
             // The answer may have landed since: only a turn still parked under this wait takes the longer one.
             let extended = behind && self.procs.with(asker, |proc| proc.extend_tick_wait(&ask, wait, &on)).unwrap_or(false);
             if extended {
-                refused.extend(self.sweep_resting(asker));
+                self.publish_frame_wait(asker, wait, &on);
+                self.wake_process(asker);
             }
         }
-        refused
     }
 
     /// The processes that asked the calls among `works`: each call names its own.
@@ -140,6 +134,24 @@ impl OwnerPool {
         askers
     }
 
+    /// A store frame publishes its wait `id` on its own call's chain, where a walker reads it; no other process has one.
+    pub(super) fn publish_frame_wait(&self, process: &ProcessId, id: u64, on: &[Work]) {
+        if let Some(chain) = self.frame_chain(process) {
+            chain.publish(id, on.into());
+        }
+    }
+
+    pub(super) fn retract_frame_wait(&self, process: &ProcessId, id: u64) {
+        if let Some(chain) = self.frame_chain(process) {
+            chain.retract(id);
+        }
+    }
+
+    fn frame_chain(&self, process: &ProcessId) -> Option<Arc<crate::kernel::process::CallChain>> {
+        let ProcessId::StoreCall(key) = process else { return None };
+        self.program.upgrade()?.store_calls.frame_chain(key)
+    }
+
     /// The number the next wait goes by.
     pub(super) fn next_wait(&self) -> u64 {
         self.waits_made.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -147,6 +159,7 @@ impl OwnerPool {
 
     pub(super) fn forget_wait<'a>(&self, id: u64, holders: impl Iterator<Item = &'a ProcessId>) {
         for process in holders {
+            self.retract_frame_wait(process, id);
             self.procs.with(process, |proc| proc.waits.retain(|(wait, _)| *wait != id));
         }
     }
@@ -200,43 +213,52 @@ impl OwnerPool {
     pub(in crate::kernel) fn wait_holding(self: &Arc<Self>, run: &crate::resumable::DispatchContinuation, session: Option<&SessionCallTurn>, parked: &Origin) -> WaitHolding {
         let holders: Vec<ProcessId> = run.host_hold.as_deref().into_iter().chain(session).map(|held| held.process.clone()).collect();
         let id = self.next_wait();
-        self.refuse_all(self.record_wait(id, &holders, Self::waited(run), parked));
+        self.record_wait(id, &holders, Self::waited(run), parked);
         WaitHolding { pool: Arc::clone(self), id, holders }
     }
 
-    /// Record that `process` waits `on` under wait `id`, and take out of its mailbox what would wait on it in turn.
+    /// [`Self::record_wait`] of one process and the judgment its next turn makes, for tests of that judgment.
+    #[cfg(test)]
     pub(super) fn wait_on(&self, process: &ProcessId, id: u64, on: Vec<Work>) -> Vec<(ProcessId, Queued)> {
+        self.publish_frame_wait(process, id, &on);
         self.procs.with_or_new(process, |proc| proc.waits.push((id, on)));
-        self.sweep_resting(process)
+        self.judge(process)
     }
 
-    /// Take out of `process`'s mailbox what would wait on work its waits rest on. Holds no lock while it walks. What is
-    /// taken out keeps its hold, and [`Self::refuse_all`] lets it go off every lock.
-    pub(super) fn sweep_resting(&self, process: &ProcessId) -> Vec<(ProcessId, Queued)> {
+    /// The receiver's judgment of its whole mailbox, taken out for [`Self::refuse_all`]: made for a process that is
+    /// blocked in its turn and so runs none to make it.
+    pub(super) fn judge(&self, process: &ProcessId) -> Vec<(ProcessId, Queued)> {
         let mut refused = Vec::new();
         let mut behind = Behind::default();
         loop {
-            let unwalked = self.procs.with(process, |proc| {
-                let mut at = 0;
-                while at < proc.queue.len() {
-                    if let Some(from) = self.to_walk(proc, &proc.queue[at].message, &behind) {
-                        return Some(from);
-                    }
-                    if self.closes_cycle(proc, &proc.queue[at].message, behind.of(proc)) {
-                        if let Some(queued) = proc.take(at) {
-                            refused.push((process.clone(), queued));
-                        }
-                    } else {
-                        at += 1;
-                    }
-                }
-                None
-            });
+            let unwalked = self.procs.with(process, |proc| self.take_cycles(process, proc, &behind, &mut refused));
             match unwalked.flatten() {
                 Some(from) => behind = self.walk(from),
                 None => return refused,
             }
         }
+    }
+
+    /// Take out of `proc`'s mailbox what would wait on work its waits rest on; answers the waits still to be walked off
+    /// the lock. What is taken out keeps its hold, and [`Self::refuse_all`] lets it go off every lock.
+    pub(super) fn take_cycles(&self, process: &ProcessId, proc: &mut Proc, behind: &Behind, refused: &mut Vec<(ProcessId, Queued)>) -> Option<Vec<Work>> {
+        if proc.waits.is_empty() && proc.answering.is_empty() {
+            return None;
+        }
+        let mut at = 0;
+        while at < proc.queue.len() {
+            if let Some(from) = self.to_walk(proc, &proc.queue[at].message, behind) {
+                return Some(from);
+            }
+            if self.closes_cycle(proc, &proc.queue[at].message, behind.of(proc)) {
+                if let Some(queued) = proc.take(at) {
+                    refused.push((process.clone(), queued));
+                }
+            } else {
+                at += 1;
+            }
+        }
+        None
     }
 
     /// [`Self::resting_on`] the waits `from`, for [`Self::closes_cycle`]. Called off every process's lock.
@@ -256,43 +278,26 @@ impl OwnerPool {
         Some(proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect())
     }
 
-    /// What the turns of `work` parked in `process` wait on.
-    fn waited_by_turns_of(&self, process: &ProcessId, work: &Work) -> Vec<Work> {
-        self.procs.with(process, |proc| proc.waited_by_turns_of(work).collect()).unwrap_or_default()
-    }
-
     pub(super) fn works_waited_by(&self, process: &ProcessId) -> Vec<Work> {
         self.procs.with(process, |proc| proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect()).unwrap_or_default()
     }
 
     /// Whether a follower of `origin`'s works joining the open store call `frame` would close a wait cycle: that call's
-    /// frame waits, directly or through what it waits on, for one of them (EXEC-CONC-14). Holds one process lock at a time.
+    /// frame waits, directly or through what it waits on, for one of them (EXEC-CONC-14). Read off the call's chain: no
+    /// process is looked at.
     pub(crate) fn join_closes_cycle(&self, frame: &str, origin: &Origin) -> bool {
-        let Some(slot) = self.procs.map.read().get(&super::process::ProcessRef::StoreCall(frame)).cloned() else { return false };
-        let (direct, works) = {
-            let proc = slot.proc.lock();
-            if proc.dead {
-                return false;
-            }
-            (proc.waits_on(origin), proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect::<Vec<_>>())
-        };
-        direct || self.resting_on(works).iter().any(|work| origin.part_of(work))
+        let Some(chain) = self.program.upgrade().and_then(|program| program.store_calls.frame_chain(frame)) else { return false };
+        self.resting_on(vec![Work::Call(chain)]).iter().any(|work| origin.part_of(work))
     }
 
-    /// `works`, and what that work waits on in turn.
+    /// `works`, and what that work waits on in turn, read off the chains the works carry: no process is looked at.
     pub(super) fn resting_on(&self, mut works: Vec<Work>) -> Vec<Work> {
         let mut at = 0;
         while at < works.len() {
             let work = works[at].clone();
-            let more = match &work {
-                Work::Frame(frame) => self.works_waited_by(&ProcessId::StoreCall(Arc::clone(frame))),
-                Work::Call(call) => call.waits_in().iter().flat_map(|process| self.waited_by_turns_of(process, &work)).collect(),
-                Work::Program | Work::Tick(..) | Work::Ask(_) => Vec::new(),
-            };
-            for next in more {
-                if !works.contains(&next) {
-                    works.push(next);
-                }
+            // A store call's waits ride the chain listed beside its frame.
+            if let Work::Call(call) = &work {
+                call.add_waited(&mut works);
             }
             at += 1;
         }
@@ -363,7 +368,7 @@ impl OwnerPool {
                     OwnerMessage::Completion(completion) => facts.is_none_or(|facts| facts.of(completion) == Some(false)),
                     // Host work waiting for its process runs after an end of its session already sent, which a mount it
                     // carries then revives (EXEC-DIST-9).
-                    OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.messages().any(|message| matches!(message, OwnerMessage::EndSession { .. })),
+                    OwnerMessage::HostRun { .. } => proc.starting == 0 && !proc.messages().any(|message| matches!(message, OwnerMessage::EndSession { if_quiet: false, .. })),
                     _ => true,
                 }
                 && (!message.records() || replayed.is_none_or(|admits| admits()))

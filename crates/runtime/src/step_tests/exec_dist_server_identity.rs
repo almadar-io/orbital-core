@@ -744,7 +744,7 @@ fn r3_a_step_owner_program_guard_reads_user_program() {
         held.run(Some("tab-a"), "LOOK", json!({}));
         assert_eq!(held.gate(stepped)["who"], json!(expected), "stepOwner {owner:?}");
         if stepped.is_none() {
-            assert_eq!(held.gate(Some("tab-a"))["who"], serde_json::Value::Null, "control: the session holds no stepped instance");
+            assert_eq!(held.gate(Some("tab-a")), held.gate(None), "control: one instance, whichever session asks for it");
         }
     }
 }

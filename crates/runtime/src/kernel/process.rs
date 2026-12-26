@@ -145,6 +145,12 @@ impl<'a> ProcessRef<'a> {
     }
 }
 
+impl<'a> From<&'a SessionKey> for ProcessRef<'a> {
+    fn from(session: &'a SessionKey) -> Self {
+        ProcessRef::of(session)
+    }
+}
+
 impl From<&SessionKey> for ProcessId {
     fn from(session: &SessionKey) -> Self {
         match session {
@@ -169,45 +175,42 @@ pub(crate) enum Work {
     Ask(AskId),
 }
 
-/// An owner call as the waits name it: who asked it, and where turns of its work are parked. It lives with the call, so
-/// what waits on a call or rests on it is found without looking at any other process.
+/// A call as the waits name it: who asked it, and what the parked turns of its work wait on, as each published it at its
+/// park. It travels with every wait on the call, so a receiver judges what rests on it without reading any process.
 pub(crate) struct CallChain {
     serial: u64,
     /// The process whose turn sent the call.
     caller: ProcessId,
-    /// The processes a turn of this call's work is parked in, once per turn. No other lock is taken while it is held.
-    waits_in: orbital_core_base::sync::Mutex<Vec<ProcessId>>,
+    /// Each parked turn's wait, by its number. No other lock is taken while it is held.
+    parked: orbital_core_base::sync::Mutex<Vec<(u64, Arc<[Work]>)>>,
 }
 
 impl CallChain {
     pub(crate) fn of(serial: u64, caller: ProcessId) -> Self {
-        CallChain { serial, caller, waits_in: orbital_core_base::sync::Mutex::new(Vec::new()) }
+        CallChain { serial, caller, parked: orbital_core_base::sync::Mutex::new(Vec::new()) }
     }
 
     pub(crate) fn caller(&self) -> &ProcessId {
         &self.caller
     }
 
-    /// Each process a turn of this call's work is parked in, once.
-    pub(crate) fn waits_in(&self) -> Vec<ProcessId> {
-        let mut processes: Vec<ProcessId> = Vec::new();
-        for process in self.waits_in.lock().iter() {
-            if !processes.contains(process) {
-                processes.push(process.clone());
+    /// Add to `works` what the parked turns of this call's work wait on, each once.
+    pub(crate) fn add_waited(&self, works: &mut Vec<Work>) {
+        for (_, on) in self.parked.lock().iter() {
+            for work in on.iter() {
+                if !works.contains(work) {
+                    works.push(work.clone());
+                }
             }
         }
-        processes
     }
 
-    fn park(&self, process: &ProcessId) {
-        self.waits_in.lock().push(process.clone());
+    pub(crate) fn publish(&self, wait: u64, on: Arc<[Work]>) {
+        self.parked.lock().push((wait, on));
     }
 
-    fn unpark(&self, process: &ProcessId) {
-        let mut parked = self.waits_in.lock();
-        if let Some(at) = parked.iter().position(|held| held == process) {
-            parked.swap_remove(at);
-        }
+    pub(crate) fn retract(&self, wait: u64) {
+        self.parked.lock().retain(|(id, _)| *id != wait);
     }
 }
 
@@ -269,14 +272,18 @@ impl Origin {
         self.works().iter().filter(|work| work.rests())
     }
 
-    /// A turn of these works parks in `process`: every call among them says so.
-    pub(crate) fn note_parked(&self, process: &ProcessId) {
-        self.calls().for_each(|call| call.park(process));
+    /// A turn of these works parks on `on` as wait `wait`: every call among them carries it from here on.
+    pub(crate) fn note_parked(&self, wait: u64, on: &[Work]) {
+        if on.is_empty() || self.calls().next().is_none() {
+            return;
+        }
+        let on: Arc<[Work]> = on.into();
+        self.calls().for_each(|call| call.publish(wait, Arc::clone(&on)));
     }
 
     /// The turn [`Self::note_parked`] told of is parked no more.
-    pub(crate) fn note_unparked(&self, process: &ProcessId) {
-        self.calls().for_each(|call| call.unpark(process));
+    pub(crate) fn note_unparked(&self, wait: u64) {
+        self.calls().for_each(|call| call.retract(wait));
     }
 
     fn calls(&self) -> impl Iterator<Item = &CallChain> {
