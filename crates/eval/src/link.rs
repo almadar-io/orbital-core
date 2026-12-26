@@ -231,18 +231,23 @@ pub fn instantiate_outcome(
     }
     let mut outcome = overrides::OverrideOutcome::default();
     if binding.bake == Some(true) {
-        let undeclared: Option<IndexMap<String, _>> = binding.config.as_ref().map(|config| {
-            config
-                .iter()
-                .filter(|(knob, _)| !td.config.as_ref().is_some_and(|declared| declared.contains_key(knob.as_str())))
-                .map(|(knob, field)| (knob.clone(), field.clone()))
-                .collect()
-        });
-        let mut effective = overrides::declared_effective_config(&td, undeclared.as_ref());
-        overrides::mark_effective_lists(&td, &mut effective);
-        outcome = overrides::bake_config(&mut td, &effective);
+        outcome = bake_binding_config(&mut td, binding);
     }
     Ok((Arc::new(td), outcome))
+}
+
+/// Substitute the use's effective `@config` into `td`: its declared defaults under the knobs only the use declares.
+fn bake_binding_config(td: &mut TraitDefinition, binding: &TraitBinding) -> overrides::OverrideOutcome {
+    let undeclared: Option<IndexMap<String, _>> = binding.config.as_ref().map(|config| {
+        config
+            .iter()
+            .filter(|(knob, _)| !td.config.as_ref().is_some_and(|declared| declared.contains_key(knob.as_str())))
+            .map(|(knob, field)| (knob.clone(), field.clone()))
+            .collect()
+    });
+    let mut effective = overrides::declared_effective_config(td, undeclared.as_ref());
+    overrides::mark_effective_lists(td, &mut effective);
+    overrides::bake_config(td, &effective)
 }
 
 fn rewrite_persist_keys(td: &mut TraitDefinition, field_subs: &IndexMap<String, String>) {
@@ -307,6 +312,12 @@ pub fn instantiate_in(
     (cx.after_overrides)(&mut td);
     td.type_args = binding.type_args.as_ref().map(plain);
     finish(&mut td, binding)?;
+    // Call-site listens land after the overrides baked the body, so they alone are baked here.
+    if !cx.defer_config_subst && binding.listens.is_some() {
+        let mut late = td.clone();
+        bake_binding_config(&mut late, binding);
+        td.listens = late.listens;
+    }
     td.source_entity_definition = binding.source_entity_definition.clone();
     Ok((Arc::new(td), outcome))
 }
@@ -1486,5 +1497,30 @@ mod link_tests {
         assert_eq!(baked_json, serde_json::to_value(&copy).expect("serializes"));
         let text = baked_json.to_string();
         assert!(text.contains("Close") && !text.contains("@config.x"), "{text}");
+    }
+
+    #[test]
+    fn a_call_site_listen_reads_the_uses_knob_when_the_use_is_a_copy() {
+        let mut value = body_json();
+        value["config"] = serde_json::json!({ "keys": { "type": "[string]", "default": ["a"] } });
+        let wire = serde_json::json!({
+            "config": { "keys": { "type": "[string]", "default": ["b"] } },
+            "listens": [{ "event": "PING", "triggers": "OPEN", "source": { "kind": "any" },
+                          "payloadMapping": { "k": "@config.keys" } }],
+            "bake": true
+        });
+        let (body, binding) = bound_with(value, wire);
+        let no_ids = IndexMap::default();
+        let copy = |defer_config_subst: bool| {
+            let mut keep = |_: &mut TraitDefinition| {};
+            let mut cx = InstantiateContext { entity_ids: &no_ids, defer_config_subst, declared_types: None, after_overrides: &mut keep };
+            let (td, _) = instantiate_in(Arc::clone(&body), &binding, &mut cx).expect("copies");
+            serde_json::to_value(&td.listens).expect("serializes")
+        };
+        let baked = copy(false);
+        assert!(!baked.to_string().contains("@config.keys"), "{baked}");
+        let linked = instantiate(&body, &binding).expect("instantiates");
+        assert_eq!(baked, serde_json::to_value(&linked.listens).expect("serializes"));
+        assert!(copy(true).to_string().contains("@config.keys"), "control: a deferred load leaves the read");
     }
 }

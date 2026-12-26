@@ -51,6 +51,24 @@ fn each_trait_has_one_owner_class() {
     assert_eq!(owner("Line"), "row", "a keyed trait is an owner per row");
 }
 
+/// `stepOwner` says who a step runs as, a `per` listen which process holds the instance (EXEC-OWNER-1): a keyed trait
+/// that states the program is still its row's.
+#[test]
+fn a_keyed_trait_that_states_the_program_is_still_its_rows() {
+    let stating = |owner: Option<&str>| {
+        let mut schema = serde_json::to_value(program()).unwrap();
+        if let Some(owner) = owner {
+            schema["orbitals"][0]["traits"][3]["config"] = json!({ "stepOwner": { "type": "string", "default": owner } });
+        }
+        let fact = value_to_json(&crate::support::TestKernel::server().register(from_json_value(&schema).unwrap()).owners_fact());
+        let line = fact["traits"].as_array().unwrap().iter().find(|t| t["trait"] == "Line").unwrap().clone();
+        (line["owner"].clone(), line["declaredProgram"].clone())
+    };
+    assert_eq!(stating(Some("program")), (json!("row"), json!(true)));
+    assert_eq!(stating(None), (json!("row"), json!(false)), "control: a keyed trait that states nothing");
+    assert_eq!(stating(Some("viewer")).0, json!("session"), "control: a stated viewer keeps the session's instance");
+}
+
 #[test]
 fn an_edge_between_owners_is_crossing_and_one_inside_a_session_is_not() {
     let fact = fact();

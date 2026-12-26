@@ -625,7 +625,7 @@ impl RuntimeKernel {
         def.store.as_deref().or(schema.store.as_deref())
     }
 
-    /// Each trait's owner class as `next` declares it (EXEC-BOUND-9): a declared or keyed row, else one shared
+    /// Each trait's owner class as `next` declares it (EXEC-BOUND-9): a declared or keyed row, whoever it runs as, else one shared
     /// instance for a program-owned trait or a store driver's, else a session's. Read once, when `next` is published.
     pub(super) fn owner_classes_of(&self, next: &ProgramSnapshot) -> HashMap<String, super::owners::OwnerClass> {
         use super::owners::OwnerClass;
@@ -654,7 +654,7 @@ impl RuntimeKernel {
             .chain(next.boot_traits.iter())
             .map(|name| {
                 let declared = next.trait_definitions.get(name).and_then(|def| def.declared_step_owner());
-                let class = if declared == Some(StepOwner::Row) || (declared.is_none() && next.listeners.is_keyed(name)) {
+                let class = if declared == Some(StepOwner::Row) || (declared != Some(StepOwner::Viewer) && next.listeners.is_keyed(name)) {
                     OwnerClass::Row
                 } else if next.boot_traits.contains(name) || driven(name) {
                     OwnerClass::Shared
