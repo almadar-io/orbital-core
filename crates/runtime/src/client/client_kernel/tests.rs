@@ -2546,6 +2546,24 @@ fn navigate(path: &str) -> ClientIn {
     ClientIn::Navigate { path: path.into(), params: None, crumb: None, replace: None }
 }
 
+#[test]
+fn a_route_id_with_a_space_opens_the_record_by_address_and_by_a_click() {
+    let id = |outs: &[ClientOut]| pages_opened(outs).iter().map(|(_, _, params)| serde_json::json!(params)["id"].clone()).collect::<Vec<_>>();
+    let port = routed_port();
+    port.post(navigate("/notes/Task%20Id%201"));
+    port.run(0);
+    assert_eq!(id(&taken(&port)), ["Task Id 1"], "opened by its address");
+
+    let port = routed_port();
+    port.post(ClientIn::Navigate { path: "/notes/Task%20Id%201".into(), params: Some(serde_json::from_value::<Value>(serde_json::json!({ "id": "Task Id 1" })).unwrap()), crumb: None, replace: None });
+    port.run(0);
+    assert_eq!(id(&taken(&port)), ["Task Id 1"], "opened by a click");
+    // The host's bar changed, and says so.
+    port.post(navigate("/notes/Task%20Id%201"));
+    port.run(0);
+    assert!(id(&taken(&port)).is_empty(), "the address the click left is the page that is open");
+}
+
 /// The page each `Page` out names, with its history step and params.
 fn pages_opened(outs: &[ClientOut]) -> Vec<(Option<String>, HistoryStep, Value)> {
     outs.iter()
@@ -2679,6 +2697,7 @@ fn edge_a_ported_unmatched_path_opens_the_not_found_page_and_back_with_no_histor
         outs.iter().any(|out| matches!(out, ClientOut::Page { page: Some(page), not_found: true, .. } if page == "MissingPage")),
         "{outs:?}"
     );
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "the page's own traits start: {outs:?}");
     port.post(ClientIn::Location { path: "/notes".into() });
     port.run(0);
     assert_eq!(pages_opened(&taken(&port)), [(Some("ListPage".to_string()), HistoryStep::Keep, Value::object(ValueMap::default()))]);

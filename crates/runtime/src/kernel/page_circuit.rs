@@ -152,6 +152,11 @@ impl RuntimeKernel {
         self.route_pages().iter().map(|p| p.path.clone()).collect()
     }
 
+    /// The traits the registered route pages at `pattern` bind, listed or embedded.
+    pub(super) fn route_binds(&self, pattern: &str) -> Vec<String> {
+        self.route_pages().iter().filter(|page| page.path == pattern).flat_map(|page| page.traits.iter().chain(&page.embeds).cloned()).collect()
+    }
+
     /// The orbital and name of the page a mount that names no page and no route opens: the `[initial]` route page, else the first.
     pub(super) fn initial_route_page(&self) -> Option<(String, String)> {
         let pages = self.route_pages();
@@ -229,6 +234,16 @@ impl RuntimeKernel {
             .or_else(|| self.root_opening_page(pages, route))
     }
 
+    /// The page `route` opens (EXEC-ENDPOINT-3), and whether it is the declared `[notFound]` page standing in for an
+    /// address no page, loaded or pending, matches. The one rule of what an address opens.
+    fn page_opened_by<'p>(&self, pages: &'p [RoutePage], route: &str) -> (Option<&'p RoutePage>, bool) {
+        match self.route_page(pages, route) {
+            Some(page) => (Some(page), false),
+            None if self.pending_route_matches(route) => (None, true),
+            None => (pages.iter().find(|p| p.is_not_found), true),
+        }
+    }
+
     /// The `[initial]` page, else the first, when `route` is "/" and no page, loaded or pending, declares it.
     fn root_opening_page<'p>(&self, pages: &'p [RoutePage], route: &str) -> Option<&'p RoutePage> {
         use orbital_core_base::route::path_matches_pattern;
@@ -256,7 +271,7 @@ impl RuntimeKernel {
 
     /// The route pattern `route` resolves to. Every route lookup by pattern (what mounts, the route's params) reads it.
     pub(super) fn resolved_route_pattern(&self, route: &str) -> Option<String> {
-        self.route_page(&self.route_pages(), route).map(|page| page.path.clone())
+        self.page_opened_by(&self.route_pages(), route).0.map(|page| page.path.clone())
     }
 
     /// The INIT payload a page mount of `route` carries: the route params of the page it resolves to (EXEC-ENDPOINT-3),
@@ -345,11 +360,11 @@ impl crate::kernel::Turn<'_> {
                     .find(|p| p.name == name)
                     .ok_or_else(|| format!("unknown page: {name}"))?,
             ),
-            (None, Some(route)) => self.kernel().route_page(&pages, route)
-                .or_else(|| {
-                    not_found = true;
-                    pages.iter().find(|p| p.is_not_found)
-                }),
+            (None, Some(route)) => {
+                let (page, missed) = self.kernel().page_opened_by(&pages, route);
+                not_found = missed;
+                page
+            }
             (None, None) => orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial),
         };
         let Some(resolved) = resolved else {

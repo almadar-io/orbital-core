@@ -11,7 +11,7 @@
 //! two processes run them side by side.
 
 use super::pick::{Queued, RunQueue};
-use super::{Ready, TurnEnd};
+use super::{HostHook, Ready, TurnEnd};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
@@ -80,16 +80,14 @@ struct Following {
     queue: std::sync::Weak<HereQueue>,
 }
 
-type Hook = std::sync::Arc<dyn Fn() + Send + Sync>;
-
 /// One program's run queue and wake.
 #[derive(Default)]
 pub struct HereQueue {
     queue: Mutex<Queue>,
     turn_ended: Condvar,
-    /// The hosts' wakes, told when work becomes runnable that no draining thread will run: one per kernel that registered
-    /// (kernels share a queue), shared so a wake clones no list.
-    landed: Mutex<std::sync::Arc<Vec<(u64, Hook)>>>,
+    /// The wakes of the kernels sharing the queue, told when work becomes runnable that no draining thread will run;
+    /// shared so a wake clones no list.
+    hooks: Mutex<std::sync::Arc<Vec<std::sync::Weak<HostHook>>>>,
     /// The bells of the kernels sharing the queue, for the host that sleeps on one of them.
     #[cfg(feature = "std")]
     bells: Mutex<Vec<std::sync::Weak<crate::kernel::HostWake>>>,
@@ -154,20 +152,22 @@ impl HereQueue {
         self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Kernel `kernel`'s wake: a later one of the same kernel replaces it, another kernel's stays.
-    pub(crate) fn on_landed(&self, kernel: u64, told: Hook) {
-        let replaced = {
-            let mut landed = self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let hooks = std::sync::Arc::make_mut(&mut landed);
-            match hooks.iter_mut().find(|(owner, _)| *owner == kernel) {
-                Some((_, hook)) => Some(std::mem::replace(hook, told)),
-                None => {
-                    hooks.push((kernel, told));
-                    None
-                }
-            }
-        };
-        drop(replaced);
+    /// Tell `hook`'s kernel too.
+    pub(crate) fn tell_also(&self, hook: &std::sync::Arc<HostHook>) {
+        let mut held = self.hooks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hooks = std::sync::Arc::make_mut(&mut held);
+        hooks.retain(|known| known.strong_count() > 0);
+        if !hooks.iter().any(|known| std::ptr::eq(known.as_ptr(), std::sync::Arc::as_ptr(hook))) {
+            hooks.push(std::sync::Arc::downgrade(hook));
+        }
+    }
+
+    fn hooks(&self) -> std::sync::Arc<Vec<std::sync::Weak<HostHook>>> {
+        std::sync::Arc::clone(&self.hooks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    fn heard(&self) -> bool {
+        self.hooks().iter().filter_map(std::sync::Weak::upgrade).any(|hook| hook.is_set())
     }
 
     #[cfg(feature = "std")]
@@ -207,8 +207,7 @@ impl HereQueue {
     /// runnable, waiting on nothing.
     pub(crate) fn end_call(&self) {
         let me = std::thread::current().id();
-        let unhooked = self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty();
-        if unhooked && !in_turn() && !std::thread::panicking() && self.lock().draining.iter().filter(|thread| **thread == me).count() == 1 {
+        if !self.heard() && !in_turn() && !std::thread::panicking() && self.lock().draining.iter().filter(|thread| **thread == me).count() == 1 {
             let _ = self.drain(|| false, false, false, false);
         }
         self.leave();
@@ -223,7 +222,7 @@ impl HereQueue {
     /// Whether this thread's one host call compares the wake as it leaves: a hook hears it, and no turn holds the thread.
     pub(crate) fn watches_wake(&self) -> bool {
         let me = std::thread::current().id();
-        !self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+        self.heard()
             && !in_turn()
             && !std::thread::panicking()
             && self.lock().draining.iter().filter(|thread| **thread == me).count() == 1
@@ -284,9 +283,8 @@ impl HereQueue {
     }
 
     fn tell(&self) {
-        let hooks = std::sync::Arc::clone(&self.landed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-        for (_, told) in hooks.iter() {
-            told();
+        for hook in self.hooks().iter().filter_map(std::sync::Weak::upgrade) {
+            hook.tell();
         }
     }
 
@@ -753,13 +751,18 @@ mod tests {
         fn abandoned(&self) {}
     }
 
-    fn counting_hook(queue: &HereQueue) -> Arc<AtomicUsize> {
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let into = Arc::clone(&wakes);
-        queue.on_landed(0, Arc::new(move || {
+    fn count_into(hook: &HostHook, count: &Arc<AtomicUsize>) {
+        let into = Arc::clone(count);
+        hook.set(Arc::new(move || {
             into.fetch_add(1, Ordering::SeqCst);
         }));
-        wakes
+    }
+
+    fn counting_hook(queue: &HereQueue) -> (Arc<HostHook>, Arc<AtomicUsize>) {
+        let (hook, wakes) = (Arc::new(HostHook::default()), Arc::new(AtomicUsize::new(0)));
+        count_into(&hook, &wakes);
+        queue.tell_also(&hook);
+        (hook, wakes)
     }
 
     // M2: two kernels on one queue are both told; a kernel's later wake replaces its own.
@@ -767,11 +770,10 @@ mod tests {
     fn a_second_kernels_wake_replaces_no_other_kernels() {
         let queue = HereQueue::default();
         let (opener, guest, replaced) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        for (kernel, count) in [(1, &replaced), (1, &opener), (2, &guest)] {
-            let into = Arc::clone(count);
-            queue.on_landed(kernel, Arc::new(move || {
-                into.fetch_add(1, Ordering::SeqCst);
-            }));
+        let kernels = [Arc::new(HostHook::default()), Arc::new(HostHook::default())];
+        for (kernel, count) in [(0, &replaced), (0, &opener), (1, &guest)] {
+            count_into(&kernels[kernel], count);
+            queue.tell_also(&kernels[kernel]);
         }
         queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: Arc::default() }));
         assert_eq!((opener.load(Ordering::SeqCst), guest.load(Ordering::SeqCst), replaced.load(Ordering::SeqCst)), (1, 1, 0));
@@ -781,7 +783,7 @@ mod tests {
     #[test]
     fn a_turn_of_one_queue_mailing_into_another_wakes_its_host() {
         let (a, b) = (HereQueue::default(), Arc::new(HereQueue::default()));
-        let wakes = counting_hook(&b);
+        let (_hook, wakes) = counting_hook(&b);
         a.offer(Arc::new(Offers { into: b.clone() }));
         assert_eq!(a.drain_until(|| false), Drained::Idle);
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
@@ -791,7 +793,7 @@ mod tests {
     fn control_a_draining_threads_own_enqueue_wakes_nobody() {
         let queue = Arc::new(HereQueue::default());
         queue.enter();
-        let wakes = counting_hook(&queue);
+        let (_hook, wakes) = counting_hook(&queue);
         queue.offer(Arc::new(Offers { into: queue.clone() }));
         queue.settle();
         queue.leave();
@@ -801,7 +803,7 @@ mod tests {
     #[test]
     fn a_drainer_that_leaves_its_own_work_queued_wakes_the_host_once() {
         let queue = HereQueue::default();
-        let wakes = counting_hook(&queue);
+        let (_hook, wakes) = counting_hook(&queue);
         queue.enter();
         queue.offer(Arc::new(Probe { inside: Arc::default(), most: Arc::default(), turns: Arc::default() }));
         assert_eq!(wakes.load(Ordering::SeqCst), 0);

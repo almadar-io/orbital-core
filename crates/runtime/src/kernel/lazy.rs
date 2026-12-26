@@ -579,18 +579,28 @@ impl RuntimeKernel {
 
     /// The pending lazy orbitals the route page `route_path` resolves to, with the file each is read from: the most
     /// specific pattern among the loaded and the pending route pages (EXEC-ENDPOINT-3). Empty when it resolves to a
-    /// loaded page or to none.
+    /// loaded page whose traits are all held, or to none. A page may list a trait another lazy orbital owns: that
+    /// orbital's file is needed too.
     pub fn route_lazy_files(&self, route_path: &str) -> Vec<(String, String)> {
         let loaded = self.route_patterns();
         let registered = self.program();
         let pending = &registered.lazy_pending;
         let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
-        let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns) else { return Vec::new() };
-        pending
-            .iter()
-            .filter(|s| s.route_patterns().any(|path| path == best))
-            .map(|s| (s.orbital.clone(), s.file.clone()))
-            .collect()
+        let matched = orbital_core_base::route::best_path_match(route_path, patterns).map(str::to_string);
+        let Some(best) = matched.or_else(|| self.resolved_route_pattern(route_path)) else { return Vec::new() };
+        let best = best.as_str();
+        let mut bound = self.route_binds(best);
+        bound.extend(pending.iter().flat_map(Stub::route_pages).filter(|page| page.path == best).flat_map(|page| page.places.iter().cloned()));
+        let mut at = 0;
+        while at < bound.len() {
+            let embeds = pending.iter().flat_map(|stub| &stub.traits).filter(|t| t.name == bound[at].as_str()).flat_map(|t| &t.embeds);
+            let found: Vec<String> = embeds.map(|e| e.to_string()).filter(|e| !bound.contains(e)).collect();
+            bound.extend(found);
+            at += 1;
+        }
+        let declares = |stub: &Stub| stub.route_patterns().any(|path| path == best);
+        let owns = |stub: &Stub| stub.traits.iter().any(|t| bound.iter().any(|name| t.name == name.as_str()));
+        pending.iter().filter(|stub| declares(stub) || owns(stub)).map(|s| (s.orbital.clone(), s.file.clone())).collect()
     }
 }
 
@@ -836,6 +846,38 @@ mod tests {
         assert_eq!(kernel.lazy_pending(), ["Late"]);
         kernel.ensure_route_loaded("/items/7").unwrap();
         assert_eq!(source.reads.load(Ordering::SeqCst), 1, "control: a route only the lazy page matches loads it");
+    }
+
+    /// A route's page and the traits it lists, one of them owned by another lazy orbital.
+    #[test]
+    fn a_route_whose_page_lists_a_trait_of_another_lazy_orbital_needs_both_files() {
+        let kernel = bare_kernel();
+        kernel.set_lazy_source(Arc::new(HostReadLazy));
+        let main = orbital("Main", "Note", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
+        let part = |orbital: &str, name: &str, path: &str, own: &str, places: serde_json::Value, embeds: serde_json::Value| {
+            serde_json::json!({
+                "path": path, "name": name, "orbital": orbital, "orbRef": format!("lazy/{orbital}.orb"), "places": places,
+                "traits": [{ "name": own, "dispatchMode": "persistedAwaited", "embeds": embeds }]
+            })
+        };
+        let pages = serde_json::json!([
+            part("Late", "LatePage", "/late", "Hear", serde_json::json!(["Hear", "Bridge"]), serde_json::json!([])),
+            part("People", "PeoplePage", "/people", "Bridge", serde_json::json!(["Bridge"]), serde_json::json!([])),
+            part("Wide", "WidePage", "/wide", "Frame", serde_json::json!(["Frame"]), serde_json::json!(["Bridge"])),
+        ]);
+        kernel.register_schema(program(vec![main], pages)).unwrap();
+        let needed = |route: &str| kernel.route_lazy_files(route).into_iter().map(|(orbital, _)| orbital).collect::<Vec<_>>();
+        assert_eq!(needed("/late"), ["Late", "People"]);
+        assert_eq!(needed("/wide"), ["People", "Wide"], "a listed trait embeds one another part owns");
+        assert_eq!(needed("/people"), ["People"], "control: its own page needs no other file");
+        let mut late = program(
+            vec![orbital("Late", "Late", hear(false), serde_json::json!([{ "name": "LatePage", "path": "/late", "traits": [{ "ref": "Hear" }, { "ref": "Bridge" }] }]))],
+            serde_json::json!([]),
+        );
+        late.name = "Late".into();
+        kernel.load_orbital_from("Late", LazyProgram { schema: late }).unwrap();
+        assert_eq!(needed("/late"), ["People"], "the page is held, what it lists is not yet");
+        assert!(needed("/").is_empty(), "control: a page whose traits are all held needs nothing");
     }
 
     #[test]

@@ -71,7 +71,12 @@ pub fn ancestor_matches<'a>(path: &str, patterns: &[&'a str]) -> Vec<(String, &'
         .collect()
 }
 
-/// The `:param` values `path` gives `pattern`, by name (none when it does not match), and the value of each query
+/// The value an address spells as `raw`; text that is no valid encoding is its own value.
+fn decoded(raw: &str) -> String {
+    crate::codec::decode_uri_component(raw).unwrap_or_else(|_| raw.to_string())
+}
+
+/// The percent-decoded `:param` values `path` gives `pattern`, by name (none when it does not match), and the value of each query
 /// name the pattern declares (EXEC-ENDPOINT-7): percent-decoded, empty text when the query lacks it; a query key the
 /// pattern does not declare, and the fragment, never reach the page.
 pub fn route_params(pattern: &str, path: &str) -> Option<crate::value::ValueMap> {
@@ -85,7 +90,7 @@ pub fn route_params(pattern: &str, path: &str) -> Option<crate::value::ValueMap>
         match r.strip_prefix(':') {
             Some(_) if a.is_empty() => return None,
             Some(name) => {
-                params.insert(name.to_string().into(), crate::value::Value::string((*a).to_string()));
+                params.insert(name.to_string().into(), crate::value::Value::string(decoded(a)));
             }
             None if r == a => {}
             None => return None,
@@ -100,8 +105,7 @@ pub fn route_params(pattern: &str, path: &str) -> Option<crate::value::ValueMap>
                 (crate::codec::decode_uri_component(key).as_deref().unwrap_or(key) == name).then_some(value)
             })
             .unwrap_or("");
-        let value = crate::codec::decode_uri_component(raw).unwrap_or_else(|_| raw.to_string());
-        params.insert(name.to_string().into(), crate::value::Value::string(value));
+        params.insert(name.to_string().into(), crate::value::Value::string(decoded(raw)));
     }
     Some(params)
 }
@@ -185,6 +189,16 @@ mod tests {
     fn ancestors_control_a_root_or_single_segment_path_has_none() {
         assert!(ancestor_matches("/", &["/", "/docs"]).is_empty());
         assert!(ancestor_matches("/docs", &["/", "/docs"]).is_empty());
+    }
+
+    // EXEC-ENDPOINT-3: a param is the value, not its spelling in the address.
+    #[test]
+    fn a_param_is_the_decoded_segment_once() {
+        let id = |path: &str| route_params("/tasks/:id", path).and_then(|params| params.get("id").and_then(|v| v.as_str()).map(str::to_string));
+        assert_eq!(id("/tasks/Task%20Id%201").as_deref(), Some("Task Id 1"));
+        assert_eq!(id("/tasks/50%2525").as_deref(), Some("50%25"), "decoded once");
+        assert_eq!(id("/tasks/a%2Fb").as_deref(), Some("a/b"), "an encoded slash splits no segment");
+        assert_eq!(id("/tasks/100%").as_deref(), Some("100%"), "text that is no encoding stays as it is");
     }
 
     // EXEC-ENDPOINT-7: a declared query name reaches the page; an undeclared key never does.

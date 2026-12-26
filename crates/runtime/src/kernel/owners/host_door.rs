@@ -245,6 +245,7 @@ impl RuntimeKernel {
 
     /// Register the host call this thread is in, held from before it posts until it has drained.
     pub(crate) fn host_drain(&self) -> HostDrain<'_> {
+        self.owner_pool().host.taken();
         let runner = self.owner_pool().runner();
         let mut watch = None;
         if let Some(queue) = runner.as_ref().and_then(|runner| runner.here_queue()) {
@@ -263,16 +264,22 @@ impl RuntimeKernel {
         }
     }
 
-    /// Call `told` whenever work becomes runnable on a calling-thread kernel that no draining thread will run, so the host
-    /// drains. It is called on whatever thread queued the work, inside another queue's turn too: it only wakes the host.
+    /// Call `told` whenever the host has something to run or take: work queued that no draining thread will run, or, on
+    /// scheduler threads, a turn that ran. It is called on whatever thread that happened on, inside a turn too: it only
+    /// wakes the host.
     pub(crate) fn on_landed(&self, told: Arc<dyn Fn() + Send + Sync>) {
         let pool = self.owner_pool();
-        let _ = pool.with_here_queue(|queue| queue.on_landed(pool.id(), told));
+        pool.host.set(told);
+        let _ = pool.with_here_queue(|queue| queue.tell_also(&pool.host));
     }
 
     /// Something waits for the host to take that no host call has told it of ([`Self::on_landed`]'s wake carries it).
     pub(crate) fn owe_host(&self) {
-        let _ = self.owner_pool().with_here_queue(|queue| queue.owe_host());
+        let pool = self.owner_pool();
+        if pool.threads() {
+            return pool.host.tell_until_taken();
+        }
+        let _ = pool.with_here_queue(|queue| queue.owe_host());
     }
 
     pub(crate) fn host_told(&self) {

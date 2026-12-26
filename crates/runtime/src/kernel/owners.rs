@@ -390,6 +390,8 @@ pub(crate) struct OwnerPool {
     follows: std::sync::atomic::AtomicBool,
     /// The due ticks the program's tick passes sent the program's mailbox (P-058 L4).
     due_ticks: DueTicks,
+    /// The wake of this pool's kernel's host, whichever scheduler runs the pool.
+    pub(crate) host: Arc<super::scheduler::HostHook>,
     /// The deliveries and ticks sent to a full mailbox and refused (`sendsRefused`).
     sends_refused: std::sync::atomic::AtomicU64,
     /// Viewers' dispatches sent to session kernels and not answered, and the viewers with one running (P5-3).

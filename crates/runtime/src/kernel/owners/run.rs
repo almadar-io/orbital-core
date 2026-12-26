@@ -76,6 +76,9 @@ impl Runnable for ProcRun {
         if let Some(program) = pool.program.upgrade() {
             program.ring_host();
         }
+        if pool.threads() {
+            pool.host.tell_until_taken();
+        }
         end
     }
 
