@@ -350,23 +350,25 @@ impl RuntimeKernel {
         self.settings.memory_settle_threshold.store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The bytes of value data `payload` holds when a threshold is declared, else 0 (nothing is walked).
+    /// The bytes of value data `payload` holds, counted no further than the declared threshold; 0 when none is declared.
     pub(super) fn payload_weight(&self, payload: &Value) -> u64 {
-        if self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let threshold = self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed);
+        if threshold == 0 {
             return 0;
         }
-        let mut held = orbital_core_base::held::HeldBytes::default();
+        let mut held = orbital_core_base::held::HeldBytes::up_to(threshold);
         held.value(payload);
         held.bytes()
     }
 
     /// The bytes of value data the step's own effect results held (what its `set`s, emits and answered asks produced and
-    /// it then dropped), when a threshold is declared.
+    /// it then dropped), counted no further than the declared threshold; 0 when none is declared.
     pub(super) fn results_weight(&self, result: Option<&crate::process_result::ProcessEventResult>) -> u64 {
-        if self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let threshold = self.settings.memory_settle_threshold.load(std::sync::atomic::Ordering::Relaxed);
+        if threshold == 0 {
             return 0;
         }
-        let mut held = orbital_core_base::held::HeldBytes::default();
+        let mut held = orbital_core_base::held::HeldBytes::up_to(threshold);
         for effect_result in result.into_iter().flat_map(|r| r.effect_results.iter()) {
             if let Some(returned) = effect_result.return_value.as_ref() {
                 held.value(returned);

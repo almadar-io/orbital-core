@@ -2153,3 +2153,89 @@ fn endpoint_mounted_walks_no_page_once_registered() {
     assert_eq!(hits, 1000);
     assert_eq!(n, 0, "endpoint_mounted allocated {n} times over 1000 calls");
 }
+
+/// The bytes one request that changes a number allocates in a session whose trait also holds a list of `rows` records.
+fn small_change_beside(rows: usize) -> usize {
+    use orbital_core_runtime::effects::response::EventRequest;
+    use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+    let host = EmbeddedServer::new(
+        from_json_value(&json!({
+            "name": "alloc-view",
+            "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Desk", "persistence": "runtime", "fields": [
+                    { "name": "id", "type": "string" }, { "name": "n", "type": "number", "default": 0 },
+                    { "name": "rows", "type": "array", "items": { "type": "object", "properties": {
+                        "id": { "type": "string" }, "name": { "type": "string" }
+                    } }, "default": [] }
+                ] },
+                "traits": [{
+                    "name": "Desk", "linkedEntity": "Desk",
+                    "stateMachine": {
+                        "states": [{ "name": "open", "isInitial": true }],
+                        "transitions": [
+                            { "from": "open", "to": "open", "event": "LOAD", "effects": [["set", "@entity.rows", "@payload.rows"]] },
+                            { "from": "open", "to": "open", "event": "COUNT", "effects": [["set", "@entity.n", "@payload.n"]] }
+                        ]
+                    }
+                }],
+                "pages": [{ "name": "Home", "path": "/", "access": "public", "traits": [{ "ref": "Desk" }] }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mount = EventRequest { client_id: Some("ana".to_string()), mount: Some(Vec::new()), frames_protocol: 2, ..Default::default() };
+    host.start("Main", mount).expect("the session is set up");
+    let send = |event: &str, payload: serde_json::Value| {
+        let request = EventRequest {
+            event: event.to_string(),
+            target_trait: Some("Desk".to_string()),
+            client_id: Some("ana".to_string()),
+            payload: Some(from_json_value(&payload).unwrap()),
+            frames_protocol: 2,
+            ..Default::default()
+        };
+        match host.start("Main", request).expect("the host runs the request") {
+            ServerProgress::Done(answer) => assert!(answer.frames.is_some(), "the answer carries the frame that changed"),
+            _ => panic!("the request asks its host for nothing"),
+        }
+    };
+    let list: Vec<serde_json::Value> = (0..rows).map(|i| json!({ "id": format!("r{i}"), "name": format!("row {i}") })).collect();
+    send("LOAD", json!({ "rows": list }));
+    send("COUNT", json!({ "n": 1 }));
+    let (_, bytes, ()) = count_bytes(|| send("COUNT", json!({ "n": 2 })));
+    bytes
+}
+
+/// Sealing an answer costs what changed, not what the session holds.
+#[test]
+fn a_small_change_beside_a_large_field_is_sealed_without_walking_the_field() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    small_change_beside(10);
+    let (few, many) = (small_change_beside(10), small_change_beside(5_000));
+    println!("SMALL_CHANGE_BESIDE few={few} many={many}");
+    assert!(many < few + 20_000, "one number changed beside 5,000 rows allocates {many} bytes, {few} beside 10");
+}
+
+/// The bytes one step allocates whose payload is a list of `rows` records, on a kernel that settles memory past `threshold`.
+fn heavy_step(threshold: u64, rows: usize) -> usize {
+    let k = page_kernel();
+    k.set_memory_settle_threshold(threshold);
+    let list: Vec<serde_json::Value> = (0..rows).map(|i| json!({ "id": format!("r{i}"), "name": format!("row {i}") })).collect();
+    let payload = || from_json_value::<Value>(&json!({ "tag": "a", "rows": list })).unwrap();
+    support::door::run(&k.program_turn(), "Page", None, "SHOW", payload()).unwrap();
+    let held = payload();
+    let (_, bytes, _) = count_bytes(|| support::door::run(&k.program_turn(), "Page", None, "SHOW", held).unwrap());
+    bytes
+}
+
+/// Whether a step was heavy is known once its threshold is passed: the rest of the value is not walked.
+#[test]
+fn a_heavy_payload_is_weighed_no_further_than_the_threshold() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    heavy_step(0, 5_000);
+    let (unweighed, weighed) = (heavy_step(0, 5_000), heavy_step(10_000, 5_000));
+    println!("HEAVY_STEP unweighed={unweighed} weighed={weighed}");
+    assert!(weighed < unweighed + 60_000, "weighing 5,000 rows past a 10,000-byte threshold allocates {} bytes", weighed.saturating_sub(unweighed));
+}

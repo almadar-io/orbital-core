@@ -56,11 +56,25 @@ struct HeldFrame {
     bytes: u64,
 }
 
-fn frame_held_bytes(frame: &str, entity: &SharedEntity) -> u64 {
-    let mut held = orbital_core_base::held::HeldBytes::default();
-    held.raw(frame.len() as u64);
-    held.entity(entity);
-    held.bytes()
+impl HeldFrame {
+    /// What `frame` holds: its key and each of its fields, counted on its own, so one field changed is one field counted.
+    fn measure(frame: &str, entity: &SharedEntity) -> u64 {
+        frame.len() as u64 + entity.fields().into_iter().flatten().map(|(field, value)| Self::field_bytes(field, value)).sum::<u64>()
+    }
+
+    fn field_bytes(field: &Shared<String>, value: &Arc<Value>) -> u64 {
+        let mut held = orbital_core_base::held::HeldBytes::default();
+        held.field(field, value);
+        held.bytes()
+    }
+
+    /// Write `field`, its bytes counted when `measured`.
+    fn set(&mut self, field: &Shared<String>, value: &Value, measured: bool) {
+        let held = |entity: &SharedEntity| entity.field_arc(field).filter(|_| measured).map_or(0, |value| Self::field_bytes(field, value));
+        let gone = held(&self.entity);
+        self.entity.set_field(field.clone(), value.clone());
+        self.bytes = self.bytes - gone + held(&self.entity);
+    }
 }
 
 /// The frame protocol whose clients are sent a delta's epoch, the merged log and `state` ops (EXEC-DIST-7): the one
@@ -99,7 +113,7 @@ impl ViewRecord {
         if measure {
             self.bytes = 0;
             for (frame, held) in self.frames.iter_mut() {
-                held.bytes = frame_held_bytes(frame, &held.entity);
+                held.bytes = HeldFrame::measure(frame, &held.entity);
                 self.bytes += held.bytes;
             }
         } else if !self.logs() {
@@ -109,7 +123,7 @@ impl ViewRecord {
     }
 
     fn hold(&mut self, frame: String, entity: SharedEntity) -> bool {
-        let bytes = if self.logs() { frame_held_bytes(&frame, &entity) } else { 0 };
+        let bytes = if self.logs() { HeldFrame::measure(&frame, &entity) } else { 0 };
         self.bytes += bytes;
         match self.frames.insert(frame, HeldFrame { entity, bytes }) {
             Some(gone) => {
@@ -158,18 +172,15 @@ impl ViewRecord {
                         ops.push(FrameOp::Put { frame, fields });
                     }
                     Some(held) => {
+                        let before = held.bytes;
                         let mut changed = ValueMap::default();
                         for (field, value) in fields {
                             if !held.entity.get(&field).is_some_and(|held| held.equals_sharing(&value)) {
-                                held.entity.set_field(field.clone(), value.clone());
+                                held.set(&field, &value, logs);
                                 changed.insert(field, value);
                             }
                         }
-                        if logs && !changed.is_empty() {
-                            let bytes = frame_held_bytes(&frame, &held.entity);
-                            self.bytes = self.bytes - held.bytes + bytes;
-                            held.bytes = bytes;
-                        }
+                        self.bytes = self.bytes - before + held.bytes;
                         FrameOp::push_set(&mut ops, frame, changed);
                     }
                 },
@@ -538,7 +549,7 @@ impl crate::kernel::Turn<'_> {
         let Some(record) = parts.get_mut(&session).and_then(|view| view.record.as_mut()) else { return };
         let logs = record.logs();
         let Some(held) = record.frames.get_mut(&frame) else { return };
-        let mut changed = false;
+        let before = held.bytes;
         let current = held.entity.to_value();
         if let Some(current) = current.as_object() {
             let lacking = |field: &str| fields.get(field).is_none() && narrowed.is_none_or(|read| read.keeps(field));
@@ -548,22 +559,18 @@ impl crate::kernel::Turn<'_> {
                     .filter(|(field, _)| !lacking(field.as_str()))
                     .map(|(field, value)| (field.clone(), value.clone()))
                     .collect();
+                if logs {
+                    held.bytes -= held.entity.fields().into_iter().flatten().filter(|(field, _)| lacking(field.as_str())).map(|(field, value)| HeldFrame::field_bytes(field, value)).sum::<u64>();
+                }
                 held.entity = SharedEntity::from_value_ref(&Value::object(kept));
-                changed = true;
             }
         }
         for (field, value) in fields.iter() {
-            let field = field.clone();
-            if held.entity.get(&field) != Some(value) {
-                held.entity.set_field(field, value.clone());
-                changed = true;
+            if !held.entity.get(field).is_some_and(|held| held.equals_sharing(value)) {
+                held.set(field, value, logs);
             }
         }
-        if logs && changed {
-            let bytes = frame_held_bytes(&frame, &held.entity);
-            record.bytes = record.bytes - held.bytes + bytes;
-            held.bytes = bytes;
-        }
+        record.bytes = record.bytes - before + held.bytes;
     }
 
     /// What a client at version `since` of this session's record needs: nothing when it is current, else a snapshot

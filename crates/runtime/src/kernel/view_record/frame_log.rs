@@ -415,6 +415,19 @@ mod tests {
         assert!(record.log.merged_since(record.version - 1, record.version).is_some(), "control: the last delta is kept");
     }
 
+    /// The record and its log count a field alike, so a record of small fields still sends a late client what it missed.
+    #[test]
+    fn a_record_of_small_fields_keeps_the_deltas_of_a_client_a_step_behind() {
+        use serde_json::json;
+        let mut record = record();
+        let put = vec![set("Desk", json!({ "id": "d", "n": 0, "m": 0, "title": "Desk" }))];
+        let mut dispatches = vec![put];
+        dispatches.extend((1..=6).map(|n| vec![set("Desk", json!({ "n": n, "m": n }))]));
+        sealed_with(&mut record, dispatches, true);
+        assert!(record.log.merged_since(record.version - 1, record.version).is_some(), "one step behind is a delta");
+        assert_eq!(record.bytes, record.frames.iter().map(|(frame, held)| super::super::HeldFrame::measure(frame, &held.entity)).sum::<u64>());
+    }
+
     #[test]
     fn a_protocol_1_record_keeps_no_log_and_measures_nothing() {
         use serde_json::json;

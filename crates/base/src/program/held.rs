@@ -10,13 +10,29 @@ use std::sync::Arc;
 const ARC_HEADER: u64 = 2 * core::mem::size_of::<usize>() as u64;
 
 /// A running count over one or more tables; allocations already seen add nothing.
-#[derive(Default)]
 pub struct HeldBytes {
     seen: HashSet<usize>,
     bytes: u64,
+    /// The count stops looking once it has reached this many bytes.
+    limit: u64,
+}
+
+impl Default for HeldBytes {
+    fn default() -> Self {
+        Self::up_to(u64::MAX)
+    }
 }
 
 impl HeldBytes {
+    /// A count for a caller that asks only whether `limit` bytes are held: once they are, nothing further is walked.
+    pub fn up_to(limit: u64) -> Self {
+        Self { seen: HashSet::new(), bytes: 0, limit }
+    }
+
+    fn full(&self) -> bool {
+        self.bytes >= self.limit
+    }
+
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -44,10 +60,11 @@ impl HeldBytes {
                     self.bytes += ARC_HEADER
                         + core::mem::size_of::<crate::array_data::ArrayData>() as u64
                         + items.capacity_bytes() as u64;
-                    if let Some(boxed) = items.as_boxed() {
-                        for item in boxed {
-                            self.value(item);
+                    for item in items.as_boxed().into_iter().flatten() {
+                        if self.full() {
+                            return;
                         }
+                        self.value(item);
                     }
                 }
             }
@@ -92,6 +109,13 @@ impl HeldBytes {
         }
     }
 
+    /// One field a record holds: its slot, key and value.
+    pub fn field(&mut self, key: &Shared<String>, value: &Arc<Value>) {
+        self.bytes += core::mem::size_of::<(Shared<String>, Arc<Value>)>() as u64;
+        self.string(key);
+        self.shared_value(value);
+    }
+
     pub fn string(&mut self, text: &Shared<String>) {
         if self.first(Shared::as_ptr(text)) {
             self.bytes += ARC_HEADER + core::mem::size_of::<String>() as u64 + text.capacity() as u64;
@@ -122,6 +146,9 @@ impl HeldBytes {
     fn record(&mut self, map: &ValueMap) {
         self.bytes += (map.capacity() * core::mem::size_of::<(Shared<String>, Value)>()) as u64;
         for (key, value) in map {
+            if self.full() {
+                return;
+            }
             self.string(key);
             self.value(value);
         }
@@ -134,6 +161,16 @@ mod tests {
 
     fn text(s: &str) -> Value {
         Value::String(Shared::new(s.to_string()))
+    }
+
+    #[test]
+    fn a_count_up_to_a_limit_looks_no_further_once_it_is_reached() {
+        let rows = Value::Array((0..1_000).map(|i| text(&format!("row {i}"))).collect::<Vec<_>>().into());
+        let (mut whole, mut bounded) = (HeldBytes::default(), HeldBytes::up_to(100));
+        whole.value(&rows);
+        bounded.value(&rows);
+        assert!(bounded.bytes() >= 100 && bounded.seen.len() < 5, "{} bytes over {} allocations", bounded.bytes(), bounded.seen.len());
+        assert_eq!(whole.seen.len(), 1_001, "control: a count with no limit looks at every item");
     }
 
     #[test]

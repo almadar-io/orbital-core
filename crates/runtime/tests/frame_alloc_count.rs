@@ -39,6 +39,7 @@ unsafe impl GlobalAlloc for Sampled {
         unsafe { COUNTING.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        sample();
         unsafe { COUNTING.realloc(ptr, layout, new_size) }
     }
 }
