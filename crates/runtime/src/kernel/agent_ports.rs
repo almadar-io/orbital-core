@@ -29,35 +29,21 @@ use orbital_core_base::error::OrbitalError;
 use orbital_core_base::value::{Value, ValueMap};
 use orbital_core_eval::evaluator::context::{BindingContext, StepRole};
 
-/// Every string of `value` that is, whole, one binding token (`@payload.x`): what the program wrote.
-fn binding_tokens(value: &Value, out: &mut std::collections::HashSet<String>) {
-    match value {
-        Value::String(s) if BindingContext::binding_token_end(s, 0) == Some(s.len()) => {
-            out.insert(s.clone().into_inner());
+/// Whether a binding token (`@trait.X`) stands unresolved in `resolved` where the program wrote it in `written`: such an
+/// argument is not JSON data and fails the call. A binding's value is data and is never searched: a program handed to
+/// `program/open` holds tokens of its own.
+fn left_unresolved(written: &Value, resolved: &Value, ctx: &BindingContext) -> bool {
+    match (written, resolved) {
+        (Value::String(token), Value::String(left)) => {
+            token == left && BindingContext::binding_token_end(token, 0) == Some(token.len()) && ctx.resolve_binding(token).is_none()
         }
-        Value::Array(items) => items.as_boxed().unwrap_or(&[]).iter().for_each(|item| binding_tokens(item, out)),
-        Value::Object(map) => map.values().for_each(|item| binding_tokens(item, out)),
-        _ => {}
-    }
-}
-
-/// Whether a resolved argument still holds a binding token the program wrote and the context cannot resolve.
-/// The JS interpreter hands such an argument over as `undefined`, which is not JSON data and fails the call.
-fn leaves_unresolved(
-    value: &Value,
-    written: &std::collections::HashSet<String>,
-    ctx: &BindingContext,
-) -> bool {
-    match value {
-        Value::String(s) => written.contains(s.as_str()) && ctx.resolve_binding(s).is_none(),
-        Value::Array(items) => items
-            .as_boxed()
-            .unwrap_or(&[])
+        (Value::Array(written), Value::Array(resolved)) => {
+            let (written, resolved) = (written.as_boxed().unwrap_or(&[]), resolved.as_boxed().unwrap_or(&[]));
+            written.iter().zip(resolved).any(|(written, resolved)| left_unresolved(written, resolved, ctx))
+        }
+        (Value::Object(written), Value::Object(resolved)) => written
             .iter()
-            .any(|item| leaves_unresolved(item, written, ctx)),
-        Value::Object(map) => map
-            .values()
-            .any(|item| leaves_unresolved(item, written, ctx)),
+            .any(|(key, written)| resolved.get(key).is_some_and(|resolved| left_unresolved(written, resolved, ctx))),
         _ => false,
     }
 }
@@ -360,14 +346,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
         }
-        let mut written = std::collections::HashSet::new();
-        for arg in args {
-            binding_tokens(arg, &mut written);
-        }
-        if resolved
-            .iter()
-            .any(|arg| leaves_unresolved(arg, &written, ctx))
-        {
+        if args.iter().zip(&resolved).any(|(written, resolved)| left_unresolved(written, resolved, ctx)) {
             return EffectResult::failed(
                 effect.clone(),
                 &format!("{name}: arguments must be JSON data"),
@@ -739,6 +718,32 @@ pub(super) fn agent_port_completion_emit(
         }
         EffectOutcome::Failed => super::substrate_completion_emit(emit, result, key),
         EffectOutcome::NoOp(_) | EffectOutcome::Delegated(_) | EffectOutcome::HostAsked => None,
+    }
+}
+
+#[cfg(test)]
+mod unresolved_argument_tests {
+    use super::*;
+    use orbital_core_base::json_value::from_json_value;
+    use serde_json::json;
+
+    fn left(args: serde_json::Value, payload: serde_json::Value) -> bool {
+        let mut ctx = BindingContext::new();
+        ctx.set_payload(from_json_value(&payload).unwrap());
+        let written: Value = from_json_value(&args).unwrap();
+        let resolved = ctx.resolve_data_checked(&written).unwrap().into_owned();
+        left_unresolved(&written, &resolved, &ctx)
+    }
+
+    #[test]
+    fn a_program_holding_the_text_of_a_token_the_call_writes_is_data() {
+        let program = json!({ "traits": [{ "log": "@payload.absent" }], "body": ["@trait.Row", "@payload.absent"] });
+        assert!(!left(json!({ "program": "@payload.program", "log": "@payload.absent" }), json!({ "program": program })));
+    }
+
+    #[test]
+    fn control_a_trait_token_nothing_resolves_is_left_where_it_was_written() {
+        assert!(left(json!({ "program": "@payload.program", "rows": ["@trait.Row"] }), json!({ "program": {} })));
     }
 }
 

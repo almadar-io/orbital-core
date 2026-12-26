@@ -256,16 +256,21 @@ fn list_items(value: &Value, ctx: &BindingContext) -> Result<Vec<Value>, Fail> {
     if reads_row(value) {
         return Err(shape("the list reads the row"));
     }
-    let resolved = match value {
-        Value::Array(items) => items.clone(),
-        Value::String(s) if s.starts_with('@') => match ctx.resolve_binding(s) {
-            Some(Value::Array(items)) => items,
-            Some(_) => return Err(shape("the list binding is not a list")),
-            None => return Err(Fail::Unresolved(s.clone().into_inner())),
-        },
+    let written = match value {
+        Value::Array(items) => items,
+        // A bound list is what the evaluator's own resolver answers: its items are data, however they are spelled.
+        Value::String(s) if s.starts_with('@') => {
+            if ctx.resolve_binding(s).is_none() {
+                return Err(Fail::Unresolved(s.clone().into_inner()));
+            }
+            return match ctx.resolve_value(value).into_owned() {
+                Value::Array(items) => Ok(items.view().to_vec()),
+                _ => Err(shape("the list binding is not a list")),
+            };
+        }
         _ => return Err(shape("the list is not a list")),
     };
-    resolved
+    written
         .view()
         .iter()
         .map(|item| match &*item {
@@ -844,6 +849,37 @@ mod row_free_call_tests {
     fn compile_filter(filter: serde_json::Value) -> Result<RowPredicate, NotExpressible> {
         let filter = orbital_core_base::json_value::from_json_value(&filter).expect("filter");
         compile_predicate(&filter, &BindingContext::new(), PredicateRole::Filter, &|_| false)
+    }
+
+    fn items_for_viewer(list: serde_json::Value, payload: serde_json::Value) -> Vec<Value> {
+        let read = |json: &serde_json::Value| orbital_core_base::json_value::from_json_value(json).expect("a value");
+        let mut ctx = BindingContext::new();
+        ctx.set_user(read(&serde_json::json!({ "id": "ana" })));
+        ctx.set_payload(read(&payload));
+        list_of(&read(&list), &ctx).ok().expect("a list of scalars")
+    }
+
+    #[test]
+    fn an_item_of_a_bound_list_spelled_like_a_binding_is_data() {
+        let sent = serde_json::json!({ "ids": ["@user.id", "@user.absent", "to @user.id", "b"] });
+        let held = ["@user.id", "@user.absent", "to @user.id", "b"].map(Value::string).to_vec();
+        assert_eq!(items_for_viewer(serde_json::json!("@payload.ids"), sent), held);
+    }
+
+    #[test]
+    fn control_an_item_a_config_list_names_is_the_bindings_value() {
+        let read = |json: serde_json::Value| orbital_core_base::json_value::from_json_value(&json).expect("a value");
+        let mut ctx = BindingContext::new();
+        ctx.set_user(read(serde_json::json!({ "id": "ana" })));
+        ctx.set_config(read(serde_json::json!({ "ids": ["@user.id", "b"] })));
+        let items = list_of(&Value::string("@config.ids"), &ctx).ok().expect("a list of scalars");
+        assert_eq!(items, vec![Value::string("ana"), Value::string("b")]);
+    }
+
+    #[test]
+    fn control_an_item_the_program_wrote_is_the_bindings_value() {
+        let items = items_for_viewer(serde_json::json!(["@user.id", "b"]), serde_json::json!({}));
+        assert_eq!(items, vec![Value::string("ana"), Value::string("b")]);
     }
 
     #[test]
