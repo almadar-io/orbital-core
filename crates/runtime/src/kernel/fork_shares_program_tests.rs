@@ -91,6 +91,59 @@ fn a_fork_refuses_a_program_declaring_a_trait_its_shared_program_declares() {
     assert!(!fork.program().schemas.contains_key("Other"));
 }
 
+fn with_note(program: &str, trait_name: &str, id: &str, title: &str) -> OrbitalSchema {
+    let mut schema = program_of(program, trait_name);
+    let EntityRef::Inline(note) = &mut schema.orbitals[0].entity else { panic!("an inline entity") };
+    note.id = Some(id.to_string());
+    note.fields[1].name = Some(title.to_string());
+    schema
+}
+
+#[test]
+fn two_programs_declare_one_entity_alike_whatever_node_ids_their_files_gave_it() {
+    let kernel = kernel_with_program();
+    kernel.register_schema(with_note("English", "EnglishView", "ent_EN", "title")).expect("one entity, written in two files");
+}
+
+fn with_parent(program: &str, trait_name: &str, target: &str, target_id: Option<&str>) -> OrbitalSchema {
+    let mut schema = with_note(program, trait_name, &format!("ent_{program}"), "title");
+    let EntityRef::Inline(note) = &mut schema.orbitals[0].entity else { panic!("an inline entity") };
+    note.fields[1].relation = Some(
+        from_json_value(&serde_json::json!({ "entity": target, "entityId": target_id })).expect("a relation"),
+    );
+    schema
+}
+
+#[test]
+fn a_relation_to_one_target_is_one_declaration_whatever_id_each_file_gave_the_target() {
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+        KernelConfig::default(),
+    );
+    kernel.register_schema(with_parent("Arabic", "ArabicView", "Note", Some("ent_A"))).expect("registers");
+    kernel.register_schema(with_parent("English", "EnglishView", "Note", Some("ent_B"))).expect("another file's id");
+    kernel.register_schema(with_parent("Lazy", "LazyView", "Note", None)).expect("a copy whose target was not stamped");
+}
+
+#[test]
+fn control_a_relation_to_another_target_is_refused() {
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(crate::entity_source::InMemoryEntityCache::new()),
+        KernelConfig::default(),
+    );
+    kernel.register_schema(with_parent("Arabic", "ArabicView", "Note", Some("ent_A"))).expect("registers");
+    let refused = kernel.register_schema(with_parent("English", "EnglishView", "Person", Some("ent_A"))).expect_err("another target");
+    assert!(refused.to_string().contains("entity `Note` differs from the one program 'Arabic' declares"), "{refused}");
+}
+
+#[test]
+fn control_an_entity_declared_otherwise_by_another_program_is_refused() {
+    let refused = kernel_with_program().register_schema(with_note("English", "EnglishView", "ent_EN", "heading")).expect_err("two shapes of one entity");
+    assert!(refused.to_string().contains("entity `Note` differs from the one program 'Notes' declares"), "{refused}");
+}
+
 #[test]
 fn registering_a_trait_makes_no_instance_in_any_record() {
     let kernel = kernel_with_program();

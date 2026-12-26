@@ -1277,7 +1277,7 @@ fn refuse_conflicts_with_registered(next: &ProgramSnapshot, schema: &OrbitalSche
                 .orbitals
                 .iter()
                 .flat_map(|orbital| orbital.entity_refs())
-                .any(|other| matches!(other, EntityRef::Inline(other) if other.name == def.name && other != def));
+                .any(|other| matches!(other, EntityRef::Inline(other) if other.name == def.name && !other.declares_same(def)));
             if differs {
                 return refuse(format!("entity `{}` differs from the one program '{name}' declares", def.name));
             }

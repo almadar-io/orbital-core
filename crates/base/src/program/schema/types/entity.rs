@@ -206,6 +206,31 @@ pub enum AssetAspect {
 }
 
 impl EntityDefinition {
+    /// Whether `other` declares the same entity. A node id names where a declaration was written, not what it
+    /// declares; a relation's target is compared by its name.
+    pub fn declares_same(&self, other: &Self) -> bool {
+        self == other || (self.name == other.name && self.without_node_ids() == other.without_node_ids())
+    }
+
+    fn without_node_ids(&self) -> Self {
+        fn strip(field: &mut FieldDefinition) {
+            if let Some(relation) = field.relation.as_mut() {
+                relation.entity_id = None;
+            }
+            if let Some(items) = field.items.as_mut() {
+                strip(items);
+            }
+            for property in field.properties.iter_mut().flat_map(|properties| properties.values_mut()) {
+                strip(property);
+            }
+        }
+        let mut plain = Self { id: None, ..self.clone() };
+        for field in &mut plain.fields {
+            strip(field);
+        }
+        plain
+    }
+
     /// Names of this entity's `persist create`-required columns: a field declaring `required: true`, excluding
     /// [`FRAMEWORK_STAMPED_FIELDS`], any `@intrinsic` field, any field declaring a `default` (a create stores it),
     /// and any field carrying `merged_from` (added by the inline phase's rebind merge from an imported atom's entity,
