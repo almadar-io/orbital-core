@@ -531,7 +531,7 @@ pub(super) fn frame_slot_into(slot: &mut (String, String), trait_name: &str, ent
     eid.push_str(entity_id);
 }
 
-const SHARED_FRAME_PREFIX: &str = "$shared::";
+pub(super) const SHARED_FRAME_PREFIX: &str = "$shared::";
 
 fn session_eid_len(entity_id: &str, session: Option<&str>) -> usize {
     entity_id.len() + session.map_or(0, |session| SESSION_SEPARATOR.len_utf8() + session.len())

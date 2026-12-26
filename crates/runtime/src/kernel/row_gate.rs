@@ -904,11 +904,15 @@ impl RuntimeKernel {
             use crate::effects::frame_delta::FrameOp;
             let program = self.program();
             let strip = |frame: &str, fields: &mut ValueMap| -> Result<(), ReadFault> {
-                let trait_name = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
-                for site in program.row_frame_sites.get(trait_name).into_iter().flatten() {
+                let owner = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
+                let sites = match owner.strip_prefix(super::frames::SHARED_FRAME_PREFIX) {
+                    Some(entity) => program.row_emit_sites.get(ENTITY_SITES).and_then(|by_entity| by_entity.get(entity)),
+                    None => program.row_frame_sites.get(owner),
+                };
+                for site in sites.into_iter().flatten() {
                     let Some((Step::Field(head), rest)) = site.path.split_first() else { continue };
                     let Some(mut value) = fields.get(&**head).cloned() else { continue };
-                    if self.strip_value(&mut value, rest, &site.entity, &site.holds, to, false)? {
+                    if self.strip_value(&mut value, rest, &site.entity, &site.holds, to, true)? {
                         if let Some(slot) = fields.get_mut(&**head) {
                             *slot = value;
                         }

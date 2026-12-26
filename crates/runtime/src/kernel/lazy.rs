@@ -412,13 +412,17 @@ impl RuntimeKernel {
         });
         for (key, trait_name, row, value) in held {
             let Some((_, entity_type)) = self.frame_home_of(&trait_name) else { continue };
-            let keyed = match &value {
-                Value::Object(map) if !map.contains_key("id") => {
-                    let mut map = map.clone();
-                    map.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
+            let keyed = match value {
+                Value::Object(mut map) => {
+                    for field in self.fields_unset_by(&entity_type, &map) {
+                        map.shift_remove(field.as_str());
+                    }
+                    if !map.contains_key("id") {
+                        map.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
+                    }
                     Value::Object(map)
                 }
-                _ => value.clone(),
+                other => other,
             };
             if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
                 tracing::warn!(trait_name = %trait_name, %misfit, "refused a frame held for a lazy page: it does not fit the page's entity");

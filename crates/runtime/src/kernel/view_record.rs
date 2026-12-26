@@ -1045,20 +1045,36 @@ impl RuntimeKernel {
                 }
                 return Err(KernelError::InvalidResponse(format!("it writes frame `{frame}`, which this program does not declare")));
             };
-            let row = Value::object(fields.clone());
-            let keyed = match &row {
-                Value::Object(map) if !map.contains_key("id") => {
-                    let mut map = map.clone();
-                    map.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
-                    Value::Object(map)
-                }
-                _ => row.clone(),
-            };
-            if let Some(misfit) = self.rows_misfit(&entity_type, [&keyed]) {
+            let mut row = fields.clone();
+            for field in self.fields_unset_by(&entity_type, fields) {
+                row.shift_remove(field.as_str());
+            }
+            if !row.contains_key("id") {
+                row.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
+            }
+            if let Some(misfit) = self.rows_misfit(&entity_type, [&Value::object(row)]) {
                 return Err(KernelError::InvalidResponse(misfit));
             }
         }
         Ok(())
+    }
+
+    /// The fields of `entity_type` a host's frame of `fields` leaves with no value: null in a field declared optional and
+    /// not nullable, which holds a value or nothing.
+    pub(super) fn fields_unset_by(&self, entity_type: &str, fields: &ValueMap) -> Vec<String> {
+        if !fields.values().any(Value::is_null) {
+            return Vec::new();
+        }
+        let program = self.program();
+        let Some(definition) = program.entity_definitions.get(entity_type) else { return Vec::new() };
+        definition
+            .fields
+            .iter()
+            .filter(|f| f.required != Some(true) && f.nullable != Some(true))
+            .filter_map(|f| f.name.as_deref())
+            .filter(|name| fields.get(*name).is_some_and(Value::is_null))
+            .map(str::to_string)
+            .collect()
     }
 
     /// Run the one client fold over session `key`'s confirmed record, and keep what it answers.
@@ -1209,6 +1225,17 @@ impl crate::kernel::Turn<'_> {
             ((frame, field), owned)
         })
         .collect();
+        let unset: Vec<(&str, Vec<String>)> = paint
+            .iter()
+            .filter_map(|(frame, painted)| match painted {
+                Paint::Merge(fields) if fields.values().any(Value::is_null) => {
+                    let (_, entity) = self.kernel().frame_home(frame)?;
+                    Some((frame.as_str(), self.kernel().fields_unset_by(&entity, fields)))
+                }
+                _ => None,
+            })
+            .filter(|(_, fields)| !fields.is_empty())
+            .collect();
         self.with_session_frames_mut(|frames| {
         for (frame, painted) in paint {
             let slot = match frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR) {
@@ -1222,8 +1249,19 @@ impl crate::kernel::Turn<'_> {
                         .cloned()
                         .unwrap_or_default()
                         .merged(&SharedEntity::from_value_ref(&Value::object(fields.clone())));
-                    frames.insert(slot, merged);
-                    writes.push((frame.clone(), FrameWrite::Fields(fields.clone())));
+                    let gone = |field: &str| {
+                        fields.get(field).is_some_and(Value::is_null)
+                            && unset.iter().any(|(of, names)| *of == frame.as_str() && names.iter().any(|name| name == field))
+                    };
+                    if !fields.keys().any(|field| gone(field.as_str())) {
+                        frames.insert(slot, merged);
+                        writes.push((frame.clone(), FrameWrite::Fields(fields.clone())));
+                        continue;
+                    }
+                    let mut kept = merged.to_value().as_object().cloned().unwrap_or_default();
+                    kept.retain(|field, _| !gone(field.as_str()));
+                    frames.insert(slot, SharedEntity::from_value_ref(&Value::object(kept.clone())));
+                    writes.push((frame.clone(), FrameWrite::Replaced(kept)));
                 }
                 Paint::Remove => {
                     let kept: ValueMap = frames

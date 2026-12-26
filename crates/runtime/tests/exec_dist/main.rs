@@ -13,6 +13,7 @@ mod embed_reply_wait;
 mod fold_host_ran_listeners;
 mod frame_versions;
 mod frame_sync;
+mod withheld_row_frames;
 mod view_record_rows;
 mod mounted_reflection;
 mod dispatch_kernel;
