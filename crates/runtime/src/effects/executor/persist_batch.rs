@@ -142,6 +142,18 @@ impl EffectExecutor {
         }))
     }
 
+    /// Whether a rule of this write reads `@held` of an entity a pending write changes.
+    fn judged_by_pending(&self, entity_type: &str, operation: PersistOperation, pending: &[(usize, PreparedWrite)]) -> bool {
+        let table = self.access_table();
+        let Some(policies) = table.get(entity_type) else {
+            return false;
+        };
+        let held_rules = crate::entity_access::held_rules_of(policies, operation);
+        let mut directives = crate::entity_access::directives_of(policies, operation);
+        directives.extend(&held_rules);
+        crate::entity_access::held_entities(&directives).any(|held| pending.iter().any(|(_, p)| p.entity_type == held))
+    }
+
     /// The persist result of the outcome the store answered for a prepared write.
     pub(super) fn finish_push(&self, prepared: &PreparedWrite, outcome: RowWriteOutcome) -> EffectResult {
         let removed = match &outcome {
@@ -243,12 +255,13 @@ impl EffectExecutor {
                     run_rows.remove(&(entity_type.to_string(), key.to_string()));
                 }
             };
-            // A plan over a row with a write still pending waits for that write's outcome. A `before: true` write is
-            // per-op: its policies are planned on what the earlier writes left.
+            // A plan over a row with a write still pending, or judged by memberships a pending write changes, waits for
+            // that write's outcome. A `before: true` write is per-op: its policies are planned on what the earlier writes left.
             let waits = matches!(effect, Effect::Persist { before: true, .. })
                 || (!pending.is_empty()
-                    && Self::row_key_ref(*operation, named().as_deref(), &resolved)
-                        .is_some_and(|key| pending.iter().any(|(_, p)| p.entity_type == *entity_type && p.row_id == key)));
+                    && (Self::row_key_ref(*operation, named().as_deref(), &resolved)
+                        .is_some_and(|key| pending.iter().any(|(_, p)| p.entity_type == *entity_type && p.row_id == key))
+                        || self.judged_by_pending(entity_type, *operation, &pending)));
             if waits {
                 self.flush_writes(&mut pending, &mut out, ctx, &mut run_rows);
             }

@@ -13,7 +13,7 @@ pub(crate) type ProgramSlot = Arc<RwLock<Arc<ProgramSnapshot>>>;
 type SealedEmitFields = HashMap<String, HashMap<String, Vec<(String, String)>>>;
 type RowEmitSites = HashMap<String, HashMap<String, Vec<super::row_gate::RowSite>>>;
 type RowFrameSites = HashMap<String, Vec<super::row_gate::RowSite>>;
-type PayloadShapes = HashMap<String, HashMap<usize, (orbital_core_base::schema::types::PayloadField, crate::payload_validation::FieldShape)>>;
+type PayloadShapes = HashMap<String, HashMap<usize, std::sync::OnceLock<crate::payload_validation::FieldShape>>>;
 
 /// Every table the registration of the program builds, and the caches derived from them (dropped with the snapshot).
 #[derive(Default)]
@@ -32,6 +32,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) boot_traits: Arc<HashSet<String>>,
     /// Each trait's owner class (EXEC-BOUND-9), set at publish.
     pub(crate) owner_classes: Arc<HashMap<String, super::owners::OwnerClass>>,
+    /// The line that chose each trait's owner class, for its hops; a trait no line places has none.
+    pub(crate) owner_lines: Arc<HashMap<String, super::hop::OwnerLine>>,
     /// The traits listed on, or embedded by a trait listed on, an `http` endpoint page or a route page that admits the
     /// anonymous viewer.
     pub(crate) visitor_traits: Arc<HashSet<String>>,
@@ -101,30 +103,86 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) placement: Arc<HashMap<String, String>>,
     /// The last registered program's `dispatchKernel`.
     pub(crate) dispatch_kernel: Option<Arc<orbital_core_base::schema::DispatchKernel>>,
-    /// `program/self`'s value per registered program, built on first read.
-    pub(crate) program_values: RwLock<HashMap<String, (Arc<OrbitalSchema>, Value)>>,
-    /// Each entity's declared row shape, built on its first row check.
-    pub(crate) row_shapes: RwLock<HashMap<String, Option<Arc<DeclaredShape>>>>,
-    /// Each declared payload field's shape by trait, then by the field's place in this program, built on its first check.
-    pub(crate) payload_shapes: RwLock<PayloadShapes>,
-    /// What makes a stored row of each entity whole, built on its first row check (G-ORBITAL-CORE-376).
-    pub(crate) whole_rows: RwLock<HashMap<String, Option<Arc<super::row_intake::WholeRow>>>>,
-    /// Each entity's field stamps (its fields' meta), built on its first rendering step.
-    pub(crate) field_stamps: RwLock<HashMap<String, Option<Arc<orbital_core_base::language::field_stamp::EntityFieldStamps>>>>,
-    /// What the browser can use of the program and the client origin table (EXEC-DIST-8, G-CROSS-959), built on first use.
-    pub(super) browser_reads: RwLock<Option<Arc<browser_reads::BrowserFacts>>>,
-    /// Each trait's `@config` root with its forwards resolved, built on first use.
-    pub(crate) config_defaults: RwLock<HashMap<String, Value>>,
-    /// The program's external inputs and readable entities, built on first read (G-ORBITAL-SHELL-RUST-051).
-    pub(crate) inputs_reflection: RwLock<Option<Arc<InputsReflection>>>,
-    /// Which route page places each browser-run trait (EXEC-QUEUE-15), built on first use.
-    pub(super) page_placement: RwLock<Option<Arc<super::cascade::PagePlacement>>>,
-    /// `server_listens` by event, each row's declared source and orbital, built on first use.
-    pub(super) server_listen_index: RwLock<Option<Arc<super::cascade::ServerListenIndex>>>,
-    /// Each trait's emit envelope without an instance key, built on first use per trait.
-    pub(super) emit_sources: RwLock<HashMap<String, orbital_core_base::bus_event::BusEventSource>>,
+    /// `server_listens` by event, each row's declared source and orbital, set at publish.
+    pub(super) server_listen_index: Arc<super::cascade::ServerListenIndex>,
+    /// What these tables derive, shared with every fork of the program.
+    pub(crate) facts: Arc<LoadFacts>,
     /// The route pages, built on first use.
     pub(super) route_pages: std::sync::OnceLock<super::page_circuit::RoutePages>,
+    /// Set once another snapshot took this one's place in the slot.
+    pub(super) superseded: core::sync::atomic::AtomicBool,
+}
+
+impl ProgramSnapshot {
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// One fact per name the program declares. The names are fixed at publish, so a read takes no lock.
+pub(crate) type PerName<V> = HashMap<String, std::sync::OnceLock<V>>;
+
+fn per_name<V>(names: impl Iterator<Item = String>) -> PerName<V> {
+    names.map(|name| (name, std::sync::OnceLock::new())).collect()
+}
+
+/// The facts one registration's tables derive, each built once on first read.
+#[derive(Default)]
+pub(crate) struct LoadFacts {
+    /// `program/self`'s value per registered program.
+    pub(crate) program_values: PerName<Value>,
+    /// Each entity's declared row shape.
+    pub(crate) row_shapes: PerName<Option<Arc<DeclaredShape>>>,
+    /// Each declared payload field's shape by trait, then by the field's place in this program.
+    pub(crate) payload_shapes: PayloadShapes,
+    /// What makes a stored row of each entity whole (G-ORBITAL-CORE-376).
+    pub(crate) whole_rows: PerName<Option<Arc<super::row_intake::WholeRow>>>,
+    /// Each entity's field stamps (its fields' meta).
+    pub(crate) field_stamps: PerName<Option<Arc<orbital_core_base::language::field_stamp::EntityFieldStamps>>>,
+    /// What the browser can use of the program and the client origin table (EXEC-DIST-8, G-CROSS-959).
+    pub(super) browser_reads: std::sync::OnceLock<Arc<browser_reads::BrowserFacts>>,
+    /// The steps that need a server, built when a page with no server first asks ([`super::RuntimeKernel::needs_server`]).
+    pub(super) server_steps: std::sync::OnceLock<HashMap<String, HashSet<String>>>,
+    /// Each trait's `@config` root with its forwards resolved.
+    pub(crate) config_defaults: PerName<Value>,
+    /// The program's external inputs and readable entities (G-ORBITAL-SHELL-RUST-051).
+    pub(crate) inputs_reflection: std::sync::OnceLock<Arc<InputsReflection>>,
+    /// Which route page places each browser-run trait (EXEC-QUEUE-15).
+    pub(super) page_placement: std::sync::OnceLock<Arc<super::cascade::PagePlacement>>,
+    /// Each trait's emit envelope without an instance key.
+    pub(super) emit_sources: PerName<orbital_core_base::bus_event::BusEventSource>,
+}
+
+impl LoadFacts {
+    /// The empty slots for every name `program` declares.
+    fn over(program: &ProgramSnapshot) -> Self {
+        let entities = || program.entity_definitions.keys().cloned();
+        let traits = || program.trait_definitions.keys().cloned();
+        let payload_shapes = program
+            .trait_definitions
+            .iter()
+            .map(|(name, def)| {
+                let events = def.state_machine.events.iter().flat_map(|events| events.iter()).filter_map(|event| event.payload_schema.as_deref());
+                let emits = def.emits.iter().flat_map(|emits| emits.iter()).filter_map(|emit| emit.payload_schema.as_deref());
+                let fields = events
+                    .flat_map(|schema| schema.iter())
+                    .chain(emits.flat_map(|schema| schema.iter()))
+                    .map(|field| (field as *const orbital_core_base::schema::types::PayloadField as usize, std::sync::OnceLock::new()))
+                    .collect();
+                (name.clone(), fields)
+            })
+            .collect();
+        Self {
+            program_values: per_name(program.schemas.keys().cloned()),
+            row_shapes: per_name(entities()),
+            payload_shapes,
+            whole_rows: per_name(entities()),
+            field_stamps: per_name(entities()),
+            config_defaults: per_name(traits()),
+            emit_sources: per_name(traits()),
+            ..Self::default()
+        }
+    }
 }
 
 /// What `program/inputs` reflects of the program, which only a registration changes.
@@ -150,18 +208,24 @@ impl ProgramSnapshot {
         key: &str,
         schema: &Arc<OrbitalSchema>,
     ) -> Result<orbital_core_base::value::Value, String> {
-        if let Some((held, value)) = self.program_values.read().get(key) {
-            if Arc::ptr_eq(held, schema) {
-                return Ok(value.clone());
-            }
+        // Kept only for the schema this snapshot holds under `key`: another one is serialized for itself.
+        let slot = self.facts.program_values.get(key).filter(|_| self.schemas.get(key).is_some_and(|held| Arc::ptr_eq(held, schema)));
+        if let Some(value) = slot.and_then(|slot| slot.get()) {
+            return Ok(value.clone());
         }
         let value = orbital_core_base::value_serialize::to_value(schema.as_ref()).map_err(|e| e.to_string())?;
-        self.program_values.write().insert(key.to_string(), (Arc::clone(schema), value.clone()));
+        if let Some(slot) = slot {
+            return Ok(slot.get_or_init(|| value).clone());
+        }
         Ok(value)
     }
 
-    /// The draft a registration builds on: every table of this snapshot, no cache.
+    /// The draft a registration builds on: every table of this snapshot, no derived fact.
     pub(crate) fn next(&self) -> Self {
+        self.next_with(Default::default())
+    }
+
+    fn next_with(&self, facts: Arc<LoadFacts>) -> Self {
         Self {
             schemas: Arc::clone(&self.schemas),
             inbound_events: Arc::clone(&self.inbound_events),
@@ -169,6 +233,7 @@ impl ProgramSnapshot {
             endpoint_traits: Arc::clone(&self.endpoint_traits),
             boot_traits: Arc::clone(&self.boot_traits),
             owner_classes: Arc::clone(&self.owner_classes),
+            owner_lines: Arc::clone(&self.owner_lines),
             visitor_traits: Arc::clone(&self.visitor_traits),
             step_accesses: Arc::clone(&self.step_accesses),
             server_endpoint_traits: Arc::clone(&self.server_endpoint_traits),
@@ -202,18 +267,10 @@ impl ProgramSnapshot {
             capture_children: Arc::clone(&self.capture_children),
             placement: Arc::clone(&self.placement),
             dispatch_kernel: self.dispatch_kernel.clone(),
-            program_values: Default::default(),
-            row_shapes: Default::default(),
-            payload_shapes: Default::default(),
-            whole_rows: Default::default(),
-            field_stamps: Default::default(),
-            browser_reads: Default::default(),
-            config_defaults: Default::default(),
-            inputs_reflection: Default::default(),
-            page_placement: Default::default(),
-            server_listen_index: Default::default(),
-            emit_sources: Default::default(),
+            server_listen_index: Arc::clone(&self.server_listen_index),
+            facts,
             route_pages: Default::default(),
+            superseded: Default::default(),
         }
     }
 
@@ -260,9 +317,10 @@ impl ProgramSnapshot {
 
     /// Both lists, computed once per snapshot: `next()` starts every registration with none.
     pub(crate) fn reflection(&self) -> Arc<InputsReflection> {
-        if let Some(held) = self.inputs_reflection.read().as_ref() {
-            return Arc::clone(held);
-        }
+        Arc::clone(self.facts.inputs_reflection.get_or_init(|| Arc::new(self.build_reflection())))
+    }
+
+    fn build_reflection(&self) -> InputsReflection {
         let external_inputs = self
             .schemas
             .values()
@@ -276,9 +334,7 @@ impl ProgramSnapshot {
                 }
             }
         }
-        let built = Arc::new(InputsReflection { external_inputs, readable_entities });
-        *self.inputs_reflection.write() = Some(Arc::clone(&built));
-        built
+        InputsReflection { external_inputs, readable_entities }
     }
 
     /// The traits route pages list, by name.
@@ -425,21 +481,31 @@ impl RuntimeKernel {
             );
         }
         next.keeps_roster = next.schemas.values().any(|schema| orbital_core_base::policy::identity_entity_def(schema).is_some());
-        next.owner_classes = Arc::new(self.owner_classes_of(&next));
+        let (owner_classes, owner_lines) = self.owner_classes_of(&next);
+        next.owner_classes = Arc::new(owner_classes);
+        next.owner_lines = Arc::new(owner_lines);
         next.step_accesses = Arc::new(super::owners::step_accesses_of(&next));
         let mut inbound_events: HashMap<String, Vec<InboundRoute>> = HashMap::new();
         for route in next.schemas.values().flat_map(|schema| orbital_core_base::inbound::inbound_routes_of(schema)) {
             inbound_events.entry(route.event.clone()).or_default().push(route);
         }
         next.inbound_events = Arc::new(inbound_events);
-        *self.registry.program.write() = Arc::new(next);
+        next.server_listen_index = Arc::new(super::cascade::server_listen_index_of(&next.server_listens));
+        next.facts = Arc::new(LoadFacts::over(&next));
+        self.replace_program(next);
         self.program_memo.forget_plans();
+    }
+
+    /// Swap `next` into the slot, then mark the snapshot it replaced, so a turn holding that one reads again.
+    fn replace_program(&self, next: ProgramSnapshot) {
+        let replaced = core::mem::replace(&mut *self.registry.program.write(), Arc::new(next));
+        replaced.superseded.store(true, core::sync::atomic::Ordering::Release);
     }
 
     /// Take `published` as this kernel's program as it stands: a fork's program is its template's, so what the
     /// registration derived (owner classes, defaults, pages) is shared and nothing is derived again.
     pub(super) fn adopt_program(&self, published: &ProgramSnapshot) {
-        *self.registry.program.write() = Arc::new(published.next());
+        self.replace_program(published.next_with(Arc::clone(&published.facts)));
     }
 }
 
@@ -463,6 +529,7 @@ mod next_copy_tests {
             endpoint_traits,
             boot_traits,
             owner_classes,
+            owner_lines,
             visitor_traits,
             step_accesses,
             server_endpoint_traits,
@@ -496,27 +563,21 @@ mod next_copy_tests {
             capture_children,
             placement,
             dispatch_kernel,
-            // Caches: a draft starts with none.
-            program_values: _,
-            row_shapes: _,
-            payload_shapes: _,
-            whole_rows: _,
-            field_stamps: _,
-            browser_reads: _,
-            config_defaults: _,
-            inputs_reflection: _,
-            page_placement: _,
-            server_listen_index: _,
-            emit_sources: _,
+            server_listen_index,
+            // Derived facts: a draft starts with none.
+            facts: _,
             route_pages: _,
+            superseded: _,
         } = held.next();
 
+        assert!(Arc::ptr_eq(&server_listen_index, &held.server_listen_index));
         assert!(Arc::ptr_eq(&schemas, &held.schemas));
         assert!(Arc::ptr_eq(&inbound_events, &held.inbound_events));
         assert!(Arc::ptr_eq(&trait_homes, &held.trait_homes));
         assert!(Arc::ptr_eq(&endpoint_traits, &held.endpoint_traits));
         assert!(Arc::ptr_eq(&boot_traits, &held.boot_traits));
         assert!(Arc::ptr_eq(&owner_classes, &held.owner_classes));
+        assert!(Arc::ptr_eq(&owner_lines, &held.owner_lines));
         assert!(Arc::ptr_eq(&visitor_traits, &held.visitor_traits));
         assert!(Arc::ptr_eq(&step_accesses, &held.step_accesses));
         assert!(Arc::ptr_eq(&server_endpoint_traits, &held.server_endpoint_traits));

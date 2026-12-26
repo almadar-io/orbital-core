@@ -84,7 +84,7 @@ impl LaterAnswers {
 impl LaterJoin {
     /// Start `later`; false when the turn holds no driver to start it on, so it can only be dropped.
     pub(crate) fn start(&mut self, kernel: &RuntimeKernel, later: &[crate::resumable::PendingRequest]) -> bool {
-        let Some(held) = self.parked.turn.as_mut().and_then(|turn| turn.held.take()) else { return false };
+        let Some(held) = self.parked.with_turn(|turn| turn.held.take()).flatten() else { return false };
         let (unawaited, marked) = {
             let mut answers = self.waiting.lock();
             answers.left += later.len();
@@ -110,9 +110,14 @@ impl LaterJoin {
             LaterAnswers::land(&waiting, Some(reply));
         });
         held.start_later(kernel, later, &self.parked.asked, &landed);
-        if let Some(turn) = self.parked.turn.as_mut() {
-            turn.held = Some(held);
-        }
+        // Refused by a turn abandoned meanwhile: its driver drops here, off the lock, which answers its waiter.
+        let mut held = Some(held);
+        self.parked.with_turn(|turn| {
+            if !turn.abandoned {
+                turn.held = held.take();
+            }
+        });
+        drop(held);
         true
     }
 
@@ -154,10 +159,11 @@ fn join_later(kernel: &RuntimeKernel, parked: HostParked, runs: &[AskRun], answe
                 }
             }
             AskRun::Answered(now) => {
-                let HostParked { pool, turn, asked, .. } = &mut join.parked;
-                let Some(turn) = turn.as_mut() else { return };
-                let Some(held) = turn.held.as_mut() else { return };
-                match contained(|| held.answer_asks(kernel, &turn.continuation, now, asked.ask(), pool.id())) {
+                let Some(mut turn) = join.parked.take_turn() else { return };
+                let answered = turn.held.as_mut().map(|held| contained(|| held.answer_asks(kernel, &turn.continuation, now, join.parked.asked.ask(), join.parked.pool.id())));
+                join.parked.put_turn(turn);
+                let Some(answered) = answered else { return };
+                match answered {
                     Ok(replies) => join.answered(replies),
                     Err(crash) => {
                         let LaterJoin { parked, waiting } = join;
@@ -192,8 +198,8 @@ impl Asked {
 pub(crate) struct HostParked {
     pub(super) pool: Arc<OwnerPool>,
     pub(super) who: ProcessId,
-    /// Taken by the answer; still here on drop, it is the abandoned turn.
-    pub(crate) turn: Option<YieldedTurn>,
+    /// Read at park: the turn itself is in the process's record ([`HostPark`]), under `asked`'s ask.
+    holds_process: bool,
     hold: Option<AskingHold>,
     for_ask: Option<super::process_drive::AskId>,
     /// The parked turn's own ask identity, under which its later work runs.
@@ -209,7 +215,7 @@ impl HostParked {
 
     /// The replies, or why answering them crashed.
     fn resume_with(mut self, replies: Result<Vec<crate::resumable::IoReply>, String>) {
-        let Some(mut turn) = self.turn.take() else { return };
+        let Some(mut turn) = self.take_turn() else { return };
         // An answer that carries a failure is a failed answer, as one that crashed is.
         let failed = self.pool.trace.hops_on() && replies.as_ref().map_or(true, |replies| replies.iter().any(|reply| reply.answer.is_failure()));
         let outcome = if failed { super::hop::HopOutcome::Failed } else { super::hop::HopOutcome::Ok };
@@ -233,7 +239,39 @@ impl HostParked {
     }
 
     pub(crate) fn holds_process(&self) -> bool {
-        self.turn.as_ref().is_some_and(|turn| turn.continuation.holds_process())
+        self.holds_process
+    }
+
+    /// Run `f` on the parked turn, under its process's lock: `f` drops nothing. `None` once the turn left the record.
+    pub(crate) fn with_turn<R>(&self, f: impl FnOnce(&mut YieldedTurn) -> R) -> Option<R> {
+        let ask = self.asked.ask();
+        self.pool.procs.with(&self.who, |proc| proc.host_parks.iter_mut().find(|park| park.ask == ask).and_then(|park| park.turn.as_mut()).map(f)).flatten()
+    }
+
+    /// Check the turn out of the record, to resume it or to run it off the lock; [`Self::put_turn`] gives it back.
+    pub(crate) fn take_turn(&self) -> Option<YieldedTurn> {
+        // The ask's record is gone with its entry: nothing is left to take.
+        self.asker.as_ref()?;
+        let ask = self.asked.ask();
+        self.pool.procs.with(&self.who, |proc| proc.host_parks.iter_mut().find(|park| park.ask == ask).and_then(|park| park.turn.take())).flatten()
+    }
+
+    fn put_turn(&self, mut turn: YieldedTurn) {
+        let (ask, holds) = (self.asked.ask(), self.hold.is_some());
+        let mut held = None;
+        let left = self.pool.procs.with(&self.who, |proc| {
+            let Some(park) = proc.host_parks.iter_mut().find(|park| park.ask == ask) else { return Some(turn) };
+            park.holds = holds;
+            if park.ended && !turn.completion {
+                turn.abandoned = true;
+                held = turn.held.take();
+            }
+            park.turn = Some(turn);
+            None
+        });
+        // Off the lock (EXEC-CONC-15).
+        drop(held);
+        drop(left);
     }
 
     /// The hop of the host's answer to the asks `turn` parked on, timed from its park; nothing while hops are off.
@@ -262,7 +300,7 @@ impl HostParked {
 
 impl Drop for HostParked {
     fn drop(&mut self) {
-        let Some(mut turn) = self.turn.take() else { return };
+        let Some(mut turn) = self.take_turn() else { return };
         // With the kernel or its runner gone nothing runs the mailbox: the turn drops here.
         if self.pool.program.upgrade().is_none() || self.pool.runner().is_none() {
             return;
@@ -300,6 +338,35 @@ pub(super) struct HostPark {
     pub(super) origin: Origin,
     /// The wait a tick pass one of its asks asked for recorded, and the tick it waits for.
     pub(super) wait: Option<(u64, (String, String))>,
+    /// The parked turn; `None` while its answer runs it off this lock or once it went to the mailbox.
+    pub(super) turn: Option<YieldedTurn>,
+    /// Its ask holds the process (EXEC-CONC-1).
+    pub(super) holds: bool,
+    /// Its session ended while it waited.
+    pub(super) ended: bool,
+}
+
+impl OwnerPool {
+    /// `session` ends: each turn of its process parked on an ask that does not hold it is abandoned, as a turn parked on a
+    /// call is ([`Self::abandon_parked_of`]): its waiter hears the end now and the answer only ends its frames.
+    pub(super) fn abandon_host_parks_of(&self, session: &str) {
+        let mut dropped = Vec::new();
+        self.procs.with(&ProcessId::viewer(session), |proc| {
+            for park in proc.host_parks.iter_mut().filter(|park| !park.holds && !park.ended) {
+                match park.turn.as_mut() {
+                    Some(turn) if turn.completion => {}
+                    Some(turn) => {
+                        park.ended = true;
+                        turn.abandoned = true;
+                        dropped.extend(turn.held.take());
+                    }
+                    None => park.ended = true,
+                }
+            }
+        });
+        // Off the process's lock (EXEC-CONC-15).
+        drop(dropped);
+    }
 }
 
 impl Proc {
@@ -334,13 +401,16 @@ impl AskerEntry {
 impl Drop for AskerEntry {
     fn drop(&mut self) {
         if let Some(process) = self.ask.asker() {
-            let waited = self.pool.procs.with(process, |proc| {
+            let removed = self.pool.procs.with(process, |proc| {
                 let at = proc.host_parks.iter().position(|park| park.ask == self.ask)?;
-                let (id, _) = proc.host_parks.swap_remove(at).wait?;
-                proc.waits.retain(|(wait, _)| *wait != id);
-                Some(id)
+                let park = proc.host_parks.swap_remove(at);
+                if let Some((id, _)) = &park.wait {
+                    proc.waits.retain(|(wait, _)| wait != id);
+                }
+                Some(park)
             });
-            if waited.flatten().is_some() {
+            // The record drops off the lock, with whatever turn it still held.
+            if removed.flatten().is_some_and(|park| park.wait.is_some()) {
                 self.pool.due_ticks.unawait(&self.ask);
             }
             self.pool.rest(process);
@@ -385,7 +455,7 @@ impl OwnerPool {
         let mut origin = message.origin();
         origin.join(&self.process_origin(process));
         let owed = process.viewer_id().or(viewer).and_then(|session| self.procs.owed(session));
-        let park = HostPark { ask: ask.clone(), origin, wait: None };
+        let park = HostPark { ask: ask.clone(), origin, wait: None, turn: None, holds: false, ended: false };
         self.procs.with_or_new(process, |proc| proc.host_parks.push(park));
         AskerEntry { pool: Arc::clone(self), ask, owed }
     }
@@ -463,6 +533,11 @@ fn effect_of<'a>(site: Option<&'a crate::resumable::CallSite>, event: Option<&'a
 }
 
 impl RuntimeKernel {
+    /// [`OwnerPool::abandon_host_parks_of`], for the session's end.
+    pub(in crate::kernel) fn abandon_host_parks_of(&self, session: &str) {
+        self.owners.abandon_host_parks_of(session);
+    }
+
     /// The hop of a turn parking on host asks, at the instant it parked; nothing while hops are off.
     fn ask_hop(&self, turn: &YieldedTurn, who: &ProcessId, name: Option<&'static str>) {
         if self.hop_clock().is_none() {
@@ -495,8 +570,9 @@ impl RuntimeKernel {
         let asked = super::process_drive::Answering::of(ask.clone(), turn.continuation.dispatch_id(), Some(pool_id), true);
         // Parked before the asks are handed to a thread: a refused hand-over drops it, which ends the turn.
         let asker = Some(pool.note_asking(message, &who, ask.clone(), turn.continuation.run.step_viewer().map(|viewer| &**viewer)));
-        let parked = HostParked { pool, who, turn: Some(turn), hold: Some(hold), for_ask: admitted_for(message), asked, asker };
-        let answer = move |mut parked: HostParked| {
+        let parked = HostParked { pool, who, holds_process: turn.continuation.holds_process(), hold: Some(hold), for_ask: admitted_for(message), asked, asker };
+        parked.put_turn(turn);
+        let answer = move |parked: HostParked| {
             parked.pool.procs.with_or_new(&parked.who, |proc| proc.answering.push(ask.clone()));
             let answering = HostAnswering { pool: Arc::clone(&parked.pool), process: parked.who.clone(), ask: ask.clone() };
             let runs = crate::resumable::ask_runs(requests);
@@ -504,8 +580,9 @@ impl RuntimeKernel {
                 join_later(kernel, parked, &runs, answering);
                 return;
             }
+            let mut taken = parked.take_turn();
             let replies = contained(|| {
-                let (Some(kernel), Some(turn)) = (kernel.as_deref(), parked.turn.as_mut()) else { return Vec::new() };
+                let (Some(kernel), Some(turn)) = (kernel.as_deref(), taken.as_mut()) else { return Vec::new() };
                 let Some(held) = turn.held.as_mut() else { return Vec::new() };
                 runs.iter()
                     .flat_map(|run| match run {
@@ -514,6 +591,9 @@ impl RuntimeKernel {
                     })
                     .collect()
             });
+            if let Some(turn) = taken {
+                parked.put_turn(turn);
+            }
             drop(answering);
             parked.resume_with(replies);
         };
@@ -552,6 +632,8 @@ impl RuntimeKernel {
         message.note_rest(turn.continuation.dispatch_id(), true);
         let asked = super::process_drive::Answering::of(super::process_drive::AskId::of_parked(who.clone()), turn.continuation.dispatch_id(), Some(pool.id()), true).for_host(turn.held.as_ref().and_then(|held| held.token));
         let asker = Some(pool.note_asking(message, &who, asked.ask(), turn.continuation.run.step_viewer().map(|viewer| &**viewer)));
-        HostParked { pool, who, turn: Some(turn), hold, for_ask: admitted_for(message), asked, asker }
+        let parked = HostParked { pool, who, holds_process: turn.continuation.holds_process(), hold, for_ask: admitted_for(message), asked, asker };
+        parked.put_turn(turn);
+        parked
     }
 }

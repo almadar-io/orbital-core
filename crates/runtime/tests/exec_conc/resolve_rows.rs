@@ -12,7 +12,7 @@ use orbital_core_runtime::effects::executor::{SubstrateFailure, SubstrateHandler
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
-use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoRequest};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes};
 use orbital_core_runtime::row_query::RowPage;
 use serde_json::json;
 use std::sync::Arc;

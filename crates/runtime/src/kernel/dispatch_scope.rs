@@ -70,7 +70,7 @@ impl crate::kernel::Turn<'_> {
     /// some viewer may be refused.
     pub(super) fn composed_over_judged_rows(&self, trait_name: &str) -> bool {
         let Some(key) = self.session_key() else { return false };
-        let program = self.kernel().program();
+        let program = self.program();
         self.kernel()
             .records
             .read(&key, |record| {
@@ -126,16 +126,7 @@ pub(super) struct FrameLife {
     pub(super) held: Vec<String>,
 }
 
-/// A deadline tick's `(trait, tick)` names, shared with every pass that reads them.
-pub(super) type TickKey = (orbital_core_base::value::Shared<String>, super::deadlines::DeadlineKey);
-
-/// The deadline ticks a process armed: `(trait, tick)` to each armed [`super::deadlines::DeadlineRow`] and its due instant.
-#[derive(Default)]
-pub(super) struct ArmedDeadlines {
-    pub(super) rows: std::collections::BTreeMap<TickKey, std::collections::BTreeMap<super::deadlines::DeadlineRow, f64>>,
-    /// The instant each row last fired at: a row fires once per instant, so it re-arms only for another one.
-    pub(super) fired: std::collections::BTreeMap<(orbital_core_base::value::Shared<String>, super::deadlines::DeadlineKey, super::deadlines::DeadlineRow), f64>,
-}
+pub(super) use super::armed_table::TickKey;
 
 /// What a process is linked to: its end closes each (EXEC-DIST-9).
 #[derive(Default)]
@@ -152,7 +143,6 @@ pub(super) struct ProcessState {
     /// Deliveries postponed for an instance, by `(trait, row)` (EXEC-QUEUE-14), each as its sender's message: its context,
     /// and a ticket of its delivery chain, open while it waits (EXEC-INBOUND-1).
     pub(super) postponed: HashMap<(String, String), VecDeque<Box<super::owners::SentUnit>>>,
-    pub(super) deadlines: ArmedDeadlines,
     /// Keyed asks a row's step deferred and the host has not completed, by `(trait, row)`.
     pub(super) deferred_asks: HashMap<(String, String), Vec<super::keyed_rows::DeferredAsk>>,
     /// Trait frames (`(set @entity.X)` writes), keyed `(frame key, row id)`: a `[shared]` entity's frame is
@@ -190,9 +180,16 @@ pub(super) struct ProcessState {
     pub(super) links: Links,
     /// What the process last rendered, freed with it.
     pub(super) renders: crate::render_store::ProcessRenders,
+    /// A session's client view: the frames last sent and their version (K5).
+    pub(super) view: super::view_record::ProcessView,
+    /// The locale a session's last request entered: what work it starts with no request in hand (a tick, a completion, a
+    /// repaint) reads when no `locale/set` bound one (G-CROSS-992).
+    request_locale: Option<Arc<str>>,
     /// Set, under the record's lock, by the removal that took it out of the table: a writer that found the record
     /// before then looks it up again.
     gone: bool,
+    /// Counts up over the records made: of two records of one name, the later has the higher.
+    life: u64,
     /// Which of the [`FactIndex`] sets this record is in, as last written (bit 0 asks, 1 instances).
     indexed: u8,
 }
@@ -214,18 +211,21 @@ pub(super) struct ProcessRecords {
     live_windows: RwLock<HashMap<String, orbital_core_base::sync::Mutex<super::LiveFrames>>>,
     /// The live frames of an ended session that were not yet sent, by client, with the kernel clock (ms) at its end: kept
     /// for the declared reconnect window, then dropped (EXEC-DIST-9, `KernelConfig::live_reconnect_window_ms`).
-    ended_live: RwLock<HashMap<String, (super::LiveFrames, f64)>>,
+    ended_live: super::rare::Rare<HashMap<String, (super::LiveFrames, f64)>>,
+    /// Each session's push order by frame version (EXEC-DIST-9), beside its window and outside its record: publishers
+    /// other than the session's turn write it, under the session's own lock.
+    live_orders: RwLock<HashMap<String, orbital_core_base::sync::Mutex<super::live::SessionOrder>>>,
     /// Bumped when something every frame reads changes (the registered entity defaults): a record not made yet reads it too.
     frame_epoch: std::sync::atomic::AtomicU64,
+    /// The [`ProcessState::life`] of the last record made.
+    lives: std::sync::atomic::AtomicU64,
     /// How many times the persistent `[identity]` entity was written: a row read before the last one is not held by a
     /// session. 32 bits, so a run's note of it fits in `RunIdentity`'s padding.
     identity_writes: std::sync::atomic::AtomicU32,
-    /// The processes that may hold a row armed on each deadline tick: every one that does, and perhaps some emptied since
-    /// (pruned when a take finds them empty or their record goes). Written under the record's lock, after it, so the
-    /// lock order is the table, a record, then this; a reader copies it out before it locks a record.
-    armed_by: RwLock<HashMap<TickKey, hashbrown::HashSet<ProcessId>>>,
+    /// The armed deadline rows, by process. Lock order: the table, a record, then this.
+    pub(super) armed: super::armed_table::ArmedTable,
     /// The processes whose record holds each fact the whole-table reads look for. Written under the record's lock, after
-    /// it (the same order as `armed_by`); a reader copies it out before it locks a record.
+    /// it; a reader copies it out before it locks a record.
     facts: RwLock<FactIndex>,
     /// The keys each process's completions are held behind; its own lock, never a record's.
     pub(super) open_keys: super::keyed_parks::OpenKeys,
@@ -234,19 +234,16 @@ pub(super) struct ProcessRecords {
     /// How many records a whole-table read (a cancel of keys, an instance listing or drop) locked.
     #[cfg(test)]
     fact_visits: std::sync::atomic::AtomicUsize,
-    /// How many records a deadline read locked, for the tests that pin which records it visits.
-    #[cfg(test)]
-    deadline_visits: std::sync::atomic::AtomicUsize,
 }
 
 const HOLDS_ASKS: u8 = 1;
 const HOLDS_INSTANCES: u8 = 2;
 
-/// The processes whose record holds deferred asks or trait instances.
+/// The processes whose record holds deferred asks or trait instances, each with that record's life.
 #[derive(Default)]
 struct FactIndex {
-    asks: hashbrown::HashSet<ProcessId>,
-    instances: hashbrown::HashSet<ProcessId>,
+    asks: hashbrown::HashMap<ProcessId, u64>,
+    instances: hashbrown::HashMap<ProcessId, u64>,
 }
 
 impl ProcessRecords {
@@ -280,24 +277,31 @@ impl ProcessRecords {
         let Some(process) = key.owned() else { return };
         let mut guard = self.facts.write();
         let facts = &mut *guard;
-        for (bit, set) in [(HOLDS_ASKS, &mut facts.asks), (HOLDS_INSTANCES, &mut facts.instances)] {
+        for (bit, held) in [(HOLDS_ASKS, &mut facts.asks), (HOLDS_INSTANCES, &mut facts.instances)] {
+            if held.get(&key).is_some_and(|life| *life > record.life) {
+                continue;
+            }
             if now & bit != 0 {
-                set.insert(process.clone());
+                held.insert(process.clone(), record.life);
             } else {
-                set.remove(&process);
+                held.remove(&key);
             }
         }
         record.indexed = now;
     }
 
-    fn unindex_facts(&self, key: &ProcessRef<'_>) {
-        let mut facts = self.facts.write();
-        facts.asks.remove(key);
-        facts.instances.remove(key);
+    fn unindex_facts(&self, key: &ProcessRef<'_>, life: u64) {
+        let mut guard = self.facts.write();
+        let facts = &mut *guard;
+        for held in [&mut facts.asks, &mut facts.instances] {
+            if held.get(key).is_some_and(|of| *of <= life) {
+                held.remove(key);
+            }
+        }
     }
 
-    fn holders(&self, pick: impl FnOnce(&FactIndex) -> &hashbrown::HashSet<ProcessId>) -> Vec<ProcessId> {
-        pick(&self.facts.read()).iter().cloned().collect()
+    fn holders(&self, pick: impl FnOnce(&FactIndex) -> &hashbrown::HashMap<ProcessId, u64>) -> Vec<ProcessId> {
+        pick(&self.facts.read()).keys().cloned().collect()
     }
 
     #[cfg(test)]
@@ -348,7 +352,8 @@ impl ProcessRecords {
         if let Some(slot) = self.slot(&key.borrowed()) {
             return slot;
         }
-        self.records.write().entry(key.clone()).or_default().clone()
+        let made = || Arc::new(RwLock::new(ProcessState { life: self.lives.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, ..Default::default() }));
+        self.records.write().entry(key.clone()).or_insert_with(made).clone()
     }
 
     /// Takes the record `key` names out of the table when `spent` holds of it, decided under the record's lock.
@@ -361,8 +366,8 @@ impl ProcessRecords {
         let mut record = slot.write();
         if spent(&record) {
             record.gone = true;
-            self.unindex_deadlines(&key);
-            self.unindex_facts(&key);
+            self.armed.forget(&key, record.life);
+            self.unindex_facts(&key, record.life);
             drop(record);
             records.remove(&key);
             // A settled frame is over, keys and all; a keyed row's record only went idle.
@@ -390,7 +395,49 @@ impl ProcessRecords {
         }
     }
 
-    fn write<R>(&self, session: &SessionKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
+    /// The key of the record it wrote; `None` when the session already held `locale`.
+    pub(super) fn remember_request_locale(&self, session: &str, locale: &str) -> Option<SessionKey> {
+        if self.read_at(ProcessRef::Session(session), |record| record.request_locale.as_deref() == Some(locale)) == Some(true) {
+            return None;
+        }
+        let key = table_key(Some(session))?;
+        self.write(&key, |record| record.request_locale = Some(Arc::from(locale)));
+        Some(key)
+    }
+
+    pub(super) fn forget_request_locale(&self, session: &str) {
+        self.write_existing(ProcessRef::Session(session), |record| record.request_locale = None);
+    }
+
+    pub(super) fn request_locale(&self, session: &str) -> Option<Arc<str>> {
+        self.read_at(ProcessRef::Session(session), |record| record.request_locale.clone()).flatten()
+    }
+
+    /// Takes away a record a late write made for an ended session. One still holding what the end harvests stays.
+    pub(super) fn forget_ended(&self, session: &SessionKey, still_ended: impl Fn() -> bool) {
+        let process = ProcessRef::of(session);
+        // Asked again under the record's lock: a mount may have revived the session and written since.
+        self.remove_if(process, |record| still_ended() && self.idle(&process, record));
+    }
+
+    /// `f` over the push order of `session`; with `make` one is made when it has none.
+    pub(super) fn with_live_order<R>(&self, session: &str, make: bool, f: impl FnOnce(&mut super::live::SessionOrder) -> R) -> Option<R> {
+        if let Some(order) = self.live_orders.read().get(session) {
+            return Some(f(&mut order.lock()));
+        }
+        make.then(|| f(&mut self.live_orders.write().entry(session.to_string()).or_default().lock()))
+    }
+
+    pub(super) fn drop_live_order(&self, session: &str) {
+        self.live_orders.write().remove(session);
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_order_sessions(&self) -> std::collections::BTreeSet<String> {
+        self.live_orders.read().keys().cloned().collect()
+    }
+
+    pub(super) fn write<R>(&self, session: &SessionKey, f: impl FnOnce(&mut ProcessState) -> R) -> R {
         self.write_key(&ProcessId::from(session), f)
     }
 
@@ -408,7 +455,7 @@ impl ProcessRecords {
     }
 
     /// `f` over the record of the process `key` names when it has one: a process with none gets none made.
-    fn write_existing<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
+    pub(super) fn write_existing<R>(&self, key: ProcessRef<'_>, f: impl FnOnce(&mut ProcessState) -> R) -> Option<R> {
         loop {
             let slot = self.slot(&key)?;
             let mut record = slot.write();
@@ -641,6 +688,18 @@ impl ProcessRecords {
         self.with_live(client, |frames| frames.admit(item)).is_some()
     }
 
+    pub(super) fn reserve_live(&self, client: &str, slot: u64) -> bool {
+        self.with_live(client, |frames| frames.reserve(slot)).is_some()
+    }
+
+    pub(super) fn fill_live(&self, client: &str, slot: u64, item: crate::effects::LiveBroadcastItem) {
+        self.with_live(client, |frames| frames.fill(slot, item));
+    }
+
+    pub(super) fn drop_live_slot(&self, client: &str, slot: u64) {
+        self.with_live(client, |frames| frames.drop_slot(slot));
+    }
+
     /// Keeps `error` for the next read of the live window of `client`; whether it had one.
     pub(super) fn fail_live(&self, client: &str, error: super::KernelError) -> bool {
         self.with_live(client, |frames| frames.fail(error)).is_some()
@@ -805,9 +864,8 @@ impl ProcessRecords {
 
     /// Drop every ended session's frames kept past `window_ms` at `now`.
     pub(super) fn sweep_ended_live(&self, now: f64, window_ms: f64) {
-        let mut ended = self.ended_live.write();
-        if !ended.is_empty() {
-            ended.retain(|_, (_, at)| now - *at <= window_ms);
+        if !self.ended_live.is_empty() {
+            self.ended_live.write().retain(|_, (_, at)| now - *at <= window_ms);
         }
     }
 
@@ -849,12 +907,19 @@ impl ProcessRecords {
     pub(super) fn drop_process(&self, key: ProcessRef<'_>) -> Option<ProcessState> {
         // Before the record is looked up: a process may hold a key and have no record.
         self.open_keys.forget(&key);
-        let slot = self.records.write().remove(&key)?;
+        // The table is let go before the record is waited for: a process still in its step holds up no other.
+        let (slot, made) = {
+            let mut records = self.records.write();
+            // Every record of this name made from here on has a higher life than `made`.
+            (records.remove(&key)?, self.lives.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        // Before the wait below: the clock takes no row of a process that is gone.
+        self.armed.forget(&key, made);
         let mut record = slot.write();
         let taken = std::mem::take(&mut *record);
         record.gone = true;
-        self.unindex_deadlines(&key);
-        self.unindex_facts(&key);
+        self.armed.forget(&key, taken.life);
+        self.unindex_facts(&key, taken.life);
         drop(record);
         let ticks = self.state_entries.ticks();
         for state in taken.states.instances() {
@@ -894,7 +959,7 @@ impl ProcessRecords {
         let ticks = self.state_entries.ticks();
         self.write_existing(process, |record| self.change_state(&ticks, &mut record.states, trait_name, Some(row), |states| states.remove_trait_instance(trait_name, Some(row))));
         if matches!(process, ProcessRef::Row(..)) {
-            self.remove_if(process, ProcessState::is_idle);
+            self.remove_if(process, |record| self.idle(&process, record));
         }
     }
 
@@ -963,10 +1028,10 @@ impl ProcessRecords {
                     self.visit_fact_holder();
                     let emptied = self.write_existing(process.borrowed(), |record| {
                         clear(record);
-                        matches!(process, ProcessId::Row(..)) && record.is_idle()
+                        matches!(process, ProcessId::Row(..)) && self.idle(&process.borrowed(), record)
                     });
                     if emptied == Some(true) {
-                        self.remove_if(process.borrowed(), ProcessState::is_idle);
+                        self.remove_if(process.borrowed(), |record| self.idle(&process.borrowed(), record));
                     }
                 }
             }
@@ -1081,162 +1146,55 @@ impl ProcessRecords {
 
     /// Forgets the rows `session` armed for `traits` and the instants they fired at.
     pub(super) fn forget_deadlines_of(&self, session: &SessionKey, traits: &[String]) {
-        self.write_existing(ProcessRef::of(session), |record| {
-            for ((trait_name, _), armed) in record.deadlines.rows.iter_mut() {
-                if traits.contains(trait_name) {
-                    armed.clear();
-                }
-            }
-            record.deadlines.fired.retain(|(trait_name, _, _), _| !traits.contains(trait_name));
-        });
+        self.armed.forget_traits(ProcessRef::of(session), traits);
     }
 
-    /// Arms `row` of `tick` at `due`, or disarms it when `due` is `None`; a row fires once per instant, so one that
-    /// already fired at `due` is disarmed.
+    /// Arms `row` of `tick` at `due`, or disarms it when `due` is `None`.
     pub(super) fn rearm_deadline(&self, session: &SessionKey, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, row: impl Into<super::deadlines::DeadlineRow>, due: Option<f64>) {
-        let tick: super::deadlines::DeadlineKey = tick.into();
-        let row: super::deadlines::DeadlineRow = row.into();
-        let arm = |record: &mut ProcessState| {
-            let deadlines = &mut record.deadlines;
-            let slot: TickKey = (trait_name.into(), tick.clone());
-            let fired_key = (slot.0.clone(), slot.1.clone(), row.clone());
-            let due = match (due, deadlines.fired.get(&fired_key).copied()) {
-                (Some(at), Some(last)) if at == last => None,
-                (due, _) => {
-                    deadlines.fired.remove(&fired_key);
-                    due
-                }
-            };
-            match due {
-                Some(due) => {
-                    deadlines.rows.entry(slot.clone()).or_default().insert(row.clone(), due);
-                    self.armed_by.write().entry(slot).or_default().insert(ProcessId::from(session));
-                }
-                None => {
-                    if let Some(armed) = deadlines.rows.get_mut(&slot) {
-                        armed.remove(&row);
-                    }
-                }
-            }
-        };
+        let (tick, row) = (tick.into(), row.into());
         match due {
-            Some(_) => self.write(session, arm),
-            None => {
-                self.write_existing(ProcessRef::of(session), arm);
-            }
+            // Under the record's lock, so an ending process takes what was armed with it.
+            Some(due) => self.write(session, |record| self.armed.arm(ProcessId::from(session), record.life, trait_name, tick, row, due)),
+            None => self.armed.disarm(ProcessRef::of(session), trait_name, tick, row),
         }
     }
 
-    /// Every armed row of every process, copied out: its process, tick, row and due instant.
     pub(super) fn armed_table(&self) -> Vec<(ProcessId, TickKey, super::deadlines::DeadlineRow, f64)> {
-        let mut table = Vec::new();
-        for (key, session) in self.armed_index() {
-            let rows = self.read_at(session.borrowed(), |record| record.deadlines.rows.get(&key).map(|armed| armed.iter().map(|(row, at)| (row.clone(), *at)).collect::<Vec<_>>())).flatten();
-            for (row, at) in rows.into_iter().flatten() {
-                table.push((session.clone(), key.clone(), row, at));
-            }
-        }
-        table
+        self.armed.table()
     }
 
-    /// Takes the rows of `tick` due by `now` that `fires` names off every process's table, each recorded as fired at
-    /// its instant.
     pub(super) fn take_due_deadlines(&self, trait_name: &str, tick: impl Into<super::deadlines::DeadlineKey>, now: f64, fires: impl Fn(&super::deadlines::DeadlineRow) -> bool) -> Vec<(ProcessId, super::deadlines::DeadlineRow)> {
-        let mut taken = Vec::new();
-        if self.armed_by.read().is_empty() {
-            return taken;
-        }
-        let key: TickKey = (trait_name.into(), tick.into());
-        for session in self.armed_on(&key) {
-            self.write_existing(session.borrowed(), |record| {
-                #[cfg(test)]
-                self.deadline_visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let deadlines = &mut record.deadlines;
-                let Some(armed) = deadlines.rows.get_mut(&key) else { return };
-                let due: Vec<(super::deadlines::DeadlineRow, f64)> = armed.iter().filter(|(row, at)| **at <= now && fires(row)).map(|(row, at)| (row.clone(), *at)).collect();
-                for (row, at) in due {
-                    armed.remove(&row);
-                    deadlines.fired.insert((key.0.clone(), key.1.clone(), row.clone()), at);
-                    taken.push((session.clone(), row));
-                }
-                if armed.is_empty() {
-                    if let Some(set) = self.armed_by.write().get_mut(&key) {
-                        set.remove(&session);
-                    }
-                }
-            });
-        }
-        taken
+        self.armed.take_due(trait_name, tick, now, fires)
     }
 
-    /// Whether any process may hold an armed deadline row.
     pub(super) fn any_armed(&self) -> bool {
-        !self.armed_index().is_empty()
+        self.armed.any()
     }
 
-    /// The deadline ticks some process has a row due for by `now`.
     pub(super) fn due_deadline_ticks(&self, now: f64) -> std::collections::BTreeSet<TickKey> {
-        let mut ticks = std::collections::BTreeSet::new();
-        for (key, session) in self.armed_index() {
-            if ticks.contains(&key) {
-                continue;
-            }
-            let due = self.read_at(session.borrowed(), |record| record.deadlines.rows.get(&key).is_some_and(|armed| armed.values().any(|at| *at <= now)));
-            if due == Some(true) {
-                ticks.insert(key);
-            }
-        }
-        ticks
+        self.armed.due_ticks(now)
     }
 
-    /// The earliest instant each deadline tick has a row due, over every process.
     pub(super) fn next_deadlines(&self) -> std::collections::BTreeMap<TickKey, f64> {
-        let mut next: std::collections::BTreeMap<TickKey, f64> = std::collections::BTreeMap::new();
-        for (key, session) in self.armed_index() {
-            let soonest = self.read_at(session.borrowed(), |record| record.deadlines.rows.get(&key).and_then(|armed| armed.values().copied().reduce(f64::min))).flatten();
-            let Some(soonest) = soonest else { continue };
-            let at = next.entry(key).or_insert(soonest);
-            *at = at.min(soonest);
-        }
-        next
-    }
-
-    /// The processes that may hold a row armed on `key`, copied out of the index.
-    fn armed_on(&self, key: &TickKey) -> Vec<ProcessId> {
-        self.armed_by.read().get(key).map(|set| set.iter().cloned().collect()).unwrap_or_default()
-    }
-
-    /// Every `(tick, process)` pair of the index, copied out.
-    fn armed_index(&self) -> Vec<(TickKey, ProcessId)> {
-        self.armed_by.read().iter().flat_map(|(key, set)| set.iter().map(move |process| (key.clone(), process.clone()))).collect()
-    }
-
-    /// The process `key` names leaves the deadline index (its record is going).
-    fn unindex_deadlines(&self, key: &ProcessRef<'_>) {
-        for set in self.armed_by.write().values_mut() {
-            set.remove(key);
-        }
+        self.armed.next()
     }
 
     pub(super) fn armed_rows(&self) -> usize {
-        self.count(|record| record.deadlines.rows.values().map(std::collections::BTreeMap::len).sum())
+        self.armed.armed_rows()
     }
 
     pub(super) fn fired_rows(&self) -> usize {
-        self.count(|record| record.deadlines.fired.len())
+        self.armed.fired_rows()
     }
 
     /// Forgets the armed instants and the fired ones of `trait_name`'s `row` held by the process `process` names.
     pub(super) fn forget_row_deadlines(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) {
-        self.write_existing(process, |record| {
-            let deadlines = &mut record.deadlines;
-            for ((owner, _), armed) in deadlines.rows.iter_mut() {
-                if owner == trait_name {
-                    armed.retain(|held, _| !matches!(held, super::deadlines::DeadlineRow::Instance(state_entity, entity_id) if state_entity == row || entity_id == row));
-                }
-            }
-            deadlines.fired.retain(|(owner, _, held), _| owner != trait_name || !matches!(held, super::deadlines::DeadlineRow::Instance(state_entity, entity_id) if state_entity == row || entity_id == row));
-        });
+        self.armed.forget_row(process, trait_name, row);
+    }
+
+    /// Whether the process of `record` has nothing left that keeps it.
+    fn idle(&self, key: &ProcessRef<'_>, record: &ProcessState) -> bool {
+        record.is_idle() && !self.armed.holds(key)
     }
 }
 
@@ -1314,10 +1272,10 @@ impl ProcessRecords {
         let ended = self.write_existing(process, |record| {
             record.deferred_asks.remove(&slot);
             let postponed = record.postponed.remove(&slot);
-            (record.is_idle(), postponed)
+            (self.idle(&process, record), postponed)
         });
         if ended.is_some_and(|(idle, _)| idle) && matches!(process, ProcessRef::Row(..)) {
-            self.remove_if(process, ProcessState::is_idle);
+            self.remove_if(process, |record| self.idle(&process, record));
         }
     }
 
@@ -1338,14 +1296,11 @@ impl ProcessState {
     fn holds_no_work(&self) -> bool {
         self.deferred_asks.is_empty()
             && self.postponed.is_empty()
-            && self.deadlines.rows.values().all(std::collections::BTreeMap::is_empty)
-            && self.deadlines.fired.is_empty()
             && self.frames.is_empty()
             && self.carried_rows.is_empty()
             && self.links.guests.is_empty()
             && self.mem_spare.is_empty()
     }
-
 }
 
 impl ProcessRecords {
@@ -1664,7 +1619,11 @@ pub(super) fn drop_session_instances(tables: &InstanceTables, session: &SessionK
     let mut window = None;
     contain("instances", &mut || (record, window) = records.end_session_record(session, id));
     contain("live frames", &mut || {
-        if let Some(frames) = window.take().filter(|frames| frames.has_unsent()) {
+        let ended = window.take().map(|mut frames| {
+            frames.abandon_judging();
+            frames
+        });
+        if let Some(frames) = ended.filter(|frames| frames.has_unsent()) {
             records.keep_ended_live(id, frames, now);
         }
     });
@@ -1798,7 +1757,7 @@ mod session_end_tests {
                 [
                     record.mount.awaiting.len(),
                     record.postponed.len(),
-                    record.deadlines.rows.values().map(std::collections::BTreeMap::len).sum(),
+                    kernel.records.armed.rows_of(ProcessRef::of(session)),
                     record.deferred_asks.len(),
                 ]
             })
@@ -2640,10 +2599,33 @@ mod deadline_index_tests {
             records.write(&key(&format!("idle{i}")), |_| ());
         }
         armed(&records, "armed", "r1", 10.0);
-        records.deadline_visits.store(0, SeqCst);
+        records.armed.visits.store(0, SeqCst);
         let taken = records.take_due_deadlines("Line", "due", 20.0, |_| true);
         assert_eq!(taken.len(), 1);
-        assert_eq!(records.deadline_visits.load(SeqCst), 1, "a tick's take locked records holding no row of it");
+        assert_eq!(records.armed.visits.load(SeqCst), 1, "a tick's take locked records holding no row of it");
+    }
+
+    /// A process ended while its last step still runs holds up no other, and its end takes only what it armed itself.
+    #[test]
+    fn an_end_that_waits_for_its_step_locks_no_other_process_and_keeps_its_successors_deadline() {
+        let records = Arc::new(ProcessRecords::default());
+        armed(&records, "ana", "old", 10.0);
+        let ana = key("ana");
+        let slot = records.slot(&ProcessRef::of(&ana)).expect("the record");
+        let step = slot.read();
+        let ending = Arc::clone(&records);
+        let end = std::thread::spawn(move || ending.drop_process(ProcessRef::of(&key("ana"))).is_some());
+        let bound = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while records.records.try_read().is_none_or(|table| table.contains_key(&ProcessRef::of(&ana))) {
+            assert!(std::time::Instant::now() < bound, "the end held the table while it waited for the step");
+            std::thread::yield_now();
+        }
+        assert!(records.take_due_deadlines("Line", "due", 20.0, |_| true).is_empty(), "the clock fired a deadline of a process that is gone");
+        armed(&records, "ana", "new", 10.0);
+        drop(step);
+        assert!(end.join().expect("the end"));
+        let rows: Vec<_> = records.take_due_deadlines("Line", "due", 20.0, |_| true).into_iter().map(|(_, row)| row).collect();
+        assert_eq!(rows, vec![super::super::deadlines::DeadlineRow::from(("Row".to_string(), "new".to_string()))]);
     }
 
     #[test]

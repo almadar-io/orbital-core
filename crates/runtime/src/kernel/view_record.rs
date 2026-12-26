@@ -297,7 +297,7 @@ impl Epochs {
 #[derive(Default)]
 pub(super) struct ProcessView {
     scratch: bool,
-    record: Option<ViewRecord>,
+    record: Option<Box<ViewRecord>>,
 }
 
 impl ProcessView {
@@ -308,10 +308,9 @@ impl ProcessView {
     }
 }
 
-/// Every process's view, by process.
+/// How this kernel makes view records; each record is its session's process's.
 #[derive(Default)]
 pub(super) struct ViewRecords {
-    parts: Mutex<HashMap<SessionKey, ProcessView>>,
     unversioned: std::sync::atomic::AtomicBool,
     epochs: Epochs,
 }
@@ -321,59 +320,62 @@ impl ViewRecords {
         self.unversioned
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+}
 
+impl dispatch_scope::ProcessRecords {
     pub(super) fn mark_scratch(&self, session: &str) {
         if let Some(key) = table_key(Some(session)) {
-            self.parts.lock().entry(key).or_default().scratch = true;
+            self.write(&key, |process| process.view.scratch = true);
         }
     }
 
     fn is_scratch(&self, key: &SessionKey) -> bool {
-        self.parts.lock().get(key).is_some_and(|view| view.scratch)
-    }
-
-    /// `process` ended: its view goes with it.
-    pub(super) fn drop_process(&self, process: &SessionKey) {
-        self.parts.lock().remove(process);
+        self.read(key, |process| process.view.scratch).unwrap_or(false)
     }
 
     /// What `process` holds of its view.
     #[cfg(test)]
-    pub(super) fn held_for(&self, process: &SessionKey) -> usize {
-        self.parts.lock().get(process).map_or(0, ProcessView::held)
+    pub(super) fn view_held_for(&self, process: &SessionKey) -> usize {
+        self.read(process, |process| process.view.held()).unwrap_or(0)
     }
 
-    pub(super) fn retained(&self) -> usize {
-        self.parts.lock().values().filter(|view| view.record.is_some()).count()
+    fn view_sum(&self, mut of: impl FnMut(&ProcessView) -> u64) -> u64 {
+        let mut sum = 0;
+        self.each(|_, process| sum += of(&process.view));
+        sum
     }
 
-    pub(super) fn frame_count(&self) -> usize {
-        self.parts.lock().values().filter_map(|view| view.record.as_ref()).map(|record| record.frames.len()).sum()
+    pub(super) fn views_retained(&self) -> usize {
+        self.view_sum(|view| u64::from(view.record.is_some())) as usize
     }
 
-    pub(super) fn frame_bytes(&self) -> u64 {
+    pub(super) fn view_frame_count(&self) -> usize {
+        self.view_sum(|view| view.record.as_ref().map_or(0, |record| record.frames.len() as u64)) as usize
+    }
+
+    pub(super) fn view_frame_bytes(&self) -> u64 {
         let mut held = orbital_core_base::held::HeldBytes::default();
-        for record in self.parts.lock().values().filter_map(|view| view.record.as_ref()) {
-            for (frame, entity) in &record.frames {
+        self.each(|_, process| {
+            for (frame, entity) in process.view.record.iter().flat_map(|record| &record.frames) {
                 held.raw(frame.capacity() as u64);
                 held.entity(&entity.entity);
             }
-        }
+        });
         held.bytes()
     }
 
     pub(super) fn scratch_count(&self) -> usize {
-        self.parts.lock().values().filter(|view| view.scratch).count()
+        self.view_sum(|view| u64::from(view.scratch)) as usize
     }
 
     /// The deltas every record's log keeps, summed over sessions.
-    pub(super) fn log_entries(&self) -> usize {
-        self.parts.lock().values().filter_map(|view| view.record.as_ref()).map(|record| record.log.len()).sum()
+    pub(super) fn view_log_entries(&self) -> usize {
+        self.view_sum(|view| view.record.as_ref().map_or(0, |record| record.log.len() as u64)) as usize
     }
 
     /// The held bytes every record's log keeps, summed over sessions.
-    pub(super) fn log_bytes(&self) -> u64 {
-        self.parts.lock().values().filter_map(|view| view.record.as_ref()).map(|record| record.log.bytes()).sum()
+    pub(super) fn view_log_bytes(&self) -> u64 {
+        self.view_sum(|view| view.record.as_ref().map_or(0, |record| record.log.bytes()))
     }
 }
 
@@ -391,9 +393,18 @@ impl RuntimeKernel {
         *self.view_records.epochs.boot.lock() = Some(boot);
     }
 
+    /// Called after a write that may make `session`'s record: its end marks it before dropping the record, so a write
+    /// that lands after the drop sees the mark here (EXEC-DIST-9).
+    pub(super) fn forget_if_ended(&self, session: &SessionKey) {
+        let ended = || session.viewer_id().is_some_and(|id| self.sessions.ended_sessions.read().contains_key(id) || self.session_lives.scratch_dropped(id));
+        if ended() {
+            self.records.forget_ended(session, ended);
+        }
+    }
+
     /// Sessions that keep a view record now.
     pub fn view_records_held(&self) -> usize {
-        self.view_records.retained()
+        self.records.views_retained()
     }
 }
 
@@ -409,7 +420,7 @@ impl crate::kernel::Turn<'_> {
         let Some(key) = self.session_key() else {
             return Cursor::None;
         };
-        if self.kernel().view_records.is_scratch(&key) {
+        if self.kernel().records.is_scratch(&key) {
             return Cursor::None;
         }
         Cursor::Session(key)
@@ -479,15 +490,11 @@ impl crate::kernel::Turn<'_> {
                 // states, a keyed row's included, never enter the client's record, so they neither advance its versions
                 // nor reach its snapshots.
                 let writes: Vec<(String, FrameWrite)> = {
-                    let endpoint = self.kernel().program().endpoint_traits.clone();
+                    let endpoint = self.program().endpoint_traits.clone();
                     writes.into_iter().filter(|(frame, _)| !endpoint.contains(state_instance_parts(frame).0)).collect()
                 };
-                let mut parts = self.kernel().view_records.parts.lock();
-                let record = parts
-                    .entry(session.clone())
-                    .or_default()
-                    .record
-                    .get_or_insert_with(|| ViewRecord::new(self.kernel().view_records.epochs.next(|| self.kernel().clock_now())));
+                let delta = self.kernel().records.write(&session, |process| {
+                let record = process.view.record.get_or_insert_with(|| Box::new(ViewRecord::new(self.kernel().view_records.epochs.next(|| self.kernel().clock_now()))));
                 let mut ops = record.diff(writes);
                 let sent = record.identity.clone().or_else(|| ops.is_empty().then(FrameIdentity::default));
                 let changed = identity.filter(|current| sent.as_ref() != Some(current));
@@ -531,6 +538,9 @@ impl crate::kernel::Turn<'_> {
                     theme: theme_changed,
                     locale: locale_changed,
                 })
+                });
+                self.kernel().forget_if_ended(&session);
+                delta
             }
         }
     }
@@ -545,8 +555,8 @@ impl crate::kernel::Turn<'_> {
         let frame = self.kernel().client_frame_key(slot);
         let facts = self.kernel().browser_facts();
         let narrowed = facts.reads.get(slot.0.as_str());
-        let mut parts = self.kernel().view_records.parts.lock();
-        let Some(record) = parts.get_mut(&session).and_then(|view| view.record.as_mut()) else { return };
+        self.kernel().records.write_existing(ProcessRef::of(&session), |process| {
+        let Some(record) = process.view.record.as_deref_mut() else { return };
         let logs = record.logs();
         let Some(held) = record.frames.get_mut(&frame) else { return };
         let before = held.bytes;
@@ -571,6 +581,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         record.bytes = record.bytes - before + held.bytes;
+        });
     }
 
     /// What a client at version `since` of this session's record needs: nothing when it is current, else a snapshot
@@ -606,13 +617,12 @@ impl crate::kernel::Turn<'_> {
         let Cursor::Session(session) = self.view_cursor() else {
             return None;
         };
-        let mut parts = self.kernel().view_records.parts.lock();
-        let record = parts
-            .entry(session.clone())
-            .or_default()
-            .record
-            .get_or_insert_with(|| ViewRecord::new(self.kernel().view_records.epochs.next(|| self.kernel().clock_now())));
-        Some(f(session.wire(), record))
+        let answer = self.kernel().records.write(&session, |process| {
+            let record = process.view.record.get_or_insert_with(|| Box::new(ViewRecord::new(self.kernel().view_records.epochs.next(|| self.kernel().clock_now()))));
+            Some(f(session.wire(), record))
+        });
+        self.kernel().forget_if_ended(&session);
+        answer
     }
 
     /// The frames of the current session a dispatch wrote, as [`FrameWrite`]s by frame key: each executed step's
@@ -725,7 +735,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 let Some(row) = result.return_value.as_ref().and_then(Value::as_object) else { continue };
                 let Some(id): Option<Value> = row.get("id").filter(|id| !id.is_null()).cloned() else { continue };
-                let defs = self.kernel().program().trait_definitions.clone();
+                let defs = self.program().trait_definitions.clone();
                 for (sibling, def) in defs.iter() {
                     if def.linked_entity.as_deref() != Some(entity_type.as_str()) || self.kernel().program_wide(sibling) {
                         continue;
@@ -784,11 +794,11 @@ impl crate::kernel::Turn<'_> {
         let Some(session) = self.session_key() else {
             return;
         };
-        let logs = self.kernel().view_records.parts.lock().get(&session).and_then(|view| view.record.as_ref()).is_some_and(ViewRecord::logs);
+        let logs = self.kernel().records.read(&session, |process| process.view.record.as_deref().is_some_and(ViewRecord::logs)).unwrap_or(false);
         if !logs {
             return;
         }
-        let defs = self.kernel().program().trait_definitions.clone();
+        let defs = self.program().trait_definitions.clone();
         for (trait_name, outcome) in outcomes {
             let server_run = defs.get(trait_name).is_some_and(|def| self.kernel().dispatch_mode_of(def) == DispatchMode::PersistedAwaited);
             if outcome.executed && server_run && !boot(trait_name) {
@@ -1149,7 +1159,7 @@ impl RuntimeKernel {
     /// The dispatch mode of the trait `instance` is of: a registered trait's own, else the one its pending lazy stub names.
     fn host_mode_of(&self, instance: &str) -> Option<DispatchMode> {
         let trait_name = state_instance_parts(instance).0;
-        self.trait_dispatch_mode(trait_name).or_else(|| self.lazy_trait_mode(trait_name))
+        self.declared_mode_in(&self.program(), trait_name)
     }
 
     /// Show the states that waited for the lazy orbital holding `traits`, now that it is loaded; one its trait does not

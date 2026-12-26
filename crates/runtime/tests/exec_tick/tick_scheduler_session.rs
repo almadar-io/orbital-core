@@ -7,6 +7,7 @@ use orbital_core_base::value::Value;
 use orbital_core_runtime::config::KernelConfig;
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::kernel::owners::DueTickSent;
+use orbital_core_runtime::kernel::schedule::{RecordedMessage, Schedule};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -455,4 +456,30 @@ fn a_program_owned_job_still_beats_once_while_and_after_a_client_had_its_page_op
     assert!(server.close_live_stream(stream));
     let request = server.drive_due(30).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("the beat after the client left");
     assert!(matches!(server.start("Source", request).unwrap(), ServerProgress::Done(_)));
+}
+
+/// Whether one sent beat of `server`'s `Ticker` was a message of the program's process.
+fn beat_went_through_the_program(server: &EmbeddedServer) -> bool {
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    let schedule = Schedule::new();
+    server.kernel().follow_schedule(schedule.clone(), "program");
+    schedule.run_free();
+    let (sent, result) = server.kernel().fire_due_tick("Ticker", "beat", None);
+    assert_eq!(sent, DueTickSent::Sent);
+    result.expect("a sent tick is answered").expect("the tick ran");
+    server.kernel().recorded_schedule().iter().any(|entry| entry.message() == RecordedMessage::DueTick)
+}
+
+// EXEC-TICK-10: a session's beat is mailed to that session; the program's process is not between them.
+#[test]
+fn a_session_traits_beat_is_no_message_of_the_program() {
+    let server = EmbeddedServer::new(schema()).unwrap();
+    assert!(!beat_went_through_the_program(&server));
+    assert_eq!(stage_in(&server, Some("tab-1")), "seen");
+}
+
+#[test]
+fn control_a_program_wide_beat_is_a_message_of_the_program() {
+    let server = EmbeddedServer::new(program_wide_schema()).unwrap();
+    assert!(beat_went_through_the_program(&server));
 }

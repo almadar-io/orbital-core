@@ -476,3 +476,139 @@ fn a_caller_of_one_program_never_waits_on_or_runs_another_programs_work() {
     assert_eq!(joined("held ended", held), Ok(()));
     assert_eq!(chain_state(&b, "tab-b").as_deref(), Some("finished"));
 }
+
+fn quiet(kernel: &RuntimeKernel) {
+    until("the kernel went quiet", || {
+        kernel.settle_host_work();
+        !kernel.owner_work_in_flight()
+    });
+}
+
+/// One script, each dispatch run to quiet before the next: every mailbox message in the order it ran, and the rows' ends.
+fn order_of_a_script(kernel: &Arc<RuntimeKernel>) -> (Vec<String>, Vec<String>) {
+    let schedule = Schedule::new();
+    schedule.run_free();
+    kernel.follow_schedule(schedule.clone(), "program");
+    for (at, key) in ["k0", "k1", "k0", "k1"].into_iter().enumerate() {
+        let turn = kernel.host_turn(Some(&format!("viewer-{at}")));
+        crate::support::door::run(&turn, "Desk", None, "GO", from_json_value(&json!({ "key": key })).unwrap()).unwrap();
+        quiet(kernel);
+    }
+    let order = schedule.recorded().into_iter().map(|entry| format!("{:?} {}", entry.message(), entry.process)).collect();
+    let rows = ["k0", "k1"].into_iter().map(|key| state(kernel, None, "Line", Some(key))).collect();
+    (order, rows)
+}
+
+// EXEC-CONC-2, one scheduler: the same script runs the same messages in the same order on both.
+#[test]
+fn a_served_and_a_calling_thread_kernel_run_one_script_in_one_order() {
+    let served = order_of_a_script(&served_with(program()));
+    let here = order_of_a_script(&served_here_with(program()));
+    assert_eq!(served.1, ["twice", "twice"]);
+    assert!(!served.0.is_empty(), "nothing was recorded");
+    assert_eq!(here, served);
+}
+
+#[test]
+fn two_host_threads_sending_to_the_same_rows_lose_and_double_nothing() {
+    let kernel = served_here_with(program());
+    let schedule = Schedule::new();
+    schedule.run_free();
+    kernel.follow_schedule(schedule.clone(), "program");
+    let threads: Vec<_> = (0..2)
+        .map(|thread| {
+            let kernel = Arc::clone(&kernel);
+            std::thread::spawn(move || {
+                for at in 0..25 {
+                    let turn = kernel.host_turn(Some(&format!("viewer-{thread}-{at}")));
+                    crate::support::door::run(&turn, "Desk", None, "GO", from_json_value(&json!({ "key": format!("s{at}") })).unwrap()).unwrap();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        joined("thread ended", thread);
+    }
+    quiet(&kernel);
+    let recorded = schedule.recorded();
+    for at in 0..25 {
+        assert_eq!(state(&kernel, None, "Line", Some(&format!("s{at}"))), "twice");
+        let row = format!("#s{at}");
+        let reached = recorded.iter().filter(|entry| entry.message() == RecordedMessage::Call && entry.process.ends_with(&row)).count();
+        assert_eq!(reached, 2, "row s{at}");
+    }
+}
+
+// A second host thread is queued behind a turn in progress, never refused as a self-wait.
+#[test]
+fn a_host_thread_arriving_while_another_is_inside_a_turn_is_not_refused() {
+    let kernel = served_here_with(chains());
+    let schedule = Schedule::new();
+    kernel.follow_schedule(schedule.clone(), "program");
+    schedule.let_pass("program");
+    let held = {
+        let kernel = Arc::clone(&kernel);
+        std::thread::spawn(move || go(1, "tab-a")(&kernel))
+    };
+    let parked = schedule.await_parked(1);
+    assert!(parked[0].ends_with(":unit-begin"), "{parked:?}");
+    let second = {
+        let kernel = Arc::clone(&kernel);
+        std::thread::spawn(move || poke_by_dispatch(&kernel, "tab-b"))
+    };
+    // Gives the second thread time to arrive; the assertions hold however far it got.
+    std::thread::sleep(Duration::from_millis(100));
+    schedule.run_free();
+    assert_eq!(joined("second ended", second), Ok(()));
+    assert_eq!(joined("held ended", held), Ok(()));
+    assert_eq!(chain_state(&kernel, "tab-a").as_deref(), Some("finished"));
+}
+
+fn counting_wakes(kernel: &RuntimeKernel) -> Arc<std::sync::atomic::AtomicUsize> {
+    let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&told);
+    kernel.on_landed(Arc::new(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    told
+}
+
+// A host that has not drained yet holds work it was told of: nothing is stranded without a wake, nothing is lost.
+#[test]
+fn work_a_host_has_not_drained_was_announced_and_runs_when_it_drains() {
+    let kernel = served_here_with(boot_desk_program());
+    let told = counting_wakes(&kernel);
+    crate::support::door::run(&kernel.detached_turn(), "Desk", None, "GO", from_json_value(&json!({ "key": "n1" })).unwrap()).unwrap();
+    let stepped = state(&kernel, None, "Line", Some("n1")) == "done";
+    assert!(stepped || told.load(std::sync::atomic::Ordering::SeqCst) > 0, "a delivery is queued and the host was never told");
+    quiet(&kernel);
+    assert_eq!(state(&kernel, None, "Line", Some("n1")), "done");
+}
+
+// A pool job posts and returns: its answer wakes the host from the pool thread, and the rest runs on the host's drain.
+#[test]
+fn a_pool_answer_wakes_a_host_that_is_not_draining() {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let (kernel, probed) = probing_kernel_answering(true, move || {
+        let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(10));
+    });
+    let told = counting_wakes(&kernel);
+    let woken = || told.load(std::sync::atomic::Ordering::SeqCst);
+    let viewer = {
+        let kernel = Arc::clone(&kernel);
+        std::thread::spawn(move || {
+            crate::support::door::run(&kernel.detached_turn(), "Desk", None, "GO", from_json_value(&json!({ "key": "p1" })).unwrap()).map(|_| ()).map_err(|e| e.to_string())
+        })
+    };
+    assert_eq!(joined("the dispatch ended before the row's answer", viewer), Ok(()));
+    until("the row asked", || {
+        kernel.settle_host_work();
+        !probed.lock().unwrap().is_empty()
+    });
+    assert!(kernel.owner_work_in_flight(), "a turn parked on its ask read as quiet");
+    let before = woken();
+    release.send(()).unwrap();
+    until("the answer woke the host with no host call", || woken() > before);
+    quiet(&kernel);
+}

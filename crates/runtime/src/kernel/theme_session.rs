@@ -81,15 +81,15 @@ impl crate::kernel::Turn<'_> {
     /// The key of [`Self::session_resolved_theme`], without building the theme.
     pub(super) fn session_theme_key(&self) -> Option<String> {
         let key = self.run_theme()?;
-        let schemas = self.kernel().program().schemas.clone();
-        Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.kernel().program().theme_presets, &key))
+        let schemas = self.program().schemas.clone();
+        Some(orbital_core_base::theme::resolve_declared_key_name(schemas.values().map(|schema| &**schema), &self.program().theme_presets, &key))
     }
 
     /// `@currentTheme` from the session's bound key, when one is bound: it overrides every declared theme.
     pub(super) fn session_resolved_theme(&self) -> Option<ResolvedTheme> {
         let key = self.run_theme()?;
-        let schemas = self.kernel().program().schemas.clone();
-        Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.kernel().program().theme_presets, &key))
+        let schemas = self.program().schemas.clone();
+        Some(resolve_declared_key(schemas.values().map(|schema| &**schema), &self.program().theme_presets, &key))
     }
 
     /// `theme/set` and `theme/clear` (`runsOn: any`): the kernel the step runs on binds the key for its session, so a

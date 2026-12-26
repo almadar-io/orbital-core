@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// Who has already run an emit that is delivered to its listeners alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EmitOrigin {
+pub(crate) enum EmitOrigin {
     /// Another client's push: the emitter's own arm did not run here.
     Peer,
     /// A live message of this client's own running call: the emitter's own arm ran as that call's progress dispatch.

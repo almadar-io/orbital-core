@@ -218,6 +218,7 @@ impl From<call::Down> for KernelError {
 pub mod agent_ports;
 mod guests;
 pub mod refusals;
+mod rare;
 mod program_settings;
 pub(crate) mod program_snapshot;
 use program_snapshot::TableView;
@@ -288,8 +289,8 @@ const POSTPONED_BOUND: usize = 64;
 /// How many deliveries were postponed and dropped; the postponed deliveries are in each process's record.
 #[derive(Default)]
 struct PostponedMail {
-    postponed: u64,
-    dropped: u64,
+    postponed: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
 }
 
 /// A `per` clause awaiting evaluation, with the trait whose emit the listener heard (who hears a refusal).
@@ -438,7 +439,7 @@ impl crate::kernel::Turn<'_> {
     /// `@entity` (EXEC-STEP-1). A trait the program does not register has no guard to pass.
     fn listen_guard_passes(&self, at: ListenGuard<'_>) -> Result<bool, KernelError> {
         let ListenGuard { guard, trait_name, row, source_payload, from, now, user, view } = at;
-        let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
+        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return Ok(false);
         };
         let mut ctx = self.step_context(self.step_facts(&trait_def, Some(row), from, source_payload.clone(), user, now));
@@ -504,7 +505,7 @@ impl RuntimeKernel {
     /// Adds `specs` to this kernel's own islands, all of them run by `runner` from now on; a spec already installed is kept.
     /// Runs begun after this answer from them, and a publication never replaces them.
     pub fn install_islands(&self, specs: &[orbital_core_base::ir::step::island::IslandSpec], runner: Box<dyn orbital_core_eval::evaluator::islands::IslandRunner>) -> Result<(), String> {
-        let mut own = self.own_islands.lock();
+        let mut own = self.own_islands.write();
         let installed = match own.as_ref() {
             Some(held) => held.with_runner(specs, runner)?,
             None => orbital_core_eval::evaluator::islands::RunIslands::own(specs, runner)?,
@@ -515,7 +516,7 @@ impl RuntimeKernel {
 
     /// Adds `specs` to this kernel's own islands, its runner kept; nothing happens when it has none.
     pub fn install_more_islands(&self, specs: &[orbital_core_base::ir::step::island::IslandSpec]) -> Result<(), String> {
-        let mut own = self.own_islands.lock();
+        let mut own = self.own_islands.write();
         let Some(held) = own.as_ref() else { return Ok(()) };
         let more = held.with_more(specs)?;
         *own = Some(more);
@@ -524,7 +525,7 @@ impl RuntimeKernel {
 
     /// Clears this kernel's own islands; a publication still reaches its runs.
     pub fn uninstall_islands(&self) {
-        self.own_islands.lock().take();
+        self.own_islands.write().take();
     }
 
     pub fn set_os_anchors(&self, anchors: orbital_core_base::os_grants::OsAnchors) {
@@ -564,27 +565,23 @@ pub struct RuntimeKernel {
     trace_steps: orbital_core_base::sync::Mutex<std::collections::BTreeMap<u64, Vec<crate::dispatch_trace::TraceStep>>>,
     /// What the program keeps per expression list: each leaf effect parsed once, plans, declared callback kinds.
     program_memo: Arc<orbital_core_eval::evaluator::literal_list::ProgramMemo>,
-    meters: Arc<run_scratch::MeterPool>,
     /// The context of the program-session turn a blocking drive answers its host's asks under, built once.
     pub(crate) answer_context: Arc<viewer_scope::RunContext>,
     /// The islands this kernel's runs consult: the published set's runners, or `own_islands` when its host installed its own.
-    island_pool: Arc<run_scratch::IslandPool>,
-    own_islands: orbital_core_base::sync::Mutex<Option<orbital_core_eval::evaluator::islands::RunIslands>>,
+    own_islands: rare::Rare<Option<orbital_core_eval::evaluator::islands::RunIslands>>,
     /// The `program/dispatch { reply }` calls into this kernel waiting for a reply emit.
-    reply_waiters: Arc<orbital_core_base::sync::Mutex<Vec<Arc<reply_wait::ReplyWaiter>>>>,
+    reply_waiters: Arc<rare::Rare<Vec<Arc<reply_wait::ReplyWaiter>>>>,
     entity_source: Arc<dyn EntitySource>,
     /// The door every read, write, service call and substrate operator goes through; `entity_source` is it.
     io: Arc<IoPort>,
     sessions: Sessions,
     /// Each client session's live streams and running requests, and what freeing one drops (EXEC-DIST-9).
     session_lives: Arc<session_life::SessionLives>,
-    /// Each session's push order by frame version, for the live broadcast (EXEC-DIST-9).
-    live_order: Arc<orbital_core_base::sync::Mutex<std::collections::HashMap<String, live::SessionOrder>>>,
     /// The open live streams that name no client.
     live_anonymous: Arc<live::AnonymousWindows>,
     /// Which traits each client has mounted: the mount-scoped ticks a server-role kernel runs (EXEC-TICK-4).
     mount_ledger: Arc<RwLock<mount_ledger::MountLedger>>,
-    /// Each session's client view record: the frames last sent and a version (K5).
+    /// How client view records are made; each session's is in its process's record (K5).
     view_records: Arc<view_record::ViewRecords>,
     /// The server sessions' records as this client holds them (K5).
     inbound_views: Arc<view_record::InboundViews>,
@@ -613,10 +610,12 @@ pub struct RuntimeKernel {
     pub(crate) flights_opened: Arc<std::sync::atomic::AtomicU64>,
     /// The deliveries from other traits that reached an instance with no transition for their event, kept until its next
     /// state change (EXEC-QUEUE-12).
-    postponed: Arc<RwLock<PostponedMail>>,
+    postponed: PostponedMail,
+    /// Numbers each dispatch of this kernel (EXEC-QUEUE-9).
+    dispatch_seq: std::sync::atomic::AtomicU64,
     /// Keyed rows (trait, row) of this session whose last pending ask ended since the last step ended.
     /// The guest programs this kernel opened (`program/open`, EXEC-CONC-7), by handle.
-    guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
+    guests: Arc<guests::GuestTable>,
     /// The last guest handle number this kernel issued.
     guest_seq: Arc<std::sync::atomic::AtomicU64>,
     /// Each mounted trait's last `render-ui`, kept in its process's record to repaint it when the entity it reads changes.
@@ -914,17 +913,15 @@ impl RuntimeKernel {
         let mem: Arc<RwLock<mem_table::MemTable>> = Arc::default();
         let view_records: Arc<view_record::ViewRecords> = Arc::default();
         let mount_ledger: Arc<RwLock<mount_ledger::MountLedger>> = Arc::default();
-        let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = Arc::default();
+        let guests: Arc<guests::GuestTable> = Arc::default();
         let introspect = Arc::new(kernel_introspect::KernelState::new(Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
         let renders = Arc::new(dispatch_scope::Renders::new(Arc::clone(&records)));
         let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = Arc::default();
-        let postponed: Arc<RwLock<PostponedMail>> = Arc::default();
         #[cfg(feature = "wire-drivers")]
         let tls: Arc<tls_sockets::TlsSockets> = Arc::default();
         let session_lives = Arc::new(session_life::SessionLives::new(
             Arc::clone(&guests),
             Arc::clone(&mount_ledger),
-            Arc::clone(&view_records),
             dispatch_scope::InstanceTables {
                 records: Arc::clone(&records),
                 #[cfg(feature = "wire-drivers")]
@@ -946,10 +943,8 @@ impl RuntimeKernel {
             reply_waiters: Arc::default(),
             trace_steps: orbital_core_base::sync::Mutex::default(),
             program_memo: orbital_core_eval::evaluator::literal_list::ProgramMemo::new(),
-            meters: Arc::default(),
             answer_context: Arc::new(viewer_scope::RunContext::answering_host()),
-            island_pool: Arc::default(),
-            own_islands: orbital_core_base::sync::Mutex::new(None),
+            own_islands: rare::Rare::default(),
             entity_source,
             io,
             rows: entity_handler,
@@ -963,7 +958,6 @@ impl RuntimeKernel {
                 ended_sessions,
             },
             session_lives,
-            live_order: Arc::default(),
             live_anonymous: Arc::default(),
             mount_ledger,
             view_records,
@@ -1005,7 +999,8 @@ impl RuntimeKernel {
             },
             deferred_seq: Arc::default(),
             flights_opened: Arc::default(),
-            postponed,
+            postponed: PostponedMail::default(),
+            dispatch_seq: Default::default(),
             records,
             guests,
             guest_seq: Arc::default(),
@@ -1471,6 +1466,7 @@ mod row_gate;
 pub(crate) mod deleted_rows;
 mod live;
 pub use live::{live_boot_id, AnonymousLiveStream, HostRan, LiveFrame, LiveFrames, LiveStream, RunViewer, SENT_KEPT};
+pub(crate) use live::JudgeWork;
 mod session_life;
 mod session_grant;
 mod identity_session;
@@ -1506,13 +1502,14 @@ pub mod schedule;
 pub use view_record::{client_fold, FrameWrite, FramesApplied, FramesResync, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
 pub(crate) use view_record::ByResidence;
 pub use client_leg::MountPlan;
-pub(crate) use client_leg::ClientFire;
+pub(crate) use client_leg::{ClientFire, FoldDeliveries};
 pub(crate) use session_life::{NextRequest, NumberedRequest};
 pub use session_life::{RequestSession, SessionActive, SessionEnded, SessionPending, SessionStream};
 mod program_queries;
 pub mod page_circuit;
 pub mod contract_query;
 mod dispatch_scope;
+mod armed_table;
 mod values;
 mod config_forward;
 mod effect_bindings;

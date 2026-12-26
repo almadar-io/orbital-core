@@ -1005,3 +1005,14 @@ fn control_the_plain_encoder_writes_an_observed_hops_text_in_full() {
     let out = orbital_core_base::js_readable::to_js_readable_json(&observed).expect("plain");
     assert_eq!(out.matches(shader.as_str()).count(), 3);
 }
+
+#[test]
+fn a_refusal_code_is_spelled_as_it_is_written_on_the_wire() {
+    use TransitionRejectionCode::*;
+    for code in [
+        NoMatchingTransition, GuardRejected, NoDispatchableTraits, NotAnExternalInput, InboundOnlyEvent, EffectFailed, LocaleNotDeclared,
+        ClientCircuitStateRefused, RepaintFailed, CascadeCapped, NotClientSendable, DownstreamGuardRejected,
+    ] {
+        assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
+    }
+}

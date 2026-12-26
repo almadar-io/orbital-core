@@ -485,7 +485,7 @@ impl RuntimeKernel {
             self.sessions.scratch_sessions.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         self.bind_session_ends();
-        self.view_records.mark_scratch(&id);
+        self.records.mark_scratch(&id);
         // Its process begins with the request, so work the request starts in another process is counted against it.
         self.session_mailbox_begins(&id, false);
         SessionEntry { scratch: Some((Arc::clone(&self.session_lives), id)) }
@@ -839,7 +839,7 @@ impl crate::kernel::Turn<'_> {
             .or_else(|| self.scratch().dispatch_locale.read().clone())
             .or_else(|| self.session_request_locale())
             .or_else(|| i18n.viewer.clone())
-            .or_else(|| self.kernel().program().locales.first().cloned())
+            .or_else(|| self.program().locales.first().cloned())
     }
 
     /// `@locale` and its catalog for `i18n/t`: the dispatch's locale, else the viewer's, else the first declared. The
@@ -862,7 +862,7 @@ impl crate::kernel::Turn<'_> {
             ..StepRole::default()
         });
         let locale = self.effective_locale();
-        let i18n = self.kernel().program();
+        let i18n = self.program();
         let builder = builder
             .entity_definitions(Arc::clone(&i18n.entity_definitions))
             .fold_definitions(Arc::clone(&i18n.fold_definitions));
@@ -880,10 +880,10 @@ impl crate::kernel::Turn<'_> {
 
     /// [`Self::with_viewer_i18n`] for a context already built (a repaint reusing a recorded render's scope).
     pub(super) fn apply_viewer_i18n(&self, ctx: &mut BindingContext) {
-        ctx.set_entity_definitions(Arc::clone(&self.kernel().program().entity_definitions));
-        ctx.set_fold_definitions(Arc::clone(&self.kernel().program().fold_definitions));
+        ctx.set_entity_definitions(Arc::clone(&self.program().entity_definitions));
+        ctx.set_fold_definitions(Arc::clone(&self.program().fold_definitions));
         if let Some(locale) = self.effective_locale() {
-            let i18n = self.kernel().program();
+            let i18n = self.program();
             let messages = i18n.catalogs.get(&locale).cloned().unwrap_or_default();
             ctx.set_i18n(Value::string(locale), messages, Arc::clone(&i18n.catalogs));
         }
@@ -899,7 +899,7 @@ impl crate::kernel::Turn<'_> {
             return bound;
         }
         let mode = *self.kernel().presentation.theme_mode.read();
-        let registered = self.kernel().program();
+        let registered = self.program();
         match registered.schemas.values().next() {
             Some(schema) => resolve_theme(schema, None, &registered.theme_presets, mode),
             None => resolve_theme_default(&registered.theme_presets, mode.unwrap_or_default()),
@@ -914,7 +914,7 @@ impl crate::kernel::Turn<'_> {
             return bound;
         }
         let mode = *self.kernel().presentation.theme_mode.read();
-        let registered = self.kernel().program();
+        let registered = self.program();
         let schemas = &registered.schemas;
         let homes = &registered.trait_homes;
         if let Some((schema_name, index)) = homes.get(trait_name) {
@@ -929,7 +929,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
         }
-        orbital_core_base::theme::resolve_theme_default_key(&self.kernel().program().theme_presets, mode.unwrap_or_default())
+        orbital_core_base::theme::resolve_theme_default_key(&self.program().theme_presets, mode.unwrap_or_default())
     }
 }
 
@@ -1328,7 +1328,9 @@ impl crate::kernel::Turn<'_> {
             return Err(KernelError::Internal(message));
         }
         if let (Some(locale), Some(session)) = (locale, self.thread_session()) {
-            self.kernel().session_lives.remember_request_locale(&session, locale);
+            if let Some(written) = self.kernel().records.remember_request_locale(&session, locale) {
+                self.kernel().forget_if_ended(&written);
+            }
         }
         let scratch = self.scratch();
         *scratch.dispatch_locale.write() = locale.map(str::to_string);
@@ -1338,7 +1340,7 @@ impl crate::kernel::Turn<'_> {
     /// A request naming no locale: the session's last request entered none (EXEC-SEED-1).
     pub(crate) fn enter_no_locale(&self) {
         if let Some(session) = self.thread_session() {
-            self.kernel().session_lives.forget_request_locale(&session);
+            self.kernel().records.forget_request_locale(&session);
         }
     }
 

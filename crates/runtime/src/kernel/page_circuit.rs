@@ -160,7 +160,10 @@ impl RuntimeKernel {
 
     /// The programs' route pages, built once per published program (a lazy orbital's load publishes a new one).
     fn route_pages(&self) -> RoutePages {
-        let program = self.program();
+        Self::route_pages_of(&self.program())
+    }
+
+    fn route_pages_of(program: &super::program_snapshot::ProgramSnapshot) -> RoutePages {
         let built = program.route_pages.get_or_init(|| {
             let mut pages = Vec::new();
             program.each_inline_page_of(|orbital, page| {
@@ -180,7 +183,7 @@ impl RuntimeKernel {
                 }
             });
             let registered = pages.len();
-            pages.extend(super::lazy::pending_route_pages(&program).map(|(orbital, page)| RoutePage {
+            pages.extend(super::lazy::pending_route_pages(program).map(|(orbital, page)| RoutePage {
                 orbital: orbital.to_string(),
                 name: page.name.clone(),
                 path: page.path.clone(),
@@ -197,8 +200,13 @@ impl RuntimeKernel {
     }
 
     /// Each route page's name and the traits it places: those it lists and those they embed through `@trait.X`.
+    #[cfg(test)]
     pub(super) fn placed_by_route_page(&self) -> Vec<(String, Vec<String>)> {
-        self.route_pages()
+        Self::placed_by_route_page_of(&self.program())
+    }
+
+    pub(super) fn placed_by_route_page_of(program: &super::program_snapshot::ProgramSnapshot) -> Vec<(String, Vec<String>)> {
+        Self::route_pages_of(program)
             .iter()
             .map(|page| {
                 let mut placed = page.traits.clone();
@@ -483,7 +491,7 @@ impl crate::kernel::Turn<'_> {
         if !gated {
             return PageAccessVerdict::Admitted { viewer };
         }
-        let sign_in = self.kernel().program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
+        let sign_in = self.program().schemas.values().find_map(|schema| schema.site.as_ref()?.sign_in.clone());
         PageAccessVerdict::Denied { sign_in, return_to: route.map_or_else(|| page.path.clone(), str::to_string) }
     }
 }

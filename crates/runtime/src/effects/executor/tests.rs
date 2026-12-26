@@ -3765,16 +3765,19 @@ mod unreadable_pre_image {
     /// Two updates as one run over memberships `m1` and `m2`, each updatable only while the viewer holds a
     /// membership whose `doc` is its own id: the first moves `m1`'s `doc`, the second writes a note to `second`.
     fn two_updates_under_held(second: &str) -> (Vec<EffectResult>, Arc<Members>) {
+        two_updates_under(serde_json::json!(["array/includes", "@held.Membership.doc", "@entity.id"]), second)
+    }
+
+    fn two_updates_under(rule: serde_json::Value, second: &str) -> (Vec<EffectResult>, Arc<Members>) {
         let store = Arc::new(Members(InMemoryPersistence::new(), Default::default()));
         for id in ["m1", "m2"] {
             store.0.create("Membership", &value(serde_json::json!({ "id": id, "doc": id }))).unwrap();
         }
         let mut table = EntityAccessTable::new();
-        let held = value(serde_json::json!(["array/includes", "@held.Membership.doc", "@entity.id"]));
         table.insert(
             "Membership".to_string(),
             crate::entity_access::EntityAccessPolicies {
-                update: Some(crate::entity_access::Policy::new(held)),
+                update: Some(crate::entity_access::Policy::new(value(rule))),
                 ..Default::default()
             },
         );
@@ -3814,8 +3817,15 @@ mod unreadable_pre_image {
     }
 
     #[test]
-    fn control_two_pushed_writes_to_different_rows_stay_one_batch() {
+    fn a_write_judged_by_memberships_an_earlier_write_changes_goes_after_it() {
         let (results, store) = two_updates_under_held("m2");
+        assert!(results.iter().all(EffectResult::is_executed), "{results:?}");
+        assert_eq!(store.1.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn control_two_pushed_writes_to_different_rows_stay_one_batch() {
+        let (results, store) = two_updates_under(serde_json::json!(["!=", "@entity.id", "locked"]), "m2");
         assert!(results.iter().all(EffectResult::is_executed), "{results:?}");
         assert_eq!(store.1.load(Ordering::SeqCst), 1);
         assert_eq!(note_of(&store, "m2").as_deref(), Some("x"));

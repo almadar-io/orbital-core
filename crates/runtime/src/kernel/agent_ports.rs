@@ -603,7 +603,7 @@ impl crate::kernel::Turn<'_> {
     fn running_program(&self) -> Result<Value, String> {
         let (caller_orbital, _) = self.caller_position();
         let orbital = caller_orbital.ok_or("program/self: no orbital is running")?;
-        let program = self.kernel().program();
+        let program = self.program();
         let (key, schema) = {
             program
                 .schemas

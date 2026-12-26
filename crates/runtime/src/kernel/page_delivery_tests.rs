@@ -5,6 +5,15 @@ use crate::entity_source::InMemoryEntityCache;
 use orbital_core_base::bus_event::EmittedEvent;
 use orbital_core_base::json_value::from_json_value;
 
+/// The emit's declared listeners run, as a client's fold of another client's emit runs them.
+pub(crate) fn deliver_emit(
+    turn: &crate::kernel::Turn<'_>,
+    emitted: &orbital_core_base::bus_event::EmittedEvent,
+) -> Result<Vec<(String, crate::kernel::ProcessEventResult)>, crate::kernel::KernelError> {
+    let emitted = emitted.clone();
+    turn.fold(move |turn| Ok((turn.emit_deliveries(&emitted, false)?, ())), |_, (), outcomes| Ok(outcomes))
+}
+
 fn listener(name: &str, dispatch: &str, listens_mount: bool) -> serde_json::Value {
     let mut listens = vec![
         serde_json::json!({ "event": "PING", "triggers": "PING", "source": { "kind": "trait", "trait": "Hub" } }),
@@ -102,7 +111,7 @@ fn a_listen_the_browser_delivers_reaches_the_traits_of_the_open_page_and_not_tho
     let k = browser_kernel();
     k.host_turn(Some("tab")).dispatch_route_mount(Some("/"), &k.host_turn(Some("tab")).route_mounts("/"), None, Value::Null)
         .unwrap();
-    let outcomes = k.host_turn(Some("tab")).deliver_emit_to_listeners(&ping()).unwrap();
+    let outcomes = deliver_emit(&k.host_turn(Some("tab")), &ping()).unwrap();
     assert_eq!(
         heard(&outcomes, "PING"),
         ["HomeChild", "HomeT", "Loose"],
@@ -118,7 +127,7 @@ fn control_after_the_session_opens_the_other_page_its_trait_hears_and_the_first_
         .unwrap();
     k.host_turn(Some("tab")).dispatch_route_mount(Some("/away"), &k.host_turn(Some("tab")).route_mounts("/away"), None, Value::Null)
         .unwrap();
-    let outcomes = k.host_turn(Some("tab")).deliver_emit_to_listeners(&ping()).unwrap();
+    let outcomes = deliver_emit(&k.host_turn(Some("tab")), &ping()).unwrap();
     assert_eq!(
         heard(&outcomes, "PING"),
         ["AwayT", "Loose"]
@@ -130,7 +139,7 @@ fn a_server_trait_a_page_places_hears_a_listen_the_browser_delivers_from_another
     let k = browser_kernel();
     k.host_turn(Some("tab")).dispatch_route_mount(Some("/"), &k.host_turn(Some("tab")).route_mounts("/"), None, Value::Null)
         .unwrap();
-    let outcomes = k.host_turn(Some("tab")).deliver_emit_to_listeners(&ping()).unwrap();
+    let outcomes = deliver_emit(&k.host_turn(Some("tab")), &ping()).unwrap();
     assert!(
         k.heard_off_client("PING", ping().source.as_ref().unwrap()),
         "the browser relays server work whatever page is open; holding it to the page dropped a companion's send"
@@ -144,7 +153,7 @@ fn a_server_trait_a_page_places_hears_a_listen_the_browser_delivers_from_another
 #[test]
 fn control_before_the_session_opens_any_page_every_listener_hears() {
     let k = browser_kernel();
-    let outcomes = k.host_turn(Some("tab")).deliver_emit_to_listeners(&ping()).unwrap();
+    let outcomes = deliver_emit(&k.host_turn(Some("tab")), &ping()).unwrap();
     assert_eq!(
         heard(&outcomes, "PING"),
         ["AwayT", "HomeChild", "HomeT", "Loose"]
@@ -180,7 +189,7 @@ fn control_a_server_kernel_still_delivers_to_the_server_traits_of_a_page_the_ses
     let k = server_kernel();
     k.host_turn(Some("tab")).dispatch_route_mount(Some("/"), &k.host_turn(Some("tab")).route_mounts("/"), None, Value::Null)
         .unwrap();
-    let outcomes = k.host_turn(Some("tab")).deliver_emit_to_listeners(&ping()).unwrap();
+    let outcomes = deliver_emit(&k.host_turn(Some("tab")), &ping()).unwrap();
     assert!(
         heard(&outcomes, "PING").contains(&"AwayServer".to_string()),
         "a server's record of the open page is not kept on every navigation"

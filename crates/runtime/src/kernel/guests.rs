@@ -66,6 +66,9 @@ pub(super) use ticks::ran_row;
 use ticks::{keep_guest_clock, open_guest_hops, GuestHopSlot};
 pub use ticks::GuestHops;
 
+/// Every open guest by its handle.
+pub(super) type GuestTable = super::rare::Rare<std::collections::HashMap<String, GuestSession>>;
+
 /// One open guest: its kernel and rows, the grants a host answers its asks under (`None`: no host ports), and each shared
 /// arena of the opener it was handed, as `(opener's arena id, the guest's handle)`.
 #[derive(Clone)]
@@ -589,7 +592,7 @@ struct GuestBuild {
     asked: Option<super::HostViewer>,
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
-    guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    guests: Arc<GuestTable>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
     trace: Option<ProgramTrace>,
@@ -619,7 +622,7 @@ struct GuestBoot {
     asked: Option<super::HostViewer>,
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
-    guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    guests: Arc<GuestTable>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
     hops: Option<GuestHopSlot>,
@@ -642,7 +645,7 @@ struct OpenedGuest {
     mount: bool,
     opener_session: Option<String>,
     owner: super::dispatch_scope::ProcessId,
-    guests: Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    guests: Arc<GuestTable>,
     lives: Arc<super::session_life::SessionLives>,
     settler: Option<Arc<dyn Fn() + Send + Sync>>,
     arenas: Vec<(i64, Value)>,

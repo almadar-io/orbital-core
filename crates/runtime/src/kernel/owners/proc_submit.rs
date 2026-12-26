@@ -535,7 +535,7 @@ mod tests {
         for name in ["ana", "bo"] {
             kernel.proc_command(&ProcCommand::Create { kind: "session".into(), key: name.into() }, &ProcessId::Program).expect("made");
             kernel.records.write_states_with(&ProcessId::viewer(name), |_| {});
-            kernel.view_records.mark_scratch(name);
+            kernel.records.mark_scratch(name);
             kernel.mount_client(name, "Orbital", ["Trait"]);
         }
         let (done, answered) = mpsc::channel();
@@ -548,7 +548,7 @@ mod tests {
         let key = orbital_core_base::session_key::SessionKey::viewer(session).expect("a viewer id");
         let held = kernel.records.holds(ProcessId::viewer(session).borrowed());
         let mounted = kernel.mount_ledger.read().held_for(&key);
-        (held, kernel.view_records.held_for(&key), mounted, kernel.session_ended(session))
+        (held, kernel.records.view_held_for(&key), mounted, kernel.session_ended(session))
     }
 
     #[test]

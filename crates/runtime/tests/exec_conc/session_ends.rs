@@ -718,4 +718,129 @@ mod in_flight {
         answer(&s);
         assert_eq!(note(&s), "ba");
     }
+
+    // EXEC-DIST-9, a count of owed work: the tab goes while its ask is out; the session is held by the ask and ends
+    // when the answer has run, with no pass over sessions asked for.
+    #[test]
+    fn control_a_tab_closed_while_its_ask_is_out_ends_after_the_answer_and_no_pass() {
+        let s = served();
+        let tab = s.kernel.open_session_stream(TAB);
+        send(&s, "ASK");
+        drop(tab);
+        s.kernel.settle_host_work();
+        assert!(!s.kernel.session_ended(TAB), "the session ended with its ask still out");
+        assert!(s.kernel.queued_session_ends(TAB).is_empty(), "an end was asked for while work is owed");
+        answer(&s);
+        until("the session ended once its last work did", || {
+            s.kernel.settle_host_work();
+            s.kernel.session_ended(TAB)
+        });
+        assert_eq!(*s.ran.lock().unwrap(), vec!["ANSWERED".to_string()], "the answer did not run before the end");
+        assert!(s.completions.live_keys().is_empty());
+    }
+
+    // The same, the tab back before the answer: the wanted end is withdrawn and the answer lands on the live session.
+    #[test]
+    fn control_a_tab_that_reconnects_before_the_answer_is_not_ended_by_it() {
+        let s = served();
+        let first = s.kernel.open_session_stream(TAB);
+        send(&s, "ASK");
+        drop(first);
+        let again = s.kernel.open_session_stream(TAB);
+        answer(&s);
+        s.kernel.settle_host_work();
+        assert!(!s.kernel.session_ended(TAB), "a reconnected session was ended by its earlier drop");
+        assert_eq!(state(&s), "done");
+        drop(again);
+        until("the second close ends it", || {
+            s.kernel.settle_host_work();
+            s.kernel.session_ended(TAB)
+        });
+    }
+}
+
+/// A viewer's `Opener` opens a guest of its own on `GO`.
+fn guest_openers() -> OrbitalSchema {
+    from_json_value(&json!({ "name": "guest-openers", "typeContractVersion": 1, "orbitals": [{
+        "name": "Ui",
+        "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "guest", "type": "string", "default": "" }] },
+        "traits": [{ "name": "Opener", "linkedEntity": "Run",
+            "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                { "from": "idle", "to": "idle", "event": "GO", "effects": [
+                    ["program/open", "@payload.program", { "integrations": "live" }, { "emit": { "success": "OPENED", "failure": "REFUSED" } }]] },
+                { "from": "idle", "to": "idle", "event": "OPENED", "effects": [["set", "@entity.guest", "@payload.value.guest"]] },
+                { "from": "idle", "to": "idle", "event": "REFUSED" }] } }],
+        "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Opener" }] }] }] }))
+    .unwrap()
+}
+
+fn guest_of(kernel: &RuntimeKernel, session: &str) -> String {
+    let program = serde_json::to_value(viewers()).unwrap();
+    let turn = kernel.host_turn(Some(session));
+    let payload = from_json_value(&json!({ "program": program })).unwrap();
+    crate::support::door::run(&turn, "Opener", None, "GO", payload).expect("the session opens a guest");
+    let mut handle = String::new();
+    let deadline = Instant::now() + BOUND;
+    while handle.is_empty() {
+        assert!(Instant::now() < deadline, "{session}'s guest never opened");
+        kernel.settle_host_work();
+        let entity = serde_json::to_value(&kernel.host_turn(Some(session)).snapshot_trait("Opener", None).entity).unwrap();
+        handle = entity["guest"].as_str().unwrap_or_default().to_string();
+    }
+    handle
+}
+
+// EXEC-DIST-9, EXEC-CONC-7: a closed tab's session ends and takes the guest it opened with it; another tab's stays.
+#[test]
+fn control_a_tab_closed_with_a_guest_open_ends_its_session_and_that_guest_alone() {
+    let kernel = served_with(guest_openers());
+    let (leaving, staying) = (kernel.open_session_stream("tab-a"), kernel.open_session_stream("tab-b"));
+    let (gone, kept) = (guest_of(&kernel, "tab-a"), guest_of(&kernel, "tab-b"));
+    assert!(kernel.guest_kernel(&gone).is_some() && kernel.guest_kernel(&kept).is_some());
+    drop(leaving);
+    until("tab-a's session and its guest ended", || {
+        kernel.settle_host_work();
+        kernel.session_ended("tab-a") && kernel.guest_kernel(&gone).is_none()
+    });
+    assert!(!kernel.session_ended("tab-b"));
+    assert!(kernel.guest_kernel(&kept).is_some(), "another session's guest was closed");
+    drop(staying);
+}
+
+// A thousand tabs closing at once, from several host threads: each session ends once, by its own message, and nothing
+// of any of them is left.
+#[test]
+fn control_a_thousand_sessions_closed_at_once_all_end_and_leave_nothing() {
+    const SESSIONS: usize = 1_000;
+    const HOSTS: usize = 8;
+    let kernel = served_with(viewers());
+    let counted = ["sessionLives", "states", "sessionsEnding", "mailboxes"];
+    let before: Vec<u64> = counted.iter().map(|name| table(&kernel, name)).collect();
+    let mut hosts: Vec<Vec<(String, _)>> = (0..HOSTS).map(|_| Vec::new()).collect();
+    for i in 0..SESSIONS {
+        let session = format!("tab-{i}");
+        let stream = kernel.open_session_stream(&session);
+        assert_eq!(touch(&kernel, &session).as_deref(), Some("touched"));
+        hosts[i % HOSTS].push((session, stream));
+    }
+    let closing: Vec<_> = hosts
+        .into_iter()
+        .map(|tabs| {
+            std::thread::spawn(move || {
+                tabs.into_iter()
+                    .map(|(session, stream)| {
+                        drop(stream);
+                        session
+                    })
+                    .collect::<Vec<String>>()
+            })
+        })
+        .collect();
+    let closed: Vec<String> = closing.into_iter().flat_map(|host| joined("a host closed its tabs", host)).collect();
+    until("every session ended", || {
+        kernel.settle_host_work();
+        !kernel.owner_work_in_flight() && closed.iter().all(|session| kernel.session_ended(session))
+    });
+    let after: Vec<u64> = counted.iter().map(|name| table(&kernel, name)).collect();
+    assert_eq!(after, before, "{counted:?} left something behind");
 }

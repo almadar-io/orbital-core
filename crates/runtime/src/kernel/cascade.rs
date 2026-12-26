@@ -99,34 +99,11 @@ impl RuntimeKernel {
     /// Whether an orbital the client program leaves out listens for `event` from `source` (`_metadata.serverListens`,
     /// matched by the delivery's own source rule): only the host can deliver it, so the emitting step is server work.
     pub(super) fn heard_off_client(&self, event: &str, source: &BusEventSource) -> bool {
-        self.server_listen_index().get(event).is_some_and(|rows| {
+        self.program().server_listen_index.get(event).is_some_and(|rows| {
             rows.iter().any(|(declared, orbital)| {
                 orbital_core_base::listen_match::matches_listen_source(declared.as_ref(), orbital, source)
             })
         })
-    }
-
-    /// The program's `server_listens` by event, built on first use; a registration publishes a snapshot with none.
-    fn server_listen_index(&self) -> Arc<ServerListenIndex> {
-        let program = self.program();
-        if let Some(index) = program.server_listen_index.read().as_ref() {
-            return Arc::clone(index);
-        }
-        let mut held = program.server_listen_index.write();
-        if let Some(index) = held.as_ref() {
-            return Arc::clone(index);
-        }
-        let mut index = ServerListenIndex::new();
-        for server in program.server_listens.iter() {
-            let (pattern, declared) = match &server.listen.source {
-                Some(declared) => (server.listen.event.to_string(), Some(declared.clone())),
-                None => orbital_core_base::schema::types::split_event_address(&server.listen.event),
-            };
-            index.entry(pattern).or_default().push((declared, server.orbital.clone()));
-        }
-        let index = Arc::new(index);
-        *held = Some(Arc::clone(&index));
-        index
     }
 
     /// Whether this executed step of `trait_name` emitted an event only the host can deliver ([`Self::heard_off_client`]):
@@ -146,6 +123,11 @@ impl RuntimeKernel {
         result.executed
             && (result.effect_results.iter().any(|r| matches!(r.outcome, EffectOutcome::Delegated(_)))
                 || self.step_emits_off_client(trait_name, result))
+    }
+
+    /// Whether `trait_name` has an arm for `event` from any state.
+    pub(super) fn trait_declares(&self, trait_name: &str, event: &str) -> bool {
+        self.program().trait_definitions.get(trait_name).is_some_and(|d| d.state_machine.transitions.iter().any(|tr| tr.event == event))
     }
 
     /// Whether `trait_name` has an arm for `event` from `state`.
@@ -169,7 +151,7 @@ impl RuntimeKernel {
     /// `f` over [`Self::orbital_of_trait`], borrowed from the kept envelope.
     pub(super) fn with_orbital_of_trait<R>(&self, trait_name: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
         let program = self.program();
-        if let Some(source) = program.emit_sources.read().get(trait_name) {
+        if let Some(source) = program.facts.emit_sources.get(trait_name).and_then(|slot| slot.get()) {
             return f(source.orbital.as_deref());
         }
         f(self.emit_source(trait_name).orbital.as_deref())
@@ -253,12 +235,11 @@ impl RuntimeKernel {
     /// The envelope this trait stamps on its emits: `{ orbital, trait }` plus the ids the schema carries.
     pub(super) fn emit_source(&self, trait_name: &str) -> BusEventSource {
         let program = self.program();
-        if let Some(source) = program.emit_sources.read().get(trait_name) {
-            return source.clone();
+        let build = || Self::build_emit_source(&program, trait_name);
+        match program.facts.emit_sources.get(trait_name) {
+            Some(slot) => slot.get_or_init(build).clone(),
+            None => build(),
         }
-        let source = Self::build_emit_source(&program, trait_name);
-        program.emit_sources.write().insert(trait_name.to_string(), source.clone());
-        source
     }
 
     fn build_emit_source(registered: &super::program_snapshot::ProgramSnapshot, trait_name: &str) -> BusEventSource {
@@ -306,16 +287,16 @@ impl RuntimeKernel {
         if self.runs_client_traits() {
             return HashSet::new();
         }
-        let defs = self.program().trait_definitions.clone();
+        let program = self.program();
         if self.effect_executor.environment().is_client() {
-            return names.filter(|name| !self.is_client_only_in(&defs, name)).map(str::to_string).collect();
+            return names.filter(|name| !self.is_client_only_in(&program, name)).map(str::to_string).collect();
         }
-        self.host_leaves(&defs, names)
+        self.host_leaves(&program, names)
     }
 
     /// Of `names`, the `[client]` traits a route page places or a route page trait embeds: a host serving a browser leaves them to it.
-    fn host_leaves<'a>(&self, defs: &HashMap<String, Arc<TraitDefinition>>, names: impl Iterator<Item = &'a str>) -> HashSet<String> {
-        let mut client_only: HashSet<String> = names.filter(|name| self.is_client_only_in(defs, name)).map(str::to_string).collect();
+    fn host_leaves<'a>(&self, program: &super::program_snapshot::ProgramSnapshot, names: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        let mut client_only: HashSet<String> = names.filter(|name| self.is_client_only_in(program, name)).map(str::to_string).collect();
         if !client_only.is_empty() {
             let routed = self.route_page_traits();
             client_only.retain(|name| routed.contains(name));
@@ -335,8 +316,8 @@ impl RuntimeKernel {
     /// The program's fact behind both, whatever this kernel's own role (`kernel/index` `browser`): what a host serving a
     /// browser leaves to it.
     pub(crate) fn host_browser_traits(&self) -> HashSet<String> {
-        let defs = self.program().trait_definitions.clone();
-        self.host_leaves(&defs, defs.keys().map(String::as_str))
+        let program = self.program();
+        self.host_leaves(&program, program.trait_definitions.keys().map(String::as_str))
     }
 
     /// Whether a route page places `trait_name` as a trait a browser runs: [`Self::host_browser_traits`] for one trait,
@@ -345,33 +326,39 @@ impl RuntimeKernel {
         self.page_placement().browser_run.contains(trait_name)
     }
 
-    /// Whether a browser runs `name`, by its definition or, on a page not loaded yet, by what its stub states.
-    pub(super) fn is_client_only_in(&self, defs: &HashMap<String, Arc<TraitDefinition>>, name: &str) -> bool {
-        let mode = match defs.get(name) {
-            Some(d) => Some(self.dispatch_mode_of(d)),
-            None => self.lazy_trait_mode(name),
-        };
-        mode == Some(DispatchMode::HybridClientOnly)
+    /// Whether a browser runs `name` in `program`.
+    pub(super) fn is_client_only_in(&self, program: &super::program_snapshot::ProgramSnapshot, name: &str) -> bool {
+        self.declared_mode_in(program, name) == Some(DispatchMode::HybridClientOnly)
     }
 
     /// The browser-run traits route pages place, and each route page's placed traits, built on first use from the
     /// program's snapshot; a registration publishes a snapshot with none (EXEC-QUEUE-15).
     fn page_placement(&self) -> Arc<PagePlacement> {
         let program = self.program();
-        if let Some(placement) = program.page_placement.read().as_ref() {
-            return Arc::clone(placement);
-        }
-        let by_page: HashMap<String, HashSet<String>> =
-            self.placed_by_route_page().into_iter().map(|(page, placed)| (page, placed.into_iter().collect())).collect();
-        let placed: HashSet<String> = by_page.values().flatten().cloned().collect();
-        let browser_run = {
-            let defs = program.trait_definitions.clone();
-            placed.iter().filter(|name| self.is_client_only_in(&defs, name)).cloned().collect()
-        };
-        let placement = Arc::new(PagePlacement { browser_run, by_page });
-        *program.page_placement.write() = Some(Arc::clone(&placement));
-        placement
+        Arc::clone(program.facts.page_placement.get_or_init(|| Arc::new(self.build_page_placement(&program))))
     }
+
+    fn build_page_placement(&self, program: &super::program_snapshot::ProgramSnapshot) -> PagePlacement {
+        let by_page: HashMap<String, HashSet<String>> =
+            Self::placed_by_route_page_of(program).into_iter().map(|(page, placed)| (page, placed.into_iter().collect())).collect();
+        let placed: HashSet<String> = by_page.values().flatten().cloned().collect();
+        // Over this snapshot alone: a fork shares what is kept here.
+        let browser_run = placed.iter().filter(|name| self.is_client_only_in(program, name)).cloned().collect();
+        PagePlacement { browser_run, by_page }
+    }
+}
+
+/// The host-run listens a client program leaves out, by event.
+pub(super) fn server_listen_index_of(listens: &[orbital_core_base::schema::types::ServerListen]) -> ServerListenIndex {
+    let mut index = ServerListenIndex::new();
+    for server in listens {
+        let (pattern, declared) = match &server.listen.source {
+            Some(declared) => (server.listen.event.to_string(), Some(declared.clone())),
+            None => orbital_core_base::schema::types::split_event_address(&server.listen.event),
+        };
+        index.entry(pattern).or_default().push((declared, server.orbital.clone()));
+    }
+    index
 }
 
 impl crate::kernel::Turn<'_> {
@@ -379,7 +366,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn reads_emitting_viewer(&self, trait_name: &str, event: &str, result: &ProcessEventResult) -> bool {
         result.executed || {
             let source = self.kernel().emit_source_on(trait_name, &result.entity_id);
-            self.kernel().program().listeners.any_matching(event, &source, |listener| listener.payload_mapping.is_some())
+            self.program().listeners.any_matching(event, &source, |listener| listener.payload_mapping.is_some())
         }
     }
 
@@ -570,7 +557,7 @@ impl crate::kernel::Turn<'_> {
         let Emitted { trait_name: source_trait, source, event, payload: source_payload, facts } = emit;
         let traced = self.kernel().hop_feed().on();
         let named = |listeners: &[crate::listener::ListenerInfo]| traced.then(|| listeners.iter().map(|l| l.trait_name.clone()).collect::<Vec<_>>());
-        let listeners = self.kernel().program().listeners.matching(event, source);
+        let listeners = self.program().listeners.matching(event, source);
         let before = named(&listeners);
         let listeners = self.kernel().local_only(listeners);
         self.hop_left_out(before, &listeners, event, DeclaredByRef::default(), HopReason::ListenerInOtherUnit);
@@ -734,6 +721,34 @@ mod hop_tests {
         assert_eq!(door.outcome, HopOutcome::Refused);
         assert_eq!(door.reason, Some(HopReason::RequestRefused));
         assert_eq!(door.name.as_deref(), Some(failure.code));
+    }
+
+    /// EXEC-TRACE-2: a request answered refused at the door names its code and the declared trait, never its event.
+    #[test]
+    fn a_request_refused_by_answer_names_its_code_and_declared_trait() {
+        let kernel = served_rows();
+        let subscription = subscribe(&kernel, Box::new(|| {}));
+        let door = |request: &EventRequest, caller: RequestCaller| {
+            let Ok(Opened::Answered(answer)) = kernel.program_turn().open_request("Work", request, caller) else { panic!("the door answers") };
+            assert!(!answer.success);
+            let hops = subscription.take_all().expect("hops").hops;
+            let [door] = &hops[..] else { panic!("{hops:?}") };
+            door.clone()
+        };
+
+        let internal = EventRequest { event: "WORK".to_string(), target_trait: Some("Line".to_string()), ..Default::default() };
+        let barred = door(&internal, RequestCaller { wire: true, ..Default::default() });
+        assert_eq!(barred.name.as_deref(), Some("not-client-sendable"));
+        assert_eq!(barred.trait_name.as_deref(), Some("Line"));
+        assert_eq!(barred.event, None);
+        assert_eq!(barred.declared_by.kind, DeclaredKind::None);
+
+        let undeclared = EventRequest { event: "WORK".to_string(), target_trait: Some("Typed by a client".to_string()), ..Default::default() };
+        assert_eq!(door(&undeclared, RequestCaller { wire: true, ..Default::default() }).trait_name, None);
+
+        let mut sidecar = go_request();
+        sidecar.payload = Some(from_json_value(&json!({ "_awaitingInit": 3 })).unwrap());
+        assert_eq!(door(&sidecar, RequestCaller::default()).name.as_deref(), Some("AWAITING_SIDECAR"));
     }
 
     /// EXEC-TRACE-1: with no reader no operation is numbered; an unrooted dispatch begins its own.
@@ -945,6 +960,7 @@ mod hop_tests {
         assert!(step.op.is_some(), "{step:?}");
         assert!(waited.t_out_ns >= Some(waited.t_in_ns), "{waited:?}");
         assert!(waited.seq < step.seq, "{hops:?}");
+        assert_eq!((waited.declared_by.kind, waited.declared_by.trait_name.as_deref()), (DeclaredKind::PerKey, Some("Line")), "{waited:?}");
     }
 
     struct Unread;

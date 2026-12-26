@@ -501,7 +501,7 @@
         let pool = Arc::clone(kernel.owner_pool());
         let ask = super::process_drive::AskId::of_parked(ProcessId::Program);
         let origin = Origin::root().also(Work::Program).also(Work::Tick(sender.0, sender.1));
-        let park = super::host_asks::HostPark { ask: ask.clone(), origin, wait: None };
+        let park = super::host_asks::HostPark { ask: ask.clone(), origin, wait: None, turn: None, holds: false, ended: false };
         pool.procs.with_or_new(&ProcessId::Program, |proc| proc.host_parks.push(park));
         held_mailbox(&pool, &line("k1"));
         pool.procs.with(&line("k1"), |proc| proc.asking = 1);

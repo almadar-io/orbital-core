@@ -665,6 +665,24 @@ pub enum TransitionRejectionCode {
 }
 
 impl TransitionRejectionCode {
+    /// The code as it is written on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMatchingTransition => "no-matching-transition",
+            Self::GuardRejected => "guard-rejected",
+            Self::NoDispatchableTraits => "no-dispatchable-traits",
+            Self::NotAnExternalInput => "not-an-external-input",
+            Self::InboundOnlyEvent => "inbound-only-event",
+            Self::EffectFailed => "effect-failed",
+            Self::LocaleNotDeclared => "locale-not-declared",
+            Self::ClientCircuitStateRefused => "client-circuit-state-refused",
+            Self::RepaintFailed => "repaint-failed",
+            Self::CascadeCapped => "cascade-capped",
+            Self::NotClientSendable => "not-client-sendable",
+            Self::DownstreamGuardRejected => "downstream-guard-rejected",
+        }
+    }
+
     /// Whether a fold's rejection of this code is a failure the dispatch's caller hears: something authored ran and
     /// failed or was cut off, as opposed to an event that simply moved nothing.
     pub fn is_failure(self) -> bool {

@@ -258,7 +258,7 @@ pub struct LiveStream {
 }
 
 /// The windows of the open streams that name no client; each dies with its stream.
-pub(super) type AnonymousWindows = orbital_core_base::sync::Mutex<Vec<std::sync::Weak<orbital_core_base::sync::Mutex<LiveFrames>>>>;
+pub(super) type AnonymousWindows = super::rare::Rare<Vec<std::sync::Weak<orbital_core_base::sync::Mutex<LiveFrames>>>>;
 
 /// A live stream naming no client: it opens no route, so no pushed emit reaches it (EXEC-DIST-9); a backlog it fell
 /// behind is still answered with a resync.
@@ -437,7 +437,7 @@ impl RuntimeKernel {
     /// Open the live stream of a connection that names no client.
     pub fn open_anonymous_live_stream(&self) -> AnonymousLiveStream {
         let window = Arc::new(orbital_core_base::sync::Mutex::new(LiveFrames::new(&live_boot_id(), LIVE_FRAME_CAPACITY)));
-        let mut open = self.live_anonymous.lock();
+        let mut open = self.live_anonymous.write();
         open.retain(|window| window.strong_count() > 0);
         open.push(Arc::downgrade(&window));
         AnonymousLiveStream { window, cursor: 0 }
@@ -453,19 +453,66 @@ impl RuntimeKernel {
     /// [`Self::live_item_to`] for an item `minter` built: its run and its client's sign-in are `minter`'s record, the
     /// rows are judged here.
     pub(crate) fn live_item_to_minted_by(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel) -> Result<Option<LiveBroadcastItem>, KernelError> {
-        Ok(self.live_item_decided(item, client, minter, None)?.ok())
+        Ok(self.live_item_decided(item, client, minter, None, None)?.ok())
     }
 
     /// [`Self::live_item_to_minted_by`], naming why a withheld item is and adding the rows cut from a given one to `cut`.
-    fn live_item_decided(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel, cut: Option<&RowsCut>) -> Result<Result<LiveBroadcastItem, Held>, KernelError> {
+    fn live_item_decided(&self, item: &LiveBroadcastItem, client: &str, minter: &RuntimeKernel, cut: Option<&RowsCut>, step: Option<&BindingContext>) -> Result<Result<LiveBroadcastItem, Held>, KernelError> {
         if !item.addressed_to(Some(client)) {
             tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "client", client, reason = HopReason::NotAddressedToClient.as_str(), "item dropped");
             return Ok(Err((HopReason::NotAddressedToClient, DeclaredKind::None)));
         }
         match self.page_item_for(item, client) {
-            Ok(item) => self.judged_item(item, Some(client), minter, cut).map(Ok),
+            Ok(item) => self.judged_item(item, Some(client), minter, cut, step).map(Ok),
             Err(held) => Ok(Err(held)),
         }
+    }
+
+    /// Judge `item` for `client` as a resumable read (EXEC-CONC-9a), its frame number reserved so no later frame
+    /// overtakes it. `Err` hands `error` back: no host takes such asks, or the client holds no window.
+    /// `Ok(true)`: judged at once; `Ok(false)`: the host holds its asks.
+    fn park_live_judgement(&self, item: &LiveBroadcastItem, client: &str, error: KernelError) -> Result<bool, KernelError> {
+        let Some(told) = self.live_parked_sink() else { return Err(error) };
+        let slot = LIVE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.records.reserve_live(client, slot) {
+            return Err(error);
+        }
+        let job = JudgeWork { item: item.clone(), client: client.to_string(), slot };
+        match self.program_turn().start_live_judgement(job) {
+            Ok(crate::resumable::ResolveProgress::Done(_)) => Ok(true),
+            Ok(crate::resumable::ResolveProgress::Await { continuation, requests }) if !requests.is_empty() => {
+                told(continuation, requests);
+                Ok(false)
+            }
+            // A membership bound to a store driver has no host ask to hand out: refused as before.
+            Ok(crate::resumable::ResolveProgress::Await { .. }) => {
+                self.records.drop_live_slot(client, slot);
+                Err(error)
+            }
+            Err(failed) => {
+                self.records.drop_live_slot(client, slot);
+                Err(KernelError::Internal(failed.to_string()))
+            }
+        }
+    }
+
+    /// One pass of the judgement `job`, its membership reads asked through `step`.
+    pub(super) fn judge_live(&self, job: &JudgeWork, step: &BindingContext) -> Result<Option<LiveBroadcastItem>, KernelError> {
+        Ok(self.live_item_decided(&job.item, &job.client, self, None, Some(step))?.ok())
+    }
+
+    /// The judgement `job` ended: its frame is filled or given up.
+    pub(super) fn finish_live_judgement(&self, job: JudgeWork, judged: Result<Option<LiveBroadcastItem>, KernelError>) {
+        match judged {
+            Ok(Some(item)) => self.records.fill_live(&job.client, job.slot, item),
+            Ok(None) => self.records.drop_live_slot(&job.client, job.slot),
+            Err(error) => self.fail_live_judgement(&job.client, job.slot, error),
+        }
+    }
+
+    pub(crate) fn fail_live_judgement(&self, client: &str, slot: u64, error: KernelError) {
+        self.records.drop_live_slot(client, slot);
+        self.records.fail_live(client, error);
     }
 
     pub(crate) fn anonymous_item(&self, item: LiveBroadcastItem) -> Result<Option<LiveBroadcastItem>, KernelError> {
@@ -473,7 +520,7 @@ impl RuntimeKernel {
             tracing::trace!(target: "almadar:trace:delivery", event = %item.event, emitter = ?item.source.r#trait, receiver = "anonymous", reason = HopReason::NotAddressedOrUnheard.as_str(), "item dropped");
             return Ok(None);
         }
-        self.judged_item(item, None, self, None).map(Some)
+        self.judged_item(item, None, self, None, None).map(Some)
     }
 
     /// The reference a wire item or answer carries for who `ran_as` stepped as.
@@ -486,7 +533,7 @@ impl RuntimeKernel {
         self.run_refs.release(|run| run.holds(session));
     }
 
-    fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel, cut: Option<&RowsCut>) -> Result<LiveBroadcastItem, KernelError> {
+    fn judged_item(&self, mut item: LiveBroadcastItem, client: Option<&str>, minter: &RuntimeKernel, cut: Option<&RowsCut>, step: Option<&BindingContext>) -> Result<LiveBroadcastItem, KernelError> {
         let unjudged = |fault: crate::entity_access::ReadFault| KernelError::Internal(fault.to_string());
         let ran_as = RunViewer::of(item.ran_as_ref.as_deref().and_then(|key| minter.run_refs.get(key)));
         self.emitter_resolves(Some(&item.source), &item.event).map_err(unjudged)?;
@@ -494,7 +541,7 @@ impl RuntimeKernel {
             Some(client) if item.origin_client_id.as_deref() == Some(client) => self.direct_viewer(&ran_as, Some(client), minter)?,
             _ => self.connection_viewer(client)?,
         };
-        let viewer = crate::entity_access::Judge { user: &viewer, program: false, step: None };
+        let viewer = crate::entity_access::Judge { user: &viewer, program: false, step };
         if let Some(dispatch) = item.dispatch.as_mut() {
             self.strip_response_counting(&mut dispatch.response, viewer, cut).map_err(unjudged)?;
             self.strip_payload_counting(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, viewer, cut).map_err(unjudged)?;
@@ -573,9 +620,9 @@ impl RuntimeKernel {
             // One hop per frame and connection; `delivered` means queued in that connection's window.
             feed.push(facts.record(kind, op, None, process));
         };
-        if item.target == crate::effects::LiveTarget::Peers {
+        if item.target == crate::effects::LiveTarget::Peers && !self.live_anonymous.is_empty() {
             let mut gone = 0usize;
-            self.live_anonymous.lock().retain(|window| {
+            self.live_anonymous.write().retain(|window| {
                 let open = window.upgrade().map(|window| window.lock().admit(item.clone())).is_some();
                 gone += usize::from(!open);
                 open
@@ -593,7 +640,7 @@ impl RuntimeKernel {
                 return false;
             }
             let cut = traced.then(RowsCut::default);
-            match self.live_item_decided(item, client, self, cut.as_ref()) {
+            match self.live_item_decided(item, client, self, cut.as_ref(), None) {
                 Ok(Ok(item)) => {
                     let admitted = self.records.admit_live(client, item);
                     decided(client, (!admitted).then_some((HopReason::WindowGone, DeclaredKind::None)), cut);
@@ -603,11 +650,14 @@ impl RuntimeKernel {
                     decided(client, Some(held), None);
                     false
                 }
-                Err(error) => {
-                    tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = HopReason::ViewerOrRowUnjudged.as_str(), "item withheld, failure kept for the stream");
-                    decided(client, Some((HopReason::ViewerOrRowUnjudged, DeclaredKind::None)), None);
-                    self.records.fail_live(client, error)
-                }
+                Err(error) => match self.park_live_judgement(item, client, error) {
+                    Ok(judged) => judged,
+                    Err(error) => {
+                        tracing::debug!(target: "almadar:trace:delivery", event = %item.event, receiver = "client", client = %client, reason = HopReason::ViewerOrRowUnjudged.as_str(), "item withheld, failure kept for the stream");
+                        decided(client, Some((HopReason::ViewerOrRowUnjudged, DeclaredKind::None)), None);
+                        self.records.fail_live(client, error)
+                    }
+                },
             }
         });
         holders
@@ -627,12 +677,10 @@ impl RuntimeKernel {
             let clients = self.live_publish(&item);
             return (vec![item], clients);
         };
-        {
-            let mut orders = self.live_order.lock();
-            let order = orders.entry(span.session.clone()).or_default();
+        self.records.with_live_order(&span.session, true, |order| {
             let released = order.admit(item, &span);
             order.outbound.extend(released);
-        }
+        });
         self.publish_released(&span.session)
     }
 
@@ -641,21 +689,15 @@ impl RuntimeKernel {
     /// answers its items.
     fn publish_released(&self, session: &str) -> (Vec<LiveBroadcastItem>, Vec<String>) {
         let (mut released, mut clients) = (Vec::new(), Vec::new());
-        {
-            let mut orders = self.live_order.lock();
-            let Some(order) = orders.get_mut(session) else { return (released, clients) };
-            if std::mem::replace(&mut order.publishing, true) {
-                return (released, clients);
-            }
+        if self.records.with_live_order(session, false, |order| std::mem::replace(&mut order.publishing, true)) != Some(false) {
+            return (released, clients);
         }
         loop {
-            let next = {
-                let mut orders = self.live_order.lock();
-                let Some(order) = orders.get_mut(session) else { break };
+            let next = self.records.with_live_order(session, false, |order| {
                 let next = order.outbound.pop_front();
                 order.publishing = next.is_some();
                 next
-            };
+            }).flatten();
             let Some(item) = next else { break };
             clients.extend(self.live_publish(&item));
             released.push(item);
@@ -667,12 +709,10 @@ impl RuntimeKernel {
     /// behind it go. Answers the items freed, in seal order, each already published to the clients' windows.
     pub fn live_direct_answered(&self, delta: &crate::effects::FrameDelta) -> Vec<LiveBroadcastItem> {
         let Some(span) = FrameSpan::of_delta(delta) else { return Vec::new() };
-        {
-            let mut orders = self.live_order.lock();
-            let order = orders.entry(span.session.clone()).or_default();
+        self.records.with_live_order(&span.session, true, |order| {
             let freed = order.note_out(span.epoch, span.from, span.to);
             order.outbound.extend(freed);
-        }
+        });
         self.publish_released(&span.session).0
     }
 
@@ -887,10 +927,22 @@ pub struct LiveFrames {
     last: u64,
     sent: u64,
     frames: VecDeque<(u64, LiveBroadcastItem)>,
+    /// Frame numbers held for a judgement still waiting on the host, as `(number, slot)`: no later frame is read past one.
+    judging: Vec<(u64, u64)>,
     /// An unsent frame was dropped to the capacity: the next frame sent is a resync.
     lagged: bool,
     /// An item whose viewer could not be read: the next read is this error.
     failed: Option<KernelError>,
+}
+
+/// Names a reserved frame across windows: a session revived under one id numbers its frames from the start again.
+static LIVE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A live push being judged for one client's window.
+pub(crate) struct JudgeWork {
+    pub(crate) item: LiveBroadcastItem,
+    pub(crate) client: String,
+    pub(crate) slot: u64,
 }
 
 /// The versioned frame span a dispatch push or a direct response carries: its session, epoch and `from`/`to`.
@@ -1030,14 +1082,39 @@ fn or_resync<T>(written: Result<T, ValueSerializeError>, id: Option<&str>, sessi
 
 impl LiveFrames {
     pub fn new(boot: &str, capacity: usize) -> Self {
-        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), lagged: false, failed: None }
+        Self { boot: boot.to_string(), capacity, last: 0, sent: 0, frames: VecDeque::new(), judging: Vec::new(), lagged: false, failed: None }
     }
 
-    /// Number `item` as the client's next frame. Past the capacity the oldest frame goes; one never sent marks the
-    /// client lagged, and its next frame is a resync.
-    pub fn admit(&mut self, item: LiveBroadcastItem) {
+    /// Hold the next frame number for the judgement `slot`.
+    pub(super) fn reserve(&mut self, slot: u64) {
         self.last += 1;
-        self.frames.push_back((self.last, item));
+        self.judging.push((self.last, slot));
+    }
+
+    fn take_slot(&mut self, slot: u64) -> Option<u64> {
+        let at = self.judging.iter().position(|(_, held)| *held == slot)?;
+        Some(self.judging.remove(at).0)
+    }
+
+    /// The judged item of `slot`, at the number it was reserved.
+    pub(super) fn fill(&mut self, slot: u64, item: LiveBroadcastItem) {
+        let Some(n) = self.take_slot(slot) else { return };
+        let at = self.frames.partition_point(|frame| frame.0 < n);
+        self.frames.insert(at, (n, item));
+        self.trim();
+    }
+
+    pub(super) fn drop_slot(&mut self, slot: u64) {
+        self.take_slot(slot);
+    }
+
+    /// The session ended with judgements waiting: none fills this window any more, and a reopen resyncs.
+    pub(super) fn abandon_judging(&mut self) {
+        self.lagged |= !self.judging.is_empty();
+        self.judging.clear();
+    }
+
+    fn trim(&mut self) {
         while self.frames.len() > self.capacity {
             if let Some((n, _)) = self.frames.pop_front() {
                 if n > self.sent {
@@ -1046,6 +1123,14 @@ impl LiveFrames {
                 }
             }
         }
+    }
+
+    /// Number `item` as the client's next frame. Past the capacity the oldest frame goes; one never sent marks the
+    /// client lagged, and its next frame is a resync.
+    pub fn admit(&mut self, item: LiveBroadcastItem) {
+        self.last += 1;
+        self.frames.push_back((self.last, item));
+        self.trim();
     }
 
     /// Keeps the first failure no stream has read.
@@ -1095,6 +1180,9 @@ impl LiveFrames {
         }
         let at = self.frames.partition_point(|frame| frame.0 <= cursor);
         let (n, item) = self.frames.get(at).cloned()?;
+        if self.judging.iter().any(|(held, _)| *held > cursor && *held < n) {
+            return None;
+        }
         self.sent = self.sent.max(n);
         let sent = self.sent;
         while self.frames.front().is_some_and(|frame| frame.0 + SENT_KEPT <= sent) {
@@ -1109,7 +1197,7 @@ impl LiveFrames {
 
     /// Whether a frame or a failure is held that no stream has been given.
     pub fn has_unsent(&self) -> bool {
-        self.failed.is_some() || self.frames.back().is_some_and(|frame| frame.0 > self.sent)
+        self.failed.is_some() || self.lagged || self.frames.back().is_some_and(|frame| frame.0 > self.sent)
     }
 }
 

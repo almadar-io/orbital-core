@@ -5092,3 +5092,229 @@ mod settled_2;
 mod settled_3;
 mod settled_4;
 mod settled_5;
+
+/// EXEC-DIST-7: a second answer that lands while a fold's run is parked waits for that fold to finish.
+#[test]
+fn an_answer_waits_while_a_fold_is_parked() {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let (leg_a, ask) = leg_a_open(&port);
+    let parked = crate::embed::FoldSlot::default();
+    port.kernel().holding(std::sync::Arc::clone(&parked));
+    let outs = answer(&port, ask, answer_of_leg_a());
+    assert!(done_at(&outs, leg_a).is_none(), "{outs:#?}");
+    *parked.lock() = Some(Err("landed".into()));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(done_at(&outs, leg_a).is_some(), "{outs:#?}");
+}
+
+/// A host that cannot answer an `os/` ask on the port's thread, so the run that asked parks; asked again off that thread,
+/// it answers once the test releases it.
+struct SlowGpu {
+    port_thread: std::thread::ThreadId,
+    asked: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    freed: Mutex<std::sync::mpsc::Sender<()>>,
+}
+
+impl crate::resumable::DirectOs for SlowGpu {
+    fn ask(&self, _: crate::resumable::IoRequest, _: Option<crate::resumable::CallSite>) -> Option<crate::resumable::IoAnswer> {
+        if std::thread::current().id() == self.port_thread {
+            return None;
+        }
+        let _ = self.asked.lock().send(());
+        let _ = self.release.lock().recv_timeout(PARK_LIMIT);
+        let device = serde_json::json!({ "device": 1, "features": [], "limits": {} });
+        let device: orbital_core_base::value::Value = from_json_value(&device).unwrap();
+        Some(crate::resumable::IoAnswer::Os(Ok(device.into())))
+    }
+}
+
+impl Drop for SlowGpu {
+    fn drop(&mut self) {
+        let _ = self.freed.lock().send(());
+    }
+}
+
+const PARK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn parking_fold_schema() -> OrbitalSchema {
+    from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1,
+        "osGrants": { "gpu": [{ "target": "device:1048576", "kinds": ["open"] }] },
+        "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Run", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Saver", "linkedEntity": "Run", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE", "effects": [["persist", "create", "Run", {}]] }] } },
+                { "name": "Host", "linkedEntity": "Run", "dispatch": "client",
+                  "listens": [{ "event": "OPENED", "triggers": "OPEN", "source": { "kind": "trait", "trait": "Saver" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "OPEN", "effects": [
+                          ["render-ui", "main", { "type": "typography", "content": "opening" }],
+                          ["gpu/device-open", {}, { "emit": { "success": "GOT", "failure": "BAD" } }]] },
+                      { "from": "idle", "to": "idle", "event": "GOT", "effects": [
+                          ["render-ui", "main", { "type": "typography", "content": "got" }], ["emit", "KICK", {}]] },
+                      { "from": "idle", "to": "idle", "event": "BAD", "effects": [] }] } },
+                { "name": "Logger", "linkedEntity": "Run",
+                  "listens": [{ "event": "KICK", "triggers": "LOG", "source": { "kind": "trait", "trait": "Host" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "LOG", "effects": [["persist", "create", "Run", {}]] }] } },
+                { "name": "Clicker", "linkedEntity": "Run", "dispatch": "client",
+                  "ticks": [{ "name": "beat", "interval": 1000, "effects": [["set", "@entity.id", "beaten"]] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "CLICK", "effects": [["render-ui", "side", { "type": "typography", "content": "clicked" }]] }] } }
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+struct ParkedFold {
+    port: ClientPort,
+    first: u64,
+    second: u64,
+    second_ask: u64,
+    /// What the port handed out from the first answer up to the park.
+    before: Vec<ClientOut>,
+    release: std::sync::mpsc::Sender<()>,
+    landed: std::sync::mpsc::Receiver<()>,
+    freed: std::sync::mpsc::Receiver<()>,
+}
+
+/// Two requests out; the first one's answer folds into a run that waits on the host.
+fn parked_fold() -> ParkedFold {
+    let port = ClientPort::new(parking_fold_schema(), "port-test").unwrap();
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (freed_tx, freed) = std::sync::mpsc::channel();
+    let (landed_tx, landed) = std::sync::mpsc::channel();
+    let landed_tx = Mutex::new(landed_tx);
+    port.kernel().embedded().kernel().set_direct_os(Some(Arc::new(SlowGpu {
+        port_thread: std::thread::current().id(),
+        asked: Mutex::new(asked),
+        release: Mutex::new(released),
+        freed: Mutex::new(freed_tx),
+    })));
+    port.kernel().embedded().on_landed(Arc::new(move || {
+        let _ = landed_tx.lock().send(());
+    }));
+    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
+    port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: ["Saver", "Host", "Logger", "Clicker"].map(String::from).to_vec() });
+    port.post(ClientIn::Wake);
+    port.run(0);
+    assert_eq!(wakes(&taken(&port)).last(), Some(&Some(1_000)), "control: the page's beat is named");
+    let save = || ClientIn::Dispatch { trait_name: "Saver".into(), entity_id: None, event: "SAVE".into(), payload: None };
+    let first = port.post(save());
+    let second = port.post(save());
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    let opened = EventResponse {
+        success: true,
+        emitted_events: vec![orbital_core_base::bus_event::EmittedEvent {
+            external: None,
+            event: "OPENED".to_string(),
+            payload: None,
+            source: Some(orbital_core_base::bus_event::BusEventSource { r#trait: Some("Saver".to_string()), orbital: Some("Main".to_string()), ..Default::default() }),
+        }],
+        ..Default::default()
+    };
+    let before = answer(&port, asks[0], as_http(Ok(opened)));
+    was_asked.recv_timeout(PARK_LIMIT).expect("control: the fold's run asked the host off the port's thread");
+    assert!(port.kernel().fold_parked(), "control: the fold is parked: {before:#?}");
+    landed.try_iter().for_each(drop);
+    ParkedFold { port, first, second, second_ask: asks[1], before, release, landed, freed }
+}
+
+/// Release the host and drain until the parked fold has landed.
+fn land(parked: &ParkedFold) -> Vec<ClientOut> {
+    parked.release.send(()).unwrap();
+    let mut outs = Vec::new();
+    while parked.port.kernel().fold_parked() {
+        parked.landed.recv_timeout(PARK_LIMIT).expect("the host's answer wakes the port");
+        parked.port.run(0);
+        outs.extend(taken(&parked.port));
+    }
+    parked.port.run(0);
+    outs.extend(taken(&parked.port));
+    outs
+}
+
+fn folded_at(outs: &[ClientOut], input: u64) -> Option<usize> {
+    outs.iter().position(|out| matches!(out, ClientOut::Folded { input: i, .. } | ClientOut::Done { input: i, .. } if *i == input))
+}
+
+/// EXEC-CONC-9a, EXEC-DIST-7: a fold whose run waits on the host keeps what it painted and what it owes the host, and the
+/// next answer folds after it.
+#[test]
+fn a_fold_parked_on_the_host_keeps_its_paints_and_legs_and_the_next_answer_folds_after_it() {
+    let parked = parked_fold();
+    let during = answer(&parked.port, parked.second_ask, ok_answer());
+    assert!(folded_at(&during, parked.second).is_none(), "{during:#?}");
+    assert!(parked.port.kernel().fold_parked(), "control: still parked");
+    let mut outs = parked.before.clone();
+    outs.extend(during);
+    outs.extend(land(&parked));
+    let painted = format!("{outs:?}");
+    assert!(painted.contains("opening") && painted.contains("got"), "both paints of the run reach the host: {outs:#?}");
+    let first = folded_at(&outs, parked.first).expect("the first answer folds");
+    let second = folded_at(&outs, parked.second).expect("the second answer folds");
+    assert!(first < second, "{outs:#?}");
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Failed { .. })), "{outs:#?}");
+    let owed = posted_asks(&outs);
+    assert_eq!(owed.len(), 1, "the fold's own leg is posted once: {outs:#?}");
+    let after = answer(&parked.port, owed[0], ok_answer());
+    assert!(done_at(&after, parked.first).is_some(), "{after:#?}");
+}
+
+/// ONE PROCESS: the parked run holds its process, so a click on it is handled once the fold has landed.
+#[test]
+fn a_click_during_a_parked_fold_is_handled_after_it() {
+    let parked = parked_fold();
+    let click = parked.port.post(ClientIn::Dispatch { trait_name: "Clicker".into(), entity_id: None, event: "CLICK".into(), payload: None });
+    parked.port.run(0);
+    let during = taken(&parked.port);
+    assert!(!format!("{during:?}").contains("clicked"), "{during:#?}");
+    assert!(parked.port.kernel().fold_parked(), "control: still parked");
+    let mut outs = during;
+    outs.extend(land(&parked));
+    let got = outs.iter().position(|out| format!("{out:?}").contains("got")).expect("the fold paints");
+    let clicked = outs.iter().position(|out| format!("{out:?}").contains("clicked")).expect("the click paints");
+    assert!(got < clicked, "{outs:#?}");
+    assert!(!outs.iter().any(|out| matches!(out, ClientOut::Failed { input, .. } if *input == click)), "{outs:#?}");
+}
+
+/// EXEC-CONC-2: a tick that comes due while a fold is parked asks for no wake (the port could not run it), and is asked for
+/// again once the fold has landed.
+#[test]
+fn a_tick_due_during_a_parked_fold_names_no_wake_until_it_lands() {
+    let parked = parked_fold();
+    for now in [5_000, 5_001, 9_000] {
+        parked.port.post(ClientIn::Wake);
+        parked.port.run(now);
+        assert!(wakes(&taken(&parked.port)).iter().all(Option::is_none), "at {now} ms");
+    }
+    parked.release.send(()).unwrap();
+    let mut outs = Vec::new();
+    while parked.port.kernel().fold_parked() {
+        parked.landed.recv_timeout(PARK_LIMIT).expect("the host's answer wakes the port");
+        parked.port.run(9_001);
+        outs.extend(taken(&parked.port));
+    }
+    parked.port.run(9_001);
+    outs.extend(taken(&parked.port));
+    assert!(wakes(&outs).iter().any(Option::is_some), "the beat is asked for again: {outs:#?}");
+}
+
+/// Dropping a port whose fold is parked frees the kernel once the host has answered: nothing holds it in a cycle.
+#[test]
+fn dropping_a_port_with_a_parked_fold_frees_its_kernel() {
+    let ParkedFold { port, release, freed, .. } = parked_fold();
+    let kernel = Arc::downgrade(&port.kernel().embedded().kernel_arc());
+    drop(port);
+    release.send(()).unwrap();
+    freed.recv_timeout(PARK_LIMIT).expect("the kernel drops its host");
+    assert!(kernel.upgrade().is_none());
+}

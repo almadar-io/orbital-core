@@ -364,7 +364,8 @@ fn leaving_server() -> (EmbeddedServer, std::sync::Arc<InMemoryEntityCache>) {
         "name": "ChannelMember", "persistence": "persistent",
         "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
                    { "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }],
-        "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture", "delete": "test fixture" }
+        "delete_policy": true,
+        "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture" }
     }]);
     orbital["traits"][0]["stateMachine"]["transitions"] = json!([
         arm("LEAVE_AND_CLOSE", json!([leave.clone(), close.clone()])),

@@ -212,8 +212,8 @@ fn control_a_let_whose_body_ran_nothing_is_skipped_with_an_empty_nested_trace() 
 fn a_rendering_step_reads_its_entitys_field_stamps_from_the_program_not_a_rebuild() {
     let kernel = nested_kernel();
     kernel.program_turn().process_event("Runner", None, "PAINT", Value::Null).unwrap();
-    let first = kernel.program().field_stamps.read().get("Doc").cloned().flatten().expect("the first render keeps the entity's stamps");
+    let first = kernel.program().facts.field_stamps.get("Doc").and_then(|slot| slot.get()).cloned().flatten().expect("the first render keeps the entity's stamps");
     kernel.program_turn().process_event("Runner", None, "PAINT", Value::Null).unwrap();
-    let again = kernel.program().field_stamps.read().get("Doc").cloned().flatten().expect("kept");
+    let again = kernel.program().facts.field_stamps.get("Doc").and_then(|slot| slot.get()).cloned().flatten().expect("kept");
     assert!(Arc::ptr_eq(&first, &again), "the second render reuses the stamps");
 }

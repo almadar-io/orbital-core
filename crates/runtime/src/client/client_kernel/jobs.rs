@@ -5,10 +5,12 @@
 use std::prelude::v1::*;
 
 use super::legs::Answer;
-use super::ClientKernel;
+use super::{folded, ClientKernel, Folded};
 use crate::client::bridge::{resync_leg, ByTopology, HostTopology, PlannedLeg};
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventRequest, EventResponse, LegResidence, MountSeed, TransitionRejection};
+use crate::embed::wire::AppliedWire;
+use crate::embed::FoldSlot;
 use crate::kernel::hop::HopFacts;
 use crate::kernel::{FramesResync, HopKind, OpId};
 use orbital_core_base::value::Value;
@@ -69,8 +71,26 @@ pub(crate) struct Post {
 pub(crate) enum Advance {
     /// Make these requests (possibly none); the job goes on with their answers.
     Post(Vec<Post>),
+    /// A fold's run parked: the job goes on once it lands.
+    Folding,
     /// The job is over: the responses it settled, in order, or the first request that failed.
     Done(Result<Vec<EventResponse>, BridgeError>),
+}
+
+/// What a job does with a fold that landed.
+type Then = Box<dyn FnOnce(&mut Job, &ClientKernel, AppliedWire, &mut Vec<Post>) -> Result<(), BridgeError> + Send>;
+
+/// A fold the job began and has not read, and the request whose answer it folds.
+struct Pending {
+    slot: FoldSlot,
+    asked: Option<Asked>,
+    then: Then,
+}
+
+struct Asked {
+    orbital: String,
+    part: usize,
+    flight: Option<u64>,
 }
 
 /// One response the job settles, and how many requests still fold into it.
@@ -94,6 +114,7 @@ pub(crate) struct Job {
     /// The orbital of the failure [`Advance::Done`] names.
     failed_on: Option<String>,
     op: Option<OpId>,
+    pending: Option<Pending>,
 }
 
 /// The kernel that answered, and the flight the answered job settles.
@@ -115,7 +136,26 @@ impl Job {
             failed: VecDeque::new(),
             failed_on: None,
             op: None,
+            pending: None,
         }
+    }
+
+    /// A job that opens with what the fold behind `slot` made.
+    pub(super) fn folding(slot: FoldSlot, then: impl FnOnce(&mut Job, &ClientKernel, AppliedWire, &mut Vec<Post>) -> Result<(), BridgeError> + Send + 'static) -> Self {
+        let mut job = Self::new(None, Vec::new());
+        job.pending = Some(Pending { slot, asked: None, then: Box::new(then) });
+        job
+    }
+
+    /// What a [`Self::folding`] job settles and runs, once its fold has landed.
+    pub(super) fn open(&mut self, settled: EventResponse, units: Vec<Unit>, surfaced: Vec<TransitionRejection>) {
+        self.parts.push_back(Part { settled, out: 0 });
+        self.units.extend(units);
+        self.surfaced = surfaced;
+    }
+
+    pub(super) fn is_folding(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub(crate) fn under(mut self, op: Option<OpId>) -> Self {
@@ -125,12 +165,6 @@ impl Job {
 
     pub(crate) fn op(&self) -> Option<OpId> {
         self.op
-    }
-
-    /// This job with `surfaced` as the rejections its folds surfaced so far.
-    pub(crate) fn surfaced(mut self, surfaced: Vec<TransitionRejection>) -> Self {
-        self.surfaced = surfaced;
-        self
     }
 
     /// The folds' additions since the last call, in order; the job's end carries the rest.
@@ -156,6 +190,9 @@ impl Job {
     /// Run units until one waits for an answer, or the job is over.
     pub(crate) fn advance(&mut self, client: &ClientKernel) -> Advance {
         let mut posts = Vec::new();
+        if !self.resume(client, &mut posts) {
+            return if posts.is_empty() { Advance::Folding } else { Advance::Post(posts) };
+        }
         while let Some(unit) = self.next_unit() {
             if let Err(e) = self.run(client, unit, &mut posts) {
                 self.failed.push_back((None, e));
@@ -183,25 +220,64 @@ impl Job {
             Ask::Leg(LegAsk { part, .. }) | Ask::Frames { part, .. } => *part,
         };
         let mut posts = Vec::new();
+        // A fold that landed on another thread since the port last looked is read before this answer begins its own.
+        self.resume(client, &mut posts);
         let folded = answer.and_then(|answer| match ask {
-            Ask::Leg(asked) => self.leg_answered(client, by, orbital, asked, answer, &mut posts),
-            Ask::Frames { rerender, .. } => self.frames_answered(client, by, part, answer, rerender),
-        });
-        if let Err(e) = folded {
-            self.failed.push_back((Some(orbital.to_string()), e));
-            // The last answer that could close a gap is not coming, so no fold will ask for it (EXEC-DIST-7).
-            if let Some(gap) = (!client.embedded.fold_order().open_before(by.flight)).then(|| client.embedded.kernel().frames_gap()).flatten() {
-                posts.push(self.frames(client, orbital, &gap, part, true));
+            Ask::Leg(asked) => {
+                self.leg_answered(client, by, orbital, asked, answer);
+                Ok(())
             }
+            Ask::Frames { rerender, .. } => {
+                self.frames_answered(client, by, part, answer, rerender);
+                Ok(())
+            }
+        });
+        let asked = Asked { orbital: orbital.to_string(), part, flight: by.flight };
+        match (folded, self.pending.as_mut()) {
+            (Ok(()), Some(pending)) => pending.asked = Some(asked),
+            (folded, _) => self.settle_ask(client, asked, folded, &mut posts),
         }
-        self.part(part).out -= 1;
         match self.advance(client) {
             Advance::Post(more) => {
                 posts.extend(more);
                 Advance::Post(posts)
             }
+            Advance::Folding if !posts.is_empty() => Advance::Post(posts),
             done => done,
         }
+    }
+
+    /// One request's answer is folded, or failed.
+    fn settle_ask(&mut self, client: &ClientKernel, asked: Asked, folded: Result<(), BridgeError>, posts: &mut Vec<Post>) {
+        let Asked { orbital, part, flight } = asked;
+        if let Err(e) = folded {
+            self.failed.push_back((Some(orbital.clone()), e));
+            // The last answer that could close a gap is not coming, so no fold will ask for it (EXEC-DIST-7).
+            if let Some(gap) = (!client.embedded.fold_order().open_before(flight)).then(|| client.embedded.kernel().frames_gap()).flatten() {
+                posts.push(self.frames(client, &orbital, &gap, part, true));
+            }
+        }
+        self.part(part).out -= 1;
+    }
+
+    /// Read the fold the job waits on; false while its run is still parked.
+    fn resume(&mut self, client: &ClientKernel, posts: &mut Vec<Post>) -> bool {
+        let Some(pending) = self.pending.take() else { return true };
+        let Some(landed) = client.take_fold(&pending.slot) else {
+            self.pending = Some(pending);
+            return false;
+        };
+        let Pending { asked, then, .. } = pending;
+        let folded = landed.map_err(BridgeError::Server).and_then(|applied| then(self, client, applied, posts));
+        match (asked, folded) {
+            (Some(asked), folded) => self.settle_ask(client, asked, folded, posts),
+            (None, Err(e)) => {
+                self.failed.push_back((None, e));
+                self.units.clear();
+            }
+            (None, Ok(())) => {}
+        }
+        true
     }
 
     /// Whether a request of this job is out.
@@ -330,15 +406,22 @@ impl Job {
     }
 
     /// Fold one leg's answer; the frames it found missing and the legs it owes are asked for now.
-    fn leg_answered(&mut self, client: &ClientKernel, by: AnsweredBy, orbital: &str, asked: LegAsk, answer: EventResponse, posts: &mut Vec<Post>) -> Result<(), BridgeError> {
+    fn leg_answered(&mut self, client: &ClientKernel, by: AnsweredBy, orbital: &str, asked: LegAsk, answer: EventResponse) {
         let LegAsk { part, already, client_id } = asked;
+        let already: Arc<HashSet<(String, String)>> = Arc::new(already.into_iter().collect());
+        let ops = answer.frames.as_ref().map(|frames| frames.ops.len() as u32);
+        let (answer, slot) = client.fold(self.op, &Arc::new(answer), &already, by.from, by.flight);
+        let orbital = orbital.to_string();
+        let then: Then = Box::new(move |job, client, applied, posts| {
+            job.leg_folded(client, &orbital, part, client_id, folded(&answer, &already, applied), ops, posts)
+        });
+        self.pending = Some(Pending { slot, asked: None, then });
+    }
+
+    fn leg_folded(&mut self, client: &ClientKernel, orbital: &str, part: usize, client_id: Option<String>, mut folded: Folded, ops: Option<u32>, posts: &mut Vec<Post>) -> Result<(), BridgeError> {
         let turn = client.embedded.kernel().program_turn();
         let _op = self.op.map(|op| turn.enter_op(op));
-        let already: Arc<HashSet<(String, String)>> = Arc::new(already.into_iter().collect());
-        let answer = Arc::new(answer);
-        let mut folded = client.fold(self.op, &answer, &already, by.from, by.flight)?;
-        let applied = answer.frames.as_ref().map(|frames| frames.ops.len() as u32);
-        client.hop(HopKind::Applied, self.op, HopFacts { name: Some(orbital), ops: applied, ..Default::default() });
+        client.hop(HopKind::Applied, self.op, HopFacts { name: Some(orbital), ops, ..Default::default() });
         self.surfaced.append(&mut folded.surfaced);
         if folded.resync.is_none() {
             folded.addition.fold_rerenders(&turn.rerender_stale());
@@ -357,13 +440,22 @@ impl Job {
         asked
     }
 
-    fn frames_answered(&mut self, client: &ClientKernel, by: AnsweredBy, part: usize, answer: EventResponse, rerender: bool) -> Result<(), BridgeError> {
-        let mut addition = None;
-        if answer.success {
-            let mut folded = client.fold(self.op, &Arc::new(answer), &Arc::default(), by.from, by.flight)?;
-            self.surfaced.append(&mut folded.surfaced);
-            addition = Some(folded.addition);
+    fn frames_answered(&mut self, client: &ClientKernel, by: AnsweredBy, part: usize, answer: EventResponse, rerender: bool) {
+        if !answer.success {
+            return self.frames_folded(client, part, None, rerender);
         }
+        let already = Arc::default();
+        let (answer, slot) = client.fold(self.op, &Arc::new(answer), &already, by.from, by.flight);
+        let then: Then = Box::new(move |job, client, applied, _| {
+            let mut folded = folded(&answer, &already, applied);
+            job.surfaced.append(&mut folded.surfaced);
+            job.frames_folded(client, part, Some(folded.addition), rerender);
+            Ok(())
+        });
+        self.pending = Some(Pending { slot, asked: None, then });
+    }
+
+    fn frames_folded(&mut self, client: &ClientKernel, part: usize, mut addition: Option<EventResponse>, rerender: bool) {
         if rerender {
             let turn = client.embedded.kernel().program_turn();
             let _op = self.op.map(|op| turn.enter_op(op));
@@ -372,6 +464,5 @@ impl Job {
         if let Some(addition) = addition {
             self.add(part, addition);
         }
-        Ok(())
     }
 }

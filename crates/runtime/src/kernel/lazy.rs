@@ -65,7 +65,7 @@ pub(super) struct Stub {
     orbital: String,
     file: String,
     pages: Vec<StubPage>,
-    traits: Vec<orbital_core_base::schema::types::LazyTrait>,
+    pub(super) traits: Vec<orbital_core_base::schema::types::LazyTrait>,
     browser_stores: std::collections::BTreeMap<String, String>,
 }
 
@@ -161,6 +161,13 @@ fn joined(importer_file: &str, orb_ref: &str) -> String {
         Some((dir, _)) => format!("{dir}/{orb_ref}"),
         None => orb_ref.to_string(),
     }
+}
+
+/// The listens of the host-run traits this kernel does not hold: of an orbital not loaded yet, or left out of a client's
+/// program.
+pub(super) fn unheld_host_listens(program: &ProgramSnapshot) -> impl Iterator<Item = &orbital_core_base::schema::ListenDefinition> {
+    let pending = program.lazy_pending.iter().flat_map(|stub| &stub.traits).filter(|t| t.dispatch_mode != DispatchMode::HybridClientOnly);
+    pending.flat_map(|t| &t.listens).chain(program.server_listens.iter().map(|server| &server.listen))
 }
 
 /// Whether a pending stub of `program` holds `trait_name`'s listeners.
@@ -312,7 +319,11 @@ impl RuntimeKernel {
 
     /// The dispatch mode a pending lazy trait declared, `None` for a trait no pending stub owns.
     pub(crate) fn lazy_trait_mode(&self, trait_name: &str) -> Option<DispatchMode> {
-        self.program().lazy_pending.iter().find_map(|s| {
+        Self::lazy_trait_mode_in(&self.program(), trait_name)
+    }
+
+    pub(super) fn lazy_trait_mode_in(program: &ProgramSnapshot, trait_name: &str) -> Option<DispatchMode> {
+        program.lazy_pending.iter().find_map(|s| {
             s.traits
                 .iter()
                 .find(|t| t.name == trait_name)
@@ -327,7 +338,11 @@ impl RuntimeKernel {
 
     /// The traits pending lazy orbitals list on a route page.
     pub(super) fn lazy_routed_traits(&self) -> Vec<String> {
-        pending_route_pages(&self.program()).flat_map(|(_, page)| page.places.iter().cloned()).collect()
+        Self::lazy_routed_traits_of(&self.program())
+    }
+
+    pub(super) fn lazy_routed_traits_of(program: &ProgramSnapshot) -> Vec<String> {
+        pending_route_pages(program).flat_map(|(_, page)| page.places.iter().cloned()).collect()
     }
 
     /// The lazy source and observer of `parent` (a fork's); the stubs come with its program.

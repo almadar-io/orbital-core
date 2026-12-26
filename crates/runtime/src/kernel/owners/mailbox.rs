@@ -132,6 +132,55 @@ impl OwnerMessage {
         }
     }
 
+    /// The trait whose step this message asks for, when it names one.
+    fn named_trait(&self) -> Option<&str> {
+        use super::viewer_dispatch::DispatchNameRef as Name;
+        match self {
+            OwnerMessage::Deliver(sent) => Some(sent.trait_name()),
+            OwnerMessage::Call(unit, _) => Some(unit.trait_name()),
+            OwnerMessage::Tick { trait_name, .. } | OwnerMessage::DueTick { trait_name, .. } => Some(trait_name),
+            OwnerMessage::Dispatch(message) => match message.dispatch.start.name() {
+                Name::Event { trait_name, .. } | Name::Tick { trait_name, .. } => Some(trait_name),
+                Name::Each { .. } | Name::Announce { .. } | Name::Mount { .. } | Name::Seeds | Name::Kernel(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The line that chose `to` for this message, as its hop names it: the trait's owner line when `to` is of the class
+    /// it declares; mechanics for the rest of work already placed; none where no line chose it.
+    pub(super) fn chosen_by<'a>(&'a self, program: &'a crate::kernel::program_snapshot::ProgramSnapshot, to: &ProcessId) -> crate::kernel::hop::DeclaredByRef<'a> {
+        use super::OwnerClass;
+        use crate::kernel::hop::{DeclaredByRef, DeclaredKind};
+        let Some(trait_name) = self.named_trait() else {
+            let kind = match self {
+                OwnerMessage::Completion(_)
+                | OwnerMessage::Continue(..)
+                | OwnerMessage::EndSession { .. }
+                | OwnerMessage::Pass(_)
+                | OwnerMessage::HostRun { .. }
+                | OwnerMessage::Answer { .. }
+                | OwnerMessage::Drop { .. } => DeclaredKind::Mechanics,
+                _ => DeclaredKind::None,
+            };
+            return DeclaredByRef { kind, ..Default::default() };
+        };
+        let named = |kind, page| DeclaredByRef { kind, trait_name: Some(trait_name), page, ..Default::default() };
+        if matches!(to, ProcessId::StoreCall(_)) {
+            return named(DeclaredKind::StoreDriver, None);
+        }
+        let declared_class = matches!(
+            (program.owner_classes.get(trait_name), to),
+            (Some(OwnerClass::Shared), ProcessId::Program) | (Some(OwnerClass::Session), ProcessId::Session(_)) | (Some(OwnerClass::Row), ProcessId::Row(..))
+        );
+        match program.owner_lines.get(trait_name).filter(|_| declared_class) {
+            Some(line) => named(line.kind, line.page.as_deref()),
+            // Every due tick is the program's to fire (EXEC-TICK-9).
+            None if matches!(self, OwnerMessage::DueTick { .. }) => named(DeclaredKind::Tick, None),
+            None => DeclaredByRef::default(),
+        }
+    }
+
     /// The message's kind, as a hop names it.
     pub(super) fn kind_name(&self) -> &'static str {
         match self {

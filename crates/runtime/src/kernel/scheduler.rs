@@ -17,6 +17,7 @@ pub(crate) use host_drive::{drain_if_outside_turn, drain_posted, drive, outcome,
 pub(crate) mod host_wait;
 pub(crate) mod pick;
 pub(crate) mod serve;
+pub(crate) mod spares;
 
 /// The kernel's monotonic clock in nanoseconds; zero where the host has none.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

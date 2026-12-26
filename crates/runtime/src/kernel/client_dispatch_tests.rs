@@ -2585,6 +2585,27 @@ fn the_stored_owner_class_is_the_declared_placement() {
     assert_eq!(stored(route), Some(OwnerClass::Session), "route page");
 }
 
+// EXEC-TRACE-3
+#[test]
+fn the_stored_owner_line_is_the_line_that_placed_the_trait() {
+    use crate::kernel::DeclaredKind;
+    let stored = |schema: OrbitalSchema| {
+        let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+        kernel.register_schema(schema).unwrap();
+        kernel.program().owner_lines.get("Claimer").map(|line| (line.kind, line.page.is_some()))
+    };
+    let mut keyed = serde_json::to_value(server_create_schema()).unwrap();
+    keyed["orbitals"][1]["traits"][0]["listens"][0]["key"] = serde_json::json!("@payload.id");
+    let mut endpoint = serde_json::to_value(server_create_schema()).unwrap();
+    endpoint["orbitals"][1]["pages"][0]["protocol"] = serde_json::json!("http");
+
+    assert_eq!(stored(server_create_schema()), Some((DeclaredKind::PagePlacement, true)), "boot page");
+    assert_eq!(stored(from_json_value(&keyed).unwrap()), Some((DeclaredKind::PerKey, false)), "keyed");
+    assert_eq!(stored(from_json_value(&endpoint).unwrap()), Some((DeclaredKind::PagePlacement, true)), "http endpoint page");
+    assert_eq!(stored(server_create_schema_owned("program", None)), Some((DeclaredKind::StepOwner, false)), "stepOwner program");
+    assert_eq!(stored(server_create_schema_owned("viewer", None)), Some((DeclaredKind::StepOwner, false)), "stepOwner viewer");
+}
+
 #[test]
 fn registering_a_program_again_replaces_the_stored_owner_class() {
     use crate::kernel::owners::OwnerClass;

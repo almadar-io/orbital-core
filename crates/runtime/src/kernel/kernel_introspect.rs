@@ -38,7 +38,7 @@ pub(super) struct KernelState {
     /// The registered program: its os grants answer each read, and a declared `kernel` grant turns the reads on.
     program: super::program_snapshot::ProgramSlot,
     /// The kernel's open guests, which `kernel/step` steps (EXEC-METAL-7).
-    guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
+    guests: std::sync::Weak<super::guests::GuestTable>,
     /// The kernel this is the step reader of, which `kernel/step "self"` steps; set once the kernel is shared.
     owner: std::sync::OnceLock<std::sync::Weak<RuntimeKernel>>,
     /// The scratch of every unit a turn of this kernel steps now, one entry per unit entered; the introspection counts
@@ -126,7 +126,7 @@ impl KernelState {
     pub(super) fn new(
         io: Arc<IoPort>,
         program: super::program_snapshot::ProgramSlot,
-        guests: std::sync::Weak<RwLock<HashMap<String, super::guests::GuestSession>>>,
+        guests: std::sync::Weak<super::guests::GuestTable>,
     ) -> Self {
         Self { io, program, guests, owner: std::sync::OnceLock::new(), live: orbital_core_base::sync::Mutex::new(Vec::new()), step_restores: Default::default(), step_ends: Default::default(), program_ask: Arc::new(StepAsk { asker: None, authority: true }) }
     }
@@ -1654,7 +1654,7 @@ impl crate::kernel::Turn<'_> {
                 if row != crate::process_result::RUNTIME_SINGLETON {
                     self.create_keyed_row(trait_name, row)?;
                 }
-                let entity_type = self.kernel().program().trait_definitions.get(trait_name).and_then(|d| d.linked_entity.clone());
+                let entity_type = self.program().trait_definitions.get(trait_name).and_then(|d| d.linked_entity.clone());
                 self.unframed_trait_entity(trait_name, entity_type.as_deref().unwrap_or(trait_name), row).to_value()
             }
         };
@@ -1688,12 +1688,12 @@ impl crate::kernel::Turn<'_> {
             .ok_or_else(|| no_guest_trait(input.trait_name))?;
         // The row enters as native dispatch's intake renders it: declared instants in the `.mmmZ` form.
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(input.trait_name);
-        if let Some(canonical) = input.entity.as_ref().and_then(|row| super::row_intake::RowCheck { program: &self.kernel().program() }.canonical_row(entity_type, row)) {
+        if let Some(canonical) = input.entity.as_ref().and_then(|row| super::row_intake::RowCheck { program: &self.program() }.canonical_row(entity_type, row)) {
             input.entity = Some(canonical);
         }
         if let Some(row) = input.entity.as_ref() {
             let id = input.entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
-            if let Some(misfit) = (super::row_intake::RowCheck { program: &self.kernel().program() }).misfit(entity_type, id, row) {
+            if let Some(misfit) = (super::row_intake::RowCheck { program: &self.program() }).misfit(entity_type, id, row) {
                 return Err(misfit);
             }
         }
@@ -2007,7 +2007,7 @@ impl crate::kernel::Turn<'_> {
     /// The traits of the store driver orbital `driver` as they stand, to be put back when a dry step ends.
     pub(super) fn hold_driver_traits(&self, driver: &str) -> Result<Vec<StepRestore>, KernelError> {
         let names: Vec<String> = {
-            let program = self.kernel().program();
+            let program = self.program();
             program
                 .trait_homes
                 .iter()
@@ -2051,7 +2051,7 @@ impl crate::kernel::Turn<'_> {
         self.kernel().canonical_emits(trait_name, Some(&mut result));
         let before = before_slot.lock().take().ok_or_else(|| "the host ran the step without framing it".to_string())?;
         let residence = facts
-            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.kernel().program().entity_definitions.values()).with_operator_sites(Arc::clone(&self.kernel().program().operator_sites)));
+            .then(|| orbital_core_base::runs_on::Residence::of_entities(self.program().entity_definitions.values()).with_operator_sites(Arc::clone(&self.program().operator_sites)));
         let mut answer = step_answer(&result, keyed.as_deref(), before, residence.as_ref());
         if let (Some(framed), Value::Object(fields)) = (framed, &mut answer) {
             fields.insert("entity".into(), result.entity_data.merged(&framed).to_value());
@@ -2115,7 +2115,7 @@ impl crate::kernel::Turn<'_> {
     /// The call-site repaints a step's composition calls for (EXEC-RENDER-8), run on this guest as a native dispatch
     /// runs them right after the step; a step that is not kept leaves every child it repainted as it was.
     fn step_repaints(&self, trait_name: &str, row: &str, result: &ProcessEventResult, commit: bool) -> Result<crate::resumable::DispatchOutcomes, String> {
-        let capture_children = Arc::clone(&self.kernel().program().capture_children);
+        let capture_children = Arc::clone(&self.program().capture_children);
         if !result.executed || !capture_children.contains_key(trait_name) {
             return Ok(Vec::new());
         }
@@ -2440,10 +2440,10 @@ impl RuntimeKernel {
         let themes = self.records.count(|record| usize::from(record.theme.is_some()));
         let locales = self.records.count(|record| usize::from(record.locale.is_some()));
         let pages = self.records.count(|record| usize::from(record.page.is_some()));
-        let view_records = self.view_records.retained();
-        let view_record_frames = self.view_records.frame_count();
-        let view_record_bytes = usize::try_from(self.view_records.frame_bytes()).unwrap_or(usize::MAX);
-        let scratch_sessions = self.view_records.scratch_count();
+        let view_records = self.records.views_retained();
+        let view_record_frames = self.records.view_frame_count();
+        let view_record_bytes = usize::try_from(self.records.view_frame_bytes()).unwrap_or(usize::MAX);
+        let scratch_sessions = self.records.scratch_count();
         let inbound_views = self.inbound_views.view_count();
         let mount_clients = self.mount_ledger.read().client_count();
         let mounted_traits = self.mount_ledger.read().mounted_count();
@@ -2473,7 +2473,7 @@ impl RuntimeKernel {
         let removed_rows = self.records.count(|record| record.removed_rows.len());
         let capture_children: usize = self.program().capture_children.values().map(Vec::len).sum();
         let guests = self.guests.read().len();
-        let reply_waiters = self.reply_waiters.lock().len();
+        let reply_waiters = self.reply_waiters.read().len();
         let render_slots = self.renders.slot_count();
         let render_host_paints = self.renders.host_paint_count();
         let render_rows_written = self.renders.rows_written_count();
@@ -2586,8 +2586,8 @@ impl RuntimeKernel {
         counted.push(("ownersHeldByParks", self.owner_hold_count()));
         counted.push(("rowChecksSkippedNoShape", self.rows.unchecked.count()));
         counted.extend(self.refusals.tables());
-        counted.push(("viewRecordLogEntries", self.view_records.log_entries()));
-        counted.push(("viewRecordLogBytes", usize::try_from(self.view_records.log_bytes()).unwrap_or(usize::MAX)));
+        counted.push(("viewRecordLogEntries", self.records.view_log_entries()));
+        counted.push(("viewRecordLogBytes", usize::try_from(self.records.view_log_bytes()).unwrap_or(usize::MAX)));
         counted.extend(self.load_check_tables());
         counted.extend(self.due_tick_tables());
         counted.push(("droppedAsks", self.dropped_ask_count()));
@@ -2610,7 +2610,7 @@ impl crate::kernel::Turn<'_> {
             return;
         }
         let orbital = self.kernel().emit_source(trait_name).orbital;
-        let worklist: Vec<WorklistEntry> = if self.kernel().program().os_grants.allows(orbital.as_deref(), &read_need()) {
+        let worklist: Vec<WorklistEntry> = if self.program().os_grants.allows(orbital.as_deref(), &read_need()) {
             pending
                 .map(|item| WorklistEntry {
                     event: item.event.clone(),
@@ -2669,7 +2669,7 @@ impl crate::kernel::Turn<'_> {
     /// The event a queue command names, once the reorder grant covers it.
     fn checked_queue_event(&self, orbital: Option<&str>, event: Option<&Value>) -> Result<String, OsError> {
         let need = OsRequirement::Kernel { kind: KernelKind::Reorder, operator: None };
-        if !self.kernel().program().os_grants.allows(orbital, &need) {
+        if !self.program().os_grants.allows(orbital, &need) {
             return Err(OsError::new(OsErrorKind::Denied, "no kernel grant covers it"));
         }
         match event {
@@ -2696,7 +2696,7 @@ impl crate::kernel::Turn<'_> {
                 continue;
             }
             let need = OsRequirement::Sched { kind: command.kind() };
-            let outcome = if !self.kernel().program().os_grants.allows(orbital, &need) {
+            let outcome = if !self.program().os_grants.allows(orbital, &need) {
                 Err(ProcFailure::new("denied", format!("no sched grant covers {}", command.kind().name())))
             } else {
                 step.named_kernel("sched/submit", guest.as_deref()).and_then(|kernel| {
@@ -2748,7 +2748,7 @@ impl crate::kernel::Turn<'_> {
                     ClockCommand::Take { session: Some(name), .. } => step.may_name("clock/submit", orbital, name, Act::Act).map_err(|refused| ProcFailure::new("denied", refused)),
                     _ => Ok(()),
                 };
-                let target = if !self.kernel().program().os_grants.allows(orbital, &need) {
+                let target = if !self.program().os_grants.allows(orbital, &need) {
                     Err(ProcFailure::new("denied", format!("no clock grant covers {}", command.kind().name())))
                 } else {
                     named.and_then(|()| step.named_kernel("clock/submit", guest.as_deref())).map(|kernel| (kernel, another))
@@ -2818,7 +2818,7 @@ impl crate::kernel::Turn<'_> {
                 };
                 dropping |= kind == ProcKind::Drop;
                 let need = OsRequirement::Proc { kind };
-                let target = if !self.kernel().program().os_grants.allows(orbital, &need) {
+                let target = if !self.program().os_grants.allows(orbital, &need) {
                     Err(ProcFailure::new("denied", format!("no proc grant covers {}", kind.name())))
                 } else {
                     step.named_kernel("proc/submit", guest.as_deref()).and_then(|kernel| {

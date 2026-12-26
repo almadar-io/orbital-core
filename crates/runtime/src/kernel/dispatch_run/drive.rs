@@ -144,6 +144,31 @@ impl RuntimeKernel {
             .collect()
     }
 
+    /// Whether the run of `first_trait` is a store driver's own work (EXEC-STORE-4).
+    fn steps_store_driver(&self, first_trait: Option<&str>) -> bool {
+        first_trait.is_some_and(|t| self.with_orbital_of_trait(t, |orbital| orbital.is_some_and(|orbital| self.io.is_store_driver(orbital))))
+    }
+
+    /// The ensures still registered for an entity `asks` touches: a program loaded after this run took its seeds binds
+    /// it, and EXEC-STORE-6 sends the ensure before the entity's first row ask.
+    fn ensures_due(&self, asks: &[StoreAsk]) -> std::collections::VecDeque<(String, StoreAsk)> {
+        let touches = |request: &IoRequest, entity: &str| match request {
+            IoRequest::ReadRow { entity_type, .. }
+            | IoRequest::ListRows { entity_type, .. }
+            | IoRequest::QueryRows { entity_type, .. } => *entity_type == *entity,
+            IoRequest::WriteRows { batch, .. } => batch.ops.iter().any(|op| op.entity_type() == entity),
+            _ => false,
+        };
+        self.store_seeds
+            .lock()
+            .iter()
+            .filter(|seed| seed.ensure.as_ref().is_some_and(|ensure| {
+                !self.io.has_index_failure(&ensure.entity_type) && asks.iter().any(|ask| touches(&ask.request, &ensure.entity_type))
+            }))
+            .map(|seed| (seed.key.clone(), StoreAsk { key: self.io.next_store_key(), ..seed.clone() }))
+            .collect()
+    }
+
     /// The leg of `ask`, whose driver's first pass is handed to the ask's frame mailbox, or run here on a kernel no host
     /// serves ([`RuntimeKernel::send_driver_pass`]).
     pub(crate) fn store_leg(&self, ask: StoreAsk, driver: DispatchContinuation, seed: Option<String>, call: crate::kernel::store_park::StoreCall, context: Arc<crate::kernel::viewer_scope::RunContext>, origin: crate::kernel::process::Origin) -> StoreLeg {
@@ -469,7 +494,7 @@ impl crate::kernel::Turn<'_> {
                 }
             }
             // A store driver's own work writes no seeds: an ensure's I/O would send another ensure (EXEC-STORE-4).
-            let driver_work = c.seeds.is_none() && c.run.first_trait().is_some_and(|t| self.kernel().with_orbital_of_trait(t, |orbital| orbital.is_some_and(|orbital| self.kernel().io.is_store_driver(orbital))));
+            let driver_work = c.seeds.is_none() && self.kernel().steps_store_driver(c.run.first_trait());
             let seeds = c.seeds.get_or_insert_with(|| if driver_work { Default::default() } else { self.kernel().pending_store_seeds() });
             // EXEC-FIELD-3: a viewer's row nothing holds is read before the run's first step, and before it splits into
             // runs of their own, which take it from this one. A store driver's run is the store seam and reads none.
@@ -616,6 +641,11 @@ impl crate::kernel::Turn<'_> {
                 }
                 c.journal = end.journal;
                 if !end.store_asks.is_empty() {
+                    let due = self.kernel().ensures_due(&end.store_asks);
+                    if !due.is_empty() && !self.kernel().steps_store_driver(c.run.first_trait()) {
+                        c.seeds.get_or_insert_with(Default::default).extend(due);
+                        continue;
+                    }
                     let several = end.store_asks.len() > 1;
                     let mut legs = std::collections::VecDeque::with_capacity(end.store_asks.len());
                     for ask in end.store_asks {
@@ -1023,7 +1053,7 @@ impl crate::kernel::Turn<'_> {
                 )
             })?,
         };
-        let registered = self.kernel().program();
+        let registered = self.program();
         let candidates: Vec<String> = {
             let schemas = &registered.schemas;
             registered.trait_homes

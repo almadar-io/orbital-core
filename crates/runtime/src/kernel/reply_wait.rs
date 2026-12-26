@@ -11,6 +11,7 @@ use crate::process_result::ProcessEventResult;
 use crate::resumable::IoRequest;
 pub use crate::resumable::GuestReply;
 use orbital_core_base::inbound::{InboundAnswer, InboundRoute};
+use super::rare::Rare;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use std::sync::Arc;
@@ -214,19 +215,19 @@ pub(crate) enum ReplyWaiter {
 /// A registration in the table; dropping it unregisters the wait, whether it was answered, timed out or its dispatch failed.
 pub(super) struct Enrolled {
     entry: Arc<ReplyWaiter>,
-    waiters: Arc<Mutex<Vec<Arc<ReplyWaiter>>>>,
+    waiters: Arc<Rare<Vec<Arc<ReplyWaiter>>>>,
 }
 
 impl Drop for Enrolled {
     fn drop(&mut self) {
-        self.waiters.lock().retain(|w| !Arc::ptr_eq(w, &self.entry));
+        self.waiters.write().retain(|w| !Arc::ptr_eq(w, &self.entry));
     }
 }
 
 impl RuntimeKernel {
     fn enroll(&self, entry: ReplyWaiter) -> Enrolled {
         let entry = Arc::new(entry);
-        self.reply_waiters.lock().push(Arc::clone(&entry));
+        self.reply_waiters.write().push(Arc::clone(&entry));
         Enrolled { entry, waiters: Arc::clone(&self.reply_waiters) }
     }
 
@@ -248,8 +249,11 @@ impl RuntimeKernel {
     }
 
     fn call_gates(&self, sides: &[GateSide]) -> Vec<Arc<CallGate>> {
+        if self.reply_waiters.is_empty() {
+            return Vec::new();
+        }
         self.reply_waiters
-            .lock()
+            .read()
             .iter()
             .filter_map(|waiter| match &**waiter {
                 ReplyWaiter::Call(gate, side) if sides.contains(side) => Some(Arc::clone(gate)),
@@ -331,7 +335,10 @@ impl RuntimeKernel {
 
     /// A deferred completion of a dispatch failed: every delivery waiting for its answer carries it into its unanswered answer.
     pub fn note_inbound_failure(&self, message: &str) {
-        let waiters = self.reply_waiters.lock().clone();
+        if self.reply_waiters.is_empty() {
+            return;
+        }
+        let waiters = self.reply_waiters.read().clone();
         for waiter in waiters {
             if let ReplyWaiter::Inbound(inbound) = &*waiter {
                 inbound.failures.lock().push(message.to_string());
@@ -348,7 +355,7 @@ impl RuntimeKernel {
 
     /// The program was registered again: every call waiting for a reply or an answer ends with `down`.
     pub(crate) fn end_all_reply_waits(&self, down: &Down) {
-        let waiters = self.reply_waiters.lock().clone();
+        let waiters = self.reply_waiters.read().clone();
         for waiter in waiters {
             match &*waiter {
                 ReplyWaiter::Call(gate, _) => gate.replied(Err(format!("program/dispatch: {down}"))),
@@ -369,13 +376,13 @@ impl RuntimeKernel {
             let response = EventResponse::from_process_results(outcomes, "", "");
             let keyed: Vec<_> = response.emitted_events.iter().filter_map(|e| e.payload.as_ref().and_then(|p| p.get("key")).map(|k| (e.event.clone(), k.clone()))).collect();
             if !keyed.is_empty() {
-                tracing::debug!(target: "almadar:runtime:reply-wait", waiters = self.reply_waiters.lock().len(), emitted = ?keyed, "reply:offer");
+                tracing::debug!(target: "almadar:runtime:reply-wait", waiters = self.reply_waiters.read().len(), emitted = ?keyed, "reply:offer");
             }
         }
-        let waiters = self.reply_waiters.lock().clone();
-        if waiters.is_empty() {
+        if self.reply_waiters.is_empty() {
             return;
         }
+        let waiters = self.reply_waiters.read().clone();
         let mut calls = Vec::new();
         for waiter in &waiters {
             match &**waiter {

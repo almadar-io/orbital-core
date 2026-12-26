@@ -29,12 +29,11 @@ impl RuntimeKernel {
     /// [`config_defaults_value`] of a registered trait, built once per registered program.
     pub(super) fn trait_config_defaults(&self, trait_def: &TraitDefinition) -> Value {
         let program = self.program();
-        if let Some(built) = program.config_defaults.read().get(&trait_def.name) {
-            return built.clone();
+        let build = || self.read_only(config_defaults_value(trait_def, &program.trait_definitions));
+        match program.facts.config_defaults.get(&trait_def.name) {
+            Some(slot) => slot.get_or_init(build).clone(),
+            None => build(),
         }
-        let built = self.read_only(config_defaults_value(trait_def, &program.trait_definitions));
-        program.config_defaults.write().insert(trait_def.name.clone(), built.clone());
-        built
     }
 }
 
@@ -111,7 +110,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The trait that composes `child`: its direct embedding host ([`EmbedIndex::ancestors`]).
     fn composer_of(&self, child: &str) -> Option<Arc<TraitDefinition>> {
-        let program = self.kernel().program();
+        let program = self.program();
         let host = program.embed_index.ancestors(child).first().cloned()?;
         program.trait_definitions.get(&host).cloned()
     }

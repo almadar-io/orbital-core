@@ -118,7 +118,8 @@ fn a_client_role_guest_plans_the_legs_the_embedded_kernel_plans_for_the_client_l
         for (topology, word) in [(HostTopology::CarriesCircuitState, "carries"), (HostTopology::HoldsCircuitState, "holds")] {
             let program = &case["program"];
             let kernel = opened(program, json!({ "role": "client", "clientId": "client","topology": word, "mount": false }));
-            let embedded = EmbeddedKernel::new(from_json_value::<OrbitalSchema>(program).unwrap(), "client").unwrap();
+            let halves = orbital_core_runtime::config::ProgramHalves::Split;
+            let embedded = EmbeddedKernel::with_halves(from_json_value::<OrbitalSchema>(program).unwrap(), "client", None, halves).unwrap();
             for (at, step) in steps.iter().enumerate() {
                 let (guest, native) = if let Some(mount) = step.get("mount") {
                     let seeds: Vec<MountSeed> = mount

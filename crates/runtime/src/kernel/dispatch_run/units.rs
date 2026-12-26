@@ -196,7 +196,7 @@ impl RuntimeKernel {
             Stage::Scopes { idx, drops, .. } => seed.seed_scopes.get(*idx).filter(|_| drops.is_empty()).map(|scope| (scope.clone(), seed.eid.clone())),
             Stage::Released(cascade) | Stage::Main(cascade) => next(cascade),
             Stage::Made(made) => next(&made.cascade),
-            Stage::MakeRows => None,
+            Stage::MakeRows | Stage::Calling(_) => None,
         }
     }
 
@@ -242,9 +242,8 @@ impl RuntimeKernel {
 
     /// `messagesPostponed` and `messagesPostponedDropped`: the deliveries ever postponed and the oldest dropped at the bound.
     pub(crate) fn postponed_tables(&self) -> Vec<(&'static str, usize)> {
-        let mail = self.postponed.read();
-        let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-        vec![("messagesPostponed", count(mail.postponed)), ("messagesPostponedDropped", count(mail.dropped))]
+        let count = |n: &std::sync::atomic::AtomicU64| usize::try_from(n.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(usize::MAX);
+        vec![("messagesPostponed", count(&self.postponed.postponed)), ("messagesPostponedDropped", count(&self.postponed.dropped))]
     }
 
 }
@@ -502,7 +501,7 @@ impl crate::kernel::Turn<'_> {
         }
         let mut seed_scopes = vec![trait_name];
         if tick.is_none() && crate::effects::response::LifecycleEvent::parse(&event_name).is_none() {
-            let program = self.kernel().program();
+            let program = self.program();
             let ancestors = program.embed_index.ancestors(&seed_scopes[0]);
             seed_scopes.extend(ancestors.iter().cloned());
         }
@@ -561,10 +560,11 @@ impl crate::kernel::Turn<'_> {
             tick,
             ..
         } = seed;
+        let unit_scope = scope;
         loop {
             break match stage {
                 Stage::Released(cascade) => {
-                    if !self.cascade_unit(eid, cascade, RunState { memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope, true)? {
+                    if !self.cascade_unit(eid, cascade, RunState { memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope)? {
                         *stage = Stage::MakeRows;
                     }
                     Ok(Flow::More)
@@ -605,7 +605,7 @@ impl crate::kernel::Turn<'_> {
                 }
                 Stage::Made(made) => {
                     let super::MadeStage { cascade, owed } = &mut **made;
-                    let more = self.cascade_unit(eid, cascade, RunState { memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope, true);
+                    let more = self.cascade_unit(eid, cascade, RunState { memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope);
                     owed.extend(cascade.drops.drain(..));
                     if !more? {
                         let owed = std::mem::take(owed);
@@ -633,6 +633,56 @@ impl crate::kernel::Turn<'_> {
                         *stage = Stage::Main(main);
                         return Ok(Flow::More);
                     };
+                    // EXEC-DIST-9, EXEC-CONC-11: a seed of a program-wide trait in a viewer's session is the program's
+                    // message, never a step of its state in place.
+                    if let Some(viewer) = unit_scope.session().filter(|_| tick.is_none() && contained.is_none() && !*isolated && self.kernel().program_wide(scope)) {
+                        let owner = self.unit_owner_in(scope, Some(eid), mode.parks, Some(&**viewer)).map_err(Fault::from)?;
+                        if !matches!(owner, super::owners::UnitOwner::Here) {
+                            let keyed = self.kernel().is_keyed_row(scope, eid);
+                            let view = memory.view(&keyed_rows::memory_scope(scope, eid, keyed), seed_delivery);
+                            let asker = unit_scope.asker().cloned().unwrap_or_else(|| Arc::clone(viewer));
+                            let sender = UnitScope { context: unit_scope.context.stepping_as(None, Some(Arc::clone(&asker)), self.thread_detached()) };
+                            let item = CascadeItem {
+                                trait_name: scope.clone(),
+                                event: event_name.clone(),
+                                payload: Arc::clone(payload),
+                                delivery: Arc::clone(seed_delivery),
+                                source_payload: Arc::clone(payload),
+                                listen_guard: None,
+                                fans_out: true,
+                                repaint: None,
+                                completion: false,
+                                listen_key: None,
+                                row: Some(eid.clone()),
+                                asker: Some(asker),
+                                asker_row: Some(Arc::from(eid.as_str())),
+                                own: false,
+                            };
+                            match owner {
+                                super::owners::UnitOwner::Send(pool, to) => {
+                                    let mut refused = Cascade::new(VecDeque::new());
+                                    self.send_unit(&pool, to, Outbound { item, at: None, emitter: None }, &mut refused, &RunState { memory: &mut *memory, outcomes: &mut *outcomes }, &sender);
+                                    *idx += 1;
+                                    return Ok(Flow::More);
+                                }
+                                super::owners::UnitOwner::Call(pool, to) => {
+                                    let unit = UnitStep { item, row: eid.clone(), keyed, queued_row: false, view, at_cap: None, delivered: memory.delivered(), room: true };
+                                    let call = self.send_unit_call(&pool, to, unit, false, RunChain { memory: &mut *memory, steps: 0 }, &sender);
+                                    let rest = Stage::Scopes {
+                                        idx: *idx + 1,
+                                        own: std::mem::take(own),
+                                        fanned: std::mem::take(fanned),
+                                        drops: VecDeque::new(),
+                                        directives: std::mem::take(directives),
+                                        owed: owed.take(),
+                                    };
+                                    *stage = Stage::Calling(Box::new(super::CallingSeed { call: Some(call), rest }));
+                                    return Err(Fault::Suspended);
+                                }
+                                super::owners::UnitOwner::Here => {}
+                            }
+                        }
+                    }
                     // The instance's row is asked for ahead of the step, so a turn parks here before the step begins.
                     self.ask_step_row(scope, eid);
                     if self.step_io().suspended() {
@@ -727,45 +777,56 @@ impl crate::kernel::Turn<'_> {
                     Ok(Flow::More)
                 }
                 Stage::Main(cascade) => {
-                    if self.cascade_unit(eid, cascade, RunState { memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope, true)? {
+                    if self.cascade_unit(eid, cascade, RunState { memory: &mut *memory, outcomes: &mut *outcomes }, mode, scope)? {
                         Ok(Flow::More)
                     } else {
                         Ok(Flow::Done)
                     }
                 }
                 Stage::Called(called) => self.step_called(called),
+                Stage::Calling(calling) => {
+                    let Some(pending) = calling.call.take() else {
+                        return Err(Fault::Kernel(KernelError::Internal("a called seed was applied twice".into())));
+                    };
+                    if !pending.slot().ready() {
+                        calling.call = Some(pending);
+                        return Err(Fault::Suspended);
+                    }
+                    let mut reply = RuntimeKernel::called_reply(pending.landed(), memory);
+                    let mut rest = std::mem::replace(&mut calling.rest, Stage::MakeRows);
+                    if let Stage::Scopes { own, fanned, drops, directives, .. } = &mut rest {
+                        // The directives order the whole seed's queue, not the callee's share of it.
+                        if let Ok(UnitReply::Stepped(stepped)) = &mut reply {
+                            directives.append(&mut stepped.directives);
+                        }
+                        let mut applied = Cascade::new(VecDeque::new());
+                        self.apply_unit(eid, &mut applied, memory, outcomes, reply)?;
+                        for item in applied.queue {
+                            // A seed scope already got this event as its own seed (`collect_listener_targets_in`).
+                            if !item.own && item.repaint.is_none() && item.event == *event_name && seed_scopes.contains(&item.trait_name) {
+                                continue;
+                            }
+                            if item.own || item.repaint.is_some() {
+                                own.push(item);
+                            } else {
+                                fanned.push(item);
+                            }
+                        }
+                        drops.extend(applied.drops);
+                    }
+                    *stage = rest;
+                    Ok(Flow::More)
+                }
             };
         }
     }
 
-    /// Shared BFS body: drain `queue`, processing each `(trait, event, payload)`
-    /// through `process_event` and fanning out its own emits + declared listeners.
-    /// The single owner of cross-trait cascade fan-out — `dispatch` (seeded from the
-    /// target trait's own bubble scopes) and `apply_server_response` (seeded from
-    /// un-delivered server-emitted events) both build on this, so there is ONE BFS,
-    /// not two independently-maintained copies that could drift apart.
-    pub(in crate::kernel) fn run_cascade(
-        &self,
-        eid: &str,
-        queue: VecDeque<CascadeItem>,
-        memory: &mut DispatchMemory,
-        outcomes: &mut Vec<(String, ProcessEventResult)>,
-    ) -> Result<(), KernelError> {
-        let mut cascade = Cascade::new(queue);
-        let scope = UnitScope::of_turn(self);
-        // A fold has no run to park: a call to another owner is refused (the `false`), so no unit of it is left pending.
-        while self
-            .cascade_unit(
-                eid,
-                &mut cascade,
-                RunState { memory: &mut *memory, outcomes: &mut *outcomes },
-                RunMode { parks: false },
-                &scope,
-                false,
-            )
-            .map_err(Fault::into_kernel)?
-        {}
-        Ok(())
+    /// A fold's deliveries as one run that parks like any other (EXEC-CONC-9a); a fold is ordered, so it is not split.
+    pub(in crate::kernel) fn start_fold_deliveries(&self, deliveries: VecDeque<CascadeItem>) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.admit_entry()?;
+        let mut run = self.run_of(Vec::new());
+        run.seed = Some(self.begin_announce(None, deliveries));
+        self.drive_entry(RuntimeKernel::continuation_of(run))
     }
 
     /// Re-render one embedded child under the payload its composer gave it. The child's lifecycle arm runs
@@ -790,7 +851,7 @@ impl crate::kernel::Turn<'_> {
         } else {
             job.composed_with.clone()
         };
-        let def = self.kernel().program().trait_definitions.get(&child).cloned();
+        let def = self.program().trait_definitions.get(&child).cloned();
         let lifecycle = match def.as_ref() {
             Some(def) => {
                 let state = self
@@ -881,7 +942,6 @@ impl crate::kernel::Turn<'_> {
         RunState { memory, outcomes }: RunState<'_>,
         mode: RunMode,
         scope: &UnitScope,
-        may_call: bool,
     ) -> Result<bool, Fault> {
         if let Some(pending) = cascade.called.take() {
             if !pending.slot().ready() {
@@ -1079,13 +1139,6 @@ impl crate::kernel::Turn<'_> {
         let unit = UnitStep { item, row, keyed, queued_row, view, at_cap, delivered: memory.delivered(), room };
         let reply = match call {
             None => self.step_unit(unit, &cascade.queue, Chain { steps: cascade.steps, memory, init: None }),
-            Some((_, to)) if !may_call => {
-                return Err(Fault::Kernel(KernelError::SelfWait(format!(
-                    "a client fold's delivery to {} calls {}, and the fold would wait on the reply inside its own turn (EXEC-CONC-9a)",
-                    unit.item.trait_name,
-                    to.spelled()
-                ))));
-            }
             Some((pool, to)) => {
                 cascade.called = Some(Box::new(self.send_unit_call(&pool, to, unit, creates, RunChain { memory, steps: cascade.steps }, scope)));
                 return Err(Fault::Suspended);
@@ -1505,10 +1558,10 @@ impl crate::kernel::Turn<'_> {
             ticket,
         };
         let dropped = self.kernel().records.postpone(&session, instance, Box::new(sent));
-        let mut mail = self.kernel().postponed.write();
-        mail.postponed += 1;
+        let mail = &self.kernel().postponed;
+        mail.postponed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if dropped.is_some() {
-            mail.dropped += 1;
+            mail.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1826,11 +1879,6 @@ pub(in crate::kernel) struct UnitScope {
 }
 
 impl UnitScope {
-    /// A cascade begun with no run (a tick's or a client leg's own BFS): what its caller's turn steps in.
-    fn of_turn(turn: &crate::kernel::Turn<'_>) -> Self {
-        UnitScope { context: turn.thread_context() }
-    }
-
     fn session(&self) -> Option<&Arc<str>> {
         self.context.session_held()
     }
@@ -1947,15 +1995,15 @@ mod fold_call_tests {
     }
 
     #[test]
-    fn a_folds_delivery_that_must_call_another_owner_is_refused() {
+    fn a_folds_delivery_that_must_call_another_owner_waits_for_its_reply() {
         let kernel = keyed_rows();
-        let refused = kernel.program_turn().deliver_emit_to_listeners(&work());
-        assert!(matches!(&refused, Err(KernelError::SelfWait(why)) if why.contains("Line")), "{refused:?}");
+        let outcomes = crate::kernel::page_delivery_tests::deliver_emit(&kernel.program_turn(), &work()).unwrap();
+        assert!(outcomes.iter().any(|(name, result)| name == "Line" && result.executed), "{outcomes:?}");
     }
 
     #[test]
     fn control_a_folds_delivery_nobody_waits_on_is_sent() {
         let kernel = keyed_rows();
-        kernel.program_turn().detached().deliver_emit_to_listeners(&work()).unwrap();
+        crate::kernel::page_delivery_tests::deliver_emit(&kernel.program_turn().detached(), &work()).unwrap();
     }
 }

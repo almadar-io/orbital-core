@@ -98,6 +98,12 @@ struct DoorPage {
     barred: Option<String>,
 }
 
+/// Why the door answered a refusal that carries no rejection, and the declared trait it refused, when one did.
+struct DoorWhy {
+    code: &'static str,
+    trait_name: Option<String>,
+}
+
 /// What a request's dispatch runs.
 pub enum RequestPlan {
     /// A declared external input of the trait.
@@ -401,22 +407,28 @@ impl crate::kernel::Turn<'_> {
         let entered = op.filter(|_| self.thread_op().is_none()).map(|op| self.enter_op(op));
         // The page whose line decided is kept only while someone reads hops.
         let mut decided = None;
-        let opened = self.open_request_in(op, orbital, request, caller, began.is_some().then_some(&mut decided));
+        let mut why = None;
+        let opened = self.open_request_in(op, orbital, request, caller, began.is_some().then_some(&mut decided), began.is_some().then_some(&mut why));
         drop(entered);
         if let Some(began) = began {
-            self.door_hop(op, began, request, &opened, decided.as_ref());
+            self.door_hop(op, began, request, &opened, decided.as_ref(), why.as_ref());
         }
         opened
     }
 
     /// The door's hop for one request: run, answered at the door, or refused, with the refusal's code, and the page
     /// line that decided when one did.
-    fn door_hop(&self, op: Option<OpId>, began: u64, request: &EventRequest, opened: &Result<Opened, RequestFailure>, decided: Option<&DoorPage>) {
+    fn door_hop(&self, op: Option<OpId>, began: u64, request: &EventRequest, opened: &Result<Opened, RequestFailure>, decided: Option<&DoorPage>, why: Option<&DoorWhy>) {
         use super::hop::{HopFacts, HopKind, HopOutcome, HopProcess, HopProcessKind, HopReason};
+        let rejection = match opened {
+            Ok(Opened::Answered(answer)) if !answer.success => answer.rejections.as_deref().and_then(<[_]>::first),
+            _ => None,
+        };
+        let code = rejection.map(|rejection| rejection.code.as_str());
         let (outcome, name) = match opened {
             Ok(Opened::Run(_)) => (HopOutcome::Ok, None),
             Ok(Opened::Answered(answer)) if answer.success => (HopOutcome::Ok, None),
-            Ok(Opened::Answered(_)) => (HopOutcome::Refused, None),
+            Ok(Opened::Answered(_)) => (HopOutcome::Refused, code.or(why.map(|why| why.code))),
             Err(failure) => (HopOutcome::Refused, Some(failure.code)),
         };
         // The door is before any process: the kind says whose request it is, and it carries no process mark.
@@ -426,7 +438,7 @@ impl crate::kernel::Turn<'_> {
         // A request's strings are a client's: one is named only when the program declares it.
         let (trait_name, event) = match opened {
             Ok(Opened::Run(run)) => {
-                let program = self.kernel().program();
+                let program = self.program();
                 let declares = |name: &str| {
                     program.trait_definitions.get(name).is_some_and(|definition| {
                         let machine = &definition.state_machine;
@@ -443,9 +455,13 @@ impl crate::kernel::Turn<'_> {
                 };
                 (target.filter(|_| declared), declared.then_some(request.event.as_str()))
             }
-            // A request a page's access line refused names the trait that line guards: a page binds it, so the
-            // program declares it. Its event stays the client's text and is not written.
-            _ => (decided.and_then(|decided| decided.barred.as_deref()), None),
+            // A refused request names the trait it was refused for, when the program declares it. Its event stays the
+            // client's text and is not written.
+            _ => {
+                let refused = rejection.and_then(|rejection| rejection.trait_name.as_deref()).or_else(|| why.and_then(|why| why.trait_name.as_deref()));
+                let declared = refused.filter(|name| self.kernel().program().trait_definitions.contains_key(*name));
+                (decided.and_then(|decided| decided.barred.as_deref()).or(declared), None)
+            }
         };
         // The browser chooses this text: only its own shape, `<boot in hex>:<number>`, is ever written into a hop.
         let client_ref = request.client_ref.as_deref().filter(|text| {
@@ -460,13 +476,18 @@ impl crate::kernel::Turn<'_> {
                 let kind = if decided.page.states_access() { super::hop::DeclaredKind::PageAccess } else { super::hop::DeclaredKind::PagePlacement };
                 super::hop::DeclaredByRef { kind, page: Some(decided.page.name()), trait_name, event, ..Default::default() }
             }
-            None => trait_name.map_or_else(Default::default, |t| super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Transition, trait_name: Some(t), event, ..Default::default() }),
+            None => trait_name.filter(|_| matches!(opened, Ok(Opened::Run(_)))).map_or_else(Default::default, |t| super::hop::DeclaredByRef { kind: super::hop::DeclaredKind::Transition, trait_name: Some(t), event, ..Default::default() }),
         };
         let facts = HopFacts { trait_name, event, name, client_ref, t_in_ns: Some(began), t_out_ns: Some(super::hop::now_ns()), outcome, reason, declared_by, ..Default::default() };
         self.kernel().hop_of(HopKind::Door, op, process, facts);
     }
 
-    fn open_request_in(&self, op: Option<OpId>, orbital: &str, request: &EventRequest, caller: RequestCaller, mut decided: Option<&mut Option<DoorPage>>) -> Result<Opened, RequestFailure> {
+    fn open_request_in(&self, op: Option<OpId>, orbital: &str, request: &EventRequest, caller: RequestCaller, mut decided: Option<&mut Option<DoorPage>>, mut why: Option<&mut Option<DoorWhy>>) -> Result<Opened, RequestFailure> {
+        let mut note_why = |code: &'static str| {
+            if let Some(why) = why.as_deref_mut() {
+                *why = Some(DoorWhy { code, trait_name: None });
+            }
+        };
         let route = || {
             self.kernel().ensure_orbital_loaded(orbital).map_err(|e| RequestFailure::of("EVENT_PROCESSING_ERROR", 500, e.to_string()))?;
             self.kernel().get_orbital(orbital).ok_or_else(|| RequestFailure::of("ORBITAL_NOT_FOUND", 404, format!("Orbital not found: {orbital}")))
@@ -480,6 +501,9 @@ impl crate::kernel::Turn<'_> {
             };
         }
         if let Some(released) = self.kernel().release_request(orbital, request) {
+            if !released.success {
+                note_why("UNMOUNT_UNNAMED");
+            }
             return Ok(Opened::Answered(Box::new(released)));
         }
         let detail = match routed {
@@ -487,6 +511,7 @@ impl crate::kernel::Turn<'_> {
             None => route()?,
         };
         if let Some(refusal) = request.payload.as_ref().and_then(super::awaiting_sidecar_refusal) {
+            note_why("AWAITING_SIDECAR");
             return Ok(Opened::Answered(Box::new(EventResponse::error(refusal))));
         }
         let admitted = self.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), caller.wire)?;
@@ -521,6 +546,9 @@ impl crate::kernel::Turn<'_> {
         // Recorded once the request is judged: a refused one leaves no mount behind, and a denied page mounts nothing.
         self.record_request_mount(orbital, request);
         if let Some(answer) = self.answer_frames_since(request) {
+            if !answer.success {
+                note_why("FRAMES_GONE");
+            }
             return Ok(Opened::Answered(Box::new(answer)));
         }
         if caller.input && request.target_trait.is_none() {
@@ -528,9 +556,13 @@ impl crate::kernel::Turn<'_> {
         }
         let payload = self.request_payload(request, request.payload.clone().unwrap_or(Value::Null));
         let entity_id = self.seed_carried_request(request).unwrap_or_else(|| RUNTIME_SINGLETON.to_string());
-        let rejected = |targets: &[(&str, &str)]| {
+        let mut rejected = |targets: &[(&str, &str)]| {
             let refusal = self.kernel().payload_rejection(targets.iter().copied(), &payload)?;
             self.kernel().refusals.note(super::refusals::RefusalKind::EntryPayload);
+            if let Some(why) = why.as_deref_mut() {
+                let failed = targets.iter().find(|target| self.kernel().payload_rejection([**target], &payload).is_some());
+                *why = Some(DoorWhy { code: "ENTRY_PAYLOAD", trait_name: failed.map(|(name, _)| name.to_string()) });
+            }
             Some(EventResponse::error(refusal))
         };
         let plan = if caller.input {
@@ -550,7 +582,7 @@ impl crate::kernel::Turn<'_> {
         } else if request.mount_batch().is_some() {
             RequestPlan::Mount { seeds: Vec::new(), unseeded: Vec::new(), answered: Vec::new(), restored_rows: ValueMap::new(), owed: std::collections::HashSet::new() }
         } else if let Some(trait_name) = request.target_trait.clone() {
-            if !self.kernel().program().trait_definitions.contains_key(&trait_name) {
+            if !self.program().trait_definitions.contains_key(&trait_name) {
                 let refusal = orbital_core_base::failure::Refusal::TRAIT_NOT_FOUND;
                 return Err(RequestFailure::of(refusal.code, refusal.status, format!("Trait not found: {trait_name}")));
             }
@@ -589,7 +621,7 @@ impl crate::kernel::Turn<'_> {
         // An inbound hook event is an outside caller's, whatever door carried it (EXEC-INBOUND-1).
         // Its mark is added to the outer outside request's, never put in its place.
         if !outside {
-            let program = self.kernel().program();
+            let program = self.program();
             addressed.retain(|named| program.inbound_only_trait(orbital, Some(named), &request.event).is_some());
             if let Some(inherited) = self.thread_posted_to().filter(|_| !addressed.is_empty()) {
                 addressed.extend(inherited.iter().cloned());

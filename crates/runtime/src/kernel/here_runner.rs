@@ -109,17 +109,17 @@ impl AskedTurn {
     /// The session and locale the parked run steps in.
     fn run_scope(&self) -> RunScope {
         let AskStage::Askable(askable) = &self.stage else { return RunScope::default() };
-        askable.join.parked.turn.as_ref().map_or_else(RunScope::default, |turn| RunScope {
+        askable.join.parked.with_turn(|turn| RunScope {
             session: turn.continuation.run.session().map(str::to_string),
             locale: turn.continuation.run.locale().map(str::to_string),
             op: turn.continuation.run.op(),
-        })
+        }).unwrap_or_default()
     }
 
     /// Who the parked run answers as.
     fn run_viewer(&self) -> super::RunViewer {
         let AskStage::Askable(askable) = &self.stage else { return super::RunViewer::default() };
-        askable.join.parked.turn.as_ref().map_or_else(super::RunViewer::default, |turn| turn.continuation.run.run_viewer())
+        askable.join.parked.with_turn(|turn| turn.continuation.run.run_viewer()).unwrap_or_default()
     }
 }
 
@@ -187,11 +187,15 @@ pub(crate) struct HereRunner {
     published: Mutex<Option<Vec<LiveBroadcastItem>>>,
     /// Told the token of a turn parked on host asks that no posted dispatch leads to, and whose run it is.
     unposted: super::handle_slot::HandleSlot<dyn Fn(u64, RunScope) + Send + Sync>,
+    /// Told a live push judgement waiting on host asks; unset, such a push fails its stream.
+    judging: super::handle_slot::HandleSlot<LiveParked>,
 }
+
+pub(crate) type LiveParked = dyn Fn(crate::resumable::ResolveContinuation, Vec<crate::resumable::PendingRequest>) + Send + Sync;
 
 impl HereRunner {
     pub(crate) fn on(queue: Option<Arc<HereQueue>>) -> Self {
-        HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default(), unposted: Default::default() }
+        HereRunner { queue, by_host: AtomicBool::default(), next_token: AtomicU64::default(), asked: Mutex::default(), retired: Mutex::default(), watches: Mutex::default(), reports_to: Mutex::default(), published: Mutex::default(), unposted: Default::default(), judging: Default::default() }
     }
 
     /// Whether this kernel's host takes the asks of a turn nobody posted: on every target, such a turn's asks are its.
@@ -428,6 +432,16 @@ impl RuntimeKernel {
         if let Some(runner) = self.here_runner.get() {
             runner.unposted.set(Some(told));
         }
+    }
+
+    pub(crate) fn on_live_parked(&self, told: Arc<LiveParked>) {
+        if let Some(runner) = self.here_runner.get() {
+            runner.judging.set(Some(told));
+        }
+    }
+
+    pub(super) fn live_parked_sink(&self) -> Option<Arc<LiveParked>> {
+        self.here_runner.get().and_then(|runner| runner.judging.get())
     }
 
     /// The runner of this kernel when the host answers the asks of a unit another owner called.
@@ -1081,8 +1095,8 @@ pub(super) mod tests {
         let told = told_after_serving(kernel, &watched);
         let [Notice::Asking(asked)] = told[..] else { panic!("told {told:?}") };
         let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
-        let Some(AskedTurn { stage: AskStage::Askable(mut askable), .. }) = runner.take_asked(asked, AskedTurn::askable) else { panic!("no turn parked under {asked}") };
-        askable.join.parked.turn.take().expect("parked")
+        let Some(AskedTurn { stage: AskStage::Askable(askable), .. }) = runner.take_asked(asked, AskedTurn::askable) else { panic!("no turn parked under {asked}") };
+        askable.join.parked.take_turn().expect("parked")
     }
 
     fn driven_blocking(kernel: &RuntimeKernel, started: &Started) {
@@ -1348,10 +1362,10 @@ pub(super) mod tests {
             let told = told_after_serving(&kernel, &watched);
             let [Notice::Asking(asked)] = told[..] else { panic!("told {told:?}") };
             let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
-            let Some(AskedTurn { stage: AskStage::Askable(mut askable), .. }) = runner.take_asked(asked, AskedTurn::askable) else { panic!("no turn parked under {asked}") };
+            let Some(AskedTurn { stage: AskStage::Askable(askable), .. }) = runner.take_asked(asked, AskedTurn::askable) else { panic!("no turn parked under {asked}") };
             let token = runner.new_token();
             let (done, requests) = later_then_host(false);
-            runner.park_asked(&kernel, &kernel.program_turn(), askable.join.parked.turn.take().expect("parked"), None, HostAsk { token, holds: false, requests });
+            runner.park_asked(&kernel, &kernel.program_turn(), askable.join.parked.take_turn().expect("parked"), None, HostAsk { token, holds: false, requests });
             if abandon {
                 assert!(runner.drop_asked(token), "the drop finds the turn");
             }
@@ -1415,13 +1429,13 @@ pub(super) mod tests {
             let told = told_after_serving(&kernel, &watched);
             let [Notice::Asking(asked)] = told[..] else { panic!("told {told:?}") };
             let runner = kernel.host_runner().expect("a host-answered kernel has a runner");
-            let Some(AskedTurn { stage: AskStage::Askable(mut askable), .. }) = runner.take_asked(asked, AskedTurn::askable) else { panic!("no turn parked under {asked}") };
+            let Some(AskedTurn { stage: AskStage::Askable(askable), .. }) = runner.take_asked(asked, AskedTurn::askable) else { panic!("no turn parked under {asked}") };
             let token = runner.new_token();
             if retire {
                 runner.drop_asked(token);
             }
             let requests = vec![PendingRequest { id: crate::resumable::RequestId::from_raw(1), request: IoRequest::Clock }];
-            runner.park_asked(&kernel, &kernel.program_turn(), askable.join.parked.turn.take().expect("parked"), None, HostAsk { token, holds: false, requests });
+            runner.park_asked(&kernel, &kernel.program_turn(), askable.join.parked.take_turn().expect("parked"), None, HostAsk { token, holds: false, requests });
             (runner.is_asking(token), told_after_serving(&kernel, &watched))
         })
     }

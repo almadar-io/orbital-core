@@ -450,7 +450,7 @@ impl crate::kernel::Turn<'_> {
     /// The owner the running step's trait states by its `stepOwner` knob (EXEC-OWNER-1); a tick's step states only `program`.
     fn step_declared_owner(&self) -> Option<orbital_core_base::schema::types::StepOwner> {
         let tick = self.step_is_tick();
-        let program = self.kernel().program();
+        let program = self.program();
         let declared = self.scratch().step_site.read().as_ref().and_then(|(trait_name, _)| program.trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner()));
         declared.filter(|owner| !tick || *owner == orbital_core_base::schema::types::StepOwner::Program)
     }
@@ -485,7 +485,7 @@ impl crate::kernel::Turn<'_> {
         let Effect::Fetch { entity_name: Some(name), .. } = &*effect else {
             return Ok(effect);
         };
-        let declared = |entity: &str| self.kernel().program().entity_definitions.contains_key(entity);
+        let declared = |entity: &str| self.program().entity_definitions.contains_key(entity);
         let resolved = match fetch_entity_named(name, ctx, declared) {
             Ok(resolved) => resolved,
             Err(error) => return Err((effect, error)),
@@ -837,7 +837,7 @@ impl crate::kernel::Turn<'_> {
         let key = resolved.call_key().map(str::to_string);
         let delegated = shape.client_executes
             && self.kernel().effect_executor.environment().is_client()
-            && !(shape.runs_any_host_op_here && orbital_core_base::runs_on::runs_on_known(resolved.operator(), &self.kernel().program().operator_sites).unwrap_or(orbital_core_base::runs_on::RunsOn::Any) == orbital_core_base::runs_on::RunsOn::Any);
+            && !(shape.runs_any_host_op_here && orbital_core_base::runs_on::runs_on_known(resolved.operator(), &self.program().operator_sites).unwrap_or(orbital_core_base::runs_on::RunsOn::Any) == orbital_core_base::runs_on::RunsOn::Any);
         let (mut result, verdict) =
             if delegated {
                 (self.kernel().effect_executor.execute(&resolved, ctx), None)
@@ -1171,7 +1171,7 @@ impl crate::kernel::Turn<'_> {
 
     /// Stamp each field-bearing node of a `render-ui` with its entity's field meta.
     pub(super) fn stamp_render_fields(&self, trait_name: &str, results: &mut [EffectResult]) {
-        let registered = self.kernel().program();
+        let registered = self.program();
         let linked = registered
             .trait_definitions
             .get(trait_name)
@@ -1184,7 +1184,8 @@ impl crate::kernel::Turn<'_> {
         for result in results {
             if let Effect::RenderUi { content, .. } = &mut result.effect {
                 let stamps = stamps.get_or_insert_with(|| {
-                    if let Some(kept) = registered.field_stamps.read().get(linked) {
+                    let slot = registered.facts.field_stamps.get(linked);
+                    if let Some(kept) = slot.and_then(|slot| slot.get()) {
                         return Ok(kept.clone());
                     }
                     let built = defs
@@ -1192,8 +1193,10 @@ impl crate::kernel::Turn<'_> {
                         .map(|entity| orbital_core_base::language::field_stamp::EntityFieldStamps::of(entity))
                         .transpose()?
                         .map(Arc::new);
-                    registered.field_stamps.write().insert(linked.to_string(), built.clone());
-                    Ok::<_, orbital_core_base::language::field_stamp::FieldStampError>(built)
+                    Ok::<_, orbital_core_base::language::field_stamp::FieldStampError>(match slot {
+                        Some(slot) => slot.get_or_init(|| built).clone(),
+                        None => built,
+                    })
                 });
                 match stamps {
                     Ok(stamps) => {
@@ -1415,7 +1418,7 @@ impl crate::kernel::Turn<'_> {
     fn null_refused_by(&self, field: &str) -> Option<String> {
         let (trait_name, _) = self.scratch().step_site.read().clone()?;
         let entity = self.kernel().linked_entity_of(&trait_name).unwrap_or(trait_name);
-        let definitions = self.kernel().program().entity_definitions.clone();
+        let definitions = self.program().entity_definitions.clone();
         let declared = definitions
             .get(&entity)?
             .fields

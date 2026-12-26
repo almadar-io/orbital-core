@@ -995,6 +995,17 @@ impl BindingContext {
         Err(EvalError::UnreadViewer)
     }
 
+    /// Whether `guard` reads a role the client does not hold yet (EXEC-IDENTITY-4): it does not pass, negated or not.
+    pub fn guard_waits_for_viewer(&self, guard: &orbital_core_base::schema::SExpression) -> bool {
+        orbital_core_base::viewer::is_unconfirmed(&self.user)
+            && !matches!(self.user.get("program"), Some(Value::Bool(true)))
+            && guard.any_string(|text| {
+                text.strip_prefix("@user").is_some_and(|rest| {
+                    (rest.is_empty() || rest.starts_with(['.', '['])) && !matches!(rest, ".id" | ".program" | ".roster")
+                })
+            })
+    }
+
     pub(crate) fn locale_stamp(&self) -> LocaleStamp {
         LocaleStamp {
             locale: Arc::clone(&self.locale),

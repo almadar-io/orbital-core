@@ -53,12 +53,15 @@ impl RowCheck<'_> {
     /// The declared shape of a row of `entity_type`, closed over the entities and program types it names; `None` for
     /// an entity no registered program declares.
     pub(super) fn shape(&self, entity_type: &str) -> Result<Option<Arc<DeclaredShape>>, ShapeError> {
-        if let Some(shape) = self.program.row_shapes.read().get(entity_type) {
+        let slot = self.program.facts.row_shapes.get(entity_type);
+        if let Some(shape) = slot.and_then(|slot| slot.get()) {
             return Ok(shape.clone());
         }
         let shape = self.build(entity_type)?.map(Arc::new);
-        self.program.row_shapes.write().insert(entity_type.to_string(), shape.clone());
-        Ok(shape)
+        Ok(match slot {
+            Some(slot) => slot.get_or_init(|| shape).clone(),
+            None => shape,
+        })
     }
 
     /// `row` with its declared instants in the rendered form ([`canonical_instants`]), when that changes it.
@@ -329,12 +332,11 @@ impl RowCheck<'_> {
     /// Read once per entity and program: a row read on every step must not convert the declared defaults again
     /// (G-ORBITAL-CORE-376). A default the program already holds (`entity_defaults`) is that allocation.
     fn whole_row(&self, entity_type: &str) -> Option<Arc<WholeRow>> {
-        if let Some(kept) = self.program.whole_rows.read().get(entity_type) {
-            return kept.clone();
+        let build = || self.build_whole_row(entity_type).map(Arc::new);
+        match self.program.facts.whole_rows.get(entity_type) {
+            Some(slot) => slot.get_or_init(build).clone(),
+            None => build(),
         }
-        let built = self.build_whole_row(entity_type).map(Arc::new);
-        self.program.whole_rows.write().insert(entity_type.to_string(), built.clone());
-        built
     }
 
     fn build_whole_row(&self, entity_type: &str) -> Option<WholeRow> {

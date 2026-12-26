@@ -126,7 +126,7 @@ impl crate::kernel::Turn<'_> {
         let reader = self.receiving_viewer().ok();
         // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
         let locale = self.session_locale().map(|code| Value::string(&*code));
-        let registered = self.kernel().program();
+        let registered = self.program();
         let steps = self.steps();
         let islands = self.islands();
         fn entity_type_of<'a>(program: &'a super::program_snapshot::ProgramSnapshot, trait_name: &'a str) -> &'a str {
@@ -310,7 +310,7 @@ mod session_render_tests {
 
     fn held_by(kernel: &RuntimeKernel, session: &str) -> usize {
         let process = orbital_core_base::session_key::SessionKey::viewer(session).unwrap();
-        kernel.renders.held_for(&process) + kernel.view_records.held_for(&process) + kernel.mount_ledger.read().held_for(&process)
+        kernel.renders.held_for(&process) + kernel.records.view_held_for(&process) + kernel.mount_ledger.read().held_for(&process)
     }
 
     fn hold_everything(kernel: &RuntimeKernel, session: &str) {

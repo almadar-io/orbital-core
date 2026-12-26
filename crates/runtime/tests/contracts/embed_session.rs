@@ -117,7 +117,8 @@ fn run_script(script: &Value) -> Vec<Value> {
             .join(format!("{}.json", script["schema"].as_str().unwrap())),
     )))
     .unwrap();
-    let kernel = EmbeddedKernel::new(schema, script["clientId"].as_str().unwrap()).unwrap();
+    let halves = orbital_core_runtime::config::ProgramHalves::Split;
+    let kernel = EmbeddedKernel::with_halves(schema, script["clientId"].as_str().unwrap(), None, halves).unwrap();
     let mut session = Session {
         kernel,
         last_error: String::new(),
@@ -188,7 +189,8 @@ fn get_state_between_mount_and_dispatch_answers_the_initial_state() {
         &embed_dir().join("resolved").join(format!("{}.json", script["schema"].as_str().unwrap())),
     ))
     .unwrap();
-    let kernel = EmbeddedKernel::new(schema, script["clientId"].as_str().unwrap()).unwrap();
+    let halves = orbital_core_runtime::config::ProgramHalves::Split;
+    let kernel = EmbeddedKernel::with_halves(schema, script["clientId"].as_str().unwrap(), None, halves).unwrap();
     assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "control: untouched, before any mount");
     kernel.mount(vec!["TaskCRUD".to_string()]).unwrap();
     assert_eq!(kernel.get_state("TaskCRUD", None), "listing", "after a mount and before a dispatch");

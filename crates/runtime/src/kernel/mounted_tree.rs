@@ -290,7 +290,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let owners = TraitOwners::from_kernel(self.kernel());
-        let registered = self.kernel().program();
+        let registered = self.program();
         let mut wires: Vec<EventWire> = Vec::new();
         for schema in registered.schemas.values() {
             wires.extend(orbital_core_base::event_wires::event_wires(schema).map_err(|e| e.to_string())?);

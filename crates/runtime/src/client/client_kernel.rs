@@ -17,8 +17,9 @@ use crate::client::bridge::{seed_into, seed_trait_into, ByTopology, HostTopology
 use crate::client::http::BridgeError;
 use crate::effects::response::{EventResponse, LegResidence};
 use crate::embed::wire::{MountLegWire, RoutedLeg};
-use crate::embed::fold_order::FoldOrder;
-use crate::embed::EmbeddedKernel;
+use crate::embed::fold_order::{EmitOrigin, FoldOrder};
+use crate::embed::wire::AppliedWire;
+use crate::embed::{EmbeddedKernel, FoldSlot};
 use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts};
 use crate::kernel::{ClientDispatch, HopKind, HopOutcome, HopProcess, HopReason, OpId, TraitSnapshot};
 use orbital_core_base::dispatch_mode::DispatchMode;
@@ -88,6 +89,8 @@ pub struct ClientKernel {
     observes_transitions: AtomicBool,
     /// The trace the program asks this client to keep of its own hops.
     trace: Option<ProgramTrace>,
+    /// The fold whose run parked, until it lands (EXEC-DIST-7).
+    open_fold: Mutex<Option<FoldSlot>>,
 }
 
 /// A dispatch whose local cascade ran ([`ClientKernel::begin`]) and whose server legs, if any, are still to be posted.
@@ -277,6 +280,7 @@ impl ClientKernel {
             no_host: std::sync::atomic::AtomicBool::new(false),
             observes_transitions: AtomicBool::new(false),
             trace,
+            open_fold: Mutex::new(None),
         })
     }
 
@@ -415,16 +419,17 @@ impl ClientKernel {
 
     /// A peer emit folded here, and the job that posts the legs its fold owes the host.
     fn peer_emit_job(&self, emitted: &orbital_core_base::bus_event::EmittedEvent) -> Result<jobs::Job, BridgeError> {
-        let _turn = self.embedded.kernel().program_turn();
         if !self.online() {
             return Err(BridgeError::InvalidRequest("a peer's emit needs the host it came from".into()));
         }
-        let applied = self.embedded.fold_peer_emit(emitted.clone()).map_err(BridgeError::Server)?;
-        let mut settled = EventResponse { success: true, ..Default::default() };
-        settled.append_fold(applied.response);
-        let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
-        let units = vec![Self::owed_unit(owed, "peer emit"), jobs::Unit::Rerender];
-        Ok(jobs::Job::new(Some(settled), units))
+        let slot = self.holding(self.embedded.fold_emit_later(None, emitted.clone(), EmitOrigin::Peer));
+        Ok(jobs::Job::folding(slot, |job, _, applied, _| {
+            let mut settled = EventResponse { success: true, ..Default::default() };
+            settled.append_fold(applied.response);
+            let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
+            job.open(settled, vec![Self::owed_unit(owed, "peer emit"), jobs::Unit::Rerender], Vec::new());
+            Ok(())
+        }))
     }
 
     /// The unit that posts the legs a pushed answer's fold owes the host; their answers fold as they come.
@@ -461,18 +466,23 @@ impl ClientKernel {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the host it came from".into()));
         }
         let answer = Arc::new(answer);
-        let folded = self.fold(None, &answer, &Arc::default(), LegResidence::Server, None)?;
-        let mut settled = EventResponse { success: true, ..Default::default() };
-        settled.append_fold(folded.addition);
-        let (owed, resync) = (folded.owed, folded.resync);
-        let owed = owed.into_iter().map(PlannedLeg::follow_on).collect();
-        let mut units = vec![Self::owed_unit(owed, "host dispatch")];
-        if let Some(resync) = resync {
-            units.push(jobs::Unit::Resync { orbital: pushed.orbital_name.clone(), resync });
-        }
-        units.push(jobs::Unit::Rerender);
-        units.push(jobs::Unit::HeldStates(answer.states.keys().filter(|t| self.declares_trait(t)).cloned().collect()));
-        Ok(jobs::Job::new(Some(settled), units).surfaced(folded.surfaced))
+        let already = Arc::default();
+        let (answer, slot) = self.fold(None, &answer, &already, LegResidence::Server, None);
+        let orbital = pushed.orbital_name.clone();
+        Ok(jobs::Job::folding(slot, move |job, client, applied, _| {
+            let folded = folded(&answer, &already, applied);
+            let mut settled = EventResponse { success: true, ..Default::default() };
+            settled.append_fold(folded.addition);
+            let owed = folded.owed.into_iter().map(PlannedLeg::follow_on).collect();
+            let mut units = vec![Self::owed_unit(owed, "host dispatch")];
+            if let Some(resync) = folded.resync {
+                units.push(jobs::Unit::Resync { orbital, resync });
+            }
+            units.push(jobs::Unit::Rerender);
+            units.push(jobs::Unit::HeldStates(answer.states.keys().filter(|t| client.declares_trait(t)).cloned().collect()));
+            job.open(settled, units, folded.surfaced);
+            Ok(())
+        }))
     }
 
     /// The page's locale `i18n/t` paints in when a dispatch names none (see `RuntimeKernel::set_viewer_locale`).
@@ -823,21 +833,23 @@ impl ClientKernel {
             }
             None => None,
         };
-        let applied = {
-            let _turn = self.embedded.kernel().program_turn();
-            self.embedded.fold_origin_emit(op, emitted.clone()).map_err(BridgeError::Server)?
-        };
-        let mut settled = EventResponse { success: true, ..Default::default() };
-        let mut units = Vec::new();
-        if let Some(progress) = &progress {
-            settled.append_fold(progress.local.clone());
-            units.push(Self::post_unit(&progress.trait_name, &progress.event, &progress.planned, jobs::Base::Carry));
-        }
-        settled.append_fold(applied.response);
-        let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
-        units.push(Self::owed_unit(owed, origin));
-        units.push(jobs::Unit::Rerender);
-        Ok(jobs::Job::new(Some(settled), units).under(op))
+        let slot = self.holding(self.embedded.fold_emit_later(op, emitted.clone(), EmitOrigin::Own));
+        let origin = origin.to_string();
+        let job = jobs::Job::folding(slot, move |job, _, applied, _| {
+            let mut settled = EventResponse { success: true, ..Default::default() };
+            let mut units = Vec::new();
+            if let Some(progress) = &progress {
+                settled.append_fold(progress.local.clone());
+                units.push(Self::post_unit(&progress.trait_name, &progress.event, &progress.planned, jobs::Base::Carry));
+            }
+            settled.append_fold(applied.response);
+            let owed = applied.server_legs.into_iter().map(PlannedLeg::follow_on).collect();
+            units.push(Self::owed_unit(owed, &origin));
+            units.push(jobs::Unit::Rerender);
+            job.open(settled, units, Vec::new());
+            Ok(())
+        });
+        Ok(job.under(op))
     }
 
     /// What `dispatch` painted here, without the emits its cascade already delivered, with the hops it ran.
@@ -927,9 +939,8 @@ impl ClientKernel {
         }))
     }
 
-    /// Fold `answer`, an answer or a push of the kernel at `from`: what it adds is the host's own renders and undelivered
-    /// emits, then the fold's cascade. The legs the fold owes the host, the frame resync it asks for and the rejections it
-    /// surfaced come with it.
+    /// Begin the fold of `answer`, an answer or a push of the kernel at `from`. The answer comes back as it was folded,
+    /// for [`folded`] to read once the slot fills.
     fn fold(
         &self,
         op: Option<OpId>,
@@ -937,19 +948,44 @@ impl ClientKernel {
         already: &Arc<std::collections::HashSet<(String, String)>>,
         from: LegResidence,
         flight: Option<u64>,
-    ) -> Result<Folded, BridgeError> {
+    ) -> (Arc<EventResponse>, FoldSlot) {
         // Cut once, so the fold and what rides along to the host read the same answer.
-        let answer = &self.embedded.answer_in_visit(answer, flight);
-        let applied = self
-            .embedded
-            .fold_answer(op, Arc::clone(answer), Arc::clone(already), from, flight)
-            .map_err(BridgeError::Server)?;
-        let mut addition = EventResponse { success: true, ..Default::default() };
-        addition.append_fold(server_own(answer, already, applied.host_paints));
-        addition.append_fold(applied.response);
-        Ok(Folded { addition, owed: applied.server_legs, resync: applied.resync, surfaced: applied.surfaced })
+        let answer = self.embedded.answer_in_visit(answer, flight);
+        let slot = self.holding(self.embedded.fold_answer_later(op, Arc::clone(&answer), Arc::clone(already), from, flight));
+        (answer, slot)
     }
 
+    /// Note a fold whose run parked: nothing else folds until it lands.
+    fn holding(&self, slot: FoldSlot) -> FoldSlot {
+        if slot.lock().is_none() {
+            *self.open_fold.lock() = Some(Arc::clone(&slot));
+        }
+        slot
+    }
+
+    pub(crate) fn fold_parked(&self) -> bool {
+        self.open_fold.lock().as_ref().is_some_and(|slot| slot.lock().is_none())
+    }
+
+    /// What the fold behind `slot` made, once its run ended.
+    fn take_fold(&self, slot: &FoldSlot) -> Option<Result<AppliedWire, String>> {
+        let landed = slot.lock().take()?;
+        let mut open = self.open_fold.lock();
+        if open.as_ref().is_some_and(|held| Arc::ptr_eq(held, slot)) {
+            *open = None;
+        }
+        Some(landed)
+    }
+
+}
+
+/// What a landed fold of `answer` adds: the host's own renders and undelivered emits, then the fold's cascade. The legs
+/// the fold owes the host, the frame resync it asks for and the rejections it surfaced come with it.
+fn folded(answer: &EventResponse, already: &std::collections::HashSet<(String, String)>, applied: AppliedWire) -> Folded {
+    let mut addition = EventResponse { success: true, ..Default::default() };
+    addition.append_fold(server_own(answer, already, applied.host_paints));
+    addition.append_fold(applied.response);
+    Folded { addition, owed: applied.server_legs, resync: applied.resync, surfaced: applied.surfaced }
 }
 
 /// `groups` in the order of their oldest seed's flight, the order they are posted in. `seeds`

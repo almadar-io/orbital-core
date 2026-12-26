@@ -99,6 +99,11 @@ pub fn anonymous_user() -> Value {
     Value::object(map)
 }
 
+/// Whether `user` is a held sign-in with no identity frame yet: the anonymous id and no role (EXEC-IDENTITY-4).
+pub fn is_unconfirmed(user: &Value) -> bool {
+    matches!(user.get("id"), Some(Value::String(id)) if id.as_str() == ANONYMOUS) && user.get("role").is_none()
+}
+
 /// The identity effects (EXEC-IDENTITY-3).
 pub const SIGN_IN: &str = "identity/sign-in";
 pub const SIGN_OUT: &str = "identity/sign-out";

@@ -71,7 +71,7 @@ fn ids(rows: &[Value]) -> Vec<String> {
 fn read_as(source: &dyn EntitySource, ctx: &BindingContext, policy: &Value) -> Vec<String> {
     let bound = resolve_held(policy, &identity_fields(), source, ctx).unwrap();
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage").expect("the policy is judged");
     ids(&rows)
 }
 
@@ -188,6 +188,6 @@ fn control_a_policy_without_held_is_unchanged_and_never_asks_the_store() {
     let bound = resolve_held(&policy, &identity_fields(), &Failing, &viewer("ann")).unwrap();
     assert!(bound.resolve("held").is_none());
     let mut rows = messages();
-    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage");
+    apply_read_access(&mut rows, Some(&Policy::new(policy.clone())), None, &bound, "ChatMessage").expect("the policy is judged");
     assert_eq!(ids(&rows), vec!["a"]);
 }

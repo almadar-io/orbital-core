@@ -928,7 +928,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The `maxBytes` of the first granted device that lists `open`.
     fn gpu_max_bytes(&self, orbital: Option<&str>) -> Result<u64, OsError> {
-        let grants = Arc::clone(&self.kernel().program().os_grants);
+        let grants = Arc::clone(&self.program().os_grants);
         grants
             .for_orbital(orbital)
             .gpu

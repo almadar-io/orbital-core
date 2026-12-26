@@ -193,9 +193,8 @@ pub(super) struct SessionLives {
     /// `unbegun_from` moved earlier and the clock has not been told.
     unbegun_sooner: std::sync::atomic::AtomicBool,
     pending: super::handle_slot::HandleSlot<dyn SessionPending>,
-    guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
+    guests: Arc<guests::GuestTable>,
     mounts: Arc<RwLock<mount_ledger::MountLedger>>,
-    views: Arc<view_record::ViewRecords>,
     tables: dispatch_scope::InstanceTables,
     rows: std::sync::OnceLock<RowEntities>,
     ended: Arc<RwLock<HashMap<String, EndedSession>>>,
@@ -207,9 +206,6 @@ pub(super) struct SessionLives {
     dropped_scratch: Mutex<HashMap<String, i64>>,
     /// The scratch sessions whose guard dropped while work they started had not settled: freed as a quiet session is.
     held_scratch: Mutex<std::collections::HashSet<String>>,
-    /// The locale each session's last request entered, the one work that session starts with no request in hand (a tick, a
-    /// completion, a repaint) reads when no `locale/set` bound one (G-CROSS-992).
-    request_locales: Mutex<HashMap<String, Arc<str>>>,
     /// Rows an ended session left waiting on a keyed ask, until the mount that revives it reads them.
     left_waiting: Mutex<HashMap<(String, String), String>>,
     /// The program's kernel once a host serves its owners: a session's scheduler is found through it.
@@ -247,14 +243,13 @@ pub const DEFAULT_ENDED_SESSION_EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 impl SessionLives {
     pub(super) fn new(
-        guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
+        guests: Arc<guests::GuestTable>,
         mounts: Arc<RwLock<mount_ledger::MountLedger>>,
-        views: Arc<view_record::ViewRecords>,
         tables: dispatch_scope::InstanceTables,
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), followed: std::sync::atomic::AtomicBool::new(false), unbegun_from: std::sync::atomic::AtomicI64::new(i64::MAX), unbegun_sooner: std::sync::atomic::AtomicBool::new(false), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), followed: std::sync::atomic::AtomicBool::new(false), unbegun_from: std::sync::atomic::AtomicI64::new(i64::MAX), unbegun_sooner: std::sync::atomic::AtomicBool::new(false), pending: Default::default(), guests, mounts, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process `owner` that opened it.
@@ -323,21 +318,6 @@ impl SessionLives {
     /// The keyed asks of parked dispatches holding the identity they were made as.
     pub(super) fn ask_identity_count(&self) -> usize {
         self.ask_identities.read().len()
-    }
-
-    pub(super) fn remember_request_locale(&self, session: &str, locale: &str) {
-        let mut held = self.request_locales.lock();
-        if held.get(session).is_none_or(|kept| &**kept != locale) {
-            held.insert(session.to_string(), Arc::from(locale));
-        }
-    }
-
-    pub(super) fn forget_request_locale(&self, session: &str) {
-        self.request_locales.lock().remove(session);
-    }
-
-    pub(super) fn request_locale(&self, session: &str) -> Option<Arc<str>> {
-        self.request_locales.lock().get(session).cloned()
     }
 
     /// Ask for `session`'s end (EXEC-DIST-9): once a host serves owners it is a message to the session's scheduler, run
@@ -519,6 +499,11 @@ impl SessionLives {
         self.contain_end_step(session, "guests", || {
             self.close_guests_of(dispatch_scope::ProcessRef::of(&key));
         });
+        self.contain_end_step(session, "parked host asks", || {
+            if let Some(kernel) = self.kernel() {
+                kernel.abandon_host_parks_of(session);
+            }
+        });
         self.contain_end_step(session, "monitors", || {
             if let Some(kernel) = self.kernel() {
                 kernel.notify_proc_down(&super::process::ProcessId::viewer(session), "ended", None);
@@ -539,17 +524,11 @@ impl SessionLives {
             }
         };
         self.refuse_unopened(session, unopened);
-        self.request_locales.lock().remove(session);
-        self.contain_end_step(session, "view record", || self.views.drop_process(&key));
         let now = self.kernel().map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
         let dropped = dispatch_scope::drop_session_instances(&self.tables, &key, now, |step, work| {
             self.contain_end_step(session, step, work);
         });
-        self.contain_end_step(session, "live order", || {
-            if let Some(kernel) = self.kernel() {
-                kernel.live_order.lock().remove(session);
-            }
-        });
+        self.contain_end_step(session, "live order", || self.tables.records.drop_live_order(session));
         self.contain_end_step(session, "run names", || {
             if let Some(kernel) = self.kernel() {
                 kernel.release_runs(&key);
@@ -692,7 +671,7 @@ impl SessionLives {
         move |session: &str| {
             pending.as_ref().is_some_and(|p| p.pending(session))
                 || kernel.as_ref().is_some_and(|kernel| kernel.session_owes(session))
-                || self.guests.read().values().any(|guest| guest.opener_session.as_deref() == Some(session) && guest.kernel.work_in_flight())
+                || !self.guests.is_empty() && self.guests.read().values().any(|guest| guest.opener_session.as_deref() == Some(session) && guest.kernel.work_in_flight())
         }
     }
 
@@ -1954,13 +1933,33 @@ mod tests {
         let other = kernel.open_session_stream("ben");
         kernel.live_release(push("ana"));
         kernel.live_release(push("ben"));
-        assert_eq!(kernel.live_order.lock().len(), 2, "control: each session has an entry while it lives");
+        assert_eq!(kernel.records.live_order_sessions().len(), 2, "control: each session has an entry while it lives");
         drop(stream);
         kernel.settle_host_work();
         assert!(kernel.session_ended("ana"));
-        assert!(!kernel.live_order.lock().contains_key("ana"));
-        assert!(kernel.live_order.lock().contains_key("ben"), "control: another session keeps its entry");
+        assert!(!kernel.records.live_order_sessions().contains("ana"));
+        assert!(kernel.records.live_order_sessions().contains("ben"), "control: another session keeps its entry");
         drop(other);
+    }
+
+    /// A frame sealed or asked for after its session ended leaves no process behind (EXEC-DIST-9).
+    #[test]
+    fn a_frame_sealed_after_its_session_ended_makes_no_record() {
+        let kernel = program();
+        let ana = crate::kernel::dispatch_scope::ProcessRef::Session("ana");
+        let seal = || {
+            let turn = kernel.host_turn(Some("ana"));
+            let _locale = turn.enter_locale(Some("ar")).expect("a program declaring no locales accepts any");
+            turn.declare_frames_protocol(2);
+            turn.diff_frames(Vec::new());
+        };
+        seal();
+        assert!(kernel.records.holds(ana), "control: a live session keeps its record");
+        kernel.free_session("ana");
+        kernel.settle_host_work();
+        assert!(kernel.session_ended("ana"));
+        seal();
+        assert!(!kernel.records.holds(ana));
     }
 
     /// A session freed on the routine path leaves no armed deadline row behind (EXEC-DIST-9, EXEC-TICK-9).

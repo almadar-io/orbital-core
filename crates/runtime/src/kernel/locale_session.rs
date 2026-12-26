@@ -27,7 +27,7 @@ impl crate::kernel::Turn<'_> {
             }
             _ => return Err(("invalid", "locale/set takes one locale code string".to_string())),
         };
-        if code.is_empty() || !self.kernel().program().locales.contains(&code) {
+        if code.is_empty() || !self.program().locales.contains(&code) {
             return Err(("undeclared-locale", format!("locale/set: `{code}` is not one of the program's `locales`")));
         }
         // `ifUnbound`: a restore (the viewer's kept language on a page's open) never undoes the session's own pick.
@@ -47,7 +47,7 @@ impl crate::kernel::Turn<'_> {
     /// The locale this thread's session's last request entered, for work the session starts with no request in hand.
     pub(super) fn session_request_locale(&self) -> Option<String> {
         let session = self.thread_session()?;
-        self.kernel().session_lives.request_locale(&session).map(|locale| locale.to_string())
+        self.kernel().records.request_locale(&session).map(|locale| locale.to_string())
     }
 
     /// The locale the run this thread drives reads, fixed for its life (EXEC-SEED-1); the session's binding now when no
@@ -115,7 +115,7 @@ impl crate::kernel::Turn<'_> {
         if !self.kernel().effect_executor.environment().is_client() || self.session_locale().is_some() {
             return false;
         }
-        if !self.kernel().program().locales.iter().any(|declared| declared == code) {
+        if !self.program().locales.iter().any(|declared| declared == code) {
             return false;
         }
         self.mirror_locale(&FrameLocale { code: Some(code.to_string()) });

@@ -520,9 +520,17 @@ impl crate::kernel::Turn<'_> {
         event_name: &str,
     ) -> Vec<String> {
         let eid = entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON);
+        let viewer = self.thread_session();
         candidates
             .iter()
-            .filter(|t| self.current_state_of(t, Some(eid)).is_some_and(|state| self.kernel().trait_handles(t, &state, event_name)))
+            .filter(|t| {
+                // A viewer's turn does not read the program's state: a program-wide trait with an arm for the event is
+                // sent it, and its owner judges the state.
+                if viewer.is_some() && self.kernel().program_wide(t) {
+                    return self.kernel().trait_declares(t, event_name);
+                }
+                self.current_state_of(t, Some(eid)).is_some_and(|state| self.kernel().trait_handles(t, &state, event_name))
+            })
             .cloned()
             .collect()
     }
@@ -1168,7 +1176,7 @@ impl crate::kernel::Turn<'_> {
         }
         let _op = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
         self.kernel().ensure_trait_loaded(trait_name)?;
-        let defs = self.kernel().program().trait_definitions.clone();
+        let defs = self.program().trait_definitions.clone();
         let declared = defs.get(trait_name).ok_or_else(|| {
             DispatchError::Kernel(KernelError::TraitNotFound(trait_name.to_string()))
         })?;
@@ -1595,7 +1603,7 @@ impl crate::kernel::Turn<'_> {
     /// Each trait the dispatch moved into a state a `[background]` tick of its waits on: the tick's firings join the
     /// dispatch's delivery chain (EXEC-INBOUND-1).
     fn note_arming(&self, run: &DispatchRun) {
-        let program = self.kernel().program();
+        let program = self.program();
         for (trait_name, outcome) in &run.outcomes {
             if !outcome.executed {
                 continue;
@@ -1668,7 +1676,7 @@ impl crate::kernel::Turn<'_> {
         if !(observer.enabled)() {
             return;
         }
-        let defs = self.kernel().program().trait_definitions.clone();
+        let defs = self.program().trait_definitions.clone();
         let outcomes = run
             .outcomes
             .iter()

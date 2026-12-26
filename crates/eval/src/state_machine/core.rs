@@ -130,6 +130,11 @@ impl StateMachineCore {
                 result.guards = guards;
                 return Ok((result, Some(*index)));
             };
+            if eval_ctx.guard_waits_for_viewer(guard) {
+                let waiting = orbital_core_base::value::Value::Bool(false);
+                guards.push(ArmGuard { arm, guard: GuardResult::failed(Arc::new(guard.clone()), waiting) });
+                continue;
+            }
             // A guard that cannot be evaluated blocks its arm exactly like a false one; the
             // next arm is tried (same rule on every path).
             let value = match self.evaluator.evaluate(guard, &eval_ctx) {
@@ -449,6 +454,24 @@ mod tests {
         machine.transitions[0].guard = Some(orbital_core_base::json_value::from_json_str(r#"["=", 1]"#).unwrap());
         machine.transitions[1].guard = Some(orbital_core_base::json_value::from_json_str(second_guard).unwrap());
         machine
+    }
+
+    #[test]
+    fn a_negated_role_guard_waits_while_the_role_is_unconfirmed() {
+        let fired = |user: &[(&str, &str)]| {
+            let mut fields = ValueMap::default();
+            for (name, value) in user {
+                fields.insert((*name).into(), Value::string((*value).to_string()));
+            }
+            let mut ctx = BindingContext::new();
+            ctx.set_user(Value::object(fields));
+            StateMachineCore::new()
+                .process_event(&machine_with_a_throwing_first_guard(r#"["!=", "@user.role", "admin"]"#), "NORMAL", &key("v"), &ctx)
+                .expect("the dispatch is judged")
+                .executed
+        };
+        assert!(!fired(&[("id", "anonymous")]));
+        assert!(fired(&[("id", "anonymous"), ("role", "anonymous")]), "control: a signed-out viewer is judged");
     }
 
     #[test]

@@ -26,20 +26,34 @@ impl RuntimeKernel {
     /// What the browser can use of the program, built on first use after a registration.
     pub(super) fn browser_facts(&self) -> Arc<BrowserFacts> {
         let program = self.program();
-        if let Some(facts) = program.browser_reads.read().as_ref() {
-            return Arc::clone(facts);
-        }
-        let origin = self.client_origin_table(&program);
+        Arc::clone(program.facts.browser_reads.get_or_init(|| Arc::new(self.build_browser_facts(&program))))
+    }
+
+    fn build_browser_facts(&self, program: &super::program_snapshot::ProgramSnapshot) -> BrowserFacts {
+        let origin = self.client_origin_table(program);
         let mut reads: HashMap<String, BrowserFields> = HashMap::new();
         for (trait_name, fields) in &origin.reads {
             reads.entry(self.trait_frame_key(trait_name)).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
             reads.entry(trait_name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
         }
         let payload_reads = payload_reads_of(program.trait_definitions.values());
-        let store_traits = store_traits_of(&program);
-        let facts = Arc::new(BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), payload_reads, origin, store_traits });
-        *program.browser_reads.write() = Some(Arc::clone(&facts));
-        facts
+        let store_traits = store_traits_of(program);
+        BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), payload_reads, origin, store_traits }
+    }
+
+    /// Whether `event` on `trait_name` needs a server, itself or by a step its emits reach (EXEC-DIST-6). A trait this
+    /// kernel does not hold may.
+    pub(super) fn needs_server(&self, trait_name: &str, event: &str) -> bool {
+        let program = self.program();
+        if !program.trait_definitions.contains_key(trait_name) {
+            return true;
+        }
+        let steps = program.facts.server_steps.get_or_init(|| {
+            let traits: Vec<&TraitDefinition> = program.trait_definitions.values().map(|def| def.as_ref()).collect();
+            let residence = Residence::of_entities(program.entity_definitions.values()).with_operator_sites(Arc::clone(&program.operator_sites));
+            orbital_core_base::client_origin::steps_needing_server(&traits, &residence, super::lazy::unheld_host_listens(&program))
+        });
+        steps.get(trait_name).is_some_and(|events| events.contains(event))
     }
 
     /// A trait this client holds mounted that posts legs to the kernel keeping the browser's rows, if any.
@@ -56,7 +70,7 @@ impl RuntimeKernel {
         let traits: Vec<&TraitDefinition> = defs.iter().map(|def| def.as_ref()).collect();
         let residence = Residence::of_entities(registered.entity_definitions.values()).with_operator_sites(Arc::clone(&registered.operator_sites));
         let inputs = registered.external_inputs().into_iter().map(|input| (input.trait_name, input.event));
-        client_origin(&traits, &residence, &registered.route_page_traits(self.lazy_routed_traits()), inputs)
+        client_origin(&traits, &residence, &registered.route_page_traits(Self::lazy_routed_traits_of(registered)), inputs)
     }
 
     /// `{ entries, credentialRefusals, patternListeners }`. `patternListeners` is `[{ event, trait }]` sorted: each

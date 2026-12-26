@@ -745,7 +745,7 @@ fn add_opened_fields(
 
 /// Links the guest to its owner, lists it under `handle` and starts a hosted guest's clock.
 fn list_opened_guest(
-    guests: &Arc<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    guests: &Arc<GuestTable>,
     lives: &super::session_life::SessionLives,
     handle: &str,
     session: GuestSession,

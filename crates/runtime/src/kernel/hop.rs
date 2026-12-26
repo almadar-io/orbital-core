@@ -172,10 +172,18 @@ tags!(
         Tick = "tick",
         CallKey = "call-key",
         Mount = "mount",
+        StoreDriver = "store-driver",
         /// The hop is the kernel's own mechanics: nothing is decided there, so no line could state it.
         Mechanics = "mechanics",
     }
 );
+
+/// The line that chose a trait's owner class, read once with the class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnerLine {
+    pub(crate) kind: DeclaredKind,
+    pub(crate) page: Option<Arc<str>>,
+}
 
 /// A process: its kind and a mark that tells it from the others of its kind (not an order, and not its name).
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]

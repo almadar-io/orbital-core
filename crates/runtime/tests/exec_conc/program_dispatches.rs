@@ -11,7 +11,7 @@ use orbital_core_runtime::kernel::schedule::Schedule;
 use orbital_core_runtime::kernel::viewer_dispatch::ViewerDispatch;
 use orbital_core_runtime::kernel::RuntimeKernel;
 use orbital_core_runtime::os_host::completion::{CompletionAnswerer, KernelCompletionSink};
-use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoRequest};
+use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;

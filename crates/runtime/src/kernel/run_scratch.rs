@@ -58,74 +58,25 @@ impl CostBook {
     }
 }
 
-/// The step meters of a kernel's finished runs, for the next run to take: a run never allocates one once the kernel has
-/// run (the meter and its name buffers are made once and reset).
-#[derive(Default)]
-pub(crate) struct MeterPool(orbital_core_base::sync::Mutex<Vec<Arc<orbital_core_eval::evaluator::steps::StepMeter>>>);
-
-impl MeterPool {
-    fn take(&self) -> Arc<orbital_core_eval::evaluator::steps::StepMeter> {
-        self.0.lock().pop().unwrap_or_default()
-    }
-
-    fn give(&self, meter: Arc<orbital_core_eval::evaluator::steps::StepMeter>) {
-        if Arc::strong_count(&meter) == 1 {
-            meter.reset();
-            self.0.lock().push(meter);
-        }
-    }
-}
-
-/// The island runners of a kernel's finished runs of the published set, for the next run to take: a run never builds one
-/// once the kernel has run. Spares of an older publication are dropped on the next take.
-#[derive(Default)]
-pub(crate) struct IslandPool(orbital_core_base::sync::Mutex<PooledIslands>);
-
-#[derive(Default)]
-struct PooledIslands {
-    generation: u64,
-    spare: Vec<orbital_core_eval::evaluator::islands::RunIslands>,
-}
-
-impl IslandPool {
-    fn take(&self, own: &orbital_core_base::sync::Mutex<Option<orbital_core_eval::evaluator::islands::RunIslands>>) -> HeldIslands {
-        use orbital_core_eval::evaluator::islands::RunIslands;
-        if let Some(own) = own.lock().clone() {
+fn take_islands(own: &super::rare::Rare<Option<orbital_core_eval::evaluator::islands::RunIslands>>) -> HeldIslands {
+    use orbital_core_eval::evaluator::islands::RunIslands;
+    if !own.is_empty() {
+        if let Some(own) = own.read().clone() {
             return HeldIslands { islands: Some(own), published: 0 };
         }
-        let generation = RunIslands::published_generation();
-        if generation == 0 {
-            return HeldIslands { islands: None, published: 0 };
-        }
-        let spare = {
-            let mut pooled = self.0.lock();
-            if pooled.generation != generation {
-                pooled.spare.clear();
-                pooled.generation = generation;
-            }
-            pooled.spare.pop()
-        };
-        HeldIslands { islands: spare.or_else(RunIslands::published), published: generation }
     }
-
-    fn give(&self, islands: orbital_core_eval::evaluator::islands::RunIslands, generation: u64) {
-        let mut pooled = self.0.lock();
-        if pooled.generation == generation {
-            pooled.spare.push(islands);
-        }
+    let generation = RunIslands::published_generation();
+    if generation == 0 {
+        return HeldIslands { islands: None, published: 0 };
     }
+    let spare = super::scheduler::spares::take_islands(generation);
+    HeldIslands { islands: spare.or_else(RunIslands::published), published: generation }
 }
 
 /// A run's islands: the kernel's own install, or a runner of the publication `published` (0 when it is not one).
 pub(crate) struct HeldIslands {
     islands: Option<orbital_core_eval::evaluator::islands::RunIslands>,
     published: u64,
-}
-
-/// A run's step meter and the pool it goes back to when the run ends.
-pub(crate) struct HeldMeter {
-    meter: Arc<orbital_core_eval::evaluator::steps::StepMeter>,
-    pool: Arc<MeterPool>,
 }
 
 #[derive(Default)]
@@ -187,40 +138,34 @@ pub(crate) struct RunScratch {
     pub(super) held_origin: RwLock<Option<envelope::Origin>>,
     /// The state a step committed as it suspended on I/O (G-CROSS-259), for the resumable run to carry.
     pub(crate) suspended_commit: RwLock<Option<ProvisionalCommit>>,
-    /// The step budget of the units the run enters (EXEC-EVAL-13), taken from the kernel's pool on first use; the contexts
+    /// The step budget of the units the run enters (EXEC-EVAL-13), taken from the thread's spares on first use; the contexts
     /// the run builds carry it.
-    steps: std::sync::OnceLock<HeldMeter>,
+    steps: std::sync::OnceLock<Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
     /// The islands of the units the run enters, taken beside its meter; the contexts the run builds carry them.
-    islands: std::sync::OnceLock<(HeldIslands, Arc<IslandPool>)>,
+    islands: std::sync::OnceLock<HeldIslands>,
 }
 
 impl Drop for RunScratch {
     fn drop(&mut self) {
-        if let Some(HeldMeter { meter, pool }) = self.steps.take() {
-            pool.give(meter);
-        }
-        if let Some((HeldIslands { islands: Some(islands), published }, pool)) = self.islands.take() {
-            if published != 0 {
-                pool.give(islands, published);
-            }
-        }
+        let meter = self.steps.take().filter(|meter| Arc::strong_count(meter) == 1);
+        let islands = self.islands.take();
+        super::scheduler::spares::give_back(meter, islands.and_then(|held| held.islands.map(|islands| (islands, held.published))));
     }
 }
 
 impl RunScratch {
-    /// The run's step meter, taken from `pool` the first time the run asks.
-    pub(crate) fn steps(&self, pool: &Arc<MeterPool>) -> &Arc<orbital_core_eval::evaluator::steps::StepMeter> {
-        &self.steps.get_or_init(|| HeldMeter { meter: pool.take(), pool: Arc::clone(pool) }).meter
+    /// The run's step meter, taken from the thread's spares the first time the run asks.
+    pub(crate) fn steps(&self) -> &Arc<orbital_core_eval::evaluator::steps::StepMeter> {
+        self.steps.get_or_init(super::scheduler::spares::take_meter)
     }
 
-    /// The run's islands, taken from `own` (the kernel's own install) or `pool` the first time the run asks; `None` when the
+    /// The run's islands, taken from `own` (the kernel's own install) or the thread's spares the first time the run asks; `None` when the
     /// kernel has none and nothing is published.
     pub(crate) fn islands(
         &self,
-        pool: &Arc<IslandPool>,
-        own: &orbital_core_base::sync::Mutex<Option<orbital_core_eval::evaluator::islands::RunIslands>>,
+        own: &super::rare::Rare<Option<orbital_core_eval::evaluator::islands::RunIslands>>,
     ) -> Option<&orbital_core_eval::evaluator::islands::RunIslands> {
-        self.islands.get_or_init(|| (pool.take(own), Arc::clone(pool))).0.islands.as_ref()
+        self.islands.get_or_init(|| take_islands(own)).islands.as_ref()
     }
 
     /// The number this run's scratch was born with.

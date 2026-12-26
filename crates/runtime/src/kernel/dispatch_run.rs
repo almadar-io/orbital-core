@@ -101,6 +101,14 @@ enum Stage {
     Main(Cascade),
     /// The one unit another owner called this kernel for (EXEC-CONC-13).
     Called(Box<units::CalledStage>),
+    /// A seed scope another process owns, sent to it as a call and not yet applied.
+    Calling(Box<CallingSeed>),
+}
+
+/// [`Stage::Calling`]'s call, and the [`Stage::Scopes`] the seed goes on in once it is applied.
+struct CallingSeed {
+    call: Option<super::owners::PendingCall>,
+    rest: Stage,
 }
 
 impl Stage {
@@ -335,6 +343,7 @@ impl DispatchRun {
         match &self.seed.as_ref()?.stage {
             Stage::Released(cascade) | Stage::Main(cascade) => cascade.called.as_deref().map(super::owners::PendingCall::slot),
             Stage::Made(made) => made.cascade.called.as_deref().map(super::owners::PendingCall::slot),
+            Stage::Calling(calling) => calling.call.as_ref().map(super::owners::PendingCall::slot),
             _ => None,
         }
     }

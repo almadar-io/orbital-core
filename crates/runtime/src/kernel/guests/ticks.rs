@@ -99,7 +99,7 @@ fn viewer_watching(viewer_ticked_ms: &std::sync::atomic::AtomicU64) -> bool {
 /// is dropped. The clock stops when the guest closes or is no longer open.
 pub(super) fn keep_guest_clock(
     guest: &Arc<RuntimeKernel>,
-    guests: std::sync::Weak<RwLock<std::collections::HashMap<String, GuestSession>>>,
+    guests: std::sync::Weak<GuestTable>,
     handle: String,
     host: &Arc<dyn super::guest_hosting::GuestHost>,
     viewer_ticked_ms: Arc<std::sync::atomic::AtomicU64>,

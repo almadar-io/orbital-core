@@ -199,7 +199,7 @@ impl crate::kernel::Turn<'_> {
         source_payload: &Value,
         user: Value,
     ) -> Result<String, String> {
-        let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
+        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return Err(format!("the `per` key's listener `{trait_name}` is not registered"));
         };
         let Some(initial) = orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(&trait_def) else {
@@ -221,7 +221,7 @@ impl crate::kernel::Turn<'_> {
     /// over the request's payload, as that listen's delivery would step it. `None` with no such listen, with several that
     /// differ, or with a key that is not a non-empty string.
     pub(super) fn listen_row_of_request(&self, trait_name: &str, event: &str, payload: &Value) -> Option<String> {
-        let keys = self.kernel().program().listeners.row_keys_for(trait_name, event);
+        let keys = self.program().listeners.row_keys_for(trait_name, event);
         let [expr] = keys.as_slice() else { return None };
         let reads_user = expr.any_string(|s| s == "@user" || s.starts_with("@user."));
         let user = if reads_user { self.arm_user_value(None, None).ok()? } else { Value::Null };
@@ -232,7 +232,7 @@ impl crate::kernel::Turn<'_> {
     /// A viewer's request to a program-wide trait's input that one `per` listen keys, as that listen's delivery (EXEC-STEP-1a,
     /// EXEC-DIST-9): it steps the row the listen names on the program-wide instance, working for the viewer.
     pub(super) fn program_request_delivery(&self, trait_name: &str, event: &str, payload: &Value) -> Option<CascadeItem> {
-        let keys = self.kernel().program().listeners.row_keys_for(trait_name, event);
+        let keys = self.program().listeners.row_keys_for(trait_name, event);
         tracing::debug!(
             target: "almadar:runtime:request-row",
             trait_name, event, session = ?self.thread_session(), program_wide = self.kernel().program_wide(trait_name), per_keys = keys.len(),
@@ -346,11 +346,11 @@ impl crate::kernel::Turn<'_> {
         use orbital_core_base::effect_types::PersistOperation;
         use orbital_core_eval::evaluator::context::{BindingContextBuilder, StepRole};
 
-        let table = self.kernel().program().entity_policies.clone();
+        let table = self.program().entity_policies.clone();
         let Some(policies) = table.get(entity_type) else {
             return Ok(Ok(made));
         };
-        let declared = self.kernel().program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
+        let declared = self.program().trait_definitions.get(trait_name).and_then(|def| def.declared_step_owner());
         let program_step = self.step_authority(Some(trait_name), declared, self.program_step());
         let user = self.arm_user_value(Some(trait_name), declared)?;
         let mut ctx = self.with_viewer_i18n(BindingContextBuilder::new()).build();
@@ -448,7 +448,7 @@ impl crate::kernel::Turn<'_> {
         if self.has_deferred_asks(&def.name, row) {
             return false;
         }
-        let defaults = self.kernel().program().entity_defaults.get(entity_type).cloned().unwrap_or_default();
+        let defaults = self.program().entity_defaults.get(entity_type).cloned().unwrap_or_default();
         RuntimeKernel::non_default_fields(entity) == RuntimeKernel::non_default_fields(&defaults)
     }
 

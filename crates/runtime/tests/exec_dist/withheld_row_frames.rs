@@ -229,6 +229,7 @@ fn identity_frames_under(read: bool) -> String {
 fn g_orbital_core_658_an_identity_row_its_read_refuses_is_not_sent() {
     let frames = identity_frames_under(false);
     assert!(!frames.contains(OWN_ROW_TEXT), "{frames}");
+    assert!(frames.contains(r#""id":"u1""#), "{frames}");
 }
 
 #[test]
@@ -259,6 +260,13 @@ fn live_schema(entities: (serde_json::Value, Vec<serde_json::Value>), payload: s
 
 /// What `tab`, signed in as `viewer`, receives of a peer's `SENT` carrying `payload`.
 fn pushed_to(server: &EmbeddedServer, viewer: &str, payload: serde_json::Value) -> Result<Option<String>, String> {
+    watching(server, viewer);
+    let item = json!({ "event": "SENT", "payload": payload, "source": { "orbital": "Main", "trait": "Feed" } });
+    server.live_item_for_client(&item.to_string(), Some("tab"))
+}
+
+/// `tab`, signed in as `viewer`, with `Watcher` mounted.
+fn watching(server: &EmbeddedServer, viewer: &str) {
     identity::enable(server.kernel(), &[]);
     identity::sign_in_server(server, "tab", viewer, json!({}));
     let mount = EventRequest {
@@ -271,8 +279,6 @@ fn pushed_to(server: &EmbeddedServer, viewer: &str, payload: serde_json::Value) 
         ..Default::default()
     };
     send(server, mount);
-    let item = json!({ "event": "SENT", "payload": payload, "source": { "orbital": "Main", "trait": "Feed" } });
-    server.live_item_for_client(&item.to_string(), Some("tab"))
 }
 
 // G-ORBITAL-CORE-579: a row under a recursive union payload (`values: ["Tree"]` yields no row site) is judged.
@@ -334,9 +340,23 @@ fn two_channels() -> serde_json::Value {
 #[test]
 fn g_orbital_core_545_a_member_gets_the_live_push_when_the_host_holds_the_rows() {
     let server = EmbeddedServer::new(held_schema()).unwrap();
-    let told = pushed_to(&server, "ann", two_channels())
-        .expect("a member's push is judged, not failed")
-        .expect("the item is pushed");
+    watching(&server, "ann");
+    let stream = server.open_live_stream("tab", None).unwrap();
+    let item = json!({ "event": "SENT", "payload": two_channels(), "source": { "orbital": "Main", "trait": "Feed" } });
+    let overtaking = json!({ "event": "SENT", "payload": { "rows": [] }, "source": { "orbital": "Main", "trait": "Feed" } });
+    server.live_publish(&item.to_string()).unwrap();
+    let (_, asked) = server.next().expect("the membership read reaches the host");
+    let Ok(ServerProgress::Await { flight, requests }) = asked else { panic!("the judgement asks the host: {asked:?}") };
+    server.live_publish(&overtaking.to_string()).unwrap();
+    assert_eq!(server.live_stream_next(stream).unwrap(), "null", "no later frame overtakes a judgement");
+    let member = |request: IoRequest| match request {
+        IoRequest::ListRows { .. } => IoAnswer::Rows(Ok(vec![Arc::new(from_json_value(&json!({ "id": "m1", "channel": "c1", "member": "ann" })).unwrap())])),
+        other => panic!("the judgement asks for {other:?}"),
+    };
+    let replies = requests.into_iter().map(|pending| IoReply { id: pending.id, answer: member(pending.request) }).collect();
+    let progress = server.resume(flight, replies).unwrap();
+    assert!(matches!(progress, ServerProgress::Done(_)), "one read judges the push: {progress:?}");
+    let told = server.live_stream_next(stream).expect("a member's push is judged, not failed");
     assert!(told.contains("MY-CHANNEL") && !told.contains(WITHHELD_TEXT), "{told}");
 }
 

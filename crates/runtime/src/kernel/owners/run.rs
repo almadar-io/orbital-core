@@ -157,7 +157,8 @@ impl OwnerPool {
             super::hop::HopReason::SessionEndAsked => super::hop::HopOutcome::Dropped,
             _ => super::hop::HopOutcome::Refused,
         };
-        let facts = super::hop::HopFacts { name: Some(message.kind_name()), outcome, reason: Some(reason), ..Default::default() };
+        let program = kernel.program();
+        let facts = super::hop::HopFacts { name: Some(message.kind_name()), outcome, reason: Some(reason), declared_by: message.chosen_by(&program, id), ..Default::default() };
         kernel.hop_of(super::hop::HopKind::Mailbox, message.op(), super::hop::HopProcess::of(id), facts);
     }
 
@@ -504,7 +505,8 @@ impl OwnerPool {
             }
             // A message of no operation (the kernel's own housekeeping) is in no operation's chain.
             if let Some(op) = next.op().filter(|_| put_ns != 0) {
-                let facts = super::hop::HopFacts { name: Some(next.kind_name()), t_in_ns: Some(put_ns), t_out_ns: Some(super::hop::now_ns()), ..Default::default() };
+                let program = kernel.program();
+                let facts = super::hop::HopFacts { name: Some(next.kind_name()), t_in_ns: Some(put_ns), t_out_ns: Some(super::hop::now_ns()), declared_by: next.chosen_by(&program, id), ..Default::default() };
                 kernel.hop_of(super::hop::HopKind::Mailbox, Some(op), super::hop::HopProcess::of(id), facts);
             }
             #[cfg(feature = "std")]

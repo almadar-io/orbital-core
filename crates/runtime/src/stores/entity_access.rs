@@ -1378,6 +1378,13 @@ fn held_references(policy: &Value, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// The entities whose memberships `directives` read.
+pub(crate) fn held_entities(directives: &[&Value]) -> impl Iterator<Item = String> {
+    let mut references = Vec::new();
+    directives.iter().for_each(|directive| held_references(directive, &mut references));
+    references.into_iter().map(|(entity, _)| entity)
+}
+
 /// Whether `policy` names an `@held.<Entity>.<field>` binding: a policy only the kernel that holds the store decides.
 pub fn names_held(policy: &Value) -> bool {
     let mut references = Vec::new();

@@ -346,7 +346,12 @@ pub fn mount_leg_request(
         entity_id,
         client_id: Some(client_id.to_string()),
         mount: Some(seeds),
-        residence: carried.first().and_then(|leg| leg.residence),
+        // One seed that needs the server takes the request there.
+        residence: if carried.iter().any(|leg| leg.residence == Some(LegResidence::Server)) {
+            Some(LegResidence::Server)
+        } else {
+            carried.iter().find_map(|leg| leg.residence)
+        },
         traits: (!traits.is_empty()).then_some(traits),
         entity_by_trait: (!entity_by_trait.is_empty()).then_some(entity_by_trait),
         ..Default::default()
@@ -405,24 +410,47 @@ fn retain_held_paints(kernel: &RuntimeKernel, owners: &TraitOwners, paints: &mut
 
 /// What a fold's message holds of its [`EmbeddedKernel`].
 struct Folding {
-    kernel: Arc<RuntimeKernel>,
     trait_owners: Arc<Mutex<Arc<TraitOwners>>>,
     fold_order: Arc<fold_order::FoldOrder>,
     client_id: String,
 }
 
+/// Where a fold that nothing waits for leaves its wire.
+pub(crate) type FoldSlot = Arc<Mutex<Option<Result<AppliedWire, String>>>>;
+
+/// Fills its slot once; dropped with its run unfinished, it says so.
+struct Landing(FoldSlot);
+
+impl Landing {
+    fn land(self, wire: Result<AppliedWire, String>) {
+        *self.0.lock() = Some(wire);
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        self.0.lock().get_or_insert_with(|| Err("a fold's run ended before it finished".to_string()));
+    }
+}
+
+/// What the first message of an answer's fold keeps for its last.
+struct BegunAnswer {
+    response: Arc<EventResponse>,
+    host_paints: Vec<ClientEffectByTrait>,
+    frames: crate::kernel::FramesApplied,
+}
+
 impl Folding {
-    fn answer(
+    fn begin_answer(
         &self,
         turn: &crate::kernel::Turn<'_>,
-        response: &EventResponse,
+        response: Arc<EventResponse>,
         already_delivered: &HashSet<(String, String)>,
         from: LegResidence,
         flight: Option<u64>,
-    ) -> Result<AppliedWire, String> {
-        let kept = turn.without_left_visits(response, flight);
-        let response = kept.as_ref().unwrap_or(response);
-        let stale = turn.stale_host_paints(response);
+    ) -> Result<(crate::kernel::FoldDeliveries, BegunAnswer), crate::kernel::KernelError> {
+        let response = turn.without_left_visits(&response, flight).map_or(response, Arc::new);
+        let stale = turn.stale_host_paints(&response);
         let mut host_paints: Vec<ClientEffectByTrait> = response
             .client_effects_by_trait
             .iter()
@@ -431,16 +459,39 @@ impl Folding {
             .filter(|(index, _)| !stale.contains(index))
             .map(|(_, paint)| paint.clone())
             .collect();
-        retain_held_paints(&self.kernel, &self.trait_owners.lock(), &mut host_paints);
-        let (outcomes, frames) = turn
-            .apply_server_response_in_turn(response, already_delivered, from)
-            .map_err(|e| e.to_string())?;
+        retain_held_paints(turn.kernel(), &self.trait_owners.lock(), &mut host_paints);
+        let (deliveries, frames) = turn.begin_server_fold(&response, already_delivered, from)?;
+        Ok((deliveries, BegunAnswer { response, host_paints, frames }))
+    }
+
+    fn finish_answer(
+        &self,
+        turn: &crate::kernel::Turn<'_>,
+        begun: BegunAnswer,
+        outcomes: Vec<(String, ProcessEventResult)>,
+        flight: Option<u64>,
+    ) -> Result<AppliedWire, String> {
+        let BegunAnswer { response, mut host_paints, frames } = begun;
+        // The fold may have parked since `begin`: what it says for a page left or a trait released since is dropped now.
+        let mut left: HashSet<String> = HashSet::new();
+        let response = match turn.without_left_visits(&response, flight) {
+            Some(cut) => {
+                left.extend(response.states.keys().filter(|t| !cut.states.contains_key(*t)).cloned());
+                host_paints.retain(|paint| cut.client_effects_by_trait.iter().flatten().any(|kept| kept.trait_name == paint.trait_name));
+                Arc::new(cut)
+            }
+            None => response,
+        };
+        retain_held_paints(turn.kernel(), &self.trait_owners.lock(), &mut host_paints);
         let mut merged = EventResponse::from_process_results(&outcomes, "", "")
-            .with_server_effect_results(response);
+            .with_server_effect_results(&response);
         // The fold's own cascade ran after the states the answer moved, so its states win.
         let ran: HashSet<String> = merged.states.keys().cloned().collect();
-        for (trait_name, state) in frames.states.iter().filter(|(trait_name, _)| !ran.contains(trait_name)) {
-            merged.states.insert(trait_name.clone(), state.clone());
+        for (trait_name, state) in frames.states.iter().filter(|(trait_name, _)| !ran.contains(trait_name) && !left.contains(trait_name.as_str())) {
+            // Other messages ran since `begin`: the state reported is the one held now.
+            let row = frames.ids.get(&turn.kernel().trait_frame_key(trait_name)).map(String::as_str);
+            let held = turn.snapshot_trait(trait_name, row).state;
+            merged.states.insert(trait_name.clone(), if held.is_empty() { state.clone() } else { held });
         }
         let painted = turn.diff_frames(frames.writes);
         turn.seal_outcomes(&mut merged, &outcomes, None, false);
@@ -453,7 +504,7 @@ impl Folding {
         }
         // A gap is asked for only once no flight opened before this one can still close it (EXEC-DIST-7).
         let resync = (!self.fold_order.open_before(flight))
-            .then(|| frames.resync.and_then(|resync| self.kernel.claim_resync(resync)).or_else(|| self.kernel.frames_gap()))
+            .then(|| frames.resync.and_then(|resync| turn.kernel().claim_resync(resync)).or_else(|| turn.kernel().frames_gap()))
             .flatten();
         let wire = self.applied_wire(turn, outcomes, merged, false, &frames.host_left)?;
         Ok(AppliedWire { host_paints, resync, ..wire })
@@ -470,9 +521,9 @@ impl Folding {
     ) -> Result<AppliedWire, String> {
         merged.fold_rerenders(&turn.rerender_stale());
         if let Some(paints) = merged.client_effects_by_trait.as_mut() {
-            retain_held_paints(&self.kernel, &self.trait_owners.lock(), paints);
+            retain_held_paints(turn.kernel(), &self.trait_owners.lock(), paints);
         }
-        let hops = self.kernel.hops_of(&outcomes, self.kernel.hop_effects());
+        let hops = turn.kernel().hops_of(&outcomes, turn.kernel().hop_effects());
         merged.transitions = (!hops.is_empty()).then_some(hops);
         let server_legs = turn
             .fold_follow_on_legs(&outcomes, Some(&self.client_id), pushed, host_left)
@@ -498,13 +549,8 @@ impl Folding {
         })
     }
 
-    fn emit(&self, turn: &crate::kernel::Turn<'_>, emitted: &EmittedEvent, origin: fold_order::EmitOrigin) -> Result<AppliedWire, String> {
+    fn finish_emit(&self, turn: &crate::kernel::Turn<'_>, outcomes: Vec<(String, ProcessEventResult)>, origin: fold_order::EmitOrigin) -> Result<AppliedWire, String> {
         let pushed = matches!(origin, fold_order::EmitOrigin::Peer);
-        let outcomes = match origin {
-            fold_order::EmitOrigin::Peer => turn.deliver_emit_to_listeners(emitted),
-            fold_order::EmitOrigin::Own => turn.deliver_origin_emit_to_listeners(emitted),
-        }
-        .map_err(|e| e.to_string())?;
         let mut merged = EventResponse::from_process_results(&outcomes, "", "");
         turn.seal_outcomes(&mut merged, &outcomes, None, false);
         self.applied_wire(turn, outcomes, merged, pushed, &[])
@@ -1357,8 +1403,8 @@ impl EmbeddedKernel {
         self.kernel.program_turn().without_left_visits(answer, flight).map_or_else(|| Arc::clone(answer), Arc::new)
     }
 
-    /// [`Self::apply_server_response_since`] for a caller that hands the answer over: the whole fold is one message of
-    /// the program. `from` is the kernel that answered ([`Self::leg_destination`]), `flight` the one the answer settles.
+    /// [`Self::apply_server_response_since`] for a caller that hands the answer over: the fold is messages of the
+    /// program: its rows and states land, its deliveries run (and may park), then its wire is read. `from` is the kernel that answered ([`Self::leg_destination`]), `flight` the one the answer settles.
     pub(crate) fn fold_answer(
         &self,
         op: Option<crate::kernel::OpId>,
@@ -1367,24 +1413,75 @@ impl EmbeddedKernel {
         from: LegResidence,
         flight: Option<u64>,
     ) -> Result<AppliedWire, String> {
-        let folding = self.folding();
+        let folding = Arc::new(self.folding());
+        let finishing = Arc::clone(&folding);
         let turn = self.kernel.program_turn();
         let _op = op.map(|op| turn.enter_op(op));
-        turn.as_message(move |turn| folding.answer(turn, &response, &already_delivered, from, flight))
-            .map_err(|e| e.to_string())?
+        turn.fold(
+            move |turn| folding.begin_answer(turn, response, &already_delivered, from, flight),
+            move |turn, begun, outcomes| Ok(finishing.finish_answer(turn, begun, outcomes, flight)),
+        )
+        .map_err(|e| e.to_string())?
     }
 
     fn fold_emit(&self, op: Option<crate::kernel::OpId>, emitted: EmittedEvent, origin: fold_order::EmitOrigin) -> Result<AppliedWire, String> {
         let folding = self.folding();
         let turn = self.kernel.program_turn();
         let _op = op.map(|op| turn.enter_op(op));
-        turn.as_message(move |turn| folding.emit(turn, &emitted, origin))
-            .map_err(|e| e.to_string())?
+        let emitter_ran = matches!(origin, fold_order::EmitOrigin::Own);
+        turn.fold(
+            move |turn| Ok((turn.emit_deliveries(&emitted, emitter_ran)?, ())),
+            move |turn, (), outcomes| Ok(folding.finish_emit(turn, outcomes, origin)),
+        )
+        .map_err(|e| e.to_string())?
+    }
+
+    /// [`Self::fold_answer`] for the client port, which never waits: the slot fills when the fold's run has ended.
+    pub(crate) fn fold_answer_later(
+        &self,
+        op: Option<crate::kernel::OpId>,
+        response: Arc<EventResponse>,
+        already_delivered: Arc<HashSet<(String, String)>>,
+        from: LegResidence,
+        flight: Option<u64>,
+    ) -> FoldSlot {
+        let folding = Arc::new(self.folding());
+        let finishing = Arc::clone(&folding);
+        self.fold_into_slot(
+            op,
+            move |turn| folding.begin_answer(turn, response, &already_delivered, from, flight),
+            move |turn, begun, outcomes| Ok(finishing.finish_answer(turn, begun, outcomes, flight)),
+        )
+    }
+
+    /// [`Self::fold_emit`] for the client port.
+    pub(crate) fn fold_emit_later(&self, op: Option<crate::kernel::OpId>, emitted: EmittedEvent, origin: fold_order::EmitOrigin) -> FoldSlot {
+        let folding = self.folding();
+        let emitter_ran = matches!(origin, fold_order::EmitOrigin::Own);
+        self.fold_into_slot(
+            op,
+            move |turn| Ok((turn.emit_deliveries(&emitted, emitter_ran)?, ())),
+            move |turn, (), outcomes| Ok(folding.finish_emit(turn, outcomes, origin)),
+        )
+    }
+
+    /// Run what of the fold can run now; a fold that parks fills the slot from a later drain.
+    fn fold_into_slot<K: Send + 'static>(
+        &self,
+        op: Option<crate::kernel::OpId>,
+        begin: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<(crate::kernel::FoldDeliveries, K), crate::kernel::KernelError> + Send + 'static,
+        finish: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, K, Vec<(String, ProcessEventResult)>) -> Result<Result<AppliedWire, String>, crate::kernel::KernelError> + Send + 'static,
+    ) -> FoldSlot {
+        let _call = self.kernel.host_drain();
+        let slot = FoldSlot::default();
+        let landing = Landing(Arc::clone(&slot));
+        self.kernel.fold_later(op, begin, finish, Box::new(move |wire| landing.land(wire.map_err(|e| e.to_string()).and_then(|wire| wire))));
+        self.kernel.settle_host_work();
+        slot
     }
 
     fn folding(&self) -> Folding {
         Folding {
-            kernel: Arc::clone(&self.kernel),
             trait_owners: Arc::clone(&self.trait_owners),
             fold_order: Arc::clone(&self.fold_order),
             client_id: self.client_id.clone(),

@@ -10,6 +10,8 @@ use crate::kernel::resumable::StepHandle;
 use crate::kernel::run_scratch::RunScratch;
 use crate::kernel::{identity_session::RunIdentity, IoPort, RuntimeKernel};
 use crate::kernel::process::ProcessId;
+use crate::kernel::program_snapshot::ProgramSnapshot;
+use core::cell::OnceCell;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -27,9 +29,23 @@ struct Frame {
     names_op: bool,
 }
 
+/// The program snapshots a turn has read, oldest first: it gains one only after a publish replaced the last.
+struct HeldProgram {
+    snapshot: Arc<ProgramSnapshot>,
+    newer: OnceCell<Box<HeldProgram>>,
+}
+
+impl HeldProgram {
+    fn of(kernel: &RuntimeKernel) -> Self {
+        HeldProgram { snapshot: kernel.program(), newer: OnceCell::new() }
+    }
+}
+
 /// The kernel as one piece of work sees it: the kernel ([`Turn::kernel`]) and the context that work steps in.
 pub struct Turn<'k> {
     kernel: &'k RuntimeKernel,
+    /// The program as this turn reads it ([`Turn::program`]), loaded on first read.
+    program: OnceCell<HeldProgram>,
     /// The context the turn was born in.
     first: Frame,
     /// The contexts the work entered since, innermost last.
@@ -193,7 +209,7 @@ impl<'k> Turn<'k> {
     }
 
     fn born(kernel: &'k RuntimeKernel, first: Frame) -> Self {
-        Turn { kernel, first, frames: RefCell::new(Nested::new()), mailbox: None, message_born: false, answering: None, contained: Cell::new(false), crashed: Cell::new(None), units_entered: Cell::new(0), own_run: Cell::new(false), rest: Cell::new((None, false)) }
+        Turn { kernel, program: OnceCell::new(), first, frames:RefCell::new(Nested::new()), mailbox: None, message_born: false, answering: None, contained: Cell::new(false), crashed: Cell::new(None), units_entered: Cell::new(0), own_run: Cell::new(false), rest: Cell::new((None, false)) }
     }
 
     /// This turn as the work of the mailbox message `mailbox`.
@@ -282,6 +298,16 @@ impl<'k> Turn<'k> {
     /// The kernel this turn runs on.
     pub fn kernel(&self) -> &'k RuntimeKernel {
         self.kernel
+    }
+
+    /// The program this turn reads: loaded once, and again only after a publish replaced what it holds, so a lazy
+    /// orbital loaded in the middle of the turn, by this turn or another, is seen. An earlier borrow stays on its snapshot.
+    pub(crate) fn program(&self) -> &Arc<ProgramSnapshot> {
+        let mut held = self.program.get_or_init(|| HeldProgram::of(self.kernel));
+        while held.snapshot.is_superseded() {
+            held = held.newer.get_or_init(|| Box::new(HeldProgram::of(self.kernel)));
+        }
+        &held.snapshot
     }
 
     /// This turn's work as it steps on `other`, a kernel of the same program: the same context, on that kernel.
@@ -694,6 +720,17 @@ mod tests {
         let on_other = std::thread::scope(|scope| scope.spawn(|| kernel.program_turn().in_message(mailbox).acting()).join().unwrap());
         assert_eq!(on_other, Some(ProcessId::viewer("s")), "the identity travels with the turn");
         assert!(kernel.program_turn().acting().is_none(), "control: a fresh turn on the thread that built the message turn acts as nobody");
+    }
+
+    #[test]
+    fn a_turn_holds_one_program_until_a_publish_replaces_it() {
+        let kernel = kernel();
+        let turn = kernel.program_turn();
+        let first = Arc::clone(turn.program());
+        assert!(Arc::ptr_eq(&first, turn.program()));
+        kernel.publish_program(first.next());
+        assert!(!Arc::ptr_eq(&first, turn.program()), "a turn missed a publish made while it ran");
+        assert!(Arc::ptr_eq(turn.program(), &kernel.program()));
     }
 
     // Control: what a turn enters is its own, innermost last, and is put back when the guard drops.

@@ -552,6 +552,7 @@ impl RuntimeKernel {
         // A tick a turn waits on is work of that turn's operation; any other begins one.
         let op = waiter.as_ref().and_then(|waiter| waiter.op).or_else(|| self.root_op());
         let context = Arc::new(super::viewer_dispatch::RunContext::default().in_lineage(armed).with_op(op));
+        let born = Arc::clone(&context);
         // Only an asked pass's waiter reports: its tick runs after an open firing instead of being coalesced into it.
         let follows = waiter.as_ref().is_some_and(|waiter| waiter.report);
         let message = OwnerMessage::DueTick { trait_name: key.0.clone(), tick: key.1.clone(), waiter, asked_by_host, context, join };
@@ -571,6 +572,28 @@ impl RuntimeKernel {
             if let Some(join) = join {
                 book.opens(key.clone(), join);
             }
+        }
+        // A host-asked tick's reply ends its drive, so its program run stays between: the drive runs the queued work.
+        if let Some(sessions) = asked_by_host.is_none().then(|| self.beat_sessions(trait_name, tick)).flatten() {
+            let turn = self.turn(born);
+            for session in sessions.iter().filter_map(|session| session.viewer_arc()) {
+                turn.send_tick_rows(trait_name, tick, Some(Arc::clone(session)), Vec::new(), true);
+            }
+            if let OwnerMessage::DueTick { waiter: Some(waiter), .. } = message {
+                waiter.reply.send(Ok(Vec::new()));
+            }
+            let step = pool.due_ticks.book.lock().chain_ended(&key);
+            pool.firing_moved(step);
+            // The firing may already be closed: the runnable beats themselves are what this drain owes.
+            let work = Work::Tick(key.0.clone(), key.1.clone());
+            let runnable = |session: &str| pool.procs.with(&ProcessId::viewer(session), |proc| proc.parked.is_empty() && proc.messages().any(|message| message.origin().part_of(&work))).unwrap_or(false);
+            super::scheduler::drain_if_outside_turn(pool, || {
+                !sessions.iter().filter_map(|session| session.viewer_id()).any(runnable) && {
+                    let book = pool.due_ticks.book.lock();
+                    !book.open.contains_key(&key) && !join.is_some_and(|join| book.joins.contains_key(&join))
+                }
+            });
+            return DueTickSent::Sent;
         }
         let sent = pool.mail_as(pool.process_of(None, &message), message, how);
         if let Err(Turned::Cycle) = sent {
@@ -605,6 +628,18 @@ impl RuntimeKernel {
         pool.due_ticks.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, tick, bound = MAILBOX_BOUND, "the program's mailbox is full: a due tick is dropped");
         DueTickSent::Refused
+    }
+
+    /// The sessions an interval `tick` belongs to when the program's process holds no instance of it: each is mailed its
+    /// beat by the send itself. `None` for every other tick.
+    fn beat_sessions(&self, trait_name: &str, tick: &str) -> Option<Vec<crate::kernel::SessionKey>> {
+        let interval = !self.is_armed_tick(tick)
+            && self.program().trait_definitions.get(trait_name).and_then(|declared| declared.ticks.iter().flatten().find(|declared| declared.name == tick)).is_some_and(|declared| !declared.is_deadline());
+        if !interval {
+            return None;
+        }
+        // A guest's page is mounted by the program's own session, whose instance only the program's process steps.
+        self.tick_sessions(trait_name).filter(|sessions| sessions.iter().all(|session| session.viewer_id().is_some()))
     }
 
     /// Whether the host's `.lolo` driver runs the due `tick` of `trait_name`, and now holds it ([`OwnerRunner::hold_due_tick_for_driver`]).

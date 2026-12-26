@@ -7,7 +7,7 @@ use std::prelude::v1::*;
 use super::*;
 use crate::resumable::{
     accept_into, accept_replies, number_requests, DispatchError, DispatchOutcomes, Exchange, IoAnswer, IoReply, IoRequest, Progress,
-    ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
+    ReadInstead, ResolveContinuation, ResolveProgress, ServiceRead, StoreLeg,
 };
 
 impl crate::kernel::Turn<'_> {
@@ -49,8 +49,30 @@ impl crate::kernel::Turn<'_> {
             next_id: 0,
             store: None,
             seeds: None,
-            service_read: None,
+            instead: None,
         })
+    }
+
+    /// Judge a live push as a resumable step: [`ResolveProgress::Done`] once its frame is filled or given up.
+    pub(super) fn start_live_judgement(&self, job: super::JudgeWork) -> Result<ResolveProgress, DispatchError> {
+        self.drive_resolve(ResolveContinuation {
+            reference: RowSetRef { entity_type: String::new(), ids: Vec::new(), total: 0, query: RowQuery::default() },
+            session: None,
+            journal: Vec::new(),
+            pending: Vec::new(),
+            next_id: 0,
+            store: None,
+            seeds: Some(Default::default()),
+            instead: Some(Box::new(ReadInstead::Push(job))),
+        })
+    }
+
+    fn judge_live_in(&self, job: &super::JudgeWork, io: &crate::resumable::IoPort) -> Result<Option<crate::effects::LiveBroadcastItem>, KernelError> {
+        let mut ctx = BindingContext::new();
+        self.meter(&mut ctx);
+        let ledger = io.step_handle().cloned().map(|step| Arc::new(step) as Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>);
+        ctx.set_step_role(orbital_core_eval::evaluator::context::StepRole { ledger, ..Default::default() });
+        self.kernel().judge_live(job, &ctx)
     }
 
     /// Every row of `entity` as `viewer` (`None`: no viewer) reads it, asked of the store `entity` is bound to and narrowed by its
@@ -68,7 +90,7 @@ impl crate::kernel::Turn<'_> {
             next_id: 0,
             store: None,
             seeds: None,
-            service_read: Some(Box::new(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned() })),
+            instead: Some(Box::new(ReadInstead::Service(ServiceRead { entity: entity.to_string(), viewer: viewer.cloned() }))),
         })
     }
 
@@ -173,8 +195,16 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let journal = std::mem::take(&mut c.journal);
-        let (result, end) = self.kernel().io.run_step(journal, |io| match &c.service_read {
-            Some(read) => self.read_service_rows_in(read, io),
+        let mut judged = None;
+        let (result, end) = self.kernel().io.run_step(journal, |io| match c.instead.as_deref() {
+            Some(ReadInstead::Push(job)) => match self.judge_live_in(job, io) {
+                Ok(item) => {
+                    judged = item;
+                    Ok(RowPage { total: 0, rows: Vec::new() })
+                }
+                Err(error) => Err(error.to_string()),
+            },
+            Some(ReadInstead::Service(read)) => self.read_service_rows_in(read, io),
             None => self.resolve_rows_in(&c.reference, io),
         });
         if let Some(diverged) = end.diverged {
@@ -213,6 +243,11 @@ impl crate::kernel::Turn<'_> {
                 continuation: c,
                 requests,
             });
+        }
+        if let Some(ReadInstead::Push(job)) = c.instead.take().map(|instead| *instead) {
+            let judged = result.map(|_| judged).map_err(KernelError::Internal);
+            self.kernel().finish_live_judgement(job, judged);
+            return Ok(ResolveProgress::Done(RowPage { total: 0, rows: Vec::new() }));
         }
         result
             .map(ResolveProgress::Done)

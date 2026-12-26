@@ -456,7 +456,7 @@ impl crate::kernel::Turn<'_> {
             apply_grants: true,
             keep_declared: true,
             live: false,
-            opener_held: Some(self.kernel().program().os_grants.for_orbital(asker.as_deref()).clone()),
+            opener_held: Some(self.program().os_grants.for_orbital(asker.as_deref()).clone()),
             opener_egress: Some(self.kernel().egress()),
             granted: None,
             withhold: Vec::new(),

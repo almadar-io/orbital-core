@@ -1210,11 +1210,11 @@ mod tests {
         let lineage = wait.lineage();
         let ticket = lineage.ticket();
         let rx = answered_later(wait, outcomes);
-        assert_eq!(kernel.reply_waiters.lock().len(), 1, "the wait left the table before it was answered");
+        assert_eq!(kernel.reply_waiters.read().len(), 1, "the wait left the table before it was answered");
         later_answering_dispatch(&kernel, Arc::clone(&lineage));
         drop(ticket);
         rx.recv_timeout(WAIT_BOUND).expect("answered");
-        assert_eq!(kernel.reply_waiters.lock().len(), 0, "the answered wait stayed in the table");
+        assert_eq!(kernel.reply_waiters.read().len(), 0, "the answered wait stayed in the table");
     }
 
     /// G-ORB-472: a delivery with no answer and no open call left is answered, instead of parking its host forever.

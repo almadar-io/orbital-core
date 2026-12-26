@@ -120,6 +120,8 @@ struct Part {
     emits: Vec<String>,
     /// An emit whose event is an expression.
     any_emit: bool,
+    /// It holds a server-site effect.
+    server: bool,
 }
 
 impl Part {
@@ -160,6 +162,7 @@ impl Part {
                 let head = items.first().and_then(SExpression::as_str);
                 if let Some(op) = head {
                     if op != "render-ui" && effect_site(op, &items[1..], residence) == RunsOn::Server {
+                        self.server = true;
                         return;
                     }
                 }
@@ -567,6 +570,41 @@ pub fn client_origin(
     ClientOrigin { sendable: admission.sendable, credential_refused: admission.refused, reads, pattern_events, pattern_listeners }
 }
 
+/// The `(trait, event)` steps that need a server: their own effects do, or a step their emits reach does. What a page with
+/// no server runs itself is every other step (EXEC-DIST-6). `unheld` are the listens of host-run traits the caller does not
+/// hold yet: what they would run is unknown, so a step they hear needs a server.
+pub fn steps_needing_server<'a>(traits: &[&TraitDefinition], residence: &Residence, unheld: impl Iterator<Item = &'a crate::schema::ListenDefinition>) -> HashMap<String, HashSet<String>> {
+    let collected = collect(traits, residence);
+    let unheld: Vec<Heard> = unheld.map(|listen| Heard::of(listen, String::new())).collect();
+    let heard_unheld = |emitter: &str, part: &Part| {
+        unheld.iter().any(|listen| listen_source_matches(listen.source.as_ref(), emitter) && (part.any_emit || part.emits.contains(&listen.event)))
+    };
+    let mut needing = Reached::default();
+    let mut led_from: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+    for (trait_name, steps) in &collected.steps {
+        for (event, part) in steps {
+            if part.server || heard_unheld(trait_name, part) {
+                needing.reach(trait_name, event);
+            }
+            let mut next = Reached::default();
+            next.follow(trait_name, part, &collected);
+            for reached in next.work {
+                led_from.entry(reached).or_default().push((trait_name.clone(), event.clone()));
+            }
+        }
+    }
+    while let Some(step) = needing.work.pop() {
+        for (trait_name, event) in led_from.get(&step).into_iter().flatten() {
+            needing.reach(trait_name, event);
+        }
+    }
+    let mut by_trait: HashMap<String, HashSet<String>> = HashMap::new();
+    for (trait_name, event) in needing.reachable {
+        by_trait.entry(trait_name).or_default().insert(event);
+    }
+    by_trait
+}
+
 fn client_run(def: &TraitDefinition) -> bool {
     def.dispatch_mode(None, &Residence::none()) != DispatchMode::PersistedAwaited
 }
@@ -577,6 +615,15 @@ struct Heard {
     event: String,
     listener: String,
     triggers: String,
+}
+
+impl Heard {
+    fn of(listen: &crate::schema::ListenDefinition, listener: String) -> Self {
+        let (event, legacy) = split_event_address(&listen.event);
+        let source = listen.source.clone().or(legacy);
+        let triggers = listen.triggers.as_ref().map_or_else(|| event.clone(), ToString::to_string);
+        Self { source, event, listener, triggers }
+    }
 }
 
 /// What the traits render, step through and hear.
@@ -635,10 +682,7 @@ fn collect(traits: &[&TraitDefinition], residence: &Residence) -> Collected {
             .collect();
         steps.insert(def.name.clone(), held);
         for listen in def.listens.iter().flat_map(|l| l.iter()) {
-            let (event, legacy) = split_event_address(&listen.event);
-            let source = listen.source.clone().or(legacy);
-            let triggers = listen.triggers.as_ref().map_or_else(|| event.clone(), ToString::to_string);
-            listens.push(Heard { source, event, listener: def.name.clone(), triggers });
+            listens.push(Heard::of(listen, def.name.clone()));
         }
     }
     Collected { ui_events, ui_of, embeds_of, every_event, render_reads, steps, listens }

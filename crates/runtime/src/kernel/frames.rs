@@ -275,7 +275,7 @@ impl crate::kernel::Turn<'_> {
     /// first exists and kept in that frame, so a read before the first write and every later read show one instant. An
     /// `@intrinsic` field of a `[shared]` entity is the trait's own: its default is kept in the trait's own frame.
     fn stamp_new_instance(&self, key: &str, trait_name: &str, entity_type: &str, entity_id: &str) {
-        let Some(def) = self.kernel().program().entity_definitions.get(entity_type).cloned() else {
+        let Some(def) = self.program().entity_definitions.get(entity_type).cloned() else {
             return;
         };
         if def.persistence != Some(orbital_core_base::schema::Persistence::Runtime) {
@@ -319,14 +319,14 @@ impl crate::kernel::Turn<'_> {
 
     /// The trait's `@entity` as the step about to run reads it, as the kernel holds it.
     pub(super) fn step_frame(&self, trait_name: &str, entity_id: &str) -> SharedEntity {
-        let program = self.kernel().program();
+        let program = self.program();
         let entity_type = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
         self.read_trait_entity(trait_name, entity_type, entity_id)
     }
 
     /// Every ask [`Self::step_frame`] makes, without laying the frame over the row for a caller that reads neither.
     pub(super) fn ask_step_row(&self, trait_name: &str, entity_id: &str) {
-        let program = self.kernel().program();
+        let program = self.program();
         let entity_type = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
         let key = self.kernel().frame_key_for(trait_name, entity_type);
         self.stamp_new_instance(&key, trait_name, entity_type, entity_id);
@@ -382,7 +382,7 @@ impl crate::kernel::Turn<'_> {
 
     /// The entity `trait_name`'s frames hold for `eid`, shared and uncopied; null when no frame holds it.
     pub(super) fn held_frame_entity(&self, trait_name: &str, eid: &str) -> SharedEntity {
-        let program = self.kernel().program();
+        let program = self.program();
         let entity_type = program.trait_definitions.get(trait_name).and_then(|d| d.linked_entity.as_deref()).unwrap_or(trait_name);
         let key = self.kernel().frame_key_for(trait_name, entity_type);
         let intrinsic = self.kernel().shared_intrinsic_fields(entity_type).is_some();
@@ -455,7 +455,7 @@ impl crate::kernel::Turn<'_> {
     ) -> BTreeMap<String, (String, DispatchMode)> {
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let defs: Vec<Arc<TraitDefinition>> =
-            self.kernel().program().trait_definitions.values().cloned().collect();
+            self.program().trait_definitions.values().cloned().collect();
         defs.iter()
             .filter_map(|def| {
                 let state = self.current_state_of(&def.name, Some(eid))?;
@@ -483,7 +483,7 @@ impl crate::kernel::Turn<'_> {
     pub fn reset_state(&self, trait_name: &str, entity_id: Option<&str>) {
         let row = entity_id.unwrap_or(RUNTIME_SINGLETON);
         let now_ms = self.entry_ms();
-        let Some(trait_def) = self.kernel().program().trait_definitions.get(trait_name).cloned() else {
+        let Some(trait_def) = self.program().trait_definitions.get(trait_name).cloned() else {
             return;
         };
         let _ = self.with_row_process(trait_name, row, |process| {

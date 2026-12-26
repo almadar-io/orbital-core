@@ -141,7 +141,7 @@ impl crate::kernel::Turn<'_> {
     /// trait's singleton instance is in one of them, so the tick will fire. A tick naming no state runs in every
     /// state and is never pending (EXEC-INBOUND awaited answer).
     pub fn pending_background_ticks(&self) -> Vec<(String, String)> {
-        let defs: Vec<Arc<TraitDefinition>> = self.kernel().program().trait_definitions.values().cloned().collect();
+        let defs: Vec<Arc<TraitDefinition>> = self.program().trait_definitions.values().cloned().collect();
         let mut pending = Vec::new();
         for def in &defs {
             let Some(state) = self.get_state(&def.name, None) else {
@@ -613,9 +613,9 @@ impl crate::kernel::Turn<'_> {
             (Vec::new(), Vec::new())
         } else {
             let residence = orbital_core_base::runs_on::Residence::of_entities(
-                self.kernel().program().entity_definitions.values(),
+                self.program().entity_definitions.values(),
             )
-            .with_operator_sites(Arc::clone(&self.kernel().program().operator_sites));
+            .with_operator_sites(Arc::clone(&self.program().operator_sites));
             tick_own
                 .into_iter()
                 .partition(|effect| browser_data_effect(effect, &residence))
@@ -629,7 +629,7 @@ impl crate::kernel::Turn<'_> {
             );
         }
         let browser_leg = (!browser_own.is_empty()).then(|| EventRequest {
-            residence: Some(self.kernel().leg_residence(&browser_own).0),
+            residence: self.kernel().leg_residence((trait_name, tick_name), &browser_own).0,
             event: orbital_core_base::bus_event::tick_event_key(tick_name),
             run_tick: Some(crate::effects::response::RunTick {
                 trait_name: trait_name.to_string(),

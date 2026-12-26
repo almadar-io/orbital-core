@@ -333,8 +333,16 @@ pub struct ResolveContinuation {
     pub(crate) store: Option<Box<StoreLeg>>,
     /// The boot seeds still to write before the resolve reads; `None` until taken (the seed barrier).
     pub(crate) seeds: Option<std::collections::VecDeque<(String, StoreAsk)>>,
-    /// Set for a service read (every row of one entity, read as `viewer`) rather than a row-set reference.
-    pub(crate) service_read: Option<Box<ServiceRead>>,
+    /// Set when it reads something other than the row-set reference.
+    pub(crate) instead: Option<Box<ReadInstead>>,
+}
+
+/// What a resolve reads in place of its row-set reference.
+pub(crate) enum ReadInstead {
+    /// Every row of one entity, read as `viewer`.
+    Service(ServiceRead),
+    /// A live push judged for one client; its `Done` page is empty.
+    Push(crate::kernel::JudgeWork),
 }
 
 /// The entity a service read lists and the viewer whose `@read` narrows it.
@@ -344,6 +352,14 @@ pub(crate) struct ServiceRead {
 }
 
 impl ResolveContinuation {
+    /// The live push this resolve judges.
+    pub(crate) fn push(&self) -> Option<&crate::kernel::JudgeWork> {
+        match self.instead.as_deref() {
+            Some(ReadInstead::Push(job)) => Some(job),
+            _ => None,
+        }
+    }
+
     /// Whether the reply this resolve is parked on has landed (`true` when it is parked on none).
     pub fn reply_ready(&self) -> bool {
         self.awaited_call().is_none_or(|call| call.ready())
@@ -449,7 +465,7 @@ mod tests {
             next_id: 0,
             store,
             seeds: None,
-            service_read: None,
+            instead: None,
         }
     }
 

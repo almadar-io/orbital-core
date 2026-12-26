@@ -14,6 +14,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::client::bridge::{plan_reseed, HostTopology, ServerBridge, SessionHeld};
 use orbital_core_runtime::client::http::BridgeError;
+use orbital_core_runtime::config::ProgramHalves;
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse, LegResidence};
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::wire::{AppliedWire, DispatchWire};
@@ -30,6 +31,11 @@ const UPDATE: &str = "ORB_UPDATE_CLIENT_LEGS_GOLDEN";
 /// How `EmbeddedServer::start` refuses a request for a session it does not hold (`server.rs` `admit`).
 const SESSION_ENDED: &str = "SESSION_ENDED";
 const SKIPPED_HOST_STEP: &str = "a host that carries no circuit state holds no session to run a completion in (EXEC-DIST-5)";
+
+/// The browser kernel of a page that has a server.
+fn with_server(program: &Json) -> EmbeddedKernel {
+    EmbeddedKernel::with_halves(schema(program), CLIENT, None, ProgramHalves::Split).unwrap()
+}
 
 #[derive(Clone, Copy)]
 enum Topology {
@@ -267,7 +273,7 @@ struct Web {
 impl Web {
     fn new(case: &Json, topology: Topology) -> Self {
         Self {
-            client: EmbeddedKernel::new(schema(&case["program"]), CLIENT).unwrap(),
+            client: with_server(&case["program"]),
             host: host_of(case, topology),
             carries: !topology.holds_state(),
         }
@@ -621,7 +627,7 @@ impl Native {
     fn new(case: &Json, topology: Topology) -> Self {
         let declared = if topology.holds_state() { HostTopology::HoldsCircuitState } else { HostTopology::CarriesCircuitState };
         let bridge = Arc::new(HostBridge { host: host_of(case, topology), posts: Mutex::new(Vec::new()), topology: declared });
-        let client = Client::new(schema(&case["program"]), Some(Arc::clone(&bridge) as Arc<dyn ServerBridge>)).unwrap();
+        let client = Client::with_server(schema(&case["program"]), Arc::clone(&bridge) as Arc<dyn ServerBridge>).unwrap();
         Self { client, bridge, carries: !topology.holds_state() }
     }
 
@@ -753,7 +759,7 @@ fn the_rust_client_posts_what_the_web_host_posts_to_a_host_that_holds_the_circui
 #[test]
 fn control_a_host_that_holds_the_circuit_state_is_sent_the_leg_without_the_states_a_carrying_host_takes() {
     let case = cases().into_iter().find(|c| c["name"] == json!("shop-stateful-leg")).unwrap();
-    let client = EmbeddedKernel::new(schema(&case["program"]), CLIENT).unwrap();
+    let client = with_server(&case["program"]);
     let carried: EventRequest = from_json_value(&json!({
         "event": "OPEN", "targetTrait": "Lister", "clientId": CLIENT,
         "traits": [{ "trait": "Lister", "from": "idle", "event": "OPEN" }],

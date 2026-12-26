@@ -42,7 +42,16 @@ impl std::ops::Deref for Client {
 
 impl Client {
     pub fn new(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>) -> Result<Self, orbital_core_runtime::kernel::EntryError> {
-        let driver = PortDriver::new(schema.clone(), "test-client", bridge, None)?;
+        Self::with_halves(schema, bridge, orbital_core_runtime::config::ProgramHalves::Whole)
+    }
+
+    /// [`Self::new`] of a page whose server runs the other half.
+    pub fn with_server(schema: OrbitalSchema, bridge: Arc<dyn ServerBridge>) -> Result<Self, orbital_core_runtime::kernel::EntryError> {
+        Self::with_halves(schema, Some(bridge), orbital_core_runtime::config::ProgramHalves::Split)
+    }
+
+    fn with_halves(schema: OrbitalSchema, bridge: Option<Arc<dyn ServerBridge>>, halves: orbital_core_runtime::config::ProgramHalves) -> Result<Self, orbital_core_runtime::kernel::EntryError> {
+        let driver = PortDriver::with_halves(schema.clone(), "test-client", bridge, None, halves)?;
         Ok(Self { driver, schema, held: Mutex::new(Vec::new()), outs: Mutex::new(Vec::new()), now_ms: Mutex::new(0) })
     }
 

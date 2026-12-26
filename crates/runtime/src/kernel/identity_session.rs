@@ -477,17 +477,52 @@ impl crate::kernel::Turn<'_> {
         let binding = self.session_key().and_then(|session| self.kernel().records.identity(&session));
         match binding {
             None | Some(IdentityBinding::Anonymous) => Some(FrameIdentity::default()),
-            Some(IdentityBinding::Subject { user: Some(user), .. }) => Some(FrameIdentity { user: Some(user) }),
+            Some(IdentityBinding::Subject { user: Some(user), .. }) => self.readable_identity(user),
             Some(IdentityBinding::Subject { user: None, .. } | IdentityBinding::Unread(_)) => {
                 // The mirrored identity is a viewer's: it never carries `program`.
-                match self.step_user_value(None, Some(StepOwner::Viewer)) {
-                    Ok(user) => Some(FrameIdentity { user: Some(user) }),
+                match self.arm_user_value(None, Some(StepOwner::Viewer)) {
+                    // No roster row: nothing to wait for. The client mirrors no identity, so it reads the anonymous viewer.
+                    Ok(user) if self.unread_viewer_fault(&user).is_some() => {
+                        tracing::error!(session = ?self.session_key(), "kernel: the signed-in subject has no identity row");
+                        Some(FrameIdentity::default())
+                    }
+                    Ok(user) => self.readable_identity(user),
                     Err(Fault::Suspended) => None,
                     Err(fault) => {
                         tracing::error!(session = ?self.session_key(), error = %fault.into_kernel(), "kernel: the identity row could not be read; the next frame carries it");
                         None
                     }
                 }
+            }
+        }
+    }
+
+    /// The viewer's own row under the identity entity's `@read` (EXEC-FETCH-4a): refused, they keep their `id` and the
+    /// kernel's `roster` fact and stay signed in. `None` when it cannot be judged.
+    fn readable_identity(&self, user: Value) -> Option<FrameIdentity> {
+        let program = self.kernel().program();
+        let Some(decl) = RuntimeKernel::identity_def(&program) else {
+            return Some(FrameIdentity { user: Some(user) });
+        };
+        if matches!(self.kernel().client_read_gate(&decl.name), crate::entity_access::ReadScope::Unscoped) {
+            return Some(FrameIdentity { user: Some(user) });
+        }
+        let mut rows = vec![user.clone()];
+        let viewer = crate::entity_access::Judge { user: &user, program: false, step: None };
+        match self.kernel().retain_readable_by(&decl.name, &mut rows, viewer) {
+            Ok(()) if !rows.is_empty() => Some(FrameIdentity { user: Some(user) }),
+            Ok(()) => {
+                let mut kept = ValueMap::default();
+                for fact in ["id", "roster"] {
+                    if let Some(value) = user.get(fact) {
+                        kept.insert(fact.into(), value.clone());
+                    }
+                }
+                Some(FrameIdentity { user: Some(Value::object(kept)) })
+            }
+            Err(fault) => {
+                tracing::error!(session = ?self.session_key(), error = %fault, "kernel: the identity row could not be judged; it is not sent");
+                None
             }
         }
     }
@@ -697,7 +732,7 @@ impl crate::kernel::Turn<'_> {
     /// The failure of a read that needs the row of `user`; `None` when the row is held.
     fn unread_viewer_fault(&self, user: &Value) -> Option<KernelError> {
         let error = user.get(UNREAD_VIEWER).and_then(Value::as_str)?;
-        let program = self.kernel().program();
+        let program = self.program();
         let entity = RuntimeKernel::identity_def(&program).map(|decl| decl.name.as_str()).unwrap_or_default();
         let fault = unread_viewer_row(self.session_binding().0.as_ref(), user.get("id").and_then(Value::as_str).unwrap_or_default(), entity, error);
         Some(KernelError::Internal(fault.to_string()))
@@ -706,6 +741,9 @@ impl crate::kernel::Turn<'_> {
     /// Whether `guard` passes in `ctx`. A guard that does not evaluate does not pass; one that read past the id of an
     /// unread viewer fails its step.
     pub(super) fn guard_passes(&self, guard: &SExpression, ctx: &BindingContext) -> Result<bool, KernelError> {
+        if ctx.guard_waits_for_viewer(guard) {
+            return Ok(false);
+        }
         match Evaluator::new().evaluate_guard(guard, ctx) {
             Ok(passes) => Ok(passes),
             Err(OrbitalError::Eval(unread @ EvalError::UnreadViewer)) => Err(self.unread_viewer_fault(&ctx.user).unwrap_or_else(|| KernelError::Internal(unread.to_string()))),
@@ -749,6 +787,14 @@ impl crate::kernel::Turn<'_> {
     fn session_user_unstamped(&self) -> Result<Value, Fault> {
         let (key, binding) = self.session_binding();
         match binding {
+            // A held credential with no identity frame yet is not the anonymous viewer: no role is known (EXEC-IDENTITY-4).
+            // The run's own binding, not the session's now: a run started before the frame stays unconfirmed (EXEC-FIELD-3).
+            None if self.kernel().effect_executor.environment().is_client()
+                && self.kernel().keeps_roster()
+                && *self.kernel().settings.host_credential.read() == Some(super::page_circuit::HostCredential::Held) =>
+            {
+                Ok(object_of([("id", Value::string(orbital_core_base::viewer::ANONYMOUS))]))
+            }
             None | Some(IdentityBinding::Anonymous) => Ok(self.kernel().sessions.anonymous.clone()),
             Some(IdentityBinding::Subject { user: Some(user), .. }) => Ok(user),
             Some(IdentityBinding::Unread(row)) if row.missing => Ok(unread_user(&row.subject, &row.error)),
@@ -757,7 +803,7 @@ impl crate::kernel::Turn<'_> {
                 Err(Fault::Kernel(KernelError::Internal(fault.to_string())))
             }
             Some(IdentityBinding::Subject { subject, .. }) => {
-                let program = self.kernel().program();
+                let program = self.program();
                 let Some(decl) = RuntimeKernel::identity_def(&program) else {
                     return Ok(subject_user(&subject, None));
                 };
@@ -809,7 +855,7 @@ impl crate::kernel::Turn<'_> {
         let (Some(key), Some(IdentityBinding::Subject { subject, .. })) = self.session_binding() else {
             return Ok(());
         };
-        let program = self.kernel().program();
+        let program = self.program();
         let since = self.read_since();
         let row = match RuntimeKernel::identity_def(&program) {
             None => None,
@@ -1034,7 +1080,7 @@ impl crate::kernel::Turn<'_> {
             Some(Value::String(subject)) if !subject.is_empty() => subject.to_string(),
             _ => return Err(refused("unsealed", "the Verified names no subject")),
         };
-        let program = self.kernel().program();
+        let program = self.program();
         let decl = RuntimeKernel::identity_def(&program)
             .ok_or_else(|| refused("no-identity", "the program declares no [identity] entity"))?;
         let user = if decl.persistence == Some(Persistence::Runtime) {
@@ -2335,6 +2381,8 @@ mod run_identity_tests {
 #[cfg(test)]
 mod unbound_viewer_tests {
     use super::with_roster;
+    use orbital_core_base::schema::SExpression;
+    use orbital_core_eval::evaluator::BindingContext;
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::{RuntimeKernel, Turn};
     use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -2342,6 +2390,32 @@ mod unbound_viewer_tests {
     use orbital_core_base::value::Value;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn a_client_holding_a_credential_reads_no_role_until_the_identity_frame() {
+        use crate::kernel::page_circuit::HostCredential;
+        let role = |credential| {
+            let kernel = RuntimeKernel::new(RuntimeEnvironment::Client, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
+            kernel
+                .register_schema(from_json_value(&json!({ "name": "App", "typeContractVersion": 1, "orbitals": [{
+                    "name": "People",
+                    "entity": { "name": "Person", "identity": true, "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "traits": [], "pages": [] }] }))
+                .unwrap())
+                .unwrap();
+            kernel.set_host_credential(credential);
+            let turn = kernel.host_turn(Some("tab-a"));
+            let user = turn.session_user().unwrap_or_else(|_| panic!("an unbound viewer reads"));
+            let mut ctx = BindingContext::new();
+            ctx.set_user(user.clone());
+            let negated: SExpression = from_json_value(&json!(["!=", "@user.role", "anonymous"])).unwrap();
+            let passes = matches!(turn.guard_passes(&negated, &ctx), Ok(true));
+            assert!(!passes, "a negated role check never passes without a confirmed role");
+            user.get("role").cloned()
+        };
+        assert_eq!(role(HostCredential::Held), None);
+        assert_eq!(role(HostCredential::Absent), Some(Value::string("anonymous")), "control: a signed-out viewer is anonymous");
+    }
 
     fn kernel() -> Arc<RuntimeKernel> {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
@@ -2696,6 +2770,13 @@ mod refusal_log_tests {
     fn an_identity_row_that_cannot_be_read_is_logged_as_an_error() {
         let (identity, seen) = mirrored(Arc::new(UnreadableStore));
         assert!(identity.is_none());
+        assert!(seen.contains(&tracing::Level::ERROR), "{seen:?}");
+    }
+
+    #[test]
+    fn a_subject_with_no_roster_row_is_told_to_the_client_as_no_identity() {
+        let (identity, seen) = mirrored(Arc::new(InMemoryEntityCache::new()));
+        assert!(identity.is_some_and(|identity| identity.user.is_none()), "the client stops waiting");
         assert!(seen.contains(&tracing::Level::ERROR), "{seen:?}");
     }
 

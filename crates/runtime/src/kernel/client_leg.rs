@@ -14,6 +14,9 @@ pub struct MountPlan {
     pub owed: HashSet<String>,
 }
 
+/// What a fold's first message leaves for its run.
+pub(crate) struct FoldDeliveries(std::collections::VecDeque<CascadeItem>);
+
 /// A client dispatch begun by [`RuntimeKernel::begin_client_dispatch`]: what its cascade and its leg start from.
 pub(crate) struct ClientDispatchBegun {
     trait_name: String,
@@ -81,8 +84,9 @@ impl RuntimeKernel {
 
     /// Where a leg whose own work is the delegated `effects` runs, and whether they mix browser-stored rows with server
     /// work (refused): in the browser only when they reach browser-stored rows alone; a leg with none is posted because
-    /// the host decides, and runs where that state is (EXEC-DIST-6, -17).
-    pub(super) fn leg_residence<'e>(&self, effects: impl IntoIterator<Item = &'e Effect>) -> (LegResidence, bool) {
+    /// the host decides, and runs where that state is (EXEC-DIST-6, -17): at the server, or with no server in this page's
+    /// own kernel, which a leg naming no residence reaches. `step` is the trait and event the leg runs.
+    pub(super) fn leg_residence<'e>(&self, step: (&str, &str), effects: impl IntoIterator<Item = &'e Effect>) -> (Option<LegResidence>, bool) {
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             self.program().entity_definitions.values(),
         )
@@ -94,10 +98,10 @@ impl RuntimeKernel {
                     e, &residence,
                 ))
             });
-        let at = if touch.browser_rows && !touch.server_work {
-            LegResidence::Browser
-        } else {
-            LegResidence::Server
+        let at = match (touch.browser_rows, touch.server_work) {
+            (true, false) => Some(LegResidence::Browser),
+            (false, false) if !self.server_runs_a_half() && !self.needs_server(step.0, step.1) => None,
+            _ => Some(LegResidence::Server),
         };
         (at, touch.is_mixed())
     }
@@ -536,7 +540,8 @@ impl RuntimeKernel {
     /// once the last has run: nothing waits in place for any of them.
     pub(crate) fn dispatch_with_server_leg_later(self: &Arc<Self>, fire: ClientFire<'_>, done: ClientDispatchDone) {
         let ClientFire { orbital, trait_name, entity_id, event, payload, client_id, op } = fire;
-        let kernel = Arc::clone(self);
+        // The wake lives in a parked run the kernel owns: a strong handle would keep both for ever (G-CROSS-632).
+        let kernel = Arc::downgrade(self);
         let (orbital, trait_name, event) = (orbital.to_string(), trait_name.to_string(), event.to_string());
         let (entity_id, client_id) = (entity_id.map(str::to_string), client_id.map(str::to_string));
         self.post_host_run(
@@ -581,6 +586,9 @@ impl RuntimeKernel {
                         Err(error) => done(Err(RuntimeKernel::kernel_error(error))),
                         Ok(ran) => {
                             let outcomes = stepped.unwrap_or(ran);
+                            let Some(kernel) = kernel.upgrade() else {
+                                return done(Err(KernelError::Internal("the kernel closed while its dispatch was parked".into())));
+                            };
                             kernel.post_host_run(None, false, Box::new(move |turn| {
                                 let _op = op.map(|op| turn.enter_op(op));
                                 done(Ok(turn.finish_begun_client_dispatch(begun, &outcomes)))
@@ -594,7 +602,8 @@ impl RuntimeKernel {
 
     /// [`crate::kernel::Turn::announce_with_server_leg`] as messages of the program's mailbox, answered through `done`.
     pub(crate) fn announce_with_server_leg_later(self: &Arc<Self>, route: &str, crumb: Option<&str>, client_id: Option<&str>, op: Option<crate::kernel::OpId>, done: AnnounceDone) {
-        let kernel = Arc::clone(self);
+        // The wake lives in a parked run the kernel owns: a strong handle would keep both for ever (G-CROSS-632).
+        let kernel = Arc::downgrade(self);
         let (route, crumb, client_id) = (route.to_string(), crumb.map(str::to_string), client_id.map(str::to_string));
         self.post_host_run(
             None,
@@ -616,15 +625,57 @@ impl RuntimeKernel {
                     drop(announcing);
                     match ran {
                         Err(error) => done(Err(RuntimeKernel::kernel_error(error))),
-                        Ok(outcomes) => kernel.post_host_run(
+                        Ok(outcomes) => match kernel.upgrade() {
+                            Some(kernel) => kernel.post_host_run(
+                                None,
+                                false,
+                                Box::new(move |turn| {
+                                    let _op = op.map(|op| turn.enter_op(op));
+                                    done(Ok(Some(turn.finish_announced(&first, &outcomes, client_id.as_deref()))))
+                                }),
+                            ),
+                            None => done(Err(KernelError::Internal("the kernel closed while its mount was parked".into()))),
+                        },
+                    }
+                });
+            }),
+        );
+    }
+
+    /// [`crate::kernel::Turn::fold`] with nothing waiting in place: `finish` runs as the program's message when the
+    /// fold's run ends, however long it parks, and `done` hears what it made.
+    pub(crate) fn fold_later<K: Send + 'static, R: Send + 'static>(
+        self: &Arc<Self>,
+        op: Option<crate::kernel::OpId>,
+        begin: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<(FoldDeliveries, K), KernelError> + Send + 'static,
+        finish: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, K, Vec<(String, ProcessEventResult)>) -> Result<R, KernelError> + Send + 'static,
+        done: Box<dyn FnOnce(Result<R, KernelError>) + Send>,
+    ) {
+        // The wake lives in a parked run the kernel owns: a strong handle would keep both for ever (G-CROSS-632).
+        let kernel = Arc::downgrade(self);
+        self.post_host_run(
+            None,
+            false,
+            Box::new(move |turn| {
+                let _op = op.map(|op| turn.enter_op(op));
+                let (deliveries, kept) = match begin(turn) {
+                    Ok(begun) => begun,
+                    Err(error) => return done(Err(error)),
+                };
+                let reply = post_step(turn, None, DispatchStart::new(DispatchName::Kernel(KernelEntry::Fold), move |turn| turn.start_fold_deliveries(deliveries.0)));
+                reply.when_ready(move |ran| match ran {
+                    Err(error) => done(Err(RuntimeKernel::kernel_error(error))),
+                    Ok(outcomes) => match kernel.upgrade() {
+                        Some(kernel) => kernel.post_host_run(
                             None,
                             false,
                             Box::new(move |turn| {
                                 let _op = op.map(|op| turn.enter_op(op));
-                                done(Ok(Some(turn.finish_announced(&first, &outcomes, client_id.as_deref()))))
+                                done(finish(turn, kept, outcomes))
                             }),
                         ),
-                    }
+                        None => done(Err(KernelError::Internal("the kernel closed while its fold was parked".into()))),
+                    },
                 });
             }),
         );
@@ -636,7 +687,7 @@ impl crate::kernel::Turn<'_> {
     /// `_awaitingInit` a leg carries: a client-only trait's INIT never posts, so the host would hold its
     /// deliveries forever (twin of `withMountedSet`, `almadar-runtime/src/evaluation/client-role.ts`).
     pub fn awaiting_init_value(&self) -> Value {
-        let defs = self.kernel().program().trait_definitions.clone();
+        let defs = self.program().trait_definitions.clone();
         let mut names: Vec<String> = self
             .mount_awaiting()
             .into_iter()
@@ -828,7 +879,7 @@ impl crate::kernel::Turn<'_> {
         if self.kernel().effect_executor.environment().is_client() && !matches!(begun.mode, DispatchMode::HybridClientOnly) {
             return ClientCascade::HostRuns;
         }
-        self.kernel().program()
+        self.program()
             .dispatch_kernel
             .as_ref()
             .filter(|kernel| kernel.trait_name != begun.trait_name && !kernel.mount.contains(&begun.trait_name))
@@ -956,8 +1007,8 @@ impl crate::kernel::Turn<'_> {
             // EXEC-DIST-6: each leg runs where its own work is.
             for leg in &mut server_legs {
                 let target = leg.target_trait.clone().unwrap_or_else(|| trait_name.to_string());
-                let (at, mixes) = self.kernel().leg_residence(delegated_by(&target));
-                leg.residence = Some(at);
+                let (at, mixes) = self.kernel().leg_residence((&target, &leg.event), delegated_by(&target));
+                leg.residence = at;
                 mixed |= mixes;
             }
         }
@@ -1059,7 +1110,7 @@ impl crate::kernel::Turn<'_> {
             let Effect::Emit { event, payload } = &effect.effect else {
                 continue;
             };
-            for listener in self.kernel().local_only(self.kernel().program().listeners.matching(event, &source)) {
+            for listener in self.kernel().local_only(self.program().listeners.matching(event, &source)) {
                 let stepped = outcomes.iter().any(|(name, ran)| {
                     *name == listener.trait_name
                         && ran.executed
@@ -1140,7 +1191,7 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<Vec<EventRequest>, KernelError> {
         self.admit_entry()?;
         let _ = self.kernel().drain_server_leg_collector();
-        let registered = self.kernel().program();
+        let registered = self.program();
         let residence = orbital_core_base::runs_on::Residence::of_entities(
             registered.entity_definitions.values(),
         )
@@ -1239,6 +1290,7 @@ impl crate::kernel::Turn<'_> {
             };
             covered.insert(trait_name.as_str());
             let leg_payload = (!result.payload.is_null()).then(|| Value::clone(&result.payload));
+            let residence = self.kernel().leg_residence((trait_name, &event), delegated.iter().copied()).0;
             legs.push(EventRequest {
                 event: event.clone(),
                 payload: leg_payload.clone(),
@@ -1258,7 +1310,7 @@ impl crate::kernel::Turn<'_> {
                 }),
                 delivery: delivery.clone().map(|delivery| delivery.compacted(leg_payload.as_ref())),
                 dispatch_log: dispatch_log_of(self.kernel(), trait_name, entry),
-                residence: Some(self.kernel().leg_residence(delegated.iter().copied()).0),
+                residence,
                 ..Default::default()
             });
         }
@@ -1269,7 +1321,8 @@ impl crate::kernel::Turn<'_> {
             for unheard in unheard_at[i].iter().cloned() {
                 let mut leg = self.unheard_leg(trait_name, unheard, None, client_id);
                 if !legs.iter().any(|posted| same_hop(posted, &leg)) {
-                    leg.residence = Some(self.kernel().leg_residence(core::iter::empty()).0);
+                    let target = leg.target_trait.as_deref().unwrap_or(trait_name);
+                    leg.residence = self.kernel().leg_residence((target, &leg.event), core::iter::empty()).0;
                     owner_legs += 1;
                     legs.push(leg);
                 }
@@ -1284,7 +1337,7 @@ impl crate::kernel::Turn<'_> {
     /// RECONCILE (no guard evaluation — the server already decided the
     /// transition fired), and every `emitted_events` entry NOT in
     /// `already_delivered` fans out through the SAME cascade [`Self::dispatch`]
-    /// uses (`run_cascade`) — the Rust twin of `useTraitStateMachine.ts`'s
+    /// uses — the Rust twin of `useTraitStateMachine.ts`'s
     /// `stampLocallyDeliveredEchoes`, so a live-push echo of an event this
     /// client already realized locally doesn't re-run it.
     ///
@@ -1310,25 +1363,34 @@ impl crate::kernel::Turn<'_> {
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
         let (response, already_delivered) = (response.clone(), already_delivered.clone());
-        self.as_message(move |turn| turn.apply_server_response_in_turn(&response, &already_delivered, LegResidence::Server))?
+        self.fold(
+            move |turn| turn.begin_server_fold(&response, &already_delivered, LegResidence::Server),
+            |_, frames_applied, outcomes| Ok((outcomes, frames_applied)),
+        )
     }
 
-    /// `body` as one message of the program's mailbox, run to its value: a fold is a step of the traits it reaches, so it
-    /// waits its turn behind the work queued there (EXEC-CONC-2).
-    pub(crate) fn as_message<R: Send + 'static>(
+    /// A fold as three messages of the program's mailbox: `begin` applies what needs no step, its deliveries run as one
+    /// run that parks like any other (EXEC-CONC-9a), and `finish` seals what the run made.
+    pub(crate) fn fold<K: Send + 'static, R: Send + 'static>(
         &self,
-        body: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> R + Send + 'static,
+        begin: impl for<'t> FnOnce(&crate::kernel::Turn<'t>) -> Result<(FoldDeliveries, K), KernelError> + Send + 'static,
+        finish: impl for<'t> FnOnce(&crate::kernel::Turn<'t>, K, Vec<(String, ProcessEventResult)>) -> Result<R, KernelError> + Send + 'static,
     ) -> Result<R, KernelError> {
-        self.contain_dispatch(move || self.host_entry()?.value(DispatchName::Kernel(KernelEntry::Fold), move |turn| Ok(body(turn))))
+        self.contain_dispatch(move || {
+            let (deliveries, kept) = self.host_entry()?.value(DispatchName::Kernel(KernelEntry::Fold), begin)?;
+            let outcomes = self.host_entry()?.run(DispatchName::Kernel(KernelEntry::Fold), move |turn| turn.start_fold_deliveries(deliveries.0))?;
+            self.host_entry()?.value(DispatchName::Kernel(KernelEntry::Fold), move |turn| finish(turn, kept, outcomes))
+        })
     }
 
-    /// [`Self::apply_server_response_with`] inside the message that runs it, for an answer of the kernel at `from`.
-    pub(crate) fn apply_server_response_in_turn(
+    /// The first message of a server answer's fold, for an answer of the kernel at `from`: its rows, paints, frames and
+    /// states land, and its undelivered emits are returned as deliveries.
+    pub(crate) fn begin_server_fold(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
         from: LegResidence,
-    ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
+    ) -> Result<(FoldDeliveries, FramesApplied), KernelError> {
         self.admit_entry()?;
         let _restore = self.restore_on_crash();
         if let Some(misfit) = self.kernel().response_rows_misfit(response) {
@@ -1539,47 +1601,18 @@ impl crate::kernel::Turn<'_> {
             }
         }
 
-        let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
-        // No single entity id is carried on the wire per emitted event (mirrors
-        // `dispatch`'s own single-`eid`-per-call model) — cascaded processing uses
-        // the same id-less convention `process_event` already falls back to.
-        self.run_cascade(
-            RUNTIME_SINGLETON,
-            fanned.into(),
-            &mut DispatchMemory::default(),
-            &mut outcomes,
-        )?;
-        self.rearm_deadlines(&outcomes);
         let mut frames_applied = frames_applied;
         frames_applied.host_left = host_left;
         frames_applied.states.extend(moved);
-        Ok((outcomes, frames_applied))
+        Ok((FoldDeliveries(fanned.into()), frames_applied))
     }
 
-    /// Deliver an emit to its declared listeners only: guards and payload mapping run, the emitter's own arm does not,
-    /// and the emit's `dispatched` stamp narrows who hears it (the push of another
-    /// client's emit, which must run the listeners here and nothing else).
-    pub(crate) fn deliver_emit_to_listeners(
-        &self,
-        emitted: &orbital_core_base::bus_event::EmittedEvent,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.deliver_to_listeners(emitted, false)
-    }
-
-    /// [`Self::deliver_emit_to_listeners`] for the live message of this client's own running call: the emitter ran its own
-    /// arm as that call's progress dispatch, so a same-name listener route back to it is that arm again (EXEC-DIST-8).
-    pub(crate) fn deliver_origin_emit_to_listeners(
-        &self,
-        emitted: &orbital_core_base::bus_event::EmittedEvent,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
-        self.deliver_to_listeners(emitted, true)
-    }
-
-    fn deliver_to_listeners(
+    /// The deliveries an emit's declared listeners are owed.
+    pub(crate) fn emit_deliveries(
         &self,
         emitted: &orbital_core_base::bus_event::EmittedEvent,
         emitter_ran: bool,
-    ) -> Result<Vec<(String, ProcessEventResult)>, KernelError> {
+    ) -> Result<FoldDeliveries, KernelError> {
         self.admit_entry()?;
         let _restore = self.restore_on_crash();
         let source = emitted.source.clone().unwrap_or_default();
@@ -1599,15 +1632,7 @@ impl crate::kernel::Turn<'_> {
             ran,
             &mut fanned,
         );
-        let mut outcomes: Vec<(String, ProcessEventResult)> = Vec::new();
-        self.run_cascade(
-            RUNTIME_SINGLETON,
-            fanned.into(),
-            &mut DispatchMemory::default(),
-            &mut outcomes,
-        )?;
-        self.rearm_deadlines(&outcomes);
-        Ok(outcomes)
+        Ok(FoldDeliveries(fanned.into()))
     }
 
     /// A mount's plan (EXEC-DIST-9), the one decision every host runs a mount through: of the traits the request
@@ -1653,7 +1678,7 @@ impl crate::kernel::Turn<'_> {
         }
         // A browser-run seed's host copy is stale once the browser took its own steps, so its lifecycle event runs from
         // the state and row the mount carries, the browser's (EXEC-DIST-9).
-        let registered = self.kernel().program();
+        let registered = self.program();
         let browser_seeds: Vec<TraitFrom> =
             self.kernel().owed_mount_seeds(seeds, traits).into_iter().filter(|t| !carried.contains(&t.r#trait)).collect();
         if !browser_seeds.is_empty() {
@@ -1786,7 +1811,7 @@ impl crate::kernel::Turn<'_> {
         entity_by_trait: Option<&ValueMap>,
         entity_id: Option<&str>,
     ) {
-        let registered = self.kernel().program();
+        let registered = self.program();
         let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         for carried in traits {
             if !registered.trait_definitions

@@ -387,6 +387,11 @@ pub enum ClientOut {
 }
 
 impl ClientIn {
+    /// Whether this input needs a turn of the program, or changes the page a parked fold's answer is for.
+    fn waits_for_fold(&self) -> bool {
+        self.waits_for_kept() || matches!(self, ClientIn::Wake | ClientIn::LazyRead { .. })
+    }
+
     /// Whether this input reads or changes what the kept store seeds (the page, the identity, the locale, the trail).
     fn waits_for_kept(&self) -> bool {
         match self {
@@ -806,6 +811,10 @@ struct PortState {
     requests: Requests,
     /// The jobs whose requests are out, by input, each with the flight it settles.
     jobs: HashMap<u64, (Option<u64>, Box<Job>)>,
+    /// The input in `jobs` whose job waits on a parked fold.
+    folding_job: Option<u64>,
+    /// A revival mount whose fold parked, and the kernel it went to.
+    reseeding: Option<(crate::embed::FoldSlot, LegResidence)>,
     /// The session being set up again in each kernel that ended this client's.
     revivals: ByResidence<Option<Revival>>,
     /// Lazy orbitals whose file a prefetch asked for and the host has not answered.
@@ -838,6 +847,9 @@ struct Receives {
     reading: bool,
     /// The request whose answer folds next.
     folds: Option<u64>,
+    /// A fold's run is parked: it holds the program's process, so what folds or needs a turn waits for it (EXEC-DIST-7,
+    /// EXEC-CONC-2).
+    parked: bool,
 }
 
 impl Receives {
@@ -846,8 +858,11 @@ impl Receives {
     fn now(&self, posted: &Posted) -> bool {
         match posted {
             Posted::Job { .. } | Posted::Release(_) => self.registered,
-            Posted::Answer { number, .. } => self.folds == Some(*number),
-            Posted::In(message) => !(self.reading && message.waits_for_kept()),
+            Posted::Answer { number, .. } => !self.parked && self.folds == Some(*number),
+            Posted::In(message) => {
+                !(self.reading && message.waits_for_kept()) && !(self.parked && message.waits_for_fold())
+            }
+            Posted::Reenter => !self.parked,
             _ => true,
         }
     }
@@ -882,8 +897,8 @@ impl PortState {
         self.inputs.push((input, posted), rank);
     }
 
-    fn receives(&self) -> Receives {
-        Receives { registered: self.registered, reading: self.kept_wait.is_some(), folds: self.requests.folds_next() }
+    fn receives(&self, parked: bool) -> Receives {
+        Receives { registered: self.registered, reading: self.kept_wait.is_some(), folds: self.requests.folds_next(), parked }
     }
 
     fn cancel_reopen(&mut self) {
@@ -954,6 +969,9 @@ impl ClientPort {
             self.arm_trace();
             self.ask_register();
             loop {
+                if self.resume_fold() {
+                    continue;
+                }
                 if let Some((input, item)) = self.release_held() {
                     self.fold_feed(input, item);
                 } else if let Some((input, message)) = self.next_input() {
@@ -1085,15 +1103,17 @@ impl ClientPort {
     }
 
     fn next_input(&self) -> Option<(u64, Posted)> {
+        let parked = self.kernel.fold_parked();
         let mut state = self.state.lock();
-        let receives = state.receives();
+        let receives = state.receives(parked);
         state.inputs.take_where(|(_, posted)| receives.now(posted)).map(|entry| entry.item)
     }
 
     fn has_runnable_input(&self) -> bool {
+        let parked = self.kernel.fold_parked();
         let state = self.state.lock();
-        let receives = state.receives();
-        state.inputs.any(|(_, posted)| receives.now(posted))
+        let receives = state.receives(parked);
+        (!parked && (state.reseeding.is_some() || state.folding_job.is_some())) || state.inputs.any(|(_, posted)| receives.now(posted))
     }
 
     /// The host answered the register with `topology` (none: it has no host): name what the inputs begun before it
@@ -2050,6 +2070,10 @@ impl ClientPort {
     /// Whether `item` waits: for an earlier answer, or behind a waiting item of the same sender. A live message of this
     /// client's own running call is part of that call and never waits.
     fn holds(&self, item: &FeedItem, arrived_before: u64) -> bool {
+        // Nothing folds over a parked fold, a live message of the running call included.
+        if self.kernel.fold_parked() {
+            return true;
+        }
         if let FeedItem::Origin(emitted) = item {
             if self.kernel.origin_caller(emitted).is_some() {
                 return false;
@@ -2067,6 +2091,9 @@ impl ClientPort {
 
     /// The oldest held item, once nothing it waits on is open: a gap still left is the fold's to resync.
     fn release_held(&self) -> Option<(u64, FeedItem)> {
+        if self.kernel.fold_parked() {
+            return None;
+        }
         let held = self.state.lock().feed.held.pop_front()?;
         if self.awaits_earlier(&held.item, held.arrived_before) {
             self.state.lock().feed.held.push_front(held);
@@ -2197,9 +2224,12 @@ impl ClientPort {
             (answer, Purpose::Job { input, ask }) => self.job_answered(input, to, &request.orbital, ask, answer),
             (Ok(answer), Purpose::Reseed { fold_only_on_success }) => {
                 if answer.success || !fold_only_on_success {
-                    if let Err(e) = self.kernel.embedded.fold_answer(request.op, Arc::new(answer), Arc::default(), to, None) {
-                        self.revival_failed(to, BridgeError::Server(e));
-                    }
+                    let slot = self.kernel.holding(self.kernel.embedded.fold_answer_later(request.op, Arc::new(answer), Arc::default(), to, None));
+                    let Some(landed) = self.kernel.take_fold(&slot) else {
+                        self.state.lock().reseeding = Some((slot, to));
+                        return;
+                    };
+                    self.reseed_landed(to, landed);
                 }
             }
             (Err(e), Purpose::Reseed { .. }) => self.revival_failed(to, e),
@@ -2210,6 +2240,34 @@ impl ClientPort {
             self.revive(refused);
         }
         self.end_revival(to);
+    }
+
+    fn reseed_landed(&self, at: LegResidence, landed: Result<crate::embed::wire::AppliedWire, String>) {
+        if let Err(e) = landed {
+            self.revival_failed(at, BridgeError::Server(e));
+        }
+    }
+
+    /// Go on with what waited for a parked fold that has landed.
+    fn resume_fold(&self) -> bool {
+        if self.kernel.fold_parked() {
+            return false;
+        }
+        let reseeding = self.state.lock().reseeding.take();
+        if let Some((slot, at)) = reseeding {
+            if let Some(landed) = self.kernel.take_fold(&slot) {
+                self.reseed_landed(at, landed);
+            }
+            self.end_revival(at);
+            return true;
+        }
+        let waiting = {
+            let mut state = self.state.lock();
+            state.folding_job.take().and_then(|input| state.jobs.remove(&input).map(|job| (input, job)))
+        };
+        let Some((input, (flight, job))) = waiting else { return false };
+        self.start(input, flight, job);
+        true
     }
 
     fn revival_failed(&self, at: LegResidence, error: BridgeError) {
@@ -2250,7 +2308,14 @@ impl ClientPort {
 
     /// Once the session at `at` is set up again, make the refused requests again and then what was made for it meanwhile.
     fn end_revival(&self, at: LegResidence) {
-        let ended = self.state.lock().revivals.get_mut(at).take_if(|revival| revival.mounts.is_empty());
+        let ended = {
+            let mut state = self.state.lock();
+            // A mount whose fold is parked has not mounted yet: [`Self::resume_fold`] ends the revival.
+            if state.reseeding.as_ref().is_some_and(|(_, to)| *to == at) {
+                return;
+            }
+            state.revivals.get_mut(at).take_if(|revival| revival.mounts.is_empty())
+        };
         let Some(Revival { refused, made, retries, failed, .. }) = ended else { return };
         for (mut request, reason) in refused {
             match (&failed, retries.checked_sub(1)) {
@@ -2403,10 +2468,18 @@ impl ClientPort {
             self.out(ClientOut::Folded { input, response: Box::new(response) });
         }
         match advance {
+            Advance::Folding => {
+                let mut state = self.state.lock();
+                state.folding_job = Some(input);
+                state.jobs.insert(input, (flight, job));
+            }
             Advance::Post(posts) => {
                 let op = job.op();
                 let locale = {
                     let mut state = self.state.lock();
+                    if job.is_folding() {
+                        state.folding_job = Some(input);
+                    }
                     state.jobs.insert(input, (flight, job));
                     state.locales.get(&input).cloned().flatten()
                 };
@@ -2530,7 +2603,9 @@ impl ClientPort {
     /// Tell the host when to wake the kernel next, when that instant changed: the kernel's own ticks and deadlines, and
     /// the stream's.
     fn name_next_wake(&self, now_ms: u64) {
-        let ticks = self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait));
+        // A parked fold holds every wake back, so a due tick names none: the host's answer runs the port again.
+        let held = self.kernel.fold_parked();
+        let ticks = if held { None } else { self.kernel.embedded.next_wake_in_ms(now_ms).map(|wait| now_ms.saturating_add(wait)) };
         let mut state = self.state.lock();
         let kept = state.kept_wait.map(|(_, until)| until);
         let traced = state.trace.as_ref().and_then(|trace| trace.due);

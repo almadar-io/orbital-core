@@ -787,6 +787,38 @@ impl Core {
             core.answer_ready(ticket, core.park_owed(asked, asked, Owed::Unposted(scope)));
             core.tell_ready();
         }));
+        let core = self.weakly();
+        self.kernel.on_live_parked(Arc::new(move |continuation, requests| {
+            let Some(core) = core.upgrade() else { return };
+            let ticket = core.next_id();
+            let flight = core.next_id();
+            core.resolves.lock().insert(flight, continuation);
+            core.answer_ready(ticket, Ok((ServerProgress::Await { flight, requests }, Stream::new())));
+            core.tell_ready();
+        }));
+    }
+
+    /// The host answered a live push judgement: it asks again, or its frame is filled or given up.
+    fn resume_judgement(&self, flight: u64, continuation: ResolveContinuation, replies: Vec<IoReply>) -> Landed {
+        let Some((client, slot)) = continuation.push().map(|job| (job.client.clone(), job.slot)) else {
+            return Err(self.missing_flight(flight));
+        };
+        match self.kernel.host_turn(None).resume_resolve_rows(continuation, replies) {
+            Ok(ResolveProgress::Await { continuation, requests }) if !requests.is_empty() => {
+                self.resolves.lock().insert(flight, continuation);
+                Ok((ServerProgress::Await { flight, requests }, Stream::new()))
+            }
+            Ok(ResolveProgress::Await { .. }) => {
+                let refused = KernelError::Internal("a live push judgement waits on a store driver".to_string());
+                self.kernel.fail_live_judgement(&client, slot, refused);
+                Ok((ServerProgress::Done(EventResponse::success("")), Stream::new()))
+            }
+            Ok(ResolveProgress::Done(_)) => Ok((ServerProgress::Done(EventResponse::success("")), Stream::new())),
+            Err(error) => {
+                self.kernel.fail_live_judgement(&client, slot, KernelError::Internal(error.to_string()));
+                Err(dispatch_error(error))
+            }
+        }
     }
 
     /// Run a keyed call's kernel work: the kernel books the key, runs the work and releases the call's completion
@@ -957,6 +989,13 @@ impl Core {
 
     fn resume_now(&self, flight: u64, replies: Vec<IoReply>) -> Landed {
         refuse_in_turn().map_err(|refused| dispatch_error(DispatchError::Kernel(refused)))?;
+        let judging = {
+            let mut resolves = self.resolves.lock();
+            if resolves.get(&flight).is_some_and(|c| c.push().is_some()) { resolves.remove(&flight) } else { None }
+        };
+        if let Some(continuation) = judging {
+            return self.resume_judgement(flight, continuation, replies);
+        }
         let Flight { mut park, waits, owed, .. } = self
             .flights
             .lock()
@@ -1662,6 +1701,10 @@ impl EmbeddedServer {
         let parked = self.flights.lock().remove(&flight);
         let resolving = self.resolves.lock().remove(&flight);
         let dropped = parked.is_some() || resolving.is_some() || ended;
+        if let Some(job) = resolving.as_ref().and_then(|c| c.push()) {
+            let refused = KernelError::Internal("the host gave up a live push judgement".to_string());
+            self.kernel.fail_live_judgement(&job.client, job.slot, refused);
+        }
         drop((parked, resolving));
         self.settle_after(dropped)
     }
@@ -4310,6 +4353,88 @@ mod program_context_tests {
         assert!(server.holds_process(again));
     }
 
+    fn boot_page_server() -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "Line", "linkedEntity": "Job", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "armed" }, { "name": "done" }],
+                    "transitions": [
+                        { "from": "idle", "to": "armed", "event": "ARM" },
+                        { "from": "armed", "to": "done", "event": "GO" }
+                    ] } },
+                    { "name": "Echo", "linkedEntity": "Job",
+                      "listens": [{ "event": "GO", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Line" } }],
+                      "stateMachine": {
+                        "states": [{ "name": "off", "isInitial": true }, { "name": "on" }],
+                        "transitions": [{ "from": "off", "to": "on", "event": "HEARD" }] } }],
+                "pages": [{ "name": "Back", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }, { "ref": "Echo" }] }]
+            }]
+        }))
+        .unwrap();
+        EmbeddedServer::new(schema).unwrap()
+    }
+
+    /// The answer's and the program's state of `Line` after `event`.
+    fn boot_page_step(server: &EmbeddedServer, event: &str, client: Option<&str>, target: Option<&str>) -> (Option<String>, String) {
+        let request = EventRequest { event: event.to_string(), client_id: client.map(str::to_string), target_trait: target.map(str::to_string), ..Default::default() };
+        let Ok(ServerProgress::Done(response)) = server.start("Main", request) else { panic!("the run ends") };
+        (response.states.get("Line").cloned(), server.get_state("Line", None))
+    }
+
+    fn boot_page_run(client: Option<&'static str>, target: Option<&'static str>) -> [(Option<String>, String); 2] {
+        bounded(move || {
+            let server = boot_page_server();
+            if let Some(client) = client {
+                mounted(&server, client);
+            }
+            [boot_page_step(&server, "ARM", client, target), boot_page_step(&server, "GO", client, target)]
+        })
+    }
+
+    fn held(state: &str) -> (Option<String>, String) {
+        (Some(state.to_string()), state.to_string())
+    }
+
+    fn echo_after_go(client: Option<&'static str>, target: Option<&'static str>) -> String {
+        bounded(move || {
+            let server = boot_page_server();
+            if let Some(client) = client {
+                mounted(&server, client);
+            }
+            boot_page_step(&server, "ARM", client, target);
+            boot_page_step(&server, "GO", client, target);
+            server.get_state("Echo", None)
+        })
+    }
+
+    #[test]
+    fn a_boot_page_event_naming_no_trait_still_reaches_its_listener() {
+        assert_eq!(echo_after_go(None, None), "on");
+        assert_eq!(echo_after_go(Some("ana"), None), "on");
+    }
+
+    #[test]
+    fn control_a_boot_page_event_naming_its_trait_reaches_its_listener() {
+        assert_eq!(echo_after_go(Some("ana"), Some("Line")), "on");
+    }
+
+    #[test]
+    fn a_visitors_boot_page_event_naming_no_trait_steps_the_programs_instance() {
+        assert_eq!(boot_page_run(None, None), [held("armed"), held("done")]);
+    }
+
+    #[test]
+    fn a_clients_boot_page_event_naming_no_trait_steps_the_programs_instance() {
+        assert_eq!(boot_page_run(Some("ana"), None), [held("armed"), held("done")]);
+    }
+
+    #[test]
+    fn control_a_clients_boot_page_event_naming_its_trait_steps_the_programs_instance() {
+        assert_eq!(boot_page_run(Some("ana"), Some("Line")), [held("armed"), held("done")]);
+    }
+
     /// Runs `run` on its own thread and fails instead of hanging.
     fn bounded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
         let (told, heard) = std::sync::mpsc::channel();
@@ -4709,7 +4834,7 @@ mod program_context_tests {
                 next_id: 0,
                 store: None,
                 seeds: None,
-                service_read: None,
+                instead: None,
             };
             server.resolves.lock().insert(7, continuation);
             let (into, seen) = std::sync::mpsc::channel();
@@ -5016,6 +5141,37 @@ mod program_context_tests {
             assert!(server.resume(flight, random_replies(requests)).is_err(), "the second answer was taken");
             assert!(server.next().is_none());
             assert!(none_asking(&server));
+        });
+    }
+
+    /// Her turn waits on its host ask when her session ends: the name is not set up again beside it, and once a server door
+    /// has ended the turn it is, with the late answer taken by nobody.
+    #[test]
+    fn a_session_is_not_set_up_again_beside_its_ended_turn() {
+        bounded(|| {
+            let server = asking_for_ana();
+            let (flight, requests) = awaiting(server.start("Main", ana_request()));
+            server.kernel.free_session("ana");
+            server.kernel.settle_host_work();
+            let refused = server.kernel.host_turn(Some("ana")).admit_or_refuse(Some("ana"), true, false).err().expect("the ended turn still waits");
+            assert_eq!(refused.code, "SESSION_ENDED");
+            assert!(server.next().is_none());
+            mounted(&server, "ana");
+            assert!(server.resume(flight, random_replies(requests)).is_err(), "the ended session's turn resumed in the new one");
+            awaiting(server.start("Main", ana_request()));
+        });
+    }
+
+    #[test]
+    fn control_a_session_revived_after_a_server_door_saw_its_end_starts_clean() {
+        bounded(|| {
+            let server = asking_for_ana();
+            let (flight, requests) = awaiting(server.start("Main", ana_request()));
+            server.kernel.free_session("ana");
+            assert!(server.next().is_none());
+            mounted(&server, "ana");
+            assert!(server.resume(flight, random_replies(requests)).is_err());
+            awaiting(server.start("Main", ana_request()));
         });
     }
 

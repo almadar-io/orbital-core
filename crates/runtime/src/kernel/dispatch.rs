@@ -179,16 +179,15 @@ impl RuntimeKernel {
     }
 
     /// `field`'s declared shape in `trait_name`'s declaration, built once per registered program and found by the
-    /// field's place, kept only while the field there is the one it was built from.
+    /// field's place: the snapshot holds its declarations alive, so no other field can be at that place.
     fn payload_shape(&self, trait_name: &str, field: &orbital_core_base::schema::types::PayloadField) -> crate::payload_validation::FieldShape {
         let program = self.program();
         let place = field as *const orbital_core_base::schema::types::PayloadField as usize;
-        if let Some((_, found)) = program.payload_shapes.read().get(trait_name).and_then(|fields| fields.get(&place)).filter(|(built_from, _)| built_from == field) {
-            return found.clone();
+        let build = || self.with_payload_types(trait_name, |resolve, entity_row| crate::payload_validation::field_shape(field, resolve, entity_row));
+        match program.facts.payload_shapes.get(trait_name).and_then(|fields| fields.get(&place)) {
+            Some(slot) => slot.get_or_init(build).clone(),
+            None => build(),
         }
-        let built = self.with_payload_types(trait_name, |resolve, entity_row| crate::payload_validation::field_shape(field, resolve, entity_row));
-        program.payload_shapes.write().entry(trait_name.to_string()).or_default().insert(place, (field.clone(), built.clone()));
-        built
     }
 
     /// The declared instants of each emit `result` made, in the rendered form, by its emitter's declaration.
@@ -351,7 +350,7 @@ impl crate::kernel::Turn<'_> {
 
     /// This run's islands, when it has any.
     pub(crate) fn islands(&self) -> Option<orbital_core_eval::evaluator::islands::RunIslands> {
-        self.scratch().islands(&self.kernel().island_pool, &self.kernel().own_islands).cloned()
+        self.scratch().islands(&self.kernel().own_islands).cloned()
     }
 
     fn hold_islands(&self, ctx: &mut BindingContext) {
@@ -362,7 +361,7 @@ impl crate::kernel::Turn<'_> {
 
     /// This run's step meter.
     pub(crate) fn steps(&self) -> Arc<orbital_core_eval::evaluator::steps::StepMeter> {
-        Arc::clone(self.scratch().steps(&self.kernel().meters))
+        Arc::clone(self.scratch().steps())
     }
 
     /// The facts of a step of `trait_def` in `state` at `now`: `payload` is the event's, `user` the viewer, the config the
@@ -374,7 +373,7 @@ impl crate::kernel::Turn<'_> {
             state: Value::string(state.to_string()),
             user: user.clone(),
             current_theme: Value::String(self.current_theme_key_for_trait(&trait_def.name).into()),
-            pages: self.kernel().program().nav_pages.0.clone(),
+            pages: self.program().nav_pages.0.clone(),
             config: self.step_config(trait_def, user, row),
         }
     }

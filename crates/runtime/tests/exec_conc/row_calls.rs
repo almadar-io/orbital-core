@@ -280,3 +280,29 @@ fn control_on_one_kernel_the_tick_and_the_answer_run_on_the_calling_thread_to_th
     assert_eq!(field(&twin.kernel, "A", Some("a1"), "pokes"), json!(1));
     assert_eq!(field(&twin.kernel, "Counter", None, "hits"), json!(1));
 }
+
+// EXEC-DIST-9 (G-CROSS-1045): a row's step answering an ask a viewer's message caused works for that viewer. The tab
+// closing while that answer waits to run does not end the session; it ends when the answer's dispatch does.
+#[test]
+fn control_a_tab_closed_while_a_row_works_for_it_ends_after_that_work() {
+    let served = host(true);
+    served.kernel.set_session_pending(Arc::new(orbital_core_runtime::os_host::completion::OsSessionPending::new(
+        Arc::clone(&served._handles.completions),
+        Arc::clone(&served.sink),
+    )));
+    let tab = served.kernel.open_session_stream("s1");
+    let asked = ask(&served, "GO_A", json!({ "key": "a1", "peer": "b1" }));
+    until("the ask's dispatch is over", || !served.kernel.owner_work_in_flight());
+    let schedule = picks_held(&served.kernel);
+    answer(&served, asked);
+    drop(tab);
+    assert!(!served.kernel.session_ended("s1"), "the session ended under a row's work for it");
+    assert!(served.kernel.queued_session_ends("s1").is_empty(), "an end was asked for while the row's answer waits");
+    schedule.run_free();
+    until("the answer ran and the session ended", || {
+        served.kernel.settle_host_work();
+        served.ran.lock().unwrap().len() == 1 && served.kernel.session_ended("s1")
+    });
+    assert!(served.ran.lock().unwrap().iter().all(|(_, result)| result.is_ok()));
+    assert_eq!(field(&served.kernel, "B", Some("b1"), "pokes"), json!(1), "the row's work was cut short by the tab closing");
+}

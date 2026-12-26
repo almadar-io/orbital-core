@@ -167,7 +167,7 @@ impl crate::kernel::Turn<'_> {
     /// The payload `trait_name` was composed with, and its config, as `viewer` may read them; `None` when it reads both
     /// whole.
     fn drawn_composition(&self, trait_name: &str, ctx: &BindingContext, viewer: Judge<'_>) -> Result<Option<(Value, Value)>, ReadFault> {
-        let program = self.kernel().program();
+        let program = self.program();
         let Some(def) = program.trait_definitions.get(trait_name) else { return Ok(None) };
         let mut payload = Value::clone(&ctx.callsite_payload);
         let rows = self.scratch().composed_rows.read().clone();

@@ -1128,3 +1128,50 @@ fn a_later_programs_entity_bound_to_an_earlier_programs_driver_is_sent_its_decla
 fn control_a_later_programs_entity_with_no_paths_is_sent_none() {
     assert!(ensured_after_a_later_program(false).is_empty());
 }
+
+// EXEC-STORE-6, a lazy program loaded by a delivery in the middle of a run (G-CROSS-1221): the run took its seeds
+// before the entity was bound, so the ensure still goes to the driver ahead of that entity's first row ask.
+struct LaterFile;
+
+impl orbital_core_runtime::kernel::lazy::LazySource for LaterFile {
+    fn read(&self, _file: &str) -> Result<orbital_core_runtime::kernel::lazy::LazyProgram, String> {
+        let mut schema = serde_json::to_value(later_program(true)).unwrap();
+        schema["orbitals"][0]["traits"][0]["listens"] =
+            serde_json::json!([{ "event": "PING", "triggers": "LOOK_NOTE", "source": { "kind": "any" }, "payloadMapping": { "id": "n1" } }]);
+        Ok(orbital_core_runtime::kernel::lazy::LazyProgram { schema: from_json_value(&schema).unwrap() })
+    }
+}
+
+#[test]
+fn a_program_loaded_in_the_middle_of_a_run_has_its_paths_ensured_in_that_run() {
+    let kernel = RuntimeKernel::new(
+        RuntimeEnvironment::Server,
+        Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>,
+        Default::default(),
+    );
+    kernel.set_lazy_source(Arc::new(LaterFile));
+    let mut importer = indexed_store_json(Some("runtime"), false);
+    importer["orbitals"].as_array_mut().unwrap().push(serde_json::json!({
+        "name": "Source", "pages": [], "entity": { "name": "Ping", "fields": [{ "name": "id", "type": "string" }] },
+        "traits": [{ "name": "Emitter", "emits": [{ "event": "PING" }], "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }], "events": [{ "key": "GO", "name": "GO" }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", {}]] }] } }]
+    }));
+    importer["lazyPages"] = serde_json::json!([{ "path": "/notes", "name": "NotesPage", "orbital": "Notes", "orbRef": "lazy/Notes.orb",
+        "traits": [{ "name": "NoteDesk", "dispatchMode": "persistedAwaited", "backgroundTicks": false, "embeds": [],
+            "listens": [{ "event": "PING", "triggers": "LOOK_NOTE", "source": { "kind": "any" } }] }] }]);
+    kernel.register_schema(from_json_value(&importer).unwrap()).unwrap();
+    let host_rows = Arc::new(InMemoryEntityCache::new());
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _sink = crate::support::hosted(&kernel, {
+        let (host_rows, asked) = (Arc::clone(&host_rows), Arc::clone(&asked));
+        crate::support::answers(move |_: &_, request: &IoRequest| {
+            asked.lock().unwrap().push(request.clone());
+            BlockingHost { source: &*host_rows, service: None, substrate: None }.answer(request)
+        })
+    });
+    crate::support::door::run(&kernel.program_turn(), "Emitter", None, "GO", Value::Null).unwrap();
+    let asked = asked.lock().unwrap().clone();
+    let notes: Vec<_> = ensured(&asked).into_iter().filter(|b| b["entityType"] == "Note").collect();
+    assert_eq!(notes.len(), 1, "{asked:?}");
+}

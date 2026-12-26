@@ -626,8 +626,10 @@ impl RuntimeKernel {
     }
 
     /// Each trait's owner class as `next` declares it (EXEC-BOUND-9): a declared or keyed row, whoever it runs as, else one shared
-    /// instance for a program-owned trait or a store driver's, else a session's. Read once, when `next` is published.
-    pub(super) fn owner_classes_of(&self, next: &ProgramSnapshot) -> HashMap<String, super::owners::OwnerClass> {
+    /// instance for a program-owned trait or a store driver's, else a session's. Read once, when `next` is published,
+    /// with the line that says so.
+    pub(super) fn owner_classes_of(&self, next: &ProgramSnapshot) -> (HashMap<String, super::owners::OwnerClass>, HashMap<String, super::hop::OwnerLine>) {
+        use super::hop::{DeclaredKind, OwnerLine};
         use super::owners::OwnerClass;
         use orbital_core_base::schema::types::StepOwner;
         let mut drivers: HashSet<&str> = HashSet::new();
@@ -647,23 +649,61 @@ impl RuntimeKernel {
                 .and_then(|(schema, index)| next.schemas.get(schema)?.orbitals.get(*index))
                 .is_some_and(|orbital| drivers.contains(orbital.name.as_str()) || self.io.is_store_driver(&orbital.name))
         };
-        next.trait_definitions
+        // The first page that mounts each trait: a `boot` page, and apart from it a route page before an endpoint page.
+        let mut boot_pages: HashMap<String, Arc<str>> = HashMap::new();
+        let mut session_pages: HashMap<String, (bool, Arc<str>)> = HashMap::new();
+        next.each_inline_page(|page| {
+            let listed: Vec<String> = page.listed_traits().map(str::to_string).collect();
+            let embedded = next.trait_refs_from(&listed);
+            let name: Arc<str> = Arc::from(page.name.as_str());
+            let (boot, route) = (page.protocol_name() == "boot", page.is_route());
+            for trait_name in listed.into_iter().chain(embedded) {
+                if boot {
+                    boot_pages.entry(trait_name).or_insert_with(|| Arc::clone(&name));
+                } else {
+                    let held = session_pages.entry(trait_name).or_insert_with(|| (route, Arc::clone(&name)));
+                    if route && !held.0 {
+                        *held = (route, Arc::clone(&name));
+                    }
+                }
+            }
+        });
+        let mut classes = HashMap::new();
+        let mut lines = HashMap::new();
+        let names = next
+            .trait_definitions
             .keys()
             .chain(next.trait_homes.keys())
             .chain(next.listeners.all().keys())
-            .chain(next.boot_traits.iter())
-            .map(|name| {
-                let declared = next.trait_definitions.get(name).and_then(|def| def.declared_step_owner());
-                let class = if declared == Some(StepOwner::Row) || (declared != Some(StepOwner::Viewer) && next.listeners.is_keyed(name)) {
-                    OwnerClass::Row
-                } else if next.boot_traits.contains(name) || driven(name) {
-                    OwnerClass::Shared
-                } else {
-                    OwnerClass::Session
+            .chain(next.boot_traits.iter());
+        for name in names {
+            let declared = next.trait_definitions.get(name).and_then(|def| def.declared_step_owner());
+            let stated = |kind, page| Some(OwnerLine { kind, page });
+            let (class, line) = if declared == Some(StepOwner::Row) {
+                (OwnerClass::Row, stated(DeclaredKind::StepOwner, None))
+            } else if declared != Some(StepOwner::Viewer) && next.listeners.is_keyed(name) {
+                (OwnerClass::Row, stated(DeclaredKind::PerKey, None))
+            } else if next.boot_traits.contains(name) {
+                let line = match declared {
+                    Some(StepOwner::Program) => stated(DeclaredKind::StepOwner, None),
+                    _ => boot_pages.get(name).and_then(|page| stated(DeclaredKind::PagePlacement, Some(Arc::clone(page)))),
                 };
-                (name.clone(), class)
-            })
-            .collect()
+                (OwnerClass::Shared, line)
+            } else if driven(name) {
+                (OwnerClass::Shared, stated(DeclaredKind::StoreDriver, None))
+            } else {
+                let line = match declared {
+                    Some(StepOwner::Viewer) => stated(DeclaredKind::StepOwner, None),
+                    _ => session_pages.get(name).and_then(|(_, page)| stated(DeclaredKind::PagePlacement, Some(Arc::clone(page)))),
+                };
+                (OwnerClass::Session, line)
+            };
+            classes.insert(name.clone(), class);
+            if let Some(line) = line {
+                lines.insert(name.clone(), line);
+            }
+        }
+        (classes, lines)
     }
 
     pub(super) fn bind_program_rows(&self, schema: &OrbitalSchema) {
@@ -917,7 +957,7 @@ impl crate::kernel::Turn<'_> {
             return Vec::new();
         }
         // Read from the initial state: after the step, the trait's state may handle no lifecycle event.
-        let def = self.kernel().program().trait_definitions.get(trait_name).cloned();
+        let def = self.program().trait_definitions.get(trait_name).cloned();
         let own = def
             .zip(self.kernel().get_initial_state(trait_name))
             .and_then(|(def, initial)| Self::lifecycle_event_from(&def, &initial));

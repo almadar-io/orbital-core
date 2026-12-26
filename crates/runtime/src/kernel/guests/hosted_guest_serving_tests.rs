@@ -117,6 +117,13 @@
 
     /// A guest kernel viewing a page whose session trait `Clock` beats only once `RUN` set `running`.
     fn guest_viewing_a_clock() -> Arc<RuntimeKernel> {
+        let guest = clock_guest();
+        super::view_page(&guest, &["Clock".to_string()], &Default::default());
+        guest
+    }
+
+    /// [`guest_viewing_a_clock`] with no page viewed yet.
+    fn clock_guest() -> Arc<RuntimeKernel> {
         let guest = kernel();
         guest.serve_here();
         let schema = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "name": "g", "typeContractVersion": 1, "orbitals": [{
@@ -131,7 +138,6 @@
         }] }))
         .expect("schema");
         guest.register_schema(schema).expect("registered");
-        super::view_page(&guest, &["Clock".to_string()], &Default::default());
         guest
     }
 
@@ -149,6 +155,28 @@
         run_clock(&guest, None);
         guest.program_turn().dispatch_armed_tick("Clock", "beat").expect("the tick runs");
         assert_eq!(beats(&guest, None), Some(orbital_core_base::value::Value::Number(1.0)));
+    }
+
+    // The guest clock's path (`GuestHost::due`): the program session holds the viewed page's instance.
+    #[test]
+    fn a_sent_tick_steps_the_viewed_guest_pages_program_session_instance() {
+        let guest = guest_viewing_a_clock();
+        run_clock(&guest, None);
+        assert_eq!(guest.send_due_tick("Clock", "beat"), crate::kernel::owners::DueTickSent::Sent);
+        guest.settle_host_work();
+        assert_eq!(beats(&guest, None), Some(orbital_core_base::value::Value::Number(1.0)));
+    }
+
+    // Nothing drains between the sends but the send itself: the calling thread is the only one there is.
+    #[test]
+    fn a_sent_session_beat_on_the_calling_thread_runs_before_the_send_returns_each_time() {
+        let guest = clock_guest();
+        guest.mount_client("ana", "Main", ["Clock"]);
+        run_clock(&guest, Some("ana"));
+        for beat in [1.0, 2.0] {
+            assert_eq!(guest.send_due_tick("Clock", "beat"), crate::kernel::owners::DueTickSent::Sent);
+            assert_eq!(beats(&guest, Some("ana")), Some(orbital_core_base::value::Value::Number(beat)));
+        }
     }
 
     #[test]

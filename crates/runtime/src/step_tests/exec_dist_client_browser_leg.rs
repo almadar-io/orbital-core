@@ -315,3 +315,25 @@ fn a_client_list_reached_by_a_client_form_that_only_emits_posts_its_reload() {
 fn control_a_client_chain_with_no_data_effect_posts_nothing() {
     assert!(save(&sibling_reload_kernel(false, false)).is_empty());
 }
+
+#[test]
+fn a_folded_server_emit_opens_a_local_mock_guest_in_the_browser() {
+    let open = json!([["program/open", ["quote", mock_guest_program().to_string()], { "local": true }]]);
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "books", "typeContractVersion": 1, "orbitals": [{
+            "name": "Books",
+            "entity": { "name": "Invoice", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "InvoiceList", "linkedEntity": "Invoice", "dispatch": "client",
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "OPEN", "effects": open }] } }]
+        }]
+    }))
+    .unwrap();
+    let k = crate::support::TestKernel::client().register(schema);
+    let answer = from_json_value(&json!({ "success": true,
+        "emittedEvents": [{ "event": "OPEN", "source": { "orbital": "Books", "trait": "InvoiceList" } }] }))
+    .unwrap();
+    let folded = k.program_turn().apply_server_response(&answer, &Default::default()).unwrap();
+    let opened = format!("{folded:?}");
+    assert!(opened.contains("guest-") && !opened.contains("answers later"), "{opened}");
+}

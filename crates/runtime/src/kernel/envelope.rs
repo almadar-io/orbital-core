@@ -32,7 +32,6 @@ pub(crate) struct Inbound {
 #[derive(Default)]
 pub(crate) struct Deliveries {
     seen: HashMap<String, SenderWindow>,
-    seq: u64,
 }
 
 /// How many of one sender's dispatches the receiver remembers envelope ids for.
@@ -194,10 +193,8 @@ impl RuntimeKernel {
     }
 
     pub(super) fn next_dispatch_origin(&self) -> Origin {
-        let mut deliveries = self.deliveries.write();
-        deliveries.seq += 1;
         Origin {
-            seq: deliveries.seq,
+            seq: self.dispatch_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             inbound: None,
             emits: 0,
         }
@@ -311,7 +308,7 @@ impl crate::kernel::Turn<'_> {
                 _ => None,
             })
             .filter(|event| {
-                self.kernel().program().listeners.matching(event, &source).iter().any(|listener| self.kernel().is_remote(&listener.orbital))
+                self.program().listeners.matching(event, &source).iter().any(|listener| self.kernel().is_remote(&listener.orbital))
             })
             .collect();
         (!undelivered.is_empty()).then(|| {
@@ -329,7 +326,7 @@ impl crate::kernel::Turn<'_> {
         results: &mut [EffectResult],
     ) -> Option<String> {
         let unit = self.kernel().config.unit.as_deref()?;
-        if self.kernel().program().placement.is_empty() {
+        if self.program().placement.is_empty() {
             return None;
         }
         let origin = {
@@ -366,7 +363,7 @@ impl crate::kernel::Turn<'_> {
                 .build();
             self.meter(&mut ctx);
             for listener in remote {
-                let Some(to_unit) = self.kernel().program().placement.get(&listener.orbital).cloned()
+                let Some(to_unit) = self.program().placement.get(&listener.orbital).cloned()
                 else {
                     continue;
                 };
@@ -438,7 +435,7 @@ impl crate::kernel::Turn<'_> {
             return None;
         }
         let heard = !self
-            .kernel().local_only(self.kernel().program().listeners.matching(DELIVERY_REJECTED, &source))
+            .kernel().local_only(self.program().listeners.matching(DELIVERY_REJECTED, &source))
             .is_empty();
         let failure = (!heard).then(|| {
             refusals

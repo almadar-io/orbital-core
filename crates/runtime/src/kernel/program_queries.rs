@@ -106,14 +106,13 @@ impl RuntimeKernel {
         }
         let browser_run = self.browser_run_traits();
         let mount = crate::effects::response::LifecycleEvent::Mount.as_str();
-        let defs = self.program().trait_definitions.clone();
-        Ok(self
-            .program()
+        let program = self.program();
+        Ok(program
             .listeners
             .matching(mount, &orbital_core_base::bus_event::BusEventSource::default())
             .into_iter()
             .map(|listener| listener.trait_name)
-            .find(|name| !browser_run.contains(name) && !self.is_client_only_in(&defs, name)))
+            .find(|name| !browser_run.contains(name) && !self.is_client_only_in(&program, name)))
     }
 
     /// The entity a registered trait is bound to.
@@ -145,6 +144,13 @@ impl RuntimeKernel {
         Some(self.dispatch_mode_of(&def))
     }
 
+    /// `trait_name`'s mode in `program`: its definition's, or, on a page not loaded yet, what its stub states.
+    pub(super) fn declared_mode_in(&self, program: &super::program_snapshot::ProgramSnapshot, trait_name: &str) -> Option<DispatchMode> {
+        match program.trait_definitions.get(trait_name) {
+            Some(def) => Some(self.dispatch_mode_of(def)),
+            None => Self::lazy_trait_mode_in(program, trait_name),
+        }
+    }
 }
 
 impl crate::kernel::Turn<'_> {
@@ -209,7 +215,7 @@ impl crate::kernel::Turn<'_> {
         else {
             return false;
         };
-        let reads_payload = self.kernel().program().callsite_readers.contains(trait_name)
+        let reads_payload = self.program().callsite_readers.contains(trait_name)
             || value_references_callsite_payload(&self.kernel().trait_config_defaults(&def));
         reads_payload
             && self
@@ -342,7 +348,7 @@ impl crate::kernel::Turn<'_> {
     /// forwards bound to the session's identity); `None` when no such trait is registered.
     pub fn trait_config(&self, trait_name: &str) -> Result<Option<Value>, KernelError> {
         let user = self.session_viewer()?;
-        let def = self.kernel().program().trait_definitions.get(trait_name).cloned();
+        let def = self.program().trait_definitions.get(trait_name).cloned();
         let Some(def) = def else {
             return Ok(None);
         };
