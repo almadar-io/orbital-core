@@ -1012,6 +1012,22 @@ mod anonymous_write_wire_tests {
     }
 }
 
+/// A `renderItem` lambda's body for one row (`client::helpers::RenderItemLambda`), so a host never decides
+/// which arrays of a row template are calls.
+#[cfg(feature = "std")]
+pub mod row_template {
+    use super::{parse, to_json};
+    use crate::client::helpers::render_item_lambda;
+    use orbital_core_base::value::Value;
+
+    pub fn row_template_json(lambda_json: &str, row_json: &str, index: u32) -> Result<String, String> {
+        let lambda: Value = parse(lambda_json, "lambda")?;
+        let row: Value = parse(row_json, "row")?;
+        let template = render_item_lambda(&lambda).ok_or_else(|| format!("not a renderItem lambda: {lambda_json}"))?;
+        to_json(&template.apply(&row, index as usize)?)
+    }
+}
+
 /// A row action's verdicts as a host operation (`client::helpers`), so a list renderer never evaluates `when`,
 /// `payload` or `navigatesTo` itself. `bindings_json` is `{ user?, entity?, config? }`.
 #[cfg(feature = "std")]

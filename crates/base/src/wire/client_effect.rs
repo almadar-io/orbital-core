@@ -754,6 +754,19 @@ mod tests {
     }
 
     #[test]
+    fn a_kv_asks_return_address_wraps_its_answer_and_a_device_asks_does_not() {
+        let emit = || Some(crate::effect_types::FetchEmit { success: Some("OK".to_string()), ..Default::default() });
+        let os_answer = |effect: Effect| match ClientEffect::from_result_in(&EffectResult::host_asked(effect), Some(("Prefs", None))) {
+            Some(ClientEffect::HostAsk { completion: Some(completion), .. }) => completion.os_answer,
+            other => panic!("a routed host ask: {other:?}"),
+        };
+        let read = Effect::Os { op: crate::os::OsOp::KvGet, args: vec![], key: None, emit: emit() };
+        assert_eq!(os_answer(read), Some(true));
+        let device = Effect::Custom { name: "audio/clock".to_string(), args: vec![], key: None, emit: emit() };
+        assert_eq!(os_answer(device), None, "control: a device ask keeps its fields flat");
+    }
+
+    #[test]
     fn a_malformed_host_ask_tuple_is_refused() {
         for (wire, reason) in [
             (r#"["host-ask","auth/sign-out"]"#, "takes an operator and its arguments"),

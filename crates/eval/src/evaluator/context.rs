@@ -832,6 +832,11 @@ impl BindingContext {
         None
     }
 
+    /// This context outside every `let`.
+    pub fn without_locals(&self) -> Self {
+        Self { locals: Arc::default(), ..self.clone() }
+    }
+
     /// This context with `scope`'s `let` bindings in scope instead of its own.
     pub fn with_local_scope(&self, scope: &LocalScope) -> Self {
         let mut ctx = self.child();
@@ -1086,6 +1091,7 @@ use super::operators;
 mod builder;
 mod resolve;
 pub(crate) use resolve::BindingPath;
+pub use resolve::binding_may_hold_rows;
 pub use builder::{BindingContextBuilder, StepFacts};
 
 #[cfg(test)]

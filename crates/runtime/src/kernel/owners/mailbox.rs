@@ -36,12 +36,7 @@ impl SentUnit {
         self.item.row.as_deref().unwrap_or_default()
     }
 
-    /// A delivery of `event` to `trait_name`'s `row` that no run sent: what a `proc/submit` post puts in a mailbox.
-    pub(crate) fn posted(trait_name: &str, row: &str, event: &str, payload: Value, delivery: Value) -> Self {
-        Self::posted_to(trait_name, Some(row), event, payload, delivery, Arc::new(super::viewer_dispatch::RunContext::detached()))
-    }
-
-    /// [`Self::posted`] for a process with or without a row, run in `context`: the program's and a session's get no row.
+    /// A delivery of `event` to `trait_name` that no run sent, run in `context`: the program's and a session's get no row.
     pub(crate) fn posted_to(trait_name: &str, row: Option<&str>, event: &str, payload: Value, delivery: Value, context: Arc<super::viewer_dispatch::RunContext>) -> Self {
         let shared = Arc::new(payload);
         let item = CascadeItem {

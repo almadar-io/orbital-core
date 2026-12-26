@@ -43,10 +43,21 @@ impl crate::kernel::Turn<'_> {
     /// composed this one as `@callsitePayload`; then `@user` forwards bound. `row` is the instance's, when the caller
     /// works on one.
     pub(super) fn step_config(&self, trait_def: &TraitDefinition, user: &Value, row: Option<&str>) -> Value {
-        bind_user_forwards(self.composed_config(trait_def, user, row, 0), user)
+        let Ok(config) = self.composed_config(trait_def, user, row, 0, &|composed| Ok::<_, std::convert::Infallible>(composed.payload));
+        bind_user_forwards(config, user)
     }
 
-    fn composed_config(&self, trait_def: &TraitDefinition, user: &Value, row: Option<&str>, depth: usize) -> Value {
+    /// [`Self::step_config`] with every payload it was composed over cut to the rows `viewer` may read.
+    pub(super) fn drawn_config(&self, trait_def: &TraitDefinition, user: &Value, row: Option<&str>, viewer: crate::entity_access::Judge<'_>) -> Result<Value, crate::entity_access::ReadFault> {
+        let config = self.composed_config(trait_def, user, row, 0, &|mut composed| {
+            self.kernel().cut_rows(&composed.rows, &mut composed.payload, viewer)?;
+            Ok(composed.payload)
+        })?;
+        Ok(bind_user_forwards(config, user))
+    }
+
+    /// `read`: what a step may see of the payload a trait was composed with.
+    fn composed_config<E>(&self, trait_def: &TraitDefinition, user: &Value, row: Option<&str>, depth: usize, read: &impl Fn(super::dispatch_scope::Composed) -> Result<Value, E>) -> Result<Value, E> {
         let defaults = self.kernel().trait_config_defaults(trait_def);
         let wired: Vec<(&String, &SExpression)> = trait_def
             .config
@@ -56,24 +67,26 @@ impl crate::kernel::Turn<'_> {
             .filter_map(|(name, field)| field.default.as_ref().map(|d| (name, d)))
             .collect();
         if wired.is_empty() || depth >= MAX_COMPOSER_DEPTH {
-            return defaults;
+            return Ok(defaults);
         }
         let Some(composer) = self.composer_of(&trait_def.name) else {
-            return defaults;
+            return Ok(defaults);
         };
-        let composer_config = bind_user_forwards(self.composed_config(&composer, user, row, depth + 1), user);
+        let composer_config = bind_user_forwards(self.composed_config(&composer, user, row, depth + 1, read)?, user);
         let ctx_config = composer_config.clone();
         let mut ctx = BindingContextBuilder::new().config(composer_config).user(user.clone()).build();
         let callsite = match row {
             Some(row) => self.composed_of(trait_def.name.as_str(), row),
             None => self.session_composed_of(trait_def.name.as_str()),
         };
-        let callsite = callsite
-            .unwrap_or_else(|| Value::object(ValueMap::default()));
+        let callsite = match callsite {
+            Some(composed) => read(composed)?,
+            None => Value::object(ValueMap::default()),
+        };
         self.meter(&mut ctx);
         ctx.set_callsite_payload(callsite);
         let Value::Object(mut map) = defaults else {
-            return defaults;
+            return Ok(defaults);
         };
         let declared = |key: &str| matches!(&ctx_config, Value::Object(c) if c.contains_key(key));
         let evaluator = Evaluator::new();
@@ -92,7 +105,7 @@ impl crate::kernel::Turn<'_> {
                 ),
             }
         }
-        Value::Object(map)
+        Ok(Value::Object(map))
     }
 
     /// The trait that composes `child`: its direct embedding host ([`EmbedIndex::ancestors`]).

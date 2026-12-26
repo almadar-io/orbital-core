@@ -100,6 +100,20 @@ impl FiredEvents {
 }
 
 pub fn collect_schema_fired_events(schema: &OrbitalSchema) -> FiredEvents {
+    collect_schema_events(schema, literal_knobs)
+}
+
+/// Every event some configuration of the schema can fire: a knob's default is not read as a constant, so only a
+/// branch that is literally false is pruned (a composer's knob value is already a literal in the baked body).
+/// What `ORB_EMIT_DECLARED_BUT_UNFIRED` asks.
+pub fn collect_schema_offered_events(schema: &OrbitalSchema) -> FiredEvents {
+    collect_schema_events(schema, |_| Default::default())
+}
+
+fn collect_schema_events(
+    schema: &OrbitalSchema,
+    knobs_of: fn(&TraitDefinition) -> orbital_core_base::schema::SObject,
+) -> FiredEvents {
     let linked = crate::link::linked_program(schema);
     let schema = &*linked;
     let mut fired = FiredEvents::default();
@@ -108,7 +122,7 @@ pub fn collect_schema_fired_events(schema: &OrbitalSchema) -> FiredEvents {
             let TraitReference::Inline(td) = trait_ref else {
                 continue;
             };
-            let knobs = literal_knobs(td);
+            let knobs = knobs_of(td);
             for transition in &td.state_machine.transitions {
                 if let Some(effects) = &transition.effects {
                     for effect in effects {
@@ -374,12 +388,9 @@ fn collect_fired_with_knobs(
             // provably never fires (`SExpression::is_statically_false` —
             // the SAME folding `slot.rs`'s guard filter already applies,
             // not a second one) contributes no emitters from its `then`
-            // branch. A `Button action={SAVE}` sitting behind
-            // `(if @config.knob ...)` on a call site that left the knob at
-            // its `""`/`false`/unset default can never render, so counting
-            // it as an emitter would make the very branch that is dead
-            // suppress the `ORB_EMIT_DECLARED_BUT_UNFIRED` finding that
-            // should catch it.
+            // branch. With the composition's knobs, a `Button action={SAVE}`
+            // behind `(if @config.knob ...)` left at `""`/`false` does not
+            // count; `collect_schema_offered_events` passes no knobs.
             let is_conditional =
                 matches!(arr.first().and_then(|e| e.as_str()), Some("if")) && arr.len() >= 3;
             if is_conditional {

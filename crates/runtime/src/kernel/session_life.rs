@@ -25,6 +25,9 @@ pub trait SessionPending: Send + Sync {
         Vec::new()
     }
 
+    /// The kernel closed calls whose asker ended: the host cancels their work now.
+    fn calls_closed(&self) {}
+
     /// `session` ended: the host drops the work it still holds for it.
     fn session_freed(&self, _session: &str) {}
 
@@ -934,6 +937,13 @@ impl RuntimeKernel {
         #[cfg(feature = "wire-drivers")]
         self.tls.set_host(Arc::clone(&pending));
         self.session_lives.pending.set(Some(pending));
+    }
+
+    /// Tell the host to cancel the work of the calls just closed.
+    pub(super) fn tell_calls_closed(&self) {
+        if let Some(pending) = self.session_lives.pending.get() {
+            pending.calls_closed();
+        }
     }
 
     /// `session` opened a live stream; the returned hold is the stream, and dropping it is its end.

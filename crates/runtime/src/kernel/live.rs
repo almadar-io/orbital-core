@@ -494,7 +494,7 @@ impl RuntimeKernel {
             Some(client) if item.origin_client_id.as_deref() == Some(client) => self.direct_viewer(&ran_as, Some(client), minter)?,
             _ => self.connection_viewer(client)?,
         };
-        let viewer = crate::entity_access::Judge { user: &viewer, program: false };
+        let viewer = crate::entity_access::Judge { user: &viewer, program: false, step: None };
         if let Some(dispatch) = item.dispatch.as_mut() {
             self.strip_response_counting(&mut dispatch.response, viewer, cut).map_err(unjudged)?;
             self.strip_payload_counting(Some(&item.source), &dispatch.request.event, &mut dispatch.request.payload, viewer, cut).map_err(unjudged)?;
@@ -750,7 +750,7 @@ impl RuntimeKernel {
             return self.judged_answer(response, client);
         }
         let user = self.connection_viewer(None)?;
-        let viewer = crate::entity_access::Judge { user: &user, program: true };
+        let viewer = crate::entity_access::Judge { user: &user, program: true, step: None };
         self.strip_response(&mut response, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }
@@ -759,7 +759,7 @@ impl RuntimeKernel {
     /// row judged by its `@read` for the receiving client ([`Self::direct_viewer`]).
     pub(super) fn judged_answer(&self, mut response: EventResponse, client: Option<&str>) -> Result<EventResponse, KernelError> {
         let user = self.direct_viewer(&response.ran_as, client, self)?;
-        let viewer = crate::entity_access::Judge { user: &user, program: false };
+        let viewer = crate::entity_access::Judge { user: &user, program: false, step: None };
         self.strip_response(&mut response, viewer).map_err(|fault| KernelError::Internal(fault.to_string()))?;
         Ok(response)
     }

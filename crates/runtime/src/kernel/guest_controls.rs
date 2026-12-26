@@ -51,7 +51,7 @@ impl crate::kernel::Turn<'_> {
         }
         let held = self
             .kernel().renders
-            .shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON)));
+            .shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id.unwrap_or(RUNTIME_SINGLETON)), None);
         let (guest, deliver) = held
             .iter()
             .find_map(|(_, content)| guest_view_painting(content, painter))?;

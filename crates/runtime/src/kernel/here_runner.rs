@@ -889,6 +889,12 @@ pub(super) mod tests {
 
     /// [`calling_kernel`] with `effect` as the ask of `Line`'s step.
     fn calling_kernel_running(effect: serde_json::Value) -> Arc<RuntimeKernel> {
+        let job = serde_json::json!({ "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] });
+        calling_kernel_over(job, serde_json::json!([effect]))
+    }
+
+    /// [`calling_kernel`] with `job` as `Line`'s entity and `effects` as its step.
+    fn calling_kernel_over(job: serde_json::Value, effects: serde_json::Value) -> Arc<RuntimeKernel> {
         let config = KernelConfig { service_handler: Some(Arc::new(crate::resumable::HostAnswered) as Arc<dyn crate::effects::ServiceHandler>), ..KernelConfig::default() };
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()), config);
         kernel.serve_here();
@@ -904,11 +910,11 @@ pub(super) mod tests {
             "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
         }, {
             "name": "Back",
-            "entity": { "name": "Job", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "entity": job,
             "traits": [{ "name": "Line", "linkedEntity": "Job",
                 "listens": [{ "event": "WORK", "triggers": "WORK", "key": "@payload.key", "source": { "kind": "orbital", "orbital": "Ui", "trait": "View" } }],
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
-                    { "from": "idle", "to": "idle", "event": "WORK", "effects": [effect] }] } }],
+                    { "from": "idle", "to": "idle", "event": "WORK", "effects": effects }] } }],
             "pages": [{ "name": "Boot", "path": "", "protocol": "boot", "traits": [{ "ref": "Line" }] }]
         }] });
         kernel.register_schema(orbital_core_base::json_value::from_json_value(&schema).unwrap()).unwrap();
@@ -994,6 +1000,31 @@ pub(super) mod tests {
             })
             .collect();
         assert!(kernel.answer_posted(asked, replies), "no turn was parked under {asked}");
+    }
+
+    // The control is the service count: the called unit's own ask still reaches its caller's flight.
+    #[test]
+    fn a_called_unit_under_a_flighted_caller_asks_the_flight_for_no_row() {
+        let job = serde_json::json!({ "name": "Job", "persistence": "persistent", "read_policy": true, "create_policy": true, "fields": [{ "name": "id", "type": "string" }] });
+        let kernel = calling_kernel_over(job, serde_json::json!([["fetch", "Job"], ["call-service", "svc", "work", {}]]));
+        let watched = post(&kernel, "a", "HIT");
+        let (mut rows, mut services) = (Vec::new(), 0);
+        // The called unit parks under a token of its own, which the watcher of the posted dispatch is told.
+        for _ in 0..8 {
+            let told = told_after_serving(&kernel, &watched);
+            assert_eq!(told.len(), 1, "told {told:?}");
+            let Notice::Asking(asked) = told[0] else { break };
+            for pending in &kernel.posted_requests(asked) {
+                if pending.request.is_row_ask() {
+                    rows.push(format!("{:?}", pending.request));
+                }
+                services += usize::from(matches!(pending.request, IoRequest::CallService { .. }));
+            }
+            answer_asks(&kernel, asked);
+        }
+        assert!(rows.is_empty(), "the flight was asked for rows: {rows:?}");
+        assert_eq!(services, 1, "the called unit's service ask reaches the flight");
+        assert!(crate::kernel::scheduler::outcome(watched.reply).is_ok(), "the dispatch ends");
     }
 
     /// Serve and answer until the reply: the token of each park that asked the service.

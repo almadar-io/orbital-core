@@ -110,6 +110,7 @@ tags!(HopReason {
     NotAddressedOrUnheard = "not-addressed-or-unheard",
     WindowGone = "window-gone",
     SessionEndAsked = "session-end-asked",
+    InstanceEnded = "instance-ended",
     ViewerOrRowUnjudged = "viewer-or-row-unjudged",
     PageDoesNotMountListener = "page-does-not-mount-listener",
     PageDoesNotMountTrait = "page-does-not-mount-trait",

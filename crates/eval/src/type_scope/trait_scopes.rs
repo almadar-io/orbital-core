@@ -361,19 +361,31 @@ pub fn resolve_fetch_include_field(
 
 
 /// The field shape an `expects entity` promises for `name`: a borrowed entity's fields type the reads through it.
+/// A trait of `orbital` sees what that orbital's own `expects` declares; another orbital's expectation is read only
+/// when its own states no shape for the name.
 pub fn expected_entity_shape<'a>(
     schema: &'a orbital_core_base::schema::OrbitalSchema,
+    orbital: Option<&str>,
     name: &str,
 ) -> Option<&'a [orbital_core_base::schema::FieldDefinition]> {
-    schema.orbitals.iter().flat_map(|orbital| orbital.expects.iter().flatten()).find_map(|expectation| match expectation {
-        ExpectDeclaration::Entity { name: n, shape: Some(shape), .. }
-        | ExpectDeclaration::Identity { name: Some(n), shape: Some(shape), .. }
-            if n == name =>
-        {
-            Some(shape.as_slice())
-        }
-        _ => None,
-    })
+    fn stated_by<'a>(
+        orbital: &'a orbital_core_base::schema::Orbital,
+        name: &str,
+    ) -> Option<&'a [orbital_core_base::schema::FieldDefinition]> {
+        orbital.expects.iter().flatten().find_map(|expectation| match expectation {
+            ExpectDeclaration::Entity { name: n, shape: Some(shape), .. }
+            | ExpectDeclaration::Identity { name: Some(n), shape: Some(shape), .. }
+                if n == name =>
+            {
+                Some(shape.as_slice())
+            }
+            _ => None,
+        })
+    }
+    orbital
+        .and_then(|own| schema.orbitals.iter().find(|o| o.name == own))
+        .and_then(|own| stated_by(own, name))
+        .or_else(|| schema.orbitals.iter().find_map(|o| stated_by(o, name)))
 }
 
 /// The binding types one trait's effects are checked against: the linked entity's fields, and the payload of each
@@ -392,9 +404,11 @@ pub struct TraitScopes<'g> {
 }
 
 impl<'g> TraitScopes<'g> {
-    /// The scopes of one trait, typed through the registry the caller built once for the whole program.
+    /// The scopes of one trait of the orbital named `orbital`, typed through the registry the caller built once for
+    /// the whole program.
     pub fn with_declared(
         schema: &OrbitalSchema,
+        orbital: &str,
         trait_def: &TraitDefinition,
         entity_definitions: &HashMap<String, impl std::borrow::Borrow<EntityDefinition>>,
         guaranteed: &'g GuaranteedPayloads,
@@ -405,13 +419,14 @@ impl<'g> TraitScopes<'g> {
             .as_ref()
             .and_then(|e| match entity_definitions.get(e) {
                 Some(entity) => Some(entity_field_type_map(entity.borrow())),
-                None => expected_entity_shape(schema, e).map(field_type_map),
+                None => expected_entity_shape(schema, Some(orbital), e).map(field_type_map),
             })
             .unwrap_or_default();
         let per_event_payloads = collect_per_event_payload_field_types(trait_def);
         let payload_field_types = collect_payload_field_types(trait_def);
         let per_event_shapes = collect_per_event_payload_shapes_with(trait_def, declared);
-        let base = binding_base(trait_def, schema, &per_event_shapes, declared);
+        let mut base = binding_base(trait_def, schema, &per_event_shapes, declared);
+        base.orbital = Some(orbital.to_string());
         let mut tick_types = base.clone();
         tick_types.payload = collect_payload_shapes(trait_def, declared);
         tick_types.optional_payload = optional_payload_fields(trait_def, None);
@@ -577,6 +592,7 @@ pub fn binding_base(
         )
     });
     BindingTypes {
+        orbital: None,
         payload: HashMap::new(),
         prev_payload,
         optional_payload: Default::default(),
@@ -668,7 +684,7 @@ mod tests {
         for orbital in &schema.orbitals {
             for r in &orbital.traits {
                 if let orbital_core_base::schema::TraitReference::Inline(t) = r {
-                    TraitScopes::with_declared(&schema, t, &defs, &guaranteed, &declared);
+                    TraitScopes::with_declared(&schema, &orbital.name, t, &defs, &guaranteed, &declared);
                 }
             }
         }
@@ -686,10 +702,74 @@ mod tests {
         };
         let declared = crate::type_scope::declared_types::DeclaredTypes::new(&schema);
         FETCH_WALKS.with(|n| n.set(0));
-        let scopes = TraitScopes::with_declared(&schema, t, &defs, &guaranteed, &declared);
+        let scopes = TraitScopes::with_declared(&schema, "A", t, &defs, &guaranteed, &declared);
         for tr in &t.state_machine.transitions {
             scopes.types_for(&schema, t, &tr.event);
         }
         assert_eq!(FETCH_WALKS.with(|n| n.get()), 1);
+    }
+
+    /// One orbital per `(name, fields)`, each expecting `Client` with those fields and linking its trait to it.
+    fn borrowers(orbitals: &[(&str, &[&str])]) -> OrbitalSchema {
+        let orbitals: Vec<_> = orbitals
+            .iter()
+            .map(|(name, fields)| {
+                let shape: Vec<_> = fields.iter().map(|f| serde_json::json!({ "name": f, "type": "string" })).collect();
+                serde_json::json!({
+                    "name": name,
+                    "entity": { "name": format!("Row{name}"), "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                    "expects": [{ "kind": "entity", "name": "Client", "shape": shape }],
+                    "traits": [{ "name": format!("T{name}"), "linkedEntity": "Client", "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] } }],
+                    "pages": []
+                })
+            })
+            .collect();
+        from_json_value(&serde_json::json!({ "name": "app", "orbitals": orbitals })).expect("program")
+    }
+
+    /// The fields the trait of the orbital at `index` reads: through its linked entity, and through a row of it.
+    fn client_reads(schema: &OrbitalSchema, index: usize) -> (Vec<String>, Vec<String>) {
+        use crate::type_infer::TypeCtx;
+        let orbital = &schema.orbitals[index];
+        let orbital_core_base::schema::TraitReference::Inline(t) = &orbital.traits[0] else {
+            panic!("inline trait");
+        };
+        let defs = entities(schema);
+        let guaranteed = GuaranteedPayloads::new();
+        let declared = crate::type_scope::declared_types::DeclaredTypes::new(schema);
+        let scopes = TraitScopes::with_declared(schema, &orbital.name, t, &defs, &guaranteed, &declared);
+        let mut linked: Vec<String> = scopes.entity_field_types.keys().cloned().collect();
+        linked.sort();
+        let ctx = crate::type_scope::binding_ctx::ExprReturnCtx {
+            entity: &scopes.entity_field_types,
+            payload: &scopes.payload_field_types,
+            types: Some(&scopes.tick_types),
+            schema: Some(schema),
+        };
+        let Some(orbital_core_base::ir::OirType::Struct { fields, .. }) = ctx.entity_type("Client") else {
+            panic!("an expected entity is a record");
+        };
+        let row = fields.iter().map(|f| f.name.to_string()).collect();
+        (linked, row)
+    }
+
+    #[test]
+    fn a_trait_reads_the_fields_its_own_orbital_expects() {
+        let schema = borrowers(&[("Person", &["name"]), ("Invoice", &["name", "taxNumber"])]);
+        let (linked, row) = client_reads(&schema, 1);
+        assert!(linked.iter().any(|f| f == "taxNumber"), "{linked:?}");
+        assert!(row.iter().any(|f| f == "taxNumber"), "{row:?}");
+        let (linked, row) = client_reads(&schema, 0);
+        assert!(!linked.iter().any(|f| f == "taxNumber"), "{linked:?}");
+        assert!(!row.iter().any(|f| f == "taxNumber"), "{row:?}");
+    }
+
+    #[test]
+    fn control_a_lone_orbital_reads_what_it_expects() {
+        let schema = borrowers(&[("Invoice", &["name", "taxNumber"])]);
+        let (linked, row) = client_reads(&schema, 0);
+        assert_eq!(linked, vec!["name".to_string(), "taxNumber".to_string()]);
+        assert!(row.iter().any(|f| f == "taxNumber"), "{row:?}");
     }
 }

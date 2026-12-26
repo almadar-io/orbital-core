@@ -1820,7 +1820,7 @@ impl EmbeddedKernel {
             let at = match record.mounted.iter().position(|m| m.orbital == orbital) {
                 Some(at) => at,
                 None => {
-                    record.mounted.push(crate::client::bridge::MountedOrbital { orbital, seeds: Vec::new(), payload: None, route: None, crumb: None });
+                    record.mounted.push(crate::client::bridge::MountedOrbital { orbital, seeds: Vec::new(), payload: None });
                     record.mounted.len() - 1
                 }
             };
@@ -1829,8 +1829,6 @@ impl EmbeddedKernel {
                 entry.seeds.push(seed.clone());
             }
             entry.payload = Some(payload.clone()).filter(|payload| !payload.is_null());
-            entry.route = route.map(str::to_string);
-            entry.crumb = crumb.map(str::to_string);
         }
         Ok(())
     }

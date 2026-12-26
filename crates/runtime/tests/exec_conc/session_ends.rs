@@ -355,8 +355,8 @@ fn g_cross_686_control_a_live_session_with_its_own_dispatch_held_is_admitted_and
     assert_eq!(restored, Ok(Vec::new()));
 }
 
-/// Owner rulings 2026-12-25 on in-flight calls: a key names one open call, and an answer with no transition is dropped
-/// and says so.
+/// Owner rulings 2026-12-25 on in-flight calls: a left page's instance ends with its calls, a key names one open call,
+/// and an answer with no transition is dropped and says so.
 mod in_flight {
     use super::{until, BOUND};
     use orbital_core_base::effect_types::RuntimeEnvironment;
@@ -367,7 +367,7 @@ mod in_flight {
     use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
     use orbital_core_runtime::kernel::viewer_dispatch::{event_start, DispatchStart, PostTo, ViewerDispatch, ViewerReply};
     use orbital_core_runtime::kernel::RuntimeKernel;
-    use orbital_core_runtime::os_host::completion::{CompletionDone, Completions, KernelCompletionSink};
+    use orbital_core_runtime::os_host::completion::{CompletionDone, Completions, KernelCompletionSink, OsSessionPending};
     use orbital_core_runtime::resumable::{CallSite, DispatchError, DispatchOutcomes, IoAnswer, IoRequest};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
@@ -394,10 +394,11 @@ mod in_flight {
             "entity": { "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "note", "type": "string", "default": "" }] },
             "traits": [
                 { "name": "View", "linkedEntity": "Note", "stateMachine": {
-                    "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }, { "name": "done" }, { "name": "refused" }, { "name": "moved" }],
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }, { "name": "done" }, { "name": "stale" }, { "name": "refused" }, { "name": "moved" }],
                     "transitions": [
                         { "from": "idle", "to": "asking", "event": "ASK", "effects": [call("k", "ANSWERED")] },
                         { "from": "asking", "to": "asking", "event": "ASK", "effects": [call("k", "ANSWERED")] },
+                        { "from": "idle", "to": "stale", "event": "ANSWERED" },
                         { "from": "asking", "to": "done", "event": "ANSWERED" },
                         { "from": "refused", "to": "done", "event": "ANSWERED" },
                         { "from": "asking", "to": "refused", "event": "FAILED", "effects": [["set", "@entity.note", "@payload.error"]] },
@@ -406,9 +407,20 @@ mod in_flight {
                         { "from": "asking", "to": "asking", "event": "ASKB", "effects": [call("b", "B")] },
                         { "from": "asking", "to": "asking", "event": "A", "effects": [["set", "@entity.note", ["str/concat", "@entity.note", "a"]]] },
                         { "from": "asking", "to": "asking", "event": "B", "effects": [["set", "@entity.note", ["str/concat", "@entity.note", "b"]]] }
-                    ] } }
+                    ] } },
+                { "name": "Keeper", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "asking" }, { "name": "done" }],
+                    "transitions": [
+                        { "from": "idle", "to": "asking", "event": "KEEP", "effects": [call("kept", "KEPT")] },
+                        { "from": "asking", "to": "done", "event": "KEPT" }] } },
+                { "name": "Other", "linkedEntity": "Note", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }
             ],
-            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "View" }] }]
+            "pages": [
+                { "name": "Home", "path": "/", "traits": [{ "ref": "View" }] },
+                { "name": "Away", "path": "/away", "traits": [{ "ref": "Other" }] },
+                { "name": "Kept", "path": "/kept", "traits": [{ "ref": "Keeper" }] }]
         }] }))
         .unwrap()
     }
@@ -459,27 +471,49 @@ mod in_flight {
         };
         let sink = Arc::new(KernelCompletionSink::new(kernel.clone(), answer, done).on_calling_thread());
         handles.completions.set_sink(sink.clone());
+        kernel.set_session_pending(Arc::new(OsSessionPending::new(Arc::clone(&handles.completions), Arc::clone(&sink))));
         let served = Served { kernel, completions, gates, ran, _sink: sink, _handles: handles };
-        open(&served);
+        open(&served, "/", "View");
         served
     }
 
-    /// What a server host runs for a page mount before its seeds.
-    fn open(s: &Served) {
+    /// What a server host runs for a page mount before its seeds, and the page it announces.
+    fn open(s: &Served, route: &str, seed: &str) {
         let request = EventRequest {
             event: "INIT".to_string(),
             client_id: Some(TAB.to_string()),
-            mount: Some(vec![MountSeed { r#trait: "View".to_string(), event: LifecycleEvent::Init }]),
-            route: Some("/".to_string()),
+            mount: Some(vec![MountSeed { r#trait: seed.to_string(), event: LifecycleEvent::Init }]),
+            route: Some(route.to_string()),
             ..Default::default()
         };
-        s.kernel.host_turn(Some(TAB)).seed_carried_request(&request);
+        let turn = s.kernel.host_turn(Some(TAB));
+        turn.seed_carried_request(&request);
+        turn.record_route_page(route).unwrap();
     }
 
     fn send(s: &Served, event: &str) {
+        send_to(s, "View", event);
+    }
+
+    fn send_to(s: &Served, trait_name: &str, event: &str) {
         let turn = s.kernel.host_turn(Some(TAB));
-        let start: DispatchStart = event_start("View".into(), None, event.into(), payload(json!({})), None, None, None);
+        let start: DispatchStart = event_start(trait_name.into(), None, event.into(), payload(json!({})), None, None, None);
         replied(turn.post_dispatch(ViewerDispatch::new(Some(TAB.to_string()), None, start), PostTo::Viewer)).unwrap();
+    }
+
+    fn leave(s: &Served) {
+        open(s, "/away", "Other");
+    }
+
+    /// Answer the oldest gate of a call the kernel ended: it delivers nothing, so nothing is waited for but the work.
+    fn answer_late(s: &Served) {
+        let (key, gate) = s.gates.lock().unwrap().remove(0);
+        assert!(!s.completions.live_keys().contains(&key), "{key} is still open");
+        let _ = gate.send(Ok(payload(json!({ "ok": true }))));
+        until("the late answer settled", || {
+            s.kernel.settle_host_work();
+            !s.kernel.owner_work_in_flight()
+        });
     }
 
     /// Release the oldest gate and wait for its route to run.
@@ -505,6 +539,89 @@ mod in_flight {
     fn note(s: &Served) -> String {
         let entity = serde_json::to_value(&s.kernel.host_turn(Some(TAB)).snapshot_trait("View", None).entity).unwrap();
         entity["note"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[test]
+    fn control_an_answer_on_the_open_page_lands() {
+        let s = served();
+        send(&s, "ASK");
+        answer(&s);
+        assert_eq!(state(&s), "done");
+    }
+
+    // Ruling (1): leaving a route page ends its instance's open calls, and the host is told to stop.
+    #[test]
+    fn leaving_a_route_page_ends_its_keyed_call_and_the_host_stops() {
+        let s = served();
+        send(&s, "ASK");
+        assert_eq!(s.completions.live_keys().len(), 1);
+        leave(&s);
+        assert!(s.completions.live_keys().is_empty(), "the left instance's call is still open");
+        answer_late(&s);
+        assert_eq!(state(&s), "idle", "the late answer stepped somebody");
+        assert!(s.ran.lock().unwrap().is_empty());
+    }
+
+    // Ruling (1): coming back starts a new instance, which never hears the old one's answer.
+    #[test]
+    fn an_answer_after_re_entry_does_not_reach_the_new_instance() {
+        let s = served();
+        send(&s, "ASK");
+        leave(&s);
+        open(&s, "/", "View");
+        answer_late(&s);
+        assert_eq!(state(&s), "idle", "the old instance's answer stepped the new one");
+    }
+
+    // Rulings (1) and (2): the new instance's ask under the same key is no duplicate of the ended one.
+    #[test]
+    fn the_new_instance_asks_the_same_key_again_and_hears_only_its_own_answer() {
+        let s = served();
+        send(&s, "ASK");
+        leave(&s);
+        open(&s, "/", "View");
+        send(&s, "ASK");
+        assert_eq!(state(&s), "asking", "refused as a duplicate of the left instance's call: {}", note(&s));
+        let (_, old) = s.gates.lock().unwrap().remove(0);
+        let _ = old.send(Ok(payload(json!({ "old": true }))));
+        answer(&s);
+        assert_eq!(state(&s), "done");
+        assert_eq!(s.ran.lock().unwrap().len(), 1, "the ended call's answer ran too");
+    }
+
+    // Ruling (1): opening the same page again starts it from the top (EXEC-SEED-8), its calls included.
+    #[test]
+    fn opening_the_page_again_ends_the_calls_of_its_earlier_visit() {
+        let s = served();
+        send(&s, "ASK");
+        open(&s, "/", "View");
+        assert!(s.completions.live_keys().is_empty());
+        answer_late(&s);
+        assert_eq!(state(&s), "idle");
+    }
+
+    // Control (EXEC-QUEUE-15): a server-run trait serves every page, so work sent to one off its own page goes on when
+    // another page is left.
+    #[test]
+    fn control_leaving_a_page_ends_no_call_of_a_trait_of_a_third_page() {
+        let s = served();
+        send_to(&s, "Keeper", "KEEP");
+        leave(&s);
+        assert_eq!(s.completions.live_keys().len(), 1);
+        answer(&s);
+        assert_eq!(s.kernel.host_turn(Some(TAB)).get_state("Keeper", None).map(|t| t.current_state).as_deref(), Some("done"));
+    }
+
+    // Control (EXEC-SEED-8): a release with no other page opened is the same visit until one is.
+    #[test]
+    fn control_a_release_alone_keeps_the_call() {
+        let s = served();
+        send(&s, "ASK");
+        let release = EventRequest { event: "$UNMOUNT".into(), unmount: Some(vec!["View".into()]), client_id: Some(TAB.into()), ..Default::default() };
+        assert!(s.kernel.release_request("Ui", &release).is_some());
+        assert_eq!(s.completions.live_keys().len(), 1);
+        answer(&s);
+        assert_eq!(state(&s), "done");
     }
 
     // Ruling (2): a second call under an open key is refused by name and the first keeps running.

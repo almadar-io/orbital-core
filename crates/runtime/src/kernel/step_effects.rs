@@ -13,6 +13,9 @@ thread_local! {
 /// `let` scope of each `render-ui` result by its position.
 pub(super) type StepRun = (Vec<EffectResult>, Value, Vec<EffectRun>, Option<String>, Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>);
 
+/// A [`StepRun`] with what its viewer may be shown of the rows it read.
+pub(super) type DrawnRun = (StepRun, Option<Box<super::drawing::Drawing>>);
+
 /// Whether a step records how each authored effect ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunTrace {
@@ -68,6 +71,21 @@ impl crate::kernel::Turn<'_> {
 
     /// Execute effects and capture Set-effect data, also reporting the thrown failure and how each authored effect ran.
     pub(super) fn execute_effects_traced(
+        &self,
+        effects: &[SExpression],
+        ctx: &BindingContext,
+        site: Option<(&str, &str)>,
+        trace: RunTrace,
+    ) -> Result<DrawnRun, Fault> {
+        let drawing = super::drawing::unless_parked(self.begin_drawing(site.map(|(_, event)| event), ctx))?;
+        let outer = std::mem::replace(&mut *self.scratch().drawing.write(), drawing);
+        let ran = self.run_step_effects(effects, ctx, site, trace);
+        let drawing = self.end_drawing(outer);
+        let ran = ran?;
+        Ok((ran, drawing?))
+    }
+
+    pub(super) fn run_step_effects(
         &self,
         effects: &[SExpression],
         ctx: &BindingContext,
@@ -258,6 +276,7 @@ impl crate::kernel::Turn<'_> {
                         "let" => {
                             // [ "let", [[name, valExpr], …], body… ]
                             let mut child_ctx = ctx.child();
+                            let mut drawn = self.drawn_now(ctx).map(|drawn| drawn.child());
                             if let Some(SExpression::Array(bindings)) = items.get(1) {
                                 for binding in bindings {
                                     if let SExpression::Array(pair) = binding {
@@ -266,6 +285,9 @@ impl crate::kernel::Turn<'_> {
                                         {
                                             match evaluator.evaluate(value_expr, &child_ctx) {
                                                 Ok(value) => {
+                                                    if let Some(drawn) = drawn.as_mut() {
+                                                        self.bind_drawn(drawn, evaluator, name, value_expr, &value);
+                                                    }
                                                     child_ctx.set_local(name, value);
                                                 }
                                                 Err(err) => {
@@ -280,12 +302,18 @@ impl crate::kernel::Turn<'_> {
                                     }
                                 }
                             }
+                            let outer = drawn.as_ref().map(|drawn| self.open_drawn_let(drawn));
+                            let mut ran = Ok(());
                             for body in items.iter().skip(2) {
-                                self.trace_child(body, &child_ctx, evaluator, effect_results, entity_data, nested.as_deref_mut())?;
-                                if effect_results.iter().any(is_thrown_failure) {
+                                ran = self.trace_child(body, &child_ctx, evaluator, effect_results, entity_data, nested.as_deref_mut());
+                                if ran.is_err() || effect_results.iter().any(is_thrown_failure) {
                                     break;
                                 }
                             }
+                            if let Some(outer) = outer {
+                                self.close_drawn_let(outer);
+                            }
+                            ran?;
                         }
                         "do" => {
                             for body in items.iter().skip(1) {
@@ -772,10 +800,17 @@ impl crate::kernel::Turn<'_> {
             Effect::RenderUi { .. } => {
                 if let Some(scope) = ctx.local_scope() {
                     self.scratch().render_scopes.write().push((effect_results.len(), scope));
+                    self.note_drawing_scope(effect_results.len());
                 }
                 effect_results.push(self.kernel().effect_executor.execute(effect, ctx));
             }
-            Effect::Navigate { .. } | Effect::Despawn { .. } => {
+            Effect::Navigate { .. } => {
+                let Some(shown) = self.sent_to_viewer(effect, ctx) else { return Ok(()) };
+                if let Some(resolved) = resolved_or_failed(effect, &shown, effect_results, || self.effect_site()) {
+                    effect_results.push(self.kernel().effect_executor.execute(&resolved, ctx));
+                }
+            }
+            Effect::Despawn { .. } => {
                 if let Some(resolved) = resolved_or_failed(effect, ctx, effect_results, || self.effect_site()) {
                     effect_results.push(self.kernel().effect_executor.execute(&resolved, ctx));
                 }
@@ -1537,13 +1572,13 @@ mod nested_run_tests {
         let turn = kernel.program_turn();
         let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!(["do", ["if", true, ["set", "@entity.n", 1]], ["when", false, ["set", "@entity.n", 2]]])).expect("an effect");
         let effects = [effect];
-        let (_, _, runs, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Kept).expect("runs");
+        let (_, _, runs, _, _) = turn.run_step_effects(&effects, &BindingContext::new(), None, RunTrace::Kept).expect("runs");
         let body = runs[0].nested.as_ref().expect("a compound");
         assert_eq!(body.len(), 2);
         assert_eq!(body[0].nested.as_ref().map(Vec::len), Some(1));
         assert_eq!(body[1].nested.as_ref().map(Vec::len), Some(0));
         let before = BUILT_RUNS.with(std::cell::Cell::get);
-        let (results, _, unkept, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
+        let (results, _, unkept, _, _) = turn.run_step_effects(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
         assert_eq!(BUILT_RUNS.with(std::cell::Cell::get), before);
         assert!(unkept.is_empty());
         assert_eq!(results.len(), 1, "control: the unkept step still runs the set");
@@ -1692,7 +1727,7 @@ mod call_key_fault_tests {
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, Default::default());
         let turn = kernel.program_turn();
         let effects: [SExpression; 1] = [orbital_core_base::json_value::from_json_value(&effect).expect("an effect")];
-        let (results, _, _, _, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
+        let (results, _, _, _, _) = turn.run_step_effects(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
         results
     }
 
@@ -1741,7 +1776,7 @@ mod call_key_fault_tests {
         .expect("a schema");
         kernel.register_schema(schema).expect("registers");
         let effect = orbital_core_base::json_value::from_json_value(&serde_json::json!([op, value, { "emit": { "success": "OK", "failure": "BAD" } }])).expect("an effect");
-        let (results, _, _, _, _) = kernel.program_turn().execute_effects_traced(&[effect], &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
+        let (results, _, _, _, _) = kernel.program_turn().run_step_effects(&[effect], &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
         results
     }
 
@@ -1880,7 +1915,7 @@ mod call_key_fault_tests {
             .iter()
             .map(|effect| orbital_core_base::json_value::from_json_value(effect).expect("an effect"))
             .collect();
-        let (results, _, _, failure, _) = turn.execute_effects_traced(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
+        let (results, _, _, failure, _) = turn.run_step_effects(&effects, &BindingContext::new(), None, RunTrace::Dropped).expect("runs");
         (results, failure)
     }
 

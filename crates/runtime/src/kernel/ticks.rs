@@ -1,6 +1,7 @@
 //! Ticks: finding a trait's tick and running it in a turn or a dispatch.
 
 use super::*;
+use super::drawing::Painted;
 use super::owners::DueTickSent;
 use super::viewer_dispatch::{DispatchName, KernelEntry};
 use orbital_core_base::agent_ports::AgentPortFailure;
@@ -393,7 +394,7 @@ impl crate::kernel::Turn<'_> {
         drop(tick_step);
         drop(site);
         drop(unit_steps);
-        let (effect_results, captured_entity_data, _, thrown, scopes) = executed?;
+        let ((effect_results, captured_entity_data, _, thrown, scopes), drawing) = executed?;
 
         // Effective entity = base entity with the tick's `set` fields merged in.
         // Persist the MERGED entity (read-modify-write), not the partial — same
@@ -404,13 +405,8 @@ impl crate::kernel::Turn<'_> {
         let effective_entity = entity_data.merged(&captured_entity_data);
 
         ctx.set_entity_shared(effective_entity.clone());
-        let mut sources = render_sources(&effect_results, &scopes);
-        let mut shared = sources.iter_mut();
-        let mut effect_results = effect_results
-            .into_iter()
-            .enumerate()
-            .map(|(index, er)| self.resolve_render_result(trait_name, "tick", entity_id, er, &scoped(&ctx, scope_at(&scopes, index)), &mut shared))
-            .collect::<Vec<_>>();
+        let Painted { drawn, sources, mut effect_results } = self.paint((trait_name, "tick", entity_id), effect_results, scopes, drawing.as_deref(), &ctx)?;
+        let shown = drawn.as_ref().unwrap_or(&ctx);
         let mut failure = thrown;
         if failure.is_none() {
             failure = effect_results
@@ -432,7 +428,7 @@ impl crate::kernel::Turn<'_> {
             self.write_trait_frame(trait_name, entity_type, entity_id, &captured_entity_data);
         }
 
-        self.record_renders(trait_name, entity_id, sources, &mut effect_results, &ctx);
+        self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
         // Only an emit's envelope reads the source, so a tick that emits nothing builds none.
         let emit_source = if effect_results.iter().any(|r| matches!(r.effect, Effect::Emit { .. })) {

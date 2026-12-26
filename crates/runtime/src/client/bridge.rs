@@ -211,8 +211,6 @@ pub struct MountedOrbital {
     pub orbital: String,
     pub seeds: Vec<MountSeed>,
     pub payload: Option<Value>,
-    pub route: Option<String>,
-    pub crumb: Option<String>,
 }
 
 /// The route a client last opened and the crumb of the navigate that opened it.
@@ -274,14 +272,12 @@ pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, 
     let revive = |mounted: &MountedOrbital| {
         let mut leg = embedded.reseed_leg_for(&mounted.seeds, held.entity_id.as_deref(), stateful);
         leg.payload = mounted.payload.clone().filter(|payload| !payload.is_null());
-        leg.route = mounted.route.clone();
-        leg.crumb = mounted.crumb.clone();
         leg.locale = held.locale.clone();
         ReseedLeg { orbital: mounted.orbital.clone(), leg, fold_only_on_success: false }
     };
     let mounts: Vec<&MountedOrbital> = record.mounted.iter().filter(|mounted| served && !mounted.seeds.is_empty()).collect();
     let here: Vec<&MountedOrbital> = mounts.iter().copied().filter(|mounted| mounted.orbital == held.orbital).collect();
-    let legs = if !here.is_empty() {
+    let mut legs: Vec<ReseedLeg> = if !here.is_empty() {
         here.into_iter().map(revive).collect()
     } else if !mounts.is_empty() {
         mounts.into_iter().map(revive).collect()
@@ -289,14 +285,14 @@ pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, 
         let mut leg = embedded.reseed_leg(&[], None);
         leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
         leg.residence = crate::embed::stated(at);
-        // The route is announced to the server alone.
-        if let Some(opened) = record.opened.as_ref().filter(|_| served) {
-            leg.route = Some(opened.route.clone());
-            leg.crumb = opened.crumb.clone();
-        }
         leg.locale = held.locale.clone();
         vec![ReseedLeg { orbital: held.orbital.clone(), leg, fold_only_on_success: true }]
     };
+    // The open page is announced once, as an ordinary mount announces it, and to the server alone.
+    if let (Some(first), Some(opened)) = (legs.first_mut(), record.opened.as_ref().filter(|_| served)) {
+        first.leg.route = Some(opened.route.clone());
+        first.leg.crumb = opened.crumb.clone();
+    }
     ReseedPlan { legs, retries: 1 }
 }
 

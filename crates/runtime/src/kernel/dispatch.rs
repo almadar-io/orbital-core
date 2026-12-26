@@ -1,6 +1,7 @@
 //! Processing an event on a trait: the composed step and its payload checks.
 
 use super::*;
+use super::drawing::Painted;
 use super::hop::{DeclaredByRef, DeclaredKind, HopFacts, HopKind, HopOutcome, HopReason};
 use orbital_core_eval::evaluator::context::StepFacts;
 use orbital_core_eval::state_machine::core::StateMachineCore;
@@ -47,7 +48,7 @@ pub(super) struct ComposedStep<'a> {
     pub(super) view: Option<&'a DispatchView>,
     pub(super) follow_on: bool,
     /// An explicit `@callsitePayload`; `None` reads the one the trait was last composed with.
-    pub(super) callsite: Option<&'a Value>,
+    pub(super) callsite: Option<&'a super::dispatch_scope::Composed>,
 }
 
 impl RuntimeKernel {
@@ -603,15 +604,15 @@ impl crate::kernel::Turn<'_> {
             stamp.now,
         ));
         self.note_frame(trait_name, &current_state.current_state, event_name, entity_id, stamp.now);
-        let site = StepSite::enter(self, &ctx, trait_name, entity_id, follow_on);
-        if let Some(view) = view {
-            view.apply(&mut ctx);
-        }
         let capture = callsite
             .cloned()
             .or_else(|| self.composed_of(trait_name, entity_id));
+        let site = StepSite::enter(self, &ctx, trait_name, entity_id, follow_on).composed(capture.as_ref());
+        if let Some(view) = view {
+            view.apply(&mut ctx);
+        }
         if let Some(capture) = &capture {
-            ctx.set_callsite_payload(capture.clone());
+            ctx.set_callsite_payload(capture.payload.clone());
         }
 
         let entity_type = trait_def.linked_entity.as_deref().unwrap_or(trait_name);
@@ -714,7 +715,7 @@ impl crate::kernel::Turn<'_> {
             ctx.to_state = Some(std::sync::Arc::from(new_state.as_str()));
             let traced = self.execute_effects_traced(result.effects(), &ctx, Some((trait_name, event_name)), super::step_effects::RunTrace::Kept);
             drop(site);
-            let (effect_results, captured_entity_data, effect_runs, failure, scopes) = traced?;
+            let ((effect_results, captured_entity_data, effect_runs, failure, scopes), drawing) = traced?;
             drop(unit_steps);
 
             // Effective entity = read entity with Set-effect fields merged in. Persist
@@ -737,13 +738,8 @@ impl crate::kernel::Turn<'_> {
             // canonical resolver — `@payload` is a typed payload so `X` is arbitrary; no
             // per-field special-cases. The entity is the post-Set effective entity.
             ctx.set_entity_shared(effective_entity.clone());
-            let mut sources = render_sources(&effect_results, &scopes);
-            let mut shared = sources.iter_mut();
-            let mut effect_results = effect_results
-                .into_iter()
-                .enumerate()
-                .map(|(index, er)| self.resolve_render_result(trait_name, event_name, entity_id, er, &scoped(&ctx, scope_at(&scopes, index)), &mut shared))
-                .collect::<Vec<_>>();
+            let Painted { drawn, sources, mut effect_results } = self.paint((trait_name, event_name, entity_id), effect_results, scopes, drawing.as_deref(), &ctx)?;
+            let shown = drawn.as_ref().unwrap_or(&ctx);
             let mut failure = failure;
             if failure.is_none() {
                 failure = effect_results
@@ -805,7 +801,7 @@ impl crate::kernel::Turn<'_> {
                 "Event processed successfully"
             );
 
-            self.record_renders(trait_name, entity_id, sources, &mut effect_results, &ctx);
+            self.record_renders(trait_name, entity_id, sources, &mut effect_results, shown, drawing.as_deref());
 
             Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
@@ -837,7 +833,7 @@ impl crate::kernel::Turn<'_> {
                 emit_source: self.kernel().emit_source_on(trait_name, entity_id),
                 failure,
                 written,
-                callsite_payload: capture,
+                callsite_payload: capture.map(|composed| drawing.as_ref().and_then(|drawing| drawing.composed_payload()).cloned().unwrap_or(composed.payload)),
             })
         } else {
             debug!(
@@ -857,7 +853,16 @@ impl crate::kernel::Turn<'_> {
             // holds now (EXEC-RENDER-4), and a trait that has painted nothing shows the entering transition's render.
             // What a slot holds is the kernel's own render or, on a client, what the host painted there since.
             drop(unit_steps);
-            let held = self.kernel().renders.shown(self.thread_session().as_deref(), trait_name, &self.session_eid(entity_id));
+            let drawing = self.begin_drawing(Some(event_name), &ctx)?;
+            let held_under = self.session_eid(entity_id);
+            // An instance several viewers share may hold what it drew over the rows another one reads.
+            let reader = match self.kernel().renders.holds_judged(trait_name, &held_under) {
+                true => Some(self.receiving_viewer()?.get("id").cloned().unwrap_or(Value::Null)),
+                false => None,
+            };
+            let drawn = self.drawn_ctx(drawing.as_deref(), &ctx)?;
+            let shown = drawn.as_ref().unwrap_or(&ctx);
+            let held = self.kernel().renders.shown(self.thread_session().as_deref(), trait_name, &held_under, reader.as_ref());
             let sources = state_render_sources(&trait_def, &current_state.current_state)?
                 .into_iter()
                 .map(|(slot, content)| (slot, content, None))
@@ -866,12 +871,15 @@ impl crate::kernel::Turn<'_> {
             let mut state_effects = self.kernel().get_state_render_effects(
                 &trait_def,
                 &current_state.current_state,
-                &ctx,
+                shown,
                 &entity_data,
             )?;
             drop(render_steps);
             if held.is_empty() {
-                self.record_renders(trait_name, entity_id, sources, &mut state_effects, &ctx);
+                // Another viewer's drawing stays what the instance holds.
+                if reader.is_none() {
+                    self.record_renders(trait_name, entity_id, sources, &mut state_effects, shown, drawing.as_deref());
+                }
             } else {
                 let mut slots: Vec<String> = Vec::new();
                 for er in &state_effects {
@@ -959,6 +967,7 @@ pub(super) struct StepSite<'a, 'k> {
     ledger: Option<Arc<dyn orbital_core_eval::evaluator::context::StepLedgerRef>>,
     outer_site: Option<(String, bool)>,
     outer_frame: Option<Option<String>>,
+    outer_rows: Option<Arc<[super::row_gate::RowSite]>>,
 }
 
 impl<'a, 'k> StepSite<'a, 'k> {
@@ -975,7 +984,14 @@ impl<'a, 'k> StepSite<'a, 'k> {
         if let Some(step) = &ledger {
             crate::resumable::IoPort::stamp_step_owner(step.as_ref(), Some((trait_name, entity_id)));
         }
-        Self { turn, ledger, outer_site, outer_frame: None }
+        let outer_rows = turn.scratch().composed_rows.write().take();
+        Self { turn, ledger, outer_site, outer_frame: None, outer_rows }
+    }
+
+    /// The step was composed with `composed`.
+    pub(super) fn composed(self, composed: Option<&super::dispatch_scope::Composed>) -> Self {
+        *self.turn.scratch().composed_rows.write() = composed.and_then(|composed| composed.rows.clone());
+        self
     }
 }
 
@@ -985,6 +1001,7 @@ impl Drop for StepSite<'_, '_> {
             crate::resumable::IoPort::stamp_step_owner(step.as_ref(), None);
         }
         *self.turn.scratch().step_site.write() = self.outer_site.take();
+        *self.turn.scratch().composed_rows.write() = self.outer_rows.take();
         if let Some(outer) = self.outer_frame.take() {
             *self.turn.scratch().step_frame.write() = outer;
         }

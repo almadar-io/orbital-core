@@ -161,7 +161,7 @@ fn each_unit(schema: &OrbitalSchema, only: Option<(usize, usize)>, guaranteed: &
                 continue;
             }
             let base = format!("orbitals[{oi}].traits[{ti}]");
-            let scopes = TraitScopes::with_declared(schema, trait_def, &entity_definitions, guaranteed, &declared);
+            let scopes = TraitScopes::with_declared(schema, &orbital.name, trait_def, &entity_definitions, guaranteed, &declared);
             for (k, transition) in trait_def.state_machine.transitions.iter().enumerate() {
                 let payload = scopes.payload_for(&transition.event);
                 let types = scopes.types_for(schema, trait_def, &transition.event);

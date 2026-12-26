@@ -10,7 +10,7 @@ use crate::entity_access::{Judge, ReadFault, ReadScope};
 use orbital_core_base::bus_event::RowTag;
 use orbital_core_base::ir::types::{payload_tuple_slots, payload_type_shape, OirType};
 use orbital_core_base::language::program_types::program_type_field;
-use orbital_core_base::schema::types::{FieldDefinition, FieldType, PayloadField};
+use orbital_core_base::schema::types::{FieldDefinition, FieldType, ListenSource, PayloadField};
 use orbital_core_base::sealed::is_sealed_type;
 
 /// One step from a value towards a position that holds rows.
@@ -414,6 +414,11 @@ fn is_keyed_tombstone(value: &Value) -> bool {
     value.get("deletedRef").is_some() && is_tombstone(value)
 }
 
+/// The trait and event the delivery `record` (`@event`) came from; `None` for a request a host made.
+fn delivered_by(record: &Value) -> Option<(&str, &str)> {
+    Some((record.get("source")?.get("trait")?.as_str()?, record.get("event")?.as_str()?))
+}
+
 impl RuntimeKernel {
     /// Record every entity's own row positions, once per registration, over all registered entities.
     pub(super) fn register_entity_row_sites(next: &mut super::program_snapshot::ProgramSnapshot) -> Result<(), KernelError> {
@@ -428,7 +433,7 @@ impl RuntimeKernel {
         Ok(())
     }
 
-    /// Record where `trait_def`'s emit contracts and its linked entity's fields hold rows, once at load.
+    /// Record where the payloads `trait_def` emits or takes and its linked entity's fields hold rows, once at load.
     pub(super) fn register_row_sites(
         next: &mut super::program_snapshot::ProgramSnapshot,
         trait_def: &TraitDefinition,
@@ -450,6 +455,20 @@ impl RuntimeKernel {
             }
             if !walk.out.is_empty() {
                 by_event.insert(contract.event.clone(), walk.out);
+            }
+        }
+        for event in trait_def.state_machine.events.iter().flat_map(|events| events.iter()) {
+            if by_event.contains_key(&event.key) || trait_def.emits.iter().flat_map(|emits| emits.iter()).any(|emit| emit.event == event.key) {
+                continue;
+            }
+            let mut walk = SiteWalk::new(next, linked, aliases);
+            for field in event.payload_schema.iter().flat_map(|fields| fields.iter()) {
+                if let Err(why) = walk.within(Step::Field(field.name.as_str().into()), |walk| walk.payload(field)) {
+                    tracing::error!(target: "almadar::kernel", trait_name = %trait_def.name, event = %event.key, field = %field.name, %why, "the rows this event delivers in the field cannot be found, so its drawings are not judged for them");
+                }
+            }
+            if !walk.out.is_empty() {
+                by_event.insert(event.key.clone(), walk.out);
             }
         }
         let in_frame = match linked {
@@ -518,6 +537,123 @@ impl RuntimeKernel {
             }
         }
         Ok(changed.then_some(kept))
+    }
+
+    /// Whether some viewer may be refused a row of `entity`, or one it holds.
+    fn judges(&self, entity: &str) -> bool {
+        let program = self.program();
+        let everyone = program.entity_policies.get(entity).is_none_or(|policies| {
+            policies.read_server.is_none()
+                && !policies.waives(PersistOperation::Read)
+                && policies.states(PersistOperation::Read)
+                && policies.read.as_ref().is_none_or(|policy| matches!(policy.value(), Value::Bool(true)))
+        });
+        !everyone || self.holds_nested(entity)
+    }
+
+    /// Whether some viewer may be refused a row at one of `rows`.
+    pub(super) fn any_judged(&self, rows: &Option<Arc<[RowSite]>>) -> bool {
+        rows.iter().flat_map(|rows| rows.iter()).any(|site| self.judges(&site.entity))
+    }
+
+    /// The rows at `rows` under `payload` cut to those `viewer` may read; answers whether one was refused.
+    pub(super) fn cut_rows(&self, rows: &Option<Arc<[RowSite]>>, payload: &mut Value, viewer: Judge<'_>) -> Result<bool, ReadFault> {
+        let to = Reading { viewer, cut: None };
+        let mut changed = false;
+        for site in rows.iter().flat_map(|rows| rows.iter()).filter(|site| self.judges(&site.entity)) {
+            changed |= self.strip_value(payload, &site.path, &site.entity, &site.holds, to, false)?;
+        }
+        Ok(changed)
+    }
+
+    /// Where the payload `event` steps `def` with holds rows: what `def` declares of it, and what the emitters it
+    /// listens to declare of an event it takes as it was sent.
+    pub(super) fn composed_rows(&self, def: &TraitDefinition, event: &str) -> Option<Arc<[RowSite]>> {
+        let program = self.program();
+        let sites = |trait_name: &str, event: &str| program.row_emit_sites.get(trait_name).and_then(|events| events.get(event)).cloned().unwrap_or_default();
+        let mut rows = sites(&def.name, event);
+        for listen in def.listens.iter().flatten().filter(|listen| listen.payload_mapping.is_none()) {
+            let (heard, source) = crate::listener::heard_address(listen);
+            if listen.triggers.as_deref().unwrap_or(&heard) != event {
+                continue;
+            }
+            match source {
+                Some(ListenSource::Trait { trait_name, .. } | ListenSource::Orbital { trait_name, .. }) => rows.extend(sites(&trait_name, &heard)),
+                Some(ListenSource::Any) | None => rows.extend(program.row_emit_sites.values().filter_map(|events| events.get(&heard[..])).flatten().cloned()),
+            }
+        }
+        (!rows.is_empty()).then(|| rows.into())
+    }
+
+    /// Whether `trait_name`'s entity has a field declared to hold rows some viewer may be refused.
+    pub(super) fn holds_judged_rows(&self, trait_name: &str) -> bool {
+        self.program().row_frame_sites.get(trait_name).is_some_and(|sites| sites.iter().any(|site| self.judges(&site.entity)))
+    }
+
+    /// Whether the delivery `record` another step sent brought `trait_name` rows some viewer may be refused in `event`.
+    pub(super) fn delivers_judged_rows(&self, trait_name: &str, event: &str, record: &Value) -> bool {
+        let Some((emitter, emitted)) = delivered_by(record) else { return false };
+        let program = self.program();
+        let declared = |trait_name: &str, event: &str| {
+            program.row_emit_sites.get(trait_name).and_then(|events| events.get(event)).is_some_and(|sites| sites.iter().any(|site| self.judges(&site.entity)))
+        };
+        declared(emitter, emitted) || declared(trait_name, event)
+    }
+
+    /// `entity` with the rows its declared fields hold cut to those `viewer` may read; `None` when that is all of them.
+    pub(super) fn drawn_entity(&self, trait_name: &str, entity: &SharedEntity, viewer: Judge<'_>) -> Result<Option<SharedEntity>, ReadFault> {
+        let program = self.program();
+        let to = Reading { viewer, cut: None };
+        let mut drawn: Option<SharedEntity> = None;
+        for site in program.row_frame_sites.get(trait_name).into_iter().flatten().filter(|site| self.judges(&site.entity)) {
+            let Some((Step::Field(head), rest)) = site.path.split_first() else { continue };
+            let Some(mut value) = drawn.as_ref().unwrap_or(entity).get(head).cloned() else { continue };
+            if !self.strip_value(&mut value, rest, &site.entity, &site.holds, to, false)? {
+                continue;
+            }
+            let held = drawn.get_or_insert_with(|| entity.clone());
+            if !held.set_field(head.to_string(), value.clone()) {
+                let mut whole = held.to_value();
+                if let Some(slot) = whole.as_object_mut().and_then(|fields| fields.get_mut(&**head)) {
+                    *slot = value;
+                }
+                *held = SharedEntity::from_value(whole);
+            }
+        }
+        Ok(drawn)
+    }
+
+    /// The payload and `@event` record `ctx` was delivered, with the rows `viewer` may not read cut; `None` when it may
+    /// read them all. A payload the listener mapped is judged where its own event declares rows: a field it copied out
+    /// of a row is the program's own.
+    pub(super) fn drawn_payload(&self, trait_name: &str, event: &str, ctx: &BindingContext, viewer: Judge<'_>) -> Result<Option<(Value, Value)>, ReadFault> {
+        let program = self.program();
+        let to = Reading { viewer, cut: None };
+        let cut = |trait_name: &str, event: &str, value: &mut Value| -> Result<bool, ReadFault> {
+            let mut changed = false;
+            for site in program.row_emit_sites.get(trait_name).and_then(|events| events.get(event)).into_iter().flatten().filter(|site| self.judges(&site.entity)) {
+                changed |= self.strip_value(value, &site.path, &site.entity, &site.holds, to, false)?;
+            }
+            Ok(changed)
+        };
+        let mut record = Value::clone(&ctx.event);
+        let sent = record.get("payload").cloned().unwrap_or(Value::Null);
+        let mut shown = sent.clone();
+        let refused = match delivered_by(&record) {
+            Some((emitter, emitted)) => cut(emitter, emitted, &mut shown)?,
+            None => false,
+        };
+        let mut payload = Value::clone(&ctx.payload);
+        if refused {
+            if payload == sent {
+                payload = shown.clone();
+            }
+            if let Some(slot) = record.as_object_mut().and_then(|fields| fields.get_mut("payload")) {
+                *slot = shown;
+            }
+        }
+        let mapped = cut(trait_name, event, &mut payload)?;
+        Ok((refused || mapped).then_some((payload, record)))
     }
 
     fn holds_nested(&self, entity: &str) -> bool {
@@ -720,10 +856,12 @@ impl RuntimeKernel {
             }
             ReadScope::Scoped(_) => {}
         }
+        let asked = viewer.step.and_then(|step| step.step_role().ledger.as_deref().and_then(|ledger| self.io.view_for(ledger)));
+        let io = asked.as_ref().unwrap_or(&self.io);
         let mut ids = Vec::with_capacity(before);
         let mut rows = Vec::with_capacity(before);
         for id in &reference.ids {
-            if let Some(row) = self.io.find(entity, id).map_err(|message| ReadFault::unjudged(entity, crate::entity_access::Unjudged::Rows, &message))? {
+            if let Some(row) = io.find(entity, id).map_err(|message| ReadFault::unjudged(entity, crate::entity_access::Unjudged::Rows, &message))? {
                 ids.push(id.clone());
                 rows.push((*row).clone());
             }
@@ -1045,7 +1183,7 @@ mod tests {
     }
 
     fn viewing(user: &Value) -> Judge<'_> {
-        Judge { user, program: false }
+        Judge { user, program: false, step: None }
     }
 
     fn two_rows() -> serde_json::Value {

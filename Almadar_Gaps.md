@@ -175,6 +175,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: yes (orb validate rule).
   2026-12-23 severity re-judged by one rubric, high to critical: Ordinary client listener receives internal-scope data, including app settings, in visitors' browsers.
+  2026-12-26: not reproduced by reading: an internal event reaches a browser only when a browser trait declares a listen for it (EXEC-DIST-8); a red test needs a ruling that internal means server only.
 
 - **G-ORBITAL-CORE-421** [architectural] — A guest that is not split, opened by a program that never runs `program/live { kind: "guest" }` for it, still has the native host record each of its late answers until a tick pass reads them, which never comes. G-CROSS-632 fixed this for split guests opened with `client: false` (orbital-core `39c04523`); a program that opens a plain guest and only dispatches to it keeps the record growing. Owner: orbital-core (`guests.rs` `open_guest`: report completions only when an opener reads them). Reproduce: like `g_cross_632_a_guest_whose_viewers_are_its_own_holds_no_late_answer_for_its_opener` in orbital-shell-rust `runtime.rs`, with a guest opened without `split`. Prevention rung: (3) the box open/close loop of G-CROSS-632.
   Pillar: none. Severity: medium.
@@ -502,6 +503,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: latent.
   Validate-preventable: yes (type system).
   2026-12-23 code read: still open at base/src/wire/effect_types/parse.rs:237-256 and :155-160 (a create data object holding `where` is stripped as options).
+  2026-12-26: not proven: the drafted program was refused at load (fixture split in two, not rerun).
 
 - **G-ORBITAL-CORE-510** [mechanical] — `where:` on `persist read` is parsed, compiled and then ignored: `row_where` refuses it only for create and upsert, and the read arm of `persist_written` calls `read_row` without the predicate (`effects/executor/persist.rs`), so a row the condition excludes is answered. Owner: orbital-core runtime, with std-orb-lint-effect-forms. Reproduce: not run; `(persist read Note "n1" { where: (fn row false) })` answers the row. Prevention rung: (2) `orb validate`: refuse `where:` on any operation but update and delete (whether a rule already does was not checked).
   Pillar: 3. Severity: medium.
@@ -527,6 +529,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
+  2026-12-26: see 545: red in run k17 with its control, not proven.
 
 - **G-ORBITAL-CORE-515** [architectural] — The native shell request path drops the mount's `owed` seed set: `post_leg_for` passes only the unseeded seeds, and `RouteMount` (`kernel/viewer_dispatch.rs`) has no `owed`. A browser-run seed that owes the host (EXEC-DIST-2) is skipped on the native shell leg but stepped on the .lolo leg and the embedded server. Fix: `RouteMount` carries `owed`, or one kernel function turns a request plan into its start for every host. Owner: orbital-core runtime with orbital-shell-rust. Reproduce: not reproduced; mount a route with a browser-run seed that owes the host, on the native shell and on the embedded server. Prevention rung: (3) verifiers: a twin test of that mount across the hosts.
   Pillar: 3. Severity: medium.
@@ -717,6 +720,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: no.
   2026-12-23 code read: still open at kernel/live.rs:523-544 (live_publish, Err -> live_fail), kernel/viewer_scope.rs:766 (held_read_ctx has no step to park), stores/entity_access.rs:1425-1427.
+  2026-12-26: red in run k17 together with 514; they look like one product fault (the judge on the way out cannot ask for a membership read), by reading; the controls failed the same way, so not proven.
 
 - **G-ORBITAL-CORE-547** [owner-decision] — Field-level `@update` predicates are omitted by `directives_of` (`stores/entity_access.rs`), so `@held` in a field rule is never bound and a negated field rule admits the write. The full fix also newly admits members under positive field rules, which are refused today. Owner: orbital-core runtime. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a kernel test of a negated field rule naming `@held`.
   - A `where:` or `@derived` that reads `@held` when no entity directive names that membership is evaluated unbound (same binding gap).
@@ -931,6 +935,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Evidence: finding.
   Validate-preventable: yes (orb validate rule).
   2026-12-23 severity re-judged by one rubric, medium to high: Peers can receive union-by-name rows unjudged and unreported; exposure by reading.
+  2026-12-26: not proven: the drafted test's control was refused at load (fixture fault).
 
 - **G-ORBITAL-CORE-580** [owner-decision] — A hosted guest can declare any environment name as a `secret` knob default and be handed the value: `env_value` falls back to the serving process's anchor env (`security/credentials.rs`, `host/os_host/mod.rs`, orbital-shell-rust `runtime.rs` `hand_in_credentials`). Owner: orbital-core runtime. Symptom: a guest opened with live integrations and naming `DATABASE_URL` is handed the server's value. How `HostGuests::open` scopes a guest's anchors was not read; confirm first. Reproduce: by reading, not run. Prevention rung: (3) verifiers: a test that a guest's undeclared-by-host name is refused.
   Pillar: 3. Severity: critical.
@@ -1003,6 +1008,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
+  2026-12-26: proven red (run k17): a_client_folds_an_answer_that_writes_a_keyed_instances_frame.
 - **G-ORBITAL-CORE-628** [architectural] — The served host also runs `[client]` traits' non-background ticks for every open page, against EXEC-TICK-3 (the browser fires them). One open Rasm page: `RasmSettingsSurface` `$TICK_flush` fired 19,130 times in 38 s on the server (about 500 a second), and it went on after the tab was gone. Owner: orbital-core runtime (`crates/runtime/src/kernel/mount_ledger.rs` `tick_runs` accepts any mounted trait). Suspected start: route mounts hold unseeded traits since `adb6985b`; read in the code, not proven by a test. Reproduce: serve a program whose page holds a `[client]` trait with a tick, open it, count the trait's ticks in `--trace-file`. Not fixed, owner paused 2026-12-23. Seen again 2026-12-24 (build of 20:18): one open page of `wahbo-load.lolo` received 1,107 refused-tick dispatch frames in 4 s (`Surface.$TICK_flush` 812, `ThemeLabel.$TICK_revealTick` 194, `Beat.$TICK_step` 101), each stepped again by the page's kernel; with several pages opened in turn the backlog overflowed the connections' mailboxes (`an owner's mailbox is full`, `Http1:RESPOND_CHUNK`, bound 65536, about 88,000 refusals in 3 minutes). Prevention rung: (3) a kernel test that a server-role host never fires a client trait's tick, with a server trait as control.
   Pillar: 2. Severity: high.
   Root cause: one-off.
@@ -1085,11 +1091,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
+  2026-12-26: proven red (run k17): tests/exec_dist/server_page_access_reach.rs a_visitors_run_tick_cannot_fire_the_tick_of_a_trait_only_a_restricted_page_mounts.
 - **G-ORBITAL-CORE-690** [mechanical] — A delegated client leg with a public target trait seeds the carried `traits` / `entityByTrait` state of OTHER traits unfiltered. Owner: orbital-core runtime (`kernel/client_leg.rs` `seed_leg`); the stateful refusal only requires some target. Symptom (by reading, not reproduced): a client can carry state for a trait the gate did not admit. Reproduction: none run. Prevention rung: none in validate; a kernel test that a carried record for a barred trait is refused or dropped.
   Pillar: 3. Severity: high.
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
+  2026-12-26: proven red (run k17): a_visitor_cannot_carry_the_state_of_a_trait_only_a_restricted_page_mounts.
 - **G-ORBITAL-CORE-691** [mechanical] — The route-page table holds registered programs only, so a restricted page in a still-pending lazy orbital that binds a trait of a loaded one is not seen: the trait reads as unbound and is admitted. Owner: orbital-core runtime (`kernel/page_circuit.rs` `route_pages`). Symptom (by reading, unverified): a signed-out event could step a trait only that restricted page mounts. Reproduction: none run. Prevention rung: none in validate; an exec_dist test with the restricted page in a lazy orbital.
   Pillar: 3. Severity: high.
   Root cause: one-off.
@@ -1099,11 +1107,6 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Pillar: none. Severity: medium.
   Root cause: one-off.
   Evidence: observed.
-  Validate-preventable: no.
-- **G-ORBITAL-CORE-695** [architectural] — Two sign-up shapes answer no user: M1 (create the identity row and sign in within one parking step) and M2 (create, fetch, then sign in). Owner: orbital-core runtime (identity). Symptom: the request does not answer signed in as the row it created; no shipped flow uses either shape. Reproduction: red tests held in scratch `wave-1225bh/held-red-tests-M1-M2.rs.txt` (`a_step_that_creates_its_identity_row_and_signs_in_at_once_answers_signed_in`, `a_run_that_creates_then_fetches_its_identity_row_then_signs_in_answers_signed_in`). Prevention rung: none in validate; those two tests.
-  Pillar: 3. Severity: medium.
-  Root cause: one-off.
-  Evidence: latent.
   Validate-preventable: no.
 - **G-ORBITAL-CORE-696** [mechanical] — EXEC-TRACE-5 (a failure names its failure route) and EXEC-TRACE-8 (a hop holds no values) are cited by no test, and "exactly one tick hop" per firing is unproven (`a_traced_clients_tick_is_one_operation_of_its_own` does not assert it). Owner: orbital-core runtime tests. Symptom: a regression in any of the three would pass. Reproduction: search the tests for the two rule ids. Prevention rung: (3) a test for each.
   Pillar: none. Severity: low.
@@ -1135,11 +1138,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
+  2026-12-26: not reproduced by reading: no public-door case produces two unawaited writes.
 - **G-ORBITAL-CORE-702** [mechanical] — An entity that stops declaring `writeCapabilities` keeps its old serial mark and capabilities until restart. Owner: orbital-core runtime (`registration.rs:586-593`, insert-only like `write_capabilities`). Symptom: a re-registered program is still treated as serial. Reproduction: none run; by reading. Prevention rung: none in validate; a re-registration test.
   Pillar: 3. Severity: low.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
+  2026-12-26: proven red (run k17): a_driver_registered_again_with_no_write_capabilities_is_no_longer_serial.
 - **G-ORBITAL-CORE-703** [mechanical] — A browser operation that steps no trait names nothing: the door hop records a target only when there is a caller (`client/client_kernel.rs:872`). Owner: orbital-core runtime (client kernel). Symptom: 71,000 of 72,000 browser operations of std-accounting-rasm in 3 minutes could not be attributed; the recorder now counts them by door and mailbox name. Fix: the door hop carries the event name. Reproduction: trace a Rasm page and read the door hops. Prevention rung: none in validate; a hop test.
   Pillar: none. Severity: medium.
   Root cause: one-off.
@@ -1150,6 +1155,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
+  2026-12-26 (by reading, FLOOD): likely frame ticks posted while their trait's state excludes them; next_tick_in_ms (kernel/deadlines.rs:546) ignores state, so the page also wakes every frame. The recorder row should name the tick. Idle CPU not measured.
 - **G-ORBITAL-CORE-705** [mechanical] — The two sides of a launchpad trace disagree on a failed leg: the browser's answer hop says `failed` and the server records nothing for the refused request, because the refusal happens in the opener's `program/dispatch` effect, outside the guest's trace. Owner: orbital-core runtime (trace hops). Reproduction: trace a guest whose server leg is refused. Prevention rung: none in validate; a hop test.
   Pillar: none. Severity: low.
   Root cause: one-off.
@@ -1165,7 +1171,103 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-708`
+Next code: `G-ORBITAL-CORE-728`
+
+- **G-ORBITAL-CORE-708** [architectural] — A response does not state one fact for which session stepped it: the live push reads "a viewer's session made the step" from the caller's session OR from `ran_as` / `ran_as_ref` (`a_viewers_step`), a union of two sources. Owner: orbital-core runtime. Symptom: a third door that fills neither would push a session-owned emit to other clients. Reproduction: by reading. Prevention rung: (1) type system: the response carries its stepping session.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-709** [architectural] — Trace hops lose the operation or the cause. Owner: orbital-core runtime (`kernel/hop.rs`). Occurrences (recorded in the trace reviews, by reading): a `proc/submit` post cannot keep its poster's operation; session end asked inside an operation begins its own; PROC_DOWN and SESSION_FREED carry no cause; a response folded from several operations takes the last one; a tick's later server legs are not under the tick; release posts carry no op; a mount writes no paint-asked hop; a live progress message cannot be tied to its call; an answer hop says `ok` when the host's replies hold a failure; the last pending browser batch is lost at guest unmount with no dropped count; a huge `everyMs` is accepted. Symptom: the Traces page shows unrelated or successful operations. Prevention rung: none in validate; hop tests.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-710** [mechanical] — A withheld single row in a `required`, non-nullable frame field is still sent as null (`row_gate.rs:915`), and `fields_unset_by` (`view_record.rs:1109`) skips required fields, so the client refuses the whole answer. A refused slot inside a tuple also stays null. Owner: orbital-core runtime. Symptom: a viewer who may not read one row gets no update at all. Reproduction: by reading (review RVFRAME2 M1); no test. Prevention rung: none in validate; an exec_dist test.
+  Pillar: 3. Severity: high.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-711** [mechanical] — Shared frames are filtered per viewer, so a browser leg can carry the filtered list back: `seed_leg` (`client_leg.rs`) folds it field-wise and a `[runtime]` shared list in the session's working copy becomes the viewer's subset. The store is not written; `[persistent]` rows with an id are skipped. Owner: orbital-core runtime. Reproduction: inferred by review, none run. Prevention rung: none in validate; an exec_dist test.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-713** [mechanical] — Preparing compiled islands is wasteful and may miss: (1) suspected: a guest's islands are asked for before `register_schema` links the program but stored after, so a linked trait's islands may never reach the browser (`guests/open.rs:399`, `guests/navigate.rs:284`); (2) `map_callbacks_of_trait` and `step_units_of_trait` (`eval/src/type_scope/expr_types.rs`) do whole-program work once per trait (partly closed); (3) old `<hash>.islands` cache files are never pruned. Owner: orbital-core. Reproduction: by reading (review RVHASH M1, M2, L2); prove (1) first. Prevention rung: none in validate.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-714** [architectural] — Reading a large stored program back from disk takes about 7 s: text to Value 72%, Value to typed trait 21%, depth check 7%; each trait is built twice (`traits.rs:571`, :616). Owner: orbital-core. Symptom: a slow cold open of a large app. Reproduction: sample a cold open of std-healthcare-rasm (2026-12-26). Prevention rung: none in validate; the cold-open budget.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-715** [mechanical] — Starting on a parameterised opening page takes `id = ":id"` from the literal pattern (`port.rs:1401`), against the rule that parameter names are never values. Owner: orbital-core client kernel. Reproduction: inferred from `route.rs`, not run. Prevention rung: none in validate; a port test.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-716** [mechanical] — A path with no page and no `[notFound]` page is answered as success with a blank page, while the server's painting path says "No page at ...". The logo's "/" case is fixed; what is left is every other unmatched path. Owner: orbital-core (`page_circuit.rs` route selection, client port). Symptom: a mistyped address shows a blank page. Reproduction: by reading. Prevention rung: none in validate; the kernel names the missing page.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-717** [mechanical] — An emit that a transition waits on and nobody hears says nothing: the only sign is 0 listeners on the fan-out hop. Owner: orbital-core runtime. Symptom: std-kflow-rasm stayed on loading with no error (2026-12-26). Reproduction: open a program that asks for a persona sign-in with no verifier wired. Prevention rung: (2) `orb validate`, an ask-shaped emit with no listener.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: yes (`orb validate` rule).
+- **G-ORBITAL-CORE-718** [mechanical] — water-works logs "stream already open" on open; the page draws. Owner: orbital-core (stream open; expected to go with Phase C). Reproduction: open water-works and read the console. Prevention rung: none in validate.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-719** [architectural] — A browser page stays blank until every INIT cascade has run, and each mount is planned twice. Owner: orbital-core client kernel (`client/client_kernel.rs` 737, 806-819; `client_kernel/port.rs` 1321-1335). Reproduction: by reading (audit CK5); wait size inferred, trace one mount of a many-seed page. Related: G-ORB-718 (mount cost per trait). Prevention rung: none in validate; a port test.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-720** [architectural] — A light clock or cursor updates at the pace of a heavy ticking trait in the same program. Owner: orbital-core runtime (`embed.rs` 1415-1567, `client/client_kernel.rs` 575-612, `port.rs` 1888-1899, `jobs.rs` 283-289); needs private process state and the one scheduler. Reproduction: audit CK2, not re-read, none run. Related: G-ORBITAL-CORE-002, -530. Prevention rung: none in validate; an exec_conc test.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-721** [architectural] — Typing and clicks on one trait lag while another mounts or folds; a click sent while the program is parked on a host ask may be refused (unverified, test first). Owner: orbital-core runtime (`client/client_kernel/port.rs` 917-949, `kernel/client_leg.rs` 697-710, 1316-1323, `kernel/scheduler/host_wait.rs` 291-304, 395-402; scheduler part belongs to the P-097 coordinator); calls must be messages to the trait's own process (EXEC-CONC-8). Reproduction: audit CK3, not re-read. Related: G-ORBITAL-CORE-530. Prevention rung: none in validate; an exec_conc test.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-722** [architectural] — Input is ignored in the first seconds of a page with many server legs. Owner: orbital-core client kernel (`client_kernel/port.rs` 694-702). Reproduction: audit CK4, not re-read; inferred. Prevention rung: none in validate; a port test.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-723** [architectural] — Native hosts send one request only after the last is answered. Owner: orbital-core client kernel (`client_kernel/port_driver.rs` 237-381, `client_core.rs` 503-519). Reproduction: audit CK, not re-read, none run. Prevention rung: none in validate; a port driver test.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-724** [architectural] — For guests, one parked tick delays the other due ticks. Owner: orbital-core runtime (`kernel/guests/ticks.rs`, TickPass). Reproduction: audit CK, not re-read, none run. Related: G-ORBITAL-CORE-593. Prevention rung: none in validate; a guest tick test.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-725** [mechanical] — The client port restates the kernel's frame sharing rule, a second copy. Owner: orbital-core client kernel (`client_kernel/port.rs` 1153-1167). Reproduction: audit CK10, by reading; no user-visible effect found. Prevention rung: none.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-726** [mechanical] — Whole-program walks run per event and per load (residence, embedded_traits, lazy relink, schema clone). Owner: orbital-core runtime (`kernel/client_leg.rs` 862, 1143-1147, `ticks.rs` 588, `embed.rs` 693-715, 1158, `port.rs` 1349) with orbital-wasm `api.rs` 172. Reproduction: audit CK, by reading; no timing. Prevention rung: none in validate.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-727** [mechanical] — A restart clones the whole schema and a guest dispatch returns every trait's state. Owner: orbital-core (`client/client_core.rs` 309, `kernel/guests/client.rs` 219). Reproduction: audit CK, by reading; no user-visible effect found. Prevention rung: none.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CORE-643** [architectural] — Owner class is recomputed per call and about nineteen kernel sites decide which process steps an instance from run-time context instead of one lookup computed at load (`owners/calls.rs`, `owners/mailbox.rs` `process_of`, `dispatch_run/units.rs`, `owners/due_ticks.rs`, `mount_ledger.rs`, `dispatch_run/entry.rs`, `deadlines.rs`, `keyed_parks.rs`, guests `session.rs`). Owner: orbital-core runtime. Symptom: a completion of a program-wide instance was stepped in the asking session's process since commit a316199c (2026-12-06). Reproduction: `os_host::completion::tests::a_request_whose_message_waits_behind_a_running_one_gets_its_own_answer` failed 4 runs in 20. Prevention rung: (3) verifiers, kernel parity compares the stepping process. P-097 item 8.11a.
   Pillar: 1. Severity: medium.
@@ -1215,6 +1317,7 @@ Next code: `G-ORBITAL-CORE-708`
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
+  2026-12-26: not reproduced by reading: (b) is the declared behaviour (control_a_sign_in_naming_no_session_binds_the_session_the_step_runs_in_never_the_asker); (a) shows nobody anything they lack.
 
 - **G-ORBITAL-CORE-636** [architectural] — A failed tick step does not end the inbound deliveries that awaited it, so the node host fails ALL open deliveries on one tick failure. Owner: orbital-core runtime (tick request from `driveDue`, `embed/server.rs`; node host `wake-clock.ts`). Symptom: the tick request record carries orbital, trait and tick but no delivery, and `OpenInbound` has no link to a tick. Fix (design A): the kernel records which delivery a failed tick ends and the host drops the all-deliveries failure. Reproduction: open two deliveries on a node host and fail one tick (by reading, not run; test home `hosts/node/test/kernel-program-tick-answer.test.ts`). Prevention rung: (3) the verifiers, a node host test.
   Pillar: 2. Severity: medium.
@@ -1287,7 +1390,7 @@ Next code: `G-ORBITAL-CORE-708`
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-655** [architectural] Who answers a step's row request (the kernel that holds the rows, or the host) is not decided from one fact: who drives a run is not declared, and four places decide, with different answers. Owner: orbital-core runtime (`kernel/process_drive.rs`, `kernel/here_runner.rs`). Occurrences: (1) an answerer installed per start site, checked by `RowCheck` (`process_drive.rs` ~:465, ~:501, ~:517); ticks, deliveries, called units, routes, completions and store driver passes install none; (2) a park with no flight answers at the park point, unchecked (`park_held_on_host_asks` / `answer_without_io`); (3) `drive_held` with a flight token hands every request to the host; (4) a dispatch a host drives itself parks every request for that host, also on a kernel that holds its rows (six kernel library tests rely on it). Beside it: park-point answers skip `RowCheck`; `kernel/tls_sockets.rs:1116` reads the scratch's answerer slot to choose an `os` error kind; `drive_own_leg` installs the kernel's answerer whether or not the kernel answers its own rows. Symptom: on a server built `with_source`, a tick's first row write is asked of the host. Reproduction: `exec_tick::session_tick_authority`, two tests red (from the earlier run, not rerun). Prevention rung: (3) verifiers, those two tests. Planned with Layer 0 step S4 of P-097 (one hand-off point); installing the answerer at two more start sites is refused.
+- **G-ORBITAL-CORE-655** [architectural] Who answers a step's row request (the kernel that holds the rows, or the host) is not decided from one fact: who drives a run is not declared. Owner: orbital-core runtime (`kernel/process_drive.rs`, `kernel/here_runner.rs`). A kernel that holds its rows now answers a batch of row asks itself at the hand-off (`answered_here`). Left: a batch that mixes a row ask with an ask only a host answers still goes whole to the host, rows included; `drive_own_leg` installs the kernel's answerer whether or not the kernel answers its own rows (not re-read). Symptom: not seen. Reproduction: by reading, not run. Prevention rung: (3) verifiers, a kernel test of a mixed batch on a server built `with_source`.
   Pillar: 3. Severity: medium.
   Root cause: one-off.
   Evidence: finding.
@@ -1307,6 +1410,7 @@ Next code: `G-ORBITAL-CORE-708`
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
+  2026-12-26: proven red (run k17): g_orbital_core_658_an_identity_row_its_read_refuses_is_not_sent; the expectation needs the owner's ruling.
 
 - **G-ORBITAL-CORE-620** [mechanical] — No host test shows that a `program/dispatch { inbound }` delivery reaches viewers: the host's publish was replaced by the kernel's `publish_delivered`, and the new Node tests assert only the answer. Owner: orbital-core (`crates/runtime/src/kernel/inbound.rs`) with the Rust and Node hosts. Pillar: none. Severity: medium. Root cause: one-off. Evidence: finding. Validate-preventable: no.
   Reproduction/prevention: on each host, subscribe a second client to live, run a hook through `program/dispatch` that persists and emits program-wide, and assert the items arrive (a host test).
@@ -1399,12 +1503,13 @@ Next code: `G-ORBITAL-CORE-708`
   Evidence: finding.
   Validate-preventable: no.
 
-- **G-ORBITAL-CORE-600** [mechanical] — Some writers of the identity entity skip the one write-count bump, so a session can keep a stale identity row and act on an old role. Owner: orbital-core runtime (`kernel/source_handler.rs` `note_write`). Occurrences (2026-12-23): (a) a host-applied write whose flight is dropped or refused before resume; (b) a store that errors after the write landed (`note_write` is reached only on success); (c) a keyed row removed when its last session ends (`kernel/session_life.rs` `source.delete`); (d) seeds: `embed/server.rs` `seed_rows`, the `embed.rs` seed, `client/runtime.rs` ~129 and ~143, `step_replay.rs` `seed_held_rows`. Writes from outside the kernel or from another instance are the accepted EXEC-IDENTITY-1 limit. Reproduction: by reading, not run. Prevention rung: a test per writer; one write door that bumps the count.
+- **G-ORBITAL-CORE-600** [mechanical] — Some writers of the identity entity skip the one write-count bump, so a session can keep a stale identity row and act on an old role. Owner: orbital-core runtime (`kernel/source_handler.rs` `note_write`). Occurrences (2026-12-23): (a) a host-applied write whose flight is dropped or refused before resume; (c) a keyed row removed when its last session ends (`kernel/session_life.rs` `source.delete`); (d) seeds: `embed/server.rs` `seed_rows`, the `embed.rs` seed, `client/runtime.rs` ~129 and ~143, `step_replay.rs` `seed_held_rows`. Writes from outside the kernel or from another instance are the accepted EXEC-IDENTITY-1 limit. Reproduction: by reading, not run. Prevention rung: a test per writer; one write door that bumps the count.
   Pillar: 3. Severity: high.
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
   2026-12-23 severity re-judged by one rubric, medium to high: Session may keep stale identity and act on revoked role; latent.
+  2026-12-26: a write that landed but answered an error is now counted; (c) and (d) not reproduced by reading (no public door); (a) same shape, not drafted.
 
 - **G-ORBITAL-CORE-601** [mechanical] — Other clients' live items, and answers carrying no run, are still judged through `connection_viewer`, which fails even when there is no row to judge. Owner: orbital-core runtime (live item and answer judge). Symptom: a named stream whose viewer cannot be read errors on an item with no row. Reproduction: by reading, not run. Prevention rung: a test with an unreadable viewer and a row-less item.
   Pillar: 3. Severity: medium.

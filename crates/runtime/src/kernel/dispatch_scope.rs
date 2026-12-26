@@ -58,7 +58,30 @@ pub(super) fn table_key_shared(viewer: Arc<str>) -> Option<SessionKey> {
     }
 }
 
+/// What a trait was composed with: the payload of its composer's step, and where that payload is declared to hold rows.
+#[derive(Clone, Default)]
+pub(super) struct Composed {
+    pub(super) payload: Value,
+    pub(super) rows: Option<Arc<[super::row_gate::RowSite]>>,
+}
+
 impl crate::kernel::Turn<'_> {
+    /// Whether `trait_name`, or a trait that composes it, was composed in this session over a payload that holds rows
+    /// some viewer may be refused.
+    pub(super) fn composed_over_judged_rows(&self, trait_name: &str) -> bool {
+        let Some(key) = self.session_key() else { return false };
+        let program = self.kernel().program();
+        self.kernel()
+            .records
+            .read(&key, |record| {
+                !record.composed.is_empty()
+                    && std::iter::once(trait_name)
+                        .chain(program.embed_index.ancestors(trait_name).iter().map(String::as_str))
+                        .any(|name| record.composed.get(name).is_some_and(|composed| self.kernel().any_judged(&composed.rows)))
+            })
+            .unwrap_or(false)
+    }
+
     /// This thread's session as the tables key it.
     pub(super) fn session_key(&self) -> Option<SessionKey> {
         table_key(self.thread_session().as_deref())
@@ -70,12 +93,12 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// The payload `trait_name`'s instance `row` was last composed with.
-    pub(super) fn composed_of(&self, trait_name: &str, row: &str) -> Option<Value> {
+    pub(super) fn composed_of(&self, trait_name: &str, row: &str) -> Option<Composed> {
         self.kernel().records.composed(&self.composed_record_of(trait_name, row)?, trait_name)
     }
 
     /// The payload `trait_name` was last composed with in this thread's session, for a read that names no one instance.
-    pub(super) fn session_composed_of(&self, trait_name: &str) -> Option<Value> {
+    pub(super) fn session_composed_of(&self, trait_name: &str) -> Option<Composed> {
         self.kernel().records.composed(&self.session_key()?, trait_name)
     }
 
@@ -84,7 +107,7 @@ impl crate::kernel::Turn<'_> {
         self.session_key().is_some_and(|key| self.kernel().records.has_composed(&key, trait_name))
     }
 
-    pub(super) fn set_composed(&self, trait_name: &str, row: &str, payload: Option<Value>) {
+    pub(super) fn set_composed(&self, trait_name: &str, row: &str, payload: Option<Composed>) {
         if let Some(key) = self.composed_record_of(trait_name, row) {
             self.kernel().records.set_composed(&key, trait_name, payload);
         }
@@ -149,7 +172,7 @@ pub(super) struct ProcessState {
     /// Keyed rows dropped and not yet reported to the session's client, as frame keys.
     pub(super) removed_rows: Vec<String>,
     /// Trait -> the payload its composer last composed it with: what its own `@callsitePayload` reads.
-    pub(super) composed: HashMap<String, Value>,
+    pub(super) composed: HashMap<String, Composed>,
     /// Who the session is now, once it took part in the identity effects (EXEC-IDENTITY-1).
     pub(super) identity: Option<super::identity_session::IdentityBinding>,
     /// The identity entity's write count the row in `identity` was read at; past it the row is not held.
@@ -669,7 +692,7 @@ impl ProcessRecords {
         }
     }
 
-    pub(super) fn composed(&self, session: &SessionKey, trait_name: &str) -> Option<Value> {
+    pub(super) fn composed(&self, session: &SessionKey, trait_name: &str) -> Option<Composed> {
         self.read(session, |record| record.composed.get(trait_name).cloned()).flatten()
     }
 
@@ -758,7 +781,7 @@ impl ProcessRecords {
     }
 
     /// Records the payload `trait_name` was composed with in `session`; `None` forgets it and creates no record.
-    pub(super) fn set_composed(&self, session: &SessionKey, trait_name: &str, payload: Option<Value>) {
+    pub(super) fn set_composed(&self, session: &SessionKey, trait_name: &str, payload: Option<Composed>) {
         match payload {
             Some(payload) => self.write(session, |record| {
                 record.composed.insert(trait_name.to_string(), payload);
@@ -1338,6 +1361,34 @@ impl ProcessRecords {
         .unwrap_or(false)
     }
 
+    /// The traits `session` holds an instance or an open deferred ask of.
+    pub(super) fn traits_held(&self, session: &SessionKey) -> std::collections::BTreeSet<String> {
+        self.read_at(ProcessRef::of(session), |record| {
+            record.states.instances().map(|state| state.trait_name.clone()).chain(record.deferred_asks.keys().map(|(trait_name, _)| trait_name.clone())).collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Removes `session`'s open deferred asks of `traits`, as `(trait, row, key)`.
+    pub(super) fn take_deferred_of(&self, session: &SessionKey, traits: &[String]) -> Vec<(String, String, String)> {
+        let asks = |record: &ProcessState| record.deferred_asks.keys().any(|(trait_name, _)| traits.contains(trait_name));
+        if !self.read_at(ProcessRef::of(session), asks).unwrap_or(false) {
+            return Vec::new();
+        }
+        self.write_existing(ProcessRef::of(session), |record| {
+            let mut ended = Vec::new();
+            record.deferred_asks.retain(|(trait_name, row), list| {
+                let goes = traits.contains(trait_name);
+                if goes {
+                    ended.extend(list.iter().map(|ask| (trait_name.clone(), row.clone(), ask.key.clone())));
+                }
+                !goes
+            });
+            ended
+        })
+        .unwrap_or_default()
+    }
+
     /// Records `ask` for `trait_name`'s `row` unless one with its key and routes is there already.
     pub(super) fn note_deferred(&self, process: &ProcessId, trait_name: String, row: String, ask: impl FnOnce() -> super::keyed_rows::DeferredAsk, key: &str, routes: &[String]) {
         self.write_key(process, |record| {
@@ -1443,11 +1494,11 @@ impl Renders {
         }
     }
 
-    pub(super) fn record(&self, viewer: &SessionKey, trait_name: &str, entity_id: &str, renders: Vec<crate::render_store::Painted>, flushed: &BindingContext) {
+    pub(super) fn record(&self, viewer: &SessionKey, trait_name: &str, entity_id: &str, renders: Vec<crate::render_store::Painted>, flushed: &BindingContext, judged_for: Option<&Value>) {
         if renders.is_empty() {
             return;
         }
-        self.records.write(viewer, |record| record.renders.record(&self.shared, trait_name, entity_id, renders, flushed));
+        self.records.write(viewer, |record| record.renders.record(&self.shared, trait_name, entity_id, renders, flushed, judged_for));
     }
 
     pub(super) fn share_with_previous(&self, trait_name: &str, entity_id: &str, slot: &str, content: Value) -> Value {
@@ -1468,13 +1519,18 @@ impl Renders {
     }
 
     /// What `trait_name` shows on each slot for `entity_id`: the kernel's own renders, and the host's paints of the
-    /// slots it painted since, in paint order.
-    pub(super) fn shown(&self, session: Option<&str>, trait_name: &str, entity_id: &str) -> Vec<(String, Value)> {
+    /// slots it painted since, in paint order. With `reader`, a viewer's id, nothing drawn over the rows another one reads.
+    pub(super) fn shown(&self, session: Option<&str>, trait_name: &str, entity_id: &str, reader: Option<&Value>) -> Vec<(String, Value)> {
         let held = crate::render_store::owner_of(entity_id);
-        let mut out = self.with_part(held.as_ref(), |part| part.map(|part| part.held_slots(trait_name, entity_id)).unwrap_or_default());
+        let mut out = self.with_part(held.as_ref(), |part| part.map(|part| part.held_slots(trait_name, entity_id, reader)).unwrap_or_default());
         let painted = SessionKey::of(session).ok();
         out.extend(self.with_part(painted.as_ref(), |part| part.map(|part| part.host_painted_slots(trait_name)).unwrap_or_default()));
         out
+    }
+
+    /// Whether `trait_name` shows, for `entity_id`, a drawing over the rows one viewer reads.
+    pub(super) fn holds_judged(&self, trait_name: &str, entity_id: &str) -> bool {
+        self.with_part(crate::render_store::owner_of(entity_id).as_ref(), |part| part.is_some_and(|part| part.holds_judged(trait_name, entity_id)))
     }
 
     pub(super) fn shows_guest_view(&self, session: Option<&str>, trait_name: &str) -> bool {
@@ -1517,12 +1573,13 @@ impl Renders {
 
     /// The repaints of `process`'s renders. They run with its instances taken out of the record, so the readers they
     /// call reach the record as any other would.
-    pub(super) fn stale<M, L, E, RU, RL>(&self, process: &SessionKey, reads: crate::render_store::StaleReads<'_, M, L, E, RU, RL>) -> Vec<crate::render_store::Stale>
+    pub(super) fn stale<M, L, E, EV, RU, RL>(&self, process: &SessionKey, reads: crate::render_store::StaleReads<'_, M, L, E, EV, RU, RL>) -> Vec<crate::render_store::Stale>
     where
         M: Fn(&str) -> Option<String>,
         L: Fn(&str) -> bool,
         E: Fn(&str, &str) -> Option<Value>,
-        RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
+        EV: Fn(&str, &str) -> Value,
+        RU: Fn(&str, &BindingContext, &Value, crate::render_store::Judged) -> BindingContext,
         RL: Fn(&BindingContext, &Value) -> BindingContext,
     {
         let Some(mut lent) = self.records.write_existing(ProcessRef::of(process), |record| record.renders.lend()) else {

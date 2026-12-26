@@ -2245,7 +2245,7 @@ fn live_stats_3_a_signed_in_viewer_with_no_role_may_read_the_emit() {
     let kernel = server_kernel_with(stats_meter_schema());
     let item = kernel.live_items_of(&meter_response(&kernel), None).remove(0);
     let mut payload = item.payload.clone();
-    kernel.strip_payload(Some(&item.source), &item.event, &mut payload, crate::entity_access::Judge { user: &roleless_member(), program: false }).unwrap();
+    kernel.strip_payload(Some(&item.source), &item.event, &mut payload, crate::entity_access::Judge { user: &roleless_member(), program: false, step: None }).unwrap();
     assert_eq!(payload, item.payload);
 }
 

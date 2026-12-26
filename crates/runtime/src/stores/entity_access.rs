@@ -1301,6 +1301,8 @@ fn plan_judged_write(write: WritePlan<'_>, ctx: &BindingContext) -> Result<Plann
 pub(crate) struct Judge<'a> {
     pub user: &'a Value,
     pub program: bool,
+    /// The step the judging is part of: what it reads of the store is that step's ask, so it parks with it.
+    pub step: Option<&'a BindingContext>,
 }
 
 /// Where a read runs. `client_step`: its rows reach a client (a client-run step, or a read on behalf of a viewer),

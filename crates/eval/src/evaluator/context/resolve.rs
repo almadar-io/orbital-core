@@ -45,6 +45,19 @@ impl Root {
             _ => Root::Local,
         }
     }
+
+    /// Whether what the root names may hold an entity's row; a row a trait was composed over reaches its config.
+    fn may_hold_rows(self) -> bool {
+        match self {
+            Root::Entity | Root::Payload | Root::Event | Root::CallsitePayload | Root::Config | Root::PrevEvents | Root::Local => true,
+            Root::Now | Root::State | Root::User | Root::CurrentTheme | Root::Pages | Root::Locale | Root::PrevStates | Root::FromState | Root::ToState => false,
+        }
+    }
+}
+
+/// Whether `binding`, its sigil taken off, reads a root that may hold an entity's row.
+pub fn binding_may_hold_rows(binding: &str) -> bool {
+    Root::of(binding.split(['.', '[']).next().unwrap_or(binding)).may_hold_rows()
 }
 
 /// The text of a binding path after its root, as written or with its segments already split.

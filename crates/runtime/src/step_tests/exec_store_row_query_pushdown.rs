@@ -4,7 +4,7 @@
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use orbital_core_eval::evaluator::BindingContext;
 use orbital_core_runtime::entity_access::apply_read_access;
-use orbital_core_runtime::resumable::{BlockingHost, DispatchOutcomes, HostAnswered, IoAnswer, IoReply, IoRequest, Progress};
+use orbital_core_runtime::resumable::{BlockingHost, DispatchOutcomes, HostAnswered, IoAnswer, IoReply, IoRequest, PendingRequest, Progress};
 use {orbital_core_runtime::row_query::{apply_write, apply_write_batch, compile_predicate, query_unsupported_reason, resolve_row_set, run_ids, run_query, CreateIds, NotExpressible, PredicateRole, QueryCapabilities, RowCommitWrite, RowPage, RowProjection, RowTable, RowWriteBatch, RowWriteFailureMode, RowWriteOp, RowWriteOutcome, WriteCapabilities}, orbital_core_base::row_set::{RowPredicate, RowQuery, RowSetRef}};
 use {orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache}, orbital_core_runtime::config::KernelConfig, orbital_core_runtime::kernel::RuntimeKernel};
 use {orbital_core_base::schema::types::OrbitalSchema, orbital_core_base::effect_types::RuntimeEnvironment, orbital_core_base::value::Value};
@@ -762,7 +762,9 @@ fn schema() -> OrbitalSchema {
                                 ["create", "Ticket", { "id": "t2", "title": "again", "score": 1, "owner": "u1" }]]]] },
                         { "from": "idle", "to": "idle", "event": "MAKE_BATCH", "effects": [
                             ["persist", "batch", [["update", "Ticket", "t1", { "score": 7 }],
-                                ["create", "Ticket", { "id": "t6", "title": "new", "score": 1, "owner": "u1" }]]]] }
+                                ["create", "Ticket", { "id": "t6", "title": "new", "score": 1, "owner": "u1" }]]]] },
+                        { "from": "idle", "to": "idle", "event": "MAKE_UNNAMED", "effects": [
+                            ["persist", "create", "Ticket", { "title": "unnamed", "score": 1, "owner": "u1" }]] }
                     ]
                 }
             }]
@@ -810,6 +812,18 @@ fn failed_effects(out: &[(String, orbital_core_runtime::process_result::ProcessE
         .count()
 }
 
+/// `host`'s answer to each of `requests`, with `override_with` getting the first say.
+fn host_replies(host: &InMemoryEntityCache, requests: &[PendingRequest], override_with: &dyn Fn(&IoRequest) -> Option<IoAnswer>) -> Vec<IoReply> {
+    requests
+        .iter()
+        .map(|p| {
+            let answer = override_with(&p.request)
+                .unwrap_or_else(|| BlockingHost { source: host, service: None, substrate: None }.answer(&p.request));
+            IoReply { id: p.id, answer }
+        })
+        .collect()
+}
+
 /// A kernel whose store is a host that answers through `Await`, answering from `host` (a real cache), with
 /// `override_with` getting the first say; the requests asked are returned.
 fn fly(
@@ -840,21 +854,8 @@ fn fly_in(
                 continuation,
                 requests,
             } => {
-                let replies = requests
-                    .iter()
-                    .map(|p| {
-                        log.push(p.request.clone());
-                        let answer = override_with(&p.request).unwrap_or_else(|| {
-                            BlockingHost {
-                                source: host,
-                                service: None,
-                                substrate: None,
-                            }
-                            .answer(&p.request)
-                        });
-                        IoReply { id: p.id, answer }
-                    })
-                    .collect();
+                log.extend(requests.iter().map(|p| p.request.clone()));
+                let replies = host_replies(host, &requests, override_with);
                 progress = match kernel.resume(continuation, replies) {
                     Ok(p) => p,
                     Err(e) => return (log, Err(e.to_string())),
@@ -1470,6 +1471,253 @@ fn a_host_that_commits_gets_the_kernels_rows_as_one_compare_and_commit() {
     assert_eq!(failed_effects(&out.unwrap()), 0);
     assert_eq!(host.read("tickets", "t1").unwrap().as_object().unwrap()["score"], Value::Number(7.0));
     assert!(host.find("tickets", "t6").unwrap().is_some());
+}
+
+/// Random bytes that differ on every ask.
+fn counted_random(draws: &std::cell::Cell<u8>, request: &IoRequest) -> Option<IoAnswer> {
+    let IoRequest::Random { bytes } = request else { return None };
+    draws.set(draws.get() + 1);
+    Some(IoAnswer::Random(Ok(vec![draws.get(); *bytes as usize].into())))
+}
+
+fn committed_id(log: &[IoRequest]) -> String {
+    let Some(IoRequest::CommitRows { rows, .. }) = log.iter().find(|r| matches!(r, IoRequest::CommitRows { .. })) else { panic!("{log:?}") };
+    assert!(rows.len() == 1 && !rows[0].id.is_empty() && rows[0].expected.is_none(), "{rows:?}");
+    rows[0].id.clone()
+}
+
+#[test]
+fn a_host_that_commits_gets_a_minted_id_for_a_create_that_names_none() {
+    let k = committing_kernel();
+    let host = seeded();
+    let draws = std::cell::Cell::new(0);
+    let (log, out) = fly(&k, "MAKE_UNNAMED", &host, &|r| counted_random(&draws, r));
+    assert!(log.iter().all(|r| !matches!(r, IoRequest::CreateRow { .. })), "{log:?}");
+    let id = committed_id(&log);
+    assert_eq!(failed_effects(&out.unwrap()), 0);
+    assert!(host.find("tickets", &id).unwrap().is_some());
+}
+
+#[test]
+fn exec_store_5_a_deleted_rows_id_is_not_given_out_again() {
+    let k = committing_kernel();
+    let host = seeded();
+    let draws = std::cell::Cell::new(0);
+    let (log, out) = fly(&k, "MAKE_UNNAMED", &host, &|r| counted_random(&draws, r));
+    assert_eq!(failed_effects(&out.unwrap()), 0);
+    let first = committed_id(&log);
+    host.delete("tickets", &first).unwrap();
+    let (log, out) = fly(&k, "MAKE_UNNAMED", &host, &|r| counted_random(&draws, r));
+    assert_eq!(failed_effects(&out.unwrap()), 0);
+    assert_ne!(committed_id(&log), first);
+}
+
+#[test]
+fn a_batchs_rows_are_asked_in_one_park() {
+    let k = committing_kernel();
+    let host = seeded();
+    let mut parks = Vec::new();
+    let mut progress = k.program_turn().start_dispatch("Tickets", None, "MAKE_BATCH", Value::Null, None, None).unwrap();
+    while let Progress::Await { continuation, requests } = progress {
+        let reads = requests.iter().filter(|p| matches!(&p.request, IoRequest::ReadRow { id, .. } if id != "singleton")).count();
+        if reads > 0 {
+            parks.push(reads);
+        }
+        progress = k.resume(continuation, host_replies(&host, &requests, &|_| None)).unwrap();
+    }
+    assert_eq!(parks, vec![2]);
+}
+
+/// A committing kernel over `Note` rows with one trait per entry of `traits`: its name, event and effects.
+fn note_writers(traits: &[(String, String, Json)]) -> std::sync::Arc<RuntimeKernel> {
+    let mut fields = vec![json!({ "name": "id", "type": "string" })];
+    fields.extend((1..=6).map(|i| json!({ "name": format!("f{i}"), "type": "number" })));
+    let traits: Vec<Json> = traits
+        .iter()
+        .map(|(name, event, effects)| {
+            json!({ "name": name, "linkedEntity": "Note", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": event, "effects": effects }] } })
+        })
+        .collect();
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "writers",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Note", "persistence": "persistent", "collection": "notes", "fields": fields,
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true },
+            "traits": traits
+        }]
+    }))
+    .unwrap();
+    let k = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(HostAnswered), KernelConfig::default());
+    k.register_schema(schema).unwrap();
+    k.set_write_capabilities("Note", WriteCapabilities { commit_rows: Some(true), ..WriteCapabilities::full() });
+    k
+}
+
+fn set_field(i: usize) -> Json {
+    let mut data = json!({ "id": "n1" });
+    data[format!("f{i}")] = json!(1);
+    json!(["persist", "update", "Note", data])
+}
+
+/// Six traits' dispatches in flight at once, each writing its own field of one row. One process runs one dispatch
+/// at a time, so each is posted to a viewer session of its own. The host answers them in turn; the kernel receives
+/// each round's answers in that order, or `reversed`.
+fn six_writers(host: &InMemoryEntityCache, reversed: bool, override_with: &dyn Fn(&IoRequest) -> Option<IoAnswer>) -> (usize, usize) {
+    use crate::kernel::viewer_dispatch::{event_start, Notice, PostTo, ViewerDispatch};
+    let traits: Vec<(String, String, Json)> = (1..=6).map(|i| (format!("Writer{i}"), format!("W{i}"), json!([set_field(i)]))).collect();
+    let k = note_writers(&traits);
+    k.serve_here();
+    k.answer_calls_by_host();
+    let mut flights: Vec<_> = traits
+        .iter()
+        .enumerate()
+        .map(|(i, (name, event, _))| {
+            let token = k.host_token().expect("a host-answered kernel has a runner");
+            let start = event_start(name.clone(), None, event.clone(), Value::Null, None, None, None);
+            let dispatch = ViewerDispatch::new(None, None, start).asked_by_host(token);
+            let reply = k.host_turn(Some(&format!("viewer-{i}"))).post_dispatch(dispatch, PostTo::Viewer);
+            Some((token, reply))
+        })
+        .collect();
+    let (mut commits_asked, mut failed) = (0, 0);
+    for _round in 0..64 {
+        let watched: Vec<_> = flights
+            .iter()
+            .enumerate()
+            .filter_map(|(i, flight)| {
+                let (token, reply) = flight.as_ref()?;
+                let (told, heard) = std::sync::mpsc::channel();
+                k.notify_posted(*token, reply.landing(), Box::new(move |notice| {
+                    let _ = told.send(notice);
+                }))
+                .expect("a host-answered kernel is watched");
+                Some((i, heard))
+            })
+            .collect();
+        if watched.is_empty() {
+            return (commits_asked, failed);
+        }
+        k.settle_host_work();
+        let mut answered = Vec::new();
+        for (i, heard) in watched {
+            match heard.try_recv().expect("a settled dispatch asks the host or has replied") {
+                Notice::Asking(asked) => {
+                    let requests = k.posted_requests(asked);
+                    commits_asked += requests.iter().filter(|p| matches!(p.request, IoRequest::CommitRows { .. })).count();
+                    answered.push((asked, host_replies(host, &requests, override_with)));
+                }
+                Notice::Replied => {
+                    let (_, reply) = flights[i].take().expect("watched while in flight");
+                    failed += failed_effects(&crate::kernel::scheduler::outcome(reply).unwrap());
+                }
+            }
+        }
+        if reversed {
+            answered.reverse();
+        }
+        for (asked, replies) in answered {
+            assert!(k.answer_posted(asked, replies), "no turn was parked under {asked}");
+            // Each resumed turn runs before the next is answered, so the order of answers is the order of resumes.
+            k.settle_host_work();
+        }
+    }
+    panic!("the six writers did not end");
+}
+
+fn one_note() -> InMemoryEntityCache {
+    let host = InMemoryEntityCache::new();
+    host.write("notes", "n1", &v(&json!({ "id": "n1" }))).unwrap();
+    host
+}
+
+fn all_six_land(reversed: bool) {
+    let host = one_note();
+    let (commits_asked, failed) = six_writers(&host, reversed, &|_| None);
+    assert!(commits_asked > 6, "no commit was refused, so the writers did not overlap: {commits_asked}");
+    assert_eq!(failed, 0);
+    let row = host.read("notes", "n1").unwrap();
+    for i in 1..=6 {
+        assert_eq!(row.as_object().unwrap().get(format!("f{i}").as_str()), Some(&Value::Number(1.0)), "writer {i}: {row:?}");
+    }
+}
+
+#[test]
+fn exec_store_5_six_writers_of_one_row_in_one_kernel_all_land() {
+    all_six_land(false);
+}
+
+#[test]
+fn exec_store_5_six_writers_all_land_when_refusals_arrive_before_the_commit_that_caused_them() {
+    all_six_land(true);
+}
+
+#[test]
+fn control_exec_store_5_conflicts_with_no_commit_of_this_kernel_are_still_counted() {
+    let host = one_note();
+    let (commits_asked, failed) = six_writers(&host, false, &|r| match r {
+        IoRequest::CommitRows { .. } => Some(IoAnswer::Committed(Ok(false))),
+        _ => None,
+    });
+    assert_eq!((commits_asked, failed), (18, 6));
+}
+
+/// The first write of the step lands and every commit of the second is refused: replaying the step must not
+/// count the first again. Refusals stop after ten so a kernel that never counts them still ends.
+#[test]
+fn exec_store_5_a_replayed_commit_does_not_uncount_later_conflicts() {
+    let k = note_writers(&[("Writer".to_string(), "W".to_string(), json!([set_field(1), set_field(2)]))]);
+    let host = one_note();
+    let asked = std::cell::Cell::new(0);
+    let mut progress = k.program_turn().start_dispatch("Writer", None, "W", Value::Null, None, None).unwrap();
+    let out = loop {
+        match progress {
+            Progress::Done(out) => break out,
+            Progress::Await { continuation, requests } => {
+                let replies = host_replies(&host, &requests, &|r| match r {
+                    IoRequest::CommitRows { .. } => {
+                        asked.set(asked.get() + 1);
+                        (2..=10).contains(&asked.get()).then_some(IoAnswer::Committed(Ok(false)))
+                    }
+                    _ => None,
+                });
+                progress = k.resume(continuation, replies).unwrap();
+            }
+        }
+    };
+    assert_eq!((asked.get(), failed_effects(&out)), (4, 1));
+}
+
+#[test]
+fn a_committing_hosts_batch_mints_the_ids_it_is_not_given() {
+    let effects = json!([["persist", "batch", [["create", "Note", { "f1": 1 }]]]]);
+    let k = note_writers(&[("Writer".to_string(), "W".to_string(), effects)]);
+    let host = one_note();
+    let draws = std::cell::Cell::new(0);
+    let mut log = Vec::new();
+    let mut progress = k.program_turn().start_dispatch("Writer", None, "W", Value::Null, None, None).unwrap();
+    let out = loop {
+        match progress {
+            Progress::Done(out) => break out,
+            Progress::Await { continuation, requests } => {
+                log.extend(requests.iter().map(|p| p.request.clone()));
+                let replies = host_replies(&host, &requests, &|r| counted_random(&draws, r));
+                progress = k.resume(continuation, replies).unwrap();
+            }
+        }
+    };
+    assert_eq!(failed_effects(&out), 0);
+    assert!(host.find("notes", &committed_id(&log)).unwrap().is_some());
+}
+
+#[test]
+fn control_a_create_naming_a_taken_id_on_a_committing_host_fails_and_keeps_the_row() {
+    let k = committing_kernel();
+    let host = seeded();
+    let (_, out) = fly(&k, "MAKE_TAKEN", &host, &|_| None);
+    assert_eq!(failed_effects(&out.unwrap()), 1);
+    assert_eq!(host.read("tickets", "t2").unwrap().as_object().unwrap()["title"], v(&json!("B")));
 }
 
 #[test]

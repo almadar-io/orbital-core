@@ -193,11 +193,7 @@ impl RuntimeKernel {
     /// mounted now, so with none the tick steps nothing. `None` when the tick is no session's: a program-wide, keyed or
     /// endpoint-mounted trait, a trait no page lists, or a browser's one-page kernel.
     pub(super) fn tick_sessions(&self, trait_name: &str) -> Option<Vec<SessionKey>> {
-        if self.effect_executor.environment().is_client()
-            || self.endpoint_mounted(trait_name)
-            || !self.program().page_listed_traits.contains(trait_name)
-            || self.owner_class(trait_name) != super::owners::OwnerClass::Session
-        {
+        if self.effect_executor.environment().is_client() || !self.lives_with_its_page(trait_name) {
             return None;
         }
         let mut sessions: Vec<SessionKey> = self
@@ -210,6 +206,12 @@ impl RuntimeKernel {
             .collect();
         sessions.retain(|session| session.viewer_id().is_none_or(|viewer| !self.session_ended(viewer)));
         Some(sessions)
+    }
+
+    /// Whether `trait_name` is placed on route pages only and each session has its own: its instance lives as long as the
+    /// visit to its page.
+    pub(super) fn lives_with_its_page(&self, trait_name: &str) -> bool {
+        !self.endpoint_mounted(trait_name) && self.program().page_listed_traits.contains(trait_name) && self.owner_class(trait_name) == super::owners::OwnerClass::Session
     }
 
     /// Whether some client has `trait_name` mounted.

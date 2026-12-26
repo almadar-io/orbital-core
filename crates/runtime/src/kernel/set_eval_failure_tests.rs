@@ -365,7 +365,7 @@ mod untraced_runs {
         let kernel = kernel();
         let turn = kernel.program_turn();
         let before = BUILT_RUNS.with(std::cell::Cell::get);
-        let (_, _, runs, failure, _) = turn.execute_effects_traced(&effects(), &BindingContext::new(), None, trace).unwrap();
+        let (_, _, runs, failure, _) = turn.run_step_effects(&effects(), &BindingContext::new(), None, trace).unwrap();
         (BUILT_RUNS.with(std::cell::Cell::get) - before, runs, failure)
     }
 

@@ -3796,6 +3796,134 @@ mod program_context_tests {
         });
     }
 
+    /// `AppTrait` running `effects` on `GO` and on the tick `beat`, beside a persistent `Doc` whose `n` is a number; `rows`
+    /// is the store its kernel answers from, or none for a server whose host holds the rows. The trait's own entity is
+    /// `[runtime]` with no rows, so the tick runs once on the singleton and its first ask of the store is the effect's
+    /// (EXEC-TICK-5: a persistent entity with no rows fires nothing).
+    fn doc_server(effects: Json, rows: Option<Arc<crate::InMemoryEntityCache>>) -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "AppTrait", "linkedEntity": "Beat",
+                    "ticks": [{ "name": "beat", "interval": 1000, "runsInBackground": true, "effects": effects.clone() }],
+                    "stateMachine": {
+                        "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                        "transitions": [
+                            { "from": "idle", "to": "idle", "event": "GO", "effects": effects },
+                            { "from": "idle", "to": "done", "event": "OK" },
+                            { "from": "idle", "to": "failed", "event": "BAD" }
+                        ] } }]
+            }, {
+                "name": "Docs",
+                "entity": { "name": "Doc", "persistence": "persistent", "read_policy": true, "create_policy": true,
+                    "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+                "traits": []
+            }]
+        }))
+        .unwrap();
+        match rows {
+            Some(rows) => EmbeddedServer::with_source(schema, rows).unwrap(),
+            None => EmbeddedServer::new(schema).unwrap(),
+        }
+    }
+
+    fn fire_beat(server: &EmbeddedServer) {
+        assert_eq!(server.kernel.send_due_tick("AppTrait", "beat"), crate::kernel::owners::DueTickSent::Sent);
+        server.kernel.settle_host_work();
+    }
+
+    fn create_docs(count: usize) -> Json {
+        Json::Array((0..count).map(|n| json!(["persist", "create", "Doc", { "id": format!("d{n}") }])).collect())
+    }
+
+    fn holds_doc(rows: &crate::InMemoryEntityCache, id: &str) -> bool {
+        rows.find("Doc", id).unwrap().is_some()
+    }
+
+    #[test]
+    fn an_unposted_delivery_writes_its_row_without_asking_the_hook() {
+        bounded(|| {
+            let rows = Arc::new(crate::InMemoryEntityCache::new());
+            let server = doc_server(create_docs(1), Some(rows.clone()));
+            fire_beat(&server);
+            let heard = server.next().map(|(_, progress)| awaiting(progress).1);
+            assert!(heard.is_none(), "the host was asked: {heard:?}");
+            assert!(holds_doc(&rows, "d0"));
+        });
+    }
+
+    #[test]
+    fn control_a_server_with_no_source_asks_its_host_for_the_rows() {
+        bounded(|| {
+            let server = doc_server(create_docs(1), None);
+            fire_beat(&server);
+            let (_, progress) = server.next().expect("the delivery's ask is handed over");
+            let (_, requests) = awaiting(progress);
+            assert!(requests.iter().any(|pending| pending.request.is_row_ask()), "{requests:?}");
+        });
+    }
+
+    fn go_of_app() -> EventRequest {
+        EventRequest { event: "GO".to_string(), target_trait: Some("AppTrait".to_string()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_flighted_dispatch_that_asks_a_service_awaits_only_the_service() {
+        bounded(|| {
+            let rows = Arc::new(crate::InMemoryEntityCache::new());
+            let server = doc_server(json!([["persist", "create", "Doc", { "id": "d0" }], routed_call(json!({}))]), Some(rows));
+            let (_, requests) = awaiting(server.start("Main", go_of_app()));
+            assert!(!requests.is_empty() && requests.iter().all(|pending| matches!(pending.request, IoRequest::CallService { .. })), "{requests:?}");
+        });
+    }
+
+    #[test]
+    fn control_a_flighted_dispatch_with_only_rows_ends() {
+        bounded(|| {
+            let rows = Arc::new(crate::InMemoryEntityCache::new());
+            let server = doc_server(create_docs(1), Some(rows.clone()));
+            assert!(matches!(server.start("Main", go_of_app()), Ok(ServerProgress::Done(_))), "the run ends");
+            assert!(holds_doc(&rows, "d0"));
+        });
+    }
+
+    /// The state `AppTrait` is left in by a tick whose first step fetches a stored row whose `n` is `n`.
+    fn state_after_fetching(n: Json) -> String {
+        let rows =Arc::new(crate::InMemoryEntityCache::new());
+        rows.write("Doc", "d0", &from_json_value(&json!({ "id": "d0", "n": n })).unwrap()).unwrap();
+        let server = doc_server(json!([["fetch", "Doc", { "emit": { "success": "OK", "failure": "BAD" } }]]), Some(rows));
+        fire_beat(&server);
+        server.get_state("AppTrait", None)
+    }
+
+    #[test]
+    fn a_misfit_row_the_kernel_answers_a_ticks_first_step_fails_the_fetch() {
+        bounded(|| assert_eq!(state_after_fetching(json!("seven")), "failed"));
+    }
+
+    #[test]
+    fn control_a_fitting_row_answers_a_ticks_first_step() {
+        bounded(|| assert_eq!(state_after_fetching(json!(7)), "done"));
+    }
+
+    fn tick_writes(count: usize) {
+        let rows = Arc::new(crate::InMemoryEntityCache::new());
+        let server = doc_server(create_docs(count), Some(rows.clone()));
+        fire_beat(&server);
+        assert!(holds_doc(&rows, &format!("d{}", count - 1)), "the tick did not end");
+    }
+
+    #[test]
+    fn a_tick_writing_many_rows_ends_on_a_default_thread_stack() {
+        bounded(|| tick_writes(500));
+    }
+
+    #[test]
+    fn control_a_tick_writing_one_row_ends() {
+        bounded(|| tick_writes(1));
+    }
+
     fn state_of_ana(server: &EmbeddedServer) -> String {
         server.kernel.host_turn(Some("ana")).held_states(&["AppTrait".to_string()], None).remove("AppTrait").unwrap_or_default()
     }

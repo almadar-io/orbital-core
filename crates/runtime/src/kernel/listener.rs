@@ -63,13 +63,18 @@ pub type TriggerCallback = Arc<dyn Fn(&str, &str, Value) + Send + Sync>;
 
 use std::sync::Arc;
 
+/// The event `listen` hears and the source it names, one written inside the event's own text included.
+pub(crate) fn heard_address(listen: &ListenDefinition) -> (String, Option<ListenSource>) {
+    match &listen.source {
+        Some(source) => (listen.event.to_string(), Some(source.clone())),
+        None => orbital_core_base::schema::types::split_event_address(&listen.event),
+    }
+}
+
 impl ListenerInfo {
     /// The listener `listen` declares on `trait_name` of `orbital`.
     fn declared(trait_name: &str, orbital: &str, listen: &ListenDefinition, subscription_id: SubscriptionId) -> Self {
-        let (event_pattern, source) = match &listen.source {
-            Some(source) => (listen.event.to_string(), Some(source.clone())),
-            None => orbital_core_base::schema::types::split_event_address(&listen.event),
-        };
+        let (event_pattern, source) = heard_address(listen);
         let triggers = listen.triggers.as_ref().map_or_else(|| event_pattern.clone(), |t| t.to_string());
         Self {
             event_pattern,

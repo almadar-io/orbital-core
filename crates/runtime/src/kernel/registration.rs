@@ -956,6 +956,7 @@ impl crate::kernel::Turn<'_> {
     pub(super) fn start_from_initial(&self, traits: &[String]) {
         let session = self.session_key();
         if let Some(session) = &session {
+            self.end_calls_of(session, traits);
             self.kernel().records.drop_instances_of_traits(session, traits);
         }
         self.with_session_frames_mut(|frames| frames.retain(|(key, _), _| !traits.contains(key)));
@@ -964,6 +965,49 @@ impl crate::kernel::Turn<'_> {
             self.kernel().records.forget_deadlines_of(session, traits);
         }
         self.with_render_viewer(|viewer| self.kernel().renders.forget_traits(viewer, traits.iter().map(String::as_str)));
+    }
+
+    /// `session` opens `page`: its instances of the traits only the page it left places end, with their open calls. A page
+    /// opened again is the same visit (EXEC-SEED-8).
+    pub(super) fn leave_page_for(&self, session: &SessionKey, page: &str) {
+        let kernel = self.kernel();
+        let Some(left) = self.session_page().filter(|left| **left != *page) else { return };
+        let traits_of = |page: &str| match self.page_circuit(Some(page), None) {
+            Ok(circuit) => circuit.traits,
+            Err(error) => {
+                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, %page, %error, "a page a session opened has no traits to read");
+                Vec::new()
+            }
+        };
+        let staying = traits_of(page);
+        let held = kernel.records.traits_held(session);
+        let ended: Vec<String> = traits_of(&left).into_iter().filter(|t| held.contains(t) && !staying.contains(t) && kernel.lives_with_its_page(t)).collect();
+        if !ended.is_empty() {
+            self.start_from_initial(&ended);
+        }
+    }
+
+    /// The instances of `traits` `session` holds end: so do their open keyed calls, whose late answers reach nobody
+    /// (EXEC-CALL-1), and the host is told to stop.
+    fn end_calls_of(&self, session: &SessionKey, traits: &[String]) {
+        let kernel = self.kernel();
+        let ended = kernel.records.take_deferred_of(session, traits);
+        if ended.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = ended
+            .iter()
+            .map(|(trait_name, row, key)| {
+                let row = if row == RUNTIME_SINGLETON { "" } else { row.as_str() };
+                crate::resumable::host_call_key(session.viewer_id(), trait_name, row, key)
+            })
+            .collect();
+        kernel.session_lives.ask_calls.close_keys(&keys);
+        for (key, (trait_name, _, call)) in keys.iter().zip(&ended) {
+            tracing::debug!(target: "almadar:trace:delivery", %trait_name, key = %call, reason = super::hop::HopReason::InstanceEnded.as_str(), "call ended with its instance");
+            kernel.cancel_keyed_call(key);
+        }
+        kernel.tell_calls_closed();
     }
 
     /// `f` for the process this thread's dispatch runs as: the renders it acts on are its own alone. A reserved session

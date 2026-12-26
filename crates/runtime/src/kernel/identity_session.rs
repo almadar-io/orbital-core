@@ -340,6 +340,11 @@ impl AskCallTable {
             closed.insert(key, slot);
         }
     }
+
+    /// Close the open calls of `keys`, their asker having ended: a late answer is refused, and the host is owed the cancel.
+    pub(super) fn close_keys(&self, keys: &[String]) {
+        self.close(keys.iter().map(|key| (key.clone(), Arc::new(CallSlot::new(format!("deferred ask {key}"), None)))).collect());
+    }
 }
 
 /// The keyed asks a parked dispatch holds its identity for: dropped, when the dispatch resumes or is dropped, they go.
@@ -852,6 +857,15 @@ impl crate::kernel::Turn<'_> {
             Some(IdentityBinding::Unread(row)) => Ok(unread_user(&row.subject, &row.error)),
             _ => Err(error),
         })
+    }
+
+    /// The viewer the step's drawings are for: who asked for the step, never with the program's authority.
+    pub(super) fn receiving_viewer(&self) -> Result<Value, Fault> {
+        match self.judging_viewer() {
+            Ok(user) => Ok(with_program(user, false)),
+            Err(_) if self.step_io().suspended() => Err(Fault::Suspended),
+            Err(error) => Err(Fault::Kernel(error)),
+        }
     }
 
     /// [`Self::session_viewer`] with whether a subject is bound, both read from the one binding.

@@ -667,6 +667,10 @@ impl crate::kernel::SessionPending for OsSessionPending {
         })
     }
 
+    fn calls_closed(&self) {
+        self.completions.cancel_dropped_asks();
+    }
+
     fn pending(&self, session: &str) -> bool {
         let mut live = self.completions.live_keys();
         if let Some(kernel) = self.sink.kernel.upgrade() {

@@ -40,8 +40,18 @@ struct RenderedSlot {
     guest_view: bool,
     /// A kernel write touched an entity type one of `row_sets` points at since the slot last painted.
     rows_dirty: bool,
+    /// The id of the one viewer the drawing's rows were judged for; `None` for a drawing every viewer may be shown.
+    judged_for: Option<Value>,
     /// The `@entity` fields the slot's marker leaves read: a change to any other field leaves it as it is.
     reads: Reads,
+}
+
+/// Whom a drawing's rows were judged for, seen by the viewer it is repainted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Judged {
+    No,
+    ForThem,
+    ForAnother,
 }
 
 /// The `@entity` fields a slot's marker leaves read.
@@ -189,12 +199,14 @@ pub struct RepaintFault {
 pub(crate) type Stale = (String, String, Vec<Repaint>, Vec<RepaintFault>);
 
 /// What [`ProcessRenders::stale`] reads from its caller.
-pub(crate) struct StaleReads<'a, M, L, E, RU, RL> {
+pub(crate) struct StaleReads<'a, M, L, E, EV, RU, RL> {
     pub(crate) meter: Option<&'a Arc<orbital_core_eval::evaluator::steps::StepMeter>>,
     pub(crate) islands: Option<&'a orbital_core_eval::evaluator::islands::RunIslands>,
     pub(crate) mine: M,
     pub(crate) reads_live: L,
     pub(crate) entity_now: E,
+    /// An instance's current `@entity` as the viewer of the repaint may read it, whether or not it was written.
+    pub(crate) entity_for_viewer: EV,
     pub(crate) user_now: Option<&'a Value>,
     pub(crate) locale_now: Option<&'a Value>,
     pub(crate) rebind_user: RU,
@@ -381,7 +393,8 @@ impl ProcessRenders {
     /// `renders` are one transition's `render-ui` effects in run order, as
     /// `(slot, unresolved source, resolved content)`; `flushed` is the context they resolved
     /// against. A null source clears its slot, as it does on the host.
-    pub(crate) fn record(&mut self, shared: &SharedRenders, trait_name: &str, entity_id: &str, renders: Vec<Painted>, flushed: &BindingContext) {
+    /// `judged_for`: the viewer whose reads the rows drawn were cut to, when they were.
+    pub(crate) fn record(&mut self, shared: &SharedRenders, trait_name: &str, entity_id: &str, renders: Vec<Painted>, flushed: &BindingContext, judged_for: Option<&Value>) {
         if renders.is_empty() {
             return;
         }
@@ -430,6 +443,7 @@ impl ProcessRenders {
                 guest_view,
                 resolved,
                 rows_dirty: false,
+                judged_for: judged_for.cloned(),
             });
         }
         if self.instances.get(&instance).is_some_and(Vec::is_empty) {
@@ -505,13 +519,19 @@ impl ProcessRenders {
     }
 
     /// What `trait_name` last painted on each slot, as the content the host holds, in paint order.
-    pub(crate) fn held_slots(&self, trait_name: &str, entity_id: &str) -> Vec<(String, Value)> {
+    pub(crate) fn held_slots(&self, trait_name: &str, entity_id: &str, reader: Option<&Value>) -> Vec<(String, Value)> {
         self.instances
             .get(&(trait_name.to_string(), entity_id.to_string()))
             .into_iter()
             .flatten()
+            .filter(|s| s.judged_for.as_ref().is_none_or(|judged_for| reader == Some(judged_for)))
             .map(|s| (s.slot.clone(), s.resolved.clone()))
             .collect()
+    }
+
+    /// Whether `trait_name` holds a drawing whose rows were judged for one viewer.
+    pub(crate) fn holds_judged(&self, trait_name: &str, entity_id: &str) -> bool {
+        self.instances.get(&(trait_name.to_string(), entity_id.to_string())).is_some_and(|slots| slots.iter().any(|s| s.judged_for.is_some()))
     }
 
     /// The slots the host painted from a server leg for `trait_name`, in paint order.
@@ -619,15 +639,16 @@ impl ProcessRenders {
     /// only `@user` changed, on every instance; `locale_now` is the viewer's locale, and a slot painted under another (a
     /// locale bound after the first paint, G-CROSS-941) resolves again under it through `rebind_user`. The store is updated to what it returns, so a second
     /// call with nothing new returns nothing.
-    pub(crate) fn stale<M, L, E, RU, RL>(&mut self, shared: &SharedRenders, reads: StaleReads<'_, M, L, E, RU, RL>) -> Vec<Stale>
+    pub(crate) fn stale<M, L, E, EV, RU, RL>(&mut self, shared: &SharedRenders, reads: StaleReads<'_, M, L, E, EV, RU, RL>) -> Vec<Stale>
     where
         M: Fn(&str) -> Option<String>,
         L: Fn(&str) -> bool,
         E: Fn(&str, &str) -> Option<Value>,
-        RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
+        EV: Fn(&str, &str) -> Value,
+        RU: Fn(&str, &BindingContext, &Value, Judged) -> BindingContext,
         RL: Fn(&BindingContext, &Value) -> BindingContext,
     {
-        let StaleReads { meter, islands, mine, reads_live, entity_now, user_now, locale_now, rebind_user, rebind_locale } = reads;
+        let StaleReads { meter, islands, mine, reads_live, entity_now, entity_for_viewer, user_now, locale_now, rebind_user, rebind_locale } = reads;
         let mut out = Vec::new();
         for ((trait_name, held_under), slots) in &mut self.instances {
             // An instance another session holds is not this caller's to repaint.
@@ -643,9 +664,22 @@ impl ProcessRenders {
                     || (live_entity && (s.rows_dirty || now.as_ref().is_some_and(|n| s.reads.changed(s.entity.as_value(), n))))
             }) {
                 let user_changed = user_now.filter(|u| *slot.flushed.user != **u);
+                let mut for_another = false;
                 if let Some(user) = user_changed {
-                    slot.flushed = Arc::new(rebind_user(trait_name, &slot.flushed, user));
+                    let viewer = user.get("id").unwrap_or(&Value::Null);
+                    let judged = match &slot.judged_for {
+                        None => Judged::No,
+                        Some(judged_for) if judged_for == viewer => Judged::ForThem,
+                        Some(_) => Judged::ForAnother,
+                    };
+                    slot.flushed = Arc::new(rebind_user(trait_name, &slot.flushed, user, judged));
                     slot.reads = entity_reads(shared, &slot.source, &slot.flushed, 0);
+                    if judged == Judged::ForAnother {
+                        for_another = true;
+                        slot.entity = SharedEntity::from_value(entity_for_viewer(trait_name, entity_id));
+                        Arc::make_mut(&mut slot.flushed).set_entity_shared(slot.entity.clone());
+                        slot.judged_for = Some(viewer.clone());
+                    }
                 }
                 let locale_changed = locale_moved(&slot.flushed, locale_now);
                 if let Some(locale) = locale_now.filter(|_| locale_changed) {
@@ -674,6 +708,11 @@ impl ProcessRenders {
                     live.set_map_memo(memo.clone());
                     match resolve_deferred(shared, &slot.source, &flushed, &live, 0) {
                         Ok(resolved) => resolved,
+                        // What the last viewer was shown does not stay on the new one's screen.
+                        Err(fault) if for_another => {
+                            tracing::debug!(target: "almadar:trace:access", trait_name = %trait_name, slot = %slot.slot, %fault, "drawing withheld from a new viewer");
+                            Value::Null
+                        }
                         Err(fault) => {
                             if let Some(now) = entity_changed {
                                 slot.entity = SharedEntity::from_arc(Arc::clone(now));
@@ -888,7 +927,7 @@ mod tests {
 
     impl RenderStore {
         fn record(&mut self, _: &Process, trait_name: &str, entity_id: &str, renders: Vec<Painted>, flushed: &BindingContext) {
-            self.part.record(&self.shared, trait_name, entity_id, renders, flushed);
+            self.part.record(&self.shared, trait_name, entity_id, renders, flushed, None);
         }
 
         fn forget_traits<'a>(&mut self, _: &Process, traits: impl IntoIterator<Item = &'a str>) {
@@ -911,19 +950,20 @@ mod tests {
             self.part.shows_guest_view(trait_name)
         }
 
-        fn stale<M, L, E, RU, RL>(&mut self, reads: StaleReads<'_, M, L, E, RU, RL>) -> Vec<Stale>
+        fn stale<M, L, E, EV, RU, RL>(&mut self, reads: StaleReads<'_, M, L, E, EV, RU, RL>) -> Vec<Stale>
         where
             M: Fn(&str) -> Option<String>,
             L: Fn(&str) -> bool,
             E: Fn(&str, &str) -> Option<Value>,
-            RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
+            EV: Fn(&str, &str) -> Value,
+            RU: Fn(&str, &BindingContext, &Value, Judged) -> BindingContext,
             RL: Fn(&BindingContext, &Value) -> BindingContext,
         {
             self.part.stale(&self.shared, reads)
         }
     }
 
-    impl<'a, M, L, E, RU, RL> StaleReads<'a, M, L, E, RU, RL> {
+    impl<'a, M, L, E, EV, RU, RL> StaleReads<'a, M, L, E, EV, RU, RL> {
         fn as_user(self, user: &'a Value) -> Self {
             Self { user_now: Some(user), ..self }
         }
@@ -940,14 +980,14 @@ mod tests {
     }
 
     /// An unmetered read of every held instance, with no `@user` or locale bound.
-    fn reads<'a, L, E, RU, RL>(reads_live: L, entity_now: E, rebind_user: RU, rebind_locale: RL) -> StaleReads<'a, Mine, L, E, RU, RL>
+    fn reads<'a, L, E, RU, RL>(reads_live: L, entity_now: E, rebind_user: RU, rebind_locale: RL) -> StaleReads<'a, Mine, L, E, fn(&str, &str) -> Value, impl Fn(&str, &BindingContext, &Value, Judged) -> BindingContext, RL>
     where
         L: Fn(&str) -> bool,
         E: Fn(&str, &str) -> Option<Value>,
         RU: Fn(&str, &BindingContext, &Value) -> BindingContext,
         RL: Fn(&BindingContext, &Value) -> BindingContext,
     {
-        StaleReads { meter: None, islands: None, mine: held, reads_live, entity_now, user_now: None, locale_now: None, rebind_user, rebind_locale }
+        StaleReads { meter: None, islands: None, mine: held, reads_live, entity_now, entity_for_viewer: |_, _| Value::Null, user_now: None, locale_now: None, rebind_user: move |trait_name: &str, flushed: &BindingContext, user: &Value, _| rebind_user(trait_name, flushed, user), rebind_locale }
     }
 
     fn ctx(entity: serde_json::Value, payload: serde_json::Value) -> BindingContext {

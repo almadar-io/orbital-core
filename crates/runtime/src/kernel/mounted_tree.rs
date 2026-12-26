@@ -158,11 +158,13 @@ impl RuntimeKernel {
 }
 
 impl crate::kernel::Turn<'_> {
-    /// This thread's session opened `page` by a route mount of `route`: the session keeps both, and the route's params.
+    /// This thread's session opened `page` by a route mount of `route`: the session keeps both, and the route's params,
+    /// and leaves the page it had open.
     pub(super) fn record_session_page(&self, page: &str, route: &str) {
         let Some(session) = self.session_key() else {
             return;
         };
+        self.leave_page_for(&session, page);
         let opened = super::dispatch_scope::SessionPage {
             page: Arc::from(page),
             route: Arc::from(route),

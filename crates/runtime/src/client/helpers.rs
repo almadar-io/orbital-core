@@ -5,6 +5,7 @@
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
+use orbital_core_base::schema::quote::{encode_quote_body, QUOTE_HEAD};
 use orbital_core_base::schema::row_route::{parse_route_literal, parse_row_lambda, RowLambda};
 use orbital_core_base::schema::sexpr::SExpression;
 use orbital_core_base::value::Value;
@@ -468,47 +469,6 @@ fn get_path(v: &Value, path: &str) -> Option<Value> {
     Some(cur.clone())
 }
 
-/// Structurally substitute `@<param>` / `@<param>.<path>` binding tokens in a
-/// renderItem lambda body with values from `row`. The kernel leaves client-local
-/// bindings (`@party.icon`) unresolved in the render-ui spec; the renderer binds
-/// them per row here. Pure structural walk over [`Value`] — no evaluator —
-/// covering the canonical data-list/data-grid renderItem shape. Non-matching
-/// strings, numbers, bools and nulls pass through verbatim.
-///
-/// Shared by every backend: egui applies it inside `render_item_children`; the
-/// Dioxus backend maps it per row and recurses through its registry.
-pub fn substitute_row_bindings(spec: &Value, param: &str, row: &Value) -> Value {
-    let prefix = format!("@{}", param);
-    match spec {
-        Value::String(s) => {
-            let s = s.as_str();
-            if s == prefix {
-                return row.clone();
-            }
-            if let Some(rest) = s.strip_prefix(prefix.as_str()) {
-                if let Some(path) = rest.strip_prefix('.') {
-                    return get_path(row, path).unwrap_or(Value::Null);
-                }
-            }
-            Value::string(s.to_string())
-        }
-        Value::Array(arr) => Value::array(
-            arr.view()
-                .iter()
-                .map(|v| substitute_row_bindings(&v, param, row))
-                .collect::<Vec<_>>(),
-        ),
-        Value::Object(obj) => {
-            let mut out = ValueMap::with_capacity_and_hasher(obj.len(), Default::default());
-            for (k, v) in obj {
-                out.insert(k.clone(), substitute_row_bindings(v, param, row));
-            }
-            Value::object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 /// A childless `stack`/`vstack`/`hstack` with no `className` and no `style` is the authors'
 /// "render nothing" idiom: painted, it would still consume the parent's gap. Stacks that
 /// carry a class or style stay (they can be spacers). Every host skips such a child.
@@ -572,17 +532,20 @@ pub fn render_item_lambda(ri: &Value) -> Option<RenderItemLambda<'_>> {
 }
 
 impl RenderItemLambda<'_> {
-    /// The lambda body for `item` at `index`: param bindings are substituted and every operator
-    /// call is evaluated by the kernel evaluator. A call the evaluator rejects (it needs an
-    /// ambient binding the renderer resolves later) keeps the structural substitution.
-    pub fn apply(&self, item: &Value, index: usize) -> Value {
+    /// The lambda body for `item` at `index`: param bindings and operator calls are evaluated by the
+    /// kernel evaluator. What reads `@entity` or the locale comes back, outermost first, as a
+    /// `$renderBinding` marker with the row written in as data.
+    pub fn apply(&self, item: &Value, index: usize) -> Result<Value, String> {
         let index_value = Value::Int(index as i64);
-        let mut builder = BindingContextBuilder::new().local(&self.params[0], item.clone());
+        let mut row = vec![(self.params[0].as_str(), item)];
         if let Some(index_param) = self.params.get(1) {
-            builder = builder.local(index_param, index_value.clone());
+            row.push((index_param.as_str(), &index_value));
         }
-        let ctx = builder.build();
-        self.eval_node(self.body, &ctx, item, &index_value)
+        let mut builder = BindingContextBuilder::new();
+        for (name, value) in &row {
+            builder = builder.local(name, (*value).clone());
+        }
+        self.eval_node(self.body, &builder.build(), &row)
     }
 
     fn mentions_param(&self, s: &str) -> bool {
@@ -593,61 +556,169 @@ impl RenderItemLambda<'_> {
         self.params.iter().any(|p| p == name)
     }
 
-    fn structural(&self, node: &Value, item: &Value, index: &Value) -> Value {
-        let out = substitute_row_bindings(node, &self.params[0], item);
-        match self.params.get(1) {
-            Some(index_param) => substitute_row_bindings(&out, index_param, index),
-            None => out,
-        }
-    }
-
-    fn eval_node(&self, node: &Value, ctx: &BindingContext, item: &Value, index: &Value) -> Value {
+    fn eval_node(&self, node: &Value, ctx: &BindingContext, row: &[(&str, &Value)]) -> Result<Value, String> {
         match node {
-            Value::String(s) if self.mentions_param(s) => self.eval_expr(node, ctx, item, index),
+            Value::String(_) if needs_render_context(node) => render_marker(node.clone(), row),
+            Value::String(s) if self.mentions_param(s) => eval_row_expr(node, ctx),
+            _ if is_authored_lambda(node) => Ok(node.clone()),
             Value::Array(items) => {
-                let is_call = SExpression::try_from(node.clone())
-                    .ok()
-                    .and_then(|e| recognized_call_head(&e).map(|head| head != "fn"))
-                    .unwrap_or(false);
-                if is_call {
-                    self.eval_expr(node, ctx, item, index)
-                } else {
-                    Value::array(
-                        items
-                            .view()
-                            .iter()
-                            .map(|v| self.eval_node(&v, ctx, item, index))
-                            .collect::<Vec<_>>(),
-                    )
+                if is_row_call(node) {
+                    return if needs_render_context(node) {
+                        render_marker(node.clone(), row)
+                    } else {
+                        eval_row_expr(node, ctx)
+                    };
                 }
+                Ok(Value::array(
+                    items
+                        .view()
+                        .iter()
+                        .map(|v| self.eval_node(&v, ctx, row))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ))
             }
             Value::Object(obj) => {
+                if let Some(expression) = marker_expression(node) {
+                    return render_marker(expression.clone(), row);
+                }
                 let mut out = ValueMap::with_capacity_and_hasher(obj.len(), Default::default());
                 for (k, v) in obj {
-                    out.insert(k.clone(), self.eval_node(v, ctx, item, index));
+                    out.insert(k.clone(), self.eval_node(v, ctx, row)?);
                 }
-                Value::object(out)
+                Ok(Value::object(out))
             }
-            other => other.clone(),
+            other => Ok(other.clone()),
         }
     }
+}
 
-    fn eval_expr(&self, node: &Value, ctx: &BindingContext, item: &Value, index: &Value) -> Value {
-        let Ok(expr) = SExpression::try_from(node.clone()) else {
-            return self.structural(node, item, index);
-        };
-        match Evaluator::new().evaluate(&expr, ctx) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::error!(
-                    target: "almadar::client",
-                    expression = ?node, error = %error,
-                    "a row expression failed to evaluate; its structural render stands in",
-                );
-                self.structural(node, item, index)
-            }
+const RENDER_BINDING_KEY: &str = "$renderBinding";
+
+fn is_row_call(node: &Value) -> bool {
+    SExpression::try_from(node.clone())
+        .ok()
+        .and_then(|e| recognized_call_head(&e).map(|head| head != "fn"))
+        .unwrap_or(false)
+}
+
+/// A `["fn", params, body]` in a prop position: the renderer's own render prop, applied later.
+fn is_authored_lambda(node: &Value) -> bool {
+    node.as_boxed_list().is_some_and(|arr| {
+        arr.len() == 3
+            && arr.first().and_then(|v| v.as_str()) == Some("fn")
+            && matches!(arr[2], Value::Object(_) | Value::Array(_))
+    })
+}
+
+fn marker_expression(node: &Value) -> Option<&Value> {
+    let fields = node.as_object()?;
+    matches!(fields.get(RENDER_BINDING_KEY), Some(Value::Bool(true)))
+        .then(|| fields.get("expression"))
+        .flatten()
+}
+
+/// Whether `node` reads `@entity`, `@locale` or `i18n/t`, none of which a row evaluation holds.
+fn needs_render_context(node: &Value) -> bool {
+    match node {
+        Value::String(s) => {
+            let s: &str = s.as_str();
+            s == "@locale"
+                || s.starts_with("@locale.")
+                || s.match_indices("@entity").any(|(at, token)| {
+                    matches!(s[at + token.len()..].chars().next(), None | Some('.' | '[' | ']'))
+                })
         }
+        Value::Array(items) => {
+            items.view().iter().next().is_some_and(|head| head.as_str() == Some("i18n/t"))
+                || items.view().iter().any(|v| needs_render_context(&v))
+        }
+        Value::Object(fields) => fields.iter().any(|(_, v)| needs_render_context(v)),
+        _ => false,
     }
+}
+
+fn render_marker(expression: Value, row: &[(&str, &Value)]) -> Result<Value, String> {
+    let mut out = ValueMap::default();
+    out.insert(RENDER_BINDING_KEY.into(), Value::Bool(true));
+    out.insert("expression".into(), write_row(&expression, row)?);
+    Ok(Value::object(out))
+}
+
+/// `node` with the row's bindings replaced by their values, quoted wherever the evaluator would
+/// otherwise read them as code.
+fn write_row(node: &Value, row: &[(&str, &Value)]) -> Result<Value, String> {
+    match node {
+        Value::String(s) => {
+            let Some(rest) = s.as_str().strip_prefix('@') else {
+                return Ok(node.clone());
+            };
+            let (name, path) = match rest.split_once('.') {
+                Some((name, path)) => (name, Some(path)),
+                None => (rest, None),
+            };
+            let Some((_, value)) = row.iter().find(|(param, _)| *param == name) else {
+                return Ok(node.clone());
+            };
+            let value = match path {
+                Some(path) => get_path(value, path).unwrap_or(Value::Null),
+                None => (*value).clone(),
+            };
+            let is_code = match &value {
+                Value::Array(_) | Value::Object(_) => true,
+                Value::String(text) => text.as_str().contains('@'),
+                _ => false,
+            };
+            if !is_code {
+                return Ok(value);
+            }
+            let data = SExpression::try_from(value).map_err(|error| error.to_string())?;
+            Ok(Value::array(vec![
+                Value::string(QUOTE_HEAD.to_string()),
+                Value::string(encode_quote_body(&data)),
+            ]))
+        }
+        _ if is_authored_lambda(node) => Ok(node.clone()),
+        Value::Array(items) => {
+            let is_call = is_row_call(node);
+            Ok(Value::array(
+                items
+                    .view()
+                    .iter()
+                    .map(|v| match v.as_boxed_list() {
+                        Some(lambda) if is_call && is_authored_lambda(&v) => {
+                            let shadowed = |name: &str| match &lambda[1] {
+                                Value::Array(params) => params.view().iter().any(|p| p.as_str() == Some(name)),
+                                param => param.as_str() == Some(name),
+                            };
+                            let visible: Vec<_> =
+                                row.iter().copied().filter(|(name, _)| !shadowed(name)).collect();
+                            Ok(Value::array(vec![
+                                lambda[0].clone(),
+                                lambda[1].clone(),
+                                write_row(&lambda[2], &visible)?,
+                            ]))
+                        }
+                        _ => write_row(&v, row),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            ))
+        }
+        Value::Object(fields) => {
+            let mut out = ValueMap::with_capacity_and_hasher(fields.len(), Default::default());
+            for (k, v) in fields {
+                out.insert(k.clone(), write_row(v, row)?);
+            }
+            Ok(Value::object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn eval_row_expr(node: &Value, ctx: &BindingContext) -> Result<Value, String> {
+    let expr = SExpression::try_from(node.clone()).map_err(|error| error.to_string())?;
+    Evaluator::new()
+        .evaluate(&expr, ctx)
+        .map_err(|error| format!("row expression {node:?}: {error}"))
 }
 
 /// Bind a row action's authored lambda to the same evaluator used by the kernel.
@@ -776,8 +847,10 @@ pub fn render_item_children(
         return false;
     };
     for (index, row) in rows.iter().enumerate() {
-        let child = lambda.apply(row, index);
-        render(ui_ptr, &child, ctx);
+        match lambda.apply(row, index) {
+            Ok(child) => render(ui_ptr, &child, ctx),
+            Err(error) => tracing::error!(target: "almadar::client", %error, "a row was not painted"),
+        }
     }
     true
 }
@@ -1275,7 +1348,7 @@ mod tests {
         );
         let lambda = render_item_lambda(&ri).expect("two-param lambda parses");
         let col = json_value(r#"{"label":"Todo","count":3}"#);
-        let out = lambda.apply(&col, 1);
+        let out = lambda.apply(&col, 1).unwrap();
         assert_eq!(out.get("content").and_then(|v| v.as_str()), Some("Todo"));
         assert_eq!(out.get("badge").and_then(|v| v.as_int()), Some(3));
     }
@@ -1287,17 +1360,52 @@ mod tests {
         );
         let out = render_item_lambda(&labels)
             .unwrap()
-            .apply(&json_value("{}"), 1);
+            .apply(&json_value("{}"), 1)
+            .unwrap();
         assert_eq!(out.get("first"), Some(&Value::Bool(false)));
         assert_eq!(out.get("second"), Some(&Value::Bool(true)));
 
         let single = json_value(r#"["fn","item",{"type":"typography","content":"@item.name"}]"#);
         let out = render_item_lambda(&single)
             .unwrap()
-            .apply(&json_value(r#"{"name":"x"}"#), 0);
+            .apply(&json_value(r#"{"name":"x"}"#), 0)
+            .unwrap();
         assert_eq!(out.get("content").and_then(|v| v.as_str()), Some("x"));
         assert!(render_item_lambda(&json_value(r#"["fn",[],{"type":"x"}]"#)).is_none());
         assert!(render_item_lambda(&json_value(r#"["not-fn","item",{}]"#)).is_none());
+    }
+
+    fn apply_row(lambda: &str, row: &str) -> Result<Value, String> {
+        let lambda = json_value(lambda);
+        render_item_lambda(&lambda).unwrap().apply(&json_value(row), 0)
+    }
+
+    #[test]
+    fn a_slash_headed_literal_list_in_a_row_template_stays_data() {
+        let out = apply_row(r#"["fn","item",{"type":"nav","paths":["/home","/about"]}]"#, "{}").unwrap();
+        assert_eq!(out.get("paths"), Some(&json_value(r#"["/home","/about"]"#)));
+    }
+
+    #[test]
+    fn a_row_template_marks_what_reads_the_entity_with_the_row_as_data() {
+        let out = apply_row(
+            r#"["fn","item",{"type":"x","on":["==","@item.name","@entity.open"]}]"#,
+            r#"{"name":"@entity.secret"}"#,
+        )
+        .unwrap();
+        let expression = out.get("on").and_then(|on| on.get("expression")).unwrap();
+        let data = SExpression::string("@entity.secret".to_string());
+        let quoted = Value::array(vec![
+            Value::string(QUOTE_HEAD.to_string()),
+            Value::string(encode_quote_body(&data)),
+        ]);
+        assert_eq!(expression.as_boxed_list().unwrap()[1], quoted);
+    }
+
+    #[test]
+    fn a_failing_row_expression_is_an_error() {
+        assert!(apply_row(r#"["fn","item",{"type":"x","n":["+",1,"@item.name"]}]"#, r#"{"name":"a"}"#).is_err());
+        assert!(apply_row(r#"["fn","item",{"type":"x","n":["+",1,"@item.n"]}]"#, r#"{"n":2}"#).is_ok());
     }
 
     #[test]

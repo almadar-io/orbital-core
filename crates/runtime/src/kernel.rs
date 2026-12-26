@@ -304,7 +304,7 @@ struct ListenKey {
 #[derive(Clone)]
 struct RepaintJob {
     /// The composing transition's payload.
-    composed_with: Value,
+    composed_with: dispatch_scope::Composed,
     /// Walking through a child that was not repainted: its children keep the payload they were last composed with.
     keep_composed: bool,
     /// The children this walk has repainted, shared by every job of one walk.
@@ -1457,6 +1457,7 @@ mod framed_answer;
 mod keyed_rows;
 mod step_effects;
 mod host_effects;
+mod drawing;
 mod repaint;
 mod viewer_scope;
 mod row_gate;

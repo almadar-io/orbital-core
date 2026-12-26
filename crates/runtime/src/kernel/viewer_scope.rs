@@ -791,7 +791,10 @@ impl RuntimeKernel {
         }
         let mut ctx = BindingContext::new();
         ctx.set_user(user.clone());
-        let mut ctx = self.held_read_ctx(&[policy.value()], &ctx)?;
+        let mut ctx = match viewer.step {
+            Some(step) => self.step_held_read_ctx(step, &[policy.value()], &ctx)?,
+            None => self.held_read_ctx(&[policy.value()], &ctx)?,
+        };
         if viewer.program {
             let role = orbital_core_eval::evaluator::context::StepRole { program_step: true, ..Default::default() };
             ctx.to_mut().set_step_role(role);
@@ -943,7 +946,7 @@ mod program_step_tests {
             .unwrap();
         let viewer = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "id": "ana", "program": true })).unwrap();
         let mut rows: Vec<Value> = vec![orbital_core_base::json_value::from_json_value(&serde_json::json!({ "id": "n1" })).unwrap()];
-        kernel.retain_readable_by("Hidden", &mut rows, crate::entity_access::Judge { user: &viewer, program: false }).expect("every row is judged");
+        kernel.retain_readable_by("Hidden", &mut rows, crate::entity_access::Judge { user: &viewer, program: false, step: None }).expect("every row is judged");
         assert!(rows.is_empty(), "a viewer's own column reads nothing: {rows:?}");
     }
 

@@ -202,24 +202,8 @@ impl TypeCtx for ExprReturnCtx<'_> {
         });
         // An entity or identity the program expects from its host is a declared type too: its promised shape.
         let promised = || {
-            schema.orbitals.iter().find_map(|o| {
-                o.expects
-                    .iter()
-                    .flatten()
-                    .find_map(|expectation| match expectation {
-                        orbital_core_base::schema::ExpectDeclaration::Entity {
-                            name: n,
-                            shape: Some(shape),
-                            ..
-                        } if n == name => Some(shape.as_slice()),
-                        orbital_core_base::schema::ExpectDeclaration::Identity {
-                            name: Some(n),
-                            shape: Some(shape),
-                            ..
-                        } if n == name => Some(shape.as_slice()),
-                        _ => None,
-                    })
-            })
+            let orbital = self.types.and_then(|types| types.orbital.as_deref());
+            super::trait_scopes::expected_entity_shape(schema, orbital, name)
         };
         let source = declared.or_else(promised)?;
         let mut fields: Vec<OirField> = source
@@ -269,6 +253,8 @@ impl TypeCtx for ExprReturnCtx<'_> {
 /// config knobs.
 #[derive(Debug, Clone)]
 pub struct BindingTypes {
+    /// The orbital whose trait (or page) reads these bindings: its own `expects` types the entities it borrows.
+    pub orbital: Option<String>,
     pub payload: HashMap<String, orbital_core_base::ir::OirType>,
     pub user: orbital_core_base::ir::OirType,
     pub config: HashMap<String, orbital_core_base::ir::OirType>,

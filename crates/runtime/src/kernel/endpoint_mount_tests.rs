@@ -199,7 +199,7 @@ fn control_an_embedded_child_that_reads_no_payload_mounts_with_the_page() {
 #[test]
 fn control_a_child_its_composer_has_composed_is_mounted_again() {
     let kernel = composer_kernel(true);
-    kernel.program_turn().set_composed("Child", crate::process_result::RUNTIME_SINGLETON, Some(Value::object(ValueMap::default())));
+    kernel.program_turn().set_composed("Child", crate::process_result::RUNTIME_SINGLETON, Some(super::dispatch_scope::Composed { payload: Value::object(ValueMap::default()), rows: None }));
     assert_eq!(names(kernel.program_turn().route_mounts("/")), ["Host", "Child"]);
 }
 

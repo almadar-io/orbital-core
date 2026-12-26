@@ -3,6 +3,9 @@
 use super::*;
 use orbital_core_base::os_grants::OsGrants;
 
+/// The rows a commit read: those present, by entity, and every `(entity, id, row)` touched.
+type CommitRead = (HashMap<String, RowTable>, Vec<(String, String, Option<Arc<Value>>)>);
+
 /// The arguments of [`IoPort::guest`]; `call` is the operator's own, kept for a deferred answer.
 pub(crate) struct GuestDispatch {
     pub(crate) guest: String,
@@ -45,25 +48,32 @@ impl IoPort {
     }
 
     /// Run `batch` here and send its rows as one compare-and-commit (EXEC-STORE-5); a conflict re-reads and
-    /// re-runs, at most three times.
+    /// re-runs. Three conflicts fail the write; one during which this kernel's own commit landed is not counted.
     pub(super) fn commit_writes(&self, batch: &RowWriteBatch) -> Result<Vec<RowWriteOutcome>, String> {
-        for _ in 0..3 {
-            let mut tables: HashMap<String, RowTable> = HashMap::new();
-            let mut read: Vec<(String, String, Option<Arc<Value>>)> = Vec::new();
-            for op in &batch.ops {
-                let entity = op.entity_type();
-                for id in touched_ids(op) {
-                    if read.iter().any(|(e, i, _)| e == entity && *i == id) {
-                        continue;
+        let entities: std::collections::BTreeSet<&str> = batch.ops.iter().map(|op| op.entity_type()).collect();
+        let mark_args: Vec<Value> = entities.iter().map(|entity| Value::string(entity.to_string())).collect();
+        let mut minted = batch.clone();
+        for op in &mut minted.ops {
+            if let RowWriteOp::Create { entity_type, data } = op {
+                let named = self.with_minted_id(entity_type, data)?.into_owned();
+                *data = named;
+            }
+        }
+        let mut conflicts = 0;
+        let mut refused: Option<Value> = None;
+        loop {
+            let before = self.commit_mark(&entities, &mark_args)?;
+            let (mut tables, read) = self.read_for_commit(&minted)?;
+            // Judged after the re-read, so an own commit answered after the refusal has been counted.
+            if let Some(prior) = refused.take() {
+                if self.commit_mark(&entities, &mark_args)? == prior {
+                    conflicts += 1;
+                    if conflicts == 3 {
+                        return Err("the rows kept changing".to_string());
                     }
-                    let row = self.find(entity, &id)?;
-                    if let Some(row) = &row {
-                        tables.entry(entity.to_string()).or_default().insert(id.clone(), row.clone());
-                    }
-                    read.push((entity.to_string(), id, row));
                 }
             }
-            let outcomes = apply_write_batch_across(&mut tables, batch, &mut |_| CreateIds::Strict, &mut orbital_core_base::intern::KeyVocabulary::default());
+            let outcomes = apply_write_batch_across(&mut tables, &minted, &mut |_| CreateIds::Strict, &mut orbital_core_base::intern::KeyVocabulary::default());
             let rows: Vec<RowCommit> = read
                 .iter()
                 .map(|(entity, id, before)| {
@@ -81,13 +91,59 @@ impl IoPort {
                 self.forget_reads(entity);
             }
             match self.ask(|| IoRequest::CommitRows { rows: rows.clone(), collections: self.stores_of(rows.iter().map(|row| row.entity_type.as_str())) }) {
-                Asked::Answer(IoAnswer::Committed(Ok(true))) => return Ok(outcomes),
-                Asked::Answer(IoAnswer::Committed(Ok(false))) => continue,
+                Asked::Answer(IoAnswer::Committed(Ok(true))) => {
+                    // Sealed, so a replayed step does not count its commit again.
+                    self.sealed("store/commit-landed", &mark_args, &mut |_| {
+                        let mut marks = self.commit_marks.lock();
+                        for entity in &entities {
+                            *marks.entry(entity.to_string()).or_default() += 1;
+                        }
+                        Value::Null
+                    })?;
+                    return Ok(outcomes);
+                }
+                Asked::Answer(IoAnswer::Committed(Ok(false))) => refused = Some(before),
                 Asked::Answer(IoAnswer::Committed(Err(error))) => return Err(error),
                 Asked::Answer(_) | Asked::Withheld => return Err(self.withheld_error()),
             }
         }
-        Err("the rows kept changing".to_string())
+    }
+
+    /// This kernel's commit count over `entities`, journaled so a replayed step counts its conflicts as it did.
+    fn commit_mark(&self, entities: &std::collections::BTreeSet<&str>, args: &[Value]) -> Result<Value, String> {
+        self.sealed("store/commit-mark", args, &mut |_| {
+            let marks = self.commit_marks.lock();
+            Value::Number(entities.iter().filter_map(|entity| marks.get(*entity)).sum::<u64>() as f64)
+        })
+    }
+
+    /// The rows `batch` touches, all asked in one park.
+    fn read_for_commit(&self, batch: &RowWriteBatch) -> Result<CommitRead, String> {
+        let previous = *self.scratch().fetch_group.lock();
+        self.set_fetch_group(Some((batch.ops.as_ptr() as usize, usize::MAX)));
+        let mut found: Vec<(String, String, Result<Option<Arc<Value>>, String>)> = Vec::new();
+        for op in &batch.ops {
+            let entity = op.entity_type();
+            for id in touched_ids(op).into_iter().filter(|id| !id.is_empty()) {
+                if found.iter().any(|(e, i, _)| e == entity && *i == id) {
+                    continue;
+                }
+                let row = self.find(entity, &id);
+                found.push((entity.to_string(), id, row));
+            }
+        }
+        self.set_fetch_group(previous);
+
+        let mut tables: HashMap<String, RowTable> = HashMap::new();
+        let mut read = Vec::with_capacity(found.len());
+        for (entity, id, row) in found {
+            let row = row?;
+            if let Some(row) = &row {
+                tables.entry(entity.clone()).or_default().insert(id.clone(), row.clone());
+            }
+            read.push((entity, id, row));
+        }
+        Ok((tables, read))
     }
 
     /// Send `batch` as one `WriteRows` when the host declared capabilities covering every op; `None` when it
@@ -97,11 +153,7 @@ impl IoPort {
             let declared = self.write_capabilities.read();
             batch.ops.iter().all(|op| !declared.contains_key(op.entity_type()) && !self.store_bound(op.entity_type()))
         };
-        let commits = !source_writes && {
-            let declared = self.write_capabilities.read();
-            !batch.ops.is_empty()
-                && batch.ops.iter().all(|op| declared.get(op.entity_type()).and_then(|c| c.commit_rows) == Some(true))
-        };
+        let commits = !source_writes && !batch.ops.is_empty() && batch.ops.iter().all(|op| self.commits(op.entity_type()));
         if commits {
             return Some(self.commit_writes(batch));
         }

@@ -392,6 +392,7 @@ impl crate::kernel::Turn<'_> {
         *self.scratch().step_site.write() = None;
         *self.scratch().step_frame.write() = None;
         self.scratch().render_scopes.write().clear();
+        *self.scratch().drawing.write() = None;
         self.scratch().program_inbox.write().clear();
         self.scratch().asker_inbox.write().clear();
         self.scratch().isolated_directives.write().clear();

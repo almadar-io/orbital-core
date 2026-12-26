@@ -50,6 +50,8 @@ pub(crate) struct PortShared {
     pub(super) write_capabilities: Arc<RwLock<HashMap<String, WriteCapabilities>>>,
     /// Fallback notices already logged, one per (kind, entity, reason).
     pub(super) noticed: Arc<Mutex<HashSet<String>>>,
+    /// Per entity, how many commits of this kernel landed (EXEC-STORE-5); a step reads it only through [`IoPort::sealed`].
+    pub(super) commit_marks: Arc<Mutex<HashMap<String, u64>>>,
     /// The kernel's configured clock: when set, the time a driver reads (TLS) is this clock's, not a host ask.
     pub(super) clock: Option<crate::config::DispatchClock>,
     /// The stream a guest opened with `drawSeed` draws from (EXEC-CONC-7): `math/random`, `math/randomInt` and
@@ -185,6 +187,7 @@ impl IoPort {
             query_capabilities: Arc::default(),
             write_capabilities: Arc::default(),
             noticed: Arc::default(),
+            commit_marks: Arc::default(),
             clock: None,
             draws: Arc::default(),
             runtime_in_kernel: std::sync::atomic::AtomicBool::new(false),
@@ -553,15 +556,20 @@ impl IoPort {
         self.stores_of(batch.ops.iter().map(RowWriteOp::entity_type))
     }
 
-    /// `data` for a create on a store-bound entity: a row naming no id is minted a UUID v4 drawn from the host's
-    /// journaled randomness, so ids stay unique across restarts of a persistent store (EXEC-STEP-8, create versus
-    /// upsert). A replay keeps the id its journaled create already carries, or re-reads the journaled draw.
+    /// `entity_type`'s host store applies only rows the kernel decided, by compare-and-commit (EXEC-STORE-5).
+    pub(super) fn commits(&self, entity_type: &str) -> bool {
+        self.write_capabilities.read().get(entity_type).and_then(|c| c.commit_rows) == Some(true)
+    }
+
+    /// `data` for a create on a store-bound or committing entity: a row naming no id is minted a UUID v4 drawn from the
+    /// host's journaled randomness, so ids stay unique across restarts of a persistent store and a deleted row's id is
+    /// not given out again (EXEC-STEP-8, create versus upsert). A replay keeps the id its journaled create already
+    /// carries, or re-reads the journaled draw.
     pub(super) fn with_minted_id<'d>(&self, entity_type: &str, data: &'d Value) -> Result<std::borrow::Cow<'d, Value>, String> {
         let Value::Object(fields) = data else {
             return Ok(std::borrow::Cow::Borrowed(data));
         };
-        if !self.store_bound(entity_type)
-            || !self.in_step()
+        if !(self.commits(entity_type) || (self.store_bound(entity_type) && self.in_step()))
             || fields.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
         {
             return Ok(std::borrow::Cow::Borrowed(data));
@@ -618,15 +626,19 @@ impl IoPort {
         }
     }
 
-    /// A single delete or update on a store-bound entity: ONE conditional op, so a missing row fails on every
-    /// store (EXEC-STEP-8). `None` when the entity is not bound or no step is in flight.
+    /// A single write on a store-bound or committing entity: ONE conditional op, so a missing row fails on every
+    /// store (EXEC-STEP-8, EXEC-STORE-5). `None` when the entity is neither.
     pub(super) fn bound_single_write(
         &self,
         entity_type: &str,
         op: impl FnOnce() -> RowWriteOp,
     ) -> Option<Result<RowWriteOutcome, String>> {
         if !self.store_bound(entity_type) {
-            return None;
+            if self.at_hand() || !self.commits(entity_type) {
+                return None;
+            }
+            let batch = RowWriteBatch { ops: vec![op()], on_failure: RowWriteFailureMode::Stop };
+            return Some(self.commit_writes(&batch).and_then(|mut o| o.pop().ok_or_else(|| "the kernel answered a write with no outcome".to_string())));
         }
         if !self.in_step() {
             return Some(Err(self.store_off_path(entity_type)));

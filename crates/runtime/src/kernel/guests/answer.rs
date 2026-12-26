@@ -188,7 +188,7 @@ fn judge_emitted(
             // An item whose source does not resolve is the fault every door raises (R19).
             kernel.emitter_resolves(item.source.as_ref(), &item.event).map_err(|fault| failure(fault.to_string()))?;
             kernel
-                .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, crate::entity_access::Judge { user: &user, program: false })
+                .strip_payload(item.source.as_ref(), &item.event, &mut item.payload, crate::entity_access::Judge { user: &user, program: false, step: None })
                 .map_err(|fault| failure(fault.to_string()))?;
         }
         Ok(())

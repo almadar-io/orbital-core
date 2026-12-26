@@ -2130,7 +2130,7 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let entity_id = (row != crate::process_result::RUNTIME_SINGLETON).then_some(row);
-        let held: Vec<(String, TraitSnapshot, bool, Option<Value>)> = if commit {
+        let held: Vec<(String, TraitSnapshot, bool, Option<super::dispatch_scope::Composed>)> = if commit {
             Vec::new()
         } else {
             reached
@@ -2463,7 +2463,7 @@ impl RuntimeKernel {
             let mut held = orbital_core_base::held::HeldBytes::default();
             self.records.count(|record| {
                 for value in record.composed.values() {
-                    held.value(value);
+                    held.value(&value.payload);
                 }
                 0
             });

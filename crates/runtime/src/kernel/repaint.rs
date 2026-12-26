@@ -1,6 +1,7 @@
 //! Render bookkeeping: a state's render effects, recording paints, and repainting stale traits.
 
 use super::*;
+use crate::render_store::Judged;
 
 impl RuntimeKernel {
     /// Get render-ui effects for a state to show UI when no transition happens.
@@ -76,6 +77,7 @@ impl crate::kernel::Turn<'_> {
         sources: Vec<RenderSource>,
         resolved: &mut [EffectResult],
         ctx: &BindingContext,
+        drawing: Option<&super::drawing::Drawing>,
     ) {
         if sources.is_empty() {
             return;
@@ -99,7 +101,7 @@ impl crate::kernel::Turn<'_> {
             .zip(resolved)
             .map(|((_, source, scope), (slot, content))| (slot, source, content, scope))
             .collect();
-        self.with_render_viewer(|viewer| self.kernel().renders.record(viewer, trait_name, entity_id, renders, ctx));
+        self.with_render_viewer(|viewer| self.kernel().renders.record(viewer, trait_name, entity_id, renders, ctx, drawing.map(super::drawing::Drawing::viewer_id)));
     }
 
     /// Repaint every mounted trait whose last `render-ui` reads an entity that has changed since
@@ -121,6 +123,7 @@ impl crate::kernel::Turn<'_> {
         let Some(session_key) = self.session_key() else { return Vec::new() };
         let rows_written = self.kernel().renders.take_rows_written(&session_key, mine);
         let user = self.arm_user_value(None, None).ok();
+        let reader = self.receiving_viewer().ok();
         // Only a locale the session bound (`locale/set`) repaints; a request's own locale never does (G-CROSS-958).
         let locale = self.session_locale().map(|code| Value::string(&*code));
         let registered = self.kernel().program();
@@ -156,16 +159,48 @@ impl crate::kernel::Turn<'_> {
                 };
                 let moved = self.kernel().records.note_repaint_seen(&session_key, trait_name, entity_id, now);
                 (moved || rows_written.get(entity_id).is_some_and(|types| types.contains(&entity_type)))
-                    .then(|| self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id).to_value())
+                    .then(|| {
+                        let entity = self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id);
+                        match self.repainted_entity(trait_name, entity, reader.as_ref()) {
+                            Ok(entity) => entity.to_value(),
+                            Err(fault) => {
+                                tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, %fault, "repaint: the rows drawn could not be judged");
+                                Value::Null
+                            }
+                        }
+                    })
+            },
+            entity_for_viewer: |trait_name: &str, entity_id: &str| {
+                let entity_type = entity_type_of(trait_name);
+                let slot = self.kernel().frame_slot(trait_name, &entity_type, entity_id);
+                let entity = self.read_trait_entity_at(&slot, trait_name, &entity_type, entity_id);
+                self.repainted_entity(trait_name, entity, reader.as_ref()).map(|entity| entity.to_value()).unwrap_or_else(|fault| {
+                    tracing::error!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name, %fault, "repaint: the rows drawn could not be judged");
+                    Value::Null
+                })
             },
             user_now: user.as_ref(),
             locale_now: locale.as_ref(),
-            rebind_user: |trait_name: &str, flushed: &BindingContext, user: &Value| {
-                let mut ctx = flushed.clone();
+            rebind_user: |trait_name: &str, flushed: &BindingContext, user: &Value, judged| {
+                let mut ctx = match judged {
+                    // What the last viewer was delivered, and every `let` over it, is not the new one's to read.
+                    Judged::ForAnother => {
+                        let mut ctx = flushed.without_locals();
+                        let nothing = Value::object(ValueMap::default());
+                        ctx.set_payload(nothing.clone());
+                        ctx.set_callsite_payload(nothing);
+                        ctx.event = Arc::default();
+                        ctx
+                    }
+                    Judged::ForThem | Judged::No => flushed.clone(),
+                };
                 ctx.set_user(user.clone());
                 let def = registered.trait_definitions.get(trait_name).cloned();
                 if let Some(def) = def {
-                    ctx.set_config(self.step_config(&def, user, None));
+                    ctx.set_config(match judged {
+                        Judged::No => self.step_config(&def, user, None),
+                        Judged::ForThem | Judged::ForAnother => self.config_for(&def, user, reader.as_ref()),
+                    });
                 }
                 ctx
             },
@@ -250,7 +285,7 @@ mod session_render_tests {
     fn painted(kernel: &RuntimeKernel, session: &str) -> usize {
         let turn = kernel.host_turn(Some(session));
         let session = turn.thread_session();
-        kernel.renders.shown(session.as_deref(), "Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON)).len()
+        kernel.renders.shown(session.as_deref(), "Page", &turn.session_eid(crate::process_result::RUNTIME_SINGLETON), None).len()
     }
 
     #[test]
@@ -341,7 +376,7 @@ mod session_render_tests {
 
     fn composed_of(kernel: &RuntimeKernel, session: &str) -> Option<Value> {
         let key = kernel.host_turn(Some(session)).session_key().expect("a viewer session");
-        kernel.records.composed(&key, "Child")
+        kernel.records.composed(&key, "Child").map(|composed| composed.payload)
     }
 
     #[test]

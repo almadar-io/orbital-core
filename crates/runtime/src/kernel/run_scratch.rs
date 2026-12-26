@@ -151,8 +151,12 @@ pub(crate) struct RunScratch {
     pub(crate) step_site: RwLock<Option<(String, bool)>>,
     /// The frame the step in `step_site` runs on, for the call sites it creates.
     pub(crate) step_frame: RwLock<Option<String>>,
+    /// Where the payload the step in `step_site` was composed with holds rows.
+    pub(super) composed_rows: RwLock<Option<Arc<[super::row_gate::RowSite]>>>,
     /// The `let` scope each `render-ui` of the running step ran under, by its position in the step's results.
     pub(super) render_scopes: RwLock<Vec<(usize, orbital_core_eval::evaluator::context::LocalScope)>>,
+    /// What the running step's viewer may be shown of the rows it reads; `None` when that is all of them.
+    pub(super) drawing: RwLock<Option<Box<super::drawing::Drawing>>>,
     /// The identity change the running step made (session key, binding): applied when the step commits and dropped when
     /// it suspends or fails, so a replayed step starts from the identity the first attempt started from.
     pub(super) identity_change: RwLock<Option<(String, identity_session::IdentityBinding)>>,

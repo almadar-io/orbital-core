@@ -52,6 +52,7 @@ impl RuntimeKernel {
             Value::Null => Value::object(ValueMap::default()),
             other => other.clone(),
         };
+        let rows = result.event.as_deref().and_then(|event| self.composed_rows(&def, event));
         children
             .into_iter()
             .filter(|child| composed.contains(child))
@@ -59,7 +60,7 @@ impl RuntimeKernel {
                 Self::repaint_item(
                     child,
                     RepaintJob {
-                        composed_with: payload.clone(),
+                        composed_with: super::dispatch_scope::Composed { payload: payload.clone(), rows: rows.clone() },
                         keep_composed: false,
                         visited: Arc::clone(&visited),
                     },
