@@ -573,12 +573,14 @@ impl crate::kernel::Turn<'_> {
                 Ok(count) => counters.insert("cachedEntities".to_string().into(), Value::Number(*count as f64)),
                 Err(error) => counters.insert("cachedEntitiesError".to_string().into(), Value::String(error.as_str().into())),
             };
-            let held = self.kernel().held_bytes().map_err(|e| AgentPortFailure::plain(format!("program/inputs: held bytes: {e}")))?;
-            let mut tables = ValueMap::default();
-            for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("program", held.program), ("guests", held.guests), ("arenas", held.arenas), ("resolvedCacheBytes", held.host)] {
-                tables.insert(name.to_string().into(), Value::Number(bytes as f64));
+            if reads.held {
+                let held = self.kernel().held_bytes().map_err(|e| AgentPortFailure::plain(format!("program/inputs: held bytes: {e}")))?;
+                let mut tables = ValueMap::default();
+                for (name, bytes) in [("rows", held.rows), ("frames", held.frames), ("program", held.program), ("guests", held.guests), ("arenas", held.arenas), ("resolvedCacheBytes", held.host)] {
+                    tables.insert(name.to_string().into(), Value::Number(bytes as f64));
+                }
+                counters.insert("heldBytes".to_string().into(), Value::object(tables));
             }
-            counters.insert("heldBytes".to_string().into(), Value::object(tables));
             counters.insert("traits".to_string().into(), Value::array(self.kernel().instances_by_trait()));
             answer.insert("stats".into(), Value::object(counters));
         }

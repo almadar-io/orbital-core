@@ -24,7 +24,8 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::effects::frame_delta::{frame_trait, FrameOp};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -650,7 +651,7 @@ enum Stream {
 
 /// The client's one live stream, as the port drives it.
 struct FeedState {
-    /// Live items waiting for the answer of an earlier dispatch, in stream order.
+    /// Live items waiting for the answer of an earlier dispatch, or behind one of the same sender, in stream order.
     held: VecDeque<(u64, FeedItem)>,
     wanted: bool,
     /// The host accepted a leg of this client, so it has the session a stream belongs to (EXEC-DIST-19). Until then a
@@ -708,6 +709,27 @@ enum FeedDue {
     Reopen,
     /// Close it: the page stayed away too long.
     Away,
+}
+
+/// The traits `item` speaks for or moves, read from its own fields: live items of one sender fold in stream order.
+fn senders(item: &FeedItem) -> BTreeSet<&str> {
+    fn source(emitted: &orbital_core_base::bus_event::EmittedEvent) -> Option<&str> {
+        emitted.source.as_ref().and_then(|source| source.r#trait.as_deref())
+    }
+    match item {
+        FeedItem::Dispatch(pushed) => pushed
+            .request
+            .target_trait
+            .as_deref()
+            .into_iter()
+            .chain(pushed.response.states.keys().map(String::as_str))
+            .chain(pushed.response.emitted_events.iter().filter_map(source))
+            .chain(pushed.response.frames.iter().flat_map(|delta| delta.ops.iter()).flat_map(FrameOp::frames).map(frame_trait))
+            .chain(pushed.response.client_effects_by_trait.iter().flatten().map(|effect| effect.trait_name.as_str()))
+            .collect(),
+        FeedItem::Peer(emitted) | FeedItem::Origin(emitted) => source(emitted).into_iter().collect(),
+        FeedItem::Resync => BTreeSet::new(),
+    }
 }
 
 /// The transition a posted leg's `(trait, event)` target names.
@@ -1997,15 +2019,21 @@ impl ClientPort {
         }
     }
 
-    /// Whether `item` waits: for an earlier answer, or behind an item that does. A live message of this client's own
-    /// running call is part of that call and never waits.
+    /// Whether `item` waits: for an earlier answer, or behind a waiting item of the same sender. A live message of this
+    /// client's own running call is part of that call and never waits.
     fn holds(&self, item: &FeedItem) -> bool {
         if let FeedItem::Origin(emitted) = item {
             if self.kernel.origin_caller(emitted).is_some() {
                 return false;
             }
         }
-        let behind = !self.state.lock().feed.held.is_empty();
+        let behind = {
+            let state = self.state.lock();
+            !state.feed.held.is_empty() && {
+                let from = senders(item);
+                state.feed.held.iter().any(|(_, held)| !senders(held).is_disjoint(&from))
+            }
+        };
         behind || self.awaits_earlier(item)
     }
 

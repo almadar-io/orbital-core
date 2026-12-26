@@ -1448,6 +1448,7 @@ pub struct ProgramInputsOptions {
     pub state: Option<String>,
     pub frames: Option<bool>,
     pub stats: Option<bool>,
+    pub held: Option<bool>,
     pub turns: Option<bool>,
     pub ended: Option<Vec<String>>,
     pub trace: Option<f64>,
@@ -1462,7 +1463,7 @@ pub struct ProgramInputsOptions {
 
 impl ProgramInputsOptions {
     pub const OPERATOR: &'static str = "program/inputs";
-    pub const FIELDS: &'static [&'static str] = &["select", "state", "frames", "stats", "turns", "ended", "trace", "guest", "session", "owners", "environment", "credentials", "denials", "schedule"];
+    pub const FIELDS: &'static [&'static str] = &["select", "state", "frames", "stats", "held", "turns", "ended", "trace", "guest", "session", "owners", "environment", "credentials", "denials", "schedule"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1488,6 +1489,10 @@ impl ProgramInputsOptions {
         let stats = match fields.get("stats") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "stats", expected: "true or false" })?),
+        };
+        let held = match fields.get("held") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "held", expected: "true or false" })?),
         };
         let turns = match fields.get("turns") {
             None | Some(Value::Null) => None,
@@ -1529,12 +1534,12 @@ impl ProgramInputsOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_bool().ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "schedule", expected: "true or false" })?),
         };
-        Ok(Self { select, state, frames, stats, turns, ended, trace, guest, session, owners, environment, credentials, denials, schedule })
+        Ok(Self { select, state, frames, stats, held, turns, ended, trace, guest, session, owners, environment, credentials, denials, schedule })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { select: _, state: _, frames: _, stats: _, turns: _, ended: _, trace: _, guest: _, session: _, owners: _, environment: _, credentials: _, denials: _, schedule: _ } = self;
+        let Self { select: _, state: _, frames: _, stats: _, held: _, turns: _, ended: _, trace: _, guest: _, session: _, owners: _, environment: _, credentials: _, denials: _, schedule: _ } = self;
         Self::FIELDS
     }
 }

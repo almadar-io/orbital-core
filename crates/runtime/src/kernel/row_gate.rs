@@ -904,7 +904,7 @@ impl RuntimeKernel {
             use crate::effects::frame_delta::FrameOp;
             let program = self.program();
             let strip = |frame: &str, fields: &mut ValueMap| -> Result<(), ReadFault> {
-                let owner = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
+                let owner = crate::effects::frame_delta::frame_trait(frame);
                 let sites = match owner.strip_prefix(super::frames::SHARED_FRAME_PREFIX) {
                     Some(entity) => program.row_emit_sites.get(ENTITY_SITES).and_then(|by_entity| by_entity.get(entity)),
                     None => program.row_frame_sites.get(owner),

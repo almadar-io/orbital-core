@@ -1980,10 +1980,16 @@ fn the_stats_read_answers_the_bytes_each_table_holds() {
     let kernel = opener(json!([
         open_transition(),
         { "from": "idle", "to": "idle", "event": "STATS", "effects": [
+            ["program/inputs", { "stats": true, "held": true }, { "emit": emit() }]
+        ] },
+        { "from": "idle", "to": "idle", "event": "COUNTS", "effects": [
             ["program/inputs", { "stats": true }, { "emit": emit() }]
         ] }
     ]));
     run(&kernel, "GO");
+    let counts = run(&kernel, "COUNTS");
+    assert!(counts["got"]["stats"]["activeInstances"].as_f64().is_some(), "{counts}");
+    assert_eq!(counts["got"]["stats"].get("heldBytes"), None, "control: only `held` walks what is held: {counts}");
     let after = run(&kernel, "STATS");
     let held = &after["got"]["stats"]["heldBytes"];
     assert!(held["frames"].as_f64().is_some_and(|b| b > 0.0), "the opener's own frame is held: {after}");
@@ -3211,7 +3217,7 @@ mod kernel_step {
     fn counted_around(request: serde_json::Value) -> (serde_json::Value, serde_json::Value) {
         let kernel = opener_granted(json!([
             open_transition(),
-            { "from": "idle", "to": "idle", "event": "STATS", "effects": [["program/inputs", { "stats": true, "guest": "@entity.guest", "emit": emit() }]] },
+            { "from": "idle", "to": "idle", "event": "STATS", "effects": [["program/inputs", { "stats": true, "held": true, "guest": "@entity.guest", "emit": emit() }]] },
             { "from": "idle", "to": "idle", "event": "STEP", "effects": [["set", "@entity.stepped", ["kernel/step", "@entity.guest", request]]] }
         ]), step_grant());
         let program: Value = from_json_value(&json!({ "program": stepped_guest() })).unwrap();
@@ -4963,10 +4969,18 @@ mod hosted_step {
         })
     }
 
+    /// The client program an open answered: finished text, never a record its opener could look into.
+    fn client_program(opened: &serde_json::Value) -> serde_json::Value {
+        let text = opened["client"].as_str().unwrap_or_else(|| panic!("the client program is text: {opened}"));
+        let program: serde_json::Value = orbital_core_base::blobs::blob_json(text.as_bytes()).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert!(program.is_object(), "{program}");
+        program
+    }
+
     #[test]
     fn a_lolo_split_guests_client_program_carries_its_client_kernel() {
         let got = opened_faced(json!({ "split": true, "kernel": "lolo", "clientKernel": { "trait": "ClientKernel", "mount": ["ClientKernel"], "program": client_kernel_program("ClientKernel") } }));
-        let client = &got["client"];
+        let client = &client_program(&got);
         assert_eq!(client["dispatchKernel"], json!({ "trait": "ClientKernel", "mount": ["ClientKernel"] }), "{got}");
         let orbital = client["orbitals"].as_array().unwrap().iter().find(|o| o["name"] == "ClientKernelOrbital").cloned().expect("the client kernel's orbital joined the client program");
         assert_eq!(orbital["traits"][0]["name"], "ClientKernel");
@@ -4984,8 +4998,7 @@ mod hosted_step {
     #[test]
     fn control_a_split_guests_client_program_names_no_dispatch_kernel_without_one() {
         let got = opened_faced(json!({ "split": true, "kernel": "lolo" }));
-        assert!(got["client"].is_object(), "{got}");
-        assert!(got["client"].get("dispatchKernel").is_none(), "{got}");
+        assert!(client_program(&got).get("dispatchKernel").is_none(), "{got}");
     }
 
     #[test]
@@ -5003,10 +5016,9 @@ mod hosted_step {
     #[test]
     fn a_traced_split_guests_client_program_carries_its_trace() {
         let got = opened_faced(json!({ "split": true, "trace": { "capacity": 64, "everyMs": 1000 } }));
-        assert_eq!(got["client"]["trace"], json!({ "capacity": 64, "everyMs": 1000 }), "{got}");
+        assert_eq!(client_program(&got)["trace"], json!({ "capacity": 64, "everyMs": 1000 }), "{got}");
         let plain = opened_faced(json!({ "split": true }));
-        assert!(plain["client"].is_object(), "{plain}");
-        assert!(plain["client"].get("trace").is_none(), "{plain}");
+        assert!(client_program(&plain).get("trace").is_none(), "{plain}");
     }
 
     #[test]
@@ -5019,7 +5031,7 @@ mod hosted_step {
     #[test]
     fn control_a_split_guest_opened_without_client_answers_its_client_program() {
         let got = opened_faced(json!({ "split": true }));
-        assert!(got["client"].is_object(), "{got}");
+        assert!(client_program(&got)["orbitals"].is_array(), "{got}");
     }
 
     #[test]

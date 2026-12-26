@@ -33,6 +33,23 @@ pub enum FrameOp {
     },
 }
 
+/// The trait whose instance frame `frame` names (`Trait`, `Trait#row`, or either with a trailing separator).
+pub(crate) fn frame_trait(frame: &str) -> &str {
+    frame.split(['#', '\u{1e}']).next().unwrap_or(frame)
+}
+
+impl FrameOp {
+    /// The frames this op writes; none for a `Clear`.
+    pub(crate) fn frames(&self) -> impl Iterator<Item = &str> {
+        let (one, many) = match self {
+            FrameOp::Put { frame, .. } | FrameOp::Del { frame } | FrameOp::State { frame, .. } => (Some(frame.as_str()), &[][..]),
+            FrameOp::Set { frames } => (None, frames.as_slice()),
+            FrameOp::Clear => (None, &[][..]),
+        };
+        one.into_iter().chain(many.iter().map(|(frame, _)| frame.as_str()))
+    }
+}
+
 /// The change a response makes to the frames its client holds. `session` names the record the versions belong to;
 /// `None` is an unversioned delta (a request served by a session that keeps no record), applied wherever it lands.
 #[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]

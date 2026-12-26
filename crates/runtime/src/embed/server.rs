@@ -1458,8 +1458,9 @@ impl EmbeddedServer {
     }
 
     /// What the host's wake evaluated (`emitted`, the events the due ticks emitted) is added to every open delivery; those
-    /// whose answer is now due are closed and returned.
-    pub fn inbound_settle(&self, emitted: &[crate::kernel::contract_query::EmittedEventQuery], now_ms: u64) -> Result<Vec<InboundSettled>, String> {
+    /// whose answer is now due are closed and returned. `failure` is why one of those ticks failed: a delivery
+    /// `emitted` does not answer is closed with it.
+    pub fn inbound_settle(&self, emitted: &[crate::kernel::contract_query::EmittedEventQuery], failure: Option<&str>, now_ms: u64) -> Result<Vec<InboundSettled>, String> {
         let _call = self.kernel.host_drain();
         // The read below runs a message, so no lock is held across it; a delivery held meanwhile is left to the next call.
         let (judged, unanswered) = {
@@ -1476,7 +1477,11 @@ impl EmbeddedServer {
         let mut settled = Vec::new();
         for id in judged {
             let Some(delivery) = open.open.get(&id) else { continue };
-            if let Some(answer) = inbound_step(&delivery.route, &delivery.emitted, delivery.error.as_deref(), tick_may_answer) {
+            let error = match inbound_answered(&delivery.route, &delivery.emitted, delivery.error.as_deref()) {
+                true => delivery.error.as_deref(),
+                false => failure,
+            };
+            if let Some(answer) = inbound_step(&delivery.route, &delivery.emitted, error, tick_may_answer) {
                 open.open.remove(&id);
                 settled.push(InboundSettled { id, answer });
             }
@@ -1490,10 +1495,10 @@ impl EmbeddedServer {
         to_js_readable_json(&self.inbound_hold(hold.route, hold.emitted, hold.error, now_ms)?)
     }
 
-    /// [`Self::inbound_settle`] over JSON: `{ emitted }` in, `[{ id, answer }]` out.
+    /// [`Self::inbound_settle`] over JSON: `{ emitted, failure? }` in, `[{ id, answer }]` out.
     pub fn inbound_settle_json(&self, settle_json: &str, now_ms: u64) -> Result<String, String> {
         let settle: InboundSettleQuery = orbital_core_base::json_value::parse_deep_json(settle_json, "settle_json")?;
-        to_js_readable_json(&self.inbound_settle(&settle.emitted, now_ms)?)
+        to_js_readable_json(&self.inbound_settle(&settle.emitted, settle.failure.as_deref(), now_ms)?)
     }
 
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -2736,6 +2741,8 @@ struct InboundHoldQuery {
 #[derive(Debug, serde::Deserialize)]
 struct InboundSettleQuery {
     emitted: Vec<crate::kernel::contract_query::EmittedEventQuery>,
+    #[serde(default)]
+    failure: Option<String>,
 }
 
 /// The request a completion starts, at the orbital it runs on.

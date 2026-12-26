@@ -792,7 +792,7 @@ impl RuntimeKernel {
     fn drop_unmounted(&self, response: &mut EventResponse, client: &str) {
         use crate::effects::FrameOp;
         let lacks = |frame: &str| {
-            let trait_name = frame.split(['#', '\u{1e}']).next().unwrap_or(frame);
+            let trait_name = crate::effects::frame_delta::frame_trait(frame);
             let lacks = self.page_lacks(client, trait_name);
             if lacks {
                 tracing::trace!(target: "almadar:trace:delivery", trait_name, receiver = "client", client, reason = HopReason::PageDoesNotMountTrait.as_str(),"frame op dropped");

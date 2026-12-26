@@ -4316,6 +4316,65 @@ fn control_a_push_at_the_version_held_folds_while_a_leg_is_open() {
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Post { .. })), "the push ran and posted what it owes: {outs:#?}");
 }
 
+fn peer_frame(event: &str, trait_name: &str) -> ClientIn {
+    let frame = serde_json::json!({ "type": "bus", "event": event, "source": { "orbital": "Main", "trait": trait_name } });
+    ClientIn::FeedFrame { id: None, data: frame.to_string() }
+}
+
+fn answer_of_leg_a() -> LegAnswer {
+    let answer: EventResponse = from_json_value(&serde_json::json!({
+        "success": true,
+        "frames": { "session": "port-test", "epoch": { "boot": 1, "life": 1 }, "from": 0, "to": 1, "ops": [] }
+    }))
+    .unwrap();
+    as_http(Ok(answer))
+}
+
+/// EXEC-DIST-9: a push waiting for an earlier answer holds only its own sender's later items.
+#[test]
+fn a_peer_event_of_another_sender_folds_while_a_push_waits() {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    leg_a_open(&port);
+    let push = port.post(pushed_at_version(1));
+    let peer = port.post(peer_frame("PAINTS", "Session"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(done_at(&outs, push).is_none(), "the push still waits for its base: {outs:#?}");
+    assert!(done_at(&outs, peer).is_some(), "{outs:#?}");
+    assert_eq!(painted_in_order(&outs, peer), ["Stage"], "{outs:#?}");
+}
+
+#[test]
+fn control_an_event_of_the_waiting_pushs_sender_waits_behind_it() {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let (leg_a, ask) = leg_a_open(&port);
+    let push = port.post(pushed_at_version(1));
+    let later = port.post(peer_frame("KICK", "Host"));
+    port.run(0);
+    let early = taken(&port);
+    assert!(done_at(&early, push).is_none() && done_at(&early, later).is_none(), "{early:#?}");
+    port.post(ClientIn::Answer { ask, answer: answer_of_leg_a() });
+    let outs = answered_by(&port, || as_http(Ok(EventResponse { success: true, ..Default::default() })));
+    let folded = |input: u64| outs.iter().position(|out| matches!(out, ClientOut::Folded { input: i, .. } | ClientOut::Done { input: i, .. } if *i == input));
+    assert!(folded(leg_a) < folded(push), "{outs:#?}");
+    assert!(folded(push).is_some() && folded(push) < folded(later), "{outs:#?}");
+}
+
+/// The sender of a later event may be a trait the waiting push only moves by its frames.
+#[test]
+fn an_event_of_a_trait_the_waiting_push_moves_waits_behind_it() {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    leg_a_open(&port);
+    let ClientIn::FeedFrame { data, .. } = pushed_at_version(1) else { panic!("a feed frame") };
+    let mut frame: serde_json::Value = from_json_str(&data).unwrap();
+    frame["response"]["frames"]["ops"] = serde_json::json!([["state", "Session", "idle"]]);
+    let push = port.post(ClientIn::FeedFrame { id: None, data: frame.to_string() });
+    let later = port.post(peer_frame("PAINTS", "Session"));
+    port.run(0);
+    let outs = taken(&port);
+    assert!(done_at(&outs, push).is_none() && done_at(&outs, later).is_none(), "{outs:#?}");
+}
+
 fn one_hop_schema() -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "Hop", "typeContractVersion": 1, "orbitals": [{

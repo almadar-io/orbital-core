@@ -763,14 +763,17 @@ fn list_opened_guest(
     }
 }
 
-/// The client program a split guest's viewer loads, the digest of that value and its compiled islands.
+/// The client program a split guest's viewer loads, as finished JSON text (a repeated part once, by `$def`)
+/// its opener passes on unread (EXEC-DIST-16), the
+/// digest of that program and its compiled islands.
 fn add_client_fields(fields: &mut ValueMap, client: Value, client_islands: Option<Value>) -> Result<(), AgentPortFailure> {
     let digest = orbital_core_base::program_ref::ProgramDigest::of_value(&client).map_err(|e| failure(format!("program/open: {e}")))?;
     fields.insert("clientDigest".into(), Value::string(digest.to_hex()));
     if let Some(islands) = client_islands.filter(|islands| !matches!(islands, Value::Null)) {
         fields.insert("islands".into(), islands);
     }
-    fields.insert("client".into(), client);
+    orbital_core_base::js_readable::js_readable(&client).map_err(|e| failure(format!("program/open: {e}")))?;
+    fields.insert("client".into(), Value::string(orbital_core_base::json_value::program_json_string_with_defs(&client)));
     Ok(())
 }
 
