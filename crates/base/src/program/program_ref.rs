@@ -17,6 +17,12 @@ impl ProgramDigest {
         crate::def_refs::digest_scope(|| crate::def_refs::sha256_of(schema)).map(ProgramDigest)
     }
 
+    /// The hash of a program handed over as its value, taken without reading it back into a schema. It names that value;
+    /// it is not [`Self::of`] of the schema the value reads as.
+    pub fn of_value(program: &crate::value::Value) -> Result<Self, serde_json::Error> {
+        crate::def_refs::digest_scope(|| crate::def_refs::sha256_of(program)).map(ProgramDigest)
+    }
+
     /// The lowercase hex text a wire carries.
     pub fn to_hex(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()

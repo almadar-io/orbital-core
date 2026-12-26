@@ -763,11 +763,9 @@ fn list_opened_guest(
     }
 }
 
-/// The client program a split guest's viewer loads, its digest and its compiled islands.
+/// The client program a split guest's viewer loads, the digest of that value and its compiled islands.
 fn add_client_fields(fields: &mut ValueMap, client: Value, client_islands: Option<Value>) -> Result<(), AgentPortFailure> {
-    let document = orbital_core_base::intern::scope(|| orbital_core_base::value_deserialize::from_value::<OrbitalSchema>(&client))
-        .map_err(|e| failure(format!("program/open: the client program: {e}")))?;
-    let digest = orbital_core_base::program_ref::ProgramDigest::of(&document).map_err(|e| failure(format!("program/open: {e}")))?;
+    let digest = orbital_core_base::program_ref::ProgramDigest::of_value(&client).map_err(|e| failure(format!("program/open: {e}")))?;
     fields.insert("clientDigest".into(), Value::string(digest.to_hex()));
     if let Some(islands) = client_islands.filter(|islands| !matches!(islands, Value::Null)) {
         fields.insert("islands".into(), islands);

@@ -300,9 +300,9 @@ pub struct LiveFrame {
 
 impl LiveFrame {
     /// The `program/live` frame `client` receives at `now_ms`: the item's [`LiveBroadcastItem::stream_value`] with
-    /// its `id`.
+    /// its `id`; a dispatch is `{ type, text, id }`, its request and response only in `text`.
     pub fn value(&self, client: &str, now_ms: f64) -> Value {
-        let written = self.item.written_stream_value(now_ms);
+        let written = self.item.written_session_value(now_ms);
         let frame = or_resync(written, Some(&self.id), Some(client), || resync_stream_value(now_ms));
         let Value::Object(fields) = frame else { return frame };
         let mut fields = orbital_core_base::value::ValueMap::clone(&fields);
@@ -329,6 +329,15 @@ impl LiveBroadcastItem {
     /// The guest-host wire item that tells the host's reader to reseed: `{ kind: resync, type: resync }`.
     pub fn host_resync() -> Value {
         Value::object(orbital_core_base::value::ValueMap::from_iter([("kind".into(), Value::string("resync")), ("type".into(), Value::string("resync"))]))
+    }
+
+    /// What a session's stream carries: a dispatch is written once, as `text`, and not also copied into fields.
+    fn written_session_value(&self, now_ms: f64) -> Result<Value, ValueSerializeError> {
+        if self.dispatch.is_none() {
+            return self.written_stream_value(now_ms);
+        }
+        let frame = Value::object(orbital_core_base::value::ValueMap::from_iter([("type".into(), Value::string("dispatch"))]));
+        Ok(self.with_feed_text(frame, false, now_ms))
     }
 
     fn written_stream_value(&self, now_ms: f64) -> Result<Value, ValueSerializeError> {
@@ -1343,6 +1352,20 @@ mod tests {
         let Value::Object(fields) = frame.value("c1", 0.0) else { panic!("an object frame") };
         assert_eq!(fields.get("id").and_then(Value::as_str), Some(frame.id.as_str()));
         assert_eq!(fields.get("event").and_then(Value::as_str), Some("ONE"));
+    }
+
+    #[test]
+    fn a_sessions_stream_carries_a_dispatch_once_as_text() {
+        let response = orbital_core_base::json_value::from_json_value(&serde_json::json!({ "success": true, "states": { "Board": "shown" } })).unwrap();
+        let item = LiveBroadcastItem::dispatched("Shop".into(), "Board", "GO", &Value::Null, "", response, "c1");
+        let kept = item.stream_value(0.0);
+        assert!(kept.get("request").is_some() && kept.get("response").is_some(), "control: a host's sink still reads both: {kept:?}");
+        let Value::Object(fields) = LiveFrame { id: "b-1".into(), item }.value("c1", 0.0) else { panic!("an object frame") };
+        let mut names: Vec<&str> = fields.keys().map(|key| key.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["id", "text", "type"]);
+        let text: serde_json::Value = serde_json::from_str(fields.get("text").and_then(Value::as_str).unwrap()).unwrap();
+        assert_eq!(text["response"]["states"]["Board"], "shown", "{text}");
     }
 
     fn take(frames: &mut LiveFrames, cursor: &mut u64) -> Option<(String, String)> {
