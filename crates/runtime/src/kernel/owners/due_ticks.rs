@@ -329,8 +329,7 @@ impl OwnerPool {
     fn session_tick_open(&self, session: &str, tick: &(String, String)) -> bool {
         let process = ProcessId::viewer(session);
         let work = Work::Tick(tick.0.clone(), tick.1.clone());
-        let queued = self.procs.with(&process, |proc| proc.messages().any(|message| message.origin().part_of(&work))).unwrap_or(false);
-        queued || self.parked.lock().turns.iter().any(|parked| parked.who == process && !parked.turn.abandoned && parked.turn.origin.part_of(&work))
+        self.procs.with(&process, |proc| proc.messages().any(|message| message.origin().part_of(&work)) || proc.parked.iter().any(|parked| !parked.turn.abandoned && parked.turn.origin.part_of(&work))).unwrap_or(false)
     }
 
     /// Everything `tick`'s firing rests on: what the program's process, the parked chains of the firing and the processes
@@ -338,10 +337,8 @@ impl OwnerPool {
     fn behind(&self, tick: &(String, String)) -> Vec<Work> {
         let tick_work = Work::Tick(tick.0.clone(), tick.1.clone());
         let mut works = self.works_waited_by(&ProcessId::Program);
-        for parked in self.parked.lock().turns.iter().filter(|parked| parked.turn.origin.part_of(&tick_work)) {
-            works.extend(Self::waited(&parked.turn.continuation));
-        }
         self.procs.each(|_, proc| {
+            works.extend(proc.waited_by_turns_of(&tick_work));
             if self.holds_part_of(proc, tick) {
                 works.extend(proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()));
             }
@@ -363,11 +360,7 @@ impl OwnerPool {
             if asker.origin.part_of(&tick_work) || behind.iter().any(|work| asker.origin.part_of(work)) {
                 return false;
             }
-            let id = {
-                let mut parked = self.parked.lock();
-                parked.next += 1;
-                parked.next - 1
-            };
+            let id = self.next_wait();
             asker.wait = Some((id, tick.clone()));
             let process = asker.process.clone();
             let mut on = vec![tick_work];

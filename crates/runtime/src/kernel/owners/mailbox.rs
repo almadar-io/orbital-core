@@ -418,6 +418,8 @@ pub(super) struct Proc {
     /// The mailboxes whose queued completion waits for `held` to reach zero: each read "held" under this lock and listed
     /// itself in the same critical section, so the release that empties `held` wakes exactly these. None until one reads.
     pub(super) hold_waiters: Option<Box<hashbrown::HashSet<ProcessId>>>,
+    /// Its turns parked on calls (P5-4): each goes to the front of `queue` once its call's reply lands.
+    pub(super) parked: Vec<super::parked::ParkedTurn>,
     /// Set under the process's lock before it leaves the table: a finder holding it looks again.
     pub(super) dead: bool,
     /// The instances parked called units hold (P-058 L2): no call to one runs until its unit's rest has run.
@@ -474,13 +476,13 @@ pub(super) struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false }
     }
 
     /// Empty a kept mailbox that holds and runs nothing, to what a mailbox made anew holds. Its wake count moves on, so a
     /// reader that looked before sees its facts are stale; a runnable still holding its rank cell reads the last rank.
     fn empty(&mut self) {
-        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _ } = self;
+        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _ } = self;
         queue.clear();
         *ahead = 0;
         opener_mail.clear();
@@ -489,6 +491,7 @@ impl Proc {
         rank.store(RANK_LAST, std::sync::atomic::Ordering::Release);
         *held = 0;
         *hold_waiters = None;
+        parked.clear();
         instances.clear();
         waits.clear();
         *seq = 0;
@@ -644,11 +647,22 @@ impl Proc {
 
     /// Whether the process holds mail, runs a message, or has a turn parked, asking or starting: work of its own.
     fn busy(&self) -> bool {
-        !self.queue.is_empty() || !self.opener_mail.is_empty() || self.queued || self.held != 0 || self.asking != 0 || self.starting != 0 || !self.instances.is_empty()
+        !self.queue.is_empty() || !self.opener_mail.is_empty() || self.queued || self.held != 0 || self.asking != 0 || self.starting != 0 || !self.instances.is_empty() || self.waits_parked()
+    }
+
+    /// Whether a turn of this process waits parked. A turn whose session ended waits only to end its store calls and is not
+    /// work of the process any more.
+    pub(super) fn waits_parked(&self) -> bool {
+        self.parked.iter().any(|parked| !parked.turn.abandoned)
+    }
+
+    /// What this process's parked turns of `work` wait on.
+    pub(super) fn waited_by_turns_of<'a>(&'a self, work: &'a Work) -> impl Iterator<Item = Work> + 'a {
+        self.parked.iter().filter(|parked| parked.turn.origin.part_of(work)).flat_map(|parked| OwnerPool::waited(&parked.turn.continuation))
     }
 
     fn idle(&self) -> bool {
-        !self.busy() && !self.created && self.monitors.is_empty()
+        !self.busy() && !self.created && self.monitors.is_empty() && self.parked.is_empty()
     }
 }
 

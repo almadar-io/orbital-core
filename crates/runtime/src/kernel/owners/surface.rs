@@ -80,7 +80,7 @@ impl OwnerPool {
         let place_ids = (0..count).map(|_| super::NEXT_KERNEL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).collect();
         let runner: std::sync::Weak<dyn OwnerRunner> = std::sync::Weak::<super::here_runner::HereRunner>::new();
         let id = NEXT_POOL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), follows: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), guest_name: Default::default(), record: Default::default(), calls: Default::default(), calls_open: Default::default(), id, due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), parked: Default::default(), askers: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default(), spare_turns: Default::default(), program_work: Origin::root().also(Work::Program), trace })
+        Arc::new(OwnerPool { place_ids, sessions, procs: Default::default(), threads: std::sync::atomic::AtomicBool::new(false), follows: std::sync::atomic::AtomicBool::new(false), program, runner: orbital_core_base::sync::RwLock::new(runner), guest_name: Default::default(), record: Default::default(), calls: Default::default(), calls_open: Default::default(), id, due_ticks: Default::default(), sends_refused: Default::default(), viewer_dispatches: Default::default(), waits_made: Default::default(), askers: Default::default(), turns: Default::default(), parks: Default::default(), park_log: Default::default(), held_for_opener: Default::default(), spare_turns: Default::default(), program_work: Origin::root().also(Work::Program), trace })
     }
 
     /// This pool's identity among the pools of the process.
@@ -140,9 +140,8 @@ impl OwnerPool {
     /// Whether a turn of `session` waits on a call or a host ask, or its rest waits to run: the session is not quiet
     /// (EXEC-DIST-9).
     fn session_waits(&self, session: &str) -> bool {
-        let who = ProcessId::viewer(session);
-        let held = self.procs.with(&who, |proc| proc.occupied() || proc.messages().any(|message| matches!(message, OwnerMessage::Continue(..)))).unwrap_or(false);
-        held || self.parked.lock().turns.iter().any(|parked| parked.who == who && !parked.turn.abandoned)
+        let waits = |proc: &mut Proc| proc.occupied() || proc.waits_parked() || proc.messages().any(|message| matches!(message, OwnerMessage::Continue(..)));
+        self.procs.with(&ProcessId::viewer(session), waits).unwrap_or(false)
     }
 
     /// Whether a parked turn holds the program's mailbox (P-058 L1).
@@ -154,12 +153,8 @@ impl OwnerPool {
     /// directly (a completion of its row's ask): the program has work no open call shows.
     fn busy(&self) -> bool {
         let mut any = false;
-        self.procs.each(|_, proc| any |= proc.queued || !proc.queue.is_empty() || proc.asking > 0);
-        if any || self.viewer_dispatches.open() > 0 {
-            return true;
-        }
-        let parked = self.parked.lock();
-        !parked.turns.is_empty() || parked.waking > 0
+        self.procs.each(|_, proc| any |= proc.queued || !proc.queue.is_empty() || proc.asking > 0 || !proc.parked.is_empty());
+        any || self.viewer_dispatches.open() > 0
     }
 }
 

@@ -702,3 +702,98 @@ fn control_an_unkeyed_dispatch_into_the_process_that_waits_on_it_is_still_refuse
         assert!(note(&served, "Seeder", None).contains(REFUSAL), "{}", note(&served, "Seeder", None));
     });
 }
+
+/// `Line` k1's `GO` runs a 500 ms `os/wait`, which makes the row ask, then `then`; `PING` calls k1 meanwhile.
+fn called_while_asking(then: Vec<Json>) -> (Served, Reply, Reply) {
+    let mut go = vec![json!(["os/wait", 500, { "emit": { "success": "SLEPT", "failure": "REFUSED" } }])];
+    go.extend(then);
+    let served = ticked(Json::Array(go), json!([]), json!(["set", "@entity.count", 1]), waiting("Rows", "Mirror"));
+    assert!(served.kernel.hand_tick_out("Pulse", "beat"));
+    let row = post(&served, "Line", Some("k1"), "GO", json!({}));
+    settle();
+    let ping = post(&served, "Pulse", None, "PING", json!({}));
+    (served, row, ping)
+}
+
+// The call is queued before the tick wait exists: recording the wait must reach it.
+#[test]
+fn a_call_queued_before_its_target_waits_on_an_asked_tick_is_refused() {
+    bounded(|| {
+        let (served, row, ping) = called_while_asking(vec![ask_tick()]);
+        let told = format!("{:?}", ping.recv_timeout(INNER).expect("the queued call is refused"));
+        assert!(told.contains(REFUSAL), "{told}");
+        served.kernel.tick_handed_back("Pulse", "beat");
+        answered(&row, "k1's GO");
+    });
+}
+
+#[test]
+fn control_a_call_queued_behind_an_asking_row_that_waits_on_no_tick_is_answered() {
+    bounded(|| {
+        let (served, row, ping) = called_while_asking(Vec::new());
+        answered(&row, "k1's GO");
+        answered(&ping, "the queued PING");
+        until("PING stepped k1", || field(&served, "Line", Some("k1"), "count") == json!(1));
+        served.kernel.tick_handed_back("Pulse", "beat");
+    });
+}
+
+/// Program ticks `Pulse.beat` and `Echo.ring`, each on its own trait. `beat` asks a tick pass; `ring`'s firing is held on
+/// a stored read until the test completes its driver's `os/wait`, then runs `then`. Each trait notes its own pass's answer.
+fn two_ticks(then: Json) -> Served {
+    let ticking = |name: &str, entity: &str, tick: &str, effects: Json| {
+        json!({ "name": format!("{name}s"),
+            "entity": { "name": entity, "persistence": "runtime", "fields": [
+                { "name": "id", "type": "string" }, { "name": "note", "type": "string", "default": "" }] },
+            "traits": [{ "name": name, "linkedEntity": entity,
+                "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "TICKED", "effects": [["set", "@entity.note", "ticked"]] },
+                    { "from": "idle", "to": "idle", "event": "REFUSED", "effects": [["set", "@entity.note", "@payload.error"]] },
+                    { "from": "idle", "to": "idle", "event": "GOT" },
+                    { "from": "idle", "to": "idle", "event": "MISSED" }] },
+                "ticks": [{ "name": tick, "interval": 1, "runsInBackground": true, "effects": effects }] }],
+            "pages": [{ "name": format!("{name}Page"), "path": "", "protocol": "boot", "traits": [{ "ref": name }] }] })
+    };
+    let read = json!(["fetch", "Ticket", { "id": "t1", "emit": { "success": "GOT", "failure": "MISSED" } }]);
+    let served = serve(program(vec![
+        stored("Ticket", "Rows"),
+        ticking("Pulse", "Tock", "beat", json!([ask_tick()])),
+        ticking("Echo", "Chime", "ring", json!([read, then])),
+        waiting("Rows", "Mirror"),
+    ]));
+    let noon = || orbital_core_runtime::tick_clock::Calendar::at(43_200_000);
+    assert!(served.kernel.due_ticks_at(0, noon).is_empty(), "the first pass only captures the clock");
+    past_interval(&served);
+    let kernel = Arc::clone(&served.kernel);
+    std::thread::spawn(move || kernel.send_due_tick("Pulse", "beat"));
+    asks(&served, 1);
+    // Both intervals pass before `ring` asks, so its own pass finds `beat` due.
+    settle();
+    assert!(note(&served, "Pulse", None).is_empty(), "beat's pass did not wait for ring");
+    complete(&served, 0);
+    until("beat's pass was answered", || !note(&served, "Pulse", None).is_empty());
+    served
+}
+
+// EXEC-CONC-14: `beat` waits for `ring`, so `ring`'s wait for `beat` would close the cycle and is refused; `beat`'s stands.
+#[test]
+fn of_two_ticks_that_wait_on_each_other_the_second_wait_is_refused() {
+    bounded(|| {
+        let served = two_ticks(ask_tick());
+        let echo = note(&served, "Echo", None);
+        assert!(echo.contains("Pulse.beat: self-wait") && echo.contains(REFUSAL), "{echo}");
+        let pulse = note(&served, "Pulse", None);
+        assert!(!pulse.contains("Echo.ring"), "the first wait was refused too: {pulse}");
+    });
+}
+
+#[test]
+fn control_a_tick_waiting_on_a_tick_that_waits_on_nothing_is_not_refused_for_it() {
+    bounded(|| {
+        let served = two_ticks(json!(["set", "@entity.note", "rang"]));
+        assert_eq!(note(&served, "Echo", None), "rang");
+        let pulse = note(&served, "Pulse", None);
+        // `beat` is part of its own firing, so its pass still names itself and only itself.
+        assert!(pulse.contains("Pulse.beat: self-wait") && !pulse.contains("Echo.ring"), "{pulse}");
+    });
+}

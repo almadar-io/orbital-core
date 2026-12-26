@@ -189,7 +189,7 @@ impl crate::kernel::Turn<'_> {
             c.journal = end.journal;
             c.store = match self.store_driver_run(&ask) {
                 Ok(driver) => {
-                    let call = self.kernel().store_calls.own(&ask);
+                    let call = self.kernel().store_calls.own(&ask, self.running_process());
                     Some(Box::new(self.kernel().store_leg(ask, driver, None, call, self.envelope(), self.origin())))
                 }
                 Err(message) => {

@@ -83,7 +83,7 @@ impl OwnerPool {
                 })
                 .collect()
         };
-        on.extend(calls.into_iter().filter(|slot| !slot.ready()).map(|slot| Work::Call(slot.serial())));
+        on.extend(calls.into_iter().filter(|slot| !slot.ready()).filter_map(|slot| slot.work()));
         on
     }
 
@@ -98,10 +98,12 @@ impl OwnerPool {
             refused.extend(self.wait_on(process, id, on.clone()));
         }
         // A caller parked on a call this turn is part of now waits, through it, on what this turn waits on.
-        if parked.rests() && on.iter().any(Work::rests) {
-            let callers: Vec<ProcessId> = self.parked.lock().turns.iter().filter(|caller| caller.turn.origin != *parked && Self::waited(&caller.turn.continuation).iter().any(|work| parked.part_of(work))).map(|caller| caller.who.clone()).collect();
-            for caller in &callers {
-                refused.extend(self.sweep_resting(caller));
+        if on.iter().any(Work::rests) {
+            for caller in self.askers_of(parked) {
+                let waits = |proc: &mut Proc| proc.parked.iter().any(|caller| caller.turn.origin != *parked && Self::waited(&caller.turn.continuation).iter().any(|work| parked.part_of(work)));
+                if self.procs.with(&caller, waits).unwrap_or(false) {
+                    refused.extend(self.sweep_resting(&caller));
+                }
             }
         }
         let askers = self.askers.lock();
@@ -116,6 +118,29 @@ impl OwnerPool {
             }
         }
         refused
+    }
+
+    /// The processes that asked the calls among `works`: each call names its own.
+    fn askers_of(&self, works: &Origin) -> Vec<ProcessId> {
+        let mut askers: Vec<ProcessId> = Vec::new();
+        for work in works.resting() {
+            let asked = match work {
+                Work::Call(call) => vec![call.caller().clone()],
+                Work::Frame(frame) => self.program.upgrade().map(|program| program.store_calls.askers(frame)).unwrap_or_default(),
+                Work::Program | Work::Tick(..) | Work::Ask(_) => Vec::new(),
+            };
+            for process in asked {
+                if !askers.contains(&process) {
+                    askers.push(process);
+                }
+            }
+        }
+        askers
+    }
+
+    /// The number the next wait goes by.
+    pub(super) fn next_wait(&self) -> u64 {
+        self.waits_made.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(super) fn forget_wait<'a>(&self, id: u64, holders: impl Iterator<Item = &'a ProcessId>) {
@@ -172,11 +197,7 @@ impl OwnerPool {
     /// wait on what it is parked on until the guard drops, as a parked turn's do.
     pub(in crate::kernel) fn wait_holding(self: &Arc<Self>, run: &crate::resumable::DispatchContinuation, session: Option<&SessionCallTurn>, parked: &Origin) -> WaitHolding {
         let holders: Vec<ProcessId> = run.host_hold.as_deref().into_iter().chain(session).map(|held| held.process.clone()).collect();
-        let id = {
-            let mut parked = self.parked.lock();
-            parked.next += 1;
-            parked.next - 1
-        };
+        let id = self.next_wait();
         self.refuse_all(self.record_wait(id, &holders, Self::waited(run), parked));
         WaitHolding { pool: Arc::clone(self), id, holders }
     }
@@ -233,6 +254,11 @@ impl OwnerPool {
         Some(proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect())
     }
 
+    /// What the turns of `work` parked in `process` wait on.
+    fn waited_by_turns_of(&self, process: &ProcessId, work: &Work) -> Vec<Work> {
+        self.procs.with(process, |proc| proc.waited_by_turns_of(work).collect()).unwrap_or_default()
+    }
+
     pub(super) fn works_waited_by(&self, process: &ProcessId) -> Vec<Work> {
         self.procs.with(process, |proc| proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()).collect()).unwrap_or_default()
     }
@@ -258,7 +284,7 @@ impl OwnerPool {
             let work = works[at].clone();
             let more = match &work {
                 Work::Frame(frame) => self.works_waited_by(&ProcessId::StoreCall(Arc::clone(frame))),
-                Work::Call(_) => self.parked.lock().turns.iter().filter(|parked| parked.turn.origin.part_of(&work)).flat_map(|parked| Self::waited(&parked.turn.continuation)).collect(),
+                Work::Call(call) => call.waits_in().iter().flat_map(|process| self.waited_by_turns_of(process, &work)).collect(),
                 Work::Program | Work::Tick(..) | Work::Ask(_) => Vec::new(),
             };
             for next in more {

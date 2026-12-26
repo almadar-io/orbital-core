@@ -4896,6 +4896,203 @@ mod program_context_tests {
         assert!(child.kernel.os_grants().exec_allows("parent-only"));
         assert_eq!(parent.get_state("AppTrait", None), "done");
     }
+
+    fn none_asking(server: &EmbeddedServer) -> bool {
+        server.kernel.mailboxes().iter().all(|mailbox| !mailbox.3)
+    }
+
+    #[test]
+    fn an_answer_after_the_asking_session_ended_reaches_nobody_and_frees_the_ask() {
+        bounded(|| {
+            let server = asking_for_ana();
+            let (flight, requests) = awaiting(server.start("Main", ana_request()));
+            assert!(!none_asking(&server), "control: the session's process is asking");
+            server.kernel.free_session("ana");
+            let refused = server.resume(flight, random_replies(requests)).expect_err("the session ended");
+            assert_eq!(refused.code, orbital_core_base::failure::SessionRefusal::Ended.refusal().code);
+            server.kernel.settle_host_work();
+            assert_eq!(server.in_flight(), 0);
+            assert!(none_asking(&server), "the ask is still held");
+        });
+    }
+
+    #[test]
+    fn control_an_answer_while_the_asking_session_lives_is_taken() {
+        bounded(|| {
+            let server = asking_for_ana();
+            let (flight, requests) = awaiting(server.start("Main", ana_request()));
+            ran(server.resume(flight, random_replies(requests)));
+            assert!(none_asking(&server));
+        });
+    }
+
+    #[test]
+    fn an_ask_the_host_abandons_ends_its_turn_and_the_work_behind_it_runs() {
+        bounded(|| {
+            let server = asking_for_ana();
+            let (flight, requests) = awaiting(server.start("Main", ana_request()));
+            queued(server.start("Main", ana_request()));
+            assert!(server.abandon(flight));
+            let (_, progress) = server.next().expect("the request behind the abandoned one runs");
+            awaiting(progress);
+            assert!(server.resume(flight, random_replies(requests)).is_err(), "the abandoned flight took an answer");
+            assert!(!server.abandon(flight), "a flight is abandoned once");
+        });
+    }
+
+    #[test]
+    fn control_work_behind_an_ask_the_host_keeps_does_not_run() {
+        bounded(|| {
+            let server = asking_for_ana();
+            awaiting(server.start("Main", ana_request()));
+            queued(server.start("Main", ana_request()));
+            server.kernel.settle_host_work();
+            assert!(server.next().is_none());
+        });
+    }
+
+    #[test]
+    fn an_abandoned_target_ask_answers_its_caller_with_the_failure_route() {
+        bounded(|| {
+            let server = self_dispatching(keyed_hit(), json!([["random-bytes", 2, { "emit": { "success": "OK", "failure": "BAD" } }]]));
+            start_keyed(&server);
+            let (_, progress) = server.next().expect("the target's ask");
+            let (flight, _) = awaiting(progress);
+            assert!(server.abandon(flight));
+            server.kernel.settle_host_work();
+            assert_eq!(completions(&server), ["REFUSED"]);
+        });
+    }
+
+    #[test]
+    fn control_an_answered_target_ask_answers_its_caller_with_the_success_route() {
+        bounded(|| {
+            let server = self_dispatching(keyed_hit(), json!([["random-bytes", 2, { "emit": { "success": "OK", "failure": "BAD" } }]]));
+            start_keyed(&server);
+            let (_, progress) = server.next().expect("the target's ask");
+            let (flight, requests) = awaiting(progress);
+            server.resume(flight, random_replies(requests)).unwrap();
+            server.kernel.settle_host_work();
+            assert_eq!(completions(&server), ["DONE"]);
+        });
+    }
+
+    #[test]
+    fn an_answer_given_twice_is_taken_once() {
+        bounded(|| {
+            let server = asking_for_ana();
+            let (flight, requests) = awaiting(server.start("Main", ana_request()));
+            ran(server.resume(flight, random_replies(requests.clone())));
+            assert!(server.resume(flight, random_replies(requests)).is_err(), "the second answer was taken");
+            assert!(server.next().is_none());
+            assert!(none_asking(&server));
+        });
+    }
+
+    /// `GO` makes a keyed call, which holds nothing; `ASK` an unkeyed ask, which holds its process; `STOP` cancels `GO`'s key.
+    fn keyed_and_holding() -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "App", "typeContractVersion": 1, "orbitals": [{
+                "name": "Main",
+                "entity": { "name": "Doc", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{ "name": "AppTrait", "linkedEntity": "Doc", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }, { "name": "done" }, { "name": "failed" }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "GO", "effects": [routed_call(json!({ "key": "job" }))] },
+                        { "from": "idle", "to": "idle", "event": "ASK", "effects": [["random-bytes", 2, { "emit": { "success": "GOT", "failure": "BAD" } }]] },
+                        { "from": "idle", "to": "idle", "event": "STOP", "effects": [["cancel-call", "job"]] },
+                        { "from": "idle", "to": "idle", "event": "GOT" },
+                        { "from": "idle", "to": "done", "event": "OK" },
+                        { "from": "idle", "to": "failed", "event": "BAD" }
+                    ] } }]
+            }]
+        }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        mounted(&server, "ana");
+        server
+    }
+
+    fn event_of(client: &str, event: &str) -> EventRequest {
+        EventRequest { event: event.to_string(), target_trait: Some("AppTrait".to_string()), client_id: Some(client.to_string()), ..Default::default() }
+    }
+
+    fn served_ok(asks: &[PendingRequest]) -> Vec<IoReply> {
+        asks.iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Service(Ok(Value::Null)) }).collect()
+    }
+
+    #[test]
+    fn an_answer_queued_behind_a_holding_turn_is_taken_once_and_not_lost() {
+        bounded(|| {
+            let server = keyed_and_holding();
+            let (first, first_asks) = awaiting(server.start("Main", event_of("ana", "GO")));
+            assert!(!server.holds_process(first), "control: a keyed ask holds nothing");
+            let (second, second_asks) = awaiting(server.start("Main", event_of("ana", "ASK")));
+            assert!(server.holds_process(second));
+            queued(server.resume(first, served_ok(&first_asks)));
+            assert!(server.resume(first, served_ok(&first_asks)).is_err(), "the second answer was taken");
+            assert_eq!(state_of_ana(&server), "idle", "the answer ran beside the holding turn");
+            assert!(matches!(server.resume(second, random_replies(second_asks)), Ok(ServerProgress::Done(_))));
+            let (_, progress) = server.next().expect("the queued answer resumes");
+            assert!(matches!(progress, Ok(ServerProgress::Done(_))), "{progress:?}");
+            assert_eq!(state_of_ana(&server), "done");
+            assert_eq!(server.in_flight(), 0);
+        });
+    }
+
+    #[test]
+    fn an_answer_after_a_cancel_of_its_call_is_taken_and_leaves_nothing_open() {
+        bounded(|| {
+            let server = keyed_and_holding();
+            let (first, first_asks) = awaiting(server.start("Main", event_of("ana", "GO")));
+            let (stop, stop_asks) = awaiting(server.start("Main", event_of("ana", "STOP")));
+            let cancelled = stop_asks.iter().map(|pending| IoReply { id: pending.id, answer: IoAnswer::Cancelled(Ok(())) }).collect();
+            server.resume(stop, cancelled).unwrap();
+            server.resume(first, served_ok(&first_asks)).expect("the late answer is taken");
+            while server.next().is_some() {}
+            assert_eq!(server.in_flight(), 0);
+            assert!(server.kernel.pending_asks().is_empty());
+            assert!(none_asking(&server));
+            // Pins today's answer: the cancel reaches the host, not the turn already parked on the reply.
+            assert_eq!(state_of_ana(&server), "done");
+        });
+    }
+
+    #[test]
+    fn answering_one_keyed_ask_resumes_no_other_parked_session() {
+        bounded(|| {
+            let server = keyed_and_holding();
+            let others: Vec<String> = (0..40).map(|at| format!("c{at}")).collect();
+            let held: Vec<(u64, Vec<PendingRequest>)> = others
+                .iter()
+                .map(|client| {
+                    mounted(&server, client);
+                    awaiting(server.start("Main", event_of(client, "ASK")))
+                })
+                .collect();
+            let (keyed, asks) = awaiting(server.start("Main", event_of("ana", "GO")));
+            assert!(matches!(server.resume(keyed, served_ok(&asks)), Ok(ServerProgress::Done(_))));
+            assert_eq!(state_of_ana(&server), "done");
+            assert!(server.next().is_none(), "another session's turn was woken");
+            assert_eq!(server.in_flight(), others.len());
+            assert!(held.iter().all(|(flight, _)| server.holds_process(*flight)));
+            for (flight, requests) in held {
+                ran(server.resume(flight, random_replies(requests)));
+            }
+            assert!(none_asking(&server));
+        });
+    }
+
+    #[test]
+    fn control_answering_one_keyed_ask_with_no_other_session_parked_resumes_it() {
+        bounded(|| {
+            let server = keyed_and_holding();
+            let (keyed, asks) = awaiting(server.start("Main", event_of("ana", "GO")));
+            assert!(matches!(server.resume(keyed, served_ok(&asks)), Ok(ServerProgress::Done(_))));
+            assert_eq!(state_of_ana(&server), "done");
+            assert_eq!(server.in_flight(), 0);
+        });
+    }
 }
 
 #[cfg(test)]

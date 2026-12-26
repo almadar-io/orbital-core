@@ -407,3 +407,52 @@ fn a_session_armed_deadline_row_ticks_emit_reaches_that_sessions_client() {
     result.expect("a sent tick is answered").expect("the tick ran");
     assert_eq!(acted_frames(&server, ["tab-1", "tab-2"]), [1, 0]);
 }
+
+/// The background beat of `Ticker` on the route page "/", with its `stepOwner` stated or not.
+fn owned_job(step_owner: Option<&str>) -> EmbeddedServer {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    let ticker = &mut program["orbitals"][0]["traits"][0];
+    ticker["ticks"][0]["runsInBackground"] = json!(true);
+    if let Some(owner) = step_owner {
+        ticker["config"] = json!({ "stepOwner": { "type": "string", "values": ["viewer", "program", "row"], "default": owner } });
+    }
+    EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap()
+}
+
+/// How often the beat ran by its own clock, over two intervals, driven only at the instants the kernel names.
+fn beats_unattended(server: &EmbeddedServer) -> usize {
+    server.drive_due(0);
+    let mut beats = 0;
+    for now in [10, 20] {
+        if server.kernel().next_wake_in_ms(now - 10).is_none() {
+            continue;
+        }
+        for request in server.drive_due(now).requests.remove("Source").into_iter().flatten() {
+            let ServerProgress::Done(response) = server.start("Source", request).unwrap() else { panic!("the fixture asks the host for nothing") };
+            beats += response.emitted_events.iter().filter(|emitted| emitted.event == "PULSED").count();
+        }
+    }
+    beats
+}
+
+// EXEC-OWNER-1: the stated owner wins over the page, so the job runs from the program's start with no client ever there.
+#[test]
+fn a_background_job_that_states_the_program_as_its_owner_runs_with_no_client_ever_there() {
+    assert_eq!(beats_unattended(&owned_job(Some("program"))), 2, "one beat per interval");
+}
+
+#[test]
+fn control_the_same_job_with_no_stated_owner_waits_for_a_viewer() {
+    assert_eq!(beats_unattended(&owned_job(None)), 0);
+}
+
+#[test]
+fn a_program_owned_job_still_beats_once_while_and_after_a_client_had_its_page_open() {
+    let server = owned_job(Some("program"));
+    server.mount_client("tab-1", "Source", vec!["Ticker".to_string()]);
+    let stream = server.open_live_stream("tab-1", None).expect("the client opens its stream");
+    assert_eq!(beats_unattended(&server), 2, "one instance, not one per viewer");
+    assert!(server.close_live_stream(stream));
+    let request = server.drive_due(30).requests.remove("Source").and_then(|mut ticks| ticks.pop()).expect("the beat after the client left");
+    assert!(matches!(server.start("Source", request).unwrap(), ServerProgress::Done(_)));
+}

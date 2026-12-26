@@ -624,7 +624,7 @@ impl crate::kernel::Turn<'_> {
                             held.lock().extend(traits);
                         }
                         let origin = self.origin();
-                        let call = self.kernel().store_calls.call_for(&ask, &origin, |frame| self.kernel().owner_pool().join_closes_cycle(frame, &origin));
+                        let call = self.kernel().store_calls.call_for(&ask, &origin, self.running_process(), |frame| self.kernel().owner_pool().join_closes_cycle(frame, &origin));
                         if call.follows() {
                             legs.push_back(StoreLeg { ask, driver: None, seed: None, call, round: None });
                             continue;
@@ -978,7 +978,7 @@ impl crate::kernel::Turn<'_> {
     pub(crate) fn seed_leg_for(&self, origin: String, ask: StoreAsk) -> Option<Box<StoreLeg>> {
         match self.store_driver_run(&ask) {
             Ok(driver) => {
-                let call = self.kernel().store_calls.own(&ask);
+                let call = self.kernel().store_calls.own(&ask, self.running_process());
                 Some(Box::new(self.kernel().store_leg(ask, driver, Some(origin), call, self.envelope(), self.origin())))
             }
             Err(message) => {

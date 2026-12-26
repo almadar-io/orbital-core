@@ -96,7 +96,8 @@ impl OwnerCall {
     /// The two ends of a call `turn` sends: the callee's, and the slot its caller reads. `slot` is one of `pool`'s open
     /// calls from here on.
     pub(super) fn new(slot: CalledSlot, pool: &Arc<OwnerPool>, turn: &crate::kernel::Turn<'_>) -> (Self, Arc<CalledSlot>) {
-        let from = turn.origin().also(Work::Call(slot.serial()));
+        let (slot, call) = slot.asked_by(turn.running_process());
+        let from = turn.origin().also(call);
         let slot = pool.calls_open.open(slot);
         let callee = super::call::Callee::new(
             Arc::clone(&slot),

@@ -1171,7 +1171,23 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: latent.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-733`
+Next code: `G-ORBITAL-CORE-736`
+
+- **G-ORBITAL-CORE-733** [mechanical] — A slot named only by `expects entity`, run alone, has no declared defaults at run time, so an `@intrinsic` field declared `= {}` reads null. Owner: orbital-core runtime. The compiler carries the field into the promised shape (`orbital-compiler/src/phases/inline/entity.rs`, `merge_into_expected_entity_shape`), but `entity_defaults` is filled only from inline entity refs (`kernel/registration.rs`), so `unframed_entity_under` finds none for the stand-in (`kernel/frames.rs`). Symptom: std-record-detail's model sends `DETAIL_SCENE` with `row: null` into `loadedRow`, which is refused. Reproduction: run `friday-content-studio.lolo` alone and send PiecePanelModel INIT; runtime and persistent entities give `{}` (2026-12-26; a composed app is not shown to hit it). Prevention rung: (3) verifiers: a golden on a stand-in entity that reads an intrinsic default.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-734** [architectural] — A committed `kernel/submit` step silently drops the request's `entity` seed. Owner: orbital-core runtime. `frame_isolated_step` records `frame.entity` only as `before` and returns at `if frame.keep` (`kernel/kernel_introspect.rs`), ahead of `restore_trait`. Symptom: the `.lolo` kernel steps an attached guest with `{ commit: request + entity }` (`std-kernel-dispatch.lolo`), so seeded fields are lost, the step runs on the guest's stored row and no refusal says so. Reproduction: a one-case probe 2026-12-26 with seeded `keys`/`expiresAt`: the answer's `before` holds them, its `entity` does not. Fix needs a ruling: a commit applies `entity`, or refuses it by name. Related: G-STD-895. Prevention rung: (3) verifiers: a commit with a seed whose outcome depends on it.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-735** [mechanical] — The failure for a lazy orbital that cannot be read carries the server's file path to the caller. Owner: orbital-core runtime. `FileLazySource::read` formats `{path}: {error}` with the joined server path (`kernel/lazy.rs`); that text becomes `KernelError::LazyLoad`'s reason, its Display includes it (`kernel.rs`), and the native host answers with `e.to_string()` (`orbital-shell-rust/runtime/src/runtime.rs`). Symptom: a client sees the server's directory layout. Reproduction: by reading, not run (serve a split program with a `lazy/` file removed and open its page). Fix: log the path, answer with the orbital name and a fixed reason. Prevention rung: (3) verifiers: a missing-lazy-file case asserting the message holds no path.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
 
 - **G-ORBITAL-CORE-728** [architectural] — Leaving a page does not end all its work. Owner: orbital-core runtime (`kernel/registration.rs` `leave_page_for`, client kernel). By reading (leavepage.md, leave/review*.md). Occurrences: (1) an unkeyed ask holds its session, so the page that would end it waits, and its answer still reaches the left page's trait; (2) in a browser's own kernel a keyed ask or server leg made before the leave still folds into the trait it names (EXEC-SEED-8 "Not yet"); any client fix must also cover legs with no flight and a new mount of the same page (leave/review-client.md M1, M2); (3) a guest's own keyed asks, and TS hosts with their own kernel, were not traced to the leave and have no test; (4) a host that registers no `SessionPending` (all but orbital-shell-rust) runs the ended call to completion, and a new ask under the same key can have its answer refused as the old one; (5) `mount.awaiting`, `mount.held`, sockets and GPU resources of the left traits are not cleared. Prevention rung: (3) verifiers: exec_conc leave cases per host.
   Pillar: 1. Severity: medium.
@@ -1350,6 +1366,7 @@ Next code: `G-ORBITAL-CORE-733`
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
+  Occurrence 2026-12-26 (by reading): one failed tick fails every held webhook and a fast answer waits for a slow tick. `hosts/node/src/wake-clock.ts:56-64` keeps one `failure` for the whole wake (`runtime/kernel/src/client/inbound-dispatch.ts:28-33,53-54`); `embed/server.rs:1447-1490` matches `inbound_hold`/`inbound_settle` by event name over pooled emits. The kernel already has the lineage mechanism (`kernel/reply_wait.rs:182-205`, used by shell-rust); the TS delivery's handler dispatch never begins in a wait's lineage. Needs a kernel change; recommended to wait.
 - **G-ORBITAL-CORE-637** [mechanical] — An embedded StoredServer answered "await" when a visitor's event reached a boot-placed trait; the cause is unexplained and the wasm test was moved off that path (`orbital-wasm/tests/wasm_server_api.rs`, `run_program`). Owner: orbital-core runtime (embed). Reproduction: a visitor event to a boot-placed trait on the embedded server; not diagnosed. Prevention rung: (3) the verifiers, a kernel test on the embedded server.
   Pillar: 2. Severity: medium.
   Root cause: one-off.

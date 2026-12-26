@@ -54,7 +54,7 @@ pub(super) use calls::UnitOwner;
 use mailbox::{refused_text, Deposit, HeldInstance, Owed, Proc, Procs, Queued, Slot, Turned, RANK_LAST};
 use admission::{admitted_for, CompletionFacts};
 use run::{owner_label, Unrun};
-use parked::{ParkCounts, ParkedTurns};
+use parked::ParkCounts;
 use host_asks::{Asked, Asker};
 use calls::{CallCounts, Called};
 use due_ticks::{DueTicks, Restarted, TickMail};
@@ -393,10 +393,9 @@ pub(crate) struct OwnerPool {
     sends_refused: std::sync::atomic::AtomicU64,
     /// Viewers' dispatches sent to session kernels and not answered, and the viewers with one running (P5-3).
     viewer_dispatches: super::viewer_dispatch::ViewerBook,
-    /// Dispatches parked on calls, which gave their scheduler thread back (P5-4): each goes to the front of its process's
-    /// mailbox once its call's reply lands.
-    parked: orbital_core_base::sync::Mutex<ParkedTurns>,
-    /// The turns parked on host asks. Lock order: this, then `parked` or one process; never taken under a process lock.
+    /// How many waits this pool has numbered.
+    waits_made: std::sync::atomic::AtomicU64,
+    /// The turns parked on host asks. Lock order: this, then one process; never taken under a process lock.
     askers: orbital_core_base::sync::Mutex<Vec<Asker>>,
     /// What each kernel's mailbox turns have cost, by slot: the program's, then each scheduler's.
     turns: orbital_core_base::sync::Mutex<Vec<TurnStats>>,

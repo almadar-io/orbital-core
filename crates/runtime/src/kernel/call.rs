@@ -195,6 +195,8 @@ pub(crate) struct CallSlot<T> {
     token: Option<u64>,
     /// The open calls this one is listed in, set before the call is shared ([`OpenCalls::open`]).
     listed: Option<std::sync::Weak<Listing<T>>>,
+    /// What the waits name the call by, when it is one between owners.
+    chain: Option<Arc<super::process::CallChain>>,
 }
 
 impl<T> Default for CallSlot<T> {
@@ -215,7 +217,7 @@ impl<T> Drop for CallSlot<T> {
 impl<T> CallSlot<T> {
     pub(crate) fn new(what: String, landing: Option<Landing>) -> Self {
         let serial = NEXT_CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        CallSlot { serial, state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None, listed: None }
+        CallSlot { serial, state: Mutex::new(State { reply: None, filled: false, wakes: Vec::new() }), ready: Bell::new(), what, landing, token: None, listed: None, chain: None }
     }
 
     /// The call has ended: it leaves the open calls it is listed in, with no other call looked at.
@@ -231,12 +233,20 @@ impl<T> CallSlot<T> {
         self
     }
 
-    pub(crate) fn token(&self) -> Option<u64> {
-        self.token
+    /// This slot as a call a turn of `caller` sent another owner, and the work a wait on it names.
+    pub(crate) fn asked_by(mut self, caller: super::process::ProcessId) -> (Self, super::process::Work) {
+        let chain = Arc::new(super::process::CallChain::of(self.serial, caller));
+        self.chain = Some(Arc::clone(&chain));
+        (self, super::process::Work::Call(chain))
     }
 
-    pub(crate) fn serial(&self) -> u64 {
-        self.serial
+    /// The work a wait on this call names; `None` for a call that is not between owners.
+    pub(crate) fn work(&self) -> Option<super::process::Work> {
+        self.chain.clone().map(super::process::Work::Call)
+    }
+
+    pub(crate) fn token(&self) -> Option<u64> {
+        self.token
     }
 
     pub(crate) fn what(&self) -> &str {
@@ -394,7 +404,7 @@ mod tests {
         assert_eq!(listed(), 2, "a filled call stayed listed");
         drop(dropped);
         assert_eq!(listed(), 1, "a call dropped unfilled stayed listed");
-        assert!(calls.slots.lock().contains_key(&open.serial()), "control: the open call is still listed");
+        assert!(calls.slots.lock().contains_key(&open.serial), "control: the open call is still listed");
     }
 
     #[test]
@@ -412,13 +422,13 @@ mod tests {
         let calls: OpenCalls<u32> = OpenCalls::default();
         let ended = Arc::new(Mutex::new(Vec::new()));
         let made: Vec<CallSlot<u32>> = (0..8).map(|_| CallSlot::default()).collect();
-        let serials: Vec<u64> = made.iter().map(CallSlot::serial).collect();
+        let serials: Vec<u64> = made.iter().map(|slot| slot.serial).collect();
         // Opened last-made first: the end order is the order made, not the order opened.
         let _open: Vec<Arc<CallSlot<u32>>> = made
             .into_iter()
             .rev()
             .map(|slot| {
-                let (ended, serial) = (Arc::clone(&ended), slot.serial());
+                let (ended, serial) = (Arc::clone(&ended), slot.serial);
                 slot.when_ready(Box::new(move || ended.lock().push(serial)));
                 calls.open(slot)
             })

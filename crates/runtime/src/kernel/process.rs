@@ -164,9 +164,72 @@ pub(crate) enum Work {
     /// A store call.
     Frame(Arc<str>),
     /// An owner call.
-    Call(u64),
+    Call(Arc<CallChain>),
     /// A host ask.
     Ask(AskId),
+}
+
+/// An owner call as the waits name it: who asked it, and where turns of its work are parked. It lives with the call, so
+/// what waits on a call or rests on it is found without looking at any other process.
+pub(crate) struct CallChain {
+    serial: u64,
+    /// The process whose turn sent the call.
+    caller: ProcessId,
+    /// The processes a turn of this call's work is parked in, once per turn. No other lock is taken while it is held.
+    waits_in: orbital_core_base::sync::Mutex<Vec<ProcessId>>,
+}
+
+impl CallChain {
+    pub(crate) fn of(serial: u64, caller: ProcessId) -> Self {
+        CallChain { serial, caller, waits_in: orbital_core_base::sync::Mutex::new(Vec::new()) }
+    }
+
+    pub(crate) fn caller(&self) -> &ProcessId {
+        &self.caller
+    }
+
+    /// Each process a turn of this call's work is parked in, once.
+    pub(crate) fn waits_in(&self) -> Vec<ProcessId> {
+        let mut processes: Vec<ProcessId> = Vec::new();
+        for process in self.waits_in.lock().iter() {
+            if !processes.contains(process) {
+                processes.push(process.clone());
+            }
+        }
+        processes
+    }
+
+    fn park(&self, process: &ProcessId) {
+        self.waits_in.lock().push(process.clone());
+    }
+
+    fn unpark(&self, process: &ProcessId) {
+        let mut parked = self.waits_in.lock();
+        if let Some(at) = parked.iter().position(|held| held == process) {
+            parked.swap_remove(at);
+        }
+    }
+}
+
+// A call is the one its serial names.
+impl PartialEq for CallChain {
+    fn eq(&self, other: &Self) -> bool {
+        self.serial == other.serial
+    }
+}
+
+impl Eq for CallChain {}
+
+impl std::hash::Hash for CallChain {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.serial.hash(state);
+    }
+}
+
+impl std::fmt::Debug for CallChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.serial)
+    }
 }
 
 impl Work {
@@ -201,9 +264,26 @@ impl Origin {
         self.works().contains(work)
     }
 
-    /// Whether any of these works can wait on further work.
-    pub(crate) fn rests(&self) -> bool {
-        self.works().iter().any(Work::rests)
+    /// The works of this origin that can wait on further work.
+    pub(crate) fn resting(&self) -> impl Iterator<Item = &Work> {
+        self.works().iter().filter(|work| work.rests())
+    }
+
+    /// A turn of these works parks in `process`: every call among them says so.
+    pub(crate) fn note_parked(&self, process: &ProcessId) {
+        self.calls().for_each(|call| call.park(process));
+    }
+
+    /// The turn [`Self::note_parked`] told of is parked no more.
+    pub(crate) fn note_unparked(&self, process: &ProcessId) {
+        self.calls().for_each(|call| call.unpark(process));
+    }
+
+    fn calls(&self) -> impl Iterator<Item = &CallChain> {
+        self.works().iter().filter_map(|work| match work {
+            Work::Call(call) => Some(&**call),
+            Work::Program | Work::Tick(..) | Work::Ask(_) | Work::Frame(_) => None,
+        })
     }
 
     /// What a send nobody waits on is still part of: a store frame stays open until its driver emits the reply, which the
@@ -510,10 +590,11 @@ mod tests {
     #[test]
     fn also_adds_one_work_and_leaves_the_origin_it_started_from() {
         let first = Origin::root().also(frame("a"));
-        let second = first.also(Work::Call(1));
-        assert!(second.part_of(&frame("a")) && second.part_of(&Work::Call(1)));
-        assert!(!first.part_of(&Work::Call(1)));
-        assert!(!second.part_of(&frame("b")) && !second.part_of(&Work::Call(2)));
+        let call = |serial| Work::Call(Arc::new(super::CallChain::of(serial, super::ProcessId::Program)));
+        let second = first.also(call(1));
+        assert!(second.part_of(&frame("a")) && second.part_of(&call(1)));
+        assert!(!first.part_of(&call(1)));
+        assert!(!second.part_of(&frame("b")) && !second.part_of(&call(2)));
         assert_eq!(second.also(frame("a")), second);
     }
 

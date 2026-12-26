@@ -390,7 +390,7 @@
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-held".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask);
+        let call = kernel.store_calls.own(&ask, ProcessId::Program);
         fill_mailbox(&pool, &ProcessId::Program);
         let hold = kernel.program_turn().hold_parked_owner(None);
         assert!(hold.as_ref().is_some_and(|hold| hold.process == ProcessId::Program));
@@ -706,7 +706,7 @@
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask);
+        let call = kernel.store_calls.own(&ask, ProcessId::Program);
         {
             let _hold = running_store_call(&pool, "store-full");
             fill_store_call(&pool, MAILBOX_BOUND);
@@ -1036,7 +1036,7 @@
         let row = line("k1");
         pool.procs.with_or_new(&row, |proc| proc.queued = true);
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-child".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask);
+        let call = kernel.store_calls.own(&ask, ProcessId::Program);
         let mut child = kernel.program_turn().idle_continuation();
         child.store = Some(Box::new(crate::resumable::StoreLeg { ask, driver: None, call, seed: None, round: None }));
         let mut parent = kernel.program_turn().idle_continuation();
@@ -1044,7 +1044,8 @@
         kernel.park_turn(&row_turn(&kernel, "k1"), parked_turn(parent));
         assert_eq!(kernel.parked_call_count(), 1, "the turn did not park");
         assert_eq!(pool.procs.with(&row, |proc| proc.queue.len()), Some(0), "a turn with an open child was queued");
-        pool.parked.lock().turns.clear();
+        let parked = pool.procs.with(&row, |proc| std::mem::take(&mut proc.parked));
+        drop(parked);
         pool.procs.with_or_new(&row, |proc| proc.queued = false);
     }
 
@@ -1337,7 +1338,7 @@
         let kernel = served();
         let pool = Arc::clone(kernel.owner_pool());
         let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-full".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-        let call = kernel.store_calls.own(&ask);
+        let call = kernel.store_calls.own(&ask, ProcessId::Program);
         {
             let _hold = running_store_call(&pool, "store-full");
             fill_store_call(&pool, fill);
@@ -2111,7 +2112,7 @@
         let rest = parked_turn(kernel.program_turn().idle_continuation());
         if park {
             let ask = crate::resumable::StoreAsk { driver: "Rows".into(), key: "store-child".into(), request: crate::resumable::IoRequest::ListRows { entity_type: "Ask".into(), collection: "Ask".into(), limit: None }, ensure: None };
-            let call = kernel.store_calls.own(&ask);
+            let call = kernel.store_calls.own(&ask, ProcessId::Program);
             let mut child = kernel.program_turn().idle_continuation();
             child.store = Some(Box::new(crate::resumable::StoreLeg { ask, driver: None, call: call.clone(), seed: None, round: None }));
             let mut rest = rest;

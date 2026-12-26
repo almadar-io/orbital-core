@@ -854,7 +854,7 @@ fn every_message_kind_has_one_origin() {
         hold_mailbox(&pool, &line("k1"));
         let turn = kernel.mailbox_turn(mailbox(&pool, viewer(), Some("f"), None));
         let sent = call_row(&turn, "k1").expect("the call is sent and its sender parks");
-        let call = Work::Call(sent.parked_on_owner_call().expect("parked on the call").serial());
+        let call = sent.parked_on_owner_call().expect("parked on the call").work().expect("a call between owners");
         let (_tagged, called) = taken(&pool, &line("k1"));
         assert!(matches!(called.message, OwnerMessage::Call(..)), "the row was not sent a call");
         assert_origin(&called.message, &[sent_by.clone(), call]);

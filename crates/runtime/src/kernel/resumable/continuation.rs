@@ -476,7 +476,7 @@ mod tests {
             request: IoRequest::ReadRow { entity_type: "Item".into(), id: "i1".into(), collection: "Item".into() },
             ensure: None,
         };
-        let call = kernel.store_calls.own(&ask);
+        let call = kernel.store_calls.own(&ask, crate::kernel::process::ProcessId::Program);
         let resolve = resolve_on(Some(Box::new(StoreLeg { ask, driver: Some(driver), call, seed: None, round: None })));
         assert!(matches!(resolve.awaited_call(), Some(ChildWait::Owner(awaited)) if Arc::ptr_eq(&awaited, &slot)));
         assert!(!resolve.reply_ready(), "a host would resume it in a loop");
