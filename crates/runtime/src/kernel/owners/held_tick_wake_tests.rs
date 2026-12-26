@@ -99,7 +99,7 @@
         let pool = kernel.owner_pool();
         let ask = super::process_drive::AskId::mint();
         let other = super::process_drive::AskId::mint();
-        pool.procs.with_or_new(&ProcessId::Program, |proc| proc.answering.push(ask));
+        pool.procs.with_or_new(&ProcessId::Program, |proc| proc.answering.push(ask.clone()));
         let held = pool.procs.with_or_new(&ProcessId::Program, |proc| (proc.answering.contains(&ask), proc.answering.contains(&other)));
         assert_eq!(held, (true, false));
     }
@@ -109,7 +109,7 @@
         let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(crate::entity_source::InMemoryEntityCache::new()), crate::config::KernelConfig::default());
         let held = kernel.program_turn().hold_parked_owner(None);
         let ask = super::process_drive::AskId::mint();
-        kernel.owner_pool().procs.with_or_new(&ProcessId::Program, |proc| proc.answering.push(ask));
+        kernel.owner_pool().procs.with_or_new(&ProcessId::Program, |proc| proc.answering.push(ask.clone()));
         let post = |for_ask| {
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let into = Arc::clone(&ran);

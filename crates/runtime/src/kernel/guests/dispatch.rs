@@ -71,7 +71,7 @@ pub(crate) fn run_session_later(
         outcomes: Vec::new(),
         admitted: None,
         program: session.program,
-        host: Some(HostScope { answering: *asked, scope }),
+        host: Some(HostScope { answering: asked.clone(), scope }),
     }
     .step(done)
 }

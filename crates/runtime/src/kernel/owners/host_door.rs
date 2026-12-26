@@ -185,7 +185,7 @@ impl RuntimeKernel {
         if pool.runner().is_none() {
             return drop(answer);
         }
-        if let Some(asker) = answer.for_ask.and_then(|ask| pool.asker_origin(ask)) {
+        if let Some(asker) = answer.for_ask.as_ref().and_then(|ask| pool.asker_origin(ask)) {
             answer.origin.join(&asker);
         }
         let process = host_process(session);
@@ -302,7 +302,7 @@ impl crate::kernel::Turn<'_> {
                 return Some((proc.answering.clone(), proc.queue.len()));
             }
             proc.hold_up();
-            proc.answering.push(ask);
+            proc.answering.push(ask.clone());
             None
         });
         if let Some((answering, queued)) = busy {

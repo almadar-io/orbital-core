@@ -487,7 +487,7 @@ impl ViewerReply {
     /// Once the result lands, post `then` with it to `session`'s process of `on`: it runs as that process's message,
     /// never where the result landed, and hears `Down::Ended` if it is dropped unrun.
     pub fn then_posted(self, on: Arc<RuntimeKernel>, session: Option<String>, then: AnswerThen) {
-        let for_ask = self.for_ask;
+        let for_ask = self.for_ask.clone();
         let origin = self.origin.clone();
         self.when_ready(move |reply| {
             let answer = AnswerContinuation { rest: Some((then, reply)), for_ask, origin };

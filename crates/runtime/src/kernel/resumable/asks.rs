@@ -662,7 +662,7 @@ impl Asker {
 
     /// This asker for work begun while the host answers under `answering`.
     pub(crate) fn answered_by(self, answering: &crate::kernel::Answering) -> Self {
-        Asker { answering: Some(*answering), ..self }
+        Asker { answering: Some(answering.clone()), ..self }
     }
 
     /// The host answer the ask is being answered under, when the host named one.

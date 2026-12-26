@@ -5,7 +5,7 @@
 use super::completion_route::{RouteEnd, RouteRun};
 use super::here_runner::{HereRunner, KernelAnswers};
 use super::owners::{CalledAnswer,ChildWait, HostHandle, OwnerRunner, YieldedTurn};
-use super::process::Sender;
+use super::process::{ProcessId, Sender};
 use super::viewer_dispatch::{ViewerDispatch, ViewerReplyTo, ViewerThread};
 use super::RuntimeKernel;
 use crate::resumable::{Asking, CallSite, DispatchContinuation, DispatchError, DispatchOutcomes, IoAnswer, IoReply, IoRequest, LaterDone, PendingRequest, Progress, Turn};
@@ -14,13 +14,18 @@ use std::sync::{Arc, Weak};
 
 /// The identity of one host answer: a dispatch its host sends from inside the answer names it, and the process whose
 /// work waits on the answer admits that dispatch beside the waiting work (EXEC-CONC-3). It also says whether its asker
-/// waits in place for the answer, which is no part of its identity (EXEC-CONC-14).
-#[derive(Clone, Copy, Debug)]
-pub struct AskId(u64, Sender);
+/// waits in place for the answer, and which process asked, which are no part of its identity (EXEC-CONC-14).
+#[derive(Clone, Debug)]
+pub struct AskId {
+    number: u64,
+    sender: Sender,
+    /// The process whose parked turn asked: its own record holds what the ask is part of ([`super::owners`]).
+    asker: Option<ProcessId>,
+}
 
 impl PartialEq for AskId {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.number == other.number
     }
 }
 
@@ -28,24 +33,33 @@ impl Eq for AskId {}
 
 impl core::hash::Hash for AskId {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+        self.number.hash(state);
     }
 }
 
 impl AskId {
     pub(crate) fn mint() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        AskId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), Sender::Waits)
+        AskId { number: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), sender: Sender::Waits, asker: None }
+    }
+
+    /// The ask of a turn of `process` that parks on its answer.
+    pub(crate) fn of_parked(process: ProcessId) -> Self {
+        AskId { asker: Some(process), ..Self::mint() }
+    }
+
+    pub(crate) fn asker(&self) -> Option<&ProcessId> {
+        self.asker.as_ref()
     }
 
     pub(crate) fn sender(&self) -> Sender {
-        self.1
+        self.sender
     }
 }
 
 /// What a host's answer runs under, handed to the host with the ask: which answer it is, the dispatch whose cascade waits
 /// on it, and the owner pool whose mailbox message, or parked turn, that cascade is.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Answering {
     ask: AskId,
     dispatch: Option<u64>,
@@ -66,8 +80,8 @@ impl Answering {
 
     /// This answer for work of an ask that completes later ([`IoRequest::completes_later`]): its asker waits on nothing.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub(crate) fn unwaited(self) -> Self {
-        Answering { ask: AskId(self.ask.0, Sender::DoesNotWait), ..self }
+    pub(crate) fn unwaited(&self) -> Self {
+        Answering { ask: AskId { sender: Sender::DoesNotWait, ..self.ask.clone() }, ..self.clone() }
     }
 
     /// This answer for a turn whose asks the host answers under `token`.
@@ -81,7 +95,7 @@ impl Answering {
     }
 
     pub fn ask(&self) -> AskId {
-        self.ask
+        self.ask.clone()
     }
 
     /// The dispatch whose cascade waits on this answer; `None` for an answer none waits on.

@@ -474,7 +474,7 @@
     #[test]
     fn posted_work_that_calls_the_row_waiting_for_it_is_refused_as_a_self_wait() {
         let ask = super::process_drive::AskId::mint();
-        let told = reaching_an_asking_row(ask, Some(ask), |turn| {
+        let told = reaching_an_asking_row(ask.clone(), Some(ask), |turn| {
             let _parking = super::super::scheduler::TurnBudget::arm_parking(8);
             match turn.start_dispatch("Line", Some("k1"), "WORK", Value::Null, None, None) {
                 Ok(crate::resumable::Progress::Await { continuation, .. }) => match continuation.parked_on_owner_call().and_then(|slot| slot.take()) {
@@ -491,7 +491,7 @@
     #[test]
     fn control_a_call_to_a_row_that_waits_on_other_work_is_made() {
         let (waited, other) = (super::process_drive::AskId::mint(), super::process_drive::AskId::mint());
-        assert!(matches!(call_to_an_asking_row(waited, Some(other)), Ok(UnitOwner::Call(..))));
+        assert!(matches!(call_to_an_asking_row(waited.clone(), Some(other)), Ok(UnitOwner::Call(..))));
         assert!(matches!(call_to_an_asking_row(waited, None), Ok(UnitOwner::Call(..))));
     }
 
@@ -499,9 +499,10 @@
     fn dispatch_to_a_row_waiting_for_a_tick(sender: (String, String)) -> bool {
         let kernel = keyed_rows();
         let pool = Arc::clone(kernel.owner_pool());
-        let ask = super::process_drive::AskId::mint();
+        let ask = super::process_drive::AskId::of_parked(ProcessId::Program);
         let origin = Origin::root().also(Work::Program).also(Work::Tick(sender.0, sender.1));
-        pool.askers.lock().push(Asker { ask, process: ProcessId::Program, origin, wait: None });
+        let park = super::host_asks::HostPark { ask: ask.clone(), origin, wait: None };
+        pool.procs.with_or_new(&ProcessId::Program, |proc| proc.host_parks.push(park));
         held_mailbox(&pool, &line("k1"));
         pool.procs.with(&line("k1"), |proc| proc.asking = 1);
         let (waited_trait, waited_tick) = driver_tick();
@@ -895,9 +896,9 @@
         kernel.park_turn(&kernel.mailbox_turn(parking), parked_turn(kernel.program_turn().idle_continuation()));
         let rest = pool.procs.with(&row, |proc| proc.take(0)).flatten().expect("the rest is queued");
         let resumed = pool.tagged_mailbox_turn(to, MessageKind::Other, row.clone(), &rest.message);
-        let ask = super::super::process_drive::AskId::mint();
-        let entry = pool.note_asking(&kernel.mailbox_turn(resumed), row.clone(), ask, None);
-        let may = pool.await_tick(ask, &driver_tick());
+        let ask = super::super::process_drive::AskId::of_parked(row.clone());
+        let entry = pool.note_asking(&kernel.mailbox_turn(resumed), &row, ask.clone(), None);
+        let may = pool.await_tick(&ask, &driver_tick());
         drop((entry, rest));
         pool.procs.with(&ProcessId::Program, |proc| proc.waits.clear());
         pool.procs.with(&row, |proc| proc.queued = false);
@@ -2104,7 +2105,7 @@
         pool.procs.with_or_new(&row, |proc| {
             proc.queued = true;
             proc.asking = 1;
-            proc.answering.push(ask);
+            proc.answering.push(ask.clone());
         });
         let mut mailbox = MailboxTurn::new(pool.id(), pool.place_of(&row), MessageKind::Other, row.clone());
         Arc::get_mut(&mut mailbox).expect("unshared").for_ask = admitted.then_some(ask);

@@ -139,7 +139,7 @@ pub(crate) struct SessionCallTurn {
 impl SessionCallTurn {
     /// The answer a raw run this hold keeps is made under; `None` for a hold no host run took.
     pub(crate) fn ask(&self) -> Option<super::process_drive::AskId> {
-        self.holder.as_ref().map(|(ask, _)| *ask)
+        self.holder.as_ref().map(|(ask, _)| ask.clone())
     }
 
     /// What the steps of the raw run this hold keeps run under: the answer its host's own sends are admitted by.

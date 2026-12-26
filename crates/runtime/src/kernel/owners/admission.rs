@@ -45,7 +45,7 @@ impl Behind {
 
 /// The ask the message `turn` runs was admitted for ([`OwnerMessage::for_ask`]).
 pub(super) fn admitted_for(turn: &crate::kernel::Turn<'_>) -> Option<super::process_drive::AskId> {
-    turn.mailbox().and_then(|mailbox| mailbox.for_ask)
+    turn.mailbox().and_then(|mailbox| mailbox.for_ask.clone())
 }
 
 /// The wait a host thread stands in ([`OwnerPool::wait_holding`]).
@@ -106,15 +106,17 @@ impl OwnerPool {
                 }
             }
         }
-        let askers = self.askers.lock();
-        for asker in askers.iter() {
-            let Some((wait, tick)) = &asker.wait else { continue };
+        for ask in self.due_ticks.awaited() {
+            let Some(asker) = ask.asker() else { continue };
+            let Some((wait, tick)) = self.procs.with(asker, |proc| proc.host_parks.iter().find(|park| park.ask == ask).and_then(|park| park.wait.clone())).flatten() else { continue };
             let behind = parked.part_of(&Work::Tick(tick.0.clone(), tick.1.clone()))
                 || parked.part_of(&Work::Program)
                 || holders.iter().any(|holder| matches!(holder, ProcessId::Program))
-                || self.works_waited_by(&asker.process).iter().any(|work| parked.part_of(work) || holders.iter().any(|holder| matches!((holder, work), (ProcessId::StoreCall(own), Work::Frame(frame)) if own == frame)));
-            if behind {
-                refused.extend(self.wait_on(&asker.process, *wait, on.clone()));
+                || self.works_waited_by(asker).iter().any(|work| parked.part_of(work) || holders.iter().any(|holder| matches!((holder, work), (ProcessId::StoreCall(own), Work::Frame(frame)) if own == frame)));
+            // The answer may have landed since: only a turn still parked under this wait takes the longer one.
+            let extended = behind && self.procs.with(asker, |proc| proc.extend_tick_wait(&ask, wait, &on)).unwrap_or(false);
+            if extended {
+                refused.extend(self.sweep_resting(asker));
             }
         }
         refused
@@ -208,8 +210,8 @@ impl OwnerPool {
         self.sweep_resting(process)
     }
 
-    /// Take out of `process`'s mailbox what would wait on work its waits rest on. Holds no lock while it walks. A caller
-    /// may hold the askers' lock: what is taken out keeps its hold, and [`Self::refuse_all`] lets it go off every lock.
+    /// Take out of `process`'s mailbox what would wait on work its waits rest on. Holds no lock while it walks. What is
+    /// taken out keeps its hold, and [`Self::refuse_all`] lets it go off every lock.
     pub(super) fn sweep_resting(&self, process: &ProcessId) -> Vec<(ProcessId, Queued)> {
         let mut refused = Vec::new();
         let mut behind = Behind::default();
@@ -311,7 +313,7 @@ impl OwnerPool {
     pub(super) fn admits_under_hold(&self, proc: &Proc, message: &OwnerMessage) -> bool {
         // What the thread answering an ask the process waits on sent (a dispatch, its continuation, every later piece of
         // either): the answer waits on it, as a call (EXEC-CONC-1, EXEC-CONC-3).
-        if message.for_ask().is_some_and(|ask| proc.answering.contains(&ask)) {
+        if message.for_ask().is_some_and(|ask| proc.answering.contains(ask)) {
             return true;
         }
         // The open firing an asked pass waits for, and the queued run of it, are what the answer waits on.

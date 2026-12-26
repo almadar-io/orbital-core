@@ -328,8 +328,14 @@ fn served_and_started(
 /// The answer one parked step's asks are made under, registered with the asking process while the guard lives.
 fn asking(by: &crate::kernel::Turn<'_>, continuation: &DispatchContinuation) -> (crate::kernel::Answering, Option<crate::kernel::owners::HostAnswering>) {
     let held = continuation.host_hold.as_ref().and_then(|hold| hold.ask());
-    let ask = held.unwrap_or_else(crate::kernel::AskId::mint);
-    let registered = if held.is_some() { None } else { by.answering_host(ask) };
+    let (ask, registered) = match held {
+        Some(ask) => (ask, None),
+        None => {
+            let ask = crate::kernel::AskId::mint();
+            let registered = by.answering_host(ask.clone());
+            (ask, registered)
+        }
+    };
     (crate::kernel::Answering::of(ask, continuation.dispatch_id(), by.own_mailbox().map(|mailbox| mailbox.pool), false), registered)
 }
 

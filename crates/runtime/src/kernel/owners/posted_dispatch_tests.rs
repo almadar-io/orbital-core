@@ -225,8 +225,8 @@
     fn a_host_ask_of_a_program_turn_working_for_a_session_keeps_that_session() {
         let kernel = mounting_desk_on(true);
         let stream = kernel.open_session_stream("ana");
-        let ask = super::super::process_drive::AskId::mint();
-        let asking = kernel.owners.note_asking(&kernel.program_turn(), ProcessId::Program, ask, Some("ana"));
+        let ask = super::super::process_drive::AskId::of_parked(ProcessId::Program);
+        let asking = kernel.owners.note_asking(&kernel.program_turn(), &ProcessId::Program, ask, Some("ana"));
         drop(stream);
         kernel.settle_host_work();
         assert!(!kernel.session_ended("ana"), "a session ended while a program turn working for it waited on its host");
@@ -240,8 +240,8 @@
     fn control_a_host_ask_of_the_programs_own_work_keeps_no_session() {
         let kernel = mounting_desk_on(true);
         let stream = kernel.open_session_stream("ana");
-        let ask = super::super::process_drive::AskId::mint();
-        let asking = kernel.owners.note_asking(&kernel.program_turn(), ProcessId::Program, ask, None);
+        let ask = super::super::process_drive::AskId::of_parked(ProcessId::Program);
+        let asking = kernel.owners.note_asking(&kernel.program_turn(), &ProcessId::Program, ask, None);
         drop(stream);
         kernel.settle_host_work();
         assert!(kernel.session_ended("ana"), "the program's own ask kept a session it does not work for");

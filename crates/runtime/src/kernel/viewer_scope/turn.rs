@@ -204,7 +204,7 @@ impl<'k> Turn<'k> {
 
     /// This turn as work its host does while it answers `ask`: a dispatch it sends names that answer.
     pub fn answering(mut self, ask: &crate::kernel::process_drive::Answering) -> Self {
-        self.answering = Some(*ask);
+        self.answering = Some(ask.clone());
         self
     }
 
@@ -221,7 +221,7 @@ impl<'k> Turn<'k> {
     /// `turn`, a turn of another run, as the work of this turn's message and answer.
     pub fn carrying<'o>(&self, mut turn: Turn<'o>) -> Turn<'o> {
         turn.mailbox = self.mailbox.clone();
-        turn.answering = self.answering;
+        turn.answering = self.answering.clone();
         turn.contained.set(self.contained.get());
         turn
     }
@@ -231,7 +231,7 @@ impl<'k> Turn<'k> {
         let detached = context.is_detached();
         let mut turn = Turn::born(self.kernel, Frame { context, tick: false, detached, names_op: false });
         turn.mailbox = self.mailbox.clone();
-        turn.answering = self.answering;
+        turn.answering = self.answering.clone();
         turn.contained.set(self.contained.get());
         turn
     }
@@ -289,7 +289,7 @@ impl<'k> Turn<'k> {
         let frame = self.innermost(Frame::clone);
         let mut turn = Turn::born(other, frame);
         turn.mailbox = self.mailbox.clone();
-        turn.answering = self.answering;
+        turn.answering = self.answering.clone();
         turn.contained.set(self.contained.get());
         turn
     }

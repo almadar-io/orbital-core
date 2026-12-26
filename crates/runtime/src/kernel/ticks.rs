@@ -179,7 +179,7 @@ impl crate::kernel::Turn<'_> {
             let mut due = kernel.due_ticks_at(kernel.clock_monotonic_ms(), || calendar);
             due.retain(|due| !kernel.hold_due_tick_for_driver(&due.trait_name, &due.tick));
             let due = due.into_iter().map(|due| (due.trait_name.to_string(), due.tick.to_string())).collect();
-            run_in_due_order(kernel, *asked, lineage, due, PassTally::default(), done);
+            run_in_due_order(kernel, asked.clone(), lineage, due, PassTally::default(), done);
         }));
         // A written `key` is not honoured until the embedded host can complete kernel-run keyed work (G-ORBITAL-CORE-478).
         self.step_io()

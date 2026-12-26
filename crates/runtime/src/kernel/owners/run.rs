@@ -562,7 +562,7 @@ impl OwnerPool {
 
     /// The record of the turn that runs `next`: its works are its process's and the message's (EXEC-CONC-14).
     pub(super) fn tagged_mailbox_turn(&self, to: Option<usize>, kind: MessageKind, process: ProcessId, next: &OwnerMessage) -> Arc<MailboxTurn> {
-        let mut mailbox = self.mailbox_turn_for(to, kind, process, next.for_ask());
+        let mut mailbox = self.mailbox_turn_for(to, kind, process, next.for_ask().cloned());
         if let Some(new) = Arc::get_mut(&mut mailbox) {
             new.origin.join(&next.origin());
             if let ProcessId::StoreCall(key) = &new.process {
@@ -823,13 +823,13 @@ impl crate::kernel::Turn<'_> {
     /// A message admitted for an ask is part of that ask.
     pub(crate) fn origin(&self) -> Origin {
         if let Some(mailbox) = self.own_mailbox() {
-            return match mailbox.for_ask {
-                Some(ask) if ask.sender() == super::process::Sender::Waits && !mailbox.origin.part_of(&Work::Ask(ask)) => mailbox.origin.also(Work::Ask(ask)),
+            return match &mailbox.for_ask {
+                Some(ask) if ask.sender() == super::process::Sender::Waits && !mailbox.origin.part_of(&Work::Ask(ask.clone())) => mailbox.origin.also(Work::Ask(ask.clone())),
                 _ => mailbox.origin.clone(),
             };
         }
         let pool = &self.kernel().owners;
-        self.answered().filter(|answering| answering.pool() == Some(pool.id())).and_then(|answering| pool.asker_origin(answering.ask())).unwrap_or_else(Origin::root)
+        self.answered().filter(|answering| answering.pool() == Some(pool.id())).and_then(|answering| pool.asker_origin(&answering.ask())).unwrap_or_else(Origin::root)
     }
 
     /// The process whose message this turn runs on this kernel; the program's for a turn of no message.

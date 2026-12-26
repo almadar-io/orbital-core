@@ -244,9 +244,9 @@ fn control_a_queued_call_stays_when_its_target_starts_waiting_on_another_frame()
 /// store call the wait rests on.
 fn refused_the_tick(kernel: &RuntimeKernel, from: Mailbox) -> bool {
     let pool = kernel.owner_pool();
-    let ask = super::super::process_drive::AskId::mint();
-    let entry = pool.note_asking(&kernel.mailbox_turn(from), ProcessId::viewer("probe"), ask, None);
-    let may = pool.await_tick(ask, &tick());
+    let ask = super::super::process_drive::AskId::of_parked(ProcessId::viewer("probe"));
+    let entry = pool.note_asking(&kernel.mailbox_turn(from), &ProcessId::viewer("probe"), ask.clone(), None);
+    let may = pool.await_tick(&ask, &tick());
     drop(entry);
     !may
 }
@@ -511,8 +511,8 @@ fn guest_work_post_to_a_parked_caller(answered: fn(crate::kernel::Answering) -> 
         let (called, _call) = taken(&pool, &line("k1"));
         sent.held = Some(Box::new(pool.hold(viewer())));
         kernel.park_turn(&turn, parked_turn(sent));
-        let ask = super::super::process_drive::AskId::mint();
-        let _entry = pool.note_asking(&kernel.mailbox_turn(called), ProcessId::viewer("probe"), ask, None);
+        let ask = super::super::process_drive::AskId::of_parked(ProcessId::viewer("probe"));
+        let _entry = pool.note_asking(&kernel.mailbox_turn(called), &ProcessId::viewer("probe"), ask.clone(), None);
         let answering = answered(crate::kernel::Answering::of(ask, 1, Some(pool.id()), true));
         let posting = kernel.host_turn(Some("v")).answering(&answering);
         let told = reply_told(posting.post_dispatch(session_dispatch(), PostTo::Guest { calls_back: false }));
@@ -522,7 +522,7 @@ fn guest_work_post_to_a_parked_caller(answered: fn(crate::kernel::Answering) -> 
 
 #[test]
 fn a_keyed_guest_dispatch_into_its_askers_pool_waits_in_the_mailbox() {
-    guest_work_post_to_a_parked_caller(crate::kernel::Answering::unwaited).assert_queued();
+    guest_work_post_to_a_parked_caller(|answering| answering.unwaited()).assert_queued();
 }
 
 #[test]
@@ -666,17 +666,17 @@ fn asked_tick_serves_f(serves: Option<&'static str>) -> bool {
         let pool = Arc::clone(kernel.owner_pool());
         hold_mailbox(&pool, &ProcessId::Program);
         let asking = mailbox(&pool, viewer(), serves, None);
-        let ask = super::super::process_drive::AskId::mint();
-        let _entry = pool.note_asking(&kernel.mailbox_turn(Arc::clone(&asking)), viewer(), ask, None);
+        let ask = super::super::process_drive::AskId::of_parked(viewer());
+        let _entry = pool.note_asking(&kernel.mailbox_turn(Arc::clone(&asking)), &viewer(), ask.clone(), None);
         let answering = crate::kernel::Answering::of(ask, 1, Some(pool.id()), true);
         let (sent, _reply) = kernel.mailbox_turn(asking).answering(&answering).post_asked_tick("Driver", "t", None);
         assert_eq!(sent, DueTickSent::Sent, "the tick was not sent");
         let message = pool.procs.with(&ProcessId::Program, |proc| proc.take(0)).flatten().expect("the tick is queued");
         let ticking = pool.tagged_mailbox_turn(None, MessageKind::DueTick, ProcessId::Program, &message.message);
         waits_on_frame(&pool, &ProcessId::Program, "f");
-        let probe = super::super::process_drive::AskId::mint();
-        let _probe = pool.note_asking(&kernel.mailbox_turn(ticking), ProcessId::viewer("probe"), probe, None);
-        !pool.await_tick(probe, &("Other".to_string(), "u".to_string()))
+        let probe = super::super::process_drive::AskId::of_parked(ProcessId::viewer("probe"));
+        let _probe = pool.note_asking(&kernel.mailbox_turn(ticking), &ProcessId::viewer("probe"), probe.clone(), None);
+        !pool.await_tick(&probe, &("Other".to_string(), "u".to_string()))
     })
 }
 
@@ -703,9 +703,9 @@ fn may_await_with_a_queued_tick(due: bool) -> bool {
             proc.held = 1;
             proc.queue.push_back(Queued { message: OwnerMessage::Tick { trait_name: "Driver".to_string(), tick: "t".to_string(), rows: Vec::new(), due, mail: TickMail::Rows, join: None, context: Arc::default() }, owed: None, put_ns: 0 });
         });
-        let ask = super::super::process_drive::AskId::mint();
-        let _entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, frame("f"), None, None)), viewer(), ask, None);
-        pool.await_tick(ask, &tick())
+        let ask = super::super::process_drive::AskId::of_parked(viewer());
+        let _entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, frame("f"), None, None)), &viewer(), ask.clone(), None);
+        pool.await_tick(&ask, &tick())
     })
 }
 
@@ -780,14 +780,45 @@ fn control_a_mounts_seeding_resend_of_another_frames_post_is_queued() {
     assert_eq!(seeding_left_queued("g"), 1);
 }
 
+/// The asks listed as waiting for a firing, and the waits of `viewer()`, after its ask awaited `Driver.t` and, when
+/// `answered`, after its park ended too.
+fn left_by_an_await(firing: Option<(String, String)>, answered: bool) -> (bool, usize, usize) {
+    bounded(move || {
+        let kernel = keyed_rows();
+        let pool = Arc::clone(kernel.owner_pool());
+        let ask = super::super::process_drive::AskId::of_parked(viewer());
+        let entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, viewer(), None, firing)), &viewer(), ask.clone(), None);
+        let may = pool.await_tick(&ask, &tick());
+        let entry = (!answered).then_some(entry);
+        let left = (may, pool.due_ticks.awaited().len(), pool.procs.with(&viewer(), |proc| proc.waits.len()).unwrap_or(0));
+        drop(entry);
+        left
+    })
+}
+
+#[test]
+fn an_answered_ask_leaves_no_tick_wait_behind() {
+    assert_eq!(left_by_an_await(None, true), (true, 0, 0));
+}
+
+#[test]
+fn control_an_open_ask_waits_for_the_tick_it_asked_for() {
+    assert_eq!(left_by_an_await(None, false), (true, 1, 1));
+}
+
+#[test]
+fn an_ask_of_the_firing_itself_is_refused_and_publishes_no_wait() {
+    assert_eq!(left_by_an_await(Some(tick()), false), (false, 0, 0));
+}
+
 /// An answer posted while its asker (a chain of `firing`) is registered, tagged after the entry dropped.
 fn late_tagged_answer_is_part_of_the_tick(firing: Option<(String, String)>) -> bool {
     bounded(move || {
         let kernel = keyed_rows();
         let pool = Arc::clone(kernel.owner_pool());
         hold_mailbox(&pool, &ProcessId::Program);
-        let ask = super::super::process_drive::AskId::mint();
-        let entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, viewer(), None, firing)), viewer(), ask, None);
+        let ask = super::super::process_drive::AskId::of_parked(viewer());
+        let entry = pool.note_asking(&kernel.mailbox_turn(mailbox(&pool, viewer(), None, firing)), &viewer(), ask.clone(), None);
         let mut reply = ViewerReply::answered(Ok(Vec::new()));
         reply.for_ask = Some(ask);
         reply.then_posted(Arc::clone(&kernel), None, Box::new(|_| {}));

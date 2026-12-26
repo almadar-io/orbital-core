@@ -89,6 +89,8 @@ pub(super) struct DueTickBook {
     last_join: u64,
     /// The answers of ended firings, run off the book's lock.
     ready: Vec<Closer>,
+    /// The asks a tick pass waits for a firing under: whose processes a longer wait of that firing reaches.
+    awaited: Vec<super::process_drive::AskId>,
 }
 
 /// How a posted due tick is waited on.
@@ -232,6 +234,23 @@ impl DueTicks {
         true
     }
 
+    /// The asks waiting for a firing now.
+    pub(super) fn awaited(&self) -> Vec<super::process_drive::AskId> {
+        self.book.lock().awaited.clone()
+    }
+
+    fn await_firing(&self, ask: &super::process_drive::AskId) {
+        let mut book = self.book.lock();
+        if !book.awaited.contains(ask) {
+            book.awaited.push(ask.clone());
+        }
+    }
+
+    /// `ask` waits for no firing any more.
+    pub(super) fn unawait(&self, ask: &super::process_drive::AskId) {
+        self.book.lock().awaited.retain(|waiting| waiting != ask);
+    }
+
     fn is_given_up(&self, what: &Restarted) -> bool {
         self.book.lock().given_up.contains(what)
     }
@@ -334,13 +353,17 @@ impl OwnerPool {
 
     /// Everything `tick`'s firing rests on: what the program's process, the parked chains of the firing and the processes
     /// holding a queued part of it wait on, and what that work waits on in turn.
-    fn behind(&self, tick: &(String, String)) -> Vec<Work> {
+    /// The wait `own` is the asker's and is left out.
+    fn behind(&self, tick: &(String, String), own: u64) -> Vec<Work> {
         let tick_work = Work::Tick(tick.0.clone(), tick.1.clone());
-        let mut works = self.works_waited_by(&ProcessId::Program);
-        self.procs.each(|_, proc| {
+        let mut works: Vec<Work> = Vec::new();
+        self.procs.each(|process, proc| {
+            if matches!(process, ProcessId::Program) {
+                works.extend(proc.waits.iter().filter(|(wait, _)| *wait != own).flat_map(|(_, on)| on.iter().cloned()));
+            }
             works.extend(proc.waited_by_turns_of(&tick_work));
             if self.holds_part_of(proc, tick) {
-                works.extend(proc.waits.iter().flat_map(|(_, on)| on.iter().cloned()));
+                works.extend(proc.waits.iter().filter(|(wait, _)| *wait != own).flat_map(|(_, on)| on.iter().cloned()));
             }
         });
         self.resting_on(works)
@@ -348,32 +371,59 @@ impl OwnerPool {
 
     /// The tick pass asking `ask` waits for `tick`'s next run: record what that wait rests on. `false`, recording nothing
     /// new, when the asking turn is itself part of it.
-    pub(super) fn await_tick(self: &Arc<Self>, ask: super::process_drive::AskId, tick: &(String, String)) -> bool {
-        let (process, refused) = {
-            let mut askers = self.askers.lock();
-            let Some(asker) = askers.iter_mut().find(|asker| asker.ask == ask) else { return true };
-            if let Some((id, _)) = asker.wait.take() {
-                self.forget_wait(id, std::iter::once(&asker.process));
+    /// Its wait is published before anything is read, so of two asks that each wait for the firing the other is part of,
+    /// at least one reads the other's wait and is refused (EXEC-CONC-14).
+    pub(super) fn await_tick(self: &Arc<Self>, ask: &super::process_drive::AskId, tick: &(String, String)) -> bool {
+        let Some(process) = ask.asker() else { return true };
+        let tick_work = Work::Tick(tick.0.clone(), tick.1.clone());
+        let id = self.next_wait();
+        let published = self.procs.with(process, |proc| {
+            let at = proc.host_parks.iter().position(|park| park.ask == *ask)?;
+            let before = proc.host_parks[at].wait.replace((id, tick.clone()));
+            if let Some((before, _)) = before {
+                proc.waits.retain(|(wait, _)| *wait != before);
             }
-            let behind = self.behind(tick);
-            let tick_work = Work::Tick(tick.0.clone(), tick.1.clone());
-            if asker.origin.part_of(&tick_work) || behind.iter().any(|work| asker.origin.part_of(work)) {
-                return false;
+            let origin = proc.host_parks[at].origin.clone();
+            // Part of the firing itself: refused before anything is published.
+            if origin.part_of(&tick_work) {
+                proc.host_parks[at].wait = None;
+                self.due_ticks.unawait(ask);
+                return Some(None);
             }
-            let id = self.next_wait();
-            asker.wait = Some((id, tick.clone()));
-            let process = asker.process.clone();
-            let mut on = vec![tick_work];
-            if process != ProcessId::Program {
+            let mut on = vec![tick_work.clone()];
+            if *process != ProcessId::Program {
                 on.push(Work::Program);
             }
-            on.extend(behind);
-            let refused = self.wait_on(&process, id, on);
-            (process, refused)
-        };
+            proc.waits.push((id, on));
+            // Listed in the same critical section, so an answer that ends the park also ends its place in the list.
+            self.due_ticks.await_firing(ask);
+            Some(Some(origin))
+        });
+        let Some(Some(asked)) = published else { return true };
+        let Some(origin) = asked else { return false };
+        let behind = self.behind(tick, id);
+        if behind.iter().any(|work| origin.part_of(work)) {
+            self.end_tick_wait(process, ask, id);
+            return false;
+        }
+        self.procs.with(process, |proc| proc.extend_tick_wait(ask, id, &behind));
+        let refused = self.sweep_resting(process);
         self.refuse_all(refused);
-        self.wake_process(&process);
+        self.wake_process(process);
         true
+    }
+
+    /// Wait `id` of `ask`'s turn for a firing is over: it holds back nothing of its process any more. A later wait of
+    /// the same ask stays.
+    fn end_tick_wait(&self, process: &ProcessId, ask: &super::process_drive::AskId, id: u64) {
+        self.procs.with(process, |proc| {
+            proc.waits.retain(|(wait, _)| *wait != id);
+            let ended = proc.host_parks.iter_mut().find(|park| park.ask == *ask && park.wait.as_ref().is_some_and(|(wait, _)| *wait == id));
+            if let Some(park) = ended {
+                park.wait = None;
+                self.due_ticks.unawait(ask);
+            }
+        });
     }
 
     /// Whether a firing ended with none queued behind it; a queued one goes to the program's mailbox.
@@ -660,12 +710,12 @@ impl crate::kernel::Turn<'_> {
     pub(crate) fn post_asked_tick(&self, trait_name: &str, tick: &str, lineage: Option<Arc<super::mount_barrier::MountLineage>>) -> (DueTickSent, Option<super::viewer_dispatch::ViewerReply>) {
         let for_ask = self.answers_a_parked_ask().or_else(|| self.answering_for(self.kernel().owner_pool(), &ProcessId::Program));
         if let Some(answering) = self.answered() {
-            if !self.kernel().owner_pool().await_tick(answering.ask(), &(trait_name.to_string(), tick.to_string())) {
+            if !self.kernel().owner_pool().await_tick(&answering.ask(), &(trait_name.to_string(), tick.to_string())) {
                 return (DueTickSent::SelfWait, None);
             }
         }
         let mut origin = self.origin();
-        if let Some(asker) = for_ask.and_then(|ask| self.kernel().owner_pool().asker_origin(ask)) {
+        if let Some(asker) = for_ask.as_ref().and_then(|ask| self.kernel().owner_pool().asker_origin(ask)) {
             origin.join(&asker);
         }
         self.kernel().post_waited_tick(trait_name, tick, WaitedTick { lineage, for_ask, asked_by_host: self.parked_asker_host(), report: true, origin, op: self.thread_op() })

@@ -196,12 +196,12 @@ impl OwnerMessage {
     }
 
     /// The host ask that waits on this message, when it was sent by the thread answering one (EXEC-CONC-1).
-    pub(super) fn for_ask(&self) -> Option<super::process_drive::AskId> {
+    pub(super) fn for_ask(&self) -> Option<&super::process_drive::AskId> {
         match self {
-            OwnerMessage::Dispatch(message) => message.dispatch.for_ask,
-            OwnerMessage::Answer { answer, .. } => answer.for_ask,
-            OwnerMessage::Continue(_, for_ask) => *for_ask,
-            OwnerMessage::DueTick { waiter: Some(waiter), .. } => waiter.for_ask,
+            OwnerMessage::Dispatch(message) => message.dispatch.for_ask.as_ref(),
+            OwnerMessage::Answer { answer, .. } => answer.for_ask.as_ref(),
+            OwnerMessage::Continue(_, for_ask) => for_ask.as_ref(),
+            OwnerMessage::DueTick { waiter: Some(waiter), .. } => waiter.for_ask.as_ref(),
             _ => None,
         }
     }
@@ -420,6 +420,8 @@ pub(super) struct Proc {
     pub(super) hold_waiters: Option<Box<hashbrown::HashSet<ProcessId>>>,
     /// Its turns parked on calls (P5-4): each goes to the front of `queue` once its call's reply lands.
     pub(super) parked: Vec<super::parked::ParkedTurn>,
+    /// Its turns parked on asks a host answers: what each is part of, and the tick pass one of its asks waits for.
+    pub(super) host_parks: Vec<super::host_asks::HostPark>,
     /// Set under the process's lock before it leaves the table: a finder holding it looks again.
     pub(super) dead: bool,
     /// The instances parked called units hold (P-058 L2): no call to one runs until its unit's rest has run.
@@ -476,13 +478,13 @@ pub(super) struct Slot {
 
 impl Proc {
     fn new() -> Self {
-        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false }
+        Proc { queue: VecDeque::new(), ahead: 0, opener_mail: VecDeque::new(), queued: false, pass_sent_ns: None, rank: Arc::new(std::sync::atomic::AtomicU8::new(RANK_LAST)), held: 0, hold_waiters: None, parked: Vec::new(), host_parks: Vec::new(), dead: false, instances: Vec::new(), waits: Vec::new(), seq: 0, answering: Vec::new(), asking: 0, starting: 0, created: false, monitors: Vec::new(), holds_made: 0, wakes: 0, kept: false }
     }
 
     /// Empty a kept mailbox that holds and runs nothing, to what a mailbox made anew holds. Its wake count moves on, so a
     /// reader that looked before sees its facts are stale; a runnable still holding its rank cell reads the last rank.
     fn empty(&mut self) {
-        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _ } = self;
+        let Proc { queue, ahead, opener_mail, queued, pass_sent_ns, rank, held, hold_waiters, parked, host_parks, dead: _, instances, waits, seq, answering, asking, starting, created, monitors, holds_made, wakes, kept: _ } = self;
         queue.clear();
         *ahead = 0;
         opener_mail.clear();
@@ -492,6 +494,7 @@ impl Proc {
         *held = 0;
         *hold_waiters = None;
         parked.clear();
+        host_parks.clear();
         instances.clear();
         waits.clear();
         *seq = 0;
@@ -539,7 +542,7 @@ impl Proc {
 
     /// Whether work of `origin` is something this process waits on, or an answer it gives synchronously.
     pub(super) fn waits_on(&self, origin: &Origin) -> bool {
-        self.waits.iter().flat_map(|(_, on)| on).any(|work| origin.part_of(work)) || self.answering.iter().any(|ask| origin.part_of(&Work::Ask(*ask)))
+        self.waits.iter().flat_map(|(_, on)| on).any(|work| origin.part_of(work)) || self.answering.iter().any(|ask| origin.part_of(&Work::Ask(ask.clone())))
     }
 
     pub(super) fn waits_for_tick(&self, tick: &(String, String)) -> bool {
@@ -662,7 +665,7 @@ impl Proc {
     }
 
     fn idle(&self) -> bool {
-        !self.busy() && !self.created && self.monitors.is_empty() && self.parked.is_empty()
+        !self.busy() && !self.created && self.monitors.is_empty() && self.parked.is_empty() && self.host_parks.is_empty()
     }
 }
 
@@ -959,12 +962,12 @@ impl OwnerPool {
 
     pub(super) fn send_dispatch(self: &Arc<Self>, to: &super::viewer_dispatch::Resend, dispatch: super::viewer_dispatch::ViewerDispatch, how: Deposit) -> super::viewer_dispatch::ViewerReply {
         let mut dispatch = dispatch;
-        if let Some(asker) = dispatch.for_ask.and_then(|ask| self.asker_origin(ask)) {
+        if let Some(asker) = dispatch.for_ask.as_ref().and_then(|ask| self.asker_origin(ask)) {
             dispatch.join_waited(&asker);
         }
         let (reply, mut waiting) = self.viewer_dispatches_reply_to();
         waiting.resend = Some(to.clone());
-        waiting.for_ask = dispatch.for_ask;
+        waiting.for_ask = dispatch.for_ask.clone();
         waiting.origin = dispatch.origin.clone();
         let message = Box::new(super::viewer_dispatch::ViewerMessage { dispatch, thread: to.thread.clone(), viewer: to.viewer.clone(), reply });
         let id = to.to.clone();

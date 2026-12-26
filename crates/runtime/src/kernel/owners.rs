@@ -55,7 +55,7 @@ use mailbox::{refused_text, Deposit, HeldInstance, Owed, Proc, Procs, Queued, Sl
 use admission::{admitted_for, CompletionFacts};
 use run::{owner_label, Unrun};
 use parked::ParkCounts;
-use host_asks::{Asked, Asker};
+use host_asks::Asked;
 use calls::{CallCounts, Called};
 use due_ticks::{DueTicks, Restarted, TickMail};
 // test-only names
@@ -395,8 +395,6 @@ pub(crate) struct OwnerPool {
     viewer_dispatches: super::viewer_dispatch::ViewerBook,
     /// How many waits this pool has numbered.
     waits_made: std::sync::atomic::AtomicU64,
-    /// The turns parked on host asks. Lock order: this, then one process; never taken under a process lock.
-    askers: orbital_core_base::sync::Mutex<Vec<Asker>>,
     /// What each kernel's mailbox turns have cost, by slot: the program's, then each scheduler's.
     turns: orbital_core_base::sync::Mutex<Vec<TurnStats>>,
     parks: ParkCounts,
