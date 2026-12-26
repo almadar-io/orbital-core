@@ -45,12 +45,20 @@ impl RuntimeKernel {
         crate::resumable::IoRequest::ListRows { collection: self.io.store_of(&entity_type), entity_type, limit: None }
     }
 
+    /// The one instance of `trait_name` a firing of its tick steps in this kernel, or `None` when it steps each of the
+    /// trait's rows as an instance of its own (EXEC-TICK-5): a keyed trait's, but in a browser, whose frame steps one.
+    /// The firing and whether the tick is due ([`Self::tick_in_state`]) both read it.
+    pub(super) fn fired_instance(&self, trait_name: &str) -> Option<&'static str> {
+        let each_row = self.program().listeners.is_keyed(trait_name) && !self.effect_executor.environment().is_client();
+        (!each_row).then_some(RUNTIME_SINGLETON)
+    }
+
     /// The rows one firing of a tick of `trait_name` covers, given its entity's `rows` (EXEC-TICK-5): one per row,
     /// its state held under the row for a keyed trait and under `held` otherwise; none for a keyed trait with no
     /// rows; once on no row for a non-keyed `[runtime]` entity with none. What a tick's run fans out to, and what a
     /// `.lolo` kernel's tick leg is handed to fan out itself. A listed row with no id refuses the tick.
     pub fn tick_rows(&self, trait_name: &str, held: &str, rows: &[Arc<Value>]) -> Result<Vec<TickRow>, String> {
-        let keyed = self.program().listeners.is_keyed(trait_name);
+        let keyed = self.fired_instance(trait_name).is_none();
         let mut covered = rows
             .iter()
             .map(|row| match row.get_path("id").as_deref().and_then(Value::as_str) {
@@ -235,22 +243,24 @@ impl crate::kernel::Turn<'_> {
         let entity_id = entity_id.unwrap_or(RUNTIME_SINGLETON);
         // A host's own firing steps one row here, outside any run: its hop is written where it steps.
         self.tick_hop(trait_name, tick_name);
-        self.process_tick_in_dispatch(trait_name, entity_id, entity_id, tick_name)
+        self.process_tick_in_dispatch(trait_name, entity_id, entity_id, tick_name, false)
             .map_err(Fault::into_kernel)
     }
 
     /// [`Self::process_tick`] inside a dispatch: the tick reads the row `entity_id` while the trait's
-    /// state is held under `state_entity` (a server tick runs over every row against the one trait state).
+    /// state is held under `state_entity` (a server tick runs over every row against the one trait state). `judged`: the
+    /// kernel that fired it found it due already, so only its effects run ([`RuntimeKernel::judged_where_fired`]).
     pub(super) fn process_tick_in_dispatch(
         &self,
         trait_name: &str,
         entity_id: &str,
         state_entity: &str,
         tick_name: &str,
+        judged: bool,
     ) -> Result<ProcessEventResult, Fault> {
         let started = self.cost_begin();
         let notice_mark = self.cost_notice_mark(&started);
-        let mut result = self.process_tick_unmetered(trait_name, entity_id, state_entity, tick_name)?;
+        let mut result = self.process_tick_unmetered(trait_name, entity_id, state_entity, tick_name, judged)?;
         if started.is_some() {
             result.notices = self.cost_notices_since(notice_mark);
         }
@@ -264,6 +274,7 @@ impl crate::kernel::Turn<'_> {
         entity_id: &str,
         state_entity: &str,
         tick_name: &str,
+        judged: bool,
     ) -> Result<ProcessEventResult, Fault> {
         let stamp = self.begin_dispatch();
 
@@ -293,7 +304,7 @@ impl crate::kernel::Turn<'_> {
 
         // `appliesTo` lists the trait states the tick runs in; none listed = every state. A tick with `afterEntryMs`
         // also waits until its row has been in that state that long (EXEC-TICK-8).
-        if !tick.waited(entered_at, stamp.now as i64) || !tick.runs_in(&current_state) {
+        if !judged && (!tick.waited(entered_at, stamp.now as i64) || !tick.runs_in(&current_state)) {
             return Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
                 cost: None,
@@ -333,13 +344,13 @@ impl crate::kernel::Turn<'_> {
         if self.step_io().suspended() {
             return Err(Fault::Suspended);
         }
-        let not_due = tick.at.as_ref().is_some_and(|at| !self.kernel().instant_reached(trait_name, tick_name, at, &ctx, stamp.now));
+        let not_due = !judged && tick.at.as_ref().is_some_and(|at| !self.kernel().instant_reached(trait_name, tick_name, at, &ctx, stamp.now));
 
         let unit_steps = self.enter_unit_steps(trait_name, tick_name, entity_id);
         self.kernel().trait_first_step(trait_name);
         // Guard gates the tick exactly like the JS runtime — evaluated through the one
         // canonical evaluator, never a re-implemented predicate.
-        let skipped = not_due || match tick.guard.as_ref() {
+        let skipped = not_due || match tick.guard.as_ref().filter(|_| !judged) {
             Some(guard) => !self.guard_passes(guard, &ctx)?,
             None => false,
         };
@@ -522,21 +533,6 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    /// Whether the trait's held instance is in no state `tick_name` runs in, so firing it would run nothing: a host frame
-    /// posts no message for it. An instance not held yet is fired as ever.
-    pub(crate) fn tick_out_of_state(&self, trait_name: &str, tick_name: &str) -> bool {
-        let program = self.kernel().program();
-        let Some(tick) = program.trait_definitions.get(trait_name).and_then(|def| def.ticks.as_ref()?.iter().find(|tick| tick.name == tick_name)) else {
-            return false;
-        };
-        if tick.runs_in_every_state() {
-            return false;
-        }
-        let now = self.kernel().clock_now() as i64;
-        self.with_held_state(trait_name, RUNTIME_SINGLETON, |state| !tick.waited(state.entered_at, now) || !tick.runs_in(&state.current_state))
-            .unwrap_or(false)
-    }
-
     /// The tick's own effects only: no emit of it has run through the cascade yet ([`Self::dispatch_tick_emits`]).
     /// A host frame seals each tick's own writes against the view record before that tick's cascade reads them,
     /// keeping the server-role order: one tick's own effects, then its cascade, then the next tick (K5).
@@ -570,11 +566,13 @@ impl crate::kernel::Turn<'_> {
     ) -> Result<TickDispatch, KernelError> {
         self.admit_entry()?;
         let _restore = self.restore_on_crash();
-        let eid = entity_id.unwrap_or(RUNTIME_SINGLETON);
         self.kernel().ensure_trait_loaded(trait_name)?;
         if !self.kernel().program().trait_definitions.contains_key(trait_name) {
             return Err(KernelError::TraitNotFound(trait_name.to_string()));
         }
+        let Some(eid) = entity_id.or_else(|| self.kernel().fired_instance(trait_name)) else {
+            return Err(KernelError::Internal(format!("tick {tick_name} of {trait_name} steps each of its rows, and this firing names none")));
+        };
         // The leg replays the tick from the pre-tick row, so the store applies its writes once.
         // Held shared: only a tick that makes a leg copies it.
         let pre_tick_row = self.held_frame_entity(trait_name, eid);
@@ -604,6 +602,7 @@ impl crate::kernel::Turn<'_> {
             );
         }
         let browser_leg = (!browser_own.is_empty()).then(|| EventRequest {
+            residence: Some(self.kernel().leg_residence(&browser_own).0),
             event: orbital_core_base::bus_event::tick_event_key(tick_name),
             run_tick: Some(crate::effects::response::RunTick {
                 trait_name: trait_name.to_string(),

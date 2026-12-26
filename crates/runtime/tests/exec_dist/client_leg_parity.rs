@@ -14,7 +14,7 @@ use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::value::Value;
 use orbital_core_runtime::client::bridge::{plan_reseed, HostTopology, ServerBridge, SessionHeld};
 use orbital_core_runtime::client::http::BridgeError;
-use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
+use orbital_core_runtime::effects::response::{EventRequest, EventResponse, LegResidence};
 use orbital_core_runtime::effects::{LifecycleEvent, MountSeed};
 use orbital_core_runtime::embed::wire::{AppliedWire, DispatchWire};
 use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, ServerProgress};
@@ -298,11 +298,22 @@ impl Web {
     /// `sendReseeding`: a request the host refuses for its session posts the kernel's reseed plan, each answer folded as
     /// the plan says, then is sent once more. The answer returned is not recorded yet.
     fn send(&self, orbital: &str, request: &EventRequest, flight: u64, took: &mut Took) -> EventResponse {
+        self.send_among(orbital, request, flight, &mut VecDeque::new(), took)
+    }
+
+    /// [`Self::send`] while `behind` is out too (EXEC-CONC-8): a host that ended the session refuses those as well, and
+    /// one reseed answers for all of them.
+    fn send_among(&self, orbital: &str, request: &EventRequest, flight: u64, behind: &mut VecDeque<Planned>, took: &mut Took) -> EventResponse {
         if let Ok(answer) = self.post(orbital, request) {
             return answer;
         }
         took.record(orbital, request, None);
-        let plan = plan_reseed(&self.client, &SessionHeld { orbital: orbital.to_string(), entity_id: None, locale: None }, if self.carries { HostTopology::CarriesCircuitState } else { HostTopology::HoldsCircuitState });
+        for planned in behind {
+            self.shape(planned, took);
+            assert!(self.post(&planned.orbital, &planned.leg).is_err(), "the host refused {} and ran {} behind it", request.event, planned.leg.event);
+            took.record(&planned.orbital, &planned.leg, None);
+        }
+        let plan = plan_reseed(&self.client, &SessionHeld { orbital: orbital.to_string(), entity_id: None, locale: None }, if self.carries { HostTopology::CarriesCircuitState } else { HostTopology::HoldsCircuitState }, LegResidence::Server);
         for reseed in plan.legs {
             if reseed.leg.mount.as_ref().is_some_and(|seeds| !seeds.is_empty()) {
                 took.reseed_legs.push(to_json(&reseed.leg));
@@ -326,18 +337,23 @@ impl Web {
         }
     }
 
+    /// The leg as this topology takes it.
+    fn shape(&self, planned: &mut Planned, took: &mut Took) {
+        if !planned.keeps_state {
+            let shaped = self.client.stateful_leg(planned.leg.clone());
+            took.stateful_legs.push(json!({ "from": to_json(&planned.leg), "to": to_json(&shaped) }));
+            planned.leg = shaped;
+            planned.keeps_state = true;
+        }
+    }
+
     /// `sendLegs`: each leg shaped for the topology, posted, folded; the legs a fold owes follow in order.
     fn send_legs(&self, legs: Vec<Planned>, took: &mut Took) {
         let mut queue: VecDeque<Planned> = legs.into();
-        while let Some(planned) = queue.pop_front() {
-            let sent = if planned.keeps_state {
-                planned.leg.clone()
-            } else {
-                let shaped = self.client.stateful_leg(planned.leg.clone());
-                took.stateful_legs.push(json!({ "from": to_json(&planned.leg), "to": to_json(&shaped) }));
-                shaped
-            };
-            let answer = self.send(&planned.orbital, &sent, planned.flight, took);
+        while let Some(mut planned) = queue.pop_front() {
+            self.shape(&mut planned, took);
+            let sent = planned.leg.clone();
+            let answer = self.send_among(&planned.orbital, &sent, planned.flight, &mut queue, took);
             took.record(&planned.orbital, &sent, Some(&answer));
             let applied = self.fold(planned.flight, answer, &planned.already);
             took.folds.push(replayable(to_json(&applied)));
@@ -577,7 +593,10 @@ impl ServerBridge for HostBridge {
         if sent.client_id.is_some() {
             sent.client_id = Some(CLIENT.to_string());
         }
-        match run(&self.host, orbital, sent.clone()) {
+        let ran = run(&self.host, orbital, sent.clone());
+        // The place is the client port's own (EXEC-CONC-8); the web host modelled here is what posts through it.
+        assert!(sent.order.take().is_some(), "{} names no place", sent.event);
+        match ran {
             Ok(answer) => {
                 self.posts.lock().unwrap().push(posted(orbital, &sent, &answer));
                 Ok(answer)

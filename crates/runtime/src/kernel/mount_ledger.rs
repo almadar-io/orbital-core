@@ -239,10 +239,32 @@ impl RuntimeKernel {
             || self.endpoint_mounted(trait_name)
     }
 
+    /// Whether this kernel runs `tick` of `trait_name` when it is posted: a tick it fires itself ([`Self::tick_runs`]), or
+    /// the write leg of one a browser fired ([`Self::judged_where_fired`]).
+    pub fn runs_posted_tick(&self, trait_name: &str, tick: &str) -> bool {
+        self.tick_runs(trait_name, tick) || self.judged_where_fired(trait_name, tick)
+    }
+
+    /// Whether a client's leg of `tick` carries the write of a firing the browser's kernel has judged (EXEC-TICK-3): this
+    /// kernel keeps the browser's rows ([`ProgramHalves::Store`]) and a browser fires the tick. The mount, state, wait,
+    /// guard and instant were judged once, there; a serving kernel judges every leg itself.
+    ///
+    /// [`ProgramHalves::Store`]: crate::config::ProgramHalves::Store
+    pub(crate) fn judged_where_fired(&self, trait_name: &str, tick: &str) -> bool {
+        self.config.halves == crate::config::ProgramHalves::Store && self.browser_fires_tick(trait_name, tick)
+    }
+
+    /// Whether this client's kernel has a server that runs the other half of the program.
+    pub(crate) fn server_runs_a_half(&self) -> bool {
+        self.config.halves == crate::config::ProgramHalves::Split
+    }
+
     /// Whether the other kernel of a split program fires `trait_name`'s ticks (EXEC-TICK-3, [`ProgramHalves::Split`]): a
     /// server's browser fires those of the traits a browser runs, and a browser's server fires every other trait's.
+    ///
+    /// [`ProgramHalves::Split`]: crate::config::ProgramHalves::Split
     fn fired_by_other_half(&self, trait_name: &str) -> bool {
-        if self.config.halves != crate::config::ProgramHalves::Split {
+        if self.config.halves == crate::config::ProgramHalves::Whole {
             return false;
         }
         let browser_run = self.browser_placed(trait_name);

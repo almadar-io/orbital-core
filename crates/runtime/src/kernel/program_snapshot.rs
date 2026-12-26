@@ -44,6 +44,8 @@ pub(crate) struct ProgramSnapshot {
     /// The traits listed on, or embedded by a trait listed on, any page.
     pub(crate) page_listed_traits: Arc<HashSet<String>>,
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
+    /// The traits with an interval or cron tick that names the states it runs in (EXEC-TICK-1).
+    pub(crate) state_ticks: Arc<super::deadlines::StateTicks>,
     /// Each trait's embedded children (`@trait.X`), read once when it registers.
     pub(crate) embedded_trait_refs: Arc<HashMap<String, Arc<Vec<String>>>>,
     /// The traits whose own config or state machine reads `@callsitePayload`, read once when each registers.
@@ -156,6 +158,7 @@ impl ProgramSnapshot {
             endpoint_mounted_traits: Arc::clone(&self.endpoint_mounted_traits),
             page_listed_traits: Arc::clone(&self.page_listed_traits),
             trait_definitions: Arc::clone(&self.trait_definitions),
+            state_ticks: Arc::clone(&self.state_ticks),
             embedded_trait_refs: Arc::clone(&self.embedded_trait_refs),
             callsite_readers: Arc::clone(&self.callsite_readers),
             entity_definitions: Arc::clone(&self.entity_definitions),
@@ -467,6 +470,7 @@ mod next_copy_tests {
             endpoint_mounted_traits,
             page_listed_traits,
             trait_definitions,
+            state_ticks,
             embedded_trait_refs,
             callsite_readers,
             entity_definitions,
@@ -520,6 +524,7 @@ mod next_copy_tests {
         assert!(Arc::ptr_eq(&endpoint_mounted_traits, &held.endpoint_mounted_traits));
         assert!(Arc::ptr_eq(&page_listed_traits, &held.page_listed_traits));
         assert!(Arc::ptr_eq(&trait_definitions, &held.trait_definitions));
+        assert!(Arc::ptr_eq(&state_ticks, &held.state_ticks));
         assert!(Arc::ptr_eq(&embedded_trait_refs, &held.embedded_trait_refs));
         assert!(Arc::ptr_eq(&callsite_readers, &held.callsite_readers));
         assert!(Arc::ptr_eq(&entity_definitions, &held.entity_definitions));

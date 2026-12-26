@@ -117,6 +117,12 @@ pub enum ContractQuery {
     /// Every registered trait's surface (transitions without their guards: `TraitSurface` answers those) and the entities
     /// whose rows live in the browser.
     ProgramSurface,
+    /// The names of the registered programs, the lazy ones loaded so far included, in name order. Each program a lazy
+    /// load registers has a name of its own, so a `ProgramSurface` read under other names is no longer the program's.
+    RegisteredPrograms,
+    /// The theme `orbital` declares for its pages: its own, else its program's, as `@currentTheme` resolves it under no
+    /// session key; null when neither declares one.
+    OrbitalTheme { orbital: String },
     /// The store `entity`'s rows live in, which every row ask names (P-058 W19b-4): a host reading rows outside an ask
     /// lists this store, never one it derives.
     StoreOf { entity: String },
@@ -406,6 +412,17 @@ impl RuntimeKernel {
             ContractQuery::EntityOwner { entity } => json(&self.entity_owner_orbital(&entity)),
             ContractQuery::TraitSurface { trait_name } => json(&self.trait_surface(&trait_name)?),
             ContractQuery::ProgramSurface => json(&self.program_surface()?),
+            ContractQuery::RegisteredPrograms => {
+                json(&self.registered_programs().iter().map(|program| program.name.as_str()).collect::<Vec<_>>())
+            }
+            ContractQuery::OrbitalTheme { orbital } => {
+                let programs = self.registered_programs();
+                let program = programs
+                    .iter()
+                    .find(|program| program.orbitals.iter().any(|o| o.name == orbital))
+                    .ok_or_else(|| format!("orbitalTheme: no registered program declares orbital {orbital}"))?;
+                json(&orbital_core_base::theme::declared_theme(program, Some(&orbital)))
+            }
             ContractQuery::StoreOf { entity } => json(&self.io.store_of(&entity)),
             ContractQuery::BrowserStores => json(
                 &self
@@ -1080,7 +1097,7 @@ mod tests {
         let site: OrbitalSchema = from_json_value(&json!({
             "name": "Site",
             "typeContractVersion": 1,
-            "lazyPages": [{ "path": "/week", "orbital": "Week", "orbRef": "lazy/Week.orb" }],
+            "lazyPages": [{ "path": "/about", "orbital": "About", "orbRef": "lazy/About.orb" }],
             "orbitals": [{
                 "name": "Items",
                 "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
@@ -1094,27 +1111,76 @@ mod tests {
             }]
         }))
         .unwrap();
+        kernel.set_lazy_source(Arc::new(crate::HostReadLazy));
         kernel.register_schema(site).unwrap();
         let detail = json!({ "name": "Detail", "path": "/items/:id", "title": ["i18n/t", "items.detail"], "description": "One item" });
         let home = json!({ "name": "Home", "path": "/", "access": "authenticated", "indexing": "noindex",
             "head": { "title": "Home", "alternates": [{ "locale": "en", "path": "/" }], "image": "https://example.org/a.png" } });
         assert_eq!(ask(&kernel, json!({ "kind": "programSurface" }))["pages"], json!([detail, home]), "a lazy page is not listed before it loads");
-        let week: OrbitalSchema = from_json_value(&json!({
-            "name": "Week",
+        let programs = || ask(&kernel, json!({ "kind": "registeredPrograms" }));
+        assert_eq!(programs(), json!(["App", "Site"]), "control: a pending lazy page has registered no program");
+        let other = one_trait_program("Other", "Other", json!({ "name": "Row", "fields": [{ "name": "id", "type": "string" }] }), "Reader");
+        let refused = kernel.load_orbital_from("About", crate::LazyProgram { schema: other }).unwrap_err().to_string();
+        assert!(refused.contains("declares no orbital `About`"), "a file without the page's orbital is refused by the kernel: {refused}");
+        let about: OrbitalSchema = from_json_value(&json!({
+            "name": "About",
             "typeContractVersion": 1,
             "orbitals": [{
-                "name": "Week",
-                "entity": { "name": "Day", "fields": [{ "name": "id", "type": "string" }] },
+                "name": "About",
+                "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
                 "traits": [],
-                "pages": [{ "name": "WeekPage", "path": "/week" }]
+                "pages": [{ "name": "AboutPage", "path": "/about" }]
             }]
         }))
         .unwrap();
-        kernel.register_schema(week).unwrap();
+        kernel.load_orbital_from("About", crate::LazyProgram { schema: about }).unwrap();
+        assert_eq!(programs(), json!(["About", "App", "Site"]), "a loaded lazy page that binds no trait still names its program");
         assert_eq!(
             ask(&kernel, json!({ "kind": "programSurface" }))["pages"],
-            json!([detail, home, { "name": "WeekPage", "path": "/week" }])
+            json!([{ "name": "AboutPage", "path": "/about" }, detail, home]),
+            "in program-name order, whatever order they registered in"
         );
+    }
+
+    #[test]
+    fn an_orbital_s_theme_is_its_own_else_its_program_s_as_current_theme_resolves_it() {
+        let orbital = |name: &str, theme: serde_json::Value| {
+            let mut orbital = json!({
+                "name": name,
+                "entity": { "name": format!("{name}Row"), "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [{
+                    "name": format!("{name}View"),
+                    "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "events": [], "transitions": [] }
+                }]
+            });
+            if !theme.is_null() {
+                orbital["theme"] = theme;
+            }
+            orbital
+        };
+        let kernel = surface_kernel();
+        let themed: OrbitalSchema = from_json_value(&json!({
+            "name": "Themed",
+            "typeContractVersion": 1,
+            "theme": "corporate-light",
+            "orbitals": [
+                orbital("Own", json!("art-deco-dark")),
+                orbital("Inline", json!({ "name": "sand", "tokens": {} })),
+                orbital("Plain", json!(null))
+            ]
+        }))
+        .unwrap();
+        kernel.register_schema(themed).unwrap();
+        let theme = |orbital: &str| ask(&kernel, json!({ "kind": "orbitalTheme", "orbital": orbital }));
+        assert_eq!(theme("Own"), json!("art-deco-dark"));
+        assert_eq!(theme("Inline")["name"], json!("sand"), "an inline theme is answered as its definition");
+        assert_eq!(theme("Plain"), json!("corporate-light"), "an orbital declaring none takes its program's");
+        assert_eq!(theme("Door"), json!(null), "control: neither the orbital nor its program declares one");
+        for (orbital, key) in [("Own", "art-deco-dark"), ("Inline", "sand-light"), ("Plain", "corporate-light")] {
+            assert_eq!(kernel.program_turn().current_theme_key_for_trait(&format!("{orbital}View")), key, "`@currentTheme` agrees");
+        }
+        let unknown = kernel.contract_query(from_json_value(&json!({ "kind": "orbitalTheme", "orbital": "Nowhere" })).expect("query"));
+        assert!(unknown.unwrap_err().contains("Nowhere"), "an orbital no program declares is refused by name");
     }
 
     #[test]

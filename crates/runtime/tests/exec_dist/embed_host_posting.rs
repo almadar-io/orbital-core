@@ -1645,7 +1645,7 @@ fn a_reconnect_mounts_and_carries_nothing_of_a_browser_run_trait() {
 
 fn reconnect_leg_for(k: &EmbeddedKernel, topology: orbital_core_runtime::client::bridge::HostTopology) -> serde_json::Value {
     let held = orbital_core_runtime::client::bridge::SessionHeld { orbital: "ChatOrbital".into(), entity_id: None, locale: None };
-    let plan = orbital_core_runtime::client::bridge::plan_reseed(k, &held, topology);
+    let plan = orbital_core_runtime::client::bridge::plan_reseed(k, &held, topology, orbital_core_runtime::effects::response::LegResidence::Server);
     let leg = plan.legs.into_iter().find(|reseed| reseed.leg.mount.as_ref().is_some_and(|seeds| seeds.iter().any(|s| s.r#trait == "Thread"))).expect("a reseed leg that mounts Thread");
     serde_json::to_value(leg.leg.entity_by_trait.expect("the held frame")).unwrap()
 }
@@ -1815,4 +1815,72 @@ fn exec_dist_11_a_row_the_table_does_not_narrow_is_kept_whole_in_every_leg() {
     );
     let reseed = serde_json::to_value(k.reseed_leg_for(&[seed("Thread")], None, true)).unwrap();
     assert_eq!(reseed["entityByTrait"], whole, "reseed");
+}
+
+/// A page's kernel, its server running the other half; `Shelf` reads rows the browser keeps when it mounts, `Desk` is the
+/// server's. `stated`: the host opened a store kernel.
+fn shelved(stated: bool) -> (EmbeddedKernel, orbital_core_runtime::embed::wire::MountWire) {
+    let program = from_json_value(&json!({
+        "name": "Shelves", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Draft", "persistence": "persistent", "collection": "drafts", "browser": true, "fields": [{ "name": "id", "type": "string" }] },
+            "auxiliaryEntities": [{ "name": "Note", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] }],
+            "traits": [
+                { "name": "Shelf", "linkedEntity": "Draft", "dispatch": "client", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["fetch", "Draft", {}]] }] } },
+                { "name": "Desk", "linkedEntity": "Note", "dispatch": "server", "stateMachine": {
+                    "states": [{ "name": "idle", "isInitial": true }],
+                    "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [] }] } }],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Shelf" }, { "ref": "Desk" }] }]
+        }]
+    }))
+    .unwrap();
+    let page = EmbeddedKernel::with_halves(program, "tab", None, orbital_core_runtime::config::ProgramHalves::Split).unwrap();
+    if stated {
+        page.state_browser_store();
+    }
+    let entered = page.enter(Some("/"), "home", vec!["Shelf".to_string(), "Desk".to_string()]).unwrap();
+    let mounted = page.dispatch_route_mount(Some("/"), &entered.seeds, None, Value::Null).unwrap();
+    (page, mounted)
+}
+
+fn at_store(leg: &orbital_core_runtime::effects::response::EventRequest) -> bool {
+    leg.residence == Some(orbital_core_runtime::effects::response::LegResidence::Browser)
+}
+
+// EXEC-DIST-6: a mount is posted by orbital and residence, and each kernel is asked to release what it mounted.
+#[test]
+fn exec_dist_6_a_page_mounts_and_releases_each_trait_in_the_kernel_that_runs_it() {
+    let (page, mounted) = shelved(true);
+    for legs in [&mounted.legs, &mounted.stateful_legs] {
+        let posted: Vec<_> = legs.iter().map(|group| (at_store(&group.leg), group.seeds.iter().map(|seed| seed.trait_name.as_str()).collect::<Vec<_>>(), group.leg.route.as_deref())).collect();
+        assert_eq!(posted, [(true, vec!["Shelf"], None), (false, vec!["Desk"], Some("/"))], "the route is the server's");
+    }
+    let mut left: Vec<_> = page.leave().into_iter().map(|left| (at_store(&left.leg), left.traits)).collect();
+    left.sort();
+    assert_eq!(left, [(false, vec!["Desk".to_string()]), (true, vec!["Shelf".to_string()])]);
+}
+
+#[test]
+fn control_with_no_store_kernel_a_page_mounts_and_releases_in_one() {
+    let (page, mounted) = shelved(false);
+    assert_eq!(mounted.legs.len(), 1);
+    let left = page.leave();
+    assert_eq!(left.iter().map(|left| (at_store(&left.leg), left.traits.len())).collect::<Vec<_>>(), [(false, 2)]);
+}
+
+// EXEC-DIST-19: the store's session is set up again by a mount of nothing; the server's by what the page mounted.
+#[test]
+fn exec_dist_19_the_store_is_asked_for_its_session_alone() {
+    use orbital_core_runtime::client::bridge::{plan_reseed, HostTopology, SessionHeld};
+    use orbital_core_runtime::effects::response::LegResidence;
+    let (page, _) = shelved(true);
+    let held = SessionHeld { orbital: "Shop".into(), entity_id: None, locale: None };
+    let plan = |at| plan_reseed(&page, &held, HostTopology::HoldsCircuitState, at).legs;
+    let store = plan(LegResidence::Browser);
+    assert_eq!(store.iter().map(|reseed| (at_store(&reseed.leg), reseed.leg.mount.clone(), reseed.leg.route.clone())).collect::<Vec<_>>(), [(true, Some(Vec::new()), None)]);
+    let server = plan(LegResidence::Server);
+    assert!(server.iter().all(|reseed| !at_store(&reseed.leg) && reseed.leg.route.as_deref() == Some("/")), "control: {server:?}");
 }

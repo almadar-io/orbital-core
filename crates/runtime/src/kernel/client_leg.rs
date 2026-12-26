@@ -1310,7 +1310,7 @@ impl crate::kernel::Turn<'_> {
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
         let (response, already_delivered) = (response.clone(), already_delivered.clone());
-        self.as_message(move |turn| turn.apply_server_response_in_turn(&response, &already_delivered))?
+        self.as_message(move |turn| turn.apply_server_response_in_turn(&response, &already_delivered, LegResidence::Server))?
     }
 
     /// `body` as one message of the program's mailbox, run to its value: a fold is a step of the traits it reaches, so it
@@ -1322,11 +1322,12 @@ impl crate::kernel::Turn<'_> {
         self.contain_dispatch(move || self.host_entry()?.value(DispatchName::Kernel(KernelEntry::Fold), move |turn| Ok(body(turn))))
     }
 
-    /// [`Self::apply_server_response_with`] inside the message that runs it.
+    /// [`Self::apply_server_response_with`] inside the message that runs it, for an answer of the kernel at `from`.
     pub(crate) fn apply_server_response_in_turn(
         &self,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
+        from: LegResidence,
     ) -> Result<(Vec<(String, ProcessEventResult)>, FramesApplied), KernelError> {
         self.admit_entry()?;
         let _restore = self.restore_on_crash();
@@ -1427,7 +1428,7 @@ impl crate::kernel::Turn<'_> {
                 .collect()
         };
 
-        let frames_applied = self.apply_server_frames(response.frames.as_ref())?;
+        let frames_applied = self.apply_server_frames(response.frames.as_ref(), from)?;
 
         // A host that numbers its record's epoch sends its own traits' states as `state` ops in version order
         // (EXEC-DIST-4); `states` then speaks only for the traits this client commits itself.

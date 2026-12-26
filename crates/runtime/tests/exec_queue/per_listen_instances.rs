@@ -136,6 +136,20 @@ fn back(k: &RuntimeKernel, key: Json) -> Vec<(String, Json)> {
     )
 }
 
+// EXEC-TICK-5: a keyed trait's tick is due by the state of its live rows, never by the singleton it does not tick on.
+#[test]
+fn a_keyed_traits_tick_names_a_wake_only_while_a_row_is_in_its_state() {
+    let mut program = schema(per_payload_key(), false);
+    program["orbitals"][1]["traits"][0]["ticks"] =
+        json!([{ "name": "beat", "interval": "frame", "runsInBackground": true, "appliesTo": ["busy"], "effects": [["log", "tick"]] }]);
+    let k = crate::support::TestKernel::server().build(program);
+    assert_eq!(k.next_wake_in_ms(0), None, "no row is live");
+    go(&k, json!("a"), 1);
+    assert_eq!(k.next_wake_in_ms(1), Some(0), "row a is busy");
+    back(&k, json!("a"));
+    assert_eq!(k.next_wake_in_ms(2), None, "row a is idle again");
+}
+
 fn state(k: &RuntimeKernel, row: Option<&str>) -> Option<String> {
     k.program_turn().get_state("PerKey", row).map(|s| s.current_state)
 }
@@ -833,15 +847,19 @@ mod keyed_completion {
         let fired = server.tick_pass(now_ms + 10);
         let mut emitted = Vec::new();
         for _ in fired.values().flatten() {
-            emitted.extend(
-                done(server.start("SlotOrbital", tick_request()).unwrap())
-                    .emitted_events
-                    .iter()
-                    .filter(|e| e.event == "TICKED")
-                    .map(|e| serde_json::to_value(&e.payload).unwrap()),
-            );
+            emitted.extend(ticked_payloads(server));
         }
         emitted
+    }
+
+    /// What one posted `beat` emits as `TICKED`.
+    fn ticked_payloads(server: &EmbeddedServer) -> Vec<Json> {
+        done(server.start("SlotOrbital", tick_request()).unwrap())
+            .emitted_events
+            .iter()
+            .filter(|e| e.event == "TICKED")
+            .map(|e| serde_json::to_value(&e.payload).unwrap())
+            .collect()
     }
 
     fn gated_ticking_program(applies_to: Json) -> Json {
@@ -868,10 +886,12 @@ mod keyed_completion {
         server
     }
 
+    // The tick is posted for the viewer whose dispatches made the rows busy: the clock's own firing is the program's, and
+    // is due by the program's rows.
     #[test]
     fn a_keyed_tick_judges_applies_to_on_each_row_s_own_state_and_reads_that_row() {
         let server = one_busy_one_idle(json!(["busy"]));
-        let emitted = tick_emissions(&server, 0);
+        let emitted = ticked_payloads(&server);
         assert_eq!(emitted.len(), 1, "only the busy row ticks: {emitted:?}");
         assert_eq!(emitted[0]["key"], json!("B"), "{emitted:?}");
         assert_eq!(emitted[0]["val"].as_f64(), Some(9.0), "reads B's own entity: {emitted:?}");

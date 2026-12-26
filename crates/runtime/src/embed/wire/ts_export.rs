@@ -1568,6 +1568,7 @@ fn every_wire_type_is_declared() {
         "CallRoutesWire",
         "SubstrateFailureWire",
         "EventRequest",
+        "RequestPlace",
         "EventResponse",
         "ClientEffect",
         "ClientEffectByTrait",

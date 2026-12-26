@@ -128,12 +128,7 @@ impl RuntimeKernel {
     }
 
     fn restore_record(&self, key: &ProcessId, copy: Option<&RecordCopy>) {
-        self.records.write_states_with(key, |states| {
-            states.clear_instances();
-            for state in copy.iter().flat_map(|copy| &copy.states) {
-                states.insert_state(state.clone());
-            }
-        });
+        self.records.restore_instances(key, copy.map_or(&[], |copy| copy.states.as_slice()));
         let Some(session) = key.session() else {
             return;
         };

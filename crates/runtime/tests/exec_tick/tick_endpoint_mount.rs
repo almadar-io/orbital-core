@@ -222,3 +222,52 @@ fn a_route_traits_tick_names_no_wake_until_a_client_mounts_it_and_the_mount_ring
     assert_ne!(bell.generation(), seen, "the mount moved the next wake");
     assert_eq!(server.next_wake_in_ms(0), Some(0), "control: a mounted every-frame tick is due on the next pass");
 }
+
+/// `schema()` with `Booted` and `Routed` each going `idle` to `busy` on `GO`, and every-frame ticks that run in `busy` only.
+fn busy_server() -> EmbeddedServer {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    for ticker in program["orbitals"][0]["traits"].as_array_mut().unwrap() {
+        ticker["stateMachine"] = json!({
+            "states": [{ "name": "idle", "isInitial": true }, { "name": "busy" }],
+            "events": [{ "key": "GO", "name": "GO" }],
+            "transitions": [{ "from": "idle", "to": "busy", "event": "GO" }]
+        });
+        ticker["ticks"][0]["interval"] = json!("frame");
+        ticker["ticks"][0]["appliesTo"] = json!(["busy"]);
+    }
+    EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap()
+}
+
+fn go(server: &EmbeddedServer, trait_name: &str, client: Option<&str>) {
+    let request = EventRequest { event: "GO".into(), target_trait: Some(trait_name.into()), client_id: client.map(str::to_string), ..Default::default() };
+    answered(server, request);
+}
+
+// EXEC-TICK-1, EXEC-TICK-6: a tick of a state its process is not in names no wake; once a step entered it, it does.
+#[test]
+fn a_program_tick_names_a_wake_only_in_its_state() {
+    let server = busy_server();
+    assert_eq!(server.next_wake_in_ms(0), None);
+    assert!(server.tick_pass(0).is_empty());
+    go(&server, "Booted", None);
+    assert_eq!(server.next_wake_in_ms(1), Some(0));
+    let due: Vec<String> = server.tick_pass(1).into_values().flatten().map(|t| t.trait_name).collect();
+    assert_eq!(due, ["Booted"]);
+}
+
+// A session trait's tick is due while a session holding it has its own instance in the state; another's does not count.
+#[test]
+fn a_session_traits_tick_is_due_by_the_state_of_the_sessions_that_hold_it() {
+    let server = busy_server();
+    for client in ["ana", "ben"] {
+        crate::support::mount_session(&server, "Main", client);
+        server.mount_client(client, "Main", vec!["Routed".to_string()]);
+    }
+    assert_eq!(server.next_wake_in_ms(0), None, "both instances are idle");
+    go(&server, "Routed", Some("ben"));
+    assert_eq!(server.next_wake_in_ms(1), Some(0));
+    server.unmount_client("ben", "Main", vec!["Routed".to_string()]);
+    assert_eq!(server.next_wake_in_ms(1), None, "control: only ana holds it, and hers is idle");
+    go(&server, "Routed", Some("ana"));
+    assert_eq!(server.next_wake_in_ms(2), Some(0));
+}

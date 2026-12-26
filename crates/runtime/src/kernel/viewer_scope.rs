@@ -657,11 +657,13 @@ impl RuntimeKernel {
             return Some(EventResponse::inbound_only(&handler, &request.event));
         }
         let route_only = request.event.is_empty() && request.route.is_some() && request.mount.as_ref().is_some_and(|seeds| seeds.is_empty());
-        let dispatches = !route_only
-            && request.mount.as_ref().is_none_or(|seeds| seeds.is_empty())
-            && request.frames_since.is_none()
-            && request.event != orbital_core_base::bus_event::UNMOUNT_EVENT
-            && crate::effects::response::LifecycleEvent::parse(&request.event).is_none();
+        // A request that names a tick runs it, whatever mount it carries, so it is judged as a dispatch.
+        let dispatches = request.run_tick.is_some()
+            || (!route_only
+                && request.mount.as_ref().is_none_or(|seeds| seeds.is_empty())
+                && request.frames_since.is_none()
+                && request.event != orbital_core_base::bus_event::UNMOUNT_EVENT
+                && crate::effects::response::LifecycleEvent::parse(&request.event).is_none());
         if !dispatches {
             return None;
         }
@@ -671,7 +673,7 @@ impl RuntimeKernel {
         match target {
             Some(trait_name) => self.client_refusal(trait_name, &request.event),
             None => (!self.traits_of_orbital(orbital).iter().any(|t| self.client_can_send(t, &request.event)))
-                .then(|| EventResponse::not_client_sendable("", &request.event)),
+                .then(|| EventResponse::not_client_sendable(request.run_tick.as_ref().map_or("", |tick| tick.trait_name.as_str()), &request.event)),
         }
     }
 

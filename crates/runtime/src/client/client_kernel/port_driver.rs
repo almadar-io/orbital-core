@@ -225,55 +225,79 @@ impl PortDriver {
     /// Run what was posted at monotonic `now_ms` and hand back the host's work. A host with no bridge is answered here:
     /// its register says there is no host, and a lazy file it cannot read fails the navigation by name.
     pub fn run(&self, now_ms: u64) -> Vec<PortWork> {
+        self.start(now_ms);
+        self.rest(now_ms)
+    }
+
+    /// What earlier runs handed out and the host has not taken.
+    pub(crate) fn rest(&self, now_ms: u64) -> Vec<PortWork> {
+        std::iter::from_fn(|| self.take(now_ms)).collect()
+    }
+
+    /// [`Self::run`] up to the first I/O, for a host that does one at a time: the next request it takes names what this
+    /// one's answer left open, so the server never holds it for a request this host has yet to send.
+    pub fn run_to_io(&self, now_ms: u64) -> Vec<PortWork> {
+        self.start(now_ms);
         let mut work = Vec::new();
+        while let Some(item) = self.take(now_ms) {
+            let io = !matches!(item, PortWork::Out(_));
+            work.push(item);
+            if io {
+                break;
+            }
+        }
+        work
+    }
+
+    fn start(&self, now_ms: u64) {
         if let Some(bridge) = &self.bridge {
             bridge.settle_landed();
         }
         self.post_feed();
-        loop {
-            self.port.run(now_ms);
-            let mut answered = false;
-            while let Some(out) = self.port.take() {
-                match out {
-                    ClientOut::Register if self.bridge.is_none() => {
-                        answered = true;
-                        self.port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
-                    }
-                    ClientOut::Register => work.push(PortWork::Register),
-                    ClientOut::ReadLazy { ask, file } => {
-                        answered = true;
-                        let message = format!("this host reads no lazy programs, so {file} cannot open");
-                        self.port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Unreadable { message } });
-                    }
-                    ClientOut::Post { ask, orbital, leg } => work.push(PortWork::Leg { ask, orbital, leg }),
-                    ClientOut::OpenFeed { since } => {
-                        let client_id = self.port.kernel().embedded().client_id().to_string();
-                        let opened = self.bridge.as_ref().and_then(|bridge| bridge.open_feed(&client_id, since.as_deref()));
-                        if opened.is_none() {
-                            answered = true;
-                            self.port.post(ClientIn::FeedClosed { refused: true });
-                        }
-                        self.replace_feed(opened);
-                    }
-                    ClientOut::CloseFeed => self.replace_feed(None),
-                    ClientOut::KeepIdentity { identity } => {
-                        if let Some(keeper) = &self.keeper {
-                            keeper.keep_identity(identity);
-                        }
-                    }
-                    ClientOut::KeepLocale { locale } => {
-                        if let Some(keeper) = &self.keeper {
-                            keeper.keep_locale(locale);
-                        }
-                    }
-                    ClientOut::KeepTrails { .. } => {}
-                    other => work.push(PortWork::Out(Box::new(other))),
+        self.port.run(now_ms);
+    }
+
+    /// The next thing the host must do; what is answered here is answered on the way.
+    fn take(&self, now_ms: u64) -> Option<PortWork> {
+        while let Some(out) = self.port.take() {
+            match out {
+                ClientOut::Register if self.bridge.is_none() => {
+                    self.port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
+                    self.port.run(now_ms);
                 }
-            }
-            if !answered {
-                return work;
+                ClientOut::Register => return Some(PortWork::Register),
+                ClientOut::ReadLazy { ask, file } => {
+                    let message = format!("this host reads no lazy programs, so {file} cannot open");
+                    self.port.post(ClientIn::LazyRead { ask, answer: LazyAnswer::Unreadable { message } });
+                    self.port.run(now_ms);
+                }
+                ClientOut::Post { ask, orbital, leg } => return Some(PortWork::Leg { ask, orbital, leg }),
+                ClientOut::OpenFeed { since } => {
+                    let client_id = self.port.kernel().embedded().client_id().to_string();
+                    let opened = self.bridge.as_ref().and_then(|bridge| bridge.open_feed(&client_id, since.as_deref()));
+                    let refused = opened.is_none();
+                    self.replace_feed(opened);
+                    if refused {
+                        self.port.post(ClientIn::FeedClosed { refused: true });
+                        self.port.run(now_ms);
+                    }
+                }
+                ClientOut::CloseFeed => self.replace_feed(None),
+                ClientOut::KeepIdentity { identity } => {
+                    if let Some(keeper) = &self.keeper {
+                        keeper.keep_identity(identity);
+                    }
+                }
+                ClientOut::KeepLocale { locale } => {
+                    if let Some(keeper) = &self.keeper {
+                        keeper.keep_locale(locale);
+                    }
+                }
+                ClientOut::KeepTrails { .. } => {}
+                other => return Some(PortWork::Out(Box::new(other))),
             }
         }
+        None
     }
 
     fn replace_feed(&self, next: Option<Box<dyn HostFeed>>) {
@@ -327,7 +351,7 @@ impl PortDriver {
         let mut refused = false;
         loop {
             let mut waited = false;
-            for item in self.run(now_ms) {
+            for item in self.run_to_io(now_ms) {
                 match item {
                     PortWork::Register if refused => return outs,
                     PortWork::Register => {

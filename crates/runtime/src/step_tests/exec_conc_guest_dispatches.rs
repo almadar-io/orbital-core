@@ -943,6 +943,8 @@ fn acting_opener() -> OrbitalSchema {
                     on("STEP", json!([["set", "@entity.got", ["kernel/step", "@entity.guest", "@payload.request"]]])),
                     on("MOUNT", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "request": true, "mount": [], "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
                     on("MOUNT_HOME", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "request": true, "mount": [], "route": "/home", "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
+                    on("MOUNT_VAULT", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "request": true, "mount": [{ "trait": "Vault", "event": "INIT" }], "route": "/vault", "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
+                    on("MOUNT_NUMBERED", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "request": true, "mount": [], "order": { "by": "k", "number": 1, "floor": 1 }, "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
                     on("END", json!([["program/dispatch", "", {}, { "guest": "@entity.guest", "session": "s1", "end": true, "emit": { "success": "DONE", "failure": "REFUSED" } }]])),
                     on("DONE", json!([["set", "@entity.done", true]])),
                     on("QUEUES", json!([["set", "@entity.own", ["sched/queues"]], ["set", "@entity.theirs", ["sched/queues", { "guest": "@entity.guest" }]]])),
@@ -1095,6 +1097,45 @@ fn a_route_only_leg_into_a_guest_records_its_mount() {
     act(&opener, "MOUNT_HOME", Value::Null);
     assert_eq!(opener_entity(&opener)["done"], true, "{}", opener_entity(&opener));
     assert!(guest.trait_mounted("Shown"), "the routed page's traits are mounted for the session");
+}
+
+/// Whether a mount of `/vault`, a page only a signed-in viewer may open, was refused and recorded in the guest, for its
+/// session `s1` signed in or not.
+fn vault_mounted_by(signed_in: bool) -> (bool, bool) {
+    let mut program = acting_program();
+    let orbital = &mut program["orbitals"][0];
+    orbital["traits"].as_array_mut().unwrap().push(json!({ "name": "Vault", "linkedEntity": "Job",
+        "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }));
+    orbital["pages"].as_array_mut().unwrap().push(json!({ "name": "Vaults", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "Vault" }] }));
+    let opener = calling_opener();
+    act(&opener, "OPEN", from_json_value(&json!({ "program": program })).unwrap());
+    let handle = opener_entity(&opener)["guest"].as_str().expect("the guest opened").to_string();
+    let guest = opener.guest_kernel(&handle).expect("the guest is open");
+    guest.view_program_page(Default::default());
+    act(&opener, "MOUNT", Value::Null);
+    if signed_in {
+        guest.host_turn(Some("s1")).bind_test_identity(from_json_value(&json!({ "id": "ana" })).unwrap());
+    }
+    let entity = answered(&opener, "MOUNT_VAULT", Value::Null);
+    (!entity["refused"].is_null(), guest.trait_mounted("Vault"))
+}
+
+#[test]
+fn a_guest_mount_of_a_page_its_viewer_may_not_open_is_refused_and_records_nothing() {
+    assert_eq!(vault_mounted_by(false), (true, false));
+}
+
+#[test]
+fn control_a_signed_in_viewers_guest_mount_records_its_page() {
+    assert_eq!(vault_mounted_by(true), (false, true));
+}
+
+#[test]
+fn a_dispatch_naming_a_guest_session_refuses_an_order() {
+    let opener = calling_opener();
+    opened_guest(&opener);
+    let entity = answered(&opener, "MOUNT_NUMBERED", Value::Null);
+    assert!(entity["refused"].to_string().contains("`order`"), "{entity}");
 }
 
 #[test]

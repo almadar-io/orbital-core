@@ -86,12 +86,79 @@ pub(crate) struct ClockRow {
 pub(crate) struct Deadlines {
     instants_failed: std::sync::atomic::AtomicUsize,
     clock: orbital_core_base::sync::Mutex<crate::tick_clock::TickClock>,
-    /// How many times a declared tick was newly allowed to run sooner ([`RuntimeKernel::ticks_may_run_sooner`]).
-    sooner: std::sync::atomic::AtomicU64,
+    /// How many times a declared tick was newly allowed to run sooner ([`RuntimeKernel::ticks_may_run_sooner`]), an entry
+    /// into a state it runs in included ([`StateEntries`]).
+    sooner: Arc<std::sync::atomic::AtomicU64>,
+    /// `sooner` as the hosts were last told of it ([`RuntimeKernel::wake_moved`]).
+    told: std::sync::atomic::AtomicU64,
+    /// How many times the clock was locked, for the tests that pin what a message reads.
+    #[cfg(test)]
+    clock_reads: std::sync::atomic::AtomicUsize,
+    /// How many times a tick's instances were read for their states, for the same tests.
+    #[cfg(test)]
+    state_reads: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "std")]
     wake: Arc<HostWake>,
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     kept: orbital_core_base::sync::Mutex<KeptClock>,
+}
+
+/// The traits with an interval or cron tick that names the states it runs in (EXEC-TICK-1), read once from their
+/// declarations when a program registers.
+#[derive(Default)]
+pub(crate) struct StateTicks(HashMap<String, Arc<TraitDefinition>>);
+
+impl StateTicks {
+    pub(super) fn of(definitions: &HashMap<String, Arc<TraitDefinition>>) -> Self {
+        Self(definitions.iter().filter(|(_, def)| Self::ticks(def).next().is_some()).map(|(name, def)| (name.clone(), Arc::clone(def))).collect())
+    }
+
+    fn ticks(def: &TraitDefinition) -> impl Iterator<Item = &orbital_core_base::schema::types::TickDefinition> {
+        def.ticks.iter().flatten().filter(|tick| !tick.is_deadline() && !tick.runs_in_every_state())
+    }
+
+    pub(super) fn names(&self, trait_name: &str) -> bool {
+        self.0.contains_key(trait_name)
+    }
+
+    /// Whether an instance of `trait_name` that went `from` one state `to` another entered one a tick runs in from one it
+    /// does not. `None` is an instance no step has made: it is in its trait's initial state.
+    fn entered(&self, trait_name: &str, from: Option<&str>, to: Option<&str>) -> bool {
+        let Some(def) = self.0.get(trait_name) else { return false };
+        let initial = orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(def);
+        let runs = |tick: &orbital_core_base::schema::types::TickDefinition, state: Option<&str>| state.or(initial).is_some_and(|state| tick.runs_in(state));
+        Self::ticks(def).any(|tick| runs(tick, to) && !runs(tick, from))
+    }
+}
+
+/// Where the process records note that an instance entered a state a tick runs in: a count, so a step that holds its
+/// record's lock takes no other and rings nobody. The end of the run and of the host call compare it
+/// ([`RuntimeKernel::sooner_untold`]).
+pub(super) struct StateEntries {
+    ticks: program_snapshot::TableView<StateTicks>,
+    sooner: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Default for StateEntries {
+    fn default() -> Self {
+        Self { ticks: program_snapshot::TableView::cell(Arc::default()), sooner: Arc::default() }
+    }
+}
+
+impl StateEntries {
+    pub(super) fn of(program: &program_snapshot::ProgramSlot, deadlines: &Deadlines) -> Self {
+        Self { ticks: program_snapshot::TableView::of(program, |p| &p.state_ticks), sooner: Arc::clone(&deadlines.sooner) }
+    }
+
+    pub(super) fn ticks(&self) -> Arc<StateTicks> {
+        self.ticks.read()
+    }
+
+    pub(super) fn note(&self, ticks: &StateTicks, trait_name: &str, from: Option<&str>, to: Option<&str>) {
+        if ticks.entered(trait_name, from, to) {
+            self.sooner.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 /// A tick a pass is due to run, named before any of the pass runs.
@@ -206,6 +273,11 @@ impl Default for Deadlines {
             instants_failed: Default::default(),
             clock: orbital_core_base::sync::Mutex::new(crate::tick_clock::TickClock::from_programs(&[])),
             sooner: Default::default(),
+            told: Default::default(),
+            #[cfg(test)]
+            clock_reads: Default::default(),
+            #[cfg(test)]
+            state_reads: Default::default(),
             #[cfg(feature = "std")]
             wake: Arc::default(),
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -215,6 +287,14 @@ impl Default for Deadlines {
 }
 
 impl Deadlines {
+    /// The clock, locked. Lock order: it is never taken under a process record's lock or the mount ledger's, which its
+    /// readers take under it.
+    fn clock(&self) -> orbital_core_base::sync::MutexGuard<'_, crate::tick_clock::TickClock> {
+        #[cfg(test)]
+        self.clock_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.clock.lock()
+    }
+
     pub(super) fn note_instant_failed(&self) {
         self.instants_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -340,11 +420,18 @@ impl RuntimeKernel {
     }
 
     fn every_pass_due(&self) -> usize {
-        let clock = self.deadlines.clock.lock();
+        let clock = self.deadlines.clock();
         if clock.is_paused() {
             return 0;
         }
         clock.count_among(|trait_name, tick| clock.fires_every_pass(trait_name, tick) && self.tick_runs(trait_name, tick) && !self.due_tick_held(trait_name, tick))
+    }
+
+    /// Whether a declared tick was allowed to run sooner since the hosts were last told, as a step that entered a state it
+    /// runs in notes ([`StateEntries`]).
+    pub(super) fn sooner_untold(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.deadlines.told.load(Acquire) != self.deadlines.sooner.load(Acquire)
     }
 
     /// Whether the next wake is named earlier now than when `was` was read.
@@ -374,6 +461,8 @@ impl RuntimeKernel {
     /// The next wake may have moved earlier: the host's bell rings and a clock the kernel keeps is armed again. No
     /// clock is read here: an armed row's instant is compared where it is armed ([`Self::tell_armed_since`]).
     pub(super) fn wake_moved(&self) {
+        // Read before the bell, so an entry noted while it rings is told of by the next.
+        self.deadlines.told.store(self.deadlines.sooner.load(std::sync::atomic::Ordering::Acquire), std::sync::atomic::Ordering::Release);
         self.ring_host();
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         self.arm_kept_clock();
@@ -513,7 +602,7 @@ impl RuntimeKernel {
     /// The declared ticks of every registered program, the lazy ones loaded so far included: run when a program lands.
     pub(super) fn reload_tick_clock(&self) {
         let programs = self.registered_programs();
-        self.deadlines.clock.lock().redeclare(&programs);
+        self.deadlines.clock().redeclare(&programs);
         self.ticks_may_run_sooner();
     }
 
@@ -542,28 +631,65 @@ impl RuntimeKernel {
     }
 
     /// [`Self::next_wake_in_ms`] without the quiet sessions' expiry, as [`Self::ticks_due`] passes them: a tick this
-    /// kernel does not run, or that has no process to step ([`Self::clock_tick_steps`]), names no wake.
+    /// kernel does not run, that has no process to step ([`Self::clock_tick_held`]) or none in a state it runs in
+    /// ([`Self::tick_in_state`]) names no wake.
     pub(crate) fn next_tick_in_ms(&self, now_ms: u64) -> Option<u64> {
-        let mut clock = self.deadlines.clock.lock();
-        let ticks = clock.next_due_among(now_ms, |trait_name, tick| self.clock_tick_steps(trait_name, tick), |trait_name, tick| self.due_tick_held(trait_name, tick));
+        let mut clock = self.deadlines.clock();
+        let ticks = clock.next_due_among(
+            now_ms,
+            || crate::tick_clock::Calendar::at(self.clock_now() as i64),
+            |trait_name, tick| self.clock_tick_held(trait_name, tick),
+            |trait_name, tick| self.tick_in_state(trait_name, tick, None),
+            |trait_name, tick| self.due_tick_held(trait_name, tick),
+        );
         let deadline = (!clock.is_paused()).then(|| self.next_deadline_in_ms()).flatten();
         ticks.into_iter().chain(deadline).min()
     }
 
-    /// Whether a pass of an interval or cron tick would step anything: it runs here, and a session trait's has a
-    /// holding session.
-    fn clock_tick_steps(&self, trait_name: &str, tick: &str) -> bool {
+    /// Whether an interval or cron tick has a process to step: it runs here, and a session trait's has a holding session.
+    fn clock_tick_held(&self, trait_name: &str, tick: &str) -> bool {
         self.tick_runs(trait_name, tick) && !self.tick_sessions(trait_name).is_some_and(|sessions| sessions.is_empty())
+    }
+
+    /// Whether an instance a firing of the interval or cron `tick` steps is in a state the tick runs in (EXEC-TICK-1,
+    /// [`TickDefinition::runs_in`]): the one answer the pass, the next wake and `clock/table` read. The instances are the
+    /// ones the firing itself steps ([`Self::fired_instance`]): each row's, else each holding session's, else the
+    /// program's; under `viewer`, that session's. An instance no step has made yet is in its trait's initial state.
+    ///
+    /// [`TickDefinition::runs_in`]: orbital_core_base::schema::types::TickDefinition::runs_in
+    fn tick_in_state(&self, trait_name: &str, tick: &str, viewer: Option<&str>) -> bool {
+        let program = self.program();
+        let Some(def) = program.trait_definitions.get(trait_name) else { return true };
+        // An undeclared tick is fired, so the start refuses it by name.
+        let Some(tick) = def.ticks.iter().flatten().find(|declared| declared.name == tick) else { return true };
+        if tick.runs_in_every_state() {
+            return true;
+        }
+        #[cfg(test)]
+        self.deadlines.state_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let runs_at_rest = orbital_core_eval::state_machine::core::StateMachineCore::get_trait_initial_state(def).is_some_and(|initial| tick.runs_in(initial));
+        let Some(instance) = self.fired_instance(trait_name) else {
+            return runs_at_rest || self.records.any_row_in(&self.row_owner(trait_name), trait_name, |state| tick.runs_in(state));
+        };
+        let holders = match viewer {
+            Some(_) if self.owner_class(trait_name) != super::owners::OwnerClass::Shared && !self.program_wide(trait_name) => table_key(viewer).into_iter().collect(),
+            Some(_) => vec![SessionKey::Program],
+            None => self.tick_sessions(trait_name).unwrap_or_else(|| vec![SessionKey::Program]),
+        };
+        holders.iter().any(|holder| {
+            let held = self.records.read(holder, |record| record.states.get_state(trait_name, Some(instance)).map(|state| tick.runs_in(&state.current_state)));
+            held.flatten().unwrap_or(runs_at_rest)
+        })
     }
 
     /// How many declared ticks a browser's clock fires (EXEC-TICK-3).
     pub(crate) fn browser_tick_count(&self) -> usize {
-        self.deadlines.clock.lock().count_among(|trait_name, tick| self.browser_fires_tick(trait_name, tick))
+        self.deadlines.clock().count_among(|trait_name, tick| self.browser_fires_tick(trait_name, tick))
     }
 
     /// The host's report of whether `trait_name`'s rendered output is on screen (its `[visible]` ticks).
     pub(crate) fn set_on_screen(&self, trait_name: &str, on_screen: bool) {
-        self.deadlines.clock.lock().set_on_screen(trait_name, on_screen);
+        self.deadlines.clock().set_on_screen(trait_name, on_screen);
         if on_screen {
             self.ticks_may_run_sooner();
         }
@@ -571,12 +697,12 @@ impl RuntimeKernel {
 
     /// A tick no client holds any more starts its interval again from the first pass after it is held.
     pub(super) fn forget_unrun_phases(&self) {
-        self.deadlines.clock.lock().forget_phase_of(|trait_name, tick| self.tick_runs(trait_name, tick));
+        self.deadlines.clock().forget_phase_of(|trait_name, tick| self.tick_runs(trait_name, tick));
     }
 
     /// The host's report that its viewer is away or back (EXEC-TICK-4): coming back can move the next wake earlier.
     pub(crate) fn set_away(&self, away: bool) {
-        self.deadlines.clock.lock().set_away(away);
+        self.deadlines.clock().set_away(away);
         if !away {
             self.ticks_may_run_sooner();
         }
@@ -587,8 +713,8 @@ impl RuntimeKernel {
     pub fn zero_wake_sources(&self, now_ms: u64) -> Vec<String> {
         let mut sources = Vec::new();
         let paused = {
-            let clock = self.deadlines.clock.lock();
-            for (trait_name, tick, kind, in_ms) in clock.rows(now_ms, |trait_name, tick| self.clock_tick_steps(trait_name, tick)) {
+            let clock = self.deadlines.clock();
+            for (trait_name, tick, kind, in_ms) in clock.rows(now_ms, |trait_name, tick| self.clock_tick_held(trait_name, tick) && self.tick_in_state(trait_name, tick, None)) {
                 if in_ms == 0 && !(clock.fires_every_pass(&trait_name, &tick) && self.due_tick_held(&trait_name, &tick)) {
                     sources.push(format!("{} tick {trait_name}.{tick} is due", kind.as_str()));
                 }
@@ -619,27 +745,27 @@ impl RuntimeKernel {
 
     /// The orbital a due `(trait, tick)` is started on: the one that declares the tick, else the one that owns the trait.
     pub fn tick_orbital(&self, trait_name: &str, tick: &str) -> Option<String> {
-        self.deadlines.clock.lock().orbital_of(trait_name, tick).map(str::to_string).or_else(|| self.orbital_of_trait(trait_name))
+        self.deadlines.clock().orbital_of(trait_name, tick).map(str::to_string).or_else(|| self.orbital_of_trait(trait_name))
     }
 
     /// Whether any registered program declares a tick: a host runs its timer only then.
     pub fn declares_ticks(&self) -> bool {
-        !self.deadlines.clock.lock().is_empty()
+        !self.deadlines.clock().is_empty()
     }
 
     /// Stop the clock; declared ticks and their phase are kept.
     pub fn tick_pause(&self) {
-        self.deadlines.clock.lock().pause();
+        self.deadlines.clock().pause();
     }
 
     /// Restart the clock; the paused span is never counted.
     pub fn tick_resume(&self) {
-        self.deadlines.clock.lock().resume();
+        self.deadlines.clock().resume();
         self.ticks_may_run_sooner();
     }
 
     pub fn tick_paused(&self) -> bool {
-        self.deadlines.clock.lock().is_paused()
+        self.deadlines.clock().is_paused()
     }
 }
 
@@ -726,7 +852,7 @@ impl RuntimeKernel {
     pub(crate) fn clock_rows(&self) -> Result<Vec<ClockRow>, String> {
         let now = self.clock_now();
         let mut rows: Vec<ClockRow> = Vec::new();
-        let declared = self.deadlines.clock.lock().rows(self.clock_monotonic_ms(), |trait_name, tick| self.tick_runs(trait_name, tick));
+        let declared = self.deadlines.clock().rows(self.clock_monotonic_ms(), |trait_name, tick| self.tick_runs(trait_name, tick) && self.tick_in_state(trait_name, tick, None));
         for (trait_name, tick, kind, in_ms) in declared {
             let listed = self.entity_source.list(&self.tick_entity_type(&trait_name)).map_err(|error| format!("clock/table: the rows of {trait_name}'s {tick} tick could not be listed: {error}"))?;
             let covered = self.tick_rows(&trait_name, super::RUNTIME_SINGLETON, &listed).map_err(|error| format!("clock/table: the rows of {trait_name}'s {tick} tick: {error}"))?.into_iter().filter_map(|row| row.entity_id).collect();
@@ -796,8 +922,8 @@ impl RuntimeKernel {
     fn due_selection(&self, now_ms: u64, deadline_now: impl FnOnce() -> f64, calendar: impl FnMut() -> crate::tick_clock::Calendar, viewer: Option<&str>) -> (DueTicks, std::collections::BTreeSet<super::dispatch_scope::TickKey>) {
         let ended = viewer.is_some_and(|name| self.session_ended(name));
         let (mut interval, paused) = {
-            let mut clock = self.deadlines.clock.lock();
-            (clock.due_among(now_ms, calendar, |trait_name, tick| self.tick_runs(trait_name, tick)), clock.is_paused())
+            let mut clock = self.deadlines.clock();
+            (clock.due_among(now_ms, calendar, |trait_name, tick| self.tick_runs(trait_name, tick), |trait_name, tick| self.tick_in_state(trait_name, tick, viewer)), clock.is_paused())
         };
         let mut deadlines = if paused || !self.records.any_armed() { Default::default() } else { self.records.due_deadline_ticks(deadline_now()) };
         if ended {
@@ -1644,5 +1770,126 @@ mod clock_tests {
         let started = std::time::Instant::now();
         bell.sleep(bell.generation(), Some(std::time::Duration::from_millis(30)));
         assert!(started.elapsed() >= std::time::Duration::from_millis(30));
+    }
+
+    /// `Main`'s `Ticker0` to `Ticker39`, each with a frame tick of `busy` it is not in, and `Plain`, which has none.
+    fn many_idle_tickers() -> crate::embed::EmbeddedServer {
+        let machine = serde_json::json!({
+            "states": [{ "name": "idle", "isInitial": true }, { "name": "busy" }],
+            "transitions": [{ "from": "idle", "to": "busy", "event": "GO" }, { "from": "idle", "to": "idle", "event": "STAY" }]
+        });
+        let tick = serde_json::json!([{ "name": "beat", "interval": "frame", "runsInBackground": true, "appliesTo": ["busy"], "effects": [["log", "tick"]] }]);
+        let mut traits: Vec<serde_json::Value> = (0..40).map(|n| serde_json::json!({ "name": format!("Ticker{n}"), "linkedEntity": "Beat", "stateMachine": machine, "ticks": tick })).collect();
+        traits.push(serde_json::json!({ "name": "Plain", "linkedEntity": "Beat", "stateMachine": machine }));
+        let program = serde_json::json!({ "name": "clock", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Beat", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
+            "pages": [{ "name": "Bg", "path": "", "protocol": "boot", "traits": traits.iter().map(|t| serde_json::json!({ "ref": t["name"] })).collect::<Vec<_>>() }],
+            "traits": traits }] });
+        let server = crate::embed::EmbeddedServer::new(orbital_core_base::json_value::from_json_value(&program).unwrap()).unwrap();
+        assert_eq!(server.next_wake_in_ms(0), None, "every ticker is idle");
+        server
+    }
+
+    /// What one `event` to `trait_name` read of the clock and of the ticks' instances, and the entries the hosts were told of.
+    fn read_by(server: &crate::embed::EmbeddedServer, trait_name: &str, event: &str) -> (usize, usize, u64) {
+        let kernel = server.kernel();
+        let count = |at: &std::sync::atomic::AtomicUsize| at.load(std::sync::atomic::Ordering::SeqCst);
+        let told = || kernel.deadlines.told.load(std::sync::atomic::Ordering::SeqCst);
+        let (clock, states, before) = (count(&kernel.deadlines.clock_reads), count(&kernel.deadlines.state_reads), told());
+        let request = crate::effects::response::EventRequest { event: event.into(), target_trait: Some(trait_name.into()), ..Default::default() };
+        assert!(matches!(server.start("Main", request), Ok(crate::embed::ServerProgress::Done(response)) if response.success));
+        (count(&kernel.deadlines.clock_reads) - clock, count(&kernel.deadlines.state_reads) - states, told() - before)
+    }
+
+    // EXEC-CONC-2: a message costs nothing for the ticks out of their states, however many there are.
+    #[test]
+    fn a_message_reads_neither_the_clock_nor_an_instance_for_ticks_out_of_their_state() {
+        let server = many_idle_tickers();
+        assert_eq!(read_by(&server, "Plain", "GO"), (0, 0, 0), "a trait with no such tick");
+        assert_eq!(read_by(&server, "Ticker0", "STAY"), (0, 0, 0), "a step that enters no state its tick runs in");
+    }
+
+    // EXEC-TICK-1, EXEC-TICK-6: the step that enters the state tells the hosts, and reads no clock to know it.
+    #[test]
+    fn control_a_step_into_a_ticks_state_tells_the_hosts() {
+        let server = many_idle_tickers();
+        assert_eq!(read_by(&server, "Ticker0", "GO"), (0, 0, 1));
+        assert_eq!(server.next_wake_in_ms(1), Some(0));
+    }
+
+    // EXEC-TICK-6: a clock asleep with nothing due fires once a step enters the tick's state: only that step wakes it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_step_that_enters_a_ticks_state_wakes_a_clock_with_nothing_due() {
+        let server = many_idle_tickers();
+        let kernel = server.kernel().self_ref.read().as_ref().and_then(std::sync::Weak::upgrade).expect("a served kernel");
+        let (sent, due) = std::sync::mpsc::channel();
+        let sent = std::sync::Mutex::new(sent);
+        kernel.keep_guest_clock(Arc::new(move |ticks| {
+            for tick in ticks {
+                let _ = sent.lock().unwrap().send(tick.trait_name.to_string());
+            }
+        }));
+        read_by(&server, "Ticker7", "STAY");
+        assert!(due.recv_timeout(std::time::Duration::from_millis(100)).is_err(), "control: a step that enters nothing");
+        read_by(&server, "Ticker7", "GO");
+        assert_eq!(due.recv_timeout(std::time::Duration::from_secs(5)).as_deref(), Ok("Ticker7"));
+        kernel.stop_clock();
+    }
+
+    // EXEC-TICK-1: whether some row of a keyed trait is in a tick's state is known at the first that is.
+    #[test]
+    fn a_keyed_ticks_state_is_answered_by_the_first_row_in_it() {
+        let kernel = registered(serde_json::json!([]));
+        let def = kernel.program().trait_definitions.get("Pulse").cloned().unwrap();
+        for n in 0..50 {
+            let row = format!("r{n}");
+            kernel.records.write_instance(&ProcessId::row("Pulse", &row), "Pulse", &row, |states| states.commit_transition(&def, Some(&row), "busy", 0)).unwrap();
+            kernel.records.write_instance(&ProcessId::row("Other", &row), "Other", &row, |states| states.insert_state(TraitState::with_entity("Other", "busy", &row, Value::Null, 0)));
+        }
+        let read = |state: &str| {
+            let before = kernel.records.rows_read();
+            (kernel.records.any_row_in("Pulse", "Pulse", |held| held == state), kernel.records.rows_read() - before)
+        };
+        assert_eq!(read("busy"), (true, 1));
+        assert_eq!(read("idle"), (false, 50), "control: none is, so its own rows are read, and no other trait's");
+    }
+
+    // Every way an instance's state changes tells of an entry, and none of a change that enters nothing.
+    #[test]
+    fn every_change_of_an_instances_state_notes_an_entry_into_a_ticks_state() {
+        let kernel = registered(serde_json::json!([{ "name": "beat", "interval": "frame", "runsInBackground": true, "appliesTo": ["idle"], "effects": [["log", "tick"]] }]));
+        let def = kernel.program().trait_definitions.get("Pulse").cloned().unwrap();
+        let (records, home) = (&kernel.records, ProcessId::Program);
+        let at = |state: &str| TraitState::with_entity("Pulse", state, "r", Value::Null, 0);
+        let noted = |change: &dyn Fn()| {
+            let before = kernel.deadlines.sooner.load(std::sync::atomic::Ordering::SeqCst);
+            change();
+            kernel.deadlines.sooner.load(std::sync::atomic::Ordering::SeqCst) - before
+        };
+        let leave = || records.restore_instances(&home, &[at("gone")]);
+        let commit = |from: &str| ProvisionalCommit { trait_name: "Pulse".into(), entity_id: "r".into(), from: at(from), to: "gone".into(), entity_before: SharedEntity::null(), process: Some(home.clone()) };
+        let step = |to: &str| records.write_instance(&home, "Pulse", "r", |states| states.commit_transition(&def, Some("r"), to, 0)).unwrap();
+
+        assert_eq!(noted(&leave), 0, "a restore into a state it does not run in");
+        assert_eq!(noted(&|| step("idle")), 1, "a step");
+        assert_eq!(noted(&|| step("idle")), 0, "control: a step that stays in the state");
+        leave();
+        assert_eq!(noted(&|| records.unmove_commit(home.borrowed(), &commit("idle"))), 1, "an undone step");
+        leave();
+        assert_eq!(noted(&|| records.commit_replayed_in(home.borrowed(), &commit("gone"), "idle", 0)), 1, "a replayed step");
+        leave();
+        assert_eq!(noted(&|| records.reset_trait_in(home.borrowed(), &def, "r", 0)), 1, "a reset");
+        leave();
+        assert_eq!(noted(&|| records.remove_state(home.borrowed(), "Pulse", "r")), 1, "a removal: it is at rest again");
+        leave();
+        assert_eq!(noted(&|| records.drop_instances_of_traits(&SessionKey::Program, &["Pulse".to_string()])), 1, "a registration that drops it");
+        leave();
+        assert_eq!(noted(&|| records.restore_instances(&home, &[at("idle")])), 1, "a restored snapshot");
+        leave();
+        assert_eq!(noted(&|| records.restore_instances(&home, &[])), 1, "a snapshot that never held it");
+        leave();
+        assert_eq!(noted(&|| drop(records.drop_process(home.borrowed()))), 1, "its record's end");
     }
 }

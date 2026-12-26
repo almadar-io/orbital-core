@@ -203,7 +203,7 @@ fn begin_paints_locally_and_posts_nothing_until_settle() {
 }
 
 #[test]
-fn a_later_server_flight_waits_for_the_earlier_fold() {
+fn a_later_server_flight_is_asked_for_at_once_and_settles_after_the_earlier_fold() {
     let bridge = Arc::new(ScriptedBridge::new(vec![
         Ok(EventResponse {
             success: true,
@@ -222,7 +222,7 @@ fn a_later_server_flight_waits_for_the_earlier_fold() {
     kernel.wake(0).unwrap();
     let first = kernel.begin("InvoiceList", "ADD", Value::Null);
     let second = kernel.begin("InvoiceList", "ADD", Value::Null);
-    assert_eq!(kernel.asked().len(), 1, "the second leg is not asked for until the first is answered");
+    assert_eq!(kernel.asked().len(), 2, "a native host has both legs open");
     assert!(bridge.calls.lock().is_empty());
     assert!(!kernel.is_settled(second));
     kernel.settle(second).unwrap();
@@ -231,7 +231,7 @@ fn a_later_server_flight_waits_for_the_earlier_fold() {
 }
 
 #[test]
-fn dropping_an_unsettled_flight_releases_the_next_one() {
+fn an_unsettled_flight_holds_no_later_one_and_a_dropped_one_is_ended_once() {
     let bridge = Arc::new(ScriptedBridge::new(vec![Ok(EventResponse {
         success: true,
         ..Default::default()
@@ -246,7 +246,7 @@ fn dropping_an_unsettled_flight_releases_the_next_one() {
     let later = kernel.begin("InvoiceList", "ADD", Value::Null);
     let abandoned_number = abandoned.flight.as_ref().unwrap().number;
     let later_number = kernel.flights.state.lock().open.last().copied().unwrap();
-    assert!(kernel.asked().is_empty(), "the later leg waits behind the unsettled flight");
+    assert_eq!(kernel.asked().len(), 1, "the later leg waits for no other flight");
     drop(abandoned);
     kernel.wake(0).unwrap();
     kernel.settle(later).unwrap();
@@ -266,8 +266,6 @@ fn a_dispatchs_planned_flight_and_its_place_in_the_order_are_one_number() {
     let first_number = first.flight.as_ref().unwrap().number;
     let second_number = second.flight.as_ref().unwrap().number;
     assert!(first_number < second_number);
-    assert_eq!(first.planned.by.carries.layer, Some(first_number));
-    assert_eq!(second.planned.by.carries.layer, Some(second_number));
     assert!(kernel.embedded.end_flight(first_number), "the flight's number is an open flight of the embedded kernel");
     assert!(kernel.embedded.end_flight(second_number), "the flight's number is an open flight of the embedded kernel");
 }

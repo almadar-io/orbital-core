@@ -370,9 +370,9 @@ fn guest_event_request(
     })
 }
 
-/// Admit `request` into its session as a host admits one (EXEC-DIST-19): a mount sets the session up or revives it and is
-/// recorded in the mount ledger; any other request to a session this guest never set up, or that ended, is refused
-/// `SESSION_ENDED`, its reason also given as data.
+/// Admit `request` into its session as a host admits one (EXEC-DIST-19): a mount sets the session up or revives it, is
+/// judged as a client's request is (EXEC-ENDPOINT-6) and then recorded in the mount ledger; any other request to a session
+/// this guest never set up, or that ended, is refused `SESSION_ENDED`. The reason of a refusal is also given as data.
 fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects::response::EventRequest) -> Result<crate::kernel::RequestSession, AgentPortFailure> {
     let admitted = guest
         .admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), false)
@@ -389,6 +389,13 @@ fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects
         crate::kernel::RequestSession::Client { active, .. } => Some(guest.enter_session(active.session())),
         _ => None,
     };
+    if let Some(barred) = guest.barred_guest_request(request) {
+        let rejections = barred.rejections.unwrap_or_default();
+        return Err(AgentPortFailure {
+            error: format!("program/dispatch: {}", barred.error.unwrap_or_default()),
+            errors: rejections.iter().map(orbital_core_base::value_serialize::to_value).collect::<Result<_, _>>().map_err(|e| failure(format!("program/dispatch: {e}")))?,
+        });
+    }
     let named = request.mount.iter().flatten().map(|seed| seed.r#trait.as_str()).chain(request.target_trait.as_deref()).next();
     let orbital = named
         .and_then(|name| guest.kernel().orbital_of_trait(name))
@@ -817,6 +824,10 @@ impl crate::kernel::Turn<'_> {
             ));
         }
         self.may_name_at_guest_door("program/dispatch", viewer.as_deref(), Act::Act)?;
+        // The opener's own messages reach the guest in the order it sends them; only a client's kernel numbers its requests.
+        if viewer.is_some() && matches!(args.get(2), Some(Value::Object(options)) if options.get("order").is_some_and(|order| *order != Value::Null)) {
+            return Err(failure("program/dispatch: `order` is a wire request's, given by the client kernel that made it: a dispatch naming a `session` has none"));
+        }
         let parks = !keyed && session.host.is_some() && viewer.is_none() && leg.is_none();
         if keyed || parks || session.grants.is_some() {
             if keyed {

@@ -15,7 +15,7 @@ use std::prelude::v1::*;
 
 use crate::client::bridge::{seed_into, seed_trait_into, ByTopology, HostTopology, PlannedDispatch, PlannedLeg, ServerBridge};
 use crate::client::http::BridgeError;
-use crate::effects::response::EventResponse;
+use crate::effects::response::{EventResponse, LegResidence};
 use crate::embed::wire::{MountLegWire, RoutedLeg};
 use crate::embed::EmbeddedKernel;
 use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts};
@@ -27,8 +27,9 @@ use orbital_core_base::value::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// The kernel's server jobs in the order their work began (the web's flight order): a job runs once every job that
-/// began before it is done. A begun dispatch holds its place until it is settled or dropped.
+/// The flights whose answers are still to fold: a live push ahead of the frames held waits while one is open
+/// (EXEC-DIST-9). A begun dispatch is open until it is settled or dropped. Posts wait for none of them, and answers fold
+/// in the order their requests were posted (`legs.rs`).
 #[derive(Default)]
 struct Order {
     state: Mutex<OrderState>,
@@ -42,7 +43,7 @@ struct OrderState {
     dropped: Vec<u64>,
 }
 
-/// A begun dispatch's place in the order.
+/// A begun dispatch whose answers are still to fold.
 struct Flight {
     order: Arc<Order>,
     number: u64,
@@ -63,8 +64,7 @@ impl Order {
         Arc::new(Flight { order: Arc::clone(self), number, claimed: AtomicBool::new(false), counted })
     }
 
-    /// Settle `flight` with a job its caller holds: the place stays open until [`Self::finish`], so no later job runs
-    /// before it.
+    /// Settle `flight` with a job its caller holds: it stays open until [`Self::finish`].
     fn claim(&self, flight: &Flight) -> Result<(), BridgeError> {
         if flight.claimed.swap(true, Ordering::AcqRel) {
             return Err(BridgeError::InvalidRequest("a server flight was already settled".into()));
@@ -72,17 +72,16 @@ impl Order {
         Ok(())
     }
 
-    /// Whether `number` is the oldest place still open.
-    fn is_front(&self, number: u64) -> bool {
-        self.state.lock().open.first() == Some(&number)
-    }
-
     /// Whether a begun dispatch's answer is still to fold.
     fn pending(&self) -> bool {
         !self.state.lock().open.is_empty()
     }
 
-    /// A job is done: the next one may run.
+    /// Whether no more than one begun dispatch is open: the caller's own is the last whose answer could still fold.
+    fn last(&self) -> bool {
+        self.state.lock().open.len() <= 1
+    }
+
     fn finish(&self, number: u64) {
         self.state.lock().open.remove(&number);
     }
@@ -178,11 +177,6 @@ impl DispatchPlan {
             Some(topology) => !self.by.get(topology).legs.is_empty(),
             None => !self.by.carries.legs.is_empty() || !self.by.holds.legs.is_empty(),
         }
-    }
-
-    fn set_flight(&mut self, flight: Option<u64>) {
-        self.by.carries.layer = flight;
-        self.by.holds.layer = flight;
     }
 }
 
@@ -482,7 +476,6 @@ impl ClientKernel {
     fn owed_unit(owed: Vec<PlannedLeg>, origin: &str) -> jobs::Unit {
         jobs::Unit::Post {
             legs: owed,
-            flight: None,
             base: jobs::Base::Carry,
             origin: (origin.to_string(), String::new()),
         }
@@ -513,14 +506,14 @@ impl ClientKernel {
             return Err(BridgeError::InvalidRequest("a host dispatch needs the host it came from".into()));
         }
         let answer = Arc::new(answer);
-        let folded = self.fold(None, &answer, &Arc::default())?;
+        let folded = self.fold(None, &answer, &Arc::default(), LegResidence::Server)?;
         let mut settled = EventResponse { success: true, ..Default::default() };
         settled.append_fold(folded.addition);
         let (owed, resync) = (folded.owed, folded.resync);
         let owed = owed.into_iter().map(PlannedLeg::follow_on).collect();
         let mut units = vec![Self::owed_unit(owed, "host dispatch")];
         if let Some(resync) = resync {
-            units.push(jobs::Unit::Resync { orbital: pushed.orbital_name.clone(), client_id: Some(resync.session), since: resync.since });
+            units.push(jobs::Unit::Resync { orbital: pushed.orbital_name.clone(), resync });
         }
         units.push(jobs::Unit::Rerender);
         units.push(jobs::Unit::HeldStates(answer.states.keys().filter(|t| self.declares_trait(t)).cloned().collect()));
@@ -623,7 +616,6 @@ impl ClientKernel {
         let ticks_own = begun.browser_legs.iter().map(|routed| jobs::Unit::Post {
             origin: (routed.leg.target_trait.clone().unwrap_or_default(), routed.leg.event.clone()),
             legs: vec![PlannedLeg::follow_on(routed.clone())],
-            flight: None,
             base: jobs::Base::Fresh(Box::new(EventResponse { success: true, ..Default::default() })),
         });
         let cascades = begun.dispatches.iter().map(|(trait_name, dispatch, planned)| {
@@ -693,9 +685,14 @@ impl ClientKernel {
         self.door(op, "client", began, begun.is_ok(), begun.is_ok().then_some((trait_name, event)));
         let flight = begun.as_ref().ok().filter(|begun| begun.has_legs()).map(|_| self.embedded.open_flight());
         let mut begun = begun?;
-        begun.planned.set_flight(flight);
         begun.flight = flight.map(|number| self.flights.open(number, true));
         Ok(begun)
+    }
+
+    /// Every answer of `flight`'s job folded, or it failed.
+    fn finish_flight(&self, flight: u64) {
+        self.flights.finish(flight);
+        self.embedded.end_flight(flight);
     }
 
     /// A flight whose number comes from the embedded kernel's counter and holds no open flight there: a frame or a mount.
@@ -960,7 +957,6 @@ impl ClientKernel {
             };
             jobs::Unit::Post {
                 legs: vec![leg],
-                flight: None,
                 base: jobs::Base::Carry,
                 origin: mount.clone(),
             }
@@ -970,7 +966,6 @@ impl ClientKernel {
         for hop in &begun.hops {
             units.push(jobs::Unit::Post {
                 legs: vec![PlannedLeg::follow_on(hop.clone())],
-                flight: None,
                 base: jobs::Base::Carry,
                 origin: mount.clone(),
             });
@@ -984,14 +979,13 @@ impl ClientKernel {
         jobs::Unit::ByTopology(plan.by.as_ref().map(|planned| {
             vec![jobs::Unit::Post {
                 legs: planned.legs.clone(),
-                flight: planned.layer,
                 base: base.clone(),
                 origin: (trait_name.to_string(), event.to_string()),
             }]
         }))
     }
 
-    /// Fold `answer`, which answers `flight` (none: a push): what it adds is the host's own renders and undelivered
+    /// Fold `answer`, an answer or a push of the kernel at `from`: what it adds is the host's own renders and undelivered
     /// emits, then the fold's cascade. The legs the fold owes the host, the frame resync it asks for and the rejections it
     /// surfaced come with it.
     fn fold(
@@ -999,10 +993,11 @@ impl ClientKernel {
         op: Option<OpId>,
         answer: &Arc<EventResponse>,
         already: &Arc<std::collections::HashSet<(String, String)>>,
+        from: LegResidence,
     ) -> Result<Folded, BridgeError> {
         let applied = self
             .embedded
-            .fold_answer(op, Arc::clone(answer), Arc::clone(already))
+            .fold_answer(op, Arc::clone(answer), Arc::clone(already), from)
             .map_err(BridgeError::Server)?;
         let mut addition = EventResponse { success: true, ..Default::default() };
         addition.append_fold(server_own(answer, already, applied.host_paints));
@@ -1012,7 +1007,7 @@ impl ClientKernel {
 
 }
 
-/// `groups` in the order of their oldest seed's flight, as the web posts them (a group folds under that flight). `seeds`
+/// `groups` in the order of their oldest seed's flight, the order they are posted in. `seeds`
 /// are the mount's seeds in the order their flights opened, each with whether it opened one (it owed a server or stateful
 /// leg); a group none of whose seeds opened a flight goes by its first seed, a group of no seed last.
 fn in_flight_order(mut groups: Vec<MountLegWire>, seeds: &[(String, String, bool)]) -> Vec<MountLegWire> {

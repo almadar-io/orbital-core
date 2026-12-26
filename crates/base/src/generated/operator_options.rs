@@ -1207,6 +1207,7 @@ pub struct ProgramDispatchOptions {
     pub mount: Option<Value>,
     pub route: Option<String>,
     pub client_id: Option<String>,
+    pub order: Option<Value>,
     pub locale: Option<String>,
     pub delivery: Option<Value>,
     pub dispatch_log: Option<Value>,
@@ -1232,7 +1233,7 @@ pub struct ProgramDispatchOptions {
 
 impl ProgramDispatchOptions {
     pub const OPERATOR: &'static str = "program/dispatch";
-    pub const FIELDS: &'static [&'static str] = &["schema", "wire", "stream", "input", "client", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId", "locale", "delivery", "dispatchLog", "guest", "cost", "lolo", "leg", "run", "plain", "session", "request", "end", "local", "reply", "error", "framed", "framesSince", "entityByTrait", "entity", "unmount", "crumb"];
+    pub const FIELDS: &'static [&'static str] = &["schema", "wire", "stream", "input", "client", "orbital", "targetTrait", "entityId", "event", "traits", "mount", "route", "clientId", "order", "locale", "delivery", "dispatchLog", "guest", "cost", "lolo", "leg", "run", "plain", "session", "request", "end", "local", "reply", "error", "framed", "framesSince", "entityByTrait", "entity", "unmount", "crumb"];
 
     pub fn read(value: Option<&Value>) -> Result<Self, OptionError> {
         let empty = ValueMap::default();
@@ -1291,6 +1292,10 @@ impl ProgramDispatchOptions {
         let client_id = match fields.get("clientId") {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "clientId", expected: "text" })?),
+        };
+        let order = match fields.get("order") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(bool::then(v.as_object().is_some(), || v.clone()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "order", expected: "a record or null" })?),
         };
         let locale = match fields.get("locale") {
             None | Some(Value::Null) => None,
@@ -1376,12 +1381,12 @@ impl ProgramDispatchOptions {
             None | Some(Value::Null) => None,
             Some(v) => Some(v.as_str().map(|text| text.to_string()).ok_or(OptionError::Mismatch { operator: Self::OPERATOR, field: "crumb", expected: "text" })?),
         };
-        Ok(Self { schema, wire, stream, input, client, orbital, target_trait, entity_id, event, traits, mount, route, client_id, locale, delivery, dispatch_log, guest, cost, lolo, leg, run, plain, session, request, end, local, reply, error, framed, frames_since, entity_by_trait, entity, unmount, crumb })
+        Ok(Self { schema, wire, stream, input, client, orbital, target_trait, entity_id, event, traits, mount, route, client_id, order, locale, delivery, dispatch_log, guest, cost, lolo, leg, run, plain, session, request, end, local, reply, error, framed, frames_since, entity_by_trait, entity, unmount, crumb })
     }
 
     /// [`Self::FIELDS`], held to the struct by an exhaustive destructuring: adding or dropping a field without it does not compile.
     pub fn field_names(&self) -> &'static [&'static str] {
-        let Self { schema: _, wire: _, stream: _, input: _, client: _, orbital: _, target_trait: _, entity_id: _, event: _, traits: _, mount: _, route: _, client_id: _, locale: _, delivery: _, dispatch_log: _, guest: _, cost: _, lolo: _, leg: _, run: _, plain: _, session: _, request: _, end: _, local: _, reply: _, error: _, framed: _, frames_since: _, entity_by_trait: _, entity: _, unmount: _, crumb: _ } = self;
+        let Self { schema: _, wire: _, stream: _, input: _, client: _, orbital: _, target_trait: _, entity_id: _, event: _, traits: _, mount: _, route: _, client_id: _, order: _, locale: _, delivery: _, dispatch_log: _, guest: _, cost: _, lolo: _, leg: _, run: _, plain: _, session: _, request: _, end: _, local: _, reply: _, error: _, framed: _, frames_since: _, entity_by_trait: _, entity: _, unmount: _, crumb: _ } = self;
         Self::FIELDS
     }
 }

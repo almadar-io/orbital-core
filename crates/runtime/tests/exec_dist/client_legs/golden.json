@@ -796,6 +796,29 @@
               }
             },
             {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
+              }
+            },
+            {
               "answer": {
                 "states": {},
                 "success": true
@@ -897,6 +920,29 @@
                     "trait": "Page"
                   }
                 ]
+              }
+            },
+            {
+              "orbital": "Setup",
+              "refused": true,
+              "request": {
+                "clientId": "tab",
+                "delivery": {
+                  "event": "MODEL_FIT",
+                  "payload": {},
+                  "source": {
+                    "orbital": "Setup",
+                    "trait": "Page"
+                  }
+                },
+                "event": "MEASURE",
+                "framesProtocol": 2,
+                "payload": {
+                  "_awaitingInit": []
+                },
+                "residence": "server",
+                "sourceTrait": "Page",
+                "targetTrait": "Fit"
               }
             },
             {

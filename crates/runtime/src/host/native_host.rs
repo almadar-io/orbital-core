@@ -32,6 +32,13 @@ pub type SubstrateSource = Box<dyn FnMut() -> crate::os_host::completion::Stream
 /// Opens the [`SubstrateSource`] of a streaming op from its name and arguments; `None` for an op that does not stream.
 pub type SubstrateStreams = dyn Fn(&str, &[Value], &crate::resumable::Asker) -> Option<SubstrateSource> + Send + Sync;
 
+/// Starts one keyed substrate op, whose answer is told once it is known.
+pub type SubstrateStart = Box<dyn FnOnce(crate::kernel::guest_hosting::GuestLegDone) + Send>;
+
+/// The [`SubstrateStart`] of an op whose answer waits for other work of the program, so no thread is held for it; `None`
+/// for an op [`SubstrateLater`] runs.
+pub type SubstrateAnswers = dyn Fn(&str, &[Value], &crate::resumable::Asker) -> Option<SubstrateStart> + Send + Sync;
+
 /// The credentials a guest kernel holds: none.
 struct NoSecrets;
 
@@ -131,6 +138,7 @@ pub struct NativeHost {
     service: Option<Arc<dyn ServiceHandler>>,
     substrate_later: Option<Arc<SubstrateLater>>,
     substrate_streams: Option<Arc<SubstrateStreams>>,
+    substrate_answers: Option<Arc<SubstrateAnswers>>,
 }
 
 impl NativeHost {
@@ -153,6 +161,7 @@ impl NativeHost {
             service: None,
             substrate_later: None,
             substrate_streams: None,
+            substrate_answers: None,
         }
     }
 
@@ -186,6 +195,12 @@ impl NativeHost {
         self
     }
 
+    /// Which keyed substrate ops are answered once their answer is known, with no thread held meanwhile.
+    pub fn with_substrate_answers(mut self, answers: Option<Arc<SubstrateAnswers>>) -> Self {
+        self.substrate_answers = answers;
+        self
+    }
+
     /// A keyed substrate op with a declared route, when a completion sink is installed, runs as a dispatch of its own
     /// (R-a): the ask is answered `ServiceDeferred` and its outcome settles through the sink.
     fn defer_substrate(&self, ask: &crate::kernel::Answering, request: &IoRequest) -> Option<IoAnswer> {
@@ -197,6 +212,12 @@ impl NativeHost {
             if let Some(source) = streams(op, args, asker) {
                 return Some(crate::os_host::completion::Completions::open_substrate_stream(&self.handles.completions, key, site, source));
             }
+        }
+        if let Some(start) = self.substrate_answers.as_ref().and_then(|answers| answers(op, args, &asker.clone().answered_by(&ask.unwaited()))) {
+            let (op, args) = (op.clone(), args.clone());
+            return Some(crate::os_host::completion::Completions::defer_guest_later(&self.handles.completions, key, site, move |done| {
+                start(Box::new(move |answer| done(answer.and_then(|value| crate::agent_ports::program_answer(&op, &args, value)))));
+            }));
         }
         let work = match (&self.substrate_later, &self.substrate) {
             (Some(later), _) => later(op, args, &asker.clone().answered_by(&ask.unwaited())),

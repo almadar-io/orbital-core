@@ -3,9 +3,10 @@
 //! outcomes its dispatch made. A host runs the dispatch between the two and decides nothing.
 
 use super::page_circuit::{DecidingPage, PageGate};
-use super::session_life::{RequestSession, SessionEnded};
+use super::session_life::{NextRequest, RequestSession, SessionEnded};
 use super::view_record::FrameWrite;
 use super::*;
+use crate::effects::response::RequestPlace;
 use crate::effects::MountSeed;
 use crate::process_result::{ProcessEventResult, RUNTIME_SINGLETON};
 use orbital_core_base::failure::{Refusal, SessionRefusal};
@@ -29,6 +30,25 @@ impl RequestFailure {
 
     fn no_orbital(named: &str) -> Self {
         Self::of("ORBITAL_NOT_FOUND", 404, format!("program/dispatch: no orbital declares {named}"))
+    }
+
+    /// A numbered request whose number was opened, given up or is already waiting (EXEC-CONC-8).
+    pub(super) fn stale(place: &RequestPlace) -> Self {
+        Self::of("REQUEST_STALE", 409, format!("request {} of its client was already taken or given up: it is not run again", place.number))
+    }
+
+    /// A numbered request its session has no room to keep waiting.
+    pub(super) fn no_room(place: &RequestPlace) -> Self {
+        Self::refused(Refusal::DISPATCH_REFUSED, format!("request {} waits for an earlier one and its session holds as many waiting requests as it may", place.number))
+    }
+
+    pub(super) fn misplaced(place: &RequestPlace) -> Self {
+        Self::refused(Refusal::INVALID_REQUEST, format!("request {} names {} as its client's lowest unanswered number, which is past its own", place.number, place.floor))
+    }
+
+    /// The kernel stopped serving its processes before the request's turn came.
+    pub(super) fn never_opened() -> Self {
+        Self::refused(Refusal::DISPATCH_ENDED, "the request was dropped before its turn to open came")
     }
 
     /// `(message, code, status)`, as a host that answers a failure by those three reports it.
@@ -104,9 +124,30 @@ pub struct RequestRun {
     /// The admitted session, held for the run's life: a scratch session's frames go when it drops.
     _admitted: RequestSession,
     op: Option<OpId>,
+    /// Its client's next request opens when the run ends.
+    _next: Option<NextRequest>,
+}
+
+/// The door a request comes in by when it is opened later ([`RuntimeKernel::open_request_later`]).
+pub struct RequestDoor {
+    /// The turn it is opened in, which carries who asked.
+    pub turn: Box<dyn for<'k> FnOnce(&'k RuntimeKernel) -> crate::kernel::Turn<'k> + Send>,
+    pub op: Option<OpId>,
+    /// Its run is stepped by a `.lolo` leg, message by message, until the leg ends.
+    pub leg: bool,
 }
 
 impl RequestRun {
+    /// Keep `next` until the run ends when it is not yet in its session's mailbox once posted: a route mount posts its
+    /// seeds after what it announces has settled (EXEC-SEED-7), a leg its steps one by one. Else hand it back.
+    pub(crate) fn keep_next(&mut self, next: NextRequest, leg: bool) -> Option<NextRequest> {
+        if leg || matches!(self.plan, RequestPlan::Mount { .. }) {
+            self._next = Some(next);
+            return None;
+        }
+        Some(next)
+    }
+
     /// The operation the request belongs to, which the turn that steps the run enters ([`crate::kernel::Turn::enter_op`]);
     /// `None` while nobody reads hops.
     pub fn op(&self) -> Option<OpId> {
@@ -472,14 +513,8 @@ impl crate::kernel::Turn<'_> {
         }
         use crate::effects::response::RequestChannel;
         let outside = matches!(caller.channel(), RequestChannel::Client | RequestChannel::ClientInput);
-        // Every trait the request names, to step it, to tick it or to seed it, is judged before any of that (EXEC-ENDPOINT-6).
         if outside {
-            let named = request.target_trait.as_deref().into_iter()
-                .chain(request.run_tick.as_ref().map(|tick| tick.trait_name.as_str()))
-                .chain(request.traits.iter().flatten().map(|carried| carried.r#trait.as_str()))
-                .chain(request.entity_by_trait.iter().flat_map(|rows| rows.keys().map(|name| name.as_str())));
-            let sole = request.target_trait.as_deref().filter(|_| request.mount_batch().is_none());
-            if let Some(refused) = self.barred_at_door(&request.event, named, sole, decided.as_deref_mut()) {
+            if let Some(refused) = self.barred_request(request, decided.as_deref_mut()) {
                 return Ok(Opened::Answered(Box::new(refused)));
             }
         }
@@ -561,7 +596,24 @@ impl crate::kernel::Turn<'_> {
             }
         }
         let posted_to = (outside || !addressed.is_empty()).then(|| Arc::<[String]>::from(addressed));
-        Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, posted_to, _admitted: admitted, op })))
+        Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, posted_to, _admitted: admitted, op, _next: None })))
+    }
+
+    /// The refusal of an outside `request` that names a trait this viewer may not reach. Every trait it names, to step it,
+    /// to mount it, to tick it or to seed it, is judged before any of that is recorded or run (EXEC-ENDPOINT-6).
+    fn barred_request(&self, request: &EventRequest, decided: Option<&mut Option<DoorPage>>) -> Option<EventResponse> {
+        let named = request.target_trait.as_deref().into_iter()
+            .chain(request.mount.iter().flatten().map(|seed| seed.r#trait.as_str()))
+            .chain(request.run_tick.as_ref().map(|tick| tick.trait_name.as_str()))
+            .chain(request.traits.iter().flatten().map(|carried| carried.r#trait.as_str()))
+            .chain(request.entity_by_trait.iter().flat_map(|rows| rows.keys().map(|name| name.as_str())));
+        let sole = request.target_trait.as_deref().filter(|_| request.mount_batch().is_none());
+        self.barred_at_door(&request.event, named, sole, decided)
+    }
+
+    /// [`Self::barred_request`] for a client's request into a guest, whose door reports no page.
+    pub(super) fn barred_guest_request(&self, request: &EventRequest) -> Option<EventResponse> {
+        self.barred_request(request, None)
     }
 
     /// A client reaches only a trait some page this viewer may open binds: the pages' access lines decide

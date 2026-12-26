@@ -323,7 +323,7 @@ pub use orbital_core_runtime::effects::executor::ServiceHandler;
 pub use orbital_core_runtime::effects::live_push::StreamItem;
 pub use orbital_core_runtime::effects::live_push::{LiveBroadcastItem, LiveTarget};
 pub use orbital_core_runtime::effects::response::ClientEffectByTrait;
-pub use orbital_core_runtime::effects::response::EventRequest;
+pub use orbital_core_runtime::effects::response::{EventRequest, RequestPlace};
 pub use orbital_core_runtime::effects::response::EventResponse;
 pub use orbital_core_runtime::effects::response::ExternalInputRequest;
 pub use orbital_core_runtime::effects::response::ServerEffectKind;

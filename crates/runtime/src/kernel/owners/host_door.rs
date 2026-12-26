@@ -49,6 +49,9 @@ pub(crate) struct HostDrain<'k> {
 
 impl Drop for HostDrain<'_> {
     fn drop(&mut self) {
+        if self.kernel.sooner_untold() {
+            self.kernel.wake_moved();
+        }
         if let Some(queue) = self.runner.as_ref().and_then(|runner| runner.here_queue()) {
             if queue.watches_wake() && self.watch.as_ref().is_some_and(|was| self.kernel.wake_earlier_than(was)) {
                 queue.owe_host();

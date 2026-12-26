@@ -1,311 +1,218 @@
-//! The one leg sequence of a client kernel: post each planned leg, revive a session the host ended and post the leg
-//! again, fold each answer, post the legs a fold owes, and fetch the frames a fold found missing. It never waits: each
-//! step asks for the answer to one post, which the host brings through the client port.
+//! The requests a client kernel has out (EXEC-CONC-8). Each is posted when it is made and carries its place: the client
+//! kernel that numbers it, its number, and the lowest number still unanswered. A session lives in one kernel, so a place
+//! counts the requests to that kernel alone: the server has one count, the kernel that keeps the browser's rows another.
+//! Each runs its own in that order; the answers of both fold in the one order the requests were posted, and an answer
+//! that comes early waits for the ones before it.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::ClientKernel;
-use crate::client::bridge::{plan_reseed, resync_leg, HostTopology, PlannedLeg, ReseedPlan, SessionHeld};
+use super::jobs::Ask;
 use crate::client::http::BridgeError;
-use crate::effects::response::{EventRequest, EventResponse, TransitionRejection};
-use crate::kernel::hop::HopFacts;
-use crate::kernel::{HopKind, OpId};
-use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
+use crate::effects::response::{EventRequest, EventResponse, LegResidence, MountSeed, RequestPlace};
+use crate::kernel::{ByResidence, OpId};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A host's answer to one post: its response, or why there is none.
-pub(crate) type Answer = Result<EventResponse, BridgeError>;
+pub(super) type Answer = Result<EventResponse, BridgeError>;
 
-/// One step of a leg sequence.
-pub(crate) enum Step {
-    /// Post `leg` to `orbital` and hand the answer back.
-    Post { orbital: String, leg: Box<EventRequest> },
-    /// The sequence is over.
-    Done(Box<Answer>),
+/// What a request is for.
+pub(super) enum Purpose {
+    /// Input `input`'s job folds the answer.
+    Job { input: u64, ask: Ask },
+    /// It releases `traits` a page left: nothing folds from its answer.
+    Release { traits: Vec<String> },
+    /// It sets the session up again ([`Revival`]).
+    Reseed { fold_only_on_success: bool },
+    /// It only tells the host that earlier requests are not coming. Frames one of them left missing are asked for by the
+    /// input whose fold finds the gap.
+    Tell,
 }
 
-impl Step {
-    fn done(answer: Answer) -> Self {
-        Self::Done(Box::new(answer))
+impl Purpose {
+    /// Whether its answer folds, and so has a turn; the others wait for none and hold none back.
+    pub(super) fn folds(&self) -> bool {
+        match self {
+            Purpose::Job { .. } | Purpose::Reseed { .. } => true,
+            Purpose::Release { .. } | Purpose::Tell => false,
+        }
     }
 }
 
-/// Where posting one request stands: first try, the reseed legs after the host ended the session, or the retries.
-enum Phase {
-    First,
-    Reseed { plan: ReseedPlan, at: usize, reason: String },
-    Retry { left: u32 },
+/// One request, kept while it is out so it can be made again after the session is revived.
+pub(super) struct Request {
+    /// The kernel it goes to ([`crate::embed::EmbeddedKernel::leg_destination`]).
+    pub(super) to: LegResidence,
+    pub(super) orbital: String,
+    pub(super) leg: Box<EventRequest>,
+    pub(super) op: Option<OpId>,
+    pub(super) purpose: Purpose,
+    /// How often it may still be made again; `None` until a revival made it again once.
+    pub(super) retries: Option<u32>,
 }
 
-/// One request posted with the session revival around it (EXEC-DIST-19, G-CROSS-706).
-struct Posting {
-    orbital: String,
-    leg: EventRequest,
-    phase: Phase,
+/// A request that is out.
+pub(super) struct Sent {
+    pub(super) ask: u64,
+    pub(super) request: Request,
+    pub(super) sent_ns: Option<u64>,
+    /// The `(trait, event)` it is traced as.
+    pub(super) target: Option<(String, String)>,
+    /// Its number among the requests to its kernel.
+    number: u64,
+    /// The lowest unanswered number it named when the host took it; `None` while the host has not.
+    floor: Option<u64>,
+    /// Its answer came and waits for its turn to fold.
+    answered: bool,
 }
 
-enum Posted {
-    Ask(Step),
-    Answered(Box<Answer>),
+/// The count of the requests to one kernel.
+struct Lane {
+    /// The name its numbers are counted under: one host process runs several client kernels over its life, and each count
+    /// starts at 1.
+    by: String,
+    last: u64,
+    /// The numbers the host may never have received, with their orbitals, until an answer proves it was told: a request
+    /// tells it of every loss below its floor.
+    lost: BTreeMap<u64, String>,
+    /// The last [`Purpose::Tell`] was lost too, so the host may be out of reach: making it again at once could fail for
+    /// ever. What shows that it may be reached again wakes it: a live stream that opens or a frame on one
+    /// ([`Requests::heard`]), or the answer to any other request, a held one's own at the latest when its transport gives
+    /// up. A request the page makes meanwhile tells of the loss itself.
+    told_in_vain: bool,
 }
 
-impl Posted {
-    fn done(answer: Answer) -> Self {
-        Self::Answered(Box::new(answer))
+impl Default for Lane {
+    fn default() -> Self {
+        static COUNTS: AtomicUsize = AtomicUsize::new(0);
+        let by = format!("{}:{}", crate::kernel::live_boot_id(), COUNTS.fetch_add(1, Ordering::Relaxed));
+        Self { by, last: 0, lost: BTreeMap::new(), told_in_vain: false }
     }
 }
 
-impl Posting {
-    fn start(orbital: String, leg: EventRequest) -> (Self, Step) {
-        let step = Step::Post { orbital: orbital.clone(), leg: Box::new(leg.clone()) };
-        (Self { orbital, leg, phase: Phase::First }, step)
+/// The requests of one client kernel.
+#[derive(Default)]
+pub(super) struct Requests {
+    lanes: ByResidence<Lane>,
+    posted: u64,
+    /// Those out, in the order they were posted, whichever kernel they went to.
+    pub(super) out: BTreeMap<u64, Sent>,
+}
+
+impl Requests {
+    fn unanswered(&self, to: LegResidence) -> impl Iterator<Item = &Sent> {
+        self.out.values().filter(move |sent| !sent.answered && sent.request.to == to)
     }
 
-    fn again(&self) -> Step {
-        Step::Post { orbital: self.orbital.clone(), leg: Box::new(self.leg.clone()) }
+    /// The lowest number the kernel at `to` still owes an answer.
+    fn floor(&self, to: LegResidence) -> Option<u64> {
+        self.unanswered(to).map(|sent| sent.number).next()
     }
 
-    /// Take the answer to the last post: the next post to make, or the request's answer.
-    fn answered(&mut self, client: &ClientKernel, topology: HostTopology, op: Option<OpId>, answer: Answer) -> Posted {
-        match std::mem::replace(&mut self.phase, Phase::First) {
-            Phase::First => match answer {
-                Err(BridgeError::SessionEnded(reason)) => {
-                    tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %self.orbital, %reason, "session refused: mounting again");
-                    let plan = plan_reseed(&client.embedded, &SessionHeld { orbital: self.orbital.clone(), entity_id: None, locale: None }, topology);
-                    self.reseed(plan, 0, reason)
-                }
-                other => Posted::done(other),
-            },
-            Phase::Reseed { plan, at, reason } => {
-                let answer = match answer {
-                    Ok(answer) => answer,
-                    Err(e) => return Posted::done(Err(e)),
-                };
-                if answer.success || !plan.legs[at].fold_only_on_success {
-                    if let Err(e) = client.embedded.fold_answer(op, Arc::new(answer), Arc::default()) {
-                        return Posted::done(Err(BridgeError::Server(e)));
-                    }
-                }
-                self.reseed(plan, at + 1, reason)
+    /// Post `request` in the next place; where it stands among all that were posted.
+    pub(super) fn post(&mut self, ask: u64, request: Request, sent_ns: Option<u64>, target: Option<(String, String)>) -> (u64, &Sent) {
+        let lane = self.lanes.get_mut(request.to);
+        lane.last += 1;
+        self.posted += 1;
+        let sent = Sent { ask, request, sent_ns, target, number: lane.last, floor: None, answered: false };
+        (self.posted, self.out.entry(self.posted).or_insert(sent))
+    }
+
+    /// The host takes the request `ask` to send it: the place it names.
+    pub(super) fn taken(&mut self, ask: u64) -> Option<RequestPlace> {
+        let to = self.out.values().find(|sent| sent.ask == ask)?.request.to;
+        let floor = self.floor(to)?;
+        let sent = self.out.values_mut().find(|sent| sent.ask == ask)?;
+        sent.floor = Some(floor);
+        Some(RequestPlace { by: self.lanes.get(to).by.clone(), number: sent.number, floor })
+    }
+
+    /// The request whose answer folds next.
+    pub(super) fn folds_next(&self) -> Option<u64> {
+        self.out.iter().find(|(_, sent)| sent.request.purpose.folds()).map(|(posted, _)| *posted)
+    }
+
+    /// The answer to `ask` came: where the request it answers stands, `None` when nothing waits for it.
+    pub(super) fn arrived(&mut self, ask: u64, answer: &Answer) -> Option<u64> {
+        let (posted, sent) = self.out.iter_mut().find(|(_, sent)| sent.ask == ask && !sent.answered)?;
+        sent.answered = true;
+        let lane = self.lanes.get_mut(sent.request.to);
+        let lost = !matches!(answer, Ok(_) | Err(BridgeError::SessionEnded(_)));
+        lane.told_in_vain = lost && matches!(sent.request.purpose, Purpose::Tell);
+        if lost {
+            lane.lost.insert(sent.number, sent.request.orbital.clone());
+        } else if let Some(floor) = sent.floor {
+            lane.lost = lane.lost.split_off(&floor);
+        }
+        Some(*posted)
+    }
+
+    /// The server was heard from outside an answer: the live stream is its.
+    pub(super) fn heard(&mut self) {
+        self.lanes.get_mut(LegResidence::Server).told_in_vain = false;
+    }
+
+    /// The latest loss that later requests wait on at their kernel and no request out tells it of: that kernel, and the
+    /// lost request's orbital.
+    pub(super) fn untold(&self) -> Option<(LegResidence, String)> {
+        self.lanes.each().into_iter().find_map(|(to, lane)| self.untold_in(to, lane).map(|orbital| (to, orbital)))
+    }
+
+    fn untold_in(&self, to: LegResidence, lane: &Lane) -> Option<String> {
+        if lane.told_in_vain {
+            return None;
+        }
+        // With none out, none waits: the next request's own floor is past every loss.
+        let floor = self.floor(to)?;
+        // One the host has yet to take will name a floor past every loss known now.
+        let told = self.unanswered(to).map(|sent| sent.floor.unwrap_or(floor)).max()?;
+        lane.lost.range(..floor).next_back().filter(|(number, _)| **number >= told).map(|(_, orbital)| orbital.clone())
+    }
+
+    /// The request out to the kernel at `to` that mounts all of `seeds` on `orbital`: a host that ended the session before
+    /// it has it again after it. No seeds ask only for a session, which any mount sets up.
+    fn mounting(&self, to: LegResidence, orbital: &str, seeds: &[MountSeed]) -> Option<u64> {
+        let mounts = |sent: &Sent| {
+            sent.request.to == to
+                && sent.request.leg.mount.as_ref().is_some_and(|mount| (seeds.is_empty() || sent.request.orbital == orbital) && seeds.iter().all(|seed| mount.contains(seed)))
+        };
+        self.out.iter().find(|(_, sent)| mounts(sent)).map(|(posted, _)| *posted)
+    }
+}
+
+/// The session of one kernel being set up again after it refused a request as `SESSION_ENDED` (EXEC-DIST-19): one for
+/// every request refused meanwhile. What is made for that kernel while it runs needs the session too, so it goes out
+/// after them.
+#[derive(Default)]
+pub(super) struct Revival {
+    /// The mounts that set it up and are not folded yet, each with the orbital it sets up: reseed legs, or a page's own mount
+    /// that was already out behind the refused request.
+    pub(super) mounts: BTreeMap<u64, String>,
+    /// The orbitals set up or being set up.
+    pub(super) orbitals: BTreeSet<String>,
+    /// The refused requests, in the order they were made, with the host's reason.
+    pub(super) refused: Vec<(Request, String)>,
+    /// What was made since.
+    pub(super) made: Vec<Request>,
+    pub(super) retries: u32,
+    /// Why the session could not be set up.
+    pub(super) failed: Option<BridgeError>,
+}
+
+impl Revival {
+    /// Whether the mount of `seeds` on `orbital`, at the kernel at `to`, is still to be posted: not when this revival posted
+    /// it, nor when a request already out makes the same mount.
+    pub(super) fn needs(&mut self, requests: &Requests, to: LegResidence, orbital: &str, seeds: &[MountSeed]) -> bool {
+        if self.orbitals.contains(orbital) || (seeds.is_empty() && !self.orbitals.is_empty()) {
+            return false;
+        }
+        self.orbitals.insert(orbital.to_string());
+        match requests.mounting(to, orbital, seeds) {
+            Some(posted) => {
+                self.mounts.insert(posted, orbital.to_string());
+                false
             }
-            Phase::Retry { left } => {
-                if answer.is_ok() || left == 0 {
-                    return Posted::done(answer);
-                }
-                self.phase = Phase::Retry { left: left - 1 };
-                Posted::Ask(self.again())
-            }
+            None => true,
         }
-    }
-
-    /// Post the reseed leg `at`, or, past the last, the refused request again `plan.retries` times.
-    fn reseed(&mut self, plan: ReseedPlan, at: usize, reason: String) -> Posted {
-        if let Some(reseed) = plan.legs.get(at) {
-            let step = Step::Post { orbital: reseed.orbital.clone(), leg: Box::new(reseed.leg.clone()) };
-            self.phase = Phase::Reseed { plan, at, reason };
-            return Posted::Ask(step);
-        }
-        if plan.retries == 0 {
-            return Posted::done(Err(BridgeError::SessionEnded(reason)));
-        }
-        self.phase = Phase::Retry { left: plan.retries - 1 };
-        Posted::Ask(self.again())
-    }
-}
-
-/// What the request being posted is for.
-enum Purpose {
-    Leg { orbital: String, already: Vec<(String, String)>, client_id: Option<String> },
-    Resync { rerender: bool },
-}
-
-/// A dispatch's legs, posted in order, each answer folded (the web's `sendLegs`).
-pub(crate) struct Legs {
-    queue: VecDeque<PlannedLeg>,
-    settled: EventResponse,
-    posting: Option<(Posting, Purpose)>,
-    /// What the host these legs go to declared.
-    topology: HostTopology,
-    /// Each fold's addition, in order.
-    folded: Vec<EventResponse>,
-    /// The rejections the folds surfaced, in fold order.
-    surfaced: Vec<TransitionRejection>,
-    /// The orbital of the last request posted: the one a failure names.
-    orbital: Option<String>,
-    op: Option<OpId>,
-}
-
-impl Legs {
-    pub(crate) fn under(mut self, op: Option<OpId>) -> Self {
-        self.op = op;
-        self
-    }
-
-    /// `legs` posted; each fold's addition goes out on its own, and `settled` keeps the outcome.
-    pub(crate) fn new(legs: Vec<PlannedLeg>, settled: EventResponse, topology: HostTopology) -> Self {
-        // What was settled before the first post goes out ahead of the folds it leads to.
-        let (settled, carried) = settled.split_outcome();
-        Self {
-            queue: legs.into(),
-            settled,
-            posting: None,
-            topology,
-            folded: carried.into_iter().collect(),
-            surfaced: Vec::new(),
-            orbital: None,
-            op: None,
-        }
-    }
-
-    /// The additions and rejections folded since the last call.
-    pub(crate) fn drain(&mut self) -> (Vec<EventResponse>, Vec<TransitionRejection>) {
-        (std::mem::take(&mut self.folded), std::mem::take(&mut self.surfaced))
-    }
-
-    /// The orbital the last request was posted to.
-    pub(crate) fn orbital(&self) -> Option<&str> {
-        self.orbital.as_deref()
-    }
-
-    /// One fold's addition: handed out on its own, with only its outcome (success, transition, error) kept in the
-    /// settled response.
-    fn add(&mut self, addition: EventResponse) {
-        self.settled.success &= addition.success;
-        self.settled.transitioned |= addition.transitioned;
-        if addition.error.is_some() {
-            self.settled.error = addition.error.clone();
-        }
-        self.folded.push(addition);
-    }
-
-    /// The frames the host numbered past the version this kernel holds, fetched from `orbital` and folded into `settled`
-    /// (EXEC-DIST-7, the web's `resyncFrames`).
-    pub(crate) fn resync(
-        client: &ClientKernel,
-        orbital: &str,
-        client_id: Option<String>,
-        since: u64,
-        settled: EventResponse,
-        topology: HostTopology,
-    ) -> (Self, Step) {
-        let mut legs = Self::new(Vec::new(), settled, topology);
-        let step = legs.fetch_frames(client, orbital, client_id, since, false);
-        (legs, step)
-    }
-
-    /// The first step.
-    pub(crate) fn start(&mut self, client: &ClientKernel) -> Step {
-        self.next_leg(client)
-    }
-
-    /// The answer to the last [`Step::Post`]; the next step.
-    pub(crate) fn answered(&mut self, client: &ClientKernel, answer: Answer) -> Step {
-        let Some((mut posting, purpose)) = self.posting.take() else {
-            return Step::done(Err(BridgeError::InvalidRequest("an answer came for no post in flight".into())));
-        };
-        match posting.answered(client, self.topology, self.op, answer) {
-            Posted::Ask(step) => {
-                self.posting = Some((posting, purpose));
-                step
-            }
-            Posted::Answered(answer) => {
-                let answer = *answer;
-                let then = match purpose {
-                    Purpose::Leg { orbital, already, client_id } => self.leg_answered(client, orbital, already, client_id, answer),
-                    Purpose::Resync { rerender } => self.frames_answered(client, answer, rerender),
-                };
-                match then {
-                    Some(step) => step,
-                    None => self.next_leg(client),
-                }
-            }
-        }
-    }
-
-    fn post(&mut self, orbital: String, leg: EventRequest, purpose: Purpose) -> Step {
-        self.orbital = Some(orbital.clone());
-        let (posting, step) = Posting::start(orbital, leg);
-        self.posting = Some((posting, purpose));
-        step
-    }
-
-    fn next_leg(&mut self, client: &ClientKernel) -> Step {
-        let Some(planned) = self.queue.pop_front() else {
-            return Step::done(Ok(std::mem::take(&mut self.settled)));
-        };
-        let sent = client.embedded.posted_leg(Arc::unwrap_or_clone(planned.leg), planned.keeps_state, self.topology);
-        let client_id = sent.client_id.clone();
-        let orbital = planned.orbital;
-        let purpose = Purpose::Leg { orbital: orbital.clone(), already: planned.already_delivered, client_id };
-        self.post(orbital, sent, purpose)
-    }
-
-    /// Fold one leg's answer; `Some` when the sequence ends or must post before the next leg.
-    fn leg_answered(
-        &mut self,
-        client: &ClientKernel,
-        orbital: String,
-        already: Vec<(String, String)>,
-        client_id: Option<String>,
-        answer: Answer,
-    ) -> Option<Step> {
-        let turn = client.embedded.kernel().program_turn();
-        let _op = self.op.map(|op| turn.enter_op(op));
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(e) => return Some(Step::done(Err(e))),
-        };
-        let already: Arc<HashSet<(String, String)>> = Arc::new(already.into_iter().collect());
-        let answer = Arc::new(answer);
-        let mut folded = match client.fold(self.op, &answer, &already) {
-            Ok(folded) => folded,
-            Err(e) => return Some(Step::done(Err(e))),
-        };
-        let applied = answer.frames.as_ref().map(|frames| frames.ops.len() as u32);
-        client.hop(HopKind::Applied, self.op, HopFacts { name: Some(&orbital), ops: applied, ..Default::default() });
-        self.surfaced.append(&mut folded.surfaced);
-        self.queue.extend(folded.owed.into_iter().map(PlannedLeg::follow_on));
-        if let Some(resync) = folded.resync {
-            self.add(folded.addition);
-            return Some(self.fetch_frames(client, &orbital, client_id, resync.since, true));
-        }
-        folded.addition.fold_rerenders(&turn.rerender_stale());
-        self.add(folded.addition);
-        None
-    }
-
-    fn fetch_frames(&mut self, client: &ClientKernel, orbital: &str, client_id: Option<String>, since: u64, rerender: bool) -> Step {
-        self.orbital = Some(orbital.to_string());
-        let Some(session) = client_id else {
-            return Step::done(Err(BridgeError::InvalidRequest("a frame resync needs the client id the leg was posted under".into())));
-        };
-        let request = resync_leg(&client.embedded, &crate::kernel::FramesResync { session, since });
-        self.post(orbital.to_string(), request, Purpose::Resync { rerender })
-    }
-
-    fn frames_answered(&mut self, client: &ClientKernel, answer: Answer, rerender: bool) -> Option<Step> {
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(e) => return Some(Step::done(Err(e))),
-        };
-        let mut addition = None;
-        if answer.success {
-            match client.fold(self.op, &Arc::new(answer), &Arc::default()) {
-                Ok(mut folded) => {
-                    self.surfaced.append(&mut folded.surfaced);
-                    addition = Some(folded.addition);
-                }
-                Err(e) => return Some(Step::done(Err(e))),
-            }
-        }
-        if rerender {
-            let turn = client.embedded.kernel().program_turn();
-            let _op = self.op.map(|op| turn.enter_op(op));
-            addition.get_or_insert_with(|| EventResponse { success: true, ..Default::default() }).fold_rerenders(&turn.rerender_stale());
-        }
-        if let Some(addition) = addition {
-            self.add(addition);
-        }
-        None
     }
 }

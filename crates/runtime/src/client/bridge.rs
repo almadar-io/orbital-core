@@ -11,7 +11,7 @@ use std::prelude::v1::*;
 use crate::client::http::BridgeError;
 use crate::row_query::RowPage;
 use orbital_core_base::row_set::RowSetRef;
-use crate::effects::response::{EventRequest, EventResponse};
+use crate::effects::response::{EventRequest, EventResponse, LegResidence};
 use crate::effects::response::MountSeed;
 use crate::embed::wire::{DispatchWire, RoutedLeg, StatefulLegWire};
 use serde::{Deserialize, Serialize};
@@ -264,10 +264,12 @@ pub struct ReseedPlan {
     pub retries: u32,
 }
 
-/// The mounts that revive a session the host ended: what the client mounted on the refused orbital with the frames it
-/// holds, else what it mounted on every orbital, else an empty `$MOUNT` of the route it last opened.
-pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, topology: HostTopology) -> ReseedPlan {
+/// The mounts that revive a session its kernel, the one at `at`, ended: what the client mounted on the refused orbital with
+/// the frames it holds, else what it mounted on every orbital, else an empty `$MOUNT` of the route it last opened. The
+/// store kernel is asked for the session alone: only traits the browser runs post to it, and each leg carries their state.
+pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, topology: HostTopology, at: LegResidence) -> ReseedPlan {
     let stateful = topology == HostTopology::HoldsCircuitState;
+    let served = at == LegResidence::Server;
     let record = embedded.reseed_record();
     let revive = |mounted: &MountedOrbital| {
         let mut leg = embedded.reseed_leg_for(&mounted.seeds, held.entity_id.as_deref(), stateful);
@@ -277,7 +279,7 @@ pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, 
         leg.locale = held.locale.clone();
         ReseedLeg { orbital: mounted.orbital.clone(), leg, fold_only_on_success: false }
     };
-    let mounts: Vec<&MountedOrbital> = record.mounted.iter().filter(|mounted| !mounted.seeds.is_empty()).collect();
+    let mounts: Vec<&MountedOrbital> = record.mounted.iter().filter(|mounted| served && !mounted.seeds.is_empty()).collect();
     let here: Vec<&MountedOrbital> = mounts.iter().copied().filter(|mounted| mounted.orbital == held.orbital).collect();
     let legs = if !here.is_empty() {
         here.into_iter().map(revive).collect()
@@ -286,7 +288,9 @@ pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, 
     } else {
         let mut leg = embedded.reseed_leg(&[], None);
         leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
-        if let Some(opened) = &record.opened {
+        leg.residence = crate::embed::stated(at);
+        // The route is announced to the server alone.
+        if let Some(opened) = record.opened.as_ref().filter(|_| served) {
             leg.route = Some(opened.route.clone());
             leg.crumb = opened.crumb.clone();
         }
@@ -301,6 +305,7 @@ pub fn plan_reseed(embedded: &crate::embed::EmbeddedKernel, held: &SessionHeld, 
 pub fn resync_leg(embedded: &crate::embed::EmbeddedKernel, resync: &crate::kernel::FramesResync) -> EventRequest {
     let mut leg = embedded.frames_since_leg(resync.since);
     leg.client_id = Some(resync.session.clone());
+    leg.residence = crate::embed::stated(resync.at);
     leg
 }
 
@@ -308,7 +313,7 @@ pub fn resync_leg(embedded: &crate::embed::EmbeddedKernel, resync: &crate::kerne
 /// C ABI): the wires are read as JSON and the typed plan is handed back for the host to write as it writes every wire.
 pub mod plans {
     use super::{plan_reseed, resync_leg, DispatchLegs, HostTopology, PlannedDispatch, ReseedPlan, SessionHeld};
-    use crate::effects::response::EventRequest;
+    use crate::effects::response::{EventRequest, LegResidence};
 
     fn read<T: serde::de::DeserializeOwned>(json: &str, what: &str) -> Result<T, String> {
         orbital_core_base::json_value::from_json_str(json).map_err(|e| format!("{what}: {e}"))
@@ -335,12 +340,12 @@ pub mod plans {
     /// What to post when the host refuses a leg with `SESSION_ENDED` (`SessionHeld` JSON).
     pub fn reseed(embedded: &crate::embed::EmbeddedKernel, held_json: &str, topology: HostTopology) -> Result<ReseedPlan, String> {
         let held: SessionHeld = read(held_json, "session held")?;
-        Ok(plan_reseed(embedded, &held, topology))
+        Ok(plan_reseed(embedded, &held, topology, LegResidence::Server))
     }
 
     /// The `$FRAMES` request for a host that numbered `session`'s frames past version `since`.
     pub fn resync(embedded: &crate::embed::EmbeddedKernel, session: &str, since: u64) -> EventRequest {
-        resync_leg(embedded, &crate::kernel::FramesResync { session: session.to_string(), since })
+        resync_leg(embedded, &crate::kernel::FramesResync { session: session.to_string(), since, at: LegResidence::Server })
     }
 }
 

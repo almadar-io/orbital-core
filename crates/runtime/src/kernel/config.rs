@@ -68,6 +68,9 @@ pub enum ProgramHalves {
     /// Another kernel runs the other half: a server leaves a browser-run trait's ticks to the browser's kernel, and a
     /// browser's kernel fires only the ticks of the `[client]` traits it runs.
     Split,
+    /// The server half that runs in the browser, over the rows the browser stores: it fires what a split server fires, and
+    /// runs the write leg a browser's kernel posts for a tick it fired. A serving host never states it.
+    Store,
 }
 
 /// What registration does with a program's check at load (EXEC-LOAD-3, `kernel/load_check.rs`).

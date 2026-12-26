@@ -18,6 +18,8 @@ pub(super) struct BrowserFacts {
     pub(super) payload_reads: HashMap<(String, String), BrowserFields>,
     /// Why a client may send each (trait, event) it may send (G-CROSS-959).
     pub(super) origin: ClientOrigin,
+    /// The traits with a declared step or tick whose leg runs over browser-stored rows (EXEC-DIST-6).
+    store_traits: Result<HashSet<String>, String>,
 }
 
 impl RuntimeKernel {
@@ -34,9 +36,17 @@ impl RuntimeKernel {
             reads.entry(trait_name.clone()).or_insert_with(|| BrowserFields::Named(HashSet::new())).union(fields);
         }
         let payload_reads = payload_reads_of(program.trait_definitions.values());
-        let facts = Arc::new(BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), payload_reads, origin });
+        let store_traits = store_traits_of(&program);
+        let facts = Arc::new(BrowserFacts { reads, pattern_events: origin.pattern_events.clone(), payload_reads, origin, store_traits });
         *program.browser_reads.write() = Some(Arc::clone(&facts));
         facts
+    }
+
+    /// A trait this client holds mounted that posts legs to the kernel keeping the browser's rows, if any.
+    pub(crate) fn mounted_store_trait(&self) -> Result<Option<String>, String> {
+        let facts = self.browser_facts();
+        let mounted = facts.store_traits.as_ref().map_err(Clone::clone)?.iter().filter(|name| self.trait_mounted(name)).min();
+        Ok(mounted.cloned())
     }
 
     /// The program's client origin table, over the registered traits, the traits a route page places and the
@@ -154,6 +164,22 @@ fn read_payload(expr: &SExpression, named: &mut HashSet<String>, whole: &mut boo
         SExpression::Object(fields) => fields.values().for_each(|value| read_payload(value, named, whole)),
         _ => {}
     }
+}
+
+fn store_traits_of(program: &super::program_snapshot::ProgramSnapshot) -> Result<HashSet<String>, String> {
+    let residence = Residence::of_entities(program.entity_definitions.values()).with_operator_sites(Arc::clone(&program.operator_sites));
+    let mut found = HashSet::new();
+    for (name, def) in program.trait_definitions.iter() {
+        let steps = def.state_machine.transitions.iter().flat_map(|step| step.effects.iter().flatten());
+        for effect in steps.chain(def.ticks.iter().flatten().flat_map(|tick| &tick.effects)) {
+            let touches = orbital_core_base::runs_on::expr_leg_touches(effect, &residence).map_err(|e| format!("{name}: {e}"))?;
+            if touches.iter().any(|touch| touch.browser_rows) {
+                found.insert(name.clone());
+                break;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Per `(listening trait, triggered event)`: what a delivery's payload is read for. A listener's own guard, `per` key and

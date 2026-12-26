@@ -668,7 +668,9 @@ fn edge_a_tick_over_a_persistent_entity_with_no_rows_fires_nothing() {
 #[test]
 fn a_tick_runs_only_in_a_listed_state() {
     let server = EmbeddedServer::new(schema()).unwrap();
-    assert!(emitted(&drive(&server, minted_tick(&server, "InRunning"), &["a"])).is_empty());
+    let due = minted_ticks(&server);
+    assert!(!due.iter().any(|request| request.run_tick.as_ref().is_some_and(|tick| tick.trait_name == "InRunning")), "idle: no tick is due: {due:?}");
+    assert!(emitted(&drive(&server, tick("InRunning", None), &["a"])).is_empty(), "a posted one is judged when it runs");
     start_done(&server, mount_request("tab-1", "InRunning"));
     drive(&server, EventRequest { client_id: Some("tab-1".to_string()), ..start("InRunning") }, &["a"]);
     let held = EventRequest { client_id: Some("tab-1".to_string()), ..tick("InRunning", None) };

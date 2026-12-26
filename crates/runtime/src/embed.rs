@@ -22,7 +22,7 @@ pub use server::{
 pub use server::os_glob_matches;
 
 use crate::config::{KernelConfig, ProgramHalves};
-use crate::effects::response::{ClientEffectByTrait, EventRequest, EventResponse};
+use crate::effects::response::{ClientEffectByTrait, EventRequest, EventResponse, LegResidence};
 use crate::effects::response::MountSeed;
 use orbital_core_base::bus_event::EmittedEvent;
 use crate::entity_source::EntitySource;
@@ -363,6 +363,11 @@ pub struct EmbeddedKernel {
     client_id: String,
     /// A frame carries its ticks' `effectResults` only for a host that asked ([`Self::set_frame_effect_results`]).
     frame_effect_results: std::sync::atomic::AtomicBool,
+    /// This client's host opened a kernel over the rows the browser stores ([`Self::state_browser_store`]).
+    browser_store: std::sync::atomic::AtomicBool,
+    /// The traits whose last mount ran in the kernel that keeps the browser's rows ([`Self::leg_destination`]): that one
+    /// holds them, so it is where they are released.
+    stored: Mutex<std::collections::BTreeSet<String>>,
     /// The flights of the dispatches that owe the host a leg, and the answers waiting for their turn (EXEC-CONC-8).
     fold_order: Arc<fold_order::FoldOrder>,
     /// The traits whose lifecycle seed the host has been answered, by owning orbital: what the page entered and has not left.
@@ -376,6 +381,12 @@ pub struct EmbeddedKernel {
     reseed: Mutex<crate::client::bridge::ReseedRecord>,
     /// The `gpu/` asks held for a host that installed a GPU answerer ([`Self::hold_gpu`]).
     gpu: std::sync::Arc<client_gpu::ClientGpu>,
+}
+
+/// The residence a request to the session of the kernel at `at` names: none reaches the host of the circuit state, which
+/// is this page's own kernel when it has no server.
+pub(crate) fn stated(at: LegResidence) -> Option<LegResidence> {
+    (at == LegResidence::Browser).then_some(at)
 }
 
 /// The orbital that runs `leg`: the one declaring its target trait.
@@ -406,6 +417,7 @@ impl Folding {
         turn: &crate::kernel::Turn<'_>,
         response: &EventResponse,
         already_delivered: &HashSet<(String, String)>,
+        from: LegResidence,
     ) -> Result<AppliedWire, String> {
         let stale = turn.stale_host_paints(response);
         let mut host_paints: Vec<ClientEffectByTrait> = response
@@ -418,7 +430,7 @@ impl Folding {
             .collect();
         retain_held_paints(&self.kernel, &self.trait_owners.lock(), &mut host_paints);
         let (outcomes, frames) = turn
-            .apply_server_response_in_turn(response, already_delivered)
+            .apply_server_response_in_turn(response, already_delivered, from)
             .map_err(|e| e.to_string())?;
         let mut merged = EventResponse::from_process_results(&outcomes, "", "")
             .with_server_effect_results(response);
@@ -573,6 +585,8 @@ impl EmbeddedKernel {
             trait_owners: Arc::new(Mutex::new(Arc::new(trait_owners))),
             client_id: client_id.into(),
             frame_effect_results: std::sync::atomic::AtomicBool::new(false),
+            browser_store: std::sync::atomic::AtomicBool::new(false),
+            stored: Mutex::default(),
             fold_order: Arc::default(),
             entered: Mutex::new(std::collections::BTreeMap::new()),
             mount_key: Mutex::new(None),
@@ -653,6 +667,20 @@ impl EmbeddedKernel {
     /// The orbital declaring `trait_name`; an error for an unknown or ambiguous trait.
     pub fn owning_orbital(&self, trait_name: &str) -> Result<String, String> {
         self.trait_owners.lock().owning_orbital(trait_name).map(str::to_string)
+    }
+
+    /// The host's statement, made when it creates this kernel, that a store kernel ([`ProgramHalves::Store`]) runs the legs
+    /// whose residence is the browser. Unsaid, there is none, and a mount opens no session for one.
+    pub fn state_browser_store(&self) {
+        self.browser_store.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The kernel `leg` goes to: the store kernel when its residence is the browser and a server runs the other half. A
+    /// leg that names no residence goes to the host of the circuit state. With no server, or no store kernel, one kernel
+    /// takes every leg, so all of them are counted as one.
+    pub(crate) fn leg_destination(&self, leg: &EventRequest) -> LegResidence {
+        let apart = self.kernel.server_runs_a_half() && self.browser_store.load(std::sync::atomic::Ordering::SeqCst);
+        leg.residence.filter(|_| apart).unwrap_or(LegResidence::Server)
     }
 
     fn leg_orbital(&self, leg: &EventRequest) -> Result<String, String> {
@@ -934,20 +962,18 @@ impl EmbeddedKernel {
         let mut legs = self.mount_legs(dispatched, entity_id, false)?;
         let mut stateful_legs = self.mount_legs(dispatched, entity_id, true)?;
         // A hop needs the client's session on the host (G-CROSS-706): an orbital the mount seeds no server trait of is
-        // mounted with no seeds, so the session opens before the hop arrives.
-        for hop in self.mount_hops(dispatched.iter().map(|(_, wire)| wire)) {
+        // mounted with no seeds, so the session opens before the hop arrives. The store kernel's opens below.
+        let served = |leg: &EventRequest| self.leg_destination(leg) == LegResidence::Server;
+        for hop in self.mount_hops(dispatched.iter().map(|(_, wire)| wire)).into_iter().filter(|hop| served(&hop.leg)) {
             for posted in [&mut legs, &mut stateful_legs] {
-                if !posted.iter().any(|group| group.orbital == hop.orbital) {
+                if !posted.iter().any(|group| group.orbital == hop.orbital && served(&group.leg)) {
                     posted.push(self.session_leg(&hop.orbital, entity_id)?);
                 }
             }
         }
-        for posted in [legs.first_mut(), stateful_legs.first_mut()].into_iter().flatten() {
-            posted.leg.route = route.map(str::to_string);
-            posted.leg.crumb = route.and(crumb).map(str::to_string);
-        }
         if let Some(route) = route {
-            if legs.is_empty() || stateful_legs.is_empty() {
+            let unserved = |posted: &[MountLegWire]| !posted.iter().any(|group| served(&group.leg));
+            if unserved(&legs) || unserved(&stateful_legs) {
                 let heard = match self.kernel.route_server_mount_listener(route).map_err(|e| e.to_string())? {
                     Some(listener) => Some(listener),
                     None => self.kernel.route_heard_server_emitter(route)?,
@@ -955,10 +981,42 @@ impl EmbeddedKernel {
                 if let Some(server_trait) = heard {
                     let orbital = self.owning_orbital(&server_trait)?;
                     for posted in [&mut legs, &mut stateful_legs] {
-                        if posted.is_empty() {
+                        if unserved(posted) {
                             posted.push(self.route_only_leg(&orbital, route, crumb, entity_id));
                         }
                     }
+                }
+            }
+            for posted in [&mut legs, &mut stateful_legs] {
+                if let Some(first) = posted.iter_mut().find(|group| served(&group.leg)) {
+                    first.leg.route = Some(route.to_string());
+                    first.leg.crumb = crumb.map(str::to_string);
+                }
+            }
+        }
+        {
+            let mut stored = self.stored.lock();
+            for group in legs.iter().chain(&stateful_legs) {
+                for seed in &group.seeds {
+                    if served(&group.leg) {
+                        stored.remove(&seed.trait_name);
+                    } else {
+                        stored.insert(seed.trait_name.clone());
+                    }
+                }
+            }
+        }
+        // The kernel that keeps the browser's rows holds a session of its own (EXEC-DIST-19): it opens here too, so the
+        // first write of a mounted trait, a tick's included, finds it.
+        let stored = if self.browser_store.load(std::sync::atomic::Ordering::SeqCst) { self.kernel.mounted_store_trait()? } else { None };
+        if let Some(name) = stored {
+            let orbital = self.owning_orbital(&name)?;
+            // It names nothing awaiting an INIT: those are the other host's, and no later leg would tell this one they ran.
+            let mut leg = self.session_mount(entity_id);
+            leg.residence = Some(LegResidence::Browser);
+            for posted in [&mut legs, &mut stateful_legs] {
+                if !posted.iter().any(|group| group.leg.residence == leg.residence) {
+                    posted.push(MountLegWire { orbital: orbital.clone(), seeds: Vec::new(), leg: leg.clone(), already_delivered: Vec::new(), awaiting: Vec::new() });
                 }
             }
         }
@@ -1019,9 +1077,16 @@ impl EmbeddedKernel {
         hops
     }
 
+    /// A mount of no seeds: it names `$MOUNT`, since a request that names no event and no route is not a client's to send.
+    fn session_mount(&self, entity_id: Option<&str>) -> EventRequest {
+        let mut leg = mount_leg_request(Vec::new(), &[], None, entity_id.map(str::to_string), &self.client_id);
+        leg.event = crate::effects::response::LifecycleEvent::Mount.as_str().to_string();
+        leg
+    }
+
     /// A mount of no seeds into `orbital`: it opens the client's session there and runs nothing.
     fn session_leg(&self, orbital: &str, entity_id: Option<&str>) -> Result<MountLegWire, String> {
-        let mut leg = mount_leg_request(Vec::new(), &[], None, entity_id.map(str::to_string), &self.client_id);
+        let mut leg = self.session_mount(entity_id);
         seal_mount_leg(&mut leg, self.kernel.program_turn().awaiting_init_value())?;
         Ok(MountLegWire { orbital: orbital.to_string(), seeds: Vec::new(), leg, already_delivered: Vec::new(), awaiting: Vec::new() })
     }
@@ -1051,20 +1116,21 @@ impl EmbeddedKernel {
         fn seed_leg(wire: &DispatchWire) -> Option<&EventRequest> {
             wire.server_legs.iter().find(|routed| is_seed_leg(wire, &routed.leg)).map(|routed| &routed.leg)
         }
-        let mut groups: Vec<(&str, Vec<&(&MountSeed, DispatchWire)>)> = Vec::new();
+        let mut groups: Vec<((&str, LegResidence), Vec<&(&MountSeed, DispatchWire)>)> = Vec::new();
         for item in dispatched {
             let wire = &item.1;
             if seed_leg(wire).is_none() && !(stateful && wire.stateful_leg.is_some()) {
                 continue;
             }
-            match groups.iter_mut().find(|(orbital, _)| *orbital == wire.orbital) {
+            let key = (wire.orbital.as_str(), seed_leg(wire).map_or(LegResidence::Server, |leg| self.leg_destination(leg)));
+            match groups.iter_mut().find(|(grouped, _)| *grouped == key) {
                 Some((_, group)) => group.push(item),
-                None => groups.push((wire.orbital.as_str(), vec![item])),
+                None => groups.push((key, vec![item])),
             }
         }
         groups
             .into_iter()
-            .map(|(orbital, group)| -> Result<MountLegWire, String> {
+            .map(|((orbital, _), group)| -> Result<MountLegWire, String> {
                 let carried: Vec<&EventRequest> = group.iter().filter_map(|(_, wire)| seed_leg(wire)).collect();
                 let payload_from = carried
                     .first()
@@ -1116,7 +1182,7 @@ impl EmbeddedKernel {
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        let mut applied = self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()));
+        let mut applied = self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()), LegResidence::Server);
         self.fold_order.end_all();
         if let Ok(applied) = &mut applied {
             applied.resync = applied.resync.take().or_else(|| self.kernel.frames_gap());
@@ -1259,21 +1325,22 @@ impl EmbeddedKernel {
         already_delivered: &HashSet<(String, String)>,
     ) -> Result<AppliedWire, String> {
         let _call = self.kernel.host_drain();
-        self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()))
+        self.fold_answer(None, Arc::new(response.clone()), Arc::new(already_delivered.clone()), LegResidence::Server)
     }
 
     /// [`Self::apply_server_response_since`] for a caller that hands the answer over: the whole fold is one message of
-    /// the program.
+    /// the program. `from` is the kernel that answered ([`Self::leg_destination`]).
     pub(crate) fn fold_answer(
         &self,
         op: Option<crate::kernel::OpId>,
         response: Arc<EventResponse>,
         already_delivered: Arc<HashSet<(String, String)>>,
+        from: LegResidence,
     ) -> Result<AppliedWire, String> {
         let folding = self.folding();
         let turn = self.kernel.program_turn();
         let _op = op.map(|op| turn.enter_op(op));
-        turn.as_message(move |turn| folding.answer(turn, &response, &already_delivered))
+        turn.as_message(move |turn| folding.answer(turn, &response, &already_delivered, from))
             .map_err(|e| e.to_string())?
     }
 
@@ -1380,9 +1447,6 @@ impl EmbeddedKernel {
         };
         let owners = self.trait_owners();
         for crate::tick_clock::TickRef { trait_name, tick } in due {
-            if turn.tick_out_of_state(&trait_name, &tick) {
-                continue;
-            }
             let orbital = owners.owning_orbital(&trait_name)?;
             // Each firing begins an operation of its own.
             let _op = self.kernel.root_op().map(|op| turn.enter_op(op));
@@ -1779,22 +1843,26 @@ impl EmbeddedKernel {
         self.leave()
     }
 
-    /// One leg per orbital, in the order its first trait left, releasing every `(trait, orbital)` of it.
+    /// One leg per orbital and kernel that mounted its traits, in the order its first trait left, releasing every
+    /// `(trait, orbital)` of it.
     fn release_legs(&self, left: impl IntoIterator<Item = (String, String)>) -> Vec<Left> {
-        let mut by_orbital: Vec<(String, Vec<String>)> = Vec::new();
+        let mut by_orbital: Vec<((String, LegResidence), Vec<String>)> = Vec::new();
+        let stored = self.stored.lock();
         for (name, orbital) in left {
-            match by_orbital.iter_mut().find(|(o, _)| *o == orbital) {
+            let key = (orbital, if stored.contains(&name) { LegResidence::Browser } else { LegResidence::Server });
+            match by_orbital.iter_mut().find(|(grouped, _)| *grouped == key) {
                 Some((_, names)) => names.push(name),
-                None => by_orbital.push((orbital, vec![name])),
+                None => by_orbital.push((key, vec![name])),
             }
         }
-        by_orbital.into_iter().map(|(orbital, names)| self.unmount_leg(orbital, names)).collect()
+        by_orbital.into_iter().map(|((orbital, at), names)| self.unmount_leg(orbital, at, names)).collect()
     }
 
-    fn unmount_leg(&self, orbital: String, traits: Vec<String>) -> Left {
+    fn unmount_leg(&self, orbital: String, at: LegResidence, traits: Vec<String>) -> Left {
         let leg = EventRequest {
             event: orbital_core_base::bus_event::UNMOUNT_EVENT.to_string(),
             unmount: Some(traits.clone()),
+            residence: stated(at),
             client_id: Some(self.client_id.clone()),
             ..Default::default()
         };

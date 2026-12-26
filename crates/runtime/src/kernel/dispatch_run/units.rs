@@ -647,7 +647,7 @@ impl crate::kernel::Turn<'_> {
                     }
                     let ran = match tick {
                         Some(tick) => {
-                            self.process_tick_in_dispatch(scope, eid, &tick.state_entity, &tick.name)
+                            self.process_tick_in_dispatch(scope, eid, &tick.state_entity, &tick.name, tick.judged)
                         }
                         None => self.process_event_in_dispatch(
                             scope,

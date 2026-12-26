@@ -68,6 +68,98 @@ fn edge_an_empty_mount_ticks_nothing() {
     assert_eq!(fired(&k, 0), Vec::<String>::new());
 }
 
+/// `First` and `Second` each go `idle` to `running` on `GO` and back on `STOP`, with `interval` ticks: `First`'s `beat` runs
+/// in `running` only and emits `HALT`, which stops `Second`; `Second`'s `beat` runs in `states`.
+fn gated(interval: serde_json::Value, states: serde_json::Value) -> EmbeddedKernel {
+    let machine = |stops: &str| {
+        json!({
+            "states": [{ "name": "idle", "isInitial": true }, { "name": "running" }],
+            "events": [{ "key": "GO", "name": "GO" }, { "key": "STOP", "name": "STOP" }, { "key": "HALT", "name": "HALT" }],
+            "transitions": [{ "from": "idle", "to": "running", "event": "GO" }, { "from": "running", "to": "idle", "event": stops }]
+        })
+    };
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "App",
+        "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "E", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "n", "type": "number" }] },
+            "traits": [
+                { "name": "First", "linkedEntity": "E", "dispatch": "client", "stateMachine": machine("STOP"),
+                  "emits": [{ "event": "HALT" }],
+                  "ticks": [{ "name": "beat", "interval": interval.clone(), "appliesTo": ["running"], "effects": [["emit", "HALT", {}]] }] },
+                { "name": "Second", "linkedEntity": "E", "dispatch": "client", "stateMachine": machine("HALT"),
+                  "listens": [{ "event": "HALT", "source": { "kind": "trait", "trait": "First" }, "triggers": "HALT" }],
+                  "ticks": [{ "name": "beat", "interval": interval, "appliesTo": states, "effects": [["set", "@entity.n", 1]] }] }
+            ]
+        }]
+    }))
+    .unwrap();
+    EmbeddedKernel::new(schema, "c").unwrap()
+}
+
+fn go(k: &EmbeddedKernel, trait_name: &str) {
+    k.dispatch(trait_name, None, "GO", orbital_core_base::value::Value::Null).unwrap();
+}
+
+// EXEC-TICK-1: whether a tick is due reads the state its trait is in, one rule for the wake and for the pass.
+#[test]
+fn a_tick_of_a_state_its_trait_is_not_in_asks_for_no_wake_and_fires_nothing() {
+    for interval in [json!("frame"), json!(16)] {
+        let k = mounted(gated(interval.clone(), json!(["running"])), &["Second"]);
+        assert_eq!(fired(&k, 0), Vec::<String>::new(), "{interval}");
+        assert_eq!(k.next_wake_in_ms(0), None, "{interval}");
+        assert_eq!(fired(&k, 160), Vec::<String>::new(), "{interval}");
+        assert_eq!(k.next_wake_in_ms(160), None, "{interval}");
+    }
+}
+
+#[test]
+fn entering_a_state_a_tick_runs_in_names_its_wake_and_leaving_it_ends_that() {
+    let k = mounted(gated(json!("frame"), json!(["running"])), &["Second"]);
+    assert_eq!(k.next_wake_in_ms(0), None);
+    go(&k, "Second");
+    assert_eq!(k.next_wake_in_ms(8), Some(0));
+    assert_eq!(fired(&k, 8), ["Second"]);
+    k.dispatch("Second", None, "HALT", orbital_core_base::value::Value::Null).unwrap();
+    assert_eq!(k.next_wake_in_ms(16), None);
+    assert_eq!(fired(&k, 16), Vec::<String>::new());
+}
+
+// The instants of the span outside its states are dropped, and the next one of its grid is named.
+#[test]
+fn a_tick_back_in_its_state_fires_at_the_next_instant_of_its_grid_without_a_burst() {
+    let k = mounted(gated(json!(100), json!(["running"])), &["Second"]);
+    assert_eq!(fired(&k, 0), Vec::<String>::new());
+    assert_eq!(k.next_wake_in_ms(0), None);
+    go(&k, "Second");
+    assert_eq!(k.next_wake_in_ms(1_030), Some(70));
+    assert_eq!(fired(&k, 1_099), Vec::<String>::new());
+    assert_eq!(fired(&k, 1_100), ["Second"]);
+}
+
+#[test]
+fn control_a_tick_of_the_state_its_trait_is_in_asks_for_its_wake() {
+    for states in [json!(["idle"]), json!([])] {
+        let k = mounted(gated(json!(100), states.clone()), &["Second"]);
+        assert_eq!(fired(&k, 0), Vec::<String>::new());
+        assert_eq!(k.next_wake_in_ms(30), Some(70), "{states}");
+        assert_eq!(fired(&k, 100), ["Second"], "{states}");
+    }
+}
+
+// A due tick is judged again when it runs: one an earlier tick of the frame took out of its state changes nothing.
+#[test]
+fn a_tick_an_earlier_one_of_the_frame_took_out_of_its_state_writes_nothing() {
+    let stopped = mounted(gated(json!("frame"), json!(["running"])), &["First", "Second"]);
+    go(&stopped, "First");
+    go(&stopped, "Second");
+    assert_eq!(fired(&stopped, 16), ["First"], "First's HALT stopped Second before its tick ran");
+    assert_eq!(stopped.get_state("Second", None), "idle");
+    let alone = mounted(gated(json!("frame"), json!(["running"])), &["First", "Second"]);
+    go(&alone, "Second");
+    assert_eq!(fired(&alone, 16), ["Second"], "control: nothing stopped it");
+}
+
 /// `k` with `traits` as its page's mount.
 fn mounted(k: EmbeddedKernel, traits: &[&str]) -> EmbeddedKernel {
     k.remount(traits.iter().map(|t| t.to_string()).collect()).unwrap();

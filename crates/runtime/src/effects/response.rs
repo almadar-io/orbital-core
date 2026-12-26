@@ -283,6 +283,15 @@ pub struct RequestPlace {
     pub floor: u64,
 }
 
+impl RequestPlace {
+    /// The client and the place a request states, `option` reading its fields, whatever the rest of it says: a request that
+    /// is refused before it is read whole still takes its place.
+    pub fn stated(option: impl Fn(&str) -> Option<serde_json::Value>) -> Option<(String, Self)> {
+        let client = option("clientId")?.as_str().filter(|client| !client.is_empty())?.to_string();
+        Some((client, from_json_value(&option("order")?).ok()?))
+    }
+}
+
 fn frames_protocol_1(protocol: &u8) -> bool {
     *protocol <= 1
 }

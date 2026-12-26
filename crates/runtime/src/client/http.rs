@@ -16,7 +16,7 @@ use thiserror::Error;
 use tracing::{debug, error, info, warn};
 
 /// Errors that can occur during server communication
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum BridgeError {
     /// Network error (connection failed, timeout, etc.)
     #[error("Network error: {0}")]

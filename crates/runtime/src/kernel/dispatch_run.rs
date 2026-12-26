@@ -129,6 +129,8 @@ struct TickSeed {
     all_rows: bool,
     /// A due tick's firing: the rows it sends other processes are chains of it.
     due: bool,
+    /// The kernel that fired it judged it ([`RuntimeKernel::judged_where_fired`]): it is not judged again.
+    judged: bool,
 }
 
 struct SeedPlan {

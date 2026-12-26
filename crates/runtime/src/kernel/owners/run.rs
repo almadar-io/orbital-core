@@ -545,7 +545,8 @@ impl OwnerPool {
         #[cfg(not(feature = "std"))]
         let _ = (entry, parked, records);
         // A deadline tick's rows stay due while its firing is open or a full mailbox holds it back, and a session past its
-        // expiry stays while its own work runs: the clock looks again once that ends (G-ORBITAL-CORE-366).
+        // expiry stays while its own work runs: the clock looks again once that ends (G-ORBITAL-CORE-366). It looks again
+        // too once a step entered a state a tick runs in.
         let firing_ended = self.firing_moved(self.due_ticks.ended(due, rest));
         let room = self.due_ticks.release_held_back();
         // The end of this run is the event the session it was run for waited on (EXEC-DIST-9): its hold goes now, the
@@ -553,7 +554,7 @@ impl OwnerPool {
         // is looked at where it comes to rest ([`Self::rest`]).
         self.let_go(held);
         let session_quiet = owed.as_ref().is_some_and(|session| kernel.session_lives.expired_unfreed(session));
-        if firing_ended || room || session_quiet {
+        if firing_ended || room || session_quiet || kernel.sooner_untold() {
             kernel.wake_moved();
         }
         self.note_turn(to, turn_began);

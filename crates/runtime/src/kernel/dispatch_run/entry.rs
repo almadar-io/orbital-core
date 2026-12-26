@@ -354,6 +354,7 @@ impl RuntimeKernel {
                 state_entity: entity_id.unwrap_or(crate::process_result::RUNTIME_SINGLETON).into(),
                 all_rows: entity_id.is_none(),
                 due,
+                judged: false,
             }),
             program: false,
         }
@@ -1120,6 +1121,21 @@ impl crate::kernel::Turn<'_> {
         tick_name: &str,
     ) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.contain_dispatch(move || self.start_dispatch_tick_uncontained(trait_name, entity_id, tick_name, false))
+    }
+
+    /// The write leg of a firing another kernel judged ([`RuntimeKernel::judged_where_fired`]): its effects run on the
+    /// instance and row it carried.
+    pub(crate) fn start_judged_tick(&self, trait_name: &str, entity_id: &str, tick_name: &str) -> Result<Progress<DispatchOutcomes>, DispatchError> {
+        self.contain_dispatch(move || {
+            self.admit_entry()?;
+            self.kernel().ensure_trait_loaded(trait_name)?;
+            let mut plan = RuntimeKernel::tick_plan(trait_name, Some(entity_id), tick_name, false);
+            if let Some(tick) = plan.tick.as_mut() {
+                tick.judged = true;
+            }
+            let _op = if self.thread_op().is_none() { self.kernel().root_op().map(|op| self.enter_op(op)) } else { None };
+            self.drive_entry(RuntimeKernel::continuation_of(self.run_of(vec![plan])))
+        })
     }
 
     /// The firing of a due tick its message runs (P-058 L4): the rows it sends other processes are chains of that firing.

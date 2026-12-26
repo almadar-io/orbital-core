@@ -95,6 +95,9 @@ pub struct ClientCore {
     pub schema: OrbitalSchema,
     /// The kernel's client port and the host I/O it asks for; `None` when the kernel refused the program.
     driver: Option<PortDriver>,
+    /// What the clients before a restart asked the server and this host has not sent. A release leg their ports had not
+    /// made yet needs no carrying: each client is a session of its own, which the server frees whole once its stream drops.
+    leaving: Vec<HostCall>,
     /// Active orbital index.
     pub current_orbital_idx: usize,
     /// Active trait name; empty when no trait is active.
@@ -245,6 +248,7 @@ impl ClientCore {
         let mut core = Self {
             schema,
             driver: None,
+            leaving: Vec::new(),
             current_orbital_idx: 0,
             current_trait_name,
             current_state: String::new(),
@@ -305,6 +309,15 @@ impl ClientCore {
     fn restart(&mut self, path: Option<&str>) {
         let Some(driver) = self.driver.take() else { return };
         let mut next = Self::over(self.schema.clone(), driver.afresh());
+        next.leaving = std::mem::take(&mut self.leaving);
+        if driver.bridge().is_some() {
+            let client = driver.port().kernel().embedded().client_id();
+            let asked = driver.rest(self.now_ms()).into_iter().filter_map(|work| match work {
+                PortWork::Leg { ask, orbital, leg } => Some(HostCall { client: client.to_string(), io: HostIo::Leg { ask, orbital, leg } }),
+                _ => None,
+            });
+            next.leaving.extend(asked);
+        }
         next.await_rows = std::mem::take(&mut self.await_rows);
         next.awaiting_motion = self.awaiting_motion;
         next.next_await_token = self.next_await_token;
@@ -434,11 +447,17 @@ impl ClientCore {
     /// Run what was posted and paint every out; hand back the I/O that blocks (register, legs) for the host to do off the
     /// thread that paints and answer with [`Self::answer`]. A core with no bridge answers its legs here, as unreachable.
     pub fn run(&mut self) -> Vec<HostCall> {
+        self.run_work(false)
+    }
+
+    /// [`Self::run`], stopping at the first I/O when the host does `one` at a time ([`PortDriver::run_to_io`]).
+    fn run_work(&mut self, one: bool) -> Vec<HostCall> {
         let mut calls = Vec::new();
         loop {
-            let Some(driver) = self.driver.as_ref() else { return calls };
+            calls.append(&mut self.leaving);
+            let Some(driver) = self.driver.as_ref().filter(|_| !one || calls.is_empty()) else { return calls };
             let now = self.now_ms();
-            let work = driver.run(now);
+            let work = if one { driver.run_to_io(now) } else { driver.run(now) };
             if work.is_empty() {
                 return calls;
             }
@@ -484,7 +503,7 @@ impl ClientCore {
     pub fn run_blocking(&mut self) {
         let mut refused = false;
         loop {
-            let calls = self.run();
+            let calls = self.run_work(true);
             if calls.is_empty() {
                 return;
             }

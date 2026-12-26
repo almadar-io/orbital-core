@@ -3,8 +3,10 @@
 //! Hosts report only I/O facts (a stream opened or dropped, work outstanding); the kernel decides. A session whose
 //! stream never opened is freed once it has been quiet for the expiry its host declared (owner 2026-11-28, G-CROSS-590).
 
-use super::request::{Opened, RequestCaller, RequestFailure};
+use super::request::{Opened, RequestCaller, RequestDoor, RequestFailure};
+use super::request_order::{NotKept, SessionOrders, Taken};
 use super::*;
+use crate::effects::response::RequestPlace;
 use orbital_core_base::sync::Mutex;
 
 /// Whether a host still has work in flight for a session: a keyed completion or an open stream of its own. An open
@@ -53,18 +55,112 @@ struct Life {
     /// Moved on by every request admitted and every stream opened: a reading of "over and owed nothing" taken with the
     /// lives lock released is acted on only while this still reads the same.
     seq: u64,
+    /// The requests its client kernels number (EXEC-CONC-8).
+    orders: SessionOrders<NumberedRequest>,
+}
+
+/// How long a lifetime may stay idle, in milliseconds.
+#[derive(Clone, Copy)]
+struct IdleBounds {
+    unconnected: Option<i64>,
+    ended: Option<i64>,
 }
 
 impl Life {
+    /// A record made by a numbered request alone: no process of the session has begun.
+    fn unbegun_since(now: i64) -> Self {
+        Self { idle_since_ms: now, ..Default::default() }
+    }
+
+    /// The session's process has begun: a mount set it up or it opened a stream. Without it only numbered requests are kept.
+    fn begun(&self) -> bool {
+        self.admitted || self.opened || self.dropped
+    }
+
     /// No open stream and no request holds this lifetime.
     fn unheld(&self) -> bool {
         self.streams == 0 && self.active == 0
     }
 
+    /// A numbered request of the session is being opened.
+    fn opening(&self) -> bool {
+        self.orders.opening()
+    }
+
+    /// How long it may stay idle: the host's unconnected expiry, and one whose process never began no longer than an ended
+    /// mark is kept.
+    fn may_idle(&self, bounds: IdleBounds) -> Option<i64> {
+        match self.begun() {
+            true => bounds.unconnected,
+            false => bounds.unconnected.into_iter().chain(bounds.ended).min(),
+        }
+    }
+
+    /// No stream was opened, and no request runs or is being opened: the declared expiry is counted on it.
+    fn unconnected(&self) -> bool {
+        !self.opened && !self.dropped && self.active == 0 && !self.opening()
+    }
+
     /// The lifetime is over: no request holds it, and its streams have all dropped or it never opened one and has been
-    /// idle past the host's `expiry`.
-    fn over(&self, expiry: Option<i64>, now: i64) -> bool {
-        self.active == 0 && (self.dropped || (!self.opened && expiry.is_some_and(|expiry| now.saturating_sub(self.idle_since_ms) >= expiry)))
+    /// idle for as long as `bounds` allow.
+    fn over(&self, bounds: IdleBounds, now: i64) -> bool {
+        (self.dropped && self.active == 0 && !self.opening()) || (self.unconnected() && self.may_idle(bounds).is_some_and(|expiry| now.saturating_sub(self.idle_since_ms) >= expiry))
+    }
+
+    /// The numbered requests an end leaves unopened.
+    fn end_orders(&mut self) -> Vec<NumberedRequest> {
+        self.orders.end(super::owners::MAILBOX_BOUND)
+    }
+}
+
+/// What a numbered request hears when its turn to open comes, in a turn of its session's process, with the hold that
+/// keeps its client's next request from opening; or why it is not opened.
+type Opening<'t, 'k> = Result<(&'t crate::kernel::Turn<'k>, NextRequest), RequestFailure>;
+
+/// A numbered request until it is opened: it is always told something, its drop included.
+pub(crate) struct NumberedRequest {
+    mounts: bool,
+    open: Option<Box<dyn for<'t, 'k> FnOnce(Opening<'t, 'k>) + Send>>,
+}
+
+impl NumberedRequest {
+    pub(crate) fn new(mounts: bool, open: impl for<'t, 'k> FnOnce(Opening<'t, 'k>) + Send + 'static) -> Self {
+        Self { mounts, open: Some(Box::new(open)) }
+    }
+
+    fn open(mut self, turn: &crate::kernel::Turn<'_>, next: NextRequest) {
+        if let Some(open) = self.open.take() {
+            open(Ok((turn, next)));
+        }
+    }
+
+    fn refuse(mut self, why: RequestFailure) {
+        if let Some(open) = self.open.take() {
+            open(Err(why));
+        }
+    }
+}
+
+impl Drop for NumberedRequest {
+    fn drop(&mut self) {
+        if let Some(open) = self.open.take() {
+            open(Err(RequestFailure::never_opened()));
+        }
+    }
+}
+
+/// Held while a client kernel's numbered request is being opened; its next one opens when this drops.
+pub(crate) struct NextRequest {
+    kernel: std::sync::Weak<RuntimeKernel>,
+    session: Arc<str>,
+    by: Arc<str>,
+}
+
+impl Drop for NextRequest {
+    fn drop(&mut self) {
+        if let Some(kernel) = self.kernel.upgrade() {
+            kernel.open_next(&self.session, &self.by);
+        }
     }
 }
 
@@ -85,6 +181,11 @@ pub(super) struct SessionLives {
     /// Whether the last wake computed skipped a session past its expiry whose own work still ran.
     busy_expired: std::sync::atomic::AtomicBool,
     unconnected_expiry_ms: RwLock<Option<i64>>,
+    /// No lifetime whose process never began is idle from earlier than this; `i64::MAX` with none. A host that declares no
+    /// unconnected expiry is woken by it alone, so no wake walks every lifetime.
+    unbegun_from: std::sync::atomic::AtomicI64,
+    /// `unbegun_from` moved earlier and the clock has not been told.
+    unbegun_sooner: std::sync::atomic::AtomicBool,
     pending: super::handle_slot::HandleSlot<dyn SessionPending>,
     guests: Arc<RwLock<HashMap<String, guests::GuestSession>>>,
     mounts: Arc<RwLock<mount_ledger::MountLedger>>,
@@ -147,7 +248,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), unbegun_from: std::sync::atomic::AtomicI64::new(i64::MAX), unbegun_sooner: std::sync::atomic::AtomicBool::new(false), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process `owner` that opened it.
@@ -275,7 +376,7 @@ impl SessionLives {
             // A mount that revived the session since this end marked it keeps its lifetime and its mailbox.
             let over = self.ended.read().contains_key(session) || self.scratch_dropped(session);
             if over && lives.get(session).is_some_and(Life::unheld) {
-                lives.remove(session);
+                self.retire(&mut lives, session);
                 if let Some(kernel) = self.kernel() {
                     kernel.session_mailbox_ends(session);
                 }
@@ -284,6 +385,55 @@ impl SessionLives {
         };
         for waiter in waiters.into_iter().flatten().chain(then) {
             self.contain_end_step(session, "waiter", waiter);
+        }
+        self.expiry_moved();
+    }
+
+    /// Take `session`'s lifetime away. What its client kernels were counted to stays until the session's expiry, so a late
+    /// copy of a request that ran never runs in the session a mount begins anew; and so does what arrived since the end
+    /// answered what waited ([`Self::end`]): it may be that mount.
+    fn retire(&self, lives: &mut HashMap<String, Life>, session: &str) {
+        let Some(life) = lives.remove(session) else { return };
+        if !life.orders.is_empty() {
+            lives.insert(session.to_string(), Life { orders: life.orders, ..self.unbegun_life() });
+        }
+    }
+
+    /// A lifetime no process has begun, idle from now. Made under the lives lock.
+    fn unbegun_life(&self) -> Life {
+        let now = orbital_core_base::time_util::now_millis();
+        self.note_unbegun(now);
+        Life::unbegun_since(now)
+    }
+
+    /// A lifetime no process has begun is idle from `since`. Under the lives lock.
+    fn note_unbegun(&self, since: i64) {
+        if self.unbegun_from.fetch_min(since, std::sync::atomic::Ordering::AcqRel) > since {
+            self.unbegun_sooner.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Read again how long the lifetimes no process has begun are idle, as `lives` has them.
+    fn renote_unbegun(&self, lives: &HashMap<String, Life>) {
+        let from = lives.values().filter(|life| !life.begun() && !life.opening()).map(|life| life.idle_since_ms).min();
+        self.unbegun_from.store(from.unwrap_or(i64::MAX), std::sync::atomic::Ordering::Release);
+    }
+
+    /// When the lifetimes no process has begun are looked at next, on a host that declares no unconnected expiry.
+    fn unbegun_until(&self) -> Option<i64> {
+        let from = self.unbegun_from.load(std::sync::atomic::Ordering::Acquire);
+        let ended = *self.ended_expiry_ms.read();
+        ended.filter(|_| from != i64::MAX).map(|ended| from.saturating_add(ended))
+    }
+
+    fn idle_bounds(&self) -> IdleBounds {
+        IdleBounds { unconnected: *self.unconnected_expiry_ms.read(), ended: *self.ended_expiry_ms.read() }
+    }
+
+    /// Answer each request a session's end left unopened. Called off every lock.
+    fn refuse_unopened(&self, session: &str, unopened: Vec<NumberedRequest>) {
+        for request in unopened {
+            self.contain_end_step(session, "unopened request", || request.refuse(SessionEnded::ended(session).into()));
         }
     }
 
@@ -367,15 +517,21 @@ impl SessionLives {
                 kernel.notify_proc_down(&super::process::ProcessId::viewer(session), "ended", None);
             }
         });
-        if let Some(kernel) = self.kernel() {
+        let unopened = {
             // Under the lock a request is admitted under: a mount that revived the session since this end marked it took
             // the mark away and began the mailbox anew, which this end then leaves.
-            let _lives = self.lives.lock();
+            let mut lives = self.lives.lock();
             let revived = mark && !self.ended.read().contains_key(session);
-            if !revived {
-                kernel.session_mailbox_ends(session);
+            if revived {
+                Vec::new()
+            } else {
+                if let Some(kernel) = self.kernel() {
+                    kernel.session_mailbox_ends(session);
+                }
+                lives.get_mut(session).map(Life::end_orders).unwrap_or_default()
             }
-        }
+        };
+        self.refuse_unopened(session, unopened);
         self.request_locales.lock().remove(session);
         self.contain_end_step(session, "view record", || self.views.drop_process(&key));
         let now = self.kernel().map_or_else(orbital_core_base::time_util::now_millis_f64, |kernel| kernel.clock_now());
@@ -471,20 +627,37 @@ impl SessionLives {
     /// marked ending under the lives lock only if no request was admitted and no stream opened in between: such a
     /// request keeps the session, and its own end looks again. Called off every mailbox lock.
     fn free_quiet_one(&self, session: &str) {
-        let expiry = *self.unconnected_expiry_ms.read();
+        let bounds = self.idle_bounds();
         let now = orbital_core_base::time_util::now_millis();
-        let read = self.lives.lock().get(session).filter(|life| life.over(expiry, now)).map(|life| life.seq);
-        let Some(seq) = read else { return };
-        if self.working()(session) {
+        let read = self.lives.lock().get(session).filter(|life| life.over(bounds, now)).map(|life| (life.seq, life.begun()));
+        let Some((seq, begun)) = read else { return };
+        if begun && self.working()(session) {
             return;
         }
-        {
+        let (begun, unopened) = {
             let mut lives = self.lives.lock();
-            if !lives.get(session).is_some_and(|life| life.seq == seq && life.over(expiry, now)) {
+            let Some(life) = lives.get_mut(session).filter(|life| life.seq == seq && life.over(bounds, now)) else {
                 return;
+            };
+            let begun = life.begun();
+            let unopened = if begun {
+                // Its end answers what waits.
+                self.retire(&mut lives, session);
+                Vec::new()
+            } else {
+                // No process of the session has begun: nothing of it is left to end.
+                let unopened = life.end_orders();
+                lives.remove(session);
+                unopened
+            };
+            if begun {
+                self.ending.lock().entry(session.to_string()).or_insert(None);
             }
-            lives.remove(session);
-            self.ending.lock().entry(session.to_string()).or_insert(None);
+            (begun, unopened)
+        };
+        self.refuse_unopened(session, unopened);
+        if !begun {
+            return;
         }
         // A dropped scratch session is nobody's to address: its end is the kernel's own step and is taken here, as it
         // is where its guard drops with nothing owed ([`Self::end_scratch`]), on every host alike.
@@ -492,6 +665,16 @@ impl SessionLives {
             return self.end_asked_for(session, None);
         }
         self.request_end(session);
+    }
+
+    /// A session gone quiet, or one that only keeps numbered requests, moves the clock's next wake to its expiry.
+    fn expiry_moved(&self) {
+        let sooner = self.unbegun_sooner.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if sooner || self.unconnected_expiry_ms.read().is_some() {
+            if let Some(kernel) = self.kernel() {
+                kernel.wake_moved();
+            }
+        }
     }
 
     /// Whether work of a session's own has not settled: what its host reports pending, a guest it opened that works,
@@ -529,19 +712,28 @@ impl SessionLives {
     /// The wall instant read, and each stream-less session that names a wake with the instant its expiry passes.
     fn named_expiries(&self) -> (i64, Vec<(String, i64)>) {
         let now = orbital_core_base::time_util::now_millis();
-        let Some(expiry) = *self.unconnected_expiry_ms.read() else { return (now, Vec::new()) };
-        let unconnected: Vec<(String, i64)> =
-            self.lives.lock().iter().filter(|(_, life)| !life.opened && !life.dropped && life.active == 0).map(|(session, life)| (session.clone(), life.idle_since_ms.saturating_add(expiry))).collect();
+        let bounds = self.idle_bounds();
+        if bounds.unconnected.is_none() {
+            return (now, self.unbegun_until().map(|at| ("that no mount set up".to_string(), at)).into_iter().collect());
+        }
+        let unconnected: Vec<(String, bool, i64)> = self
+            .lives
+            .lock()
+            .iter()
+            .filter(|(_, life)| life.unconnected())
+            .filter_map(|(session, life)| Some((session.clone(), life.begun(), life.idle_since_ms.saturating_add(life.may_idle(bounds)?))))
+            .collect();
         // A session past its expiry is asked for its owed work with the lives lock released.
         let working = self.working();
         let mut busy = false;
         let waits = unconnected
             .into_iter()
-            .filter(|(session, at)| {
-                let names = *at > now || !working(session);
+            .filter(|(session, begun, at)| {
+                let names = *at > now || !begun || !working(session);
                 busy |= !names;
                 names
             })
+            .map(|(session, _, at)| (session, at))
             .collect();
         self.busy_expired.store(busy, std::sync::atomic::Ordering::Release);
         (now, waits)
@@ -555,7 +747,7 @@ impl SessionLives {
         }
         let Some(expiry) = *self.unconnected_expiry_ms.read() else { return false };
         let now = orbital_core_base::time_util::now_millis();
-        self.lives.lock().get(session).is_some_and(|life| !life.opened && !life.dropped && life.active == 0 && now.saturating_sub(life.idle_since_ms) >= expiry)
+        self.lives.lock().get(session).is_some_and(|life| life.unconnected() && now.saturating_sub(life.idle_since_ms) >= expiry)
     }
 
     /// Drop the ended mark of every session ended longer ago than the expiry the host declared: no client can still present
@@ -594,12 +786,20 @@ impl SessionLives {
     /// a host's pass and the clock's, never a message's or a request's end.
     fn free_quiet(&self) {
         self.prune_ended();
-        let expiry = *self.unconnected_expiry_ms.read();
+        let bounds = self.idle_bounds();
         let now = orbital_core_base::time_util::now_millis();
-        let lapsed: Vec<String> = self.lives.lock().iter().filter(|(_, life)| life.over(expiry, now)).map(|(session, _)| session.clone()).collect();
+        let lapsed: Vec<String> = {
+            let lives = self.lives.lock();
+            self.renote_unbegun(&lives);
+            lives.iter().filter(|(_, life)| life.over(bounds, now)).map(|(session, _)| session.clone()).collect()
+        };
+        if lapsed.is_empty() {
+            return;
+        }
         for session in lapsed {
             self.free_quiet_one(&session);
         }
+        self.renote_unbegun(&self.lives.lock());
     }
 
     /// Admit one request into `client`'s session, atomically with freeing: a mount sets the session up, and revives an
@@ -627,6 +827,9 @@ impl SessionLives {
         let life = lives.entry(client.to_string()).or_default();
         // The session's process begins here: at its first request, and again when a mount revives it after an end.
         let set_up = revived || !life.admitted;
+        if set_up {
+            life.orders.revive();
+        }
         life.admitted = true;
         life.active += 1;
         life.seq += 1;
@@ -687,7 +890,7 @@ impl Drop for SessionActive {
                 life.active = life.active.saturating_sub(1);
                 life.idle_since_ms = orbital_core_base::time_util::now_millis();
                 if life.unheld() && self.lives.ended.read().contains_key(&self.session) {
-                    lives.remove(&self.session);
+                    self.lives.retire(&mut lives, &self.session);
                     // The lifetime of an ended session goes here: so does a mailbox a mount began for it meanwhile.
                     if let Some(kernel) = self.lives.kernel() {
                         kernel.session_mailbox_ends(&self.session);
@@ -696,12 +899,7 @@ impl Drop for SessionActive {
             }
         }
         self.lives.free_quiet_one(&self.session);
-        // A session gone quiet moves the clock's next wake to its expiry.
-        if self.lives.unconnected_expiry_ms.read().is_some() {
-            if let Some(kernel) = self.lives.kernel() {
-                kernel.wake_moved();
-            }
-        }
+        self.lives.expiry_moved();
     }
 }
 
@@ -738,7 +936,7 @@ impl RuntimeKernel {
     pub fn open_session_stream(&self, session: &str) -> SessionStream {
         self.bind_session_ends();
         let mut lives = self.session_lives.lives.lock();
-        let begins = !lives.contains_key(session);
+        let begins = !lives.get(session).is_some_and(Life::begun);
         let life = lives.entry(session.to_string()).or_default();
         life.streams += 1;
         life.opened = true;
@@ -765,6 +963,8 @@ impl RuntimeKernel {
     pub fn set_ended_session_expiry(&self, expiry: Option<std::time::Duration>) {
         *self.session_lives.ended_expiry_ms.write() = expiry.map(|expiry| i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX));
         self.session_lives.prune_ended();
+        self.session_lives.unbegun_sooner.store(true, std::sync::atomic::Ordering::Release);
+        self.session_lives.expiry_moved();
     }
 
     /// Free every quiet session whose streams have dropped or whose unconnected expiry passed: a host calls it when
@@ -819,24 +1019,135 @@ impl RuntimeKernel {
         }));
     }
 
-    /// [`crate::kernel::Turn::open_request`] in the program's turn, once no asked-for end of the session a mounting
+    /// Open a request `session`'s client kernel numbered `place` when every request it made before it has been opened, in
+    /// the order it made them, whatever order they arrive in (EXEC-CONC-8). Each is opened as a message of the session's
+    /// process, behind what the one before it posted there, so what it is judged by is what the earlier ones left. One
+    /// whose turn has not come waits as data of the session: no thread and no timer waits for it.
+    pub(crate) fn open_in_order(self: &Arc<Self>, session: &str, place: &RequestPlace, request: NumberedRequest) {
+        if let Err(reserved) = SessionKey::viewer(session) {
+            return request.refuse(SessionEnded::reserved(&reserved).into());
+        }
+        self.bind_session_ends();
+        let arrival = {
+            let mut lives = self.session_lives.lives.lock();
+            let life = lives.entry(session.to_string()).or_insert_with(|| self.session_lives.unbegun_life());
+            life.orders.arrive(&place.by, place.number, place.floor, super::owners::MAILBOX_BOUND, request)
+        };
+        if let Some((why, request)) = arrival.refused {
+            request.refuse(match why {
+                NotKept::Stale => RequestFailure::stale(place),
+                NotKept::Full => RequestFailure::no_room(place),
+                NotKept::Misplaced => RequestFailure::misplaced(place),
+            });
+        }
+        match arrival.opens {
+            true => self.open_next(session, &place.by),
+            false => self.session_lives.expiry_moved(),
+        }
+    }
+
+    /// A door answers the request numbered `place` with a refusal of its own: the ones its client made after it do not wait
+    /// for it.
+    pub fn refused_at_the_door(self: &Arc<Self>, session: &str, place: &RequestPlace) {
+        if SessionKey::viewer(session).is_err() {
+            return;
+        }
+        self.bind_session_ends();
+        let opens = {
+            let mut lives = self.session_lives.lives.lock();
+            let life = lives.entry(session.to_string()).or_insert_with(|| self.session_lives.unbegun_life());
+            life.orders.answered(&place.by, place.number, place.floor, super::owners::MAILBOX_BOUND)
+        };
+        match opens {
+            true => self.open_next(session, &place.by),
+            false => self.session_lives.expiry_moved(),
+        }
+    }
+
+    /// Post the opening of the next numbered request of `by` that has nothing left before it; with none, the opening is
+    /// over, and a session that ended meanwhile answers what still waited.
+    fn open_next(self: &Arc<Self>, session: &str, by: &str) {
+        let taken = {
+            let mut lives = self.session_lives.lives.lock();
+            let Some(life) = lives.get_mut(session) else { return };
+            let Some(taken) = life.orders.take(by, super::owners::MAILBOX_BOUND) else { return };
+            // A refused request used its number, and its client's next may be on its way naming a floor below it: what was
+            // opened is kept until the expiry, counted from here, of a session no mount set up too.
+            if matches!(taken, Taken::Done) {
+                life.idle_since_ms = orbital_core_base::time_util::now_millis();
+                if !life.begun() {
+                    self.session_lives.note_unbegun(life.idle_since_ms);
+                }
+            }
+            taken
+        };
+        let request = match taken {
+            Taken::Open(request) => request,
+            // The session has ended for these: nothing is left to hand back a second time.
+            Taken::Refuse(unopened) => {
+                self.session_lives.refuse_unopened(session, unopened);
+                return self.open_next(session, by);
+            }
+            Taken::Done => {
+                self.session_lives.free_quiet_one(session);
+                return self.session_lives.expiry_moved();
+            }
+        };
+        let next = NextRequest { kernel: Arc::downgrade(self), session: Arc::from(session), by: Arc::from(by) };
+        if !request.mounts {
+            return self.post_opening(session, request, next);
+        }
+        let (kernel, named) = (Arc::clone(self), session.to_string());
+        self.after_session_end(
+            session,
+            Box::new(move |ended| match ended {
+                true => kernel.post_opening(&named, request, next),
+                false => request.refuse(SessionEnded::ended(&named).into()),
+            }),
+        );
+    }
+
+    fn post_opening(&self, session: &str, request: NumberedRequest, next: NextRequest) {
+        self.post_host_run(Some(session), false, Box::new(move |turn| request.open(turn, next)));
+    }
+
+    /// [`crate::kernel::Turn::open_request`] in `door`'s turn, once no asked-for end of the session a mounting
     /// `request` names is pending (EXEC-CONC-9a): `then` hears the opened request or its refusal, `SESSION_ENDED` when
-    /// that end did not run.
+    /// that end did not run. A request its client numbered is opened in its place ([`Self::open_in_order`]).
     pub fn open_request_later(
         self: &Arc<Self>,
         orbital: String,
         request: EventRequest,
         caller: RequestCaller,
-        op: Option<super::OpId>,
+        door: RequestDoor,
         then: Box<dyn FnOnce(Result<Opened, RequestFailure>) + Send>,
     ) {
         let mounting = request.client_id.clone().filter(|_| Self::request_mounts(&request));
+        if let (Some(place), Some(client)) = (request.order.clone(), request.client_id.clone()) {
+            let numbered = NumberedRequest::new(mounting.is_some(), move |opening| {
+                let (message, next) = match opening {
+                    Ok(opening) => opening,
+                    Err(refused) => return then(Err(refused)),
+                };
+                let turn = message.carrying((door.turn)(message.kernel()));
+                let _op = door.op.map(|op| turn.enter_op(op));
+                let mut opened = turn.open_request(&orbital, &request, caller);
+                let next = match &mut opened {
+                    Ok(Opened::Run(run)) => run.keep_next(next, door.leg),
+                    _ => Some(next),
+                };
+                then(opened);
+                // Its dispatch is in the session's mailbox now, ahead of the next request's opening.
+                drop(next);
+            });
+            return self.open_in_order(&client, &place, numbered);
+        }
         let kernel = Arc::clone(self);
         let open: Box<dyn FnOnce(bool) + Send> = Box::new(move |ended| match request.client_id.as_deref() {
             Some(client) if !ended => then(Err(SessionEnded::ended(client).into())),
             _ => {
-                let turn = kernel.program_turn();
-                let _op = op.map(|op| turn.enter_op(op));
+                let turn = (door.turn)(&kernel);
+                let _op = door.op.map(|op| turn.enter_op(op));
                 then(turn.open_request(&orbital, &request, caller))
             }
         });
@@ -967,6 +1278,7 @@ impl std::fmt::Display for SessionEnded {
 mod tests {
     use crate::entity_source::{EntitySource, InMemoryEntityCache};
     use crate::kernel::RuntimeKernel;
+    use super::{NumberedRequest, RequestPlace};
     use crate::kernel::session_life::DEFAULT_ENDED_SESSION_EXPIRY_MS;
     use orbital_core_base::effect_types::RuntimeEnvironment;
     use orbital_core_base::json_value::from_json_value;
@@ -1019,6 +1331,136 @@ mod tests {
     fn ask_in(kernel: &RuntimeKernel, session: &str) {
         let turn = kernel.host_turn(Some(session));
         turn.dispatch("Ask", None, "ASK", Value::Null).unwrap();
+    }
+
+    type Told = std::sync::mpsc::Receiver<Result<(), &'static str>>;
+
+    /// Request `number` of `ana`'s client kernel `by`, told whether it was opened or why not.
+    fn arrives(kernel: &Arc<RuntimeKernel>, by: &str, number: u64, floor: u64) -> Told {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = NumberedRequest::new(false, move |opening| {
+            let _ = tx.send(opening.map(|_| ()).map_err(|refused| refused.into_parts().1));
+        });
+        kernel.open_in_order("ana", &RequestPlace { by: by.to_string(), number, floor }, request);
+        rx
+    }
+
+    fn lives(kernel: &RuntimeKernel) -> usize {
+        kernel.session_lives.lives.lock().len()
+    }
+
+    #[test]
+    fn a_session_keeps_no_more_waiting_requests_than_a_mailbox_holds() {
+        let kernel = program();
+        let kept: Vec<Told> = (0..super::super::owners::MAILBOX_BOUND as u64).map(|n| arrives(&kernel, "k", n + 2, 1)).collect();
+        assert!(kept.iter().all(|told| told.try_recv().is_err()), "control: those under the bound are kept");
+        assert_eq!(arrives(&kernel, "k", 1 << 20, 1).try_recv(), Ok(Err("DISPATCH_REFUSED")));
+        assert_eq!(arrives(&kernel, "another", 2, 1).try_recv(), Ok(Err("DISPATCH_REFUSED")));
+    }
+
+    #[test]
+    fn a_host_with_no_expiry_is_woken_to_forget_a_session_no_mount_set_up() {
+        let kernel = program();
+        assert_eq!(kernel.next_wake_in_ms(0), None, "control: nothing else wakes this kernel");
+        kernel.set_ended_session_expiry(Some(std::time::Duration::from_secs(60)));
+        let kept = arrives(&kernel, "k", 2, 1);
+        assert!(kernel.next_wake_in_ms(0).is_some_and(|left| (1..=60_000).contains(&left)));
+        kernel.set_ended_session_expiry(Some(std::time::Duration::ZERO));
+        kernel.free_quiet_sessions();
+        assert_eq!(kept.recv_timeout(std::time::Duration::from_secs(5)), Ok(Err("SESSION_ENDED")));
+        assert_eq!((lives(&kernel), kernel.next_wake_in_ms(0)), (0, None));
+    }
+
+    #[test]
+    fn an_idle_hosts_own_clock_forgets_a_session_no_mount_set_up() {
+        let kernel = program();
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = Arc::new(Idle);
+        kernel.serve_owners(Arc::downgrade(&runner));
+        assert!(kernel.keep_clock());
+        kernel.set_ended_session_expiry(Some(std::time::Duration::from_millis(50)));
+        let kept = arrives(&kernel, "k", 2, 1);
+        assert_eq!(kept.recv_timeout(std::time::Duration::from_secs(5)), Ok(Err("SESSION_ENDED")));
+    }
+
+    #[test]
+    fn a_mount_after_a_session_ended_with_requests_waiting_waits_for_none_of_them() {
+        let kernel = program();
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = Arc::new(Idle);
+        kernel.serve_owners(Arc::downgrade(&runner));
+        let wait = std::time::Duration::from_secs(5);
+        drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount sets the session up"));
+        assert_eq!(arrives(&kernel, "k", 1, 1).recv_timeout(wait), Ok(Ok(())));
+        let held = [arrives(&kernel, "k", 3, 2), arrives(&kernel, "k", 4, 2)];
+        kernel.free_session("ana");
+        for told in held {
+            assert_eq!(told.recv_timeout(wait), Ok(Err("SESSION_ENDED")));
+        }
+        let mount = arrives(&kernel, "k", 5, 2);
+        assert!(mount.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "number 2 is still on its way");
+        assert_eq!(arrives(&kernel, "k", 2, 2).recv_timeout(wait), Ok(Ok(())));
+        assert_eq!(mount.recv_timeout(wait), Ok(Ok(())));
+    }
+
+    #[test]
+    fn an_expired_session_no_mount_set_up_answers_and_forgets_what_it_kept() {
+        let kernel = program();
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = Arc::new(Idle);
+        kernel.serve_owners(Arc::downgrade(&runner));
+        kernel.set_unconnected_session_expiry(Some(std::time::Duration::from_millis(20)));
+        let kept = arrives(&kernel, "k", 2, 1);
+        kernel.free_quiet_sessions();
+        assert!(kept.try_recv().is_err(), "control: it waits until the expiry");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        kernel.free_quiet_sessions();
+        assert_eq!(kept.recv_timeout(std::time::Duration::from_secs(5)), Ok(Err("SESSION_ENDED")));
+        assert_eq!(lives(&kernel), 0);
+        assert_eq!(tombstone(&kernel, "ana"), None, "a session that never began leaves no ended mark");
+    }
+
+    #[test]
+    fn what_was_opened_for_a_session_that_never_began_is_counted_on_until_its_expiry() {
+        let kernel = program();
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = Arc::new(Idle);
+        kernel.serve_owners(Arc::downgrade(&runner));
+        kernel.set_unconnected_session_expiry(Some(std::time::Duration::from_millis(500)));
+        let opened = |number, floor| arrives(&kernel, "k", number, floor).recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(opened(5, 5), Ok(Ok(())));
+        assert_eq!(opened(6, 5), Ok(Ok(())), "its floor names a number already used");
+        kernel.free_quiet_sessions();
+        assert_eq!(lives(&kernel), 1);
+        until("the record outlived its expiry", || {
+            kernel.free_quiet_sessions();
+            lives(&kernel) == 0
+        });
+        assert_eq!(tombstone(&kernel, "ana"), None);
+    }
+
+    #[test]
+    fn a_host_with_no_expiry_forgets_what_it_kept_with_its_ended_marks() {
+        let kernel = program();
+        kernel.set_ended_session_expiry(Some(std::time::Duration::from_millis(20)));
+        let kept = arrives(&kernel, "k", 2, 1);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        kernel.free_quiet_sessions();
+        assert_eq!(kept.recv_timeout(std::time::Duration::from_secs(5)), Ok(Err("SESSION_ENDED")));
+        assert_eq!(lives(&kernel), 0);
+    }
+
+    #[test]
+    fn a_kernel_that_goes_away_answers_the_requests_it_kept() {
+        let kernel = program();
+        let kept = arrives(&kernel, "k", 2, 1);
+        drop(kernel);
+        assert_eq!(kept.recv_timeout(std::time::Duration::from_secs(5)), Ok(Err("DISPATCH_ENDED")));
+    }
+
+    #[test]
+    fn a_request_whose_opening_crashes_leaves_the_next_one_to_open() {
+        let kernel = program();
+        let runner: Arc<dyn crate::kernel::owners::OwnerRunner> = Arc::new(Idle);
+        kernel.serve_owners(Arc::downgrade(&runner));
+        kernel.open_in_order("ana", &RequestPlace { by: "k".to_string(), number: 1, floor: 1 }, NumberedRequest::new(false, |_| panic!("the opening crashed")));
+        assert_eq!(arrives(&kernel, "k", 2, 1).recv_timeout(std::time::Duration::from_secs(5)), Ok(Ok(())));
     }
 
     fn tombstone(kernel: &RuntimeKernel, session: &str) -> Option<Vec<String>> {

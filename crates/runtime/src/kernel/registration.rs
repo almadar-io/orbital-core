@@ -484,6 +484,7 @@ impl RuntimeKernel {
         next.server_endpoint_traits = Arc::new(next.server_endpoint_only_traits());
         next.endpoint_mounted_traits = Arc::new(next.endpoint_mounted_set());
         next.page_listed_traits = Arc::new(next.traits_listed_on(|_| true));
+        next.state_ticks = Arc::new(super::deadlines::StateTicks::of(&next.trait_definitions));
         next.visitor_traits = Arc::new(next.traits_listed_on(|page| {
             use orbital_core_base::schema::types::PageAccess;
             page.protocol_name() == "http"

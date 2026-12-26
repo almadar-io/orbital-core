@@ -1487,9 +1487,9 @@ fn control_an_unanswered_leg_fails_its_input_as_unreachable() {
     );
 }
 
-/// P-058 W12: a later dispatch's leg is handed out only after the earlier dispatch settled, with no thread waiting.
+/// EXEC-CONC-8: two dispatches both paint and both post before either is answered; each settles with its own answer.
 #[test]
-fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
+fn two_dispatches_post_before_either_is_answered() {
     let port = ClientPort::new(books_schema(), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     let first = port.post(add_invoice());
@@ -1498,15 +1498,14 @@ fn a_later_dispatch_posts_only_after_the_earlier_one_settled() {
     let outs = taken(&port);
     let painted: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Local { input, .. } = out { Some(*input) } else { None }).collect();
     assert_eq!(painted, [first, second], "both paint at once: {outs:?}");
-    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect();
-    assert_eq!(asks.len(), 1, "only the earlier dispatch's leg is out: {outs:?}");
+    let asks = posted_asks(&outs);
+    assert_eq!(asks.len(), 2, "both legs are out: {outs:?}");
     port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
     port.run(0);
     let after = taken(&port);
     assert!(matches!(after.first(), Some(ClientOut::Folded { input, .. }) if *input == first), "the answer paints as it folds: {after:?}");
     assert!(matches!(after.get(1), Some(ClientOut::Done { input, .. }) if *input == first), "{after:?}");
-    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "control: the later leg goes once the earlier settled: {after:?}");
-    assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
+    assert!(done_at(&after, second).is_none(), "control: the later one waits for its own answer: {after:?}");
 }
 
 /// P-058 W12, G-CROSS-994: a ported client revives a session the host ended and posts the leg again, the same posts the
@@ -1532,20 +1531,19 @@ fn control_a_ported_client_fails_the_input_on_a_second_refusal() {
     assert_eq!(admitted_posts(&server), ["SAVE", "$MOUNT mount [] -", "SAVE"]);
 }
 
-/// Edge: a leg the network never answered fails its input, and the next dispatch's leg goes.
+/// Edge: a leg the network never answered fails its own input at once; the next dispatch, already posted, settles.
 #[test]
-fn edge_an_unreachable_host_fails_the_input_and_releases_the_next() {
-    let port = ClientPort::new(books_schema(), "port-test").unwrap();
-    port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
-    let first = port.post(add_invoice());
-    port.post(add_invoice());
+fn edge_an_unreachable_host_fails_the_input_and_leaves_the_next() {
+    let port = registered_port();
+    let (first, second) = (port.post(add_invoice()), port.post(add_invoice()));
     port.run(0);
-    let ask = taken(&port).into_iter().find_map(|out| if let ClientOut::Post { ask, .. } = out { Some(ask) } else { None }).unwrap();
-    port.post(ClientIn::Answer { ask, answer: LegAnswer::Unreachable { message: "offline".into() } });
+    let asks = posted_asks(&taken(&port));
+    port.post(ClientIn::Answer { ask: asks[0], answer: LegAnswer::Unreachable { message: "offline".into() } });
+    port.post(ClientIn::Answer { ask: asks[1], answer: ok_answer() });
     port.run(0);
     let after = taken(&port);
     assert!(matches!(after.first(), Some(ClientOut::Failed { input, .. }) if *input == first), "{after:?}");
-    assert!(after.iter().any(|out| matches!(out, ClientOut::Post { .. })), "{after:?}");
+    assert!(done_at(&after, second).is_some(), "{after:?}");
 }
 
 /// The port's messages are kind-tagged JSON a host writes and reads; an absent optional field is none.
@@ -3477,10 +3475,10 @@ fn edge_a_driven_port_with_no_lazy_source_fails_a_lazy_page_by_name() {
     assert!(pages_opened(&outs).is_empty(), "{outs:?}");
 }
 
-/// EXEC-CONC-2 analogue for the client port: a post waits for the register answer while a later local input runs, and
-/// once the answer is in the later input's job runs ahead of the earlier post.
+/// EXEC-CONC-2 analogue for the client port: a post waits for the register answer while a later local input paints, and
+/// once the answer is in the jobs run in the order they were made.
 #[test]
-fn a_post_input_before_the_register_answer_waits_and_a_later_local_input_runs_first() {
+fn a_post_input_before_the_register_answer_waits_while_a_later_local_input_paints() {
     let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
     let add = port.post(add_invoice());
     port.run(0);
@@ -3496,31 +3494,23 @@ fn a_post_input_before_the_register_answer_waits_and_a_later_local_input_runs_fi
     let local = at(&|out| matches!(out, ClientOut::Local { input, .. } if *input == init)).expect("the later input paints");
     let done = at(&|out| matches!(out, ClientOut::Done { input, .. } if *input == init)).expect("the later input settles");
     let post = at(&|out| matches!(out, ClientOut::Post { .. })).expect("the earlier post goes once registered");
-    assert!(local < post && done < post, "the later local input ran first: {outs:?}");
+    assert!(local < post && post < done, "{outs:?}");
     assert!(outs.iter().any(|out| matches!(out, ClientOut::Local { input, .. } if *input == add)), "{outs:?}");
 }
 
-/// EXEC-CONC-1 analogue for the client port: a dispatch behind an older open flight keeps its place while a later
-/// arrival that waits for no flight runs, and goes once the older one settles.
+/// EXEC-CONC-1 analogue for the client port: a process waits only for its own request; what others have out holds neither
+/// a later post nor a later local input.
 #[test]
-fn an_input_behind_an_older_open_flight_keeps_its_place_ahead_of_later_arrivals() {
+fn an_input_behind_an_open_flight_posts_and_a_later_local_input_settles() {
     let port = ClientPort::new(books_with_tally(serde_json::json!([])), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
-    let first = port.post(add_invoice());
-    let second = port.post(add_invoice());
+    port.post(add_invoice());
+    port.post(add_invoice());
     let init = port.post(tally_init());
     port.run(0);
     let outs = taken(&port);
-    let asks: Vec<u64> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, .. } = out { Some(*ask) } else { None }).collect();
-    assert_eq!(asks.len(), 1, "only the oldest flight's leg is out: {outs:?}");
-    assert!(outs.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == init)), "the later arrival ran: {outs:?}");
-    port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
-    port.run(0);
-    let after = taken(&port);
-    let done = after.iter().position(|out| matches!(out, ClientOut::Done { input, .. } if *input == first)).expect("the first settles");
-    let post = after.iter().position(|out| matches!(out, ClientOut::Post { .. })).expect("the second goes after it");
-    assert!(done < post, "{after:?}");
-    assert!(!after.iter().any(|out| matches!(out, ClientOut::Done { input, .. } if *input == second)), "{after:?}");
+    assert_eq!(posted_asks(&outs).len(), 2, "{outs:?}");
+    assert!(done_at(&outs, init).is_some(), "the later arrival ran: {outs:?}");
 }
 
 fn posted_asks(outs: &[ClientOut]) -> Vec<u64> {
@@ -3531,24 +3521,448 @@ fn done_at(outs: &[ClientOut], input: u64) -> Option<usize> {
     outs.iter().position(|out| matches!(out, ClientOut::Done { input: i, .. } if *i == input))
 }
 
-/// EXEC-CONC-8 on the port (D2): the later dispatch's leg is not out while the earlier flight is open, so its answer
-/// cannot arrive first; it settles after the earlier one, and the host orders nothing.
+/// EXEC-CONC-8 on the port (D2): an answer that comes before an earlier one's is kept and folds after it; the host orders
+/// nothing.
 #[test]
 fn a_later_flights_answer_posted_first_folds_after_the_earlier_one_through_the_port() {
     let port = registered_port();
-    let first = port.post(add_invoice());
-    let second = port.post(add_invoice());
+    let inputs: Vec<u64> = (0..3).map(|_| port.post(add_invoice())).collect();
     port.run(0);
-    let outs = taken(&port);
-    let asks = posted_asks(&outs);
-    assert_eq!(asks.len(), 1, "only the earlier flight's leg is out: {outs:?}");
-    assert!(done_at(&outs, second).is_none(), "{outs:?}");
+    let asks = posted_asks(&taken(&port));
+    for ask in [asks[2], asks[1]] {
+        port.post(ClientIn::Answer { ask, answer: ok_answer() });
+        port.run(0);
+    }
+    let early = taken(&port);
+    assert!(!early.iter().any(|out| matches!(out, ClientOut::Folded { .. } | ClientOut::Done { .. })), "nothing folds before its turn: {early:?}");
     port.post(ClientIn::Answer { ask: asks[0], answer: ok_answer() });
     port.run(0);
     let after = taken(&port);
-    let done = done_at(&after, first).expect("the earlier flight settles first");
-    let post = after.iter().position(|out| matches!(out, ClientOut::Post { .. })).expect("then the later flight's leg goes");
-    assert!(done < post && done_at(&after, second).is_none(), "{after:?}");
+    let done: Vec<u64> = after.iter().filter_map(|out| if let ClientOut::Done { input, .. } = out { Some(*input) } else { None }).collect();
+    assert_eq!(done, inputs, "{after:?}");
+}
+
+/// The `(event, number, floor)` of each post, all numbered by one client kernel.
+fn places(outs: &[ClientOut]) -> Vec<(String, u64, u64)> {
+    let mut by = std::collections::HashSet::new();
+    let places = outs
+        .iter()
+        .filter_map(|out| if let ClientOut::Post { leg, .. } = out { Some(leg) } else { None })
+        .map(|leg| {
+            let place = leg.order.as_ref().expect("every request names its place");
+            by.insert(place.by.clone());
+            (leg.event.clone(), place.number, place.floor)
+        })
+        .collect();
+    assert!(by.len() <= 1, "{by:?}");
+    places
+}
+
+fn lost() -> LegAnswer {
+    LegAnswer::Unreachable { message: "offline".into() }
+}
+
+fn ended() -> LegAnswer {
+    as_http(Err(BridgeError::SessionEnded("mount first".into())))
+}
+
+fn answer(port: &ClientPort, ask: u64, answer: LegAnswer) -> Vec<ClientOut> {
+    port.post(ClientIn::Answer { ask, answer });
+    port.run(0);
+    taken(port)
+}
+
+/// EXEC-CONC-8: requests are numbered in the order they are posted, a page's release legs with the rest, and each names
+/// the lowest number still unanswered: its own when none is.
+#[test]
+fn a_posted_request_names_its_number_and_the_lowest_one_unanswered() {
+    let port = registered_port();
+    port.post(add_invoice());
+    port.post(add_invoice());
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(places(&outs), [("ADD".into(), 1, 1), ("ADD".into(), 2, 1)]);
+    let asks = posted_asks(&outs);
+    answer(&port, asks[1], ok_answer());
+    port.post(add_invoice());
+    port.run(0);
+    let third = taken(&port);
+    assert_eq!(places(&third), [("ADD".into(), 3, 1)], "an answer that waits its turn does not raise the floor past an older one");
+    answer(&port, asks[0], ok_answer());
+    port.post(add_invoice());
+    port.run(0);
+    let fourth = taken(&port);
+    assert_eq!(places(&fourth), [("ADD".into(), 4, 3)]);
+    answer(&port, posted_asks(&third)[0], ok_answer());
+    answer(&port, posted_asks(&fourth)[0], ok_answer());
+    port.post(add_invoice());
+    port.run(0);
+    assert_eq!(places(&taken(&port)), [("ADD".into(), 5, 5)]);
+}
+
+#[test]
+fn a_release_leg_takes_its_place_among_the_requests() {
+    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(enter("first", &["Alpha"]));
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT")], payload: None });
+    port.post(enter("second", &["Beta"]));
+    port.run(0);
+    let outs = taken(&port);
+    let placed = places(&outs);
+    assert_eq!(placed.iter().map(|(_, number, _)| *number).collect::<Vec<_>>(), (1..=placed.len() as u64).collect::<Vec<_>>(), "{placed:?}");
+    assert_eq!(placed.last().map(|(event, ..)| event.as_str()), Some("$UNMOUNT"), "{placed:?}");
+    assert!(placed.len() > 1, "control: the mount went before it: {placed:?}");
+}
+
+/// A host process that starts a client kernel over keeps its client id, so the new one names itself: its first request is
+/// not the old one's first request again.
+#[test]
+fn two_client_kernels_of_one_process_number_their_requests_apart() {
+    let by = |port: &ClientPort| {
+        port.post(add_invoice());
+        port.run(0);
+        taken(port).iter().find_map(|out| if let ClientOut::Post { leg, .. } = out { leg.order.clone() } else { None }).expect("a place")
+    };
+    let (first, second) = (by(&registered_port()), by(&registered_port()));
+    assert_eq!((first.number, second.number), (1, 1));
+    assert_ne!(first.by, second.by);
+}
+
+/// EXEC-CONC-8: the host holds what was made after a lost request until it learns that one is not coming, so the client
+/// tells it with a request of its own when it has no other to make.
+#[test]
+fn a_lost_request_with_successors_is_told_to_the_host() {
+    let port = registered_port();
+    let inputs: Vec<u64> = (0..3).map(|_| port.post(add_invoice())).collect();
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    answer(&port, asks[0], ok_answer());
+    let after = answer(&port, asks[1], lost());
+    assert!(after.iter().any(|out| matches!(out, ClientOut::Failed { input, .. } if *input == inputs[1])), "{after:?}");
+    assert_eq!(places(&after), [("$FRAMES".into(), 4, 3)], "its floor is past the lost number 2");
+    let told = posted_asks(&after)[0];
+    let after = answer(&port, asks[2], ok_answer());
+    assert!(done_at(&after, inputs[2]).is_some(), "{after:?}");
+    assert!(places(&answer(&port, told, ok_answer())).is_empty(), "the host was told once");
+}
+
+/// A host that sends one request at a time takes the next after the last was answered: its place says so, or the server
+/// would hold it for a request nobody will send.
+#[test]
+fn a_request_taken_after_an_earlier_ones_answer_names_a_floor_past_it() {
+    let port = registered_port();
+    port.post(add_invoice());
+    port.post(add_invoice());
+    port.run(0);
+    let next = || std::iter::from_fn(|| port.take()).find(|out| matches!(out, ClientOut::Post { .. })).into_iter().collect::<Vec<_>>();
+    let first = next();
+    assert_eq!(places(&first), [("ADD".into(), 1, 1)]);
+    port.post(ClientIn::Answer { ask: posted_asks(&first)[0], answer: lost() });
+    port.run(0);
+    assert_eq!(places(&next()), [("ADD".into(), 2, 2)]);
+    assert!(next().is_empty(), "request 2 tells of the loss itself");
+}
+
+#[test]
+fn control_a_lost_request_with_none_behind_it_asks_for_nothing() {
+    let port = registered_port();
+    let ask = post_leg(&port);
+    assert!(places(&answer(&port, ask, lost())).is_empty());
+}
+
+/// A request older than the lost one is still out: the floor cannot pass it yet, so the host is told when it is answered.
+#[test]
+fn edge_a_loss_behind_an_open_request_is_told_once_that_one_is_answered() {
+    let port = registered_port();
+    (0..3).for_each(|_| {
+        port.post(add_invoice());
+    });
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    assert!(places(&answer(&port, asks[1], lost())).is_empty());
+    assert_eq!(places(&answer(&port, asks[0], ok_answer())), [("$FRAMES".into(), 4, 3)]);
+}
+
+/// The request that tells of a loss is lost too: it is made again when something is heard, not over and over.
+#[test]
+fn edge_a_loss_told_in_vain_is_told_again_when_anything_is_heard() {
+    let port = registered_port();
+    (0..2).for_each(|_| {
+        port.post(add_invoice());
+    });
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    let told = answer(&port, asks[0], lost());
+    assert_eq!(places(&told), [("$FRAMES".into(), 3, 2)]);
+    assert!(places(&answer(&port, posted_asks(&told)[0], lost())).is_empty());
+    port.post(ClientIn::FeedOpened);
+    port.run(0);
+    assert_eq!(places(&taken(&port)), [("$FRAMES".into(), 4, 2)]);
+}
+
+/// What `outs` tell of an input: the kinds and the input numbers.
+fn told_of(outs: &[ClientOut]) -> Vec<(&'static str, u64)> {
+    outs.iter()
+        .filter_map(|out| match out {
+            ClientOut::Folded { input, .. } => Some(("folded", *input)),
+            ClientOut::Done { input, .. } => Some(("done", *input)),
+            ClientOut::Failed { input, .. } => Some(("failed", *input)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The request that tells of a loss is the port's own, so the host hears nothing of it, answered or lost.
+#[test]
+fn a_request_that_tells_of_a_loss_is_told_of_to_nobody() {
+    for reply in [ok_answer(), lost()] {
+        let port = registered_port();
+        let inputs = [port.post(add_invoice()), port.post(add_invoice())];
+        port.run(0);
+        let asks = posted_asks(&taken(&port));
+        let outs = answer(&port, asks[0], lost());
+        assert_eq!(told_of(&outs), [("failed", inputs[0])], "{outs:?}");
+        let told = answer(&port, posted_asks(&outs)[0], reply);
+        assert!(told_of(&told).is_empty(), "{told:?}");
+        let last = answer(&port, asks[1], ok_answer());
+        assert!(told_of(&last).iter().all(|(_, input)| *input == inputs[1]) && done_at(&last, inputs[1]).is_some(), "{last:?}");
+    }
+}
+
+/// A stream that drops and opens again wakes a loss told in vain: the port asks for the stream after its delay though a
+/// request is still out, and the open is followed by the telling.
+#[test]
+fn a_reopened_stream_is_followed_by_the_loss_told_in_vain() {
+    let port = joined_port();
+    port.post(ClientIn::Views { frames: true, feed: true });
+    port.post(ClientIn::FeedOpened);
+    port.post(add_invoice());
+    port.post(add_invoice());
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    let told = answer(&port, asks[0], lost());
+    assert!(places(&answer(&port, posted_asks(&told)[0], lost())).is_empty());
+    port.post(ClientIn::FeedClosed { refused: false });
+    port.run(0);
+    let dropped = taken(&port);
+    assert!(places(&dropped).is_empty(), "control: a drop reaches nobody: {dropped:?}");
+    assert_eq!(next_wake(&dropped), Some(Some(1_000)));
+    port.run(1_000);
+    let reopening = taken(&port);
+    assert_eq!((opens(&reopening).len(), places(&reopening).len()), (1, 0), "{reopening:?}");
+    port.post(ClientIn::FeedOpened);
+    port.run(1_001);
+    assert_eq!(places(&taken(&port)), [("$FRAMES".into(), 5, 3)]);
+}
+
+#[test]
+fn a_frame_of_a_stream_that_stayed_open_is_followed_by_the_loss_told_in_vain() {
+    let port = registered_port();
+    port.post(add_invoice());
+    port.post(add_invoice());
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    let told = answer(&port, asks[0], lost());
+    assert!(places(&answer(&port, posted_asks(&told)[0], lost())).is_empty());
+    port.post(ClientIn::FeedFrame { id: None, data: serde_json::json!({ "type": "ping" }).to_string() });
+    port.run(0);
+    assert_eq!(places(&taken(&port)), [("$FRAMES".into(), 4, 2)]);
+}
+
+/// The failed mount of a revival takes its turn: requests refused after it was lost are its revival's too, so they fail
+/// together, in order, and none runs without the ones before it.
+#[test]
+fn a_reseed_lost_before_the_other_refusals_come_fails_every_refused_request_in_order() {
+    let port = registered_port();
+    let inputs: Vec<u64> = (0..3).map(|_| port.post(add_invoice())).collect();
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    let reseed = answer(&port, asks[0], ended());
+    assert_eq!(places(&reseed), [("$MOUNT".into(), 4, 2)]);
+    let early = answer(&port, posted_asks(&reseed)[0], lost());
+    assert!(told_of(&early).is_empty(), "its failure waits for the refusals before it: {early:?}");
+    let second = answer(&port, asks[1], ended());
+    assert!(told_of(&second).is_empty() && !places(&second).iter().any(|(event, ..)| event == "$MOUNT"), "{second:?}");
+    let last = answer(&port, asks[2], ended());
+    assert_eq!(told_of(&last), inputs.iter().map(|input| ("failed", *input)).collect::<Vec<_>>(), "{last:?}");
+    assert!(places(&last).is_empty(), "no second revival: {last:?}");
+}
+
+/// The mount counted on is lost while a request before it is still out: one mount is then made for both refusals.
+#[test]
+fn a_counted_on_mount_lost_before_another_refusal_comes_is_made_once_for_both() {
+    let mount = || ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("List", "INIT"), seed("Stats", "LOAD")], payload: None };
+    let load = || ClientIn::Dispatch { trait_name: "Stats".into(), entity_id: None, event: "LOAD".into(), payload: None };
+    let port = ClientPort::new(mount_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(mount());
+    answered_by(&port, ok_answer);
+    for input in [load(), load(), mount()] {
+        port.post(input);
+    }
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    assert!(places(&answer(&port, asks[0], ended())).is_empty(), "control: the mount out is counted on");
+    let early = answer(&port, asks[2], lost());
+    assert!(told_of(&early).is_empty(), "{early:?}");
+    let after = answer(&port, asks[1], ended());
+    assert_eq!(places(&after).len(), 1, "one mount: {after:?}");
+    let again = answer(&port, posted_asks(&after)[0], ok_answer());
+    assert_eq!(places(&again).iter().map(|(event, ..)| event.as_str()).collect::<Vec<_>>(), ["LOAD", "LOAD"], "{again:?}");
+}
+
+/// EXEC-DIST-7: a fold leaves a gap to the answers still out; when the last of them is lost, its input asks for the frames
+/// and paints them before it is told failed.
+#[test]
+fn the_last_open_input_asks_for_the_frames_a_loss_leaves_missing() {
+    let port = ClientPort::new(writer_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    let load = || ClientIn::Dispatch { trait_name: "Writer".into(), entity_id: None, event: "LOAD".into(), payload: None };
+    let inputs = [port.post(load()), port.post(load())];
+    port.run(0);
+    let outs = taken(&port);
+    let legs: Vec<_> = outs.iter().filter_map(|out| if let ClientOut::Post { ask, leg, .. } = out { Some((*ask, leg.clone())) } else { None }).collect();
+    let gapped = answer(&port, legs[0].0, as_http(Ok(gap_then_snapshot(&legs[0].1))));
+    assert!(frames_posts(&gapped).is_empty() && done_at(&gapped, inputs[0]).is_some(), "control: the answer still out could close the gap: {gapped:?}");
+    let asked = answer(&port, legs[1].0, lost());
+    assert_eq!(frames_posts(&asked).len(), 1, "{asked:?}");
+    assert!(told_of(&asked).is_empty(), "{asked:?}");
+    let ClientOut::Post { ask, leg, .. } = asked.iter().find(|out| matches!(out, ClientOut::Post { .. })).unwrap() else { unreachable!() };
+    let painted = answer(&port, *ask, as_http(Ok(gap_then_snapshot(leg))));
+    assert_eq!(told_of(&painted).last(), Some(&("failed", inputs[1])), "{painted:?}");
+    assert!(told_of(&painted).contains(&("folded", inputs[1])), "{painted:?}");
+}
+
+/// EXEC-DIST-19: requests refused together revive the session once and go again in their order, under new numbers.
+#[test]
+fn three_requests_refused_for_an_ended_session_mount_it_once_and_go_again_in_order() {
+    let port = registered_port();
+    let inputs: Vec<u64> = (0..3).map(|_| port.post(add_invoice())).collect();
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    let refused: Vec<ClientOut> = asks.iter().flat_map(|ask| answer(&port, *ask, ended())).collect();
+    assert_eq!(places(&refused), [("$MOUNT".into(), 4, 2)], "{refused:?}");
+    let late = port.post(add_invoice());
+    port.run(0);
+    assert!(places(&taken(&port)).is_empty(), "what is made meanwhile needs the session too");
+    let again = answer(&port, posted_asks(&refused)[0], ok_answer());
+    assert_eq!(places(&again), (5..=8).map(|number| ("ADD".to_string(), number, 5)).collect::<Vec<_>>(), "{again:?}");
+    let settled: Vec<ClientOut> = posted_asks(&again).into_iter().flat_map(|ask| answer(&port, ask, ok_answer())).collect();
+    let done: Vec<u64> = settled.iter().filter_map(|out| if let ClientOut::Done { input, .. } = out { Some(*input) } else { None }).collect();
+    assert_eq!(done, [inputs[0], inputs[1], inputs[2], late], "{settled:?}");
+}
+
+#[test]
+fn control_a_revival_that_fails_fails_each_refused_request() {
+    let port = registered_port();
+    let inputs: Vec<u64> = (0..2).map(|_| port.post(add_invoice())).collect();
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    let refused: Vec<ClientOut> = asks.iter().flat_map(|ask| answer(&port, *ask, ended())).collect();
+    let after = answer(&port, posted_asks(&refused)[0], lost());
+    let failed: Vec<u64> = after.iter().filter_map(|out| if let ClientOut::Failed { input, .. } = out { Some(*input) } else { None }).collect();
+    assert_eq!(failed, inputs, "{after:?}");
+}
+
+/// A mounted page, then its `LOAD` (number 2) and its own next mount (number 3), both out; the host ended the session before
+/// the `LOAD`.
+fn load_refused_behind_a_mount() -> (ClientPort, Vec<u64>, Vec<ClientOut>) {
+    let mount = || ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("List", "INIT"), seed("Stats", "LOAD")], payload: None };
+    let port = ClientPort::new(mount_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(mount());
+    answered_by(&port, ok_answer);
+    port.post(ClientIn::Dispatch { trait_name: "Stats".into(), entity_id: None, event: "LOAD".into(), payload: None });
+    port.post(mount());
+    port.run(0);
+    let outs = taken(&port);
+    assert_eq!(places(&outs).iter().map(|(_, number, floor)| (*number, *floor)).collect::<Vec<_>>(), [(2, 2), (3, 2)], "{outs:?}");
+    let asks = posted_asks(&outs);
+    let refused = answer(&port, asks[0], ended());
+    (port, asks, refused)
+}
+
+/// EXEC-DIST-19: the page's own later mount already revives the session, so none is made for the refused request; it goes
+/// again once that mount folded.
+#[test]
+fn a_later_mount_already_out_revives_the_session_for_a_refused_request() {
+    let (port, asks, refused) = load_refused_behind_a_mount();
+    assert!(places(&refused).is_empty(), "{refused:?}");
+    assert_eq!(places(&answer(&port, asks[1], ok_answer())), [("LOAD".into(), 4, 4)]);
+}
+
+#[test]
+fn control_a_later_mount_that_is_lost_revives_nothing_and_one_is_made() {
+    let (port, asks, _) = load_refused_behind_a_mount();
+    let after = answer(&port, asks[1], lost());
+    let mounts: Vec<bool> = after.iter().filter_map(|out| if let ClientOut::Post { leg, .. } = out { Some(leg.mount.is_some()) } else { None }).collect();
+    assert_eq!(mounts, [true], "{after:?}");
+    assert_eq!(places(&answer(&port, posted_asks(&after)[0], ok_answer())), [("LOAD".into(), 5, 5)]);
+}
+
+/// Units of one input that do not read each other's answers go out together.
+#[test]
+fn a_mount_of_two_groups_posts_both_at_once() {
+    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    let mount = port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT"), seed("Beta", "INIT")], payload: None });
+    port.run(0);
+    let outs = taken(&port);
+    let orbitals: Vec<&str> = outs.iter().filter_map(|out| if let ClientOut::Post { orbital, .. } = out { Some(orbital.as_str()) } else { None }).collect();
+    assert_eq!(orbitals, ["First", "Second"], "{outs:?}");
+    let asks = posted_asks(&outs);
+    assert!(done_at(&answer(&port, asks[0], ok_answer()), mount).is_none(), "control: the mount is over with its last answer");
+    assert!(done_at(&answer(&port, asks[1], ok_answer()), mount).is_some());
+}
+
+/// Pillar 1: a request nobody has answered holds no other process's post.
+#[test]
+fn a_slow_request_of_one_process_holds_no_post_of_another() {
+    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    let mount = |trait_name: &str| ClientIn::Mount { route: None, crumb: None, seeds: vec![seed(trait_name, "INIT")], payload: None };
+    let mut posted = Vec::new();
+    for trait_name in ["Alpha", "Beta"] {
+        port.post(mount(trait_name));
+        port.run(0);
+        posted.push(posted_asks(&taken(&port)).len());
+    }
+    assert_eq!(posted, [1, 1]);
+}
+
+/// A failed request cancels neither what the same input already posted nor its fold; the input is reported failed once.
+#[test]
+fn a_failed_group_fails_its_mount_once_the_other_folded() {
+    let port = ClientPort::new(two_group_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    port.post(ClientIn::Mount { route: None, crumb: None, seeds: vec![seed("Alpha", "INIT"), seed("Beta", "INIT")], payload: None });
+    port.run(0);
+    let asks = posted_asks(&taken(&port));
+    let first = answer(&port, asks[0], lost());
+    assert!(!first.iter().any(|out| matches!(out, ClientOut::Failed { .. })), "{first:?}");
+    let rest = answer(&port, asks[1], ok_answer());
+    let failed: Vec<Option<String>> = rest.iter().filter_map(|out| if let ClientOut::Failed { orbital, .. } = out { Some(orbital.clone()) } else { None }).collect();
+    assert_eq!(failed, [Some("First".to_string())], "{rest:?}");
+    assert!(rest.iter().any(|out| matches!(out, ClientOut::Folded { .. })), "{rest:?}");
+}
+
+/// EXEC-DIST-7: the frames a fold finds missing are asked for after that fold; it holds no other process's request.
+#[test]
+fn a_resync_waits_for_its_own_fold_and_holds_no_other_post() {
+    let port = ClientPort::new(writer_schema(), "port-test").unwrap();
+    port.post_registered(Ok(HostTopology::CarriesCircuitState));
+    let load = || ClientIn::Dispatch { trait_name: "Writer".into(), entity_id: None, event: "LOAD".into(), payload: None };
+    port.post(load());
+    port.run(0);
+    let first = taken(&port);
+    let gap = |leg: &crate::effects::response::EventRequest| as_http(Ok(gap_then_snapshot(leg)));
+    let ClientOut::Post { ask, leg, .. } = first.iter().find(|out| matches!(out, ClientOut::Post { .. })).unwrap() else { unreachable!() };
+    let after = answer(&port, *ask, gap(leg));
+    assert_eq!(places(&after), [("$FRAMES".into(), 2, 2)], "{after:?}");
+    port.post(load());
+    port.run(0);
+    assert_eq!(places(&taken(&port)), [("LOAD".into(), 3, 2)], "the later request does not wait for the resync");
 }
 
 #[test]
@@ -3580,12 +3994,11 @@ fn a_flight_the_host_abandons_frees_the_ones_behind_it() {
     let second = port.post(add_invoice());
     port.run(0);
     let asks = posted_asks(&taken(&port));
-    port.post(ClientIn::Answer { ask: asks[0], answer: LegAnswer::Unreachable { message: "offline".into() } });
-    port.run(0);
-    let after = taken(&port);
+    let early = answer(&port, asks[1], ok_answer());
+    assert!(done_at(&early, second).is_none(), "control: its answer waits behind the open flight: {early:?}");
+    let after = answer(&port, asks[0], lost());
     assert!(after.iter().any(|out| matches!(out, ClientOut::Failed { input, .. } if *input == first)), "{after:?}");
-    assert_eq!(posted_asks(&after).len(), 1, "the later flight's leg goes: {after:?}");
-    assert!(done_at(&after, second).is_none(), "{after:?}");
+    assert!(done_at(&after, second).is_some(), "{after:?}");
 }
 
 #[test]
@@ -3869,6 +4282,30 @@ fn a_push_that_overtakes_an_earlier_answer_folds_after_it() {
     assert!(done_at(leg_a) < done_at(push), "{outs:#?}");
 }
 
+/// The host sealed leg A, a push, then leg B: they fold in that order though B's answer comes first and A's last.
+#[test]
+fn a_push_sealed_between_two_open_requests_folds_between_them() {
+    let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
+    let (leg_a, ask_a) = leg_a_open(&port);
+    let leg_b = port.post(ClientIn::Dispatch { trait_name: "Session".into(), entity_id: None, event: "GO".into(), payload: None });
+    port.run(0);
+    let ask_b = posted_asks(&taken(&port))[0];
+    let sealed = |from: u64| -> LegAnswer {
+        let written = crate::effects::FrameOp::Set { frames: vec![("Session".into(), ValueMap::default())] };
+        let frames = serde_json::json!({ "session": "port-test", "epoch": { "boot": 1, "life": 1 }, "from": from, "to": from + 1, "ops": [written] });
+        as_http(Ok(from_json_value(&serde_json::json!({ "success": true, "frames": frames })).unwrap()))
+    };
+    let mut outs = answer(&port, ask_b, sealed(2));
+    let push = port.post(pushed_at_version(1));
+    port.run(0);
+    outs.extend(taken(&port));
+    assert!(done_at(&outs, leg_b).is_none() && painted_in_order(&outs, push).is_empty(), "{outs:#?}");
+    let after = answer(&port, ask_a, sealed(0));
+    let painted = after.iter().position(|out| matches!(out, ClientOut::Folded { input, .. } if *input == push)).expect("the push folds");
+    assert!(done_at(&after, leg_a).unwrap() < painted && painted < done_at(&after, leg_b).unwrap(), "{after:#?}");
+    assert!(frames_posts(&after).is_empty(), "the versions came without a gap: {after:#?}");
+}
+
 #[test]
 fn control_a_push_at_the_version_held_folds_while_a_leg_is_open() {
     let port = ClientPort::new(pushed_cascade_schema(), "port-test").unwrap();
@@ -3921,7 +4358,7 @@ fn control_a_plan_of_a_dispatch_with_no_legs_equals_the_unflown_wires() {
 }
 
 fn resync_job() -> super::jobs::Job {
-    super::jobs::Job::new(None, vec![super::jobs::Unit::Resync { orbital: "Main".into(), client_id: Some("legs-test".into()), since: 0 }])
+    super::jobs::Job::new(None, vec![super::jobs::Unit::Resync { orbital: "Main".into(), resync: crate::kernel::FramesResync { session: "legs-test".into(), since: 0, at: LegResidence::Server } }])
 }
 
 #[test]
@@ -3938,7 +4375,7 @@ fn a_leg_with_no_declared_topology_fails_by_name() {
 fn control_a_leg_with_a_declared_topology_is_posted() {
     let kernel = ClientKernel::new(books_schema(), "legs-test".into(), None, crate::config::ProgramHalves::Whole).unwrap();
     kernel.registered(HostTopology::CarriesCircuitState);
-    assert!(matches!(resync_job().advance(&kernel), super::jobs::Advance::Post { .. }));
+    assert!(matches!(resync_job().advance(&kernel), super::jobs::Advance::Post(posts) if posts.len() == 1));
 }
 
 fn navigate_with_tab(tab: Value) -> ClientIn {

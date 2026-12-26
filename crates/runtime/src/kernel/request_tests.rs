@@ -55,6 +55,50 @@ fn a_mistyped_orbital_leaves_no_mount_and_a_real_one_records_it() {
     assert!(kernel.trait_mounted("Notes"), "control: the real orbital records the mount");
 }
 
+/// Whether an outside input to the public `Bell` that carries a mount seed of `Vault`, whose page only a signed-in viewer
+/// may open, ran and recorded the mount.
+fn input_carrying_a_vault_seed(signed_in: bool) -> (bool, bool) {
+    let on = |events: serde_json::Value, event: &str| serde_json::json!({ "states": [{ "name": "idle", "isInitial": true }], "events": events,
+        "transitions": [{ "from": "idle", "to": "idle", "event": event }] });
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Desk",
+            "entity": { "name": "Note", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [
+                { "name": "Bell", "linkedEntity": "Note", "stateMachine": on(serde_json::json!([{ "key": "RING", "input": true }]), "RING") },
+                { "name": "Vault", "linkedEntity": "Note", "stateMachine": on(serde_json::json!([{ "key": "INIT" }]), "INIT") }],
+            "pages": [
+                { "name": "Home", "path": "/", "access": "public", "traits": [{ "ref": "Bell" }] },
+                { "name": "Vaults", "path": "/vault", "access": "authenticated", "traits": [{ "ref": "Vault" }] }]
+        }]
+    }))
+    .unwrap();
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>, KernelConfig::default());
+    kernel.register_schema(schema).unwrap();
+    if signed_in {
+        kernel.host_turn(Some("tab-1")).bind_test_identity(from_json_value(&serde_json::json!({ "id": "ana" })).unwrap());
+    }
+    let request = EventRequest {
+        event: "RING".to_string(),
+        target_trait: Some("Bell".to_string()),
+        client_id: Some("tab-1".to_string()),
+        mount: Some(vec![MountSeed { r#trait: "Vault".to_string(), event: LifecycleEvent::Init }]),
+        ..Default::default()
+    };
+    let opened = kernel.program_turn().open_request("Desk", &request, RequestCaller { wire: true, input: true, client: Some(true) });
+    (matches!(opened, Ok(Opened::Run(_))), kernel.trait_mounted("Vault"))
+}
+
+#[test]
+fn an_outside_input_cannot_mount_a_trait_its_viewer_may_not_open() {
+    assert_eq!(input_carrying_a_vault_seed(false), (false, false));
+}
+
+#[test]
+fn control_a_signed_in_viewers_input_mounts_the_trait_it_names() {
+    assert_eq!(input_carrying_a_vault_seed(true), (true, true));
+}
+
 #[test]
 fn a_client_of_frame_protocol_2_is_answered_frames_that_name_their_epoch() {
     let kernel = desk();

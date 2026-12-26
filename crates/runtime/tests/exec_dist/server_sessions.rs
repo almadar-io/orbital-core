@@ -991,6 +991,16 @@ fn exec_dist_9_control_an_empty_mount_on_a_lifecycle_event_is_still_a_mount_of_n
     assert!(!answer.transitioned && answer.states.get("Catalog").is_none(), "a mount of no traits stepped something: {answer:?}");
 }
 
+// G-CROSS-959: a route's empty mount is a client's to send, and excuses no tick that rides with it.
+#[test]
+fn attack_a_tick_riding_on_a_routes_empty_mount_is_refused_at_the_clients_door() {
+    let server = staged_session("tab-a");
+    let run_tick = Some(orbital_core_runtime::effects::RunTick { trait_name: "Catalog".to_string(), tick: "beat".to_string() });
+    let mount = |run_tick| EventRequest { client_id: Some("tab-a".to_string()), route: Some("/".to_string()), mount: Some(Vec::new()), run_tick, ..Default::default() };
+    assert!(!done(server.start_client("Launch", mount(run_tick)).unwrap()).success);
+    assert!(done(server.start_client("Launch", mount(None)).unwrap()).success, "control: the mount alone is admitted");
+}
+
 /// A server dropped while a dispatch is parked on a host ask frees its kernel and the rows under it: the parked turn must
 /// not keep the kernel that holds the parked turn alive (G-CROSS-632).
 fn store_outlives_a_server_dropped(parked: bool) -> bool {

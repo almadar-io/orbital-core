@@ -846,7 +846,8 @@ impl RuntimeKernel {
                 .with_scoped_keys(),
         );
         let entity_source: Arc<dyn EntitySource> = io.clone();
-        let records: Arc<dispatch_scope::ProcessRecords> = Arc::default();
+        let deadlines: Arc<deadlines::Deadlines> = Arc::default();
+        let records = Arc::new(dispatch_scope::ProcessRecords::noting(deadlines::StateEntries::of(&program, &deadlines)));
         let entity_handler = Arc::new(EntitySourceHandler {
             source: entity_source.clone(),
             io: io.clone(),
@@ -910,7 +911,6 @@ impl RuntimeKernel {
         let guests: Arc<RwLock<HashMap<String, guests::GuestSession>>> = Arc::default();
         let introspect = Arc::new(kernel_introspect::KernelState::new(Arc::clone(&io), Arc::clone(&program), Arc::downgrade(&guests)));
         let renders = Arc::new(dispatch_scope::Renders::new(Arc::clone(&records)));
-        let deadlines: Arc<deadlines::Deadlines> = Arc::default();
         let self_ref: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>> = Arc::default();
         let postponed: Arc<RwLock<PostponedMail>> = Arc::default();
         #[cfg(feature = "wire-drivers")]
@@ -1447,6 +1447,7 @@ mod dispatch_own;
 pub use ticks::TickRow;
 mod client_leg;
 pub mod request;
+mod request_order;
 #[cfg(test)]
 mod request_tests;
 mod frames;
@@ -1495,8 +1496,10 @@ pub(crate) mod scheduler;
 #[cfg(feature = "std")]
 pub mod schedule;
 pub use view_record::{client_fold, FrameWrite, FramesApplied, FramesResync, FRAMES_PROTOCOL_LOG, PROGRAM_SESSION};
+pub(crate) use view_record::ByResidence;
 pub use client_leg::MountPlan;
 pub(crate) use client_leg::ClientFire;
+pub(crate) use session_life::{NextRequest, NumberedRequest};
 pub use session_life::{RequestSession, SessionActive, SessionEnded, SessionPending, SessionStream};
 mod program_queries;
 pub mod page_circuit;

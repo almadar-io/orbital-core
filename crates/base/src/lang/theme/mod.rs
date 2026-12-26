@@ -368,17 +368,21 @@ pub fn resolve_theme_key(
     choose_theme(schema, orbital, presets, requested_mode).key
 }
 
+/// The theme `orbital` declares: its own, else its program's.
+pub fn declared_theme<'a>(schema: &'a OrbitalSchema, orbital: Option<&str>) -> Option<&'a ThemeRef> {
+    orbital
+        .and_then(|name| schema.orbitals.iter().find(|o| o.name == name))
+        .and_then(|o| o.theme.as_ref())
+        .or(schema.theme.as_ref())
+}
+
 fn choose_theme<'a>(
     schema: &'a OrbitalSchema,
     orbital: Option<&str>,
     presets: &'a ThemePresets,
     requested_mode: Option<ThemeMode>,
 ) -> ThemeChoice<'a> {
-    let orbital_theme = orbital
-        .and_then(|name| schema.orbitals.iter().find(|o| o.name == name))
-        .and_then(|o| o.theme.as_ref());
-
-    match orbital_theme.or(schema.theme.as_ref()) {
+    match declared_theme(schema, orbital) {
         Some(theme_ref) => choose_theme_ref(theme_ref, presets, requested_mode),
         None => choose_theme_default(presets, requested_mode.unwrap_or_default()),
     }

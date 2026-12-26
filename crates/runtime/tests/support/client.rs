@@ -46,8 +46,7 @@ impl Client {
         Ok(Self { driver, schema, held: Mutex::new(Vec::new()), outs: Mutex::new(Vec::new()), now_ms: Mutex::new(0) })
     }
 
-    fn run(&self) {
-        let work = self.driver.run(*self.now_ms.lock());
+    fn keep(&self, work: Vec<PortWork>) {
         for item in work {
             match item {
                 PortWork::Out(out) => self.outs.lock().push(*out),
@@ -56,18 +55,30 @@ impl Client {
         }
     }
 
+    /// Take everything the port has for the host, as a host with several requests open does.
+    fn take(&self) {
+        let work = self.driver.run(*self.now_ms.lock());
+        self.keep(work);
+    }
+
     /// Post `input` and run its local half; what it asks the host for waits for [`Self::answer_all`].
     pub fn post(&self, input: ClientIn) -> u64 {
         let number = self.driver.post(input);
-        self.run();
+        self.driver.port().run(*self.now_ms.lock());
         number
     }
 
-    /// Answer what the port asked for, in order, until it asks for nothing. A refused register is answered once.
+    /// Answer what the port asked for, one at a time and in order, until it asks for nothing. A refused register is
+    /// answered once.
     pub fn answer_all(&self) {
         let mut refused = false;
         loop {
-            let work = std::mem::take(&mut *self.held.lock());
+            let mut work = std::mem::take(&mut *self.held.lock());
+            if work.is_empty() {
+                let next = self.driver.run_to_io(*self.now_ms.lock());
+                self.keep(next);
+                work = std::mem::take(&mut *self.held.lock());
+            }
             if work.is_empty() {
                 return;
             }
@@ -87,18 +98,19 @@ impl Client {
                     PortWork::Out(out) => self.outs.lock().push(*out),
                 }
             }
-            self.run();
         }
     }
 
     /// The legs the port asked the host to post that no answer came for yet, each with its orbital.
     pub fn asked(&self) -> Vec<(String, EventRequest)> {
+        self.take();
         let held = self.held.lock();
         held.iter().filter_map(|work| if let PortWork::Leg { orbital, leg, .. } = work { Some((orbital.clone(), (**leg).clone())) } else { None }).collect()
     }
 
     /// What `input` painted before anything was posted.
     pub fn local(&self, input: u64) -> Vec<EventResponse> {
+        self.take();
         self.outs
             .lock()
             .iter()
@@ -112,6 +124,7 @@ impl Client {
 
     /// The traits `input` named as awaiting its legs, before and after the host declared its topology.
     pub fn awaited(&self, input: u64) -> Vec<AwaitingTrait> {
+        self.take();
         self.outs
             .lock()
             .iter()
@@ -128,6 +141,7 @@ impl Client {
 
     /// Whether `input` is done or failed.
     pub fn is_settled(&self, input: u64) -> bool {
+        self.take();
         self.outs.lock().iter().any(|out| matches!(out, ClientOut::Done { input: of, .. } | ClientOut::Failed { input: of, .. } if *of == input))
     }
 

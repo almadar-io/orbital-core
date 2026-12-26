@@ -20,9 +20,9 @@ use crate::kernel::scheduler::{drive, refuse_in_turn, Driven, OnAsk};
 use crate::kernel::viewer_dispatch::{AnswerThen, DispatchName, DispatchStart, Notice, PostTo, ViewerDispatch, ViewerReply};
 use crate::kernel::request::{Opened, RequestCaller, RequestFailure, RequestPlan, RequestRun};
 use crate::kernel::process::Sender;
-use crate::kernel::{Answering, AskId, EntryError, KernelError, LiveStream, OpId, RuntimeKernel, SessionStream};
+use crate::kernel::{Answering, AskId, EntryError, KernelError, LiveStream, NextRequest, NumberedRequest, OpId, RuntimeKernel, SessionStream};
 use crate::entity_source::EntitySource;
-use crate::effects::response::{EventRequest, EventResponse};
+use crate::effects::response::{EventRequest, EventResponse, RequestPlace};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::effect_types::RuntimeEnvironment;
 use orbital_core_base::failure::Refusal;
@@ -580,6 +580,12 @@ impl Core {
     /// Open `request` through the kernel's one request lifecycle and run its plan; the answer is the kernel's, from
     /// [`RuntimeKernel::finish_request`]. A tick firing (`runTick`) is the one request the plan has no case for.
     fn start_now(&self, message: Option<&crate::kernel::Turn<'_>>, orbital: &str, request: EventRequest, caller: RequestCaller, ticket: Option<u64>, booked: Booked) -> Landed {
+        self.start_kept(message, orbital, (request, caller), ticket, booked, None)
+    }
+
+    /// [`Self::start_now`] of a numbered request: its client's `next` one opens once its run has ended or its dispatch is in
+    /// the session's mailbox ([`RequestRun::keep_next`]).
+    fn start_kept(&self, message: Option<&crate::kernel::Turn<'_>>, orbital: &str, (request, caller): (EventRequest, RequestCaller), ticket: Option<u64>, booked: Booked, next: Option<NextRequest>) -> Landed {
         let minted = booked.minted;
         fn in_message<'o>(message: Option<&crate::kernel::Turn<'_>>, turn: crate::kernel::Turn<'o>) -> crate::kernel::Turn<'o> {
             match message {
@@ -600,6 +606,7 @@ impl Core {
             Opened::Answered(answer) => return Ok((self.done(*answer, request.client_id.as_deref(), caller)?, Stream::new())),
             Opened::Run(run) => run,
         };
+        let _next = next.and_then(|next| run.keep_next(next, false));
         if minted == Some(Minted::OutsideCompletion) {
             run.posted_to = run.request.target_trait.clone().map(|trait_name| Arc::<[String]>::from([trait_name]));
         }
@@ -886,7 +893,8 @@ impl Core {
         if self.kernel.tick_of(&tick.trait_name, &tick.tick).is_none() && !self.kernel.is_armed_tick(&tick.tick) {
             return Ok((self.done(EventResponse::from_discovery(&[], &[], event, HashMap::new()), run.request.client_id.as_deref(), caller)?, Stream::new()));
         }
-        if !self.kernel.tick_runs(&tick.trait_name, &tick.tick) {
+        if !self.kernel.runs_posted_tick(&tick.trait_name, &tick.tick) {
+            tracing::warn!(target: orbital_core_base::logging::ns::RUNTIME_KERNEL, trait_name = %tick.trait_name, tick = %tick.tick, "a posted tick this kernel does not run was dropped");
             return Ok((self.done(EventResponse::success(""), run.request.client_id.as_deref(), caller)?, Stream::new()));
         }
         let token = self.kernel.host_token().ok_or_else(|| dispatch_error(DispatchError::Kernel(KernelError::Internal("the embedded server's kernel has no host runner to park a tick's host asks under".to_string()))))?;
@@ -894,7 +902,11 @@ impl Core {
         let posted = |client: Option<String>, to: PostTo| {
             let (trait_name, tick_name, entity_id) = (tick.trait_name.clone(), tick.tick.clone(), run.request.entity_id.clone());
             let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
-            let start = boxed_start(name, move |turn| turn.start_dispatch_tick(&trait_name, entity_id.as_deref(), &tick_name));
+            let judged = client.is_some() && self.kernel.judged_where_fired(&trait_name, &tick_name);
+            let start = boxed_start(name, move |turn| match entity_id.as_deref() {
+                Some(entity) if judged => turn.start_judged_tick(&trait_name, entity, &tick_name),
+                entity => turn.start_dispatch_tick(&trait_name, entity, &tick_name),
+            });
             let mut dispatch = ViewerDispatch::new(client, None, start).asked_by_host(token).in_locale(run.request.locale.as_deref());
             if let (None, Some(row)) = (dispatch.client_id.as_ref(), run.request.entity_id.as_deref()) {
                 dispatch = dispatch.addressed_to(&tick.trait_name, row);
@@ -1818,7 +1830,8 @@ impl EmbeddedServer {
         if let Some(ticket) = request.held_payload.take() {
             // Refused before anything is taken: tickets are guessable.
             if caller.wire || caller.channel() != crate::effects::response::RequestChannel::Program {
-                return Err(ServerRefusal::of(Refusal::INVALID_REQUEST, "`heldPayload` is the kernel's own: a client or an input names none".to_string()));
+                let refusal = ServerRefusal::of(Refusal::INVALID_REQUEST, "`heldPayload` is the kernel's own: a client or an input names none".to_string());
+                return Err(self.refused_in_place(request.client_id.zip(request.order), refusal));
             }
             let made = self.tickets.lock().minted.remove(&ticket);
             match made {
@@ -1844,8 +1857,15 @@ impl EmbeddedServer {
         let process = request.client_id.clone();
         if let Some(asker) = request.asked_under {
             if self.flights.lock().get(&asker).is_some_and(|f| f.holds_process() && f.owed.scope().session == process) {
-                return Err(ServerRefusal::of(Refusal::DISPATCH_NO_REPLY, format!("a dispatch made while answering dispatch #{asker}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)")));
+                let refusal = ServerRefusal::of(Refusal::DISPATCH_NO_REPLY, format!("a dispatch made while answering dispatch #{asker}'s host asks runs in the process that dispatch holds until this answer: it would wait on itself (EXEC-CONC-2)"));
+                return Err(self.refused_in_place(process.zip(request.order), refusal));
             }
+        }
+        if let (Some(place), Some(client)) = (request.order.clone(), process.as_deref()) {
+            let orbital = orbital.to_string();
+            return self.start_in_order(&place, client, RuntimeKernel::request_mounts(&request), move |core, message, next, ticket| {
+                core.start_kept(Some(message), &orbital, (request, caller), Some(ticket), booked, Some(next))
+            });
         }
         let mut pending = Some((request, caller));
         let ticket = std::cell::Cell::new(0);
@@ -1871,6 +1891,57 @@ impl EmbeddedServer {
             }
             (Ok(crate::kernel::owners::HostSlot::Free(_)), None) => unreachable!("a free process prepares nothing"),
         }
+    }
+
+    /// Start a request its client kernel numbered in its place ([`RuntimeKernel::open_in_order`]): answered here when its
+    /// turn came and it landed within this call, else `Queued` under a ticket, as one whose process is held is.
+    /// `start` runs it, keeping the client's next request until its own work is in the session's mailbox.
+    fn start_in_order(
+        &self,
+        place: &RequestPlace,
+        client: &str,
+        mounts: bool,
+        start: impl FnOnce(&Core, &crate::kernel::Turn<'_>, NextRequest, u64) -> Landed + Send + 'static,
+    ) -> Result<ServerProgress, ServerRefusal> {
+        let ticket = self.next_id();
+        let core = self.weakly();
+        let numbered = NumberedRequest::new(mounts, move |opening| {
+            let Some(core) = core.upgrade() else { return };
+            let (message, next) = match opening {
+                Ok(opening) => opening,
+                Err(refused) => {
+                    core.answer_ready(ticket, Err(Core::refused(refused)));
+                    return core.tell_ready();
+                }
+            };
+            let started = start(&core, message, next, ticket);
+            if !matches!(started, Ok((ServerProgress::Queued { .. }, _))) {
+                core.answer_ready(ticket, started);
+                core.tell_ready();
+            }
+        });
+        self.kernel.open_in_order(client, place, numbered);
+        self.kernel.settle_host_work();
+        let landed = {
+            let mut ready = self.ready.lock();
+            let at = ready.iter().position(|(answered, ..)| *answered == ticket);
+            at.and_then(|at| ready.remove(at))
+        };
+        self.tell_ready();
+        match landed {
+            Some((_, answer, stream)) => self.publish(answer.map(|progress| (progress, stream))),
+            None => Ok(ServerProgress::Queued { ticket }),
+        }
+    }
+
+    /// `refusal`, answered to a request that stated its place: the ones its client made after it do not wait for it.
+    fn refused_in_place(&self, stated: Option<(String, RequestPlace)>, refusal: ServerRefusal) -> ServerRefusal {
+        if let Some((client, place)) = stated {
+            let _call = self.kernel.host_drain();
+            self.kernel.refused_at_the_door(&client, &place);
+            return self.settle_after(refusal);
+        }
+        refusal
     }
 
     /// The requests a host start on `side` runs (EXEC-ENDPOINT-3): the kernel's boot mounts, one mount batch per owning
@@ -2264,9 +2335,14 @@ impl EmbeddedServer {
 
     /// [`Self::start_as`] over JSON.
     pub fn start_json_as(&self, orbital: &str, request_json: &str, caller: RequestCaller) -> Result<String, ServerRefusal> {
-        let request: EventRequest =
-            orbital_core_base::json_value::parse_deep_json(request_json, "request_json").map_err(ServerRefusal::invalid)?;
-        let progress = self.start_as(orbital, request, caller)?;
+        let progress = match orbital_core_base::json_value::parse_deep_json(request_json, "request_json") {
+            Ok(request) => self.start_as(orbital, request, caller)?,
+            Err(unread) => {
+                let stated: Option<serde_json::Value> = orbital_core_base::json_value::parse_deep_json(request_json, "request_json").ok();
+                let place = stated.and_then(|stated| RequestPlace::stated(|key| stated.get(key).cloned()));
+                return Err(self.refused_in_place(place, ServerRefusal::invalid(unread)));
+            }
+        };
         to_js_readable_json(&self.started_wire(&progress)).map_err(ServerRefusal::from)
     }
 
@@ -3055,6 +3131,273 @@ mod program_context_tests {
 
     fn completions(server: &EmbeddedServer) -> Vec<String> {
         server.wake(0).completions.into_iter().map(|completion| completion.request.event).collect()
+    }
+
+    /// `Log` keeps the words its session's `SAY` requests bring, in the order they ran.
+    fn saying_server() -> EmbeddedServer {
+        let schema = from_json_value(&json!({
+            "name": "say", "typeContractVersion": 1, "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Said", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "string", "default": "" }] },
+                "traits": [{ "name": "Log", "linkedEntity": "Said", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "INIT" }, { "key": "SAY", "input": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "INIT" },
+                        { "from": "idle", "to": "idle", "event": "SAY", "effects": [["set", "@entity.words", ["str/concat", "@entity.words", "@payload.word"]]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Log" }] }] }] }))
+        .unwrap();
+        EmbeddedServer::new(schema).unwrap()
+    }
+
+    fn placed(client: &str, by: &str, number: u64, floor: u64) -> EventRequest {
+        EventRequest {
+            client_id: Some(client.to_string()),
+            order: Some(RequestPlace { by: by.to_string(), number, floor }),
+            ..Default::default()
+        }
+    }
+
+    /// Request `number` of `client`'s kernel `by`: a click that says its own number.
+    fn say(client: &str, by: &str, number: u64, floor: u64) -> EventRequest {
+        let payload = from_json_value(&json!({ "word": number.to_string() })).unwrap();
+        EventRequest { event: "SAY".to_string(), target_trait: Some("Log".to_string()), payload: Some(payload), ..placed(client, by, number, floor) }
+    }
+
+    fn mount_of(client: &str, by: &str, number: u64, floor: u64) -> EventRequest {
+        let mount = from_json_value(&json!([{ "trait": "Log", "event": "INIT" }])).unwrap();
+        EventRequest { event: "INIT".to_string(), mount: Some(mount), ..placed(client, by, number, floor) }
+    }
+
+    fn said(server: &EmbeddedServer, client: &str) -> String {
+        let entity = serde_json::to_value(&server.kernel.host_turn(Some(client)).snapshot_trait("Log", None).entity).unwrap();
+        entity["words"].as_str().unwrap_or_default().to_string()
+    }
+
+    fn queued(progress: Result<ServerProgress, ServerRefusal>) -> u64 {
+        match progress {
+            Ok(ServerProgress::Queued { ticket }) => ticket,
+            other => panic!("the request should wait for an earlier one, got {other:?}"),
+        }
+    }
+
+    fn ran(progress: Result<ServerProgress, ServerRefusal>) {
+        match progress {
+            Ok(ServerProgress::Done(response)) => assert!(response.success, "{response:?}"),
+            other => panic!("the request should be answered, got {other:?}"),
+        }
+    }
+
+    fn refusal(progress: Result<ServerProgress, ServerRefusal>) -> &'static str {
+        match progress {
+            Err(refused) => refused.code,
+            other => panic!("the request should be refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_numbered_request_that_overtakes_an_earlier_one_runs_after_it() {
+        let server = saying_server();
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        let third = queued(server.start("Desk", say("ana", "k", 3, 2)));
+        assert_eq!(said(&server, "ana"), "");
+        assert!(server.next().is_none(), "nothing of it is ready while request 2 is missing");
+        ran(server.start("Desk", say("ana", "k", 2, 2)));
+        let (ticket, answer) = server.next().expect("the request that waited is answered under its ticket");
+        assert_eq!(ticket, third);
+        ran(answer);
+        assert_eq!(said(&server, "ana"), "23");
+    }
+
+    #[test]
+    fn control_requests_with_no_order_run_as_they_arrive() {
+        let server = saying_server();
+        mounted(&server, "ana");
+        for number in [3, 2] {
+            ran(server.start("Desk", EventRequest { order: None, ..say("ana", "k", number, 1) }));
+        }
+        assert_eq!(said(&server, "ana"), "32");
+    }
+
+    #[test]
+    fn a_numbered_request_sent_twice_runs_once() {
+        let server = saying_server();
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        ran(server.start("Desk", say("ana", "k", 2, 2)));
+        assert_eq!(refusal(server.start("Desk", say("ana", "k", 2, 2))), "REQUEST_STALE");
+        assert_eq!(said(&server, "ana"), "2");
+    }
+
+    #[test]
+    fn a_floor_past_a_lost_request_runs_what_waited_for_it() {
+        let server = saying_server();
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        let third = queued(server.start("Desk", say("ana", "k", 3, 2)));
+        ran(server.start("Desk", say("ana", "k", 4, 3)));
+        let (ticket, answer) = server.next().expect("request 3 ran once 2 was given up");
+        assert_eq!(ticket, third);
+        ran(answer);
+        assert_eq!(said(&server, "ana"), "34");
+        assert_eq!(refusal(server.start("Desk", say("ana", "k", 2, 2))), "REQUEST_STALE");
+    }
+
+    #[test]
+    fn a_click_that_overtakes_its_mount_waits_for_it() {
+        let server = saying_server();
+        queued(server.start("Desk", say("ana", "k", 2, 1)));
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        ran(server.next().expect("the click runs behind its mount").1);
+        assert_eq!(said(&server, "ana"), "2");
+    }
+
+    #[test]
+    fn a_server_that_knows_no_client_takes_up_at_its_floor() {
+        let server = saying_server();
+        assert_eq!(refusal(server.start("Desk", say("ana", "k", 7, 7))), "SESSION_ENDED", "a click of a session no mount set up");
+        queued(server.start("Desk", say("ana", "k", 9, 8)));
+        ran(server.start("Desk", mount_of("ana", "k", 8, 8)));
+        ran(server.next().expect("the click runs behind the mount").1);
+        assert_eq!(said(&server, "ana"), "9");
+    }
+
+    fn session_lives(server: &EmbeddedServer) -> Json {
+        let tables = orbital_core_base::json_value::value_to_json(&server.kernel.tables_fact());
+        tables.as_array().unwrap().iter().find(|table| table["table"] == "sessionLives").unwrap()["entries"].clone()
+    }
+
+    #[test]
+    fn a_mount_sent_while_a_request_of_an_unknown_session_was_out_runs_after_its_refusal() {
+        let server = saying_server();
+        assert_eq!(refusal(server.start("Desk", say("ana", "k", 5, 5))), "SESSION_ENDED");
+        ran(server.start("Desk", mount_of("ana", "k", 6, 5)));
+        ran(server.start("Desk", say("ana", "k", 7, 7)));
+        assert_eq!(said(&server, "ana"), "7");
+    }
+
+    #[test]
+    fn control_a_refused_request_with_no_order_leaves_nothing() {
+        let server = saying_server();
+        assert_eq!(refusal(server.start("Desk", EventRequest { order: None, ..say("ana", "k", 5, 5) })), "SESSION_ENDED");
+        assert_eq!(session_lives(&server).as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn a_session_with_no_room_to_keep_a_request_refuses_it_by_name() {
+        let server = saying_server();
+        for number in 0..crate::kernel::owners::MAILBOX_BOUND as u64 {
+            queued(server.start("Desk", say("ana", "k", number + 2, 1)));
+        }
+        assert_eq!(refusal(server.start("Desk", say("ana", "k", 1 << 20, 1))), "DISPATCH_REFUSED");
+    }
+
+    #[test]
+    fn a_request_refused_at_the_door_uses_its_number() {
+        let server = saying_server();
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        assert!(server.start("Nowhere", say("ana", "k", 2, 2)).is_err());
+        ran(server.start("Desk", say("ana", "k", 3, 2)));
+        assert_eq!(said(&server, "ana"), "3");
+    }
+
+    #[test]
+    fn a_gap_of_one_client_kernel_or_session_holds_no_other() {
+        let server = saying_server();
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        ran(server.start("Desk", mount_of("bea", "k", 1, 1)));
+        queued(server.start("Desk", say("ana", "k", 3, 2)));
+        ran(server.start("Desk", say("ana", "reloaded", 5, 5)));
+        ran(server.start("Desk", say("bea", "k", 2, 2)));
+        assert_eq!((said(&server, "ana"), said(&server, "bea")), ("5".to_string(), "2".to_string()));
+    }
+
+    #[test]
+    fn a_session_that_ends_answers_the_requests_it_held() {
+        let server = saying_server();
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        let held = queued(server.start("Desk", say("ana", "k", 3, 2)));
+        server.kernel.free_session("ana");
+        let (ticket, answer) = server.next().expect("the held request is answered");
+        assert_eq!((ticket, refusal(answer)), (held, "SESSION_ENDED"));
+    }
+
+    #[test]
+    fn a_mount_after_a_session_ended_with_requests_waiting_waits_for_none_of_them() {
+        let server = saying_server();
+        ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+        for number in [3, 4] {
+            queued(server.start("Desk", say("ana", "k", number, 2)));
+        }
+        server.kernel.free_session("ana");
+        for _ in [3, 4] {
+            assert_eq!(refusal(server.next().expect("the held request is answered").1), "SESSION_ENDED");
+        }
+        let mount = queued(server.start("Desk", mount_of("ana", "k", 5, 2)));
+        assert_eq!(refusal(server.start("Desk", say("ana", "k", 2, 2))), "SESSION_ENDED");
+        let (ticket, answer) = server.next().expect("the mount runs once number 2 is answered");
+        assert_eq!(ticket, mount);
+        ran(answer);
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_read_holds_nothing_behind_it() {
+        let unread = json!({ "event": 7, "clientId": "ana", "order": { "by": "k", "number": 2, "floor": 2 } }).to_string();
+        let held = || {
+            let server = saying_server();
+            ran(server.start("Desk", mount_of("ana", "k", 1, 1)));
+            queued(server.start("Desk", say("ana", "k", 3, 2)));
+            server
+        };
+        let server = held();
+        assert_eq!(server.start_json("Desk", &unread).unwrap_err().code, "INVALID_REQUEST");
+        ran(server.next().expect("request 3 runs").1);
+        assert_eq!(said(&server, "ana"), "3");
+        let server = held();
+        let claims = EventRequest { held_payload: Some(1), ..say("ana", "k", 2, 2) };
+        assert_eq!(refusal(server.start_client("Desk", claims)), "INVALID_REQUEST");
+        ran(server.next().expect("request 3 runs").1);
+    }
+
+    /// A route mount parked on the host posts its seeds after what it announces has settled: the click behind it runs last.
+    #[test]
+    fn a_click_behind_a_mount_parked_on_the_host_runs_after_the_mounts_seeds() {
+        let ask = json!(["random-bytes", 2, { "emit": { "success": "OK", "failure": "BAD" } }]);
+        let schema = from_json_value(&json!({
+            "name": "say", "typeContractVersion": 1, "orbitals": [{
+                "name": "Desk",
+                "entity": { "name": "Said", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "words", "type": "string", "default": "" }] },
+                "traits": [{ "name": "Log", "linkedEntity": "Said", "listens": [{ "event": "$MOUNT", "triggers": "SEED" }], "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                    "events": [{ "key": "SEED" }, { "key": "INIT" }, { "key": "OK" }, { "key": "BAD" }, { "key": "SAY", "input": true }],
+                    "transitions": [
+                        { "from": "idle", "to": "idle", "event": "SEED", "effects": [ask] },
+                        { "from": "idle", "to": "idle", "event": "OK" },
+                        { "from": "idle", "to": "idle", "event": "BAD" },
+                        { "from": "idle", "to": "idle", "event": "INIT", "effects": [["set", "@entity.words", ["str/concat", "@entity.words", "i"]]] },
+                        { "from": "idle", "to": "idle", "event": "SAY", "effects": [["set", "@entity.words", ["str/concat", "@entity.words", "@payload.word"]]] }] } }],
+                "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Log" }] }] }] }))
+        .unwrap();
+        let server = EmbeddedServer::new(schema).unwrap();
+        let mount = EventRequest { route: Some("/".to_string()), ..mount_of("ana", "k", 1, 1) };
+        let (flight, requests) = awaiting(server.start("Desk", mount));
+        queued(server.start("Desk", say("ana", "k", 2, 1)));
+        assert!(server.next().is_none(), "the click ran before the mount");
+        ran(server.resume(flight, random_replies(requests)));
+        ran(server.next().expect("the click runs next").1);
+        assert_eq!(said(&server, "ana"), "i2");
+    }
+
+    #[test]
+    fn a_place_whose_floor_is_past_its_number_is_refused() {
+        assert_eq!(refusal(saying_server().start("Desk", say("ana", "k", 2, 3))), "INVALID_REQUEST");
+    }
+
+    #[test]
+    fn a_request_behind_one_parked_on_the_host_waits_for_its_turn_in_the_mailbox() {
+        let server = asking_for_ana();
+        let ask = |number| EventRequest { order: Some(RequestPlace { by: "k".to_string(), number, floor: 1 }), ..ana_request() };
+        let (flight, requests) = awaiting(server.start("Main", ask(1)));
+        queued(server.start("Main", ask(2)));
+        assert!(server.next().is_none(), "request 2 ran past the one parked before it");
+        server.resume(flight, random_replies(requests)).unwrap();
+        awaiting(server.next().expect("request 2 runs next").1);
     }
 
     #[test]

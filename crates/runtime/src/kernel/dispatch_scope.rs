@@ -206,6 +206,8 @@ pub(super) struct ProcessRecords {
     facts: RwLock<FactIndex>,
     /// The keys each process's completions are held behind; its own lock, never a record's.
     pub(super) open_keys: super::keyed_parks::OpenKeys,
+    /// Told of each instance's change of state ([`Self::change_state`]).
+    state_entries: super::deadlines::StateEntries,
     /// How many records a whole-table read (a cancel of keys, an instance listing or drop) locked.
     #[cfg(test)]
     fact_visits: std::sync::atomic::AtomicUsize,
@@ -225,6 +227,25 @@ struct FactIndex {
 }
 
 impl ProcessRecords {
+    /// Empty records that tell `state_entries` of each instance's change of state.
+    pub(super) fn noting(state_entries: super::deadlines::StateEntries) -> Self {
+        Self { state_entries, ..Self::default() }
+    }
+
+    /// `f` over `states`, which may change only `trait_name`'s instance `row`: a step, a replayed or undone one, a reset,
+    /// a creation, a restore and a removal all change a state here, so an entry into a state a tick runs in is noted
+    /// whatever made it. `ticks` is read before the record is locked.
+    fn change_state<R>(&self, ticks: &super::deadlines::StateTicks, states: &mut StateMachineManager, trait_name: &str, row: Option<&str>, f: impl FnOnce(&mut StateMachineManager) -> R) -> R {
+        if !ticks.names(trait_name) {
+            return f(states);
+        }
+        let from = states.get_state(trait_name, row).map(|state| state.current_state.clone());
+        let answer = f(states);
+        let to = states.get_state(trait_name, row).map(|state| state.current_state.as_str());
+        self.state_entries.note(ticks, trait_name, from.as_deref(), to);
+        answer
+    }
+
     /// Brings the fact index in line with `record`, which the caller holds the lock of; the index is touched only when a
     /// fact appeared or went.
     fn reindex(&self, key: ProcessRef<'_>, record: &mut ProcessState) {
@@ -259,6 +280,11 @@ impl ProcessRecords {
     #[cfg(test)]
     fn visit_fact_holder(&self) {
         self.fact_visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn rows_read(&self) -> usize {
+        self.fact_visits.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(super) fn mark_all_frames(&self) {
@@ -430,25 +456,27 @@ impl ProcessRecords {
 
     /// Puts the trait of `commit` back to the state its step left, in the record of `process`, unless it moved meanwhile.
     pub(super) fn unmove_commit(&self, process: ProcessRef<'_>, commit: &ProvisionalCommit) {
+        self.write_commit(process, commit, |_| {});
+    }
+
+    /// Puts the trait of `commit` back to the state its step left and applies `then` to it, in one write of the record of
+    /// `process`, unless the trait moved meanwhile.
+    fn write_commit(&self, process: ProcessRef<'_>, commit: &ProvisionalCommit, then: impl FnOnce(&mut TraitState)) {
+        let (trait_name, row) = (commit.trait_name.as_str(), Some(commit.entity_id.as_str()));
+        let ticks = self.state_entries.ticks();
         self.write_existing(process, |record| {
-            if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
-                if held.current_state == commit.to {
+            self.change_state(&ticks, &mut record.states, trait_name, row, |states| {
+                if let Some(held) = states.get_state_mut(trait_name, row).filter(|held| held.current_state == commit.to) {
                     *held = commit.from.clone();
+                    then(held);
                 }
-            }
+            })
         });
     }
 
     /// Commits the replayed step of `commit` to `new_state` at `at_millis` in the record of `process`, unless the trait moved.
     pub(super) fn commit_replayed_in(&self, process: ProcessRef<'_>, commit: &ProvisionalCommit, new_state: &str, at_millis: i64) {
-        self.write_existing(process, |record| {
-            if let Some(held) = record.states.get_state_mut(&commit.trait_name, Some(commit.entity_id.as_str())) {
-                if held.current_state == commit.to {
-                    *held = commit.from.clone();
-                    held.transition_to(new_state, at_millis);
-                }
-            }
-        });
+        self.write_commit(process, commit, |held| held.transition_to(new_state, at_millis));
     }
 
     /// Takes the last refused keyed delivery of the record of `process`.
@@ -499,7 +527,34 @@ impl ProcessRecords {
         self.write(session, |record| f(&mut record.frames))
     }
 
-    /// `f` over the states of the record of `key`, made when it has none.
+    /// `f` over the states of the record of `key`, made when it has none, to change `trait_name`'s instance `row`.
+    pub(super) fn write_instance<R>(&self, key: &ProcessId, trait_name: &str, row: &str, f: impl FnOnce(&mut StateMachineManager) -> R) -> R {
+        let ticks = self.state_entries.ticks();
+        self.write_key(key, |record| self.change_state(&ticks, &mut record.states, trait_name, Some(row), f))
+    }
+
+    /// Makes `held` the instances of the record of `key`, made when it has none: any other it held is gone.
+    pub(super) fn restore_instances(&self, key: &ProcessId, held: &[TraitState]) {
+        let ticks = self.state_entries.ticks();
+        self.write_key(key, |record| {
+            let kept: std::collections::HashSet<(&str, Option<&str>)> = held.iter().map(|state| (state.trait_name.as_str(), state.entity_id.as_deref())).collect();
+            let gone: Vec<(String, Option<String>)> = record
+                .states
+                .instances()
+                .filter(|state| !kept.contains(&(state.trait_name.as_str(), state.entity_id.as_deref())))
+                .map(|state| (state.trait_name.clone(), state.entity_id.clone()))
+                .collect();
+            for (trait_name, row) in gone {
+                self.change_state(&ticks, &mut record.states, &trait_name, row.as_deref(), |states| states.remove_trait_instance(&trait_name, row.as_deref()));
+            }
+            for state in held {
+                self.change_state(&ticks, &mut record.states, &state.trait_name, state.entity_id.as_deref(), |states| states.insert_state(state.clone()));
+            }
+        });
+    }
+
+    /// `f` over the states of the record of `key`, made when it has none; no change it makes is noted.
+    #[cfg(test)]
     pub(super) fn write_states_with<R>(&self, key: &ProcessId, f: impl FnOnce(&mut StateMachineManager) -> R) -> R {
         self.write_key(key, |record| f(&mut record.states))
     }
@@ -514,7 +569,8 @@ impl ProcessRecords {
 
     /// Resets `trait_def`'s instance `row` to its initial state at `now_ms` in the record of `process`, when it has one.
     pub(super) fn reset_trait_in(&self, process: ProcessRef<'_>, trait_def: &TraitDefinition, row: &str, now_ms: i64) {
-        let _ = self.write_existing(process, |record| record.states.reset_trait(trait_def, Some(row), now_ms));
+        let ticks = self.state_entries.ticks();
+        let _ = self.write_existing(process, |record| self.change_state(&ticks, &mut record.states, &trait_def.name, Some(row), |states| states.reset_trait(trait_def, Some(row), now_ms)));
     }
 
     /// Resumes the live window of `client`, the session of `key`, made from `kept` when it has none; its cursor. The
@@ -776,6 +832,11 @@ impl ProcessRecords {
         record.gone = true;
         self.unindex_deadlines(&key);
         self.unindex_facts(&key);
+        drop(record);
+        let ticks = self.state_entries.ticks();
+        for state in taken.states.instances() {
+            self.state_entries.note(&ticks, &state.trait_name, Some(state.current_state.as_str()), None);
+        }
         Some(taken)
     }
 
@@ -807,7 +868,8 @@ impl ProcessRecords {
     /// Removes `trait_name`'s instance `row` from the process `process` names; a keyed row's record goes when that
     /// leaves it holding nothing.
     pub(super) fn remove_state(&self, process: ProcessRef<'_>, trait_name: &str, row: &str) {
-        self.write_existing(process, |record| record.states.remove_trait_instance(trait_name, Some(row)));
+        let ticks = self.state_entries.ticks();
+        self.write_existing(process, |record| self.change_state(&ticks, &mut record.states, trait_name, Some(row), |states| states.remove_trait_instance(trait_name, Some(row))));
         if matches!(process, ProcessRef::Row(..)) {
             self.remove_if(process, ProcessState::is_idle);
         }
@@ -838,8 +900,22 @@ impl ProcessRecords {
         found
     }
 
+    /// Whether some keyed row of `owner` holds `trait_name` in a state `runs` holds of. It stops at the first.
+    pub(super) fn any_row_in(&self, owner: &str, trait_name: &str, runs: impl Fn(&str) -> bool) -> bool {
+        self.records.read().iter().any(|(key, slot)| {
+            let ProcessId::Row(of, row) = key else { return false };
+            if &**of != owner {
+                return false;
+            }
+            #[cfg(test)]
+            self.visit_fact_holder();
+            slot.read().states.get_state(trait_name, Some(&**row)).is_some_and(|state| runs(&state.current_state))
+        })
+    }
+
     /// Drops every instance of `traits` the session `session` owns, in the records it owns (as [`Self::instances_of`]).
     pub(super) fn drop_instances_of_traits(&self, session: &SessionKey, traits: &[String]) {
+        let ticks = self.state_entries.ticks();
         let clear = |record: &mut ProcessState| {
             let held: Vec<(String, Option<String>)> = record
                 .states
@@ -848,7 +924,7 @@ impl ProcessRecords {
                 .map(|state| (state.trait_name.clone(), state.entity_id.clone()))
                 .collect();
             for (trait_name, row) in held {
-                record.states.remove_trait_instance(&trait_name, row.as_deref());
+                self.change_state(&ticks, &mut record.states, &trait_name, row.as_deref(), |states| states.remove_trait_instance(&trait_name, row.as_deref()));
             }
         };
         match session {

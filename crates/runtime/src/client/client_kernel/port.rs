@@ -1,23 +1,25 @@
 //! The client port (P-058 step 11 W12): a host drives a client kernel with messages instead of a blocking bridge.
 //! [`ClientPort::post`] only enqueues; [`ClientPort::run`] drains on the calling thread until every job waits on an
 //! answer; [`ClientPort::take`] hands out what the host must do: register the program, post a leg raw, paint, or wake
-//! the kernel later. The jobs, their order and the session revival are the kernel's, so a host keeps no mount record, retry loop, call lock or tick timer.
+//! the kernel later. A leg is posted when it is made, several at once; their numbers, the order their answers fold in and
+//! the session revival are the kernel's, so a host keeps no mount record, retry loop, call lock, order or tick timer.
 #[cfg(not(feature = "std"))]
 use std::prelude::v1::*;
 
-use super::jobs::{Advance, Job};
+use super::jobs::{Advance, Ask, Job, Post, Unit};
+use super::legs::{Answer, Purpose, Request, Requests, Revival, Sent};
 use super::{ClientKernel, Flight};
-use crate::client::bridge::{ByTopology, HostTopology};
+use crate::client::bridge::{plan_reseed, resync_leg, ByTopology, HostTopology, SessionHeld};
 use crate::client::feed::{self, Seen};
 use crate::client::http::{BridgeError, FeedItem};
 use crate::client::refusal::{answer_of_leg, topology_of_register};
 use crate::effects::frame_delta::FrameIdentity;
-use crate::effects::response::{EventRequest, EventResponse, MountSeed, TransitionRejection};
+use crate::effects::response::{EventRequest, EventResponse, LegResidence, MountSeed, TransitionRejection};
 use orbital_core_base::dispatch_mode::DispatchMode;
 use crate::kernel::scheduler::clock::{DeadlineId, Deadlines};
 use crate::kernel::scheduler::pick::RunQueue;
 use crate::kernel::hop::{DeclaredByRef, DeclaredKind, HopFacts};
-use crate::kernel::{AwaitingTrait, HopBatch, HopKind, HopOutcome, HopSubscription, OpId};
+use crate::kernel::{AwaitingTrait, ByResidence, FramesResync, HopBatch, HopKind, HopOutcome, HopSubscription, OpId};
 use orbital_core_base::schema::types::OrbitalSchema;
 use orbital_core_base::sync::Mutex;
 use orbital_core_base::value::Value;
@@ -681,18 +683,21 @@ enum Posted {
     Registered(Result<crate::client::bridge::HostTopology, BridgeError>),
     /// The session's locale changed under the open page: it enters again (EXEC-SEED-9).
     Reenter,
-    /// A job ready to advance: it runs once the register answer is in and, when it holds a flight, once every older
-    /// flight is done. `flight` is its place in the order.
+    /// A job begun before the register answer: it runs once that is in. `flight` is the one it settles.
     Job { flight: Option<u64>, job: Box<Job> },
+    /// A leg releasing the traits a page left before the register answer: it is posted once that is in.
+    Release(crate::embed::wire::Left),
+    /// The answer to request `number`: it runs once every request posted before it has folded.
+    Answer { number: u64, answer: Box<Answer> },
 }
 
 impl Posted {
-    /// The pick rule's rank: a job that holds no flight, then a flight's job, then every other input.
+    /// The pick rule's rank: what goes on with work already begun, then every new input; each in arrival order, so
+    /// requests are posted in the order they were made.
     fn rank(&self) -> u8 {
         match self {
-            Posted::Job { flight: None, .. } => 0,
-            Posted::Job { flight: Some(_), .. } => 1,
-            _ => 2,
+            Posted::Job { .. } | Posted::Release(_) | Posted::Answer { .. } => 0,
+            _ => 1,
         }
     }
 }
@@ -710,15 +715,13 @@ fn leg_transition(target: &Option<(String, String)>) -> DeclaredByRef<'_> {
     target.as_ref().map_or_else(Default::default, |(trait_name, event)| DeclaredByRef { kind: DeclaredKind::Transition, trait_name: Some(trait_name), event: Some(event), ..Default::default() })
 }
 
-/// What waits for the answer to a post.
-enum Parked {
-    /// A job, at its place in the order when it has one.
-    Job { input: u64, number: Option<u64>, job: Box<Job>, sent_ns: Option<u64>, target: Option<(String, String)> },
-    /// A leg releasing `traits` a page left on `orbital`: nothing folds from its answer.
-    Release { orbital: String, traits: Vec<String> },
-    /// A navigation (none: a prefetch) waiting for the host to read lazy orbital `orbital`'s file; `rest` are the
-    /// route's other pending ones.
-    Lazy { input: u64, orbital: String, rest: Vec<(String, String)>, open: Option<PendingOpen> },
+/// A navigation (none: a prefetch) waiting for the host to read lazy orbital `orbital`'s file; `rest` are the route's other
+/// pending ones.
+struct LazyWait {
+    input: u64,
+    orbital: String,
+    rest: Vec<(String, String)>,
+    open: Option<PendingOpen>,
 }
 
 /// A navigation [`ClientPort::open_page`] continues once the lazy programs its route needs are loaded.
@@ -761,15 +764,21 @@ impl Opening<'_> {
 
 #[derive(Default)]
 struct PortState {
-    /// Every input and job not yet run; the one that runs next is the pick rule's among those
-    /// [`ClientPort::runs_now`] accepts.
+    /// Every input, job and answer not yet run; the one that runs next is the pick rule's among those [`Receives`] accepts.
     inputs: RunQueue<(u64, Posted)>,
     outbox: VecDeque<ClientOut>,
     next_input: u64,
     next_ask: u64,
     registered: bool,
     asked: bool,
-    parked: HashMap<u64, Parked>,
+    /// The lazy reads the host has not answered, by ask.
+    lazy: HashMap<u64, LazyWait>,
+    /// The requests out, in the order they were posted.
+    requests: Requests,
+    /// The jobs whose requests are out, by input, each with the flight it settles.
+    jobs: HashMap<u64, (Option<u64>, Box<Job>)>,
+    /// The session being set up again in each kernel that ended this client's.
+    revivals: ByResidence<Option<Revival>>,
     /// Lazy orbitals whose file a prefetch asked for and the host has not answered.
     prefetching: std::collections::HashSet<String>,
     /// The instant last named in [`ClientOut::NextWake`], on the host's monotonic clock.
@@ -783,15 +792,36 @@ struct PortState {
     folding: HashMap<u64, FeedFolded>,
     /// The page's locale when each input's job was queued: its legs carry it.
     locales: HashMap<u64, Option<String>>,
-    /// Before the register answer: the release legs of the pages left, and what each input begun meanwhile awaits
-    /// beyond the traits it named, by the topology the host will declare.
-    unreleased: Vec<crate::embed::wire::Left>,
+    /// Before the register answer: what each input begun meanwhile awaits beyond the traits it named, by the topology the
+    /// host will declare.
     beyond: Vec<(u64, ByTopology<Vec<AwaitingTrait>>)>,
     pages: Pages,
     presence: Presence,
     trace: Option<PortTrace>,
     /// The operation of each input still open, while hops are on.
     ops: HashMap<u64, OpId>,
+}
+
+/// Selective receive: which of the inputs waiting may run now.
+struct Receives {
+    registered: bool,
+    /// The host is reading its kept store.
+    reading: bool,
+    /// The request whose answer folds next.
+    folds: Option<u64>,
+}
+
+impl Receives {
+    /// What is to be posted waits for the register answer, an answer for those of the requests posted before its own, and
+    /// what needs the kept store for that ([`ClientIn::waits_for_kept`]).
+    fn now(&self, posted: &Posted) -> bool {
+        match posted {
+            Posted::Job { .. } | Posted::Release(_) => self.registered,
+            Posted::Answer { number, .. } => self.folds == Some(*number),
+            Posted::In(message) => !(self.reading && message.waits_for_kept()),
+            _ => true,
+        }
+    }
 }
 
 /// This client's own subscription to its hop feed, and when what it holds is posted.
@@ -821,6 +851,10 @@ impl PortState {
     fn queue(&mut self, input: u64, posted: Posted) {
         let rank = posted.rank();
         self.inputs.push((input, posted), rank);
+    }
+
+    fn receives(&self) -> Receives {
+        Receives { registered: self.registered, reading: self.kept_wait.is_some(), folds: self.requests.folds_next() }
     }
 
     fn cancel_reopen(&mut self) {
@@ -895,7 +929,7 @@ impl ClientPort {
                     self.fold_feed(input, item);
                 } else if let Some((input, message)) = self.next_input() {
                     self.handle(input, message, now_ms);
-                } else {
+                } else if !self.tell_lost() {
                     break;
                 }
             }
@@ -972,8 +1006,14 @@ impl ClientPort {
     }
 
     /// The next thing the host must do, in order.
+    /// A request names its place as the host takes it, so its floor counts every answer in by then.
     pub fn take(&self) -> Option<ClientOut> {
-        self.state.lock().outbox.pop_front()
+        let mut state = self.state.lock();
+        let mut out = state.outbox.pop_front()?;
+        if let ClientOut::Post { ask, leg, .. } = &mut out {
+            leg.order = state.requests.taken(*ask);
+        }
+        Some(out)
     }
 
     fn out(&self, mut out: ClientOut) {
@@ -1017,33 +1057,23 @@ impl ClientPort {
 
     fn next_input(&self) -> Option<(u64, Posted)> {
         let mut state = self.state.lock();
-        let (registered, reading) = (state.registered, state.kept_wait.is_some());
-        state.inputs.take_where(|(_, posted)| self.runs_now(registered, reading, posted)).map(|entry| entry.item)
+        let receives = state.receives();
+        state.inputs.take_where(|(_, posted)| receives.now(posted)).map(|entry| entry.item)
     }
 
     fn has_runnable_input(&self) -> bool {
         let state = self.state.lock();
-        state.inputs.any(|(_, posted)| self.runs_now(state.registered, state.kept_wait.is_some(), posted))
-    }
-
-    /// Selective receive: a job waits for the register answer, and one that holds a flight also for every older flight
-    /// to be done. While the host reads its kept store (`reading`), what needs it waits ([`ClientIn::waits_for_kept`]).
-    fn runs_now(&self, registered: bool, reading: bool, posted: &Posted) -> bool {
-        match posted {
-            Posted::Job { flight: None, .. } => registered,
-            Posted::Job { flight: Some(number), .. } => registered && self.kernel.flights.is_front(*number),
-            Posted::In(message) => !(reading && message.waits_for_kept()),
-            _ => true,
-        }
+        let receives = state.receives();
+        state.inputs.any(|(_, posted)| receives.now(posted))
     }
 
     /// The host answered the register with `topology` (none: it has no host): name what the inputs begun before it
-    /// await on such a host beyond what they named, then post what waited for it.
+    /// await on such a host beyond what they named; what waited to be posted runs next.
     fn declared(&self, topology: Option<HostTopology>) {
-        let (beyond, unreleased) = {
+        let beyond = {
             let mut state = self.state.lock();
             state.registered = true;
-            (std::mem::take(&mut state.beyond), std::mem::take(&mut state.unreleased))
+            std::mem::take(&mut state.beyond)
         };
         if let Some(topology) = topology {
             for (input, awaiting) in beyond {
@@ -1053,7 +1083,6 @@ impl ClientPort {
                 }
             }
         }
-        self.release(unreleased);
     }
 
     /// Keep what input `input`, begun before the register answer, awaits beyond what it named on a host of each topology.
@@ -1069,7 +1098,7 @@ impl ClientPort {
         let mut state = self.state.lock();
         let ask = state.next_ask;
         state.next_ask += 1;
-        state.parked.insert(ask, Parked::Lazy { input, orbital, rest, open });
+        state.lazy.insert(ask, LazyWait { input, orbital, rest, open });
         state.outbox.push_back(ClientOut::ReadLazy { ask, file });
     }
 
@@ -1105,24 +1134,15 @@ impl ClientPort {
                     let mut state = self.state.lock();
                     state.asked = false;
                     state.beyond.clear();
-                    std::iter::from_fn(|| state.inputs.take_where(|(_, posted)| matches!(posted, Posted::Job { flight: None, .. })))
+                    std::iter::from_fn(|| state.inputs.take_where(|(_, posted)| matches!(posted, Posted::Job { .. })))
                         .map(|entry| entry.item)
                         .collect::<Vec<_>>()
                 };
                 self.out(ClientOut::failed_by(input, None, &e));
-                for (waiting, _) in unstarted {
-                    self.out(ClientOut::failed_by(waiting, None, &e));
-                }
-                loop {
-                    let front = {
-                        let mut state = self.state.lock();
-                        state
-                            .inputs
-                            .take_where(|(_, posted)| matches!(posted, Posted::Job { flight: Some(number), .. } if self.kernel.flights.is_front(*number)))
-                            .map(|entry| entry.item)
-                    };
-                    let Some((waiting, Posted::Job { flight: Some(number), .. })) = front else { break };
-                    self.kernel.flights.finish(number);
+                for (waiting, posted) in unstarted {
+                    if let Posted::Job { flight: Some(flight), .. } = posted {
+                        self.kernel.finish_flight(flight);
+                    }
                     self.out(ClientOut::failed_by(waiting, None, &e));
                 }
             }
@@ -1183,7 +1203,7 @@ impl ClientPort {
 
     /// The host read a lazy file: load its program and continue the navigation that waited on it.
     fn lazy_read(&self, input: u64, ask: u64, answer: LazyAnswer) {
-        let Some(Parked::Lazy { input: owner, orbital, mut rest, open }) = self.state.lock().parked.remove(&ask) else {
+        let Some(LazyWait { input: owner, orbital, mut rest, open }) = self.state.lock().lazy.remove(&ask) else {
             return self.out(ClientOut::failed(input, None, format!("a lazy read came for ask {ask}, which no navigation is waiting on")));
         };
         self.state.lock().prefetching.remove(&orbital);
@@ -1534,7 +1554,7 @@ impl ClientPort {
                 let trail = self.follow_trail(circuit, path, crumb);
                 let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
                 self.out(opening.page(&visit.params, history, left, trail));
-                self.release(entered.left);
+                self.release(input, entered.left);
                 self.mount(input, Some(path), crumb, &entered.seeds, Value::object(visit.params));
             }
             Err(e) => self.out(ClientOut::failed(input, None, e)),
@@ -1546,10 +1566,9 @@ impl ClientPort {
             Posted::In(message) => *message,
             Posted::Read { ask, answer } => return self.answered(input, ask, *answer),
             Posted::Registered(declared) => return self.registered_with(input, declared),
-            Posted::Job { flight, mut job } => {
-                let advance = job.advance(&self.kernel);
-                return self.stepped(input, flight, job, advance);
-            }
+            Posted::Job { flight, job } => return self.start(input, flight, job),
+            Posted::Release(left) => return self.post_release(left),
+            Posted::Answer { number, answer } => return self.settle_request(input, number, *answer),
             Posted::Reenter => {
                 let current = self.state.lock().pages.current.take();
                 return match current {
@@ -1629,7 +1648,7 @@ impl ClientPort {
                 Ok(entered) => {
                     let left = entered.left.iter().flat_map(|left| left.traits.iter().cloned()).collect();
                     self.out(ClientOut::Entered { input, seeds: entered.seeds, left });
-                    self.release(entered.left);
+                    self.release(input, entered.left);
                 }
                 Err(e) => self.out(ClientOut::failed(input, None, e)),
             },
@@ -1638,7 +1657,7 @@ impl ClientPort {
                     Some(key) => self.kernel.embedded.leave_mount(&key),
                     None => self.kernel.embedded.leave(),
                 };
-                self.release(left);
+                self.release(input, left);
                 self.out(ClientOut::done(input, Vec::new(), Vec::new()));
             }
             ClientIn::KeptPending => self.state.lock().kept_wait = Some((input, now_ms.saturating_add(KEPT_WAIT_MS))),
@@ -1675,10 +1694,14 @@ impl ClientPort {
                 let mut state = self.state.lock();
                 state.feed.stream = Stream::Open;
                 state.feed.refused_delay = FEED_REOPEN_MS;
+                state.requests.heard();
             }
             ClientIn::FeedClosed { refused } => self.feed_closed(refused, now_ms),
             ClientIn::Presence { away } => self.presence(away, now_ms),
-            ClientIn::FeedFrame { id, data } => self.feed_frame(input, id.as_deref(), &data),
+            ClientIn::FeedFrame { id, data } => {
+                self.state.lock().requests.heard();
+                self.feed_frame(input, id.as_deref(), &data);
+            }
             ClientIn::Answer { ask, answer } => {
                 let answer = match answer {
                     LegAnswer::Answered { status, body } => answer_of_leg(status, &body),
@@ -2022,24 +2045,20 @@ impl ClientPort {
                 }
             }
             FeedItem::Resync => {
-                // Holding no versioned record is holding no gap: the fold's own resync asks nothing then either.
-                let held = self.kernel.embedded.held_frames();
+                // The stream is the server's, so what it missed is the server's frames. Holding no versioned record is holding no
+                // gap: the fold's own resync asks nothing then either.
+                let mut held = self.kernel.embedded.held_frames();
+                held.retain(|record| record.at == LegResidence::Server);
                 if held.is_empty() {
                     self.out(ClientOut::done(input, Vec::new(), Vec::new()));
                     return;
                 }
                 let mounted = self.kernel.embedded.reseed_record().mounted;
-                let mut units: Vec<super::jobs::Unit> = held
+                let mut units: Vec<Unit> = held
                     .iter()
-                    .flat_map(|resync| {
-                        mounted.iter().map(|mounted| super::jobs::Unit::Resync {
-                            orbital: mounted.orbital.clone(),
-                            client_id: Some(resync.session.clone()),
-                            since: resync.since,
-                        })
-                    })
+                    .flat_map(|resync| mounted.iter().map(|mounted| Unit::Resync { orbital: mounted.orbital.clone(), resync: resync.clone() }))
                     .collect();
-                units.push(super::jobs::Unit::Rerender);
+                units.push(Unit::Rerender);
                 Ok(Job::new(Some(EventResponse { success: true, ..Default::default() }), units))
             }
         };
@@ -2050,61 +2069,220 @@ impl ClientPort {
     }
 
     fn answered(&self, input: u64, ask: u64, answer: Result<EventResponse, BridgeError>) {
-        let Some(parked) = self.state.lock().parked.remove(&ask) else {
-            self.out(ClientOut::failed(input, None, format!("an answer came for ask {ask}, which nothing is waiting on")));
-            return;
+        let lazy = self.state.lock().lazy.remove(&ask);
+        if let Some(LazyWait { input: owner, orbital, .. }) = lazy {
+            return self.out(ClientOut::failed(owner, None, format!("a leg answer came for the lazy read of {orbital}")));
+        }
+        let arrived = {
+            let mut state = self.state.lock();
+            let number = state.requests.arrived(ask, &answer);
+            number.and_then(|number| state.requests.out.get(&number).map(|sent| (number, sent.request.op, sent.sent_ns, sent.target.clone())))
         };
-        match parked {
-            Parked::Job { input: owner, number, mut job, sent_ns, target } => {
-                self.joined_by(&answer);
-                let outcome = if matches!(&answer, Ok(response) if response.success) { HopOutcome::Ok } else { HopOutcome::Failed };
-                let t_out_ns = sent_ns.and_then(|_| self.kernel.embedded.kernel().hop_clock());
-                self.kernel.hop(HopKind::Answer, job.op(), HopFacts { name: Some("leg"), t_in_ns: sent_ns, t_out_ns, outcome, declared_by: leg_transition(&target), ..Default::default() });
-                let advance = job.answered(&self.kernel, answer);
-                self.stepped(owner, number, job, advance);
-            }
-            Parked::Lazy { input: owner, orbital, .. } => {
-                self.out(ClientOut::failed(owner, None, format!("a leg answer came for the lazy read of {orbital}")));
-            }
-            Parked::Release { orbital, traits } => {
-                let refused = match answer {
-                    Ok(response) if response.success => None,
-                    Ok(response) => Some(response.error.unwrap_or_default()),
-                    Err(e) => Some(e.to_string()),
-                };
-                if let Some(error) = refused {
-                    tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, %orbital, ?traits, %error, "a page's release leg failed");
+        let Some((number, op, sent_ns, target)) = arrived else {
+            return self.out(ClientOut::failed(input, None, format!("an answer came for ask {ask}, which nothing is waiting on")));
+        };
+        let outcome = if matches!(&answer, Ok(response) if response.success) { HopOutcome::Ok } else { HopOutcome::Failed };
+        let t_out_ns = sent_ns.and_then(|_| self.kernel.embedded.kernel().hop_clock());
+        self.kernel.hop(HopKind::Answer, op, HopFacts { name: Some("leg"), t_in_ns: sent_ns, t_out_ns, outcome, declared_by: leg_transition(&target), ..Default::default() });
+        let mut state = self.state.lock();
+        let folds = state.requests.out.get(&number).is_some_and(|sent| sent.request.purpose.folds());
+        // A mount the revival waits for takes its turn when it fails too: one revival covers every request refused before it.
+        let revives = state.revivals.each().into_iter().any(|(_, revival)| revival.as_ref().is_some_and(|revival| revival.mounts.contains_key(&number)));
+        if folds && (revives || matches!(answer, Ok(_) | Err(BridgeError::SessionEnded(_)))) {
+            state.queue(input, Posted::Answer { number, answer: Box::new(answer) });
+            return;
+        }
+        drop(state);
+        // It folds nothing, so it has no turn to wait for.
+        self.settle_request(input, number, answer);
+    }
+
+    /// Request `number` is over with `answer`: its job folds it, a refused session is revived, a failure is reported.
+    fn settle_request(&self, input: u64, number: u64, answer: Answer) {
+        let removed = self.state.lock().requests.out.remove(&number);
+        let Some(Sent { request, .. }) = removed else {
+            return self.out(ClientOut::failed(input, None, format!("an answer came for request {number}, which nothing is waiting on")));
+        };
+        if !request.purpose.folds() {
+            let refused = match answer {
+                Ok(response) if response.success => None,
+                Ok(response) => Some(response.error.unwrap_or_default()),
+                Err(e) => Some(e.to_string()),
+            };
+            match (refused, request.purpose) {
+                (Some(error), Purpose::Release { traits }) => {
+                    tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %request.orbital, ?traits, %error, "a page's release leg failed");
                 }
+                (Some(error), _) => {
+                    tracing::warn!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %request.orbital, %error, "the host was not told of a lost request");
+                }
+                (None, _) => {}
+            }
+            return;
+        }
+        let to = request.to;
+        self.joined_by(to, &answer);
+        let mounted = answer.is_ok();
+        // A page's own mount the revival counted on: when it fails, the session is mounted by the plan.
+        let unmounted = {
+            let mut state = self.state.lock();
+            state.revivals.get_mut(to).as_mut().is_some_and(|revival| match revival.mounts.remove(&number) {
+                Some(orbital) if !mounted && matches!(request.purpose, Purpose::Job { .. }) => revival.orbitals.remove(&orbital),
+                _ => false,
+            })
+        };
+        match (answer, request.purpose) {
+            (Err(_), purpose) if request.retries.is_some_and(|left| left > 0) => {
+                self.send(Request { purpose, retries: request.retries.map(|left| left - 1), ..request });
+            }
+            (Err(BridgeError::SessionEnded(reason)), purpose @ Purpose::Job { .. }) if request.retries.is_none() => {
+                self.revive(vec![(Request { purpose, ..request }, reason)]);
+            }
+            (answer, Purpose::Job { input, ask }) => self.job_answered(input, to, &request.orbital, ask, answer),
+            (Ok(answer), Purpose::Reseed { fold_only_on_success }) => {
+                if answer.success || !fold_only_on_success {
+                    if let Err(e) = self.kernel.embedded.fold_answer(request.op, Arc::new(answer), Arc::default(), to) {
+                        self.revival_failed(to, BridgeError::Server(e));
+                    }
+                }
+            }
+            (Err(e), Purpose::Reseed { .. }) => self.revival_failed(to, e),
+            (_, Purpose::Release { .. } | Purpose::Tell) => {}
+        }
+        if unmounted {
+            let refused = self.state.lock().revivals.get_mut(to).as_mut().map(|revival| std::mem::take(&mut revival.refused)).unwrap_or_default();
+            self.revive(refused);
+        }
+        self.end_revival(to);
+    }
+
+    fn revival_failed(&self, at: LegResidence, error: BridgeError) {
+        if let Some(revival) = self.state.lock().revivals.get_mut(at) {
+            revival.failed.get_or_insert(error);
+        }
+    }
+
+    /// The kernel each of `refused` went to ended the session it was made under: mount there again what it needs that no
+    /// request out mounts already.
+    fn revive(&self, refused: Vec<(Request, String)>) {
+        for (request, reason) in refused {
+            tracing::info!(target: orbital_core_base::logging::ns::BRIDGE, orbital = %request.orbital, %reason, "session refused: mounting again");
+            let topology = match self.kernel.topology() {
+                Ok(topology) => topology,
+                Err(e) => {
+                    self.request_failed(request, e);
+                    continue;
+                }
+            };
+            let held = SessionHeld { orbital: request.orbital.clone(), entity_id: None, locale: request.leg.locale.clone() };
+            let (op, to) = (request.op, request.to);
+            let plan = plan_reseed(&self.kernel.embedded, &held, topology, to);
+            let mounts: Vec<_> = {
+                let mut state = self.state.lock();
+                let PortState { requests, revivals, .. } = &mut *state;
+                let revival = revivals.get_mut(to).get_or_insert_default();
+                revival.retries = plan.retries;
+                revival.refused.push((request, reason));
+                plan.legs.into_iter().filter(|reseed| revival.needs(requests, to, &reseed.orbital, reseed.leg.mount.as_deref().unwrap_or_default())).collect()
+            };
+            for reseed in mounts {
+                let purpose = Purpose::Reseed { fold_only_on_success: reseed.fold_only_on_success };
+                self.send(self.request(reseed.orbital, Box::new(reseed.leg), op, purpose));
             }
         }
     }
 
-    /// Post the legs that release the traits a page left, once the host answered the register; their answers fold
-    /// nothing, and a client with no host posts none.
-    fn release(&self, left: Vec<crate::embed::wire::Left>) {
-        let locale = self.kernel.embedded.kernel().viewer_locale();
-        let mut state = self.state.lock();
-        if !state.registered {
-            state.unreleased.extend(left.into_iter().map(|mut left| {
-                if left.leg.locale.is_none() {
-                    left.leg.locale = locale.clone();
+    /// Once the session at `at` is set up again, make the refused requests again and then what was made for it meanwhile.
+    fn end_revival(&self, at: LegResidence) {
+        let ended = self.state.lock().revivals.get_mut(at).take_if(|revival| revival.mounts.is_empty());
+        let Some(Revival { refused, made, retries, failed, .. }) = ended else { return };
+        for (mut request, reason) in refused {
+            match (&failed, retries.checked_sub(1)) {
+                (None, Some(left)) => {
+                    request.retries = Some(left);
+                    self.send(request);
                 }
-                left
-            }));
-            return;
-        }
-        if !self.kernel.online() {
-            return;
-        }
-        for crate::embed::wire::Left { orbital, traits, mut leg } in left {
-            if leg.locale.is_none() {
-                leg.locale = locale.clone();
+                (None, None) => self.request_failed(request, BridgeError::SessionEnded(reason)),
+                (Some(e), _) => self.request_failed(request, e.clone()),
             }
-            let ask = state.next_ask;
-            state.next_ask += 1;
-            state.parked.insert(ask, Parked::Release { orbital: orbital.clone(), traits });
-            state.outbox.push_back(ClientOut::Post { ask, orbital, leg: Box::new(leg) });
         }
+        for request in made {
+            self.send(request);
+        }
+    }
+
+    fn request_failed(&self, request: Request, error: BridgeError) {
+        if let Purpose::Job { input, ask } = request.purpose {
+            self.job_answered(input, request.to, &request.orbital, ask, Err(error));
+        }
+    }
+
+    /// When a request was lost and later ones wait for it at its kernel, let that kernel know it is not coming. Whether a
+    /// request is made for it: it is no input's, so nothing is told of it.
+    fn tell_lost(&self) -> bool {
+        let Some((at, orbital)) = self.state.lock().requests.untold() else { return false };
+        let embedded = &self.kernel.embedded;
+        let session = embedded.client_id().to_string();
+        let since = embedded.held_frames().into_iter().find(|held| held.session == session && held.at == at).map_or(0, |held| held.since);
+        let mut leg = resync_leg(embedded, &FramesResync { session, since, at });
+        leg.locale = embedded.kernel().viewer_locale();
+        self.send(self.request(orbital, Box::new(leg), None, Purpose::Tell));
+        true
+    }
+
+    fn request(&self, orbital: String, leg: Box<EventRequest>, op: Option<OpId>, purpose: Purpose) -> Request {
+        Request { to: self.kernel.embedded.leg_destination(&leg), orbital, leg, op, purpose, retries: None }
+    }
+
+    /// Make the legs that release the traits a page left; their answers fold nothing.
+    fn release(&self, input: u64, left: Vec<crate::embed::wire::Left>) {
+        let locale = self.kernel.embedded.kernel().viewer_locale();
+        for mut left in left {
+            if left.leg.locale.is_none() {
+                left.leg.locale = locale.clone();
+            }
+            if self.posts_now() {
+                self.post_release(left);
+            } else {
+                self.state.lock().queue(input, Posted::Release(left));
+            }
+        }
+    }
+
+    /// Post one release leg; a client with no host posts none.
+    fn post_release(&self, left: crate::embed::wire::Left) {
+        if self.kernel.online() {
+            self.send(self.request(left.orbital, Box::new(left.leg), None, Purpose::Release { traits: left.traits }));
+        }
+    }
+
+    /// Post `request` now, in the next place. While its kernel's session is being set up again it waits for that, unless it
+    /// is what sets the session up or what tells the kernel of a loss.
+    fn send(&self, mut request: Request) {
+        {
+            let mut state = self.state.lock();
+            let goes_ahead = matches!(request.purpose, Purpose::Reseed { .. } | Purpose::Tell);
+            if let Some(revival) = state.revivals.get_mut(request.to).as_mut().filter(|_| !goes_ahead) {
+                return revival.made.push(request);
+            }
+        }
+        let sent_ns = self.kernel.embedded.kernel().hop_clock();
+        if let Some(op) = request.op {
+            request.leg.client_ref = Some(format!("{}:{}", crate::kernel::live_boot_id(), op.number()));
+        }
+        let target = sent_ns.and_then(|_| request.leg.target_trait.clone().map(|trait_name| (trait_name, request.leg.event.clone())));
+        self.kernel.hop(HopKind::Ask, request.op, HopFacts { name: Some("leg"), t_in_ns: sent_ns, declared_by: leg_transition(&target), ..Default::default() });
+        let mut state = self.state.lock();
+        let ask = state.next_ask;
+        state.next_ask += 1;
+        let (number, sent) = state.requests.post(ask, request, sent_ns, target);
+        let (to, orbital, leg) = (sent.request.to, sent.request.orbital.clone(), sent.request.leg.clone());
+        if matches!(sent.request.purpose, Purpose::Reseed { .. }) {
+            if let Some(revival) = state.revivals.get_mut(to) {
+                revival.mounts.insert(number, orbital.clone());
+            }
+        }
+        state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
     }
 
     fn dispatch(&self, input: u64, trait_name: &str, entity_id: Option<&str>, event: &str, payload: Value) {
@@ -2122,64 +2300,87 @@ impl ClientPort {
         }
     }
 
-    /// Put `input`'s job in its flight's place, or run it now when it waits for no flight.
+    /// Run `input`'s job, behind those made before it; it settles `flight`.
     fn enqueue(&self, input: u64, flight: Option<&Arc<Flight>>, job: Job) {
-        let mut job = Box::new(job);
         let locale = self.kernel.embedded.kernel().viewer_locale();
         self.state.lock().locales.insert(input, locale);
         if let Some(op) = job.op() {
             self.state.lock().ops.insert(input, op);
         }
-        match flight {
-            Some(flight) => {
-                if let Err(e) = self.kernel.flights.claim(flight) {
-                    self.out(ClientOut::failed_by(input, None, &e));
-                    return;
-                }
-                self.state.lock().queue(input, Posted::Job { flight: Some(flight.number), job });
-            }
-            None => {
-                let mut state = self.state.lock();
-                if !state.registered {
-                    state.queue(input, Posted::Job { flight: None, job });
-                    return;
-                }
-                drop(state);
-                let advance = job.advance(&self.kernel);
-                self.stepped(input, None, job, advance);
+        if let Some(flight) = flight {
+            if let Err(e) = self.kernel.flights.claim(flight) {
+                self.out(ClientOut::failed_by(input, None, &e));
+                return;
             }
         }
+        let flight = flight.map(|flight| flight.number);
+        if self.posts_now() {
+            return self.start(input, flight, Box::new(job));
+        }
+        self.state.lock().queue(input, Posted::Job { flight, job: Box::new(job) });
     }
 
-    fn stepped(&self, input: u64, number: Option<u64>, mut job: Box<Job>, advance: Advance) {
+    /// Whether what is made now is posted now: the register is answered and nothing made before it still waits. What it
+    /// already folded paints before any later answer does.
+    fn posts_now(&self) -> bool {
+        let state = self.state.lock();
+        state.registered && !state.inputs.any(|(_, posted)| matches!(posted, Posted::Job { .. } | Posted::Release(_)))
+    }
+
+    fn start(&self, input: u64, flight: Option<u64>, mut job: Box<Job>) {
+        let advance = job.advance(&self.kernel);
+        self.stepped(input, flight, job, advance);
+    }
+
+    /// `orbital`'s answer to what `input`'s job asked the kernel at `from`.
+    fn job_answered(&self, input: u64, from: LegResidence, orbital: &str, ask: Ask, answer: Answer) {
+        let waiting = self.state.lock().jobs.remove(&input);
+        let Some((flight, mut job)) = waiting else {
+            return self.out(ClientOut::failed(input, None, format!("an answer of {orbital} came for a job that is over")));
+        };
+        let advance = job.answered(&self.kernel, from, orbital, ask, answer);
+        self.stepped(input, flight, job, advance);
+    }
+
+    fn stepped(&self, input: u64, flight: Option<u64>, mut job: Box<Job>, advance: Advance) {
         for response in job.take_folded() {
             self.out(ClientOut::Folded { input, response: Box::new(response) });
         }
         match advance {
-            Advance::Post { orbital, mut leg } => {
+            Advance::Post(posts) => {
                 let op = job.op();
-                let sent_ns = self.kernel.embedded.kernel().hop_clock();
-                if let Some(op) = op {
-                    leg.client_ref = Some(format!("{}:{}", crate::kernel::live_boot_id(), op.number()));
+                let locale = {
+                    let mut state = self.state.lock();
+                    state.jobs.insert(input, (flight, job));
+                    state.locales.get(&input).cloned().flatten()
+                };
+                for Post { orbital, mut leg, ask } in posts {
+                    if leg.locale.is_none() {
+                        leg.locale = locale.clone();
+                    }
+                    self.send(self.request(orbital, leg, op, Purpose::Job { input, ask }));
                 }
-                let target = sent_ns.and_then(|_| leg.target_trait.clone().map(|trait_name| (trait_name, leg.event.clone())));
-                self.kernel.hop(HopKind::Ask, op, HopFacts { name: Some("leg"), t_in_ns: sent_ns, declared_by: leg_transition(&target), ..Default::default() });
-                let mut state = self.state.lock();
-                if leg.locale.is_none() {
-                    leg.locale = state.locales.get(&input).cloned().flatten();
-                }
-                let ask = state.next_ask;
-                state.next_ask += 1;
-                state.parked.insert(ask, Parked::Job { input, number, job, sent_ns, target });
-                state.outbox.push_back(ClientOut::Post { ask, orbital, leg });
             }
             Advance::Done(done) => {
-                if let Some(number) = number {
-                    self.kernel.flights.finish(number);
+                if let Some(flight) = flight {
+                    self.kernel.finish_flight(flight);
                 }
                 self.out(match done {
                     Ok(responses) => ClientOut::done(input, responses, job.take_surfaced()),
-                    Err(e) => ClientOut::failed_by(input, job.failed_on().map(str::to_string), &e),
+                    Err(e) => {
+                        let mut failed = ClientOut::failed_by(input, job.failed_on().map(str::to_string), &e);
+                        if let ClientOut::Failed { message, .. } = &mut failed {
+                            for (orbital, e) in job.also_failed() {
+                                message.push_str("; ");
+                                if let Some(orbital) = orbital {
+                                    message.push_str(orbital);
+                                    message.push_str(": ");
+                                }
+                                message.push_str(&e.to_string());
+                            }
+                        }
+                        failed
+                    }
                 });
             }
         }
@@ -2208,8 +2409,12 @@ impl ClientPort {
         }
     }
 
-    /// What a leg's answer says of the session: an accepted one means the host has it, `SESSION_ENDED` that it does not.
-    fn joined_by(&self, answer: &Result<EventResponse, BridgeError>) {
+    /// What the answer of the kernel at `from` says of the session the live stream joins, the server's: an accepted one
+    /// means the server has it, `SESSION_ENDED` that it does not.
+    fn joined_by(&self, from: LegResidence, answer: &Result<EventResponse, BridgeError>) {
+        if from != LegResidence::Server {
+            return;
+        }
         let mut state = self.state.lock();
         match answer {
             Ok(_) => state.feed.joined = true,
@@ -2222,7 +2427,11 @@ impl ClientPort {
     fn open_feed(&self) {
         let mut state = self.state.lock();
         let registering = state.asked && !state.registered;
-        let on_its_way = registering || state.kept_wait.is_some() || !state.parked.is_empty() || state.inputs.any(|_| true);
+        let on_its_way = registering
+            || state.kept_wait.is_some()
+            || !state.lazy.is_empty()
+            || !state.requests.out.is_empty()
+            || state.inputs.any(|(_, posted)| !matches!(posted, Posted::Release(_)));
         let feed = &mut state.feed;
         if !feed.wanted || feed.paused || (!feed.joined && on_its_way) || feed.stream != Stream::Closed || feed.reopen.is_some() {
             return;
@@ -2307,11 +2516,19 @@ mod tests {
         port.next_input().map(|(input, _)| input)
     }
 
+    fn requested(state: &mut PortState, input: u64) -> u64 {
+        let purpose = Purpose::Reseed { fold_only_on_success: true };
+        let request = Request { to: LegResidence::Server, orbital: "Items".into(), leg: Box::default(), op: None, purpose, retries: None };
+        state.requests.post(input, request, None, None).0
+    }
+
+    fn answer(number: u64) -> Posted {
+        Posted::Answer { number, answer: Box::new(Ok(EventResponse::default())) }
+    }
+
     #[test]
     fn client_inputs_run_by_the_one_pick_rule() {
         let port = port();
-        let _first = port.kernel.flights.open(1, false);
-        let _second = port.kernel.flights.open(2, false);
         {
             let mut state = port.state.lock();
             state.registered = true;
@@ -2320,31 +2537,37 @@ mod tests {
             state.queue(12, job(Some(1)));
             state.queue(13, job(None));
             let ranks: Vec<(String, u8)> = state.inputs.rows(|(input, _)| Some(input.to_string())).into_iter().map(|(name, rank, _)| (name, rank)).collect();
-            let expected: Vec<(String, u8)> = [("13", 0), ("11", 1), ("12", 1), ("10", 2)].iter().map(|(name, rank)| (name.to_string(), *rank)).collect();
+            let expected: Vec<(String, u8)> = [("11", 0), ("12", 0), ("13", 0), ("10", 1)].iter().map(|(name, rank)| (name.to_string(), *rank)).collect();
             assert_eq!(ranks, expected);
         }
-        assert_eq!(taken(&port), Some(13));
-        assert_eq!(taken(&port), Some(12), "the front flight folds first, though its job arrived later");
-        assert_eq!(taken(&port), Some(10));
-        assert_eq!(taken(&port), None);
-        port.kernel.flights.finish(1);
-        assert_eq!(taken(&port), Some(11));
+        let ran: Vec<u64> = std::iter::from_fn(|| taken(&port)).collect();
+        assert_eq!(ran, [11, 12, 13, 10], "jobs in the order they were made, then new inputs");
     }
 
     #[test]
-    fn control_a_non_front_flight_job_waits() {
+    fn control_an_answer_waits_for_the_requests_posted_before_its_own() {
         let port = port();
-        let _first = port.kernel.flights.open(1, false);
-        let _second = port.kernel.flights.open(2, false);
-        {
+        let first = {
             let mut state = port.state.lock();
-            state.registered = true;
-            state.queue(10, job(Some(2)));
-        }
+            let first = requested(&mut state, 1);
+            let second = requested(&mut state, 2);
+            state.queue(10, answer(second));
+            first
+        };
         assert!(!port.has_runnable_input());
         assert_eq!(taken(&port), None);
-        port.kernel.flights.finish(1);
-        assert!(port.has_runnable_input());
+        port.state.lock().queue(11, answer(first));
+        assert_eq!(taken(&port), Some(11));
+        port.state.lock().requests.out.remove(&first);
+        assert_eq!(taken(&port), Some(10));
+    }
+
+    #[test]
+    fn control_a_job_waits_for_the_register_answer() {
+        let port = port();
+        port.state.lock().queue(10, job(None));
+        assert!(!port.has_runnable_input());
+        port.state.lock().registered = true;
         assert_eq!(taken(&port), Some(10));
     }
 

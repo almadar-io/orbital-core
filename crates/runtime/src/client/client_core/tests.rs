@@ -333,6 +333,46 @@ fn a_viewer_change_opens_the_page_the_kernel_names() {
     assert_eq!(core.current_page.as_deref(), Some("Vault"));
 }
 
+/// EXEC-CONC-8 on a native host: every leg made is handed out at once, and the host answers them in any order.
+#[test]
+fn a_native_host_has_several_legs_open_and_answers_them_in_any_order() {
+    struct Accepts;
+    impl crate::client::bridge::ServerBridge for Accepts {
+        fn send_event_with_options(&self, _: &str, _: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+            Ok(EventResponse { success: true, ..Default::default() })
+        }
+        fn send_request(&self, _: &str, _: &crate::effects::response::EventRequest) -> Result<EventResponse, BridgeError> {
+            Ok(EventResponse { success: true, ..Default::default() })
+        }
+    }
+    let schema: OrbitalSchema = from_json_value(&serde_json::json!({
+        "name": "SaveApp", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main",
+            "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+            "traits": [{ "name": "Saver", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SAVE", "effects": [["fetch", "Item", {}]] }] } }]
+        }]
+    }))
+    .unwrap();
+    let mut core = ClientCore::new(schema, Some(Arc::new(Accepts)));
+    core.run_blocking();
+    for _ in 0..3 {
+        core.post_control("SAVE", Some("Saver"), Value::Null).unwrap();
+    }
+    let calls = core.run();
+    assert_eq!(calls.iter().filter(|call| matches!(call.io, HostIo::Leg { .. })).count(), 3);
+    let bridge = core.bridge().unwrap();
+    for call in calls.into_iter().rev() {
+        core.answer(call.call(bridge.as_ref()));
+    }
+    assert!(core.run().is_empty(), "nothing is left to ask");
+    core.post_control("SAVE", Some("Saver"), Value::Null).unwrap();
+    let next = core.run();
+    let [HostCall { io: HostIo::Leg { leg, .. }, .. }] = next.as_slice() else { panic!("one leg goes") };
+    assert_eq!(leg.order.as_ref().map(|place| (place.number, place.floor)), Some((4, 4)), "every earlier one is answered");
+}
+
 /// A viewer signed in on `/vault`, a gated page of a program whose sign-in is the host's own screen.
 fn signed_in_at_vault() -> ClientCore {
     let mut program = serde_json::to_value(two_page_schema()).unwrap();
@@ -360,6 +400,20 @@ fn a_finished_sign_out_starts_a_fresh_client_that_asks_the_host_to_sign_in_again
     core.post(ClientIn::Credential { credential: crate::kernel::page_circuit::HostCredential::Held, subject: None });
     core.run_blocking();
     assert!(core.current_page.as_deref() == Some("Vault") && !core.page_main_contents().is_empty(), "signing in again leads back");
+}
+
+/// What a client asked and the host had not taken is sent all the same, through every restart before the host's next run.
+#[test]
+fn what_two_restarted_clients_had_asked_is_still_sent() {
+    let mut core = signed_in_at_vault();
+    let mut asked = Vec::new();
+    for _ in 0..2 {
+        core.leaving.push(HostCall { client: core.client().unwrap().to_string(), io: HostIo::Leg { ask: 0, orbital: "Main".into(), leg: Box::default() } });
+        asked.push(core.client().unwrap().to_string());
+        core.restart(None);
+    }
+    let sent: Vec<String> = core.run().into_iter().filter(|call| matches!(call.io, HostIo::Leg { .. })).map(|call| call.client).collect();
+    assert_eq!(sent, asked);
 }
 
 #[test]

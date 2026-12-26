@@ -129,9 +129,53 @@ struct Entry {
     while_visible: bool,
     /// Went off screen and has not been observed running since: the grid instants up to that observation are dropped.
     hidden: bool,
+    /// The last pass or wake question found no instance in a state it runs in (EXEC-TICK-1): no wake is named for it.
+    outside: bool,
 }
 
 impl Entry {
+    /// Whether a pass has taken the start of its grid; a `frame` tick has none.
+    fn captured(&self) -> bool {
+        matches!(self.schedule, Schedule::EveryPass) || self.last_ms.is_some()
+    }
+
+    /// Move the grid to `now_ms`: whether an instant of it has come since it was last moved. The first move only takes
+    /// the start.
+    fn advance(&mut self, now_ms: u64, calendar: &mut impl FnMut() -> Calendar) -> bool {
+        match &mut self.schedule {
+            Schedule::EveryPass => true,
+            Schedule::Interval { interval_ms, accumulated_ms } => match self.last_ms.replace(now_ms) {
+                None => false,
+                Some(last) => {
+                    *accumulated_ms += now_ms.saturating_sub(last);
+                    if *accumulated_ms >= *interval_ms {
+                        *accumulated_ms %= *interval_ms;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
+            Schedule::Cron { fields, accumulated_ms, last_fired_minute_key } => match self.last_ms.replace(now_ms) {
+                None => false,
+                Some(last) => {
+                    *accumulated_ms += now_ms.saturating_sub(last);
+                    if *accumulated_ms < CRON_CHECK_INTERVAL_MS {
+                        return false;
+                    }
+                    *accumulated_ms = 0;
+                    let at = calendar();
+                    if at.minute_key != *last_fired_minute_key && cron_matches(fields, at.minute, at.hour, at.day, at.month, at.weekday) {
+                        *last_fired_minute_key = at.minute_key;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
+        }
+    }
+
     /// Whether this tick is on screen, if it is `[visible]` (EXEC-TICK-4). The due pass and the next wake both read it, so
     /// no wake is named for a tick the pass would skip.
     fn visible(&self, away: bool, off_screen: &BTreeSet<String>) -> bool {
@@ -163,6 +207,8 @@ impl Entry {
     fn due_in(&self, now_ms: u64) -> (ClockKind, u64) {
         let left = |period: u64, accumulated: u64| match self.last_ms {
             None => 0,
+            // The instants that came while it was out of its states are dropped.
+            Some(last) if self.outside => period - (accumulated + now_ms.saturating_sub(last)) % period,
             Some(last) => period.saturating_sub(accumulated + now_ms.saturating_sub(last)),
         };
         match &self.schedule {
@@ -245,6 +291,7 @@ impl TickClock {
                         last_ms: None,
                         while_visible: tick.while_visible,
                         hidden: false,
+                        outside: false,
                     });
                 }
             }
@@ -274,6 +321,7 @@ impl TickClock {
                 entry.last_ms = was.last_ms;
             }
             entry.hidden = was.hidden && entry.while_visible;
+            entry.outside = was.outside;
         }
     }
 
@@ -348,13 +396,22 @@ impl TickClock {
     /// been captured by a pass, the rest of its phase for an interval, the rest of its once-a-second check for a cron;
     /// `None` when paused or nothing is declared. A pass earlier than this fires nothing, so a host need not wake sooner.
     pub fn next_due_in_ms(&mut self, now_ms: u64) -> Option<u64> {
-        self.next_due_among(now_ms, |_, _| true, |_, _| false)
+        self.next_due_among(now_ms, Calendar::local_now, |_, _| true, |_, _| true, |_, _| false)
     }
 
     /// [`Self::next_due_in_ms`] over the ticks that `runs` admits only, as [`Self::due_among`] passes them: a tick that
-    /// cannot fire never asks for a pass. An every-pass tick that `held` answers for names no wake, or the pass would be
-    /// due again at once until the hold ends; a held interval or cron tick keeps its instant.
-    pub fn next_due_among(&mut self, now_ms: u64, runs: impl Fn(&str, &str) -> bool, held: impl Fn(&str, &str) -> bool) -> Option<u64> {
+    /// cannot fire never asks for a pass. One that `in_state` does not hold of names no wake once its grid has started,
+    /// and the question that finds it back drops the instants that came meanwhile, so it names the next of its grid. An
+    /// every-pass tick that `held` answers for names no wake, or the pass would be due again at once until the hold ends;
+    /// a held interval or cron tick keeps its instant.
+    pub fn next_due_among(
+        &mut self,
+        now_ms: u64,
+        mut calendar: impl FnMut() -> Calendar,
+        runs: impl Fn(&str, &str) -> bool,
+        in_state: impl Fn(&str, &str) -> bool,
+        held: impl Fn(&str, &str) -> bool,
+    ) -> Option<u64> {
         if self.paused {
             return None;
         }
@@ -363,9 +420,18 @@ impl TickClock {
             .iter_mut()
             .filter(|entry| runs(entry.trait_name.as_str(), entry.tick_name.as_str()) && entry.visible(away, off_screen))
             .filter(|entry| !(matches!(entry.schedule, Schedule::EveryPass) && held(entry.trait_name.as_str(), entry.tick_name.as_str())))
-            .map(|entry| {
+            .filter_map(|entry| {
                 entry.rejoin(now_ms);
-                entry.due_in(now_ms).1
+                if entry.captured() {
+                    if !in_state(entry.trait_name.as_str(), entry.tick_name.as_str()) {
+                        entry.outside = true;
+                        return None;
+                    }
+                    if std::mem::take(&mut entry.outside) {
+                        entry.advance(now_ms, &mut calendar);
+                    }
+                }
+                Some(entry.due_in(now_ms).1)
             })
             .min()
     }
@@ -409,17 +475,19 @@ impl TickClock {
         now_ms: u64,
         calendar: impl FnMut() -> Calendar,
     ) -> DueTicks {
-        self.due_among(now_ms, calendar, |_, _| true)
+        self.due_among(now_ms, calendar, |_, _| true, |_, _| true)
     }
 
     /// [`Self::due`] over the ticks that `runs` admits only. A tick it does not (its trait is unmounted) neither fires
     /// nor accumulates; its timestamp is cleared, so a remount only captures it on the next pass. A `[visible]` tick off
-    /// screen does not fire and keeps its grid.
+    /// screen does not fire and keeps its grid, and so does one that `in_state` does not hold of: an instant of its grid
+    /// that comes while no instance is in a state it runs in is dropped (EXEC-TICK-1).
     pub fn due_among(
         &mut self,
         now_ms: u64,
         mut calendar: impl FnMut() -> Calendar,
         runs: impl Fn(&str, &str) -> bool,
+        in_state: impl Fn(&str, &str) -> bool,
     ) -> DueTicks {
         if self.paused {
             return Vec::new();
@@ -434,51 +502,11 @@ impl TickClock {
                 continue;
             }
             entry.rejoin(now_ms);
-            let fire = match &mut entry.schedule {
-                Schedule::EveryPass => true,
-                Schedule::Interval {
-                    interval_ms,
-                    accumulated_ms,
-                } => match entry.last_ms.replace(now_ms) {
-                    None => false,
-                    Some(last) => {
-                        *accumulated_ms += now_ms.saturating_sub(last);
-                        if *accumulated_ms >= *interval_ms {
-                            *accumulated_ms %= *interval_ms;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                },
-                Schedule::Cron {
-                    fields,
-                    accumulated_ms,
-                    last_fired_minute_key,
-                } => match entry.last_ms.replace(now_ms) {
-                    None => false,
-                    Some(last) => {
-                        *accumulated_ms += now_ms.saturating_sub(last);
-                        if *accumulated_ms < CRON_CHECK_INTERVAL_MS {
-                            false
-                        } else {
-                            *accumulated_ms = 0;
-                            let at = calendar();
-                            if at.minute_key != *last_fired_minute_key
-                                && cron_matches(
-                                    fields, at.minute, at.hour, at.day, at.month, at.weekday,
-                                )
-                            {
-                                *last_fired_minute_key = at.minute_key;
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    }
-                },
-            };
-            if fire {
+            let instant = entry.advance(now_ms, &mut calendar);
+            if instant || entry.outside {
+                entry.outside = !in_state(entry.trait_name.as_str(), entry.tick_name.as_str());
+            }
+            if instant && !entry.outside {
                 due.push(TickRef { trait_name: Shared::clone(&entry.trait_name), tick: Shared::clone(&entry.tick_name) });
             }
         }
@@ -839,6 +867,18 @@ mod tests {
             ["f"],
             "another trait's report does not gate it"
         );
+    }
+
+    // EXEC-TICK-1: a cron instant that comes while the trait is out of the tick's states is dropped, not kept for later.
+    #[test]
+    fn a_cron_minute_out_of_its_state_is_dropped_and_control_one_in_its_state_fires() {
+        for in_state in [false, true] {
+            let mut c = clock(json!([{ "name": "beat", "interval": "* * * * *", "effects": [["log", "tick"]] }]));
+            c.due(0, || cal(1, 0));
+            let at_minute = c.due_among(1_000, || cal(1, 0), |_, _| true, |_, _| in_state);
+            assert_eq!(names(at_minute).len(), usize::from(in_state));
+            assert!(c.due(2_000, || cal(1, 0)).is_empty(), "the same minute never fires later");
+        }
     }
 
     #[test]
