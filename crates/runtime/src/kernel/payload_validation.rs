@@ -8,8 +8,15 @@ use orbital_core_base::value::Value;
 use orbital_core_eval::evaluator::operators::arg_types::misfit_detail_of_shape;
 use std::collections::BTreeMap;
 
+/// A payload field's declared shape, and whether a value of it can hold an instant.
+#[derive(Debug)]
+pub(crate) struct CheckedShape {
+    pub(crate) declared: DeclaredShape,
+    instants: bool,
+}
+
 /// A payload field's declared shape, or why it has none.
-pub(crate) type FieldShape = Result<std::sync::Arc<DeclaredShape>, String>;
+pub(crate) type FieldShape = Result<std::sync::Arc<CheckedShape>, String>;
 
 /// One violation of an event's declared payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +113,7 @@ pub(crate) fn validate_with_shapes(event: &str, payload: &Value, schema: &[Paylo
                         continue;
                     }
                 };
-                if let Some(found) = misfit_detail_of_shape(value, &declared) {
+                if let Some(found) = misfit_detail_of_shape(value, &declared.declared) {
                     let mut failure = fail(if found.actual == "absent" {
                         PayloadFailureReason::Missing
                     } else if found.actual == "null" {
@@ -134,21 +141,30 @@ pub(crate) fn field_shape(
         .map(payload_view)
         .and_then(|shape| rows_inlined(shape, entity_row))
         .and_then(|shape| DeclaredShape::with_resolver(None, shape, |name: &str| Ok(resolve(name)?.map(payload_view))))
-        .map(std::sync::Arc::new)
+        .map(|declared| {
+            let instants = crate::kernel::row_intake::holds_instant_position(&declared.ty, &declared.named, &mut Default::default());
+            std::sync::Arc::new(CheckedShape { declared, instants })
+        })
         .map_err(|error| error.to_string())
 }
 
 /// `payload` with the instants its `schema` declares in the rendered form, or `None` when nothing changes. A field with
-/// no shape was already refused by the check.
+/// no shape was already refused by the check. A list or record is walked only when its declared type can hold an instant:
+/// a payload may carry a whole program.
 pub(crate) fn canonical_with_shapes(payload: &Value, schema: &[PayloadField], shape: &dyn Fn(&PayloadField) -> FieldShape) -> Option<Value> {
-    if !crate::kernel::row_intake::holds_uncanonical_instant(payload) {
-        return None;
-    }
     let fields = payload.as_object()?;
     let mut changed = None;
     for field in schema {
         let Some(value) = fields.get(&field.name) else { continue };
-        let Ok(declared) = shape(field) else { continue };
+        let nested = matches!(value, Value::Array(_) | Value::Object(_));
+        if !nested && !crate::kernel::row_intake::holds_uncanonical_instant(value) {
+            continue;
+        }
+        let Ok(checked) = shape(field) else { continue };
+        if !checked.instants {
+            continue;
+        }
+        let declared = &checked.declared;
         if let Some(canonical) = crate::kernel::row_intake::canonical_instants(value, &declared.ty, &declared.named) {
             changed.get_or_insert_with(|| fields.clone()).insert(field.name.as_str().into(), canonical);
         }
@@ -376,6 +392,21 @@ mod tests {
         assert_eq!(check(json!("2026-10-29")).len(), 1);
         assert_eq!(check(json!("2026-10-29T02:30:00")).len(), 1);
         assert_eq!(format_payload_failures(&check(json!(0))), "Payload validation failed for event 'GO': n (wrong-type, expected instant)");
+    }
+
+    #[test]
+    fn declared_instants_are_rendered_at_any_depth_and_text_that_only_looks_like_one_is_left() {
+        let shape = |field: &PayloadField| field_shape(field, &|_| Ok(None), &|_| None);
+        let offset = "2026-10-29T02:30:00+02:00";
+        let schema = [field("at", "instant", false), field("times", "[instant]", false), field("notes", "[string]", false)];
+        let sent = payload(json!({ "at": offset, "times": [offset], "notes": [offset] }));
+        let rendered = canonical_with_shapes(&sent, &schema, &shape).expect("the declared instants change");
+        assert_eq!(
+            rendered,
+            payload(json!({ "at": "2026-10-29T00:30:00.000Z", "times": ["2026-10-29T00:30:00.000Z"], "notes": [offset] }))
+        );
+        assert_eq!(canonical_with_shapes(&rendered, &schema, &shape), None, "control: already rendered");
+        assert!(!shape(&schema[2]).expect("a shape").instants, "a list of text is never walked for instants");
     }
 
     #[test]

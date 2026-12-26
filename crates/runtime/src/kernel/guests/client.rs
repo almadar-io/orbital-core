@@ -31,18 +31,21 @@ pub(in crate::kernel) fn client_islands(schema: &OrbitalSchema, client: &Value) 
         .collect();
     let facts = orbital_core_eval::evaluator::islands::TypingFacts::default();
     let mut islands: Vec<orbital_core_base::ir::step::island::IslandSpec> = Vec::new();
-    for (orbital, held) in schema.orbitals.iter().enumerate() {
-        for (index, reference) in held.traits.iter().enumerate() {
-            if !reference.trait_name().is_some_and(|name| carried.contains(name)) {
-                continue;
-            }
-            for spec in orbital_core_eval::evaluator::islands::compiled_islands_of(schema, &facts, orbital, index) {
-                if islands.iter().all(|kept| kept.key != spec.key) {
-                    islands.push(spec);
+    // One scope for every trait's key: an expression the traits share is hashed once.
+    orbital_core_base::def_refs::digest_scope(|| {
+        for (orbital, held) in schema.orbitals.iter().enumerate() {
+            for (index, reference) in held.traits.iter().enumerate() {
+                if !reference.trait_name().is_some_and(|name| carried.contains(name)) {
+                    continue;
+                }
+                for spec in orbital_core_eval::evaluator::islands::compiled_islands_of(schema, &facts, orbital, index) {
+                    if islands.iter().all(|kept| kept.key != spec.key) {
+                        islands.push(spec);
+                    }
                 }
             }
         }
-    }
+    });
     match islands.is_empty() {
         true => Ok(Value::Null),
         false => orbital_core_base::value_serialize::to_canonical_value(&islands)

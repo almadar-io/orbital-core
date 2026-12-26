@@ -381,7 +381,7 @@ pub(crate) fn holds_uncanonical_instant(value: &Value) -> bool {
 }
 
 /// Whether [`canonical_instants_at`] can reach a `datetime`/`instant` position of `ty`.
-fn holds_instant_position<'a>(ty: &'a OirType, named: &'a BTreeMap<String, OirType>, seen: &mut BTreeSet<&'a str>) -> bool {
+pub(crate) fn holds_instant_position<'a>(ty: &'a OirType, named: &'a BTreeMap<String, OirType>, seen: &mut BTreeSet<&'a str>) -> bool {
     let mut at = |ty: &'a OirType| holds_instant_position(ty, named, seen);
     match ty {
         OirType::DateTime | OirType::Instant => true,

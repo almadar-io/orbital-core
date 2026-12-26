@@ -195,9 +195,6 @@ impl RuntimeKernel {
         let Some(declared) = program.trait_definitions.get(trait_name).and_then(|definition| definition.emits.as_deref()) else { return };
         for er in &mut result.effect_results {
             let Effect::Emit { event, payload } = &mut er.effect else { continue };
-            if !super::row_intake::holds_uncanonical_instant(payload) {
-                continue;
-            }
             let Some(schema) = declared.iter().find(|emit| &emit.event == event).and_then(|emit| emit.payload_schema.as_deref()) else {
                 continue;
             };
@@ -258,7 +255,6 @@ impl RuntimeKernel {
                 self.refusals.note(super::refusals::RefusalKind::EntryPayload);
                 Err(KernelError::PayloadInvalid(message))
             }
-            None if !super::row_intake::holds_uncanonical_instant(payload) => Ok(()),
             None => {
                 let program = self.program();
                 for (trait_name, event) in targets {
@@ -1036,7 +1032,7 @@ mod step_site_tests {
         assert!(turn.kernel().payload_rejection([("Board", "MOVE")], &wrong).is_some(), "control: a cached shape still refuses a wrong payload");
         let copy = turn.kernel().payload_shape("Board", &copied).unwrap();
         assert!(!Arc::ptr_eq(&first, &copy), "control: a field held elsewhere is shaped for itself");
-        assert_eq!(copy.ty, first.ty);
+        assert_eq!(copy.declared.ty, first.declared.ty);
     }
 
     #[test]

@@ -333,13 +333,16 @@ impl TraitCompiler for IslandCompiler {
 
 impl IslandCompiler {
     /// What the islands of the trait follow from: the trait, what its typing reads of the program (entities, named
-    /// types, expectations), the codegen version and the operator table.
+    /// types, expectations), the codegen version and the operator table. Expressions are written as their hashes, so
+    /// keys asked for inside one `digest_scope` hash an expression many traits hold once.
     fn key_in(&self, schema: &OrbitalSchema, facts: &TypingFacts, orbital: usize, trait_index: usize) -> Result<String, String> {
         let orbital = schema.orbitals.get(orbital).ok_or("no such orbital")?;
         let held = orbital.traits.get(trait_index).ok_or("no such trait")?;
         let table = operator_table_identity().ok_or("no operator table installed")?;
-        let key = (held, facts.digest(schema)?, orbital_core_codegen::VERSION, table);
-        orbital_core_base::def_refs::sha256_of(&key).map(|hash| orbital_core_base::codec::hex(&hash)).map_err(|e| e.to_string())
+        orbital_core_base::def_refs::digest_scope(|| {
+            let key = (held, facts.digest(schema)?, orbital_core_codegen::VERSION, table);
+            orbital_core_base::def_refs::sha256_of(&key).map(|hash| orbital_core_base::codec::hex(&hash)).map_err(|e| e.to_string())
+        })
     }
 
     fn compile_trait(&self, schema: &Arc<OrbitalSchema>, facts: &TypingFacts, orbital: usize, trait_index: usize) {
