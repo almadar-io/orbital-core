@@ -135,6 +135,11 @@ impl RuntimeKernel {
         self.route_pages().iter().map(|p| p.path.clone()).collect()
     }
 
+    /// The traits the registered route pages at `pattern` bind, listed or embedded.
+    pub(super) fn route_binds(&self, pattern: &str) -> Vec<String> {
+        self.route_pages().iter().filter(|page| page.path == pattern).flat_map(|page| page.traits.iter().chain(&page.embeds).cloned()).collect()
+    }
+
     /// The orbital and name of the page a mount that names no page and no route opens: the `[initial]` route page, else the first.
     pub(super) fn initial_route_page(&self) -> Option<(String, String)> {
         let pages = self.route_pages();
