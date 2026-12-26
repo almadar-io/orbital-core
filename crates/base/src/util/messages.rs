@@ -225,10 +225,15 @@ pub fn config_message_keys(schema: &crate::schema::OrbitalSchema) -> Vec<String>
         .orbitals
         .iter()
         .flat_map(|o| &o.traits)
-        .flat_map(|t| match t {
-            TraitReference::Inline(def) => def.config.iter().flatten(),
-            TraitReference::Reference { binding, .. } => binding.config.iter().flatten(),
-            TraitReference::Bound { binding, .. } => binding.config.iter().flatten(),
+        .flat_map(|t| {
+            let (own, body) = match t {
+                TraitReference::Inline(def) => (&def.config, None),
+                TraitReference::Reference { binding, .. } => (&binding.config, None),
+                // A use of a shared body holds only what it overrides: every other knob is the body's.
+                TraitReference::Bound { body, binding } => (&binding.config, body.config.as_ref()),
+            };
+            let kept = body.into_iter().flatten().filter(|(name, _)| !own.as_ref().is_some_and(|own| own.contains_key(*name)));
+            own.iter().flatten().chain(kept)
         })
         .chain(overrides);
     let mut keys = Vec::new();
@@ -871,6 +876,27 @@ mod catalog_tests {
               "content": ["i18n/t", "panel:hero.title"], "hint": ["i18n/t", "@config.label"] }]] }] })).expect("machine");
         let keys: Vec<String> = used_message_keys(&schema).unwrap().into_iter().collect();
         assert_eq!(keys, vec!["panel:begin", "panel:hero.title", "panel:season.spring", "panel:spring", "panel:summer", "panel:title"]);
+    }
+
+    #[test]
+    fn a_use_of_a_shared_body_uses_the_keys_the_body_holds_and_its_own_in_place_of_them() {
+        use crate::schema::{TraitBinding, TraitReference};
+        let mut schema = knob_schema();
+        assert!(qualify_config_message_keys(&mut schema, "panel").is_empty());
+        let TraitReference::Inline(body) = schema.orbitals[0].traits[0].clone() else { panic!("an inline trait") };
+        let whole = config_message_keys(&schema);
+        schema.orbitals[0].traits[0] = TraitReference::Bound { body: body.clone(), binding: Default::default() };
+        assert_eq!(config_message_keys(&schema), whole, "a use that overrides nothing uses the body's keys");
+
+        let (name, field) = body.config.iter().flatten().find(|(_, f)| message_key_paths(f) == [Vec::new()] && f.default.is_some()).expect("a key knob");
+        let replaced = serde_json::to_value(&field.default).unwrap();
+        let mut own = field.clone();
+        own.default = Some(from_json_value(&json!("panel:own")).expect("default"));
+        let binding = TraitBinding { config: Some([(name.clone(), own)].into_iter().collect()), ..Default::default() };
+        schema.orbitals[0].traits[0] = TraitReference::Bound { body, binding: std::sync::Arc::new(binding) };
+        let keys = config_message_keys(&schema);
+        assert!(keys.contains(&"panel:own".to_string()), "{keys:?}");
+        assert_eq!(keys.len(), whole.len(), "the replaced key {replaced} is not used: {keys:?}");
     }
 
     #[test]
