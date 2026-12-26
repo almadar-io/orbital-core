@@ -116,7 +116,7 @@ impl crate::kernel::Turn<'_> {
                     self.end_store_call(call.key());
                     return Err(error);
                 }
-                self.resolve_answered(&mut c, ask, seed, reply);
+                self.resolve_answered(&mut c, ask, call.key(), seed, reply);
                 continue;
             };
             let driven = match self.contain_dispatch(|| self.drive_resumable(driver)) {
@@ -168,7 +168,7 @@ impl crate::kernel::Turn<'_> {
                         c.store = Some(Box::new(StoreLeg { ask, driver: None, seed, call, round }));
                         continue;
                     };
-                    self.resolve_answered(&mut c, ask, seed, reply);
+                    self.resolve_answered(&mut c, ask, call.key(), seed, reply);
                 }
             }
         }
@@ -219,12 +219,10 @@ impl crate::kernel::Turn<'_> {
             .map_err(|e| DispatchError::Kernel(KernelError::Internal(e)))
     }
 
-    /// The driver's reply to a resolve's store ask, journaled as the asking step's answer or checked as a seed's.
-    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, seed: Option<String>, reply: super::store_park::CallReply) {
-        let answer = match reply {
-            Ok(outcomes) => self.store_reply(&ask, &outcomes),
-            Err(ended) => self.store_ended(&ask, ended.to_string()),
-        };
+    /// The driver's reply to a resolve's store ask, journaled as the asking step's answer or checked as a seed's. It names
+    /// the `call` that carried the ask, which another run's ask opened when this one shares it.
+    fn resolve_answered(&self, c: &mut ResolveContinuation, ask: crate::resumable::StoreAsk, call: &str, seed: Option<String>, reply: super::store_park::CallReply) {
+        let answer = self.store_answered(&crate::resumable::StoreAsk { key: call.to_string(), ..ask.clone() }, reply);
         match seed {
             Some(origin) => self.kernel().seed_landed(&ask, &answer, &origin),
             None => c.journal.push(Exchange::new(ask.request, answer)),

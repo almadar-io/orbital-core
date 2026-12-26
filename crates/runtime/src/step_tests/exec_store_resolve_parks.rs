@@ -59,9 +59,13 @@ struct Served {
 
 /// A kernel whose host defers every keyed, routed `os/*` ask and records it with its call site.
 fn served(defers: bool) -> Served {
+    served_with(program(defers))
+}
+
+fn served_with(schema: OrbitalSchema) -> Served {
     let store = Arc::new(InMemoryEntityCache::new()) as Arc<dyn EntitySource>;
     let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, store.clone(), Default::default());
-    kernel.register_schema(program(defers)).unwrap();
+    kernel.register_schema(schema).unwrap();
     let handles = Arc::new(orbital_core_runtime::os_host::OsHandles::default());
     let native = Arc::new(orbital_core_runtime::native_host::NativeHost::new(
         store,
@@ -166,4 +170,74 @@ fn control_an_immediately_answered_resolve_parks_for_its_frames_reply_and_is_don
         }
     }
     assert!(served.asked.lock().unwrap().is_empty());
+}
+
+/// `program(true)` whose driver also states a schema, so `Ticket`'s table is ensured, by host work, before it is read.
+fn ensured_program() -> OrbitalSchema {
+    let mut schema = serde_json::to_value(program(true)).unwrap();
+    let driver = &mut schema["orbitals"][1]["traits"][0];
+    driver["config"] = json!({ "queryCapabilities": { "type": "object", "default": { "leaves": ["compare"], "combinators": ["all"], "compareOps": ["=="], "orderableFields": { "kind": "every-field" }, "window": true, "exactTotal": true, "indexes": "runtime", "schema": true } } });
+    let machine = &mut driver["stateMachine"];
+    for event in ["ROWS_ENSURE_INDEXES", "ENSURED", "ROWS_QUERY"] {
+        machine["events"].as_array_mut().unwrap().push(json!({ "key": event, "name": event }));
+    }
+    machine["transitions"].as_array_mut().unwrap().extend([
+        json!({ "from": "ready", "to": "ready", "event": "ROWS_ENSURE_INDEXES",
+            "effects": [["os/wait", 7, { "key": "@payload.key", "emit": { "success": "ENSURED", "failure": "WAIT_FAILED" } }]] }),
+        json!({ "from": "ready", "to": "ready", "event": "ENSURED", "effects": [["emit", "ROWS_INDEXES_ENSURED", { "key": "@payload.key" }]] }),
+        json!({ "from": "ready", "to": "ready", "event": "ROWS_QUERY",
+            "effects": [["emit", "ROWS_PAGE", { "key": "@payload.key", "rows": [{ "id": "t1", "title": "from the driver" }], "total": 1 }]] }),
+    ]);
+    from_json_value(&schema).unwrap()
+}
+
+/// `resolves` driven to their ends side by side, the host answering every ask as it comes: how many rows each read.
+fn drive_together(served: &Served, mut open: Vec<ResolveProgress>) -> Vec<Result<usize, String>> {
+    let deadline = Instant::now() + BOUND;
+    let (mut answered, mut ended) = (0, Vec::new());
+    while !open.is_empty() {
+        assert!(Instant::now() < deadline, "a resolve never ended");
+        let next = served.asked.lock().unwrap().get(answered).cloned();
+        if let Some((key, site)) = next {
+            answered += 1;
+            let sink = Arc::clone(&served.sink);
+            std::thread::spawn(move || sink.complete(&site, &key, Ok(from_json_value(&json!({ "code": 0 })).unwrap()))).join().unwrap();
+        }
+        let mut waiting = Vec::new();
+        for progress in open {
+            match progress {
+                ResolveProgress::Done(page) => ended.push(Ok(page.rows.len())),
+                ResolveProgress::Await { continuation, requests } if continuation.reply_ready() => {
+                    assert!(requests.is_empty(), "{requests:?}");
+                    match served.kernel.program_turn().resume_resolve_rows(continuation, Vec::new()) {
+                        Ok(progress) => waiting.push(progress),
+                        Err(error) => ended.push(Err(error.to_string())),
+                    }
+                }
+                parked => waiting.push(parked),
+            }
+        }
+        open = waiting;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    ended
+}
+
+// EXEC-STORE-4: resolves that start while a table is being ensured share that one ensure, and each reads its answer: the
+// one that shared it is not told the table was never made.
+#[test]
+fn a_resolve_that_shares_another_runs_table_ensure_reads_its_answer() {
+    let served = served_with(ensured_program());
+    let first = start_on_a_thread(&served.kernel);
+    let _ensuring = deferred(&served, 0);
+    let second = start_on_a_thread(&served.kernel);
+    assert_eq!(served.asked.lock().unwrap().len(), 1, "the second resolve ensured the table for itself");
+    assert_eq!(drive_together(&served, vec![first, second]), vec![Ok(1), Ok(1)]);
+}
+
+#[test]
+fn control_a_resolve_that_ensures_the_table_itself_reads_its_rows() {
+    let served = served_with(ensured_program());
+    let only = start_on_a_thread(&served.kernel);
+    assert_eq!(drive_together(&served, vec![only]), vec![Ok(1)]);
 }
