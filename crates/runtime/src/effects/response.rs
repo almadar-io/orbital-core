@@ -288,7 +288,13 @@ impl RequestPlace {
     /// is refused before it is read whole still takes its place.
     pub fn stated(option: impl Fn(&str) -> Option<serde_json::Value>) -> Option<(String, Self)> {
         let client = option("clientId")?.as_str().filter(|client| !client.is_empty())?.to_string();
-        Some((client, from_json_value(&option("order")?).ok()?))
+        match from_json_value(&option("order").filter(|order| !order.is_null())?) {
+            Ok(place) => Some((client, place)),
+            Err(error) => {
+                tracing::debug!(target: orbital_core_base::logging::ns::BRIDGE, %client, %error, "a refused request states no readable place: its client tells of the loss");
+                None
+            }
+        }
     }
 }
 

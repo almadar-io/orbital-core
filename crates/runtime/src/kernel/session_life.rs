@@ -181,6 +181,9 @@ pub(super) struct SessionLives {
     /// Whether the last wake computed skipped a session past its expiry whose own work still ran.
     busy_expired: std::sync::atomic::AtomicBool,
     unconnected_expiry_ms: RwLock<Option<i64>>,
+    /// The opener of this guest follows it (`program/live { kind: "guest" }`): what any of its sessions is sent leaves on
+    /// that one stream, so none of them is unconnected.
+    followed: std::sync::atomic::AtomicBool,
     /// No lifetime whose process never began is idle from earlier than this; `i64::MAX` with none. A host that declares no
     /// unconnected expiry is woken by it alone, so no wake walks every lifetime.
     unbegun_from: std::sync::atomic::AtomicI64,
@@ -248,7 +251,7 @@ impl SessionLives {
         ended: Arc<RwLock<HashMap<String, EndedSession>>>,
         program: Arc<RwLock<Option<std::sync::Weak<RuntimeKernel>>>>,
     ) -> Self {
-        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), unbegun_from: std::sync::atomic::AtomicI64::new(i64::MAX), unbegun_sooner: std::sync::atomic::AtomicBool::new(false), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
+        Self { lives: Mutex::new(HashMap::new()), busy_expired: std::sync::atomic::AtomicBool::new(false), unconnected_expiry_ms: RwLock::new(None), followed: std::sync::atomic::AtomicBool::new(false), unbegun_from: std::sync::atomic::AtomicI64::new(i64::MAX), unbegun_sooner: std::sync::atomic::AtomicBool::new(false), pending: Default::default(), guests, mounts, views, tables, rows: std::sync::OnceLock::new(), ended, ended_at: Mutex::new(HashMap::new()), ended_expiry_ms: RwLock::new(Some(DEFAULT_ENDED_SESSION_EXPIRY_MS)), dropped_scratch: Mutex::new(HashMap::new()), held_scratch: Mutex::new(Default::default()), request_locales: Mutex::new(HashMap::new()), left_waiting: Mutex::new(HashMap::new()), program, ending: Mutex::new(HashMap::new()), ask_identities: Arc::default(), ask_calls: Arc::default() }
     }
 
     /// Link guest `handle` to the process `owner` that opened it.
@@ -427,7 +430,8 @@ impl SessionLives {
     }
 
     fn idle_bounds(&self) -> IdleBounds {
-        IdleBounds { unconnected: *self.unconnected_expiry_ms.read(), ended: *self.ended_expiry_ms.read() }
+        let followed = self.followed.load(std::sync::atomic::Ordering::Acquire);
+        IdleBounds { unconnected: self.unconnected_expiry_ms.read().filter(|_| !followed), ended: *self.ended_expiry_ms.read() }
     }
 
     /// Answer each request a session's end left unopened. Called off every lock.
@@ -745,7 +749,7 @@ impl SessionLives {
         if !self.busy_expired.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let Some(expiry) = *self.unconnected_expiry_ms.read() else { return false };
+        let Some(expiry) = self.idle_bounds().unconnected else { return false };
         let now = orbital_core_base::time_util::now_millis();
         self.lives.lock().get(session).is_some_and(|life| life.unconnected() && now.saturating_sub(life.idle_since_ms) >= expiry)
     }
@@ -956,6 +960,11 @@ impl RuntimeKernel {
     pub fn set_unconnected_session_expiry(&self, expiry: Option<std::time::Duration>) {
         *self.session_lives.unconnected_expiry_ms.write() = expiry.map(|expiry| i64::try_from(expiry.as_millis()).unwrap_or(i64::MAX));
         self.free_quiet_sessions();
+    }
+
+    /// The opener of this guest follows it from now until it closes it: no session of the guest is freed as unconnected.
+    pub(super) fn followed_by_opener(&self) {
+        self.session_lives.followed.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// How long an ended session's mark is kept (K4, G-ORBITAL-CORE-081): the longest a client may be away and still
@@ -1415,6 +1424,23 @@ mod tests {
         assert_eq!(kept.recv_timeout(std::time::Duration::from_secs(5)), Ok(Err("SESSION_ENDED")));
         assert_eq!(lives(&kernel), 0);
         assert_eq!(tombstone(&kernel, "ana"), None, "a session that never began leaves no ended mark");
+    }
+
+    #[test]
+    fn a_session_of_a_guest_its_opener_follows_is_not_unconnected() {
+        let quiet = |followed: bool| {
+            let kernel = program();
+            kernel.set_unconnected_session_expiry(Some(std::time::Duration::from_millis(20)));
+            if followed {
+                kernel.followed_by_opener();
+            }
+            drop(kernel.program_turn().admit_request(Some("ana"), true, false).expect("a mount sets a session up"));
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            kernel.free_quiet_sessions();
+            lives(&kernel)
+        };
+        assert_eq!(quiet(false), 0, "control: nothing follows it, so it is freed");
+        assert_eq!(quiet(true), 1);
     }
 
     #[test]

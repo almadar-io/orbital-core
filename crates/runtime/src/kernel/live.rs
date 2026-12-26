@@ -1364,7 +1364,7 @@ mod tests {
         let mut names: Vec<&str> = fields.keys().map(|key| key.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["id", "text", "type"]);
-        let text: serde_json::Value = serde_json::from_str(fields.get("text").and_then(Value::as_str).unwrap()).unwrap();
+        let text: serde_json::Value = orbital_core_base::json_value::from_json_str(fields.get("text").and_then(Value::as_str).unwrap()).unwrap();
         assert_eq!(text["response"]["states"]["Board"], "shown", "{text}");
     }
 

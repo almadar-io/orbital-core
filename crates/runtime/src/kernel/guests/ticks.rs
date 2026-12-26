@@ -38,7 +38,9 @@ impl crate::kernel::Turn<'_> {
     /// Admits this turn's session to follow the hosted guest `handle` with `program/live` (EXEC-CONC-7); a host polls
     /// [`RuntimeKernel::guest_live_pass`] only for a handle admitted here.
     pub fn follow_guest(&self, handle: &str) -> Result<(), String> {
-        self.guest(&Value::string(handle.to_string()), "program/live").map(drop).map_err(|refused| refused.error)
+        let session = self.guest(&Value::string(handle.to_string()), "program/live").map_err(|refused| refused.error)?;
+        session.kernel.followed_by_opener();
+        Ok(())
     }
 
     /// Every hop of the guest `handle`'s kernel since its open (`program/live { kind: "trace", guest }`): refused unless
