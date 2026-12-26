@@ -1293,7 +1293,7 @@ impl crate::kernel::Turn<'_> {
     /// trait first; its listeners fan out from that delivery.
     ///
     /// `already_delivered` filters only those reported emits (EXEC-DIST-10): a step the fold runs is a new
-    /// delivery even when its pair matches one the dispatch delivered, and the visit key bounds its cycles.
+    /// delivery even when its pair matches one the dispatch delivered, and the step caps bound its cycles.
     pub fn apply_server_response(
         &self,
         response: &EventResponse,
@@ -1467,7 +1467,6 @@ impl crate::kernel::Turn<'_> {
             }
         }
 
-        let mut visited = DispatchVisits::default();
         let mut fanned: Vec<CascadeItem> = Vec::new();
         let mut host_left: Vec<String> = Vec::new();
         // A delivered pair is the host's first copy of it, its echo; a later copy came from a step the browser never ran.
@@ -1493,7 +1492,6 @@ impl crate::kernel::Turn<'_> {
                     delivery: Arc::new(delivery_record_value(&ev.event, &payload, &source)),
                     source_payload: Arc::clone(&payload),
                     payload,
-                    payload_digest: None,
                     listen_guard: None,
                     fans_out: true,
                     repaint: None,
@@ -1547,7 +1545,6 @@ impl crate::kernel::Turn<'_> {
         self.run_cascade(
             RUNTIME_SINGLETON,
             fanned.into(),
-            &mut visited,
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;
@@ -1605,7 +1602,6 @@ impl crate::kernel::Turn<'_> {
         self.run_cascade(
             RUNTIME_SINGLETON,
             fanned.into(),
-            &mut DispatchVisits::default(),
             &mut DispatchMemory::default(),
             &mut outcomes,
         )?;

@@ -13,8 +13,6 @@ pub(crate) struct SentUnit {
     pub(in crate::kernel) item: CascadeItem,
     /// The `(trait, row)` the sender resolved the delivery's key to (P-058 L6): the instance a hold postpones it for.
     pub(in crate::kernel) at: Option<Box<(String, String)>>,
-    /// The sender's visits when it sent; the receiver's run continues from them.
-    pub(in crate::kernel) visited: orbital_core_eval::util::visit_key::DispatchVisits,
     /// The sender's settle-pass step count when it sent, and its dispatch's path memory (a shared prefix, never a copy of
     /// the logs): the receiver's `@prevEvents` and `@prevStates` and its delivery count go on from them (EXEC-QUEUE-5).
     pub(in crate::kernel) steps: usize,
@@ -50,7 +48,6 @@ impl SentUnit {
             trait_name: trait_name.to_string(),
             event: event.to_string(),
             payload: Arc::clone(&shared),
-            payload_digest: None,
             delivery: Arc::new(delivery),
             source_payload: shared,
             listen_guard: None,
@@ -64,7 +61,7 @@ impl SentUnit {
             own: false,
         };
         let at = row.map(|row| Box::new((trait_name.to_string(), row.to_string())));
-        SentUnit { item, at, visited: Default::default(), steps: 0, memory: Default::default(), context, ticket: None }
+        SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None }
     }
 
     /// A delivery of `trait_name` held at `row`, sent by no run, for a test of what a mailbox lets run.
@@ -75,7 +72,6 @@ impl SentUnit {
             trait_name: trait_name.to_string(),
             event: "WORK".to_string(),
             payload: Arc::clone(&null),
-            payload_digest: None,
             delivery: Arc::clone(&null),
             source_payload: null,
             listen_guard: None,
@@ -88,7 +84,7 @@ impl SentUnit {
             asker_row: None,
             own: false,
         };
-        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), visited: Default::default(), steps: 0, memory: Default::default(), context: Arc::default(), ticket: None }
+        SentUnit { item, at: Some(Box::new((trait_name.to_string(), row.to_string()))), steps: 0, memory: Default::default(), context: Arc::default(), ticket: None }
     }
 }
 

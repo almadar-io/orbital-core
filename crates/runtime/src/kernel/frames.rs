@@ -333,7 +333,7 @@ impl crate::kernel::Turn<'_> {
         });
     }
 
-    /// The `@entity` a step of `trait_name` would read now, for the cascade's visit key.
+    /// The `@entity` a step of `trait_name` would read now, as a value.
     pub(super) fn step_entity_view(&self, trait_name: &str, entity_id: &str) -> Value {
         self.step_frame(trait_name, entity_id).to_value()
     }

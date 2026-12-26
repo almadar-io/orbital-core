@@ -4,6 +4,7 @@
 mod armed_event_sessions;
 mod frame_browser_leg;
 mod frame_mounted_ticks;
+mod parked_tick_state;
 mod server_tick;
 mod session_tick_authority;
 mod tick_after_entry;

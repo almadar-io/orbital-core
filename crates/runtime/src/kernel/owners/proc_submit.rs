@@ -175,7 +175,7 @@ impl RuntimeKernel {
                     item.row = Some(at.1.clone());
                     item.listen_key = None;
                 }
-                let sent = SentUnit { item, at, visited: Default::default(), steps: 0, memory: Default::default(), context, ticket: None };
+                let sent = SentUnit { item, at, steps: 0, memory: Default::default(), context, ticket: None };
                 self.owners.mail(to, OwnerMessage::Deliver(Box::new(sent)));
             }
         }
@@ -203,7 +203,7 @@ impl RuntimeKernel {
                 continue;
             }
             let context = Arc::new(crate::kernel::viewer_dispatch::RunContext::detached().with_op(op));
-            let sent = SentUnit { item, at: None, visited: Default::default(), steps: 0, memory: Default::default(), context, ticket: None };
+            let sent = SentUnit { item, at: None, steps: 0, memory: Default::default(), context, ticket: None };
             self.owners.mail(ProcessId::Program, OwnerMessage::Deliver(Box::new(sent)));
         }
     }

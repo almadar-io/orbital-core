@@ -55,7 +55,6 @@ use orbital_core_eval::evaluator::Evaluator;
 use orbital_core_eval::state_machine::core::StateMachineCore;
 use orbital_core_eval::state_machine::manager::StateMachineManager;
 use orbital_core_eval::state_machine::types::{EventPayload, TraitState};
-use orbital_core_eval::util::visit_key::DispatchVisits;
 use orbital_core_base::sync::RwLock;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -257,8 +256,6 @@ struct CascadeItem {
     event: String,
     /// Shared across one fan-out's targets (G-ORBITAL-CORE-051); a delivery copies it only when processed.
     payload: Arc<Value>,
-    /// The digest of `payload` shared by one fan-out's targets, filled by the first delivery that visits.
-    payload_digest: Option<Arc<std::sync::OnceLock<u128>>>,
     delivery: Arc<Value>,
     /// The emit's own payload, which a listens `when` reads as `@payload`.
     source_payload: Arc<Value>,
@@ -269,7 +266,7 @@ struct CascadeItem {
     fans_out: bool,
     /// Set for a re-render of an embedded child under its composer's payload, not a delivery.
     repaint: Option<RepaintJob>,
-    /// The reply or failure an effect's completion fired: a distinct delivery, never skipped as a repeat.
+    /// The reply or failure an effect's completion fired: it is never postponed (EXEC-QUEUE-12).
     completion: bool,
     /// A listener's `per` clause, evaluated against `source_payload` when the delivery is processed.
     listen_key: Option<ListenKey>,
@@ -283,15 +280,6 @@ struct CascadeItem {
     asker_row: Option<Arc<str>>,
     /// The emitter's own arm for its emit: it steps the instance that emitted, in the session that step ran in.
     own: bool,
-}
-
-impl CascadeItem {
-    fn payload_digest(&self) -> u128 {
-        match &self.payload_digest {
-            Some(cell) => *cell.get_or_init(|| orbital_core_eval::util::visit_key::payload_digest(&self.payload)),
-            None => orbital_core_eval::util::visit_key::payload_digest(&self.payload),
-        }
-    }
 }
 
 /// The most deliveries one instance keeps postponed; a later one drops the oldest.

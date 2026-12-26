@@ -415,8 +415,8 @@ impl crate::kernel::Turn<'_> {
     /// runtime's EventBus. The target trait processes the event; then every trait whose
     /// `listens` matches `(event, source-trait)` processes its triggered event, and any
     /// `emit` effect fans out the same way. Returns one outcome per processed trait, in
-    /// dispatch order, so the caller merges their effects into a single response. A
-    /// `(trait, event, from, payload, frame)` visited-set bounds cycles (`DispatchVisits`).
+    /// dispatch order, so the caller merges their effects into a single response. Every delivery runs; the step
+    /// caps bound cycles (EXEC-QUEUE-4).
     ///
     /// This is the single dispatch entry point the client bridge and server route call —
     /// `process_event` is the single-trait primitive it builds on. Without this, a user
@@ -967,7 +967,7 @@ impl crate::kernel::Turn<'_> {
                             }
                             // The session keeps its turn while it waits (owner 2026-11-30, Q1).
                             let session = if parks {
-                                self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::called_instance(&parked.run).or_else(|| RuntimeKernel::route_instance(&parked.run, self.on_completion_turn())), Some(call.key()))
+                                self.hold_parked_turn(parked.run.context.session(), RuntimeKernel::suspended_instance(&parked.run), Some(call.key()))
                             } else {
                                 self.hold_session_turn(parked.run.context.session())
                             };
@@ -1256,7 +1256,7 @@ impl crate::kernel::Turn<'_> {
     }
 
     /// Run the delivery another owner sent this one along a crossing edge (EXEC-CONC-11), as its sender's dispatch goes on:
-    /// in the sender's context, from its stamp, visits and loop counters, a cascade of its own from there.
+    /// in the sender's context, from its stamp and loop counters, a cascade of its own from there.
     pub(crate) fn start_crossing(&self, sent: super::owners::SentUnit) -> Result<Progress<DispatchOutcomes>, DispatchError> {
         self.admit_entry()?;
         // The delivery is its sender's work: its run is built inside the sender's operation.

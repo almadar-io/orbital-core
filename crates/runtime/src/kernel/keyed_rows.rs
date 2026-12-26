@@ -251,7 +251,6 @@ impl crate::kernel::Turn<'_> {
             trait_name: trait_name.to_string(),
             event: event.to_string(),
             payload: Arc::clone(&shared),
-            payload_digest: None,
             delivery: Arc::new(crate::effects::response::delivery_record_value(event, payload, &self.kernel().emit_source(trait_name))),
             source_payload: shared,
             listen_guard: None,

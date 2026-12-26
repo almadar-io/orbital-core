@@ -291,7 +291,7 @@ fn embed_bubble_realizes_every_declared_host_transition_listener() {
 
 /// `Child` is embedded by `Host` (directly, or through `Mid` when `via_mid`); `Host` handles
 /// `REQUEST` from `idle` AND from `open`, so a second delivery is a real second transition
-/// (the seed run moves `idle -> open`, which changes the cascade's visit key). `route` is the
+/// (the seed run moves `idle -> open`). `route` is the
 /// host's `listens` array; `Other` is an unembedded sibling that can emit too.
 fn double_delivery_schema(route: serde_json::Value, via_mid: bool) -> OrbitalSchema {
     let host_embed = if via_mid { "trt_mid1" } else { "trt_child1" };

@@ -842,11 +842,6 @@ impl crate::kernel::Turn<'_> {
         self.own_mailbox().map(|mailbox| mailbox.process.clone())
     }
 
-    /// Whether this turn is the message of a completion: the route of a host's answer.
-    pub(crate) fn on_completion_turn(&self) -> bool {
-        self.mailbox().is_some_and(|mailbox| mailbox.kind == MessageKind::Completion)
-    }
-
     /// The scheduler place of the process this turn acts as; `None` for the program's, or for none.
     pub(crate) fn owner_index(&self) -> Option<usize> {
         match self.acting()? {

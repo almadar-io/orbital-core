@@ -69,77 +69,22 @@ pub fn held_programs() -> &'static HeldPrograms {
 /// The programs a receiver holds, by content hash: each parsed once, shared by every holder.
 #[derive(Default)]
 pub struct HeldPrograms {
-    by_digest: Mutex<HashMap<ProgramDigest, Held>>,
-    /// The last program held without its hash: hashing one serializes all of it, so it waits for a lookup.
-    unhashed: Mutex<Option<Arc<OrbitalSchema>>>,
-}
-
-/// A held program, and every other copy of it the table was handed: a runner of one of those still runs the program.
-struct Held {
-    program: Arc<OrbitalSchema>,
-    copies: Vec<std::sync::Weak<OrbitalSchema>>,
+    by_digest: Mutex<HashMap<ProgramDigest, Arc<OrbitalSchema>>>,
 }
 
 impl HeldPrograms {
     /// Holds `schema` and answers its hash; a program already held under that hash is kept as the one copy.
     pub fn hold(&self, schema: Arc<OrbitalSchema>) -> Result<ProgramDigest, ProgramRefError> {
         let digest = ProgramDigest::of(&schema).map_err(|e| ProgramRefError::Unhashable(e.to_string()))?;
-        let mut table = self.by_digest.lock().unwrap_or_else(|p| p.into_inner());
-        match table.get_mut(&digest) {
-            Some(held) if !Arc::ptr_eq(&held.program, &schema) => held.copies.push(Arc::downgrade(&schema)),
-            Some(_) => {}
-            None => {
-                table.insert(digest, Held { program: schema, copies: Vec::new() });
-            }
-        }
+        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).entry(digest).or_insert(schema);
         Ok(digest)
     }
 
-    /// Holds `schema` without hashing it now: the first lookup after does. One that does not serialize is not held,
-    /// and its sender, told `program-not-held`, sends it whole.
-    pub fn hold_unhashed(&self, schema: Arc<OrbitalSchema>) {
-        let mut slot = self.unhashed.lock().unwrap_or_else(|p| p.into_inner());
-        let earlier = slot.replace(schema);
-        self.hash_held(earlier);
-        drop(slot);
-    }
-
-    fn hash_held(&self, schema: Option<Arc<OrbitalSchema>>) {
-        if let Some(schema) = schema {
-            let _ = self.hold(schema);
-        }
-    }
-
-    fn hash_unhashed(&self) {
-        // The slot stays locked until its program is in the table, so a lookup on another thread never misses it in between.
-        let mut slot = self.unhashed.lock().unwrap_or_else(|p| p.into_inner());
-        let pending = slot.take();
-        self.hash_held(pending);
-        drop(slot);
-    }
-
     pub fn get(&self, digest: &ProgramDigest) -> Option<Arc<OrbitalSchema>> {
-        self.hash_unhashed();
-        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).get(digest).map(|held| Arc::clone(&held.program))
-    }
-
-    /// Lets go of every program only this table still holds: one no kernel runs and no holder shares. A later open by
-    /// its hash is then refused `program-not-held`, and the sender sends it whole (G-ORBITAL-CORE-377). Only for a table
-    /// whose runners keep the `Arc` they run (the browser module's); a runner that clones its program out would lose it.
-    pub fn release_unrun(&self) {
-        let mut unhashed = self.unhashed.lock().unwrap_or_else(|p| p.into_inner());
-        if unhashed.as_ref().is_some_and(|schema| Arc::strong_count(schema) == 1) {
-            *unhashed = None;
-        }
-        drop(unhashed);
-        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, held| {
-            held.copies.retain(|copy| copy.strong_count() > 0);
-            Arc::strong_count(&held.program) > 1 || !held.copies.is_empty()
-        });
+        self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).get(digest).map(Arc::clone)
     }
 
     pub fn len(&self) -> usize {
-        self.hash_unhashed();
         self.by_digest.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
@@ -232,18 +177,6 @@ mod tests {
     }
 
     #[test]
-    fn a_program_held_without_its_hash_is_found_by_it_and_a_later_one_keeps_the_earlier() {
-        let held = HeldPrograms::default();
-        held.hold_unhashed(program("one"));
-        held.hold_unhashed(program("two"));
-        for name in ["one", "two"] {
-            assert!(held.get(&ProgramDigest::of(&program(name)).unwrap()).is_some(), "{name}");
-        }
-        assert!(held.get(&ProgramDigest::of(&program("three")).unwrap()).is_none(), "control: never held");
-        assert_eq!(held.len(), 2);
-    }
-
-    #[test]
     fn a_program_reference_round_trips_the_wire_and_a_malformed_one_is_refused() {
         let schema = program("one");
         let held = ProgramRef::Held(ProgramDigest::of(&schema).unwrap());
@@ -262,42 +195,5 @@ mod tests {
         let err = ProgramRef::Held(digest).resolve(&HeldPrograms::default()).unwrap_err();
         assert_eq!(err, ProgramRefError::NotHeld(digest));
         assert!(err.to_string().starts_with("program-not-held"));
-    }
-
-    #[test]
-    fn a_program_no_holder_shares_is_let_go_and_one_still_run_is_kept() {
-        let held = HeldPrograms::default();
-        let run = program("run");
-        let (kept, gone) = (held.hold(Arc::clone(&run)).unwrap(), held.hold(program("closed")).unwrap());
-        held.hold_unhashed(program("unhashed"));
-        held.release_unrun();
-        assert!(held.get(&kept).is_some(), "a program a kernel still runs stays held");
-        assert!(held.get(&gone).is_none(), "a program no kernel runs is let go");
-        assert_eq!(held.len(), 1, "an unhashed program no one runs is let go too");
-    }
-
-    #[test]
-    fn a_second_copy_of_a_held_program_still_run_keeps_it_held_after_the_first_closes() {
-        let held = HeldPrograms::default();
-        let first = program("twice");
-        let second = program("twice");
-        let digest = held.hold(Arc::clone(&first)).unwrap();
-        held.hold(Arc::clone(&second)).unwrap();
-        drop(first);
-        held.release_unrun();
-        assert!(held.get(&digest).is_some(), "a kernel running the second copy still runs the program");
-        drop(second);
-        held.release_unrun();
-        assert!(held.get(&digest).is_none(), "control: once no copy runs, it is let go");
-    }
-
-    #[test]
-    fn control_a_program_let_go_resolves_again_when_sent_whole() {
-        let held = HeldPrograms::default();
-        let digest = held.hold(program("again")).unwrap();
-        held.release_unrun();
-        assert!(matches!(ProgramRef::Held(digest).resolve(&held), Err(ProgramRefError::NotHeld(_))));
-        let back = ProgramRef::Whole(program("again")).resolve(&held).unwrap();
-        assert_eq!(ProgramDigest::of(&back).unwrap(), digest);
     }
 }

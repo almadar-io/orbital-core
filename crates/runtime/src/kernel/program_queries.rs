@@ -285,7 +285,6 @@ impl crate::kernel::Turn<'_> {
         for item in &mut out {
             item.payload = Arc::new(with_listener(&item.payload, &item.trait_name));
             item.source_payload = Arc::new(with_listener(&item.source_payload, &item.trait_name));
-            item.payload_digest = None;
         }
         Ok((Some(page), out.into()))
     }

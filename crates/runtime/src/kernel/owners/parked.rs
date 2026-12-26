@@ -454,9 +454,9 @@ impl crate::kernel::Turn<'_> {
         Some(pool.hold(process))
     }
 
-    /// [`Self::hold_parked_owner`] for a turn that parks, and, for a called unit's (`instance`), that unit's own instance
+    /// [`Self::hold_parked_owner`] for a turn that parks, and the `instance` its suspended step or called unit stands on
     /// besides (P-058 L2): a call to it waits too, so its replay steps the state it suspended on. `waits_on` is the store
-    /// call it parks on. A host's answer's route parked inside a step on its store read holds its own site the same way.
+    /// call it parks on.
     pub(crate) fn hold_parked_turn(&self, session: Option<&str>, instance: Option<(String, String)>, waits_on: Option<&str>) -> Option<SessionCallTurn> {
         let mut held = self.hold_parked_owner(session)?;
         let strict = match (instance, &held.process, waits_on) {

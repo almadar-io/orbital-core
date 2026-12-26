@@ -666,7 +666,7 @@ impl crate::kernel::Turn<'_> {
             }
             match result {
                 // A scheduler turn that spent its budget ends at this unit boundary; the dispatch goes on as its owner's
-                // next turn, its worklist, visits and memory in the continuation (P5-1b).
+                // next turn, its worklist and memory in the continuation (P5-1b).
                 Ok(Flow::More) if !row_due && crate::kernel::scheduler::spend_unit() => {
                     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                     self.schedule_note("turn-yield");

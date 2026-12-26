@@ -1079,6 +1079,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
+  2026-12-25: the line also bypasses the persistence port's once-only notice and repeats on every step replay (`effects/executor/persist_batch.rs:11-14`; `PersistenceHandler` has no notice method).
 - **G-ORBITAL-CORE-689** [mechanical] — A client-supplied `runTick` names a trait that the page-access gate never reads. Owner: orbital-core runtime (the gate in `open_request`). Symptom (by reading, not reproduced): the trait named by `runTick` is not checked against the viewer's pages; `runTick` is host-only for `program/dispatch`, so it is not reachable through std-http-dispatch. Other client doors were not checked. Reproduction: none run. Prevention rung: none in validate; an exec_dist refusal test beside `server_page_access_reach`.
   Pillar: 3. Severity: high.
   Root cause: one-off.
@@ -1099,7 +1100,72 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: observed.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-695`
+- **G-ORBITAL-CORE-695** [architectural] — Two sign-up shapes answer no user: M1 (create the identity row and sign in within one parking step) and M2 (create, fetch, then sign in). Owner: orbital-core runtime (identity). Symptom: the request does not answer signed in as the row it created; no shipped flow uses either shape. Reproduction: red tests held in scratch `wave-1225bh/held-red-tests-M1-M2.rs.txt` (`a_step_that_creates_its_identity_row_and_signs_in_at_once_answers_signed_in`, `a_run_that_creates_then_fetches_its_identity_row_then_signs_in_answers_signed_in`). Prevention rung: none in validate; those two tests.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-696** [mechanical] — EXEC-TRACE-5 (a failure names its failure route) and EXEC-TRACE-8 (a hop holds no values) are cited by no test, and "exactly one tick hop" per firing is unproven (`a_traced_clients_tick_is_one_operation_of_its_own` does not assert it). Owner: orbital-core runtime tests. Symptom: a regression in any of the three would pass. Reproduction: search the tests for the two rule ids. Prevention rung: (3) a test for each.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-697** [mechanical] — The keyed-row and store-driver half of EXEC-DIST-8 is pinned by no test. Owner: orbital-core runtime (`kernel/live.rs`). Symptom: who receives a keyed-row or store-driver emit can change without a red test. Reproduction: by reading. Prevention rung: (3) a delivery test over a keyed row and over a store-driver trait.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-698** [architectural] — A fan-out edge between two traits is not stated on any hop: the trace recorder infers it from event names within one operation. Owner: orbital-core runtime (`kernel/hop.rs`) with almadar-std (the recorder). Symptom (by reading): the dependency graph's trait-to-trait lines are inferred, not recorded; a skipped listener names no emitter, so it has no edge. Reproduction: read the hops of one traced operation with a fan-out. Prevention rung: (1) type system: the hop carries the emitter on the listener's hop, or the listeners on the fan-out hop.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-699** [mechanical] — The fan-out and frame-sealed hop kinds are untimed. Owner: orbital-core runtime. Symptom: the Traces page has no duration for these two layers. Reproduction: open a traced operation that fans out. Prevention rung: none in validate; a trace test that expects a duration.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-700** [architectural] — A wait cycle through kept writes of two serial stores is not seen by the wait-cycle rule. Owner: orbital-core runtime (`kernel/store_park.rs` `send_in_turn`, `kernel/owners/admission.rs:242-275`: `join_closes_cycle` and `resting_on` know no kept call). Symptom: W0 writes store S and its work writes T; W1 writes T and its work writes S; each nested write is kept behind the other's root, nothing moves, and only the 60 s age line reports it. Reproduction: none run; needs a driver whose write handler writes another serial store (the file driver does not). Prevention rung: none in validate; a kernel test (`StoreCalls::blocked_behind` read by `resting_on`).
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-701** [mechanical] — Two writes made by one open write's work are not ordered with each other unless the first is awaited (a stated limit of EXEC-STORE-4). Owner: orbital-core runtime (store call order). Symptom: the two may land in either order. Reproduction: none run. Prevention rung: none in validate; a kernel test.
+  Pillar: 2. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-702** [mechanical] — An entity that stops declaring `writeCapabilities` keeps its old serial mark and capabilities until restart. Owner: orbital-core runtime (`registration.rs:586-593`, insert-only like `write_capabilities`). Symptom: a re-registered program is still treated as serial. Reproduction: none run; by reading. Prevention rung: none in validate; a re-registration test.
+  Pillar: 3. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-703** [mechanical] — A browser operation that steps no trait names nothing: the door hop records a target only when there is a caller (`client/client_kernel.rs:872`). Owner: orbital-core runtime (client kernel). Symptom: 71,000 of 72,000 browser operations of std-accounting-rasm in 3 minutes could not be attributed; the recorder now counts them by door and mailbox name. Fix: the door hop carries the event name. Reproduction: trace a Rasm page and read the door hops. Prevention rung: none in validate; a hop test.
+  Pillar: none. Severity: medium.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-704** [architectural] — What posts about 400 browser operations a second on a Rasm page is not established. Owner: orbital-core runtime (client kernel door). Symptom: on std-accounting-rasm the trace edge `browser|std-accounting-rasm|door|mailbox wait` had 71,951 calls against 6,339 steps. Reproduction: group those operations by door name, outcome, reason and mailbox name. Prevention rung: none in validate.
+  Pillar: 2. Severity: high.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-705** [mechanical] — The two sides of a launchpad trace disagree on a failed leg: the browser's answer hop says `failed` and the server records nothing for the refused request, because the refusal happens in the opener's `program/dispatch` effect, outside the guest's trace. Owner: orbital-core runtime (trace hops). Reproduction: trace a guest whose server leg is refused. Prevention rung: none in validate; a hop test.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-706** [architectural] — A run split into children holds no instance for a child parked on a store call. Owner: orbital-core runtime (`kernel/dispatch_run/entry.rs:936-937`: `called_instance` of the parent answers none and the children's suspended steps are not looked at). Symptom (code read, sequence inferred): a program-process mount or seed batch on two traits (`drive.rs:700`, :732, :798) parks each child on a store write; a call to one of those instances is admitted, changes what the child's replay reads, and the save is refused and lost. Reproduction: none run. Prevention rung: none in validate; an exec_conc test over a split mount.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-707** [architectural] — A two-instance wait cycle through store drivers is not seen and would hang. Owner: orbital-core runtime (`kernel/owners/calls.rs:313`, `owners/admission.rs:261`, :306). Symptom (code read, scenario inferred; no program does it): two instances are each held by a step parked on a store call and each store driver calls the other's instance; a queued call has no parked turn, so neither `closes_cycle` nor `sweep_resting` links the two and neither ask replies. Reproduction: none run. Prevention rung: none in validate; an exec_conc test.
+  Pillar: 2. Severity: low.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+Next code: `G-ORBITAL-CORE-708`
 
 - **G-ORBITAL-CORE-643** [architectural] — Owner class is recomputed per call and about nineteen kernel sites decide which process steps an instance from run-time context instead of one lookup computed at load (`owners/calls.rs`, `owners/mailbox.rs` `process_of`, `dispatch_run/units.rs`, `owners/due_ticks.rs`, `mount_ledger.rs`, `dispatch_run/entry.rs`, `deadlines.rs`, `keyed_parks.rs`, guests `session.rs`). Owner: orbital-core runtime. Symptom: a completion of a program-wide instance was stepped in the asking session's process since commit a316199c (2026-12-06). Reproduction: `os_host::completion::tests::a_request_whose_message_waits_behind_a_running_one_gets_its_own_answer` failed 4 runs in 20. Prevention rung: (3) verifiers, kernel parity compares the stepping process. P-097 item 8.11a.
   Pillar: 1. Severity: medium.

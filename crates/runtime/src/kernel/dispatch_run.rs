@@ -1,5 +1,5 @@
 //! The one dispatch loop. A dispatch is a [`DispatchRun`]: the seeds to deliver, and for the seed in
-//! flight its worklist, visited keys, dispatch memory and place in the seed's stages. The loop moves it
+//! flight its worklist, dispatch memory and place in the seed's stages. The loop moves it
 //! one unit at a time (one delivery of the worklist, or one seed scope), and a unit commits to the run
 //! only once all its I/O is answered. A host that answers at once has its asks answered at the ask point; an async host
 //! runs each with the answers recorded so far and gets [`Progress::Await`] at the first one missing.
@@ -17,7 +17,6 @@ use crate::resumable::{
 use crate::row_query::RowWriteOutcome;
 use orbital_core_base::envelope::{DeliverRefusal, DeliverRefusalKind, Envelope, EnvelopeVerdict};
 use orbital_core_base::value::ValueMap;
-use orbital_core_eval::util::visit_key::VisitFrame;
 
 /// Why a unit stopped short: a kernel error, or an I/O answer the unit does not have yet (the unit
 /// has put the run and the kernel back as they were before it).
@@ -152,7 +151,6 @@ struct SeedRun {
     now: f64,
     seed_scopes: Vec<String>,
     seed_delivery: Arc<Value>,
-    visited: DispatchVisits,
     memory: DispatchMemory,
     stage: Stage,
     tick: Option<TickSeed>,
