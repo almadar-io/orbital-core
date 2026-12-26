@@ -245,6 +245,7 @@ impl PageDefinition {
 
 /// Who may open a page: `public` admits anonymous viewers; `authenticated`
 /// mounts the page circuit only for a resolved signed-in viewer.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PageAccess {
@@ -260,6 +261,7 @@ impl PageAccess {
 }
 
 /// Search-engine directive for a page's document.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PageIndexing {
@@ -366,15 +368,19 @@ mod tests {
 }
 
 /// One language version of a page: its locale and route.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocaleAlternate {
+    #[cfg_attr(feature = "ts-export", ts(type = "string"))]
     pub locale: NonEmptyText,
+    #[cfg_attr(feature = "ts-export", ts(type = "string"))]
     pub path: NonEmptyText,
 }
 
 /// The document head the compiler resolved for one route: its title and description in the route's locale and its
 /// indexable translations. Stamped on the page so every client applies it as written in `routes.json`.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS), ts(optional_fields))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageHead {
@@ -386,6 +392,7 @@ pub struct PageHead {
     pub alternates: Vec<LocaleAlternate>,
     /// The share image as an absolute URL: the page's own `image:`, else the app's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(as = "Option<String>"))]
     pub image: Option<NonEmptyText>,
 }
 

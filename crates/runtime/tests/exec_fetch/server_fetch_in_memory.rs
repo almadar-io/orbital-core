@@ -696,3 +696,56 @@ fn control_c61_a_readable_row_is_returned() {
     let results = read_and_fetch(json!(true), "t0");
     assert!(results.len() == 2 && results.iter().all(|result| result.is_executed()), "{results:?}");
 }
+
+// interpolate_filter_trait_refs (no gap id): a stored text shaped like a binding is data, not a binding.
+/// The titles a search for the stored text `q` returns to the viewer `ann`.
+fn searched(q: &str) -> Vec<String> {
+    let schema: OrbitalSchema = from_json_value(&json!({
+        "name": "sf", "typeContractVersion": 1, "orbitals": [{ "name": "Main",
+            "entity": { "name": "Item", "persistence": "persistent",
+                "read_policy": true, "create_policy": true, "update_policy": true, "delete_policy": true,
+                "fields": [{ "name": "id", "type": "string" }, { "name": "title", "type": "string" }, { "name": "q", "type": "string" }] },
+            "traits": [{ "name": "T", "linkedEntity": "Item", "stateMachine": {
+                "states": [{ "name": "idle", "isInitial": true }],
+                "transitions": [{ "from": "idle", "to": "idle", "event": "SEARCH", "effects": [
+                    ["set", "@entity.q", "@payload.q"],
+                    ["fetch", "Item", { "filter": ["=", ["object/get", "@entity", "title"], "@entity.q"], "emit": { "success": "L" } }]] }] } }] }]
+    }))
+    .unwrap();
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let kernel = RuntimeKernel::new(RuntimeEnvironment::Server, cache.clone() as Arc<dyn EntitySource>, Default::default());
+    kernel.register_schema(schema).unwrap();
+    crate::support::identity::enable(&kernel, &[]);
+    crate::support::identity::sign_in_as(&kernel, "ann", "ann", json!({}));
+    for (id, title) in [("1", "ann"), ("2", "@user.id"), ("3", "plain"), ("4", "123"), ("5", "@entity.id")] {
+        cache.write("Item", id, &from_json_value(&json!({ "id": id, "title": title })).unwrap()).unwrap();
+    }
+    let payload = from_json_value(&json!({ "q": q })).unwrap();
+    let out = door::run(&kernel.host_turn(Some("ann")), "T", None, "SEARCH", payload).unwrap();
+    out.iter()
+        .flat_map(|(_, r)| r.effect_results.iter())
+        .filter_map(|er| er.return_value.as_ref()?.as_boxed_list().map(|l| l.to_vec()))
+        .flatten()
+        .map(|row| row.get_path("title").as_deref().and_then(Value::as_str).unwrap_or_default().to_string())
+        .collect()
+}
+
+#[test]
+fn a_stored_text_shaped_like_a_binding_is_searched_as_text() {
+    assert_eq!(searched("@user.id"), ["@user.id"]);
+}
+
+#[test]
+fn a_stored_text_naming_the_row_is_searched_as_text() {
+    assert_eq!(searched("@entity.id"), ["@entity.id"]);
+}
+
+#[test]
+fn control_a_stored_plain_text_is_searched_as_text() {
+    assert_eq!(searched("plain"), ["plain"]);
+}
+
+#[test]
+fn control_a_stored_text_of_digits_is_searched_as_text() {
+    assert_eq!(searched("123"), ["123"]);
+}

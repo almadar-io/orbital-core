@@ -550,6 +550,7 @@ impl RuntimeKernel {
         };
         let schema = holder.as_deref().unwrap_or(schema);
         let Some(orbital) = schema.orbitals.iter().find(|o| o.name == driver) else {
+            self.state_store_capabilities(entity_type, None, None);
             return;
         };
         // A driver declares its capabilities on the driver orbital or on the trait that answers the row verbs.
@@ -576,29 +577,29 @@ impl RuntimeKernel {
                 .and_then(|field| field.default.as_ref())
                 .map(|value| serde_json::to_value(sexpr_to_value(value)).map_err(|e| e.to_string()))
         };
-        if let Some(value) = declared("queryCapabilities") {
-            match value.and_then(|v| {
-                from_json_value::<QueryCapabilities>(&v).map_err(|e| e.to_string())
-            }) {
-                Ok(capabilities) => self.io.set_query_capabilities(entity_type, capabilities),
-                Err(e) => {
+        let query = declared("queryCapabilities").and_then(|value| {
+            value
+                .and_then(|v| from_json_value::<QueryCapabilities>(&v).map_err(|e| e.to_string()))
+                .map_err(|e| {
                     tracing::error!(driver, entity = entity_type, error = %e, "kernel: store driver queryCapabilities malformed")
-                }
-            }
-        }
-        if let Some(value) = declared("writeCapabilities") {
-            match value.and_then(|v| {
-                from_json_value::<WriteCapabilities>(&v).map_err(|e| e.to_string())
-            }) {
-                Ok(capabilities) => {
-                    self.store_calls.declare_serial(entity_type, capabilities.serial_writes == Some(true));
-                    self.io.set_write_capabilities(entity_type, capabilities)
-                }
-                Err(e) => {
+                })
+                .ok()
+        });
+        let write = declared("writeCapabilities").and_then(|value| {
+            value
+                .and_then(|v| from_json_value::<WriteCapabilities>(&v).map_err(|e| e.to_string()))
+                .map_err(|e| {
                     tracing::error!(driver, entity = entity_type, error = %e, "kernel: store driver writeCapabilities malformed")
-                }
-            }
-        }
+                })
+                .ok()
+        });
+        self.state_store_capabilities(entity_type, query, write);
+    }
+
+    fn state_store_capabilities(&self, entity_type: &str, query: Option<QueryCapabilities>, write: Option<WriteCapabilities>) {
+        self.io.set_query_capabilities(entity_type, query);
+        self.store_calls.declare_serial(entity_type, write.as_ref().is_some_and(|w| w.serial_writes == Some(true)));
+        self.io.set_write_capabilities(entity_type, write);
     }
 
     /// The driver `schema` declares for `def`'s rows. A client kernel never runs one: its rows are the copy the server
@@ -686,10 +687,22 @@ impl RuntimeKernel {
                                 self.store_seeds.lock().push_back(ensure);
                             }
                         }
+                    } else if self.io.store_bound(&def.name) && !self.store_declared(&def.name) {
+                        self.io.unbind_store(&def.name);
+                        self.state_store_capabilities(&def.name, None, None);
                     }
                 }
             }
         }
+    }
+
+    /// Whether any registered program declares a store for `entity_type`: a lazy program may name it without one.
+    fn store_declared(&self, entity_type: &str) -> bool {
+        self.registered_programs().iter().any(|program| {
+            program.orbitals.iter().flat_map(|orbital| orbital.entity_refs()).any(|entity_ref| {
+                matches!(entity_ref, EntityRef::Inline(def) if def.name == entity_type && self.declared_store_driver(program, def).is_some())
+            })
+        })
     }
 
     /// A fresh control program with this app's entity metadata, and only the control program's executable routes and grants.

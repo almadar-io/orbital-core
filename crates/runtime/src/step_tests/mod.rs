@@ -41,6 +41,7 @@ mod exec_dist_client_wired_config;
 mod exec_dist_conformance;
 mod exec_dist_leg_dispatch_memory;
 mod exec_dist_server_client_reach;
+mod exec_dist_identity_shapes;
 mod exec_dist_server_identity;
 mod exec_dist_server_leg_retarget;
 mod exec_dist_server_theme;

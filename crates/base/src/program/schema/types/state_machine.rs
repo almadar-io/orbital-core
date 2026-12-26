@@ -383,6 +383,21 @@ pub struct TickDefinition {
 }
 
 impl TickDefinition {
+    /// Whether the tick runs in trait state `state` (EXEC-TICK-1): the states it lists, or every state when it lists none.
+    pub fn runs_in(&self, state: &str) -> bool {
+        self.applies_to.as_ref().is_none_or(|states| states.is_empty() || states.iter().any(|listed| listed == state))
+    }
+
+    /// Whether no state can hold the tick back: it lists none and waits on none.
+    pub fn runs_in_every_state(&self) -> bool {
+        self.after_entry_ms.is_none() && self.applies_to.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    /// Whether a row in its state since `entered_at` has been there as long as the tick waits (EXEC-TICK-8).
+    pub fn waited(&self, entered_at: i64, now: i64) -> bool {
+        self.after_entry_ms.is_none_or(|bound| now.saturating_sub(entered_at) >= bound as i64)
+    }
+
     /// This tick's interval as milliseconds when it is a duration: a number, or a string `<digits>[ms|s|m|h]` (a bare
     /// digit string is milliseconds). `None` for a per-frame tick, a cron expression and any other string. The one
     /// duration parser, the Rust twin of `@almadar/runtime`'s `parseDurationString` (`time/duration.ts`).

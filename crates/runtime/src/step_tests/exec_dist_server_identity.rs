@@ -2151,3 +2151,68 @@ mod a_read_still_in_flight_from_before_the_rows_write_landed {
         other.recv_timeout(BOUND).expect("the other request ends");
     }
 }
+
+// G-ORBITAL-CORE-600 (b): a demotion that landed but answered an error must still demote the held identity.
+/// Run `request`; every row write lands in `store` and is then answered as failed.
+fn finish_writes_that_land_then_fail(server: &EmbeddedServer, request: EventRequest, store: &mut [serde_json::Value]) {
+    let mut progress = server.start("Main", request).unwrap();
+    loop {
+        match progress {
+            ServerProgress::Done(_) => return,
+            ServerProgress::Await { flight, requests } => {
+                let replies = requests
+                    .into_iter()
+                    .map(|p| {
+                        let answer = match &p.request {
+                            IoRequest::ReadRow { id, .. } => IoAnswer::Row(Ok(store
+                                .iter()
+                                .find(|row| row["id"] == json!(id))
+                                .map(|row| from_json_value(row).unwrap())
+                                .unwrap_or(Value::Null))),
+                            IoRequest::WriteRow { id, data, .. } => {
+                                let data = orbital_core_base::json_value::value_to_json(data);
+                                let row = store.iter_mut().find(|row| row["id"] == json!(id)).expect("the written row exists");
+                                for (k, v) in data.as_object().expect("a row write is an object") {
+                                    row[k] = v.clone();
+                                }
+                                IoAnswer::Row(Err("the connection dropped after the write".to_string()))
+                            }
+                            IoRequest::CallService { .. } => IoAnswer::Service(Ok(Value::Null)),
+                            other => panic!("an unexpected ask: {other:?}"),
+                        };
+                        IoReply { id: p.id, answer }
+                    })
+                    .collect();
+                progress = server.resume(flight, replies).unwrap();
+            }
+            ServerProgress::Queued { ticket } => panic!("a lone request is never queued (ticket {ticket})"),
+        }
+    }
+}
+
+/// `user-1` is signed in twice; `tab-b` demotes them with `write`, then `tab-a` edits `user-2`, which only an admin may.
+fn edit_after_a_demotion(write: fn(&EmbeddedServer, EventRequest, &mut [serde_json::Value])) -> serde_json::Value {
+    let server = EmbeddedServer::new(schema("persistent")).unwrap();
+    crate::support::mount_session(&server, "Main", "tab-a");
+    crate::support::mount_session(&server, "Main", "tab-b");
+    let mut store = vec![person("user-1", "admin"), person("user-2", "member")];
+    finish_writing(&server, request("SIGN_IN", "tab-a", credential("rs256_valid")), &mut store);
+    finish_writing(&server, request("SIGN_IN", "tab-b", credential("rs256_valid")), &mut store);
+    write(&server, request("EDIT_THEN_WAIT", "tab-b", json!({ "id": "user-1", "role": "member" })), &mut store);
+    assert_eq!(store[0]["role"], json!("member"), "control: the demotion was written");
+    finish_writing(&server, request("EDIT_THEN_WAIT", "tab-a", json!({ "id": "user-2", "role": "owner" })), &mut store);
+    store[1]["role"].clone()
+}
+
+#[test]
+fn a_demotion_that_landed_but_answered_an_error_still_demotes_the_held_identity() {
+    assert_eq!(edit_after_a_demotion(finish_writes_that_land_then_fail), json!("member"), "the demoted user acted as admin");
+}
+
+#[test]
+fn control_a_demotion_that_answered_ok_demotes_the_held_identity() {
+    fn answered_ok(server: &EmbeddedServer, request: EventRequest, store: &mut [serde_json::Value]) {
+        finish_writing(server, request, store);
+    }
+    assert_eq!(edit_after_a_demotion(answered_ok), json!("member"));
+}

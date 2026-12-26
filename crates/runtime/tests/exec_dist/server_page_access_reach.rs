@@ -3,12 +3,19 @@
 // page, or a `boot` trait, is refused before anything runs, so no read on that trait's chain (its first fetch or a
 // continuation's) ever answers it.
 
+use crate::support::client::Client;
 use crate::support::identity;
 use orbital_core_base::json_value::from_json_value;
 use orbital_core_base::schema::types::OrbitalSchema;
+use orbital_core_base::value::Value;
+use orbital_core_runtime::client::bridge::{HostTopology, ServerBridge};
+use orbital_core_runtime::client::BridgeError;
+use std::sync::{Arc, Mutex};
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse, LifecycleEvent, MountSeed};
+use orbital_core_runtime::effects::{RunTick, TraitFrom};
 use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
 use orbital_core_runtime::kernel::request::RequestCaller;
+use orbital_core_runtime::{LazyProgram, LazySource};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -325,4 +332,404 @@ fn control_the_programs_own_mount_of_a_boot_trait_still_runs() {
         _ => panic!("nothing here asks the host"),
     };
     assert_eq!(code(&ran), None, "{ran:?}");
+}
+
+// G-ORBITAL-CORE-689: a visitor's `runTick` must not fire the tick of a trait only a restricted page mounts.
+fn ticking_vault() -> EmbeddedServer {
+    let schema = from_json_value(&json!({
+        "name": "Safe", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": [
+                init("Lobby", "lobby"),
+                { "name": "Vault", "linkedEntity": "Rec",
+                  "ticks": [{ "name": "beat", "interval": 1000, "effects": [
+                      ["set", "@entity.went", "ticked"],
+                      ["render-ui", "main", { "type": "typography", "content": "STAFF-ONLY" }]] }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "INIT" }] } }
+            ],
+            "pages": [
+                { "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] },
+                { "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Vault" }] }
+            ]
+        }]
+    }))
+    .expect("the fixture parses");
+    let server = EmbeddedServer::new(schema).unwrap();
+    identity::enable(server.kernel(), &[]);
+    // A staff member holds the page open, so the tick is one this server runs (EXEC-TICK-6).
+    crate::support::mount_session(&server, "Shop", "staff");
+    identity::sign_in_server(&server, "staff", "boss", json!({}));
+    let opened = finish(&server, EventRequest { client_id: Some("staff".to_string()), route: Some("/staff".to_string()), ..mount("Vault") });
+    assert_eq!(code(&opened), None, "{opened:?}");
+    crate::support::mount_session(&server, "Shop", "tab");
+    server
+}
+
+fn lobby_init_firing_the_vault_tick(server: &EmbeddedServer) -> (String, serde_json::Value) {
+    let request = EventRequest {
+        run_tick: Some(RunTick { trait_name: "Vault".to_string(), tick: "beat".to_string() }),
+        ..lifecycle("Lobby")
+    };
+    let answered = finish(server, request);
+    let wire = serde_json::to_string(&answered).unwrap();
+    let row = serde_json::to_value(&server.kernel().host_turn(Some("tab")).snapshot_trait("Vault", None).entity).unwrap();
+    (wire, row["went"].clone())
+}
+
+#[test]
+fn a_visitors_run_tick_cannot_fire_the_tick_of_a_trait_only_a_restricted_page_mounts() {
+    let server = ticking_vault();
+    let (wire, went) = lobby_init_firing_the_vault_tick(&server);
+    assert!(!wire.contains("STAFF-ONLY"), "the visitor was sent the staff page's drawing: {wire}");
+    assert_ne!(went, json!("ticked"), "the staff tick ran for the visitor: {wire}");
+}
+
+#[test]
+fn control_a_signed_in_viewers_run_tick_fires_it() {
+    let server = ticking_vault();
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    let (wire, went) = lobby_init_firing_the_vault_tick(&server);
+    assert_eq!(went, json!("ticked"), "{wire}");
+}
+
+// G-ORBITAL-CORE-690: a visitor's carried `traits` state must not move a trait only a restricted page mounts.
+fn armed_vault() -> EmbeddedServer {
+    let schema = from_json_value(&json!({
+        "name": "Safe", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": [
+                { "name": "Lobby", "linkedEntity": "Rec",
+                  "emits": [{ "event": "PING", "scope": "external" }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                      { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                          ["render-ui", "main", { "type": "button", "label": "Knock", "action": "KNOCK" }]] },
+                      { "from": "idle", "to": "idle", "event": "KNOCK", "effects": [["emit", "PING", {}]] }] } },
+                { "name": "Vault", "linkedEntity": "Rec",
+                  "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Lobby" } }],
+                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "armed" }, { "name": "fired" }], "transitions": [
+                      { "from": "closed", "to": "closed", "event": "INIT", "effects": [
+                          ["render-ui", "main", { "type": "button", "label": "Arm", "action": "ARM" }]] },
+                      { "from": "closed", "to": "armed", "event": "ARM" },
+                      { "from": "armed", "to": "fired", "event": "HEARD", "effects": [["set", "@entity.went", "fired"]] }] } }
+            ],
+            "pages": [
+                { "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] },
+                { "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Vault" }] }
+            ]
+        }]
+    }))
+    .expect("the fixture parses");
+    let server = EmbeddedServer::new(schema).unwrap();
+    server.set_stateful(true);
+    identity::enable(server.kernel(), &[]);
+    crate::support::mount_session(&server, "Shop", "tab");
+    server
+}
+
+fn knock_lobby(server: &EmbeddedServer, traits: Option<Vec<TraitFrom>>) -> EventResponse {
+    let event = EventRequest { event: "KNOCK".to_string(), target_trait: Some("Lobby".to_string()), client_id: Some("tab".to_string()), traits, ..Default::default() };
+    finish(server, event)
+}
+
+#[test]
+fn a_visitor_cannot_carry_the_state_of_a_trait_only_a_restricted_page_mounts() {
+    let server = armed_vault();
+    let forged = TraitFrom { r#trait: "Vault".to_string(), from: "armed".to_string(), event: None };
+    let answered = knock_lobby(&server, Some(vec![forged]));
+    assert_ne!(vault_state(&server).as_deref(), Some("fired"), "the visitor armed and fired the staff trait: {answered:?}");
+}
+
+#[test]
+fn control_without_the_carried_state_the_visitors_knock_leaves_the_vault_shut() {
+    let server = armed_vault();
+    let answered = knock_lobby(&server, None);
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_ne!(vault_state(&server).as_deref(), Some("fired"), "{answered:?}");
+}
+
+// Second control: the listen does fire when a signed-in viewer armed it, so the red test is not failing for a dead wire.
+#[test]
+fn control_a_signed_in_viewer_arms_and_knocks_and_the_vault_fires() {
+    let server = armed_vault();
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    open_route(&server, "/staff", "Vault");
+    finish(&server, EventRequest { event: "ARM".to_string(), target_trait: Some("Vault".to_string()), client_id: Some("tab".to_string()), ..Default::default() });
+    let answered = knock_lobby(&server, None);
+    assert_eq!(vault_state(&server).as_deref(), Some("fired"), "{answered:?}");
+}
+
+// EXEC-ENDPOINT-6: the door judges every trait a client request names, before anything it carries is seeded.
+fn assert_refused_naming_vault(answered: &EventResponse) {
+    assert_eq!(code(answered).as_deref(), Some("not-client-sendable"), "{answered:?}");
+    let named = answered.rejections.as_ref().and_then(|r| r.first()).and_then(|r| r.trait_name.as_deref());
+    assert_eq!(named, Some("Vault"), "{answered:?}");
+}
+
+fn vault_row(server: &EmbeddedServer) -> serde_json::Value {
+    serde_json::to_value(&server.kernel().host_turn(Some("tab")).snapshot_trait("Vault", None).entity).unwrap()
+}
+
+fn carried(trait_name: &str, from: &str) -> Option<Vec<TraitFrom>> {
+    Some(vec![TraitFrom { r#trait: trait_name.to_string(), from: from.to_string(), event: None }])
+}
+
+fn forged_vault_row() -> Option<orbital_core_base::value::ValueMap> {
+    Some(from_json_value(&json!({ "Vault": { "went": "forged" } })).expect("a row map"))
+}
+
+fn vault_tick() -> RunTick {
+    RunTick { trait_name: "Vault".to_string(), tick: "beat".to_string() }
+}
+
+/// The request the program's clock builds for one due tick, and the browser's own tick leg: every name is the ticked trait.
+fn vault_tick_request(client: Option<&str>) -> EventRequest {
+    EventRequest {
+        event: orbital_core_base::bus_event::tick_event_key("beat"),
+        run_tick: Some(vault_tick()),
+        target_trait: Some("Vault".to_string()),
+        source_trait: Some("Vault".to_string()),
+        tick: Some("beat".to_string()),
+        client_id: client.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_refused_carried_state_leaves_no_state_behind() {
+    let server = armed_vault();
+    let answered = knock_lobby(&server, carried("Vault", "armed"));
+    assert_refused_naming_vault(&answered);
+    assert_eq!(vault_state(&server), None, "{answered:?}");
+}
+
+#[test]
+fn a_visitors_forged_row_for_a_restricted_trait_is_refused_and_not_stored() {
+    let server = armed_vault();
+    let before = vault_row(&server);
+    let event = EventRequest { event: "KNOCK".to_string(), entity_by_trait: forged_vault_row(), ..lifecycle("Lobby") };
+    let answered = finish(&server, event);
+    assert_refused_naming_vault(&answered);
+    assert_eq!(vault_row(&server), before, "{answered:?}");
+}
+
+#[test]
+fn a_visitors_public_mount_carrying_a_restricted_trait_is_refused_and_seeds_nothing() {
+    for (traits, rows) in [(carried("Vault", "armed"), None), (None, forged_vault_row())] {
+        let server = armed_vault();
+        let before = vault_row(&server);
+        let answered = finish(&server, EventRequest { traits, entity_by_trait: rows, ..mount("Lobby") });
+        assert_refused_naming_vault(&answered);
+        assert_eq!(vault_state(&server), None, "{answered:?}");
+        assert_eq!(vault_row(&server), before, "{answered:?}");
+    }
+}
+
+#[test]
+fn a_visitors_run_tick_riding_a_mount_is_refused() {
+    let server = ticking_vault();
+    let answered = finish(&server, EventRequest { run_tick: Some(vault_tick()), ..mount("Lobby") });
+    assert_refused_naming_vault(&answered);
+    assert_ne!(vault_row(&server)["went"], json!("ticked"), "{answered:?}");
+}
+
+#[test]
+fn a_visitors_tick_leg_of_a_restricted_trait_is_refused() {
+    let server = ticking_vault();
+    let answered = finish(&server, vault_tick_request(Some("tab")));
+    assert_refused_naming_vault(&answered);
+    assert_ne!(vault_row(&server)["went"], json!("ticked"), "{answered:?}");
+}
+
+#[test]
+fn control_the_programs_own_tick_of_a_restricted_trait_still_fires() {
+    let server = ticking_vault();
+    let answered = match server.start("Shop", vault_tick_request(None)).expect("the request starts") {
+        ServerProgress::Done(response) => response,
+        _ => panic!("nothing here asks the host"),
+    };
+    assert_eq!(code(&answered), None, "{answered:?}");
+    let wire = serde_json::to_string(&answered).unwrap();
+    assert!(wire.contains("STAFF-ONLY"), "the tick ran and drew: {wire}");
+}
+
+#[test]
+fn control_a_visitor_may_carry_the_state_of_a_public_trait() {
+    let server = armed_vault();
+    let answered = knock_lobby(&server, carried("Lobby", "idle"));
+    assert_eq!(code(&answered), None, "{answered:?}");
+}
+
+/// The server behind the client kernel: every request goes through the client door, and each is kept with its answer.
+struct ClientDoor {
+    server: EmbeddedServer,
+    topology: HostTopology,
+    posts: Mutex<Vec<(EventRequest, EventResponse)>>,
+}
+
+impl ServerBridge for ClientDoor {
+    fn register(&self, _schema: &OrbitalSchema) -> Result<HostTopology, BridgeError> {
+        Ok(self.topology)
+    }
+
+    fn send_event_with_options(&self, _: &str, event: &str, _: Option<&str>, _: Option<&str>, _: Value) -> Result<EventResponse, BridgeError> {
+        panic!("the Rust client posts whole requests; it sent {event} without one")
+    }
+
+    fn send_request(&self, orbital: &str, request: &EventRequest) -> Result<EventResponse, BridgeError> {
+        let mut sent = request.clone();
+        if sent.client_id.is_some() {
+            sent.client_id = Some("tab".to_string());
+        }
+        match self.server.start_client(orbital, sent.clone()) {
+            Ok(ServerProgress::Done(response)) => {
+                self.posts.lock().unwrap().push((sent, response.clone()));
+                Ok(response)
+            }
+            Ok(_) => panic!("nothing here asks the host"),
+            Err(refusal) => {
+                let refusal = format!("{refusal:?}");
+                assert!(refusal.contains("SESSION_ENDED"), "the host refused {}: {refusal}", sent.event);
+                Err(BridgeError::SessionEnded(refusal))
+            }
+        }
+    }
+}
+
+// A public page whose mount seed emits to a trait only a signed-in page binds is a real app: the visitor's page must
+// still open, and the staff trait must not move.
+#[test]
+fn control_a_visitor_opens_a_public_page_whose_seed_emits_to_a_restricted_listener() {
+    let program = || -> OrbitalSchema {
+        from_json_value(&json!({
+            "name": "Safe", "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Shop",
+                "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+                "traits": [
+                    { "name": "Lobby", "linkedEntity": "Rec",
+                      "emits": [{ "event": "PING", "scope": "external" }],
+                      "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                          { "from": "idle", "to": "idle", "event": "INIT", "effects": [
+                              ["set", "@entity.went", "lobby"],
+                              ["render-ui", "main", { "type": "typography", "content": "WELCOME" }],
+                              ["emit", "PING", {}]] }] } },
+                    { "name": "Vault", "linkedEntity": "Rec",
+                      "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "trait", "trait": "Lobby" } }],
+                      "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "fired" }], "transitions": [
+                          { "from": "closed", "to": "closed", "event": "INIT" },
+                          { "from": "closed", "to": "fired", "event": "HEARD", "effects": [["set", "@entity.went", "fired"]] }] } }
+                ],
+                "pages": [
+                    { "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] },
+                    { "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Vault" }] }
+                ]
+            }]
+        }))
+        .expect("the fixture parses")
+    };
+    for topology in [HostTopology::CarriesCircuitState, HostTopology::HoldsCircuitState] {
+        let server = EmbeddedServer::new(program()).unwrap();
+        server.set_stateful(matches!(topology, HostTopology::HoldsCircuitState));
+        identity::enable(server.kernel(), &[]);
+        let door = Arc::new(ClientDoor { server, topology, posts: Mutex::new(Vec::new()) });
+        let client = Client::new(program(), Some(Arc::clone(&door) as Arc<dyn ServerBridge>)).unwrap();
+        client.embedded().mount(vec!["Lobby".to_string()]).unwrap();
+        let seeds = [MountSeed { r#trait: "Lobby".to_string(), event: LifecycleEvent::Init }];
+        client.mount(Some("/open"), &seeds, Value::Null).expect("the visitor's page opens");
+        let posts = door.posts.lock().unwrap();
+        let mounts: Vec<_> = posts.iter().filter(|(request, _)| request.mount.as_ref().is_some_and(|seeds| !seeds.is_empty())).collect();
+        assert!(!mounts.is_empty(), "the mount reached the server: {posts:?}");
+        for (request, answer) in mounts {
+            assert_eq!(code(answer), None, "{request:?}: {answer:?}");
+        }
+    }
+}
+
+// G-ORBITAL-CORE-691: a trait whose restricted page sits in an unloaded lazy orbital must still be refused.
+struct LateStaffPage;
+
+impl LazySource for LateStaffPage {
+    fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+        let schema = from_json_value(&json!({
+            "name": "Late", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Late",
+                "entity": { "name": "Memo", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+                "traits": [{ "name": "Clerk", "linkedEntity": "Memo", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }],
+                "pages": [{ "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Clerk" }, { "ref": "Vault" }] }]
+            }]
+        }))
+        .expect("the lazy part parses");
+        Ok(LazyProgram { schema })
+    }
+}
+
+fn lazy_staff() -> EmbeddedServer {
+    let schema = from_json_value(&json!({
+        "name": "Safe", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": [
+                init("Lobby", "lobby"),
+                { "name": "Vault", "linkedEntity": "Rec",
+                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                      "transitions": [{ "from": "closed", "to": "open", "event": "OPEN_SAFE", "effects": [["set", "@entity.went", "opened"]] }] } }
+            ],
+            "pages": [{ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] }]
+        }],
+        "lazyPages": [{ "path": "/staff", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited" }] }]
+    }))
+    .expect("the fixture parses");
+    let server = EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(LateStaffPage))).unwrap();
+    identity::enable(server.kernel(), &[]);
+    crate::support::mount_session(&server, "Shop", "tab");
+    server
+}
+
+#[test]
+fn a_visitor_cannot_step_a_trait_whose_restricted_page_has_not_loaded_yet() {
+    let server = lazy_staff();
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+}
+
+#[test]
+fn control_once_the_lazy_page_is_loaded_the_visitor_is_refused() {
+    let server = lazy_staff();
+    crate::support::mount_session(&server, "Late", "tab");
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+}
+
+/// The `/staff` page opened with no seed: only its route names it.
+fn open_staff_unseeded(server: &EmbeddedServer) {
+    finish(server, EventRequest { event: "INIT".to_string(), client_id: Some("tab".to_string()), route: Some("/staff".to_string()), mount: Some(Vec::new()), ..Default::default() });
+}
+
+#[test]
+fn a_visitors_route_to_a_restricted_page_mounts_none_of_its_traits() {
+    let server = armed_vault();
+    open_staff_unseeded(&server);
+    assert!(!server.kernel().trait_mounted("Vault"), "a denied page mounts nothing");
+}
+
+#[test]
+fn control_a_signed_in_viewers_route_to_the_page_mounts_its_traits() {
+    let server = armed_vault();
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    open_staff_unseeded(&server);
+    assert!(server.kernel().trait_mounted("Vault"));
+}
+
+#[test]
+fn a_visitors_refused_start_of_a_restricted_trait_leaves_no_mount_behind() {
+    let server = armed_vault();
+    let answered = finish(&server, EventRequest { event: "INIT".to_string(), target_trait: Some("Vault".to_string()), client_id: Some("tab".to_string()), ..Default::default() });
+    assert_eq!(code(&answered).as_deref(), Some("not-client-sendable"), "{answered:?}");
+    assert!(!server.kernel().trait_mounted("Vault"));
 }

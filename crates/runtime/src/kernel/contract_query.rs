@@ -15,7 +15,7 @@ use orbital_core_base::inbound::{
 use orbital_core_base::payload_check::{
     find_input_by_address, payload_issues, payload_json_schema,
 };
-use orbital_core_base::schema::types::{EntityRef, PayloadField};
+use orbital_core_base::schema::types::{EntityRef, PageAccess, PageHead, PageIndexing, PageMeta, PayloadField};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -241,6 +241,27 @@ pub struct ProgramSurface {
     pub traits: Vec<TraitSurface>,
     pub browser_entities: Vec<String>,
     pub orbitals: Vec<OrbitalSurface>,
+    /// Route pages, in program-name then declared order.
+    pub pages: Vec<PageSurface>,
+}
+
+/// One route page as declared: what a host reads to address it and to write its document head.
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS), ts(optional_fields))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageSurface {
+    pub name: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<PageMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<PageMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<PageAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexing: Option<PageIndexing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<PageHead>,
 }
 
 /// One registered orbital and the entities it declares inline, the primary one first.
@@ -591,10 +612,25 @@ impl RuntimeKernel {
                     .collect(),
             })
             .collect();
+        let mut pages = Vec::new();
+        self.program().each_inline_page_of(|_, page| {
+            if page.is_route() {
+                pages.push(PageSurface {
+                    name: page.name.clone(),
+                    path: page.path.clone(),
+                    title: page.title.clone(),
+                    description: page.description.clone(),
+                    access: page.access,
+                    indexing: page.indexing,
+                    head: page.head.clone(),
+                });
+            }
+        });
         Ok(ProgramSurface {
             traits,
             browser_entities,
             orbitals,
+            pages,
         })
     }
 
@@ -1036,6 +1072,50 @@ mod tests {
         assert_eq!(pinner, &ask(&kernel, json!({ "kind": "traitSurface", "trait": "Pinner" })));
     }
 
+
+    #[test]
+    fn a_program_surface_lists_the_route_pages_in_order_and_control_a_protocol_page_is_not_listed() {
+        let kernel = surface_kernel();
+        assert_eq!(ask(&kernel, json!({ "kind": "programSurface" }))["pages"], json!([]), "control: no pages, none listed");
+        let site: OrbitalSchema = from_json_value(&json!({
+            "name": "Site",
+            "typeContractVersion": 1,
+            "lazyPages": [{ "path": "/week", "orbital": "Week", "orbRef": "lazy/Week.orb" }],
+            "orbitals": [{
+                "name": "Items",
+                "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [],
+                "pages": [
+                    { "name": "Seed", "path": "", "protocol": "boot" },
+                    { "name": "Detail", "path": "/items/:id", "title": ["i18n/t", "items.detail"], "description": "One item" },
+                    { "name": "Home", "path": "/", "access": "authenticated", "indexing": "noindex",
+                      "head": { "title": "Home", "alternates": [{ "locale": "en", "path": "/" }], "image": "https://example.org/a.png" } }
+                ]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(site).unwrap();
+        let detail = json!({ "name": "Detail", "path": "/items/:id", "title": ["i18n/t", "items.detail"], "description": "One item" });
+        let home = json!({ "name": "Home", "path": "/", "access": "authenticated", "indexing": "noindex",
+            "head": { "title": "Home", "alternates": [{ "locale": "en", "path": "/" }], "image": "https://example.org/a.png" } });
+        assert_eq!(ask(&kernel, json!({ "kind": "programSurface" }))["pages"], json!([detail, home]), "a lazy page is not listed before it loads");
+        let week: OrbitalSchema = from_json_value(&json!({
+            "name": "Week",
+            "typeContractVersion": 1,
+            "orbitals": [{
+                "name": "Week",
+                "entity": { "name": "Day", "fields": [{ "name": "id", "type": "string" }] },
+                "traits": [],
+                "pages": [{ "name": "WeekPage", "path": "/week" }]
+            }]
+        }))
+        .unwrap();
+        kernel.register_schema(week).unwrap();
+        assert_eq!(
+            ask(&kernel, json!({ "kind": "programSurface" }))["pages"],
+            json!([detail, home, { "name": "WeekPage", "path": "/week" }])
+        );
+    }
 
     #[test]
     fn a_transition_without_await_render_round_trips_unchanged() {

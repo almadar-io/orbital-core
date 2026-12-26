@@ -91,7 +91,10 @@ impl EffectExecutor {
                     return e.into_result(effect);
                 }
             };
-            let interpolated_filter = filter.map(|f| interpolate_filter_trait_refs(lower_object_filter(f).as_ref(), ctx));
+            let interpolated_filter = match filter.map(|f| interpolate_filter_trait_refs(lower_object_filter(f).as_ref(), ctx)).transpose() {
+                Ok(filter) => filter,
+                Err(e) => return Self::fetch_failed(effect, &e),
+            };
             if deliver == FetchDeliver::Ids {
                 if resolved_id.is_some() || include.is_some_and(|i| !i.is_empty()) {
                     let e = format!(

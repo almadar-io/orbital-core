@@ -385,12 +385,16 @@ fn admit_guest_request(guest: &crate::kernel::Turn<'_>, request: &crate::effects
                 ("event", Value::string(request.event.clone())),
             ])],
         })?;
+    let _in_session = match &admitted {
+        crate::kernel::RequestSession::Client { active, .. } => Some(guest.enter_session(active.session())),
+        _ => None,
+    };
     let named = request.mount.iter().flatten().map(|seed| seed.r#trait.as_str()).chain(request.target_trait.as_deref()).next();
     let orbital = named
         .and_then(|name| guest.kernel().orbital_of_trait(name))
         .or_else(|| guest.page_of_mount(request).and_then(|page| page.orbital));
     if let Some(orbital) = orbital {
-        guest.kernel().record_request_mount(&orbital, request);
+        guest.record_request_mount(&orbital, request);
     }
     Ok(admitted)
 }

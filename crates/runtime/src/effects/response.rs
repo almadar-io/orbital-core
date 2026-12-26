@@ -266,6 +266,21 @@ pub struct EventRequest {
     /// The browser's own name for the operation that posted this leg, so its hops and the server's join.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ref: Option<String>,
+    /// The place this request has among those its client kernel made (EXEC-CONC-8); `None`: it runs as it arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<RequestPlace>,
+}
+
+/// A request's place in the order its client kernel made its requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(all(test, feature = "ts-export"), derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RequestPlace {
+    /// The client kernel that numbers it: a page loaded again is another one, and counts from its own first request.
+    pub by: String,
+    pub number: u64,
+    /// The lowest number its client kernel had no answer to when it sent this one.
+    pub floor: u64,
 }
 
 fn frames_protocol_1(protocol: &u8) -> bool {
@@ -273,9 +288,9 @@ fn frames_protocol_1(protocol: &u8) -> bool {
 }
 
 /// The option keys of a `program/dispatch` event request that become request fields as they are named.
-const DISPATCH_REQUEST_KEYS: [&str; 16] = [
+const DISPATCH_REQUEST_KEYS: [&str; 17] = [
     "event", "entityId", "targetTrait", "clientId", "locale", "delivery", "dispatchLog", "mount", "unmount", "route", "crumb", "entityByTrait",
-    "framesSince", "framesProtocol", "tick", "clientRef",
+    "framesSince", "framesProtocol", "tick", "clientRef", "order",
 ];
 
 /// The option key carrying the traits a delegated leg carries: kept when it is not null, so an empty list stays.

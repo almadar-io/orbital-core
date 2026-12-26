@@ -1708,10 +1708,10 @@ impl crate::kernel::Turn<'_> {
         }
     }
 
-    /// The page a mount request opens: the one its route resolves to. Every trait it binds enters with it, the ones no seed
-    /// names too (EXEC-SEED-8).
+    /// The page a mount request opens: the one its route resolves to, when this session's viewer may open it (a denied page
+    /// mounts nothing). Every trait it binds enters with it, the ones no seed names too (EXEC-SEED-8).
     pub(super) fn page_of_mount(&self, request: &EventRequest) -> Option<super::page_circuit::PageCircuit> {
-        request.route.as_deref().and_then(|route| self.page_circuit(None, Some(route)).ok()).filter(|circuit| circuit.page.is_some())
+        request.route.as_deref().and_then(|route| self.page_circuit(None, Some(route)).ok()).filter(|circuit| circuit.page.is_some() && !matches!(circuit.access, super::page_circuit::PageAccessVerdict::Denied { .. }))
     }
 
     /// The seeding every server-role host runs before a request that is no mount (EXEC-DIST-11), in one place: the

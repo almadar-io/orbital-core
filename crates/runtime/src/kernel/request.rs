@@ -349,8 +349,8 @@ impl crate::kernel::Turn<'_> {
 
     /// Open `request` against `orbital`, in one fixed order: the orbital (after the refusals for an input caller, which
     /// answers an unknown orbital as it answers an undeclared input), the refusals that need no session (locale, the
-    /// caller's channel, carried state, `$UNMOUNT`), the session's admission and mount record, the frames the client
-    /// asks for, the carried states and rows, the payload check, and the plan. A request that fails before the
+    /// caller's channel, carried state, `$UNMOUNT`), the session's admission, the pages' access to every trait the request
+    /// names, the mount record, the frames the client asks for, the carried states and rows, the payload check, and the plan. A request that fails before the
     /// orbital is known leaves no session and no mount behind.
     pub fn open_request(&self, orbital: &str, request: &EventRequest, caller: RequestCaller) -> Result<Opened, RequestFailure> {
         // A turn already in an operation (a step's own dispatch, a stream item, a completion) keeps it.
@@ -449,7 +449,6 @@ impl crate::kernel::Turn<'_> {
             return Ok(Opened::Answered(Box::new(EventResponse::error(refusal))));
         }
         let admitted = self.admit_or_refuse(request.client_id.as_deref(), RuntimeKernel::request_mounts(request), caller.wire)?;
-        self.kernel().record_request_mount(orbital, request);
         let (restored, session) = match &admitted {
             RequestSession::Client { restored, active } => (restored.clone(), Some(active.session().to_string())),
             _ => (Default::default(), None),
@@ -460,9 +459,6 @@ impl crate::kernel::Turn<'_> {
             _ => session.as_deref(),
         }
         .map(|session| self.enter_session(session));
-        if let Some(answer) = self.answer_frames_since(request) {
-            return Ok(Opened::Answered(Box::new(answer)));
-        }
         if caller.channel() == crate::effects::response::RequestChannel::Client {
             if let Some(refused) = self.unmountable_start(orbital, request) {
                 if let Some(decided) = decided.as_deref_mut() {
@@ -473,6 +469,24 @@ impl crate::kernel::Turn<'_> {
                 }
                 return Ok(Opened::Answered(Box::new(refused)));
             }
+        }
+        use crate::effects::response::RequestChannel;
+        let outside = matches!(caller.channel(), RequestChannel::Client | RequestChannel::ClientInput);
+        // Every trait the request names, to step it, to tick it or to seed it, is judged before any of that (EXEC-ENDPOINT-6).
+        if outside {
+            let named = request.target_trait.as_deref().into_iter()
+                .chain(request.run_tick.as_ref().map(|tick| tick.trait_name.as_str()))
+                .chain(request.traits.iter().flatten().map(|carried| carried.r#trait.as_str()))
+                .chain(request.entity_by_trait.iter().flat_map(|rows| rows.keys().map(|name| name.as_str())));
+            let sole = request.target_trait.as_deref().filter(|_| request.mount_batch().is_none());
+            if let Some(refused) = self.barred_at_door(&request.event, named, sole, decided.as_deref_mut()) {
+                return Ok(Opened::Answered(Box::new(refused)));
+            }
+        }
+        // Recorded once the request is judged: a refused one leaves no mount behind, and a denied page mounts nothing.
+        self.record_request_mount(orbital, request);
+        if let Some(answer) = self.answer_frames_since(request) {
+            return Ok(Opened::Answered(Box::new(answer)));
         }
         if caller.input && request.target_trait.is_none() {
             return Err(RequestFailure::of("NO_TRAIT", 400, "program/dispatch: an input request names its trait"));
@@ -521,39 +535,16 @@ impl crate::kernel::Turn<'_> {
             }
             RequestPlan::Discover { handlers, held }
         };
-        use crate::effects::response::RequestChannel;
-        let outside = matches!(caller.channel(), RequestChannel::Client | RequestChannel::ClientInput);
         let mut addressed: Vec<String> = match &plan {
             RequestPlan::Input { trait_name } | RequestPlan::Targeted { trait_name, .. } => vec![trait_name.clone()],
             RequestPlan::Mount { seeds, .. } => seeds.iter().map(|seed| seed.r#trait.clone()).collect(),
             RequestPlan::Discover { handlers, .. } => handlers.clone(),
         };
-        // A client's event reaches only a trait some page this viewer may open binds, however the request named it (by
-        // target, as an input, or by leaving the kernel to find its handlers): the pages' access lines decide
-        // (EXEC-ENDPOINT-6). The request is refused naming the trait; a handler is never dropped silently.
-        if outside && !matches!(plan, RequestPlan::Mount { .. }) {
-            // A request that names its one trait is admitted by one page; one left to its handlers names none.
-            let one = matches!(plan, RequestPlan::Input { .. } | RequestPlan::Targeted { .. });
-            for barred in &addressed {
-                match self.page_gate(barred) {
-                    PageGate::Barred(page) => {
-                        if let Some(decided) = decided.as_deref_mut() {
-                            *decided = Some(DoorPage { page, barred: Some(barred.clone()) });
-                        }
-                        return Ok(Opened::Answered(Box::new(EventResponse::refused(
-                            crate::effects::response::TransitionRejectionCode::NotClientSendable,
-                            barred,
-                            &request.event,
-                            format!("{barred}.{}: no page this viewer may open mounts {barred}, so a client cannot send to it", request.event),
-                        ))));
-                    }
-                    PageGate::Admitted(page) if one => {
-                        if let Some(decided) = decided.as_deref_mut() {
-                            *decided = Some(DoorPage { page, barred: None });
-                        }
-                    }
-                    PageGate::Admitted(_) | PageGate::Unbound => {}
-                }
+        // The handlers the kernel found for an event that named no trait are judged as a named one is: the request is
+        // refused naming the trait, a handler is never dropped silently.
+        if let (true, RequestPlan::Discover { handlers, .. }) = (outside, &plan) {
+            if let Some(refused) = self.barred_at_door(&request.event, handlers.iter().map(String::as_str), None, decided.as_deref_mut()) {
+                return Ok(Opened::Answered(Box::new(refused)));
             }
         }
         // A mount a page's line admitted names the one page it opened.
@@ -571,6 +562,34 @@ impl crate::kernel::Turn<'_> {
         }
         let posted_to = (outside || !addressed.is_empty()).then(|| Arc::<[String]>::from(addressed));
         Ok(Opened::Run(Box::new(RequestRun { orbital: orbital.to_string(), request: request.clone(), entity_id, payload, plan, session, posted_to, _admitted: admitted, op })))
+    }
+
+    /// A client reaches only a trait some page this viewer may open binds: the pages' access lines decide
+    /// (EXEC-ENDPOINT-6). Answers the refusal of the first of `named` no such page binds. `sole` is the one trait whose
+    /// admitting page the door names.
+    fn barred_at_door<'a>(&self, event: &str, named: impl Iterator<Item = &'a str>, sole: Option<&str>, mut decided: Option<&mut Option<DoorPage>>) -> Option<EventResponse> {
+        for name in named {
+            match self.page_gate(name) {
+                PageGate::Barred(page) => {
+                    if let Some(decided) = decided.as_deref_mut() {
+                        *decided = Some(DoorPage { page, barred: Some(name.to_string()) });
+                    }
+                    return Some(EventResponse::refused(
+                        TransitionRejectionCode::NotClientSendable,
+                        name,
+                        event,
+                        format!("{name}.{event}: no page this viewer may open mounts {name}, so a client cannot send to it"),
+                    ));
+                }
+                PageGate::Admitted(page) if sole == Some(name) => {
+                    if let Some(decided) = decided.as_deref_mut() {
+                        *decided = Some(DoorPage { page, barred: None });
+                    }
+                }
+                PageGate::Admitted(_) | PageGate::Unbound => {}
+            }
+        }
+        None
     }
 
     /// The answer to an opened request, from the outcomes its dispatch made: the response folded from them, the frames

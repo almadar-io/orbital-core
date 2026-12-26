@@ -8,9 +8,11 @@ use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::effects::FrameOp;
 use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, ServerProgress};
 use orbital_core_base::value::Value;
+use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
 use orbital_core_runtime::resumable::{IoAnswer, IoReply, IoRequest};
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 fn send(server: &EmbeddedServer, request: EventRequest) -> EventResponse {
     let mut progress = server.start("Main", request).unwrap();
@@ -203,4 +205,143 @@ fn assert_title_null_is_refused(client: &EmbeddedKernel, mut answer: EventRespon
     let refusal = client.apply_server_response(&answer, &HashSet::new()).err().expect("the client refuses the answer");
     assert!(refusal.contains("server response refused"), "{refusal}");
     assert!(refusal.contains("does not fit its declaration: Entry.title is null"), "{refusal}");
+}
+
+// G-ORBITAL-CORE-658: the mirrored identity row obeys its own `@read`.
+const OWN_ROW_TEXT: &str = "WITHHELD-OWN-ROW";
+
+/// What the sign-in of `u1` puts in the client's frames, the identity entity's `@read` being `read`.
+fn identity_frames_under(read: bool) -> String {
+    let mut program = serde_json::to_value(identity::program(&["note"])).unwrap();
+    program["orbitals"][0]["entity"]["read_policy"] = json!(read);
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    server.set_stateful(true);
+    let signed_in = identity::sign_in_server(&server, "tab", "u1", json!({ "note": OWN_ROW_TEXT }));
+    let told = signed_in.client_view.as_deref().unwrap_or(&signed_in);
+    serde_json::to_string(&told.frames).unwrap()
+}
+
+#[test]
+fn g_orbital_core_658_an_identity_row_its_read_refuses_is_not_sent() {
+    let frames = identity_frames_under(false);
+    assert!(!frames.contains(OWN_ROW_TEXT), "{frames}");
+}
+
+#[test]
+fn control_g_orbital_core_658_a_readable_identity_row_is_sent() {
+    let frames = identity_frames_under(true);
+    assert!(frames.contains(OWN_ROW_TEXT), "{frames}");
+}
+
+// G-ORBITAL-CORE-579 and 545 share this live door.
+/// `Feed` emits `SENT` to other clients; the client trait `Watcher` on `/` hears it.
+fn live_schema(entities: (serde_json::Value, Vec<serde_json::Value>), payload: serde_json::Value) -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "App", "typeContractVersion": 1, "orbitals": [{
+            "name": "Main", "entity": entities.0, "auxiliaryEntities": entities.1,
+            "traits": [
+                { "name": "Feed", "linkedEntity": "Row", "emits": [{ "event": "SENT", "scope": "external", "payloadSchema": payload }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } },
+                { "name": "Watcher", "linkedEntity": "Row", "dispatch": "client",
+                  "listens": [{ "event": "SENT", "triggers": "SENT", "source": { "kind": "trait", "trait": "Feed" } }],
+                  "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+                      "transitions": [{ "from": "idle", "to": "idle", "event": "SENT", "effects": [] }] } }
+            ],
+            "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Watcher" }] }]
+        }]
+    }))
+    .unwrap()
+}
+
+/// What `tab`, signed in as `viewer`, receives of a peer's `SENT` carrying `payload`.
+fn pushed_to(server: &EmbeddedServer, viewer: &str, payload: serde_json::Value) -> Result<Option<String>, String> {
+    identity::enable(server.kernel(), &[]);
+    identity::sign_in_server(server, "tab", viewer, json!({}));
+    let mount = EventRequest {
+        event: "INIT".to_string(),
+        client_id: Some("tab".to_string()),
+        mount: Some(vec![orbital_core_runtime::effects::MountSeed {
+            r#trait: "Watcher".to_string(),
+            event: orbital_core_runtime::effects::LifecycleEvent::Init,
+        }]),
+        ..Default::default()
+    };
+    send(server, mount);
+    let item = json!({ "event": "SENT", "payload": payload, "source": { "orbital": "Main", "trait": "Feed" } });
+    server.live_item_for_client(&item.to_string(), Some("tab"))
+}
+
+// G-ORBITAL-CORE-579: a row under a recursive union payload (`values: ["Tree"]` yields no row site) is judged.
+/// `u1` receives a tree holding `u1`'s row and another user's, each at the top level or one level down.
+fn pushed_tree(nested: bool) -> String {
+    let row = json!({ "name": "Row", "persistence": "runtime",
+        "read_policy": ["=", ["object/get", "@entity", "ownerId"], "@user.id"],
+        "fields": [{ "name": "id", "type": "string" }, { "name": "ownerId", "type": "string" }, { "name": "title", "type": "string" }] });
+    let mut variants = vec![json!({ "name": "leaf", "type": "object", "properties": [{ "name": "row", "type": "object", "entity": "Row" }] })];
+    if nested {
+        variants.push(json!({ "name": "node", "type": "object", "properties": [
+            { "name": "kids", "type": "array", "items": { "name": "", "type": "union", "values": ["Tree"] } }] }));
+    }
+    let payload = json!([{ "name": "tree", "type": "union", "properties": variants }]);
+    let server = match EmbeddedServer::new(live_schema((row, Vec::new()), payload)) {
+        Ok(server) => server,
+        // A server that refuses the recursive contract at load also closes the gap.
+        Err(_) if nested => return "refused at load".to_string(),
+        Err(refusal) => panic!("the kernel loads a union with no recursive variant: {refusal:?}"),
+    };
+    let theirs = json!({ "row": { "id": "b", "ownerId": "bo", "title": WITHHELD_TEXT } });
+    let mine = json!({ "row": { "id": "a", "ownerId": "u1", "title": "MY-ROW" } });
+    let tree = |leaf: serde_json::Value| if nested { json!({ "kids": [leaf] }) } else { leaf };
+    let mut told = String::new();
+    for leaf in [mine, theirs] {
+        told += &pushed_to(&server, "u1", json!({ "tree": tree(leaf) })).unwrap().expect("the item is pushed");
+    }
+    told
+}
+
+#[test]
+fn g_orbital_core_579_a_row_under_a_recursive_union_payload_is_judged() {
+    let told = pushed_tree(true);
+    assert!(!told.contains(WITHHELD_TEXT), "{told}");
+}
+
+#[test]
+fn control_g_orbital_core_579_a_row_at_the_unions_top_level_is_judged() {
+    let told = pushed_tree(false);
+    assert!(told.contains("MY-ROW") && !told.contains(WITHHELD_TEXT), "{told}");
+}
+
+// G-ORBITAL-CORE-545: a `@held` read policy judges a live push when the host holds the rows.
+fn held_schema() -> OrbitalSchema {
+    let row = json!({ "name": "Row", "persistence": "persistent", "collection": "rows",
+        "read_policy": ["array/includes", "@held.ChannelMember.channel", ["object/get", "@entity", "channel"]],
+        "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" }, { "name": "title", "type": "string" }] });
+    let member = json!({ "name": "ChannelMember", "persistence": "persistent", "collection": "channelmembers",
+        "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
+                   { "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }],
+        "access_waivers": { "read": "fixture", "create": "fixture", "update": "fixture", "delete": "fixture" } });
+    live_schema((row, vec![member]), json!([{ "name": "rows", "type": "[object]", "entity": "Row" }]))
+}
+
+fn two_channels() -> serde_json::Value {
+    json!({ "rows": [{ "id": "a", "channel": "c1", "title": "MY-CHANNEL" }, { "id": "b", "channel": "c2", "title": WITHHELD_TEXT }] })
+}
+
+#[test]
+fn g_orbital_core_545_a_member_gets_the_live_push_when_the_host_holds_the_rows() {
+    let server = EmbeddedServer::new(held_schema()).unwrap();
+    let told = pushed_to(&server, "ann", two_channels())
+        .expect("a member's push is judged, not failed")
+        .expect("the item is pushed");
+    assert!(told.contains("MY-CHANNEL") && !told.contains(WITHHELD_TEXT), "{told}");
+}
+
+#[test]
+fn control_g_orbital_core_545_a_member_gets_the_live_push_from_an_in_place_store() {
+    let cache = Arc::new(InMemoryEntityCache::new());
+    let server = EmbeddedServer::with_source(held_schema(), cache.clone() as Arc<dyn EntitySource>).unwrap();
+    let member = from_json_value(&json!({ "id": "m1", "channel": "c1", "member": "ann" })).unwrap();
+    cache.write("ChannelMember", "m1", &member).unwrap();
+    let told = pushed_to(&server, "ann", two_channels()).unwrap().expect("the item is pushed");
+    assert!(told.contains("MY-CHANNEL") && !told.contains(WITHHELD_TEXT), "{told}");
 }

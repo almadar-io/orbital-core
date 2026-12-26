@@ -5,7 +5,8 @@
 
 use orbital_core_base::json_value::{from_json_str, from_json_value};
 use crate::support::identity;
-use orbital_core_runtime::embed::{EmbeddedServer, ServerResolve};
+use orbital_core_runtime::effects::response::EventRequest;
+use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress, ServerResolve};
 use orbital_core_runtime::resumable::{BlockingHost, IoAnswer, IoReply, IoRequest};
 use {orbital_core_runtime::row_query::{row_id, QueryCapabilities, RowPage}, orbital_core_base::row_set::RowSetRef};
 use orbital_core_runtime::entity_source::{EntitySource, InMemoryEntityCache};
@@ -345,4 +346,133 @@ fn an_entity_read_under_held_fails_when_the_memberships_cannot_be_read() {
         }
     }
     panic!("the flight does not settle");
+}
+
+// G-ORBITAL-CORE-514: a later write of a step is judged without the membership the step removed.
+/// The store is read in place: an answer is judged on the way out, where a host-answered store is never asked.
+fn leaving_server() -> (EmbeddedServer, std::sync::Arc<InMemoryEntityCache>) {
+    let rule = json!(["array/includes", "@held.ChannelMember.channel", ["object/get", "@entity", "channel"]]);
+    let leave = json!(["persist", "delete", "ChannelMember", "m1"]);
+    let close = json!(["persist", "update", "Ticket", { "id": "t1", "status": "closed" }]);
+    let arm = |event: &str, effects: Json| json!({ "from": "idle", "to": "idle", "event": event, "effects": effects });
+    let mut program = schema_json();
+    let orbital = &mut program["orbitals"][0];
+    orbital["entity"]["fields"].as_array_mut().unwrap().push(json!({ "name": "channel", "type": "string" }));
+    orbital["entity"]["read_policy"] = rule.clone();
+    orbital["entity"]["update_policy"] = rule;
+    orbital["auxiliaryEntities"] = json!([{
+        "name": "ChannelMember", "persistence": "persistent",
+        "fields": [{ "name": "id", "type": "string" }, { "name": "channel", "type": "string" },
+                   { "name": "member", "type": "relation", "relation": { "entity": "TestPrincipal", "cardinality": "one" } }],
+        "access_waivers": { "read": "test fixture", "create": "test fixture", "update": "test fixture", "delete": "test fixture" }
+    }]);
+    orbital["traits"][0]["stateMachine"]["transitions"] = json!([
+        arm("LEAVE_AND_CLOSE", json!([leave.clone(), close.clone()])),
+        arm("LEAVE", json!([leave])),
+        arm("CLOSE", json!([close]))
+    ]);
+    let store = std::sync::Arc::new(InMemoryEntityCache::new());
+    let server = EmbeddedServer::with_source(from_json_value(&program).unwrap(), store.clone() as std::sync::Arc<dyn EntitySource>).unwrap();
+    server.kernel().set_write_capabilities("Ticket", orbital_core_runtime::row_query::WriteCapabilities::full());
+    server.kernel().set_write_capabilities("ChannelMember", orbital_core_runtime::row_query::WriteCapabilities::full());
+    identity::enable(server.kernel(), &[]);
+    store.write("Ticket", "t1", &v(&json!({ "id": "t1", "channel": "c1", "status": "open" }))).unwrap();
+    store.write("ChannelMember", "m1", &v(&json!({ "id": "m1", "channel": "c1", "member": "ann" }))).unwrap();
+    crate::support::mount_session(&server, "Main", "ann");
+    identity::sign_in_server(&server, "ann", "ann", json!({}));
+    (server, store)
+}
+
+fn post_as_ann(server: &EmbeddedServer, store: &InMemoryEntityCache, event: &str) {
+    let request = EventRequest { event: event.to_string(), target_trait: Some("Tickets".to_string()), client_id: Some("ann".to_string()), ..Default::default() };
+    let mut progress = server.start("Main", request).unwrap();
+    loop {
+        match progress {
+            ServerProgress::Done(_) => return,
+            ServerProgress::Await { flight, requests } => {
+                let host = BlockingHost { source: store as &dyn EntitySource, service: None, substrate: None };
+                let replies = requests.iter().map(|p| IoReply { id: p.id, answer: host.answer(&p.request) }).collect();
+                progress = server.resume(flight, replies).unwrap();
+            }
+            ServerProgress::Queued { .. } => panic!("a lone request is never queued"),
+        }
+    }
+}
+
+fn status_of_t1(store: &InMemoryEntityCache) -> Json {
+    serde_json::to_value(store.read("Ticket", "t1").unwrap().as_ref()).unwrap()["status"].clone()
+}
+
+// expected red
+#[test]
+fn a_write_after_the_step_removed_its_own_membership_is_judged_without_it() {
+    let (server, store) = leaving_server();
+    post_as_ann(&server, &store, "LEAVE_AND_CLOSE");
+    assert!(store.read("ChannelMember", "m1").map_or(true, |row| matches!(row.as_ref(), Value::Null)), "control: the membership was removed");
+    assert_eq!(status_of_t1(&store), json!("open"), "a non-member updated the ticket");
+}
+
+#[test]
+fn control_the_same_two_writes_in_two_requests_refuse_the_second() {
+    let (server, store) = leaving_server();
+    post_as_ann(&server, &store, "LEAVE");
+    post_as_ann(&server, &store, "CLOSE");
+    assert_eq!(status_of_t1(&store), json!("open"));
+}
+
+// G-ORBITAL-CORE-509: a create whose data has a field named `where`.
+fn doc_server(effect: Json) -> (EmbeddedServer, InMemoryEntityCache) {
+    let program = json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{
+        "name": "Main",
+        "entity": { "name": "Doc", "persistence": "persistent", "read_policy": true, "update_policy": true, "delete_policy": true,
+            "access_waivers": { "create_anyone": true },
+            "fields": [{ "name": "id", "type": "string" }, { "name": "where", "type": "string" }, { "name": "place", "type": "string" }] },
+        "traits": [{ "name": "Docs", "linkedEntity": "Doc", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [effect] }] } }]
+    }] });
+    let server = EmbeddedServer::new(from_json_value(&program).unwrap()).unwrap();
+    crate::support::mount_session(&server, "Main", "tab");
+    (server, InMemoryEntityCache::new())
+}
+
+fn go_doc(server: &EmbeddedServer, store: &InMemoryEntityCache) {
+    let request = EventRequest { event: "GO".to_string(), target_trait: Some("Docs".to_string()), client_id: Some("tab".to_string()), ..Default::default() };
+    let mut progress = server.start("Main", request).unwrap();
+    while let ServerProgress::Await { flight, requests } = progress {
+        let host = BlockingHost { source: store as &dyn EntitySource, service: None, substrate: None };
+        let replies = requests.iter().map(|p| IoReply { id: p.id, answer: host.answer(&p.request) }).collect();
+        progress = server.resume(flight, replies).unwrap();
+    }
+}
+
+// A trailing object with `where` is the persist's options, so bare data carrying that key leaves no data operand.
+#[test]
+fn a_create_whose_last_operand_is_data_with_a_where_key_is_refused_at_load() {
+    let effect = json!(["persist", "create", "Doc", { "id": "d1", "where": "attic" }]);
+    let program = json!({ "name": "p", "typeContractVersion": 1, "orbitals": [{
+        "name": "Main",
+        "entity": { "name": "Doc", "persistence": "persistent", "read_policy": true, "update_policy": true, "delete_policy": true,
+            "access_waivers": { "create_anyone": true },
+            "fields": [{ "name": "id", "type": "string" }, { "name": "where", "type": "string" }] },
+        "traits": [{ "name": "Docs", "linkedEntity": "Doc", "stateMachine": {
+            "states": [{ "name": "idle", "isInitial": true }],
+            "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [effect] }] } }]
+    }] });
+    let refusal = EmbeddedServer::new(from_json_value(&program).unwrap()).err().expect("refused at load");
+    assert!(format!("{refusal:?}").contains("ORB_LOAD_EFFECT_UNPARSEABLE"), "{refusal:?}");
+}
+
+#[test]
+fn a_create_whose_data_has_a_field_named_where_and_trailing_options_creates_the_row() {
+    let (server, store) = doc_server(json!(["persist", "create", "Doc", { "id": "d1", "where": "attic" }, { "emit": { "failure": "FAILED" } }]));
+    go_doc(&server, &store);
+    assert_eq!(serde_json::to_value(store.read("Doc", "d1").unwrap().as_ref()).unwrap()["where"], json!("attic"));
+}
+
+#[test]
+fn control_a_create_with_any_other_field_name_creates_the_row() {
+    let (server, store) = doc_server(json!(["persist", "create", "Doc", { "id": "d1", "place": "attic" }]));
+    go_doc(&server, &store);
+    assert_eq!(serde_json::to_value(store.read("Doc", "d1").unwrap().as_ref()).unwrap()["place"], json!("attic"));
 }

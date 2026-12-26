@@ -261,3 +261,58 @@ fn a_serial_drivers_own_write_into_its_collection_does_not_hang() {
     assert_eq!(files.heard("a"), vec!["MADE".to_string()]);
     assert_eq!(files.file, vec![json!("inner"), json!("outer")]);
 }
+
+// G-ORBITAL-CORE-702: registering a driver again drops its old serial mark.
+fn file_driver_schema_without_capabilities() -> OrbitalSchema {
+    let mut program = serde_json::to_value(file_driver_schema(false)).unwrap();
+    program["orbitals"][1]["traits"][0].as_object_mut().unwrap().remove("config");
+    from_json_value(&program).unwrap()
+}
+
+fn creates_after_reregistering(next: OrbitalSchema) -> Files {
+    let mut files = Files::new(true, &["tab-a", "tab-b"]);
+    files.server.kernel().reregister_schema(next).unwrap();
+    for session in ["tab-a", "tab-b"] {
+        crate::support::mount_session(&files.server, "Main", session);
+    }
+    files.start("a", "tab-a", "ADD", "a", true);
+    files.start("b", "tab-b", "ADD", "b", true);
+    files.release();
+    files
+}
+
+#[test]
+fn control_a_driver_first_registered_with_no_write_capabilities_is_not_serial() {
+    let server = EmbeddedServer::new(file_driver_schema_without_capabilities()).unwrap();
+    for session in ["tab-a", "tab-b"] {
+        crate::support::mount_session(&server, "Main", session);
+    }
+    let mut files = Files { server, file: Vec::new(), held: Vec::new(), queued: Default::default(), heard: Default::default(), failing: 0 };
+    files.start("a", "tab-a", "ADD", "a", true);
+    files.start("b", "tab-b", "ADD", "b", true);
+    files.release();
+    assert_eq!(files.file, vec![json!("b")]);
+}
+
+#[test]
+fn control_a_driver_registered_again_with_serial_writes_becomes_serial() {
+    let mut files = Files::new(false, &["tab-a", "tab-b"]);
+    files.server.kernel().reregister_schema(file_driver_schema(true)).unwrap();
+    for session in ["tab-a", "tab-b"] {
+        crate::support::mount_session(&files.server, "Main", session);
+    }
+    files.start("a", "tab-a", "ADD", "a", true);
+    files.start("b", "tab-b", "ADD", "b", true);
+    files.release();
+    assert_eq!(files.file, vec![json!("a"), json!("b")]);
+}
+
+#[test]
+fn a_driver_registered_again_with_no_write_capabilities_is_no_longer_serial() {
+    assert_eq!(creates_after_reregistering(file_driver_schema_without_capabilities()).file, vec![json!("b")]);
+}
+
+#[test]
+fn control_a_driver_registered_again_without_serial_writes_is_no_longer_serial() {
+    assert_eq!(creates_after_reregistering(file_driver_schema(false)).file, vec![json!("b")]);
+}

@@ -934,7 +934,7 @@ impl crate::kernel::Turn<'_> {
         now: f64,
     ) -> Option<f64> {
         let (current_state, entered_at) = self.with_held_state(&def.name, state_entity, |state| (state.current_state.clone(), state.entered_at))?;
-        if tick.applies_to.as_ref().is_some_and(|states| !states.is_empty() && !states.contains(&current_state)) {
+        if !tick.runs_in(&current_state) {
             return None;
         }
         let entered = tick.after_entry_ms.map(|bound| (entered_at + bound as i64) as f64);

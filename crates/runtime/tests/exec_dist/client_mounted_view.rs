@@ -126,7 +126,7 @@ fn said(kernel: &RuntimeKernel, client: &str) -> Vec<String> {
 fn a_routes_mount_holds_every_trait_of_its_page_the_unseeded_ones_too() {
     let kernel = paged_kernel();
     let request: EventRequest = from_json_value(&json!({ "event": "INIT", "clientId": "page-1", "route": "/", "mount": [{ "trait": "Shown", "event": "INIT" }] })).unwrap();
-    kernel.record_request_mount("Desk", &request);
+    kernel.host_turn(Some("page-1")).record_request_mount("Desk", &request);
     assert_eq!(said(&kernel, "page-1"), ["Shown_SAID", "Quiet_SAID"]);
     assert!(kernel.trait_mounted("Quiet") && !kernel.trait_mounted("Elsewhere"));
     // The browser leaves a page with one `$UNMOUNT` per owning orbital.
@@ -141,6 +141,6 @@ fn a_routes_mount_holds_every_trait_of_its_page_the_unseeded_ones_too() {
 fn control_a_mount_naming_no_route_holds_only_its_seeds() {
     let kernel = paged_kernel();
     let request: EventRequest = from_json_value(&json!({ "event": "INIT", "clientId": "page-1", "mount": [{ "trait": "Shown", "event": "INIT" }] })).unwrap();
-    kernel.record_request_mount("Desk", &request);
+    kernel.host_turn(Some("page-1")).record_request_mount("Desk", &request);
     assert_eq!(said(&kernel, "page-1"), ["Shown_SAID"]);
 }

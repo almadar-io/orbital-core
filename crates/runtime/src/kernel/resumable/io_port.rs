@@ -696,24 +696,35 @@ impl IoPort {
         self
     }
 
+    /// `None` removes what was declared.
     pub(crate) fn set_query_capabilities(
         &self,
         entity_type: &str,
-        capabilities: QueryCapabilities,
+        capabilities: impl Into<Option<QueryCapabilities>>,
     ) {
-        self.query_capabilities
-            .write()
-            .insert(entity_type.to_string(), capabilities);
+        let mut declared = self.query_capabilities.write();
+        match capabilities.into() {
+            Some(capabilities) => declared.insert(entity_type.to_string(), capabilities),
+            None => declared.remove(entity_type),
+        };
     }
 
+    /// `None` removes what was declared.
     pub(crate) fn set_write_capabilities(
         &self,
         entity_type: &str,
-        capabilities: WriteCapabilities,
+        capabilities: impl Into<Option<WriteCapabilities>>,
     ) {
-        self.write_capabilities
-            .write()
-            .insert(entity_type.to_string(), capabilities);
+        let mut declared = self.write_capabilities.write();
+        match capabilities.into() {
+            Some(capabilities) => declared.insert(entity_type.to_string(), capabilities),
+            None => declared.remove(entity_type),
+        };
+    }
+
+    pub(crate) fn unbind_store(&self, entity_type: &str) {
+        self.store_drivers.write().remove(entity_type);
+        self.set_index_failure(entity_type, None);
     }
 
     /// What the host declared its query push-down honours for `entity_type`, when it declared anything.

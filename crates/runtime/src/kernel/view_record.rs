@@ -949,6 +949,7 @@ impl RuntimeKernel {
     }
 
     fn frame_home(&self, frame: &str) -> Option<(String, String)> {
+        let frame = state_instance_parts(frame).0;
         let defs = self.program().trait_definitions.clone();
         match frame.strip_prefix("$shared::") {
             Some(entity) => defs
@@ -971,7 +972,7 @@ impl RuntimeKernel {
     /// Whether `frame` is the frame of a trait a still pending lazy orbital holds (EXEC-LOAD-2): a server that ran that
     /// page writes it before this client loads the page's program, and it waits in the frames until then.
     fn frame_of_pending_lazy_trait(&self, frame: &str) -> bool {
-        let trait_name = frame.split_once(super::keyed_rows::ROW_FRAME_SEPARATOR).map_or(frame, |(t, _)| t);
+        let trait_name = state_instance_parts(frame).0;
         !frame.starts_with("$shared::") && super::lazy::holds_listeners_of(&self.program(), trait_name)
     }
 
@@ -988,6 +989,7 @@ impl RuntimeKernel {
 
     /// Whether the client keeps its own copy of every trait bound to `frame`: a host's report of it is ignored.
     fn frame_is_kept_here(&self, frame: &str, kept_here: &dyn Fn(&str) -> bool) -> bool {
+        let frame = state_instance_parts(frame).0;
         let defs = self.program().trait_definitions.clone();
         match frame.strip_prefix("$shared::") {
             Some(entity) => defs
@@ -1002,7 +1004,7 @@ impl RuntimeKernel {
     /// bound to its entity sets it and no other bound trait does (a `set` whose target is not a literal field sets them
     /// all). A field both sides set is the host's (K5 S10 rules it).
     fn field_owned_here(&self, frame: &str, field: &str) -> bool {
-        let Some(entity) = frame.strip_prefix("$shared::") else { return false };
+        let Some(entity) = state_instance_parts(frame).0.strip_prefix("$shared::") else { return false };
         let defs = self.program().trait_definitions.clone();
         let (mut client, mut host) = (false, false);
         for def in defs.values().filter(|def| def.linked_entity.as_deref() == Some(entity)) {
@@ -1050,7 +1052,7 @@ impl RuntimeKernel {
                 row.shift_remove(field.as_str());
             }
             if !row.contains_key("id") {
-                row.insert(orbital_core_base::static_key!("id"), Value::string(RUNTIME_SINGLETON.to_string()));
+                row.insert(orbital_core_base::static_key!("id"), Value::string(state_instance_parts(frame).1.to_string()));
             }
             if let Some(misfit) = self.rows_misfit(&entity_type, [&Value::object(row)]) {
                 return Err(KernelError::InvalidResponse(misfit));

@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::row_query::NotExpressible;
+use orbital_core_base::schema::quote::quote_expr;
+use orbital_core_base::schema::sexpr::SExpression;
 
 type Table = Arc<orbital_core_base::sync::RwLock<orbital_core_base::collections::IndexMap<String, Value>>>;
 
@@ -175,14 +177,19 @@ pub(crate) fn filter_fault(filter: Option<&Value>, ctx: &BindingContext) -> Resu
 
 /// Interpolate `@entity`/`@entity.*` string leaves in a fetch filter against
 /// the ISSUING trait's context; the row-scoped `["object/get", "@entity", …]`
-/// form is preserved verbatim (mirrors JS `interpolateFilterTraitRefs`).
-pub(super) fn interpolate_filter_trait_refs(value: &Value, ctx: &BindingContext) -> Value {
+/// form is preserved verbatim. A value is put in as data: text or a container is quoted, so a stored `@user.id` or a
+/// list headed by an operator's name is compared as it is and never read as program text.
+pub(super) fn interpolate_filter_trait_refs(value: &Value, ctx: &BindingContext) -> Result<Value, String> {
+    let as_data = |held: Value| match held {
+        Value::String(_) | Value::Array(_) | Value::Object(_) => SExpression::try_from(held).map(|expr| Value::from(quote_expr(&expr))).map_err(|e| e.to_string()),
+        plain => Ok(plain),
+    };
     match value {
         Value::String(s) => {
             if s == "@entity" || s.starts_with("@entity.") {
-                ctx.resolve_binding(s).unwrap_or(Value::Null)
+                as_data(ctx.resolve_binding(s).unwrap_or(Value::Null))
             } else {
-                value.clone()
+                Ok(value.clone())
             }
         }
         Value::Array(arr) => {
@@ -191,14 +198,10 @@ pub(super) fn interpolate_filter_trait_refs(value: &Value, ctx: &BindingContext)
                 && arr.get(0).is_some_and(|v| *v == Value::string("object/get"))
                 && arr.get(1).is_some_and(|v| *v == Value::string("@entity"))
             {
-                return value.clone();
+                return Ok(value.clone());
             }
-            Value::Array(
-                arr.iter()
-                    .map(|v| interpolate_filter_trait_refs(&v, ctx))
-                    .collect(),
-            )
+            arr.iter().map(|v| interpolate_filter_trait_refs(&v, ctx)).collect::<Result<_, _>>().map(Value::Array)
         }
-        _ => value.clone(),
+        _ => Ok(value.clone()),
     }
 }

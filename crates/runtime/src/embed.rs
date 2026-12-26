@@ -1380,6 +1380,9 @@ impl EmbeddedKernel {
         };
         let owners = self.trait_owners();
         for crate::tick_clock::TickRef { trait_name, tick } in due {
+            if turn.tick_out_of_state(&trait_name, &tick) {
+                continue;
+            }
             let orbital = owners.owning_orbital(&trait_name)?;
             // Each firing begins an operation of its own.
             let _op = self.kernel.root_op().map(|op| turn.enter_op(op));

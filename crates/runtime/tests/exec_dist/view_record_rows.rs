@@ -4,11 +4,12 @@
 
 use orbital_core_base::json_value::{from_json_value, value_to_json};
 use orbital_core_base::schema::types::OrbitalSchema;
-use orbital_core_base::value::Value;
+use orbital_core_base::value::{Value, ValueMap};
 use orbital_core_runtime::effects::response::{EventRequest, EventResponse};
 use orbital_core_runtime::effects::FrameOp;
-use orbital_core_runtime::embed::{EmbeddedServer, ServerProgress};
+use orbital_core_runtime::embed::{EmbeddedKernel, EmbeddedServer, ServerProgress};
 use serde_json::json;
+use std::collections::HashSet;
 
 const ROWS: usize = 8;
 
@@ -149,4 +150,62 @@ fn control_a_client_sent_a_keyed_rows_frame_receives_its_del_when_the_row_ends()
         "{:?}",
         delta.ops
     );
+}
+
+// G-ORBITAL-CORE-627: a client folds an answer that writes a keyed instance's frame.
+/// `schema()`, or the same with the listeners unkeyed.
+fn slot_schema(keyed: bool) -> OrbitalSchema {
+    let mut program = serde_json::to_value(schema()).unwrap();
+    if !keyed {
+        for edge in program["orbitals"][1]["traits"][0]["listens"].as_array_mut().unwrap() {
+            edge.as_object_mut().unwrap().remove("key");
+        }
+    }
+    from_json_value(&program).unwrap()
+}
+
+fn client_folds_go(keyed: bool) -> Result<(), String> {
+    client_folds_altered_go(keyed, |_, _| {})
+}
+
+fn client_folds_altered_go(keyed: bool, alter: impl Fn(&mut String, &mut ValueMap)) -> Result<(), String> {
+    let server = EmbeddedServer::new(slot_schema(keyed)).unwrap();
+    server.set_stateful(true);
+    let client = EmbeddedKernel::new(slot_schema(keyed), "tab").unwrap();
+    crate::support::mount_session(&server, "CallerOrbital", "tab");
+    let sent = send(&server, request("GO", "A", Some("tab")));
+    let mut answer = sent.client_view.clone().map_or(sent, |view| *view);
+    assert!(answer.frames.is_some(), "control: the answer writes a frame");
+    for op in answer.frames.iter_mut().flat_map(|delta| delta.ops.iter_mut()) {
+        match op {
+            FrameOp::Put { frame, fields } => alter(frame, fields),
+            FrameOp::Set { frames } => frames.iter_mut().for_each(|(frame, fields)| alter(frame, fields)),
+            _ => {}
+        }
+    }
+    client.apply_server_response(&answer, &HashSet::new()).map(|_| ())
+}
+
+#[test]
+fn control_a_keyed_frame_of_an_undeclared_trait_is_refused() {
+    let refused = client_folds_altered_go(true, |frame, _| *frame = frame.replace("PerKey", "Nope"));
+    assert!(refused.as_ref().is_err_and(|e| e.contains("does not declare")), "{refused:?}");
+}
+
+#[test]
+fn control_a_keyed_rows_field_of_the_wrong_type_is_refused() {
+    let refused = client_folds_altered_go(true, |_, fields| {
+        fields.insert("val".into(), Value::string("x".to_string()));
+    });
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+#[test]
+fn a_client_folds_an_answer_that_writes_a_keyed_instances_frame() {
+    assert_eq!(client_folds_go(true), Ok(()));
+}
+
+#[test]
+fn control_a_client_folds_the_same_answer_from_an_unkeyed_listener() {
+    assert_eq!(client_folds_go(false), Ok(()));
 }

@@ -66,6 +66,11 @@ declared_by_hand!(
     [NavigateOptions, HostAskCompletion]
 );
 declared_by_hand!(
+    crate::schema::types::PageMeta,
+    "PageMeta",
+    "string | [\"i18n/t\", string]"
+);
+declared_by_hand!(
     DispatchMode,
     "DispatchMode",
     "\"persistedAwaited\" | \"hybridClientOnly\""

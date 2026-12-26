@@ -293,15 +293,7 @@ impl crate::kernel::Turn<'_> {
 
         // `appliesTo` lists the trait states the tick runs in; none listed = every state. A tick with `afterEntryMs`
         // also waits until its row has been in that state that long (EXEC-TICK-8).
-        let too_soon = tick
-            .after_entry_ms
-            .is_some_and(|bound| (stamp.now as i64).saturating_sub(entered_at) < bound as i64);
-        if too_soon
-            || tick
-                .applies_to
-                .as_ref()
-                .is_some_and(|states| !states.is_empty() && !states.contains(&current_state))
-        {
+        if !tick.waited(entered_at, stamp.now as i64) || !tick.runs_in(&current_state) {
             return Ok(ProcessEventResult {
                 ran_as: self.run_viewer(),
                 cost: None,
@@ -528,6 +520,21 @@ impl crate::kernel::Turn<'_> {
             let name = DispatchName::Tick { trait_name: trait_name.clone(), tick: tick_name.clone() };
             self.host_entry()?.run_to(None, name, move |kernel| kernel.start_dispatch_tick(&trait_name, None, &tick_name))
         })
+    }
+
+    /// Whether the trait's held instance is in no state `tick_name` runs in, so firing it would run nothing: a host frame
+    /// posts no message for it. An instance not held yet is fired as ever.
+    pub(crate) fn tick_out_of_state(&self, trait_name: &str, tick_name: &str) -> bool {
+        let program = self.kernel().program();
+        let Some(tick) = program.trait_definitions.get(trait_name).and_then(|def| def.ticks.as_ref()?.iter().find(|tick| tick.name == tick_name)) else {
+            return false;
+        };
+        if tick.runs_in_every_state() {
+            return false;
+        }
+        let now = self.kernel().clock_now() as i64;
+        self.with_held_state(trait_name, RUNTIME_SINGLETON, |state| !tick.waited(state.entered_at, now) || !tick.runs_in(&state.current_state))
+            .unwrap_or(false)
     }
 
     /// The tick's own effects only: no emit of it has run through the cascade yet ([`Self::dispatch_tick_emits`]).

@@ -2345,6 +2345,11 @@ fn a_ported_tick_mounted_after_the_clock_started_is_woken_at_its_beat() {
 
 /// A client `Editor` whose `autosave` tick runs `effects` beside a browser-stored `Notes`.
 fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
+    browser_store_ticker_in(serde_json::json!([]), effects)
+}
+
+/// [`browser_store_ticker`] whose tick runs in `states` (every state when empty).
+fn browser_store_ticker_in(states: serde_json::Value, effects: serde_json::Value) -> OrbitalSchema {
     from_json_value(&serde_json::json!({
         "name": "App", "typeContractVersion": 1, "orbitals": [{
             "name": "Main",
@@ -2356,8 +2361,8 @@ fn browser_store_ticker(effects: serde_json::Value) -> OrbitalSchema {
             ],
             "traits": [{
                 "name": "Editor", "linkedEntity": "Draft", "dispatch": "client",
-                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }], "transitions": [] },
-                "ticks": [{ "name": "autosave", "interval": "frame", "effects": effects }]
+                "stateMachine": { "states": [{ "name": "editing", "isInitial": true }, { "name": "saving" }], "transitions": [] },
+                "ticks": [{ "name": "autosave", "interval": "frame", "appliesTo": states, "effects": effects }]
             }]
         }]
     }))
@@ -4393,9 +4398,31 @@ fn control_two_ticks_are_two_operations() {
     assert_ne!(op(&first), op(&second), "{first:?} {second:?}");
 }
 
+/// EXEC-TICK-1: a tick whose states leave out the trait's state posts nothing, so an idle page's frames are no work.
+#[test]
+fn a_tick_out_of_its_states_posts_no_message() {
+    let port = traced_ticker_of(browser_store_ticker_in(serde_json::json!(["saving"]), serde_json::json!([["set", "@entity.saved", 1]])));
+    // The first firing makes the instance; from then on its state is held.
+    woken_and_flushed(&port, 200);
+    let idle = woken_and_flushed(&port, 400);
+    assert!(traced_hops(&idle).is_empty(), "{idle:?}");
+}
+
+#[test]
+fn control_a_tick_in_its_state_still_fires() {
+    let port = traced_ticker_of(browser_store_ticker_in(serde_json::json!(["editing"]), serde_json::json!([["set", "@entity.saved", 1]])));
+    woken_and_flushed(&port, 200);
+    let running = woken_and_flushed(&port, 400);
+    assert!(traced_hops(&running).iter().any(|hop| hop.kind == HopKind::Effect), "{running:?}");
+}
+
 /// A traced ticker with its mount's hops already flushed.
 fn mounted_traced_ticker() -> ClientPort {
-    let port = ClientPort::new(traced(browser_store_ticker(serde_json::json!([["set", "@entity.saved", 1]]))), "port-test").unwrap();
+    traced_ticker_of(browser_store_ticker(serde_json::json!([["set", "@entity.saved", 1]])))
+}
+
+fn traced_ticker_of(schema: OrbitalSchema) -> ClientPort {
+    let port = ClientPort::new(traced(schema), "port-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::Answered { status: 404, body: String::new() } });
     port.post(ClientIn::Enter { route: None, mount_key: "page".into(), traits: vec!["Editor".into()] });
     port.run(0);
