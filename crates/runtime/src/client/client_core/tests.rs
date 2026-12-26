@@ -1519,7 +1519,7 @@ fn a_boot_page_is_never_a_navigation_target() {
 mod host_feed {
     use super::*;
     use crate::client::http::SyncServerBridge;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     const KEYED_COMPLETION: &str = r#"{"type":"dispatch","orbitalName":"Main","request":{"event":"SHOW","targetTrait":"RenderTrait","entityId":"singleton"},"response":{"success":true,"transitioned":true,"states":{"RenderTrait":"shown"},"clientEffectsByTrait":[{"traitName":"RenderTrait","effect":["render-ui","main",{"type":"page-header","title":"from the host"}]}]},"timestamp":1}"#;
@@ -1537,13 +1537,21 @@ mod host_feed {
                     let mut reader = BufReader::new(connection.try_clone().unwrap());
                     let mut request = String::new();
                     reader.read_line(&mut request).unwrap();
+                    let mut length = 0;
                     loop {
                         let mut line = String::new();
                         reader.read_line(&mut line).unwrap();
                         if line == "\r\n" || line.is_empty() {
                             break;
                         }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
                     }
+                    // A connection closed with unread input is reset, and the reset can overtake the answer.
+                    reader.read_exact(&mut vec![0; length]).unwrap();
                     let (kind, body) = if request.starts_with("POST /api/orbitals/register") {
                         ("application/json", "{}".to_string())
                     } else if request.starts_with("POST /api/events/ticket") {

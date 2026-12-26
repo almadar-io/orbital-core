@@ -153,15 +153,26 @@ struct OpenCall {
     waits_on: Vec<Box<str>>,
     /// The call's driver pass was sent.
     sent: bool,
+    /// The call takes a place of its driver's `maxOpen`: all but an ask an open call of the same driver made.
+    counted: bool,
+    /// The table ensure this call asks its driver, which every run that asks it meanwhile shares.
+    ensure: Option<crate::resumable::EnsureIndexes>,
 }
 
 /// The sending of a driver pass that waits its turn.
 type Held = Box<dyn FnOnce() + Send>;
 
 /// `other` holds up a write of `driver` to `stores` (EXEC-STORE-4): it writes one of them through the same driver and
-/// either opened first or is already at its driver. The one rule both the sending and the releasing read.
-fn blocks(other: &OpenCall, opened_first: bool, driver: &str, stores: &[Box<str>]) -> bool {
-    other.driver == driver && (opened_first || other.sent) && other.serial.iter().any(|store| stores.contains(store))
+/// either opened first or is already at its driver. A write the driver's own open call made (`counted` is false) waits
+/// only for one at the driver: an unsent one may itself wait for the place that open call holds. The one rule both the
+/// sending and the releasing read.
+fn blocks(other: &OpenCall, opened_first: bool, driver: &str, stores: &[Box<str>], counted: bool) -> bool {
+    other.driver == driver && (opened_first && counted || other.sent) && other.serial.iter().any(|store| stores.contains(store))
+}
+
+/// `origin`'s work is part of a call `driver` is answering: what it asks takes no place and waits for none.
+fn made_by_its_driver(open: &[OpenCall], driver: &str, origin: &Origin) -> bool {
+    open.iter().any(|other| other.sent && other.driver == driver && origin.part_of(&super::process::Work::Frame(Arc::from(other.key.as_str()))))
 }
 
 /// A call dropped with callers still waiting (its table went with the kernel) ends them: an ask never waits forever.
@@ -192,6 +203,9 @@ pub(crate) struct StoreCalls {
     /// The entity types whose driver declared `serialWrites`, set at registration.
     serial_entities: Arc<Mutex<Vec<Box<str>>>>,
     declares_serial: Arc<core::sync::atomic::AtomicBool>,
+    /// How many asks each driver that states `maxOpen` answers at the same time, set at registration.
+    max_open: Arc<Mutex<Vec<(Box<str>, usize)>>>,
+    bounds_a_driver: Arc<core::sync::atomic::AtomicBool>,
 }
 
 /// The kept reads, indexed by [`KeptReads::hash_of`]; [`same_read`] alone decides which one answers.
@@ -404,13 +418,16 @@ impl StoreCalls {
         let mut shares = SHARES && ask.ensure.is_none() && entity_of(&ask.request).is_some() && !under_write(&open, &ask.request);
         let mut judged: Option<String> = None;
         if shares {
+            // A read still waiting for its driver answers another like it too, except one that driver's own open call made:
+            // the place waited for may be that call's.
+            let follows_held = self.bounds_a_driver() && !made_by_its_driver(&open, &ask.driver, origin);
             loop {
                 if let Some(call) = self.kept_answer(ask, now) {
                     return call;
                 }
                 let Some(call) = open
                     .iter_mut()
-                    .find(|call| call.shares && call.parked && same_read(&call.driver, &call.request, &ask.driver, &ask.request))
+                    .find(|call| call.shares && (call.parked || follows_held && call.held.is_some()) && same_read(&call.driver, &call.request, &ask.driver, &ask.request))
                 else {
                     break;
                 };
@@ -514,12 +531,20 @@ impl StoreCalls {
         kept.reads.insert_unique(hash, read, |read| read.hash);
     }
 
-    /// A call that is never shared and stops no read from sharing: a seed, an index ensure, a resolve's read.
+    /// A call that stops no read from sharing: a seed, an index ensure, a resolve's read. An ensure another run has open
+    /// is the same work, so its asker waits for that one's reply (EXEC-STORE-6); no other is shared.
     pub(crate) fn own(&self, ask: &StoreAsk, asker: ProcessId) -> StoreCall {
         let now = self.now();
         let landing = self.landing_of(&ask.key);
         let serial = self.serial_of(&ask.request);
         let mut open = self.open.lock();
+        if SHARES && ask.ensure.is_some() {
+            if let Some(call) = open.iter_mut().find(|call| call.driver == ask.driver && call.ensure == ask.ensure) {
+                let slot = Arc::new(StoreSlot::new(String::new(), landing));
+                call.callers.push((Arc::clone(&slot), asker));
+                return StoreCall { key: call.key.clone(), slot, follows: true };
+            }
+        }
         Self::open(&mut open, ask, asker, false, now, landing, Origin::root(), serial)
     }
 
@@ -542,6 +567,8 @@ impl StoreCalls {
             held: None,
             waits_on: Vec::new(),
             sent: false,
+            counted: true,
+            ensure: ask.ensure.clone(),
         });
         StoreCall { key: ask.key.clone(), slot, follows: false }
     }
@@ -562,6 +589,27 @@ impl StoreCalls {
         self.declares_serial.load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    /// `driver` states (or no longer states) that it answers at most `most` asks at the same time (`maxOpen`).
+    pub(crate) fn declare_max_open(&self, driver: &str, most: Option<usize>) {
+        let mut stated = self.max_open.lock();
+        stated.retain(|(bounded, _)| &**bounded != driver);
+        stated.extend(most.map(|most| (Box::from(driver), most)));
+        self.bounds_a_driver.store(!stated.is_empty(), core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Some driver states `maxOpen`: a program with none never takes the path that keeps a pass.
+    pub(crate) fn bounds_a_driver(&self) -> bool {
+        self.bounds_a_driver.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The places `driver` has left among `open`; none stated is no bound.
+    fn places_left(&self, open: &[OpenCall], driver: &str) -> usize {
+        let Some(most) = self.max_open.lock().iter().find(|(bounded, _)| **bounded == *driver).map(|(_, most)| *most) else {
+            return usize::MAX;
+        };
+        most.saturating_sub(open.iter().filter(|call| call.sent && call.counted && call.driver == driver).count())
+    }
+
     /// The stores `request` writes whose driver writes them one at a time; none for a read.
     fn serial_of(&self, request: &IoRequest) -> Vec<Box<str>> {
         let IoRequest::WriteRows { collections, .. } = request else {
@@ -577,7 +625,8 @@ impl StoreCalls {
     /// Send `key`'s driver pass in its turn (EXEC-STORE-4). A write to stores its driver writes one at a time is kept
     /// until every earlier open write of one of them by that driver has left `open`; `send` runs then, off the calls'
     /// lock. A write the work of such an earlier call makes (`origin` is part of its frame) is sent now, ahead of
-    /// whatever else waits: the call that made it cannot leave before it.
+    /// whatever else waits: the call that made it cannot leave before it. Any ask waits, oldest first, while its driver
+    /// answers as many as its `maxOpen` states; one the driver's own open call made takes no place, for the same reason.
     pub(crate) fn send_in_turn(&self, key: &str, origin: &Origin, send: Held) {
         let send = {
             let mut open = self.open.lock();
@@ -598,10 +647,13 @@ impl StoreCalls {
                         })
                         .cloned()
                         .collect();
-                    let waits = open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, driver, &waits_on));
+                    let counted = !made_by_its_driver(&open, driver, origin);
+                    let waits_a_write = open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, driver, &waits_on, counted));
+                    let waits_a_place = counted && self.bounds_a_driver() && (self.places_left(&open, driver) == 0 || open[..at].iter().any(|other| other.driver == driver && other.counted && other.held.is_some() && other.waits_on.is_empty()));
                     let call = &mut open[at];
-                    if waits {
-                        tracing::debug!(key = %call.key, driver = %call.driver, "store-call: its write waits for another");
+                    call.counted = counted;
+                    if waits_a_write || waits_a_place {
+                        tracing::debug!(key = %call.key, driver = %call.driver, waits_a_write, "store-call: its pass waits its turn");
                         call.held = Some(send);
                         call.waits_on = waits_on;
                         self.held.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -626,15 +678,29 @@ impl StoreCalls {
         let ready: Vec<Held> = {
             let mut open = self.open.lock();
             let mut ready = Vec::new();
+            // Each driver's places are counted once, then taken one by one as its asks are sent, oldest first.
+            let mut places: Vec<(String, usize)> = Vec::new();
             for at in 0..open.len() {
                 let call = &open[at];
-                let waits = call.held.is_none()
-                    || open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, &call.driver, &call.waits_on));
-                if !waits {
-                    let call = &mut open[at];
-                    call.sent = true;
-                    ready.extend(call.held.take());
+                if call.held.is_none() {
+                    continue;
                 }
+                let of_driver = places.iter().position(|(driver, _)| *driver == call.driver).unwrap_or_else(|| {
+                    places.push((call.driver.clone(), self.places_left(&open, &call.driver)));
+                    places.len() - 1
+                });
+                if call.counted && places[of_driver].1 == 0 {
+                    continue;
+                }
+                if !call.waits_on.is_empty() && open.iter().enumerate().any(|(i, other)| i != at && blocks(other, i < at, &call.driver, &call.waits_on, call.counted)) {
+                    continue;
+                }
+                let call = &mut open[at];
+                call.sent = true;
+                if call.counted {
+                    places[of_driver].1 -= 1;
+                }
+                ready.extend(call.held.take());
             }
             self.held.store(open.iter().filter(|call| call.held.is_some()).count(), core::sync::atomic::Ordering::Relaxed);
             ready
@@ -1609,6 +1675,85 @@ mod tests {
         send(&calls, &sent, "b");
         send(&calls, &sent, "a");
         assert_eq!(keys(&sent), ["b", "a"]);
+    }
+
+    /// Calls whose driver "Rows" answers at most `most` asks at the same time.
+    fn bounded_calls(most: usize) -> StoreCalls {
+        let calls = StoreCalls::default();
+        calls.declare_max_open("Rows", Some(most));
+        calls
+    }
+
+    #[test]
+    fn asks_past_a_drivers_max_open_are_sent_oldest_first_as_places_come_free() {
+        let (calls, sent) = (bounded_calls(1), Sent::default());
+        for (key, id) in [("a", "p1"), ("b", "p2"), ("c", "p3")] {
+            let _call = opened(&calls, key, read("Project", id));
+            send(&calls, &sent, key);
+        }
+        assert_eq!(keys(&sent), ["a"]);
+        calls.fail_call("a", &Down::Ended("failed".to_string()));
+        assert_eq!(keys(&sent), ["a", "b"]);
+        calls.land("b", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn what_an_open_call_asks_of_its_own_driver_takes_no_place() {
+        let (calls, sent) = (bounded_calls(1), Sent::default());
+        let _a = opened(&calls, "a", read("Project", "p1"));
+        send(&calls, &sent, "a");
+        let _b = opened(&calls, "b", read("Project", "p2"));
+        send(&calls, &sent, "b");
+        made_by(&calls, &sent, "a", "n", read("Project", "p3"));
+        assert_eq!(keys(&sent), ["a", "n"]);
+        calls.land("n", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["a", "n"], "the nested ask gave back a place it never took");
+        calls.land("a", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["a", "n", "b"]);
+    }
+
+    #[test]
+    fn a_nested_write_does_not_wait_for_a_write_that_waits_for_its_callers_place() {
+        let (calls, sent) = (bounded_calls(1), Sent::default());
+        calls.declare_serial("Project", true);
+        let _h = opened(&calls, "h", read("Task", "t1"));
+        send(&calls, &sent, "h");
+        let _w1 = opened(&calls, "w1", write("Project"));
+        send(&calls, &sent, "w1");
+        made_by(&calls, &sent, "h", "n", write("Project"));
+        assert_eq!(keys(&sent), ["h", "n"], "h waits for n, n for w1 and w1 for h's place");
+        calls.land("h", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["h", "n"], "w1 writes the store n is still writing");
+        calls.land("n", &DispatchOutcomes::default());
+        assert_eq!(keys(&sent), ["h", "n", "w1"]);
+    }
+
+    #[test]
+    fn a_read_waiting_for_its_driver_answers_an_identical_one_too() {
+        let (calls, sent) = (bounded_calls(1), Sent::default());
+        let _a = opened(&calls, "a", read("Project", "p1"));
+        send(&calls, &sent, "a");
+        let _b = opened(&calls, "b", read("Project", "p2"));
+        send(&calls, &sent, "b");
+        assert!(opened(&calls, "c", read("Project", "p2")).follows());
+        assert!(!calls.call_for(&ask("n", read("Project", "p2")), &inside("a"), ProcessId::Program, |_| false).follows(), "a would wait for b, and b waits for a's place");
+    }
+
+    #[test]
+    fn an_ensure_in_flight_answers_the_next_run_that_asks_the_same_one() {
+        let ensure = |key: &str, entity: &str| StoreAsk {
+            ensure: Some(crate::resumable::EnsureIndexes { entity_type: entity.into(), indexes: Vec::new(), fields: Vec::new() }),
+            ..ask(key, read(entity, ""))
+        };
+        let calls = StoreCalls::default();
+        let _first = calls.own(&ensure("e1", "Project"), ProcessId::Program);
+        let second = calls.own(&ensure("e2", "Project"), ProcessId::Program);
+        assert!(second.follows());
+        assert!(!calls.own(&ensure("e3", "Task"), ProcessId::Program).follows());
+        calls.land("e1", &DispatchOutcomes::default());
+        assert!(second.ready());
+        assert!(!calls.own(&ensure("e4", "Project"), ProcessId::Program).follows());
     }
 
     /// An origin that is part of the frame of the store ask `key`.

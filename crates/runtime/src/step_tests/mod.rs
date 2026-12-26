@@ -54,6 +54,7 @@ mod exec_render_entity_bound_rerender;
 mod exec_render_let_scope_render;
 mod exec_step_conformance;
 mod exec_store_fetch_group_drivers;
+mod exec_store_open_gate;
 mod exec_store_resolve_parks;
 mod exec_store_row_query_pushdown;
 mod exec_store_serial_writes;

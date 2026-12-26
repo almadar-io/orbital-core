@@ -256,6 +256,11 @@ impl RuntimeKernel {
         })
     }
 
+    /// The orbital a pending lazy trait belongs to, `None` for a trait no pending stub owns.
+    pub(crate) fn lazy_trait_orbital(&self, trait_name: &str) -> Option<String> {
+        self.program().lazy_pending.iter().find(|s| s.traits.iter().any(|t| t.name == trait_name)).map(|s| s.orbital.clone())
+    }
+
     /// The traits pending lazy orbitals place on a route page.
     pub(super) fn lazy_routed_traits(&self) -> Vec<String> {
         self.program().lazy_pending.iter().flat_map(|s| s.places.iter().cloned()).collect()

@@ -413,7 +413,7 @@ pub use theme::{
 };
 pub use traits::{
     retired_trait_keys, ConfigField, DispatchMode, EntityFieldContract, RetiredTraitKey,
-    SourceBehaviorMetadata, SourceDeclarationMetadata, StepOwner, TraitBinding, ListenSourceRetarget, TraitDefinition,
+    SourceBehaviorMetadata, SourceDeclarationMetadata, StepOwner, StoreDriverKnobs, TraitBinding, ListenSourceRetarget, TraitDefinition,
     TraitReference, TraitTypeParamDef, RETIRED_TRAIT_KEY_CODE,
 };
 

@@ -586,7 +586,7 @@ impl RuntimeKernel {
                 })
                 .ok()
         });
-        let write = declared("writeCapabilities").and_then(|value| {
+        let write = declared(orbital_core_base::schema::StoreDriverKnobs::WRITE_CAPABILITIES).and_then(|value| {
             value
                 .and_then(|v| from_json_value::<WriteCapabilities>(&v).map_err(|e| e.to_string()))
                 .map_err(|e| {
@@ -594,6 +594,15 @@ impl RuntimeKernel {
                 })
                 .ok()
         });
+        // The driver's own knob, 0 for no bound: how many asks it answers at the same time (EXEC-STORE-4).
+        let max_open = declared(orbital_core_base::schema::StoreDriverKnobs::MAX_OPEN).and_then(|value| match value.as_ref().map(serde_json::Value::as_f64) {
+            Ok(Some(open)) => (open >= 1.0).then_some(open as usize),
+            _ => {
+                tracing::error!(driver, entity = entity_type, value = ?value, "kernel: store driver maxOpen is not a number");
+                None
+            }
+        });
+        self.store_calls.declare_max_open(driver, max_open);
         self.state_store_capabilities(entity_type, query, write);
     }
 
