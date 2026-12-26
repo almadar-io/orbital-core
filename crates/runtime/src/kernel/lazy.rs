@@ -24,6 +24,7 @@ pub trait LazySource: Send + Sync {
 
 /// The lazy source of a client port's kernel: the program's lazy orbitals stay stubs, and the port asks its host to
 /// read each file a navigation needs (`ClientOut::ReadLazy`), then loads it with [`RuntimeKernel::load_orbital_from`].
+/// A browser's server kernel has it too: its host loads each file it read (`EmbeddedServer::load_lazy_file`).
 pub struct HostReadLazy;
 
 impl LazySource for HostReadLazy {
@@ -61,18 +62,79 @@ pub(super) struct Stub {
     schema: String,
     after: Option<String>,
     listeners_registered: bool,
-    places: Vec<String>,
     orbital: String,
     file: String,
-    pages: Vec<(String, Option<String>)>,
+    pages: Vec<StubPage>,
     traits: Vec<orbital_core_base::schema::types::LazyTrait>,
+    browser_stores: std::collections::BTreeMap<String, String>,
+}
+
+/// One page of a pending lazy orbital, as its importer records it.
+#[derive(Clone)]
+pub(super) struct StubPage {
+    pub(super) path: String,
+    protocol: Option<String>,
+    pub(super) name: String,
+    pub(super) access: Option<orbital_core_base::schema::types::PageAccess>,
+    /// The traits the page lists.
+    pub(super) places: Vec<String>,
+}
+
+impl StubPage {
+    fn of(page: &LazyPage) -> Self {
+        Self {
+            path: page.path.clone(),
+            protocol: page.protocol.as_ref().map(|p| p.to_string()),
+            name: page.name.to_string(),
+            access: page.access,
+            places: page.places.iter().map(|p| p.to_string()).collect(),
+        }
+    }
 }
 
 impl Stub {
-    /// The route patterns this orbital's pages declare, protocol endpoints left out.
-    fn route_patterns(&self) -> impl Iterator<Item = &str> {
-        self.pages.iter().filter(|(_, protocol)| protocol.is_none()).map(|(path, _)| path.as_str())
+    /// This orbital's route pages, protocol endpoints left out.
+    fn route_pages(&self) -> impl Iterator<Item = &StubPage> {
+        self.pages.iter().filter(|page| page.protocol.is_none())
     }
+
+    /// The route patterns those pages declare.
+    fn route_patterns(&self) -> impl Iterator<Item = &str> {
+        self.route_pages().map(|page| page.path.as_str())
+    }
+}
+
+/// Every route page of the lazy orbitals not loaded yet, with its orbital.
+pub(super) fn pending_route_pages(program: &ProgramSnapshot) -> impl Iterator<Item = (&str, &StubPage)> {
+    program.lazy_pending.iter().flat_map(|stub| stub.route_pages().map(move |page| (stub.orbital.as_str(), page)))
+}
+
+/// The browser-stored entities of the lazy orbitals not loaded yet, with the store each one's rows live in.
+pub(super) fn pending_browser_stores(program: &ProgramSnapshot) -> impl Iterator<Item = (&String, &String)> {
+    program.lazy_pending.iter().flat_map(|stub| &stub.browser_stores)
+}
+
+/// Every trait name a pending stub declares, with its orbital and the program that recorded it.
+pub(super) fn pending_trait_names(program: &ProgramSnapshot) -> impl Iterator<Item = (&str, &str, &str)> {
+    program
+        .lazy_pending
+        .iter()
+        .flat_map(|stub| stub.traits.iter().map(move |t| (t.name.as_str(), stub.orbital.as_str(), stub.schema.as_str())))
+}
+
+/// Drop the pending stubs `schema` recorded, with their embeds and listeners: it is being registered again.
+pub(super) fn drop_pending_stubs(next: &mut ProgramSnapshot, schema: &str) {
+    if !next.lazy_pending.iter().any(|s| s.schema == schema) {
+        return;
+    }
+    let pending = Arc::clone(&next.lazy_pending);
+    let embeds = Arc::make_mut(&mut next.embedded_trait_refs);
+    let listeners = Arc::make_mut(&mut next.listeners);
+    for name in pending.iter().filter(|s| s.schema == schema).flat_map(|s| s.traits.iter()).map(|t| t.name.as_str()) {
+        embeds.remove(name);
+        listeners.remove(name);
+    }
+    Arc::make_mut(&mut next.lazy_pending).retain(|s| s.schema != schema);
 }
 
 /// A lazy program a registration loaded: handed to the host once the program holding it is published.
@@ -187,7 +249,7 @@ impl RuntimeKernel {
 
     fn add_stub_page(
         &self,
-        next: &ProgramSnapshot,
+        next: &mut ProgramSnapshot,
         stubs: &mut Vec<Stub>,
         boot: &mut Vec<String>,
         page: &LazyPage,
@@ -195,10 +257,7 @@ impl RuntimeKernel {
         importer_file: &str,
     ) -> Result<(), KernelError> {
         if let Some(stub) = stubs.iter_mut().find(|s| s.orbital == page.orbital) {
-            stub.pages.push((page.path.to_string(), page.protocol.as_ref().map(|p| p.to_string())));
-            if page.protocol.is_none() {
-                stub.places.extend(page.places.iter().map(|p| p.to_string()));
-            }
+            stub.pages.push(StubPage::of(page));
             return Ok(());
         }
         if next.lazy_pending.iter().any(|s| s.orbital == page.orbital) || next.schemas.contains_key(page.orbital.as_str())
@@ -211,16 +270,21 @@ impl RuntimeKernel {
         if !host_reads && (serves_endpoint || page.traits.iter().any(|t| t.background_ticks)) {
             boot.push(page.orbital.to_string());
         }
-        let places = if page.protocol.is_none() { page.places.iter().map(|p| p.to_string()).collect() } else { Vec::new() };
+        // What a pending trait embeds joins the program's one embed map, so a walk goes through it; its own
+        // registration replaces the entry.
+        for lazy_trait in page.traits.iter().filter(|t| !t.embeds.is_empty()) {
+            let embeds = Arc::new(lazy_trait.embeds.iter().map(|e| e.to_string()).collect());
+            Arc::make_mut(&mut next.embedded_trait_refs).insert(lazy_trait.name.to_string(), embeds);
+        }
         stubs.push(Stub {
             schema: schema_name.to_string(),
             after: page.after.as_ref().map(|a| a.to_string()),
             listeners_registered: false,
-            places,
             orbital: page.orbital.to_string(),
             file: joined(importer_file, &page.orb_ref),
-            pages: vec![(page.path.to_string(), page.protocol.as_ref().map(|p| p.to_string()))],
+            pages: vec![StubPage::of(page)],
             traits: page.traits.clone(),
+            browser_stores: page.browser_stores.clone(),
         });
         Ok(())
     }
@@ -261,9 +325,9 @@ impl RuntimeKernel {
         self.program().lazy_pending.iter().find(|s| s.traits.iter().any(|t| t.name == trait_name)).map(|s| s.orbital.clone())
     }
 
-    /// The traits pending lazy orbitals place on a route page.
+    /// The traits pending lazy orbitals list on a route page.
     pub(super) fn lazy_routed_traits(&self) -> Vec<String> {
-        self.program().lazy_pending.iter().flat_map(|s| s.places.iter().cloned()).collect()
+        pending_route_pages(&self.program()).flat_map(|(_, page)| page.places.iter().cloned()).collect()
     }
 
     /// The lazy source and observer of `parent` (a fork's); the stubs come with its program.
@@ -290,6 +354,18 @@ impl RuntimeKernel {
             return Ok(());
         }
         self.build_program(|next, landed| self.load_lazy_given(next, orbital, landed, Some(program)))
+    }
+
+    /// Load the still pending lazy orbital whose stub names `file` from `program`, which the host read from it
+    /// ([`Self::load_orbital_from`]). A program whose orbitals are all registered is loaded already; any other file no pending
+    /// orbital names is refused.
+    pub(crate) fn load_lazy_file(&self, file: &str, program: LazyProgram) -> Result<(), KernelError> {
+        let orbital = self.program().lazy_pending.iter().find(|s| s.file == file).map(|s| s.orbital.clone());
+        match orbital {
+            Some(orbital) => self.load_orbital_from(&orbital, program),
+            None if program.schema.orbitals.iter().all(|o| self.get_orbital(&o.name).is_some()) => Ok(()),
+            None => Err(KernelError::LazyLoad { orbital: file.to_string(), reason: "no page of the program names this file".to_string() }),
+        }
     }
 
     /// Read lazy `file` through the installed source, where it stands ([`Self::reads_lazy_files`]).
@@ -570,8 +646,8 @@ mod tests {
     fn late_page(ticks: bool) -> serde_json::Value {
         let listens = serde_json::json!([{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }]);
         serde_json::json!([{
-            "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb",
-            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": listens, "backgroundTicks": ticks }]
+            "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb",
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": listens, "backgroundTicks": ticks, "embeds": [] }]
         }])
     }
 
@@ -736,8 +812,8 @@ mod tests {
             serde_json::json!([{ "name": "Fresh", "path": "/items/new", "traits": [{ "ref": "Emitter" }] }]),
         );
         let lazy_pages = serde_json::json!([{
-            "path": "/items/:id", "orbital": "Late", "orbRef": "lazy/Late.orb",
-            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }], "backgroundTicks": false }]
+            "path": "/items/:id", "name": "Item", "orbital": "Late", "orbRef": "lazy/Late.orb",
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "embeds": [], "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }], "backgroundTicks": false }]
         }]);
         kernel.register_schema(program(vec![main], lazy_pages)).unwrap();
         kernel.ensure_route_loaded("/items/new").unwrap();
@@ -1357,8 +1433,8 @@ mod tests {
         let entry = orbital("R", "E", emitter(), serde_json::json!([{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }]));
         let stub = serde_json::json!({ "name": "X", "entity": { "name": "E2", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] });
         let lazy = serde_json::json!([{
-            "path": "/x", "orbital": "X", "orbRef": "lazy/X.orb",
-            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }] }]
+            "path": "/x", "name": "XPage", "orbital": "X", "orbRef": "lazy/X.orb",
+            "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "embeds": [], "listens": [{ "event": "PING", "triggers": "HEARD", "source": { "kind": "any" } }] }]
         }]);
         kernel.register_schema(program(vec![entry, stub], lazy)).unwrap();
         kernel
@@ -1458,8 +1534,8 @@ mod tests {
             let mut g = guard.clone();
             g[2] = serde_json::json!(name);
             lazy.push(serde_json::json!({
-                "path": format!("/{name}"), "orbital": name, "orbRef": format!("lazy/{name}.orb"),
-                "traits": [{ "name": format!("Hear{name}"), "dispatchMode": "persistedAwaited",
+                "path": format!("/{name}"), "name": format!("{name}Page"), "orbital": name, "orbRef": format!("lazy/{name}.orb"),
+                "traits": [{ "name": format!("Hear{name}"), "dispatchMode": "persistedAwaited", "embeds": [],
                     "listens": [{ "event": "PING", "triggers": "HEARD", "guard": g, "source": { "kind": "any" } }] }]
             }));
         }

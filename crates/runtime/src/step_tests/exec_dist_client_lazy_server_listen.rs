@@ -23,8 +23,8 @@ fn kernel(loader_mode: &str) -> std::sync::Arc<RuntimeKernel> {
             "pages": [{ "name": "Clients", "path": "/clients", "traits": [{ "ref": "Files" }] }]
         }],
         "lazyPages": [{
-            "path": "/portal", "orbital": "Desk", "orbRef": "lazy/Desk.orb",
-            "traits": [{ "name": "Loader", "dispatchMode": loader_mode,
+            "path": "/portal", "name": "Portal", "orbital": "Desk", "orbRef": "lazy/Desk.orb",
+            "traits": [{ "name": "Loader", "dispatchMode": loader_mode, "embeds": [],
                 "listens": [{ "event": "PORTAL_LOAD", "triggers": "PORTAL_LOAD", "source": { "kind": "any" } }] }]
         }]
     }))
@@ -63,8 +63,8 @@ fn mount_beside_an_unloaded_listener(loader_mode: &str) -> Result<orbital_core_r
             "pages": [{ "name": "Clients", "path": "/clients", "traits": [{ "ref": "Files" }] }]
         }],
         "lazyPages": [{
-            "path": "/portal", "orbital": "Desk", "orbRef": "lazy/Desk.orb", "places": ["Loader"],
-            "traits": [{ "name": "Loader", "dispatchMode": loader_mode, "listens": [{ "event": "$MOUNT", "triggers": "OPENED" }] }]
+            "path": "/portal", "name": "Portal", "orbital": "Desk", "orbRef": "lazy/Desk.orb", "places": ["Loader"],
+            "traits": [{ "name": "Loader", "dispatchMode": loader_mode, "embeds": [], "listens": [{ "event": "$MOUNT", "triggers": "OPENED" }] }]
         }]
     }))
     .unwrap();

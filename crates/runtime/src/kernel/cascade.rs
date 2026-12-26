@@ -1000,8 +1000,8 @@ mod hop_tests {
                     "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
                         { "from": "idle", "to": "idle", "event": "GO", "effects": [["emit", "PING", {}]] }] } }],
                 "pages": [{ "name": "Home", "path": "/", "traits": [{ "ref": "Emitter" }] }] }],
-            "lazyPages": [{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb",
-                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": listens }] }] }))
+            "lazyPages": [{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb",
+                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": listens, "embeds": [] }] }] }))
         .unwrap();
         kernel.register_schema(schema).unwrap();
         let subscription = subscribe(&kernel, Box::new(|| {}));

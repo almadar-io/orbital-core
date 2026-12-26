@@ -1711,7 +1711,7 @@ impl crate::LazySource for BlogFile {
 fn schema_with_a_lazy_blog() -> OrbitalSchema {
     let mut schema = two_page_schema();
     schema.lazy_pages = Some(vec![from_json_value(&(serde_json::json!(
-        { "path": "/blog", "orbital": "Blog", "orbRef": "lazy/Blog.orb" }
+        { "path": "/blog", "name": "BlogPage", "orbital": "Blog", "orbRef": "lazy/Blog.orb" }
     )))
     .unwrap()]);
     schema

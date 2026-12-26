@@ -105,6 +105,23 @@ impl RoutePage {
     }
 }
 
+/// The route pages of the program: the registered ones, then those of the lazy orbitals not loaded yet (pending). It
+/// reads as the registered ones alone, so a pending page is never opened, listed, navigated to or mounted; only the
+/// gate reads `all`.
+#[derive(Clone)]
+pub(super) struct RoutePages {
+    all: Arc<[RoutePage]>,
+    registered: usize,
+}
+
+impl std::ops::Deref for RoutePages {
+    type Target = [RoutePage];
+
+    fn deref(&self) -> &[RoutePage] {
+        &self.all[..self.registered]
+    }
+}
+
 /// The route page whose line decided a request at the door.
 pub(crate) struct DecidingPage {
     pages: Arc<[RoutePage]>,
@@ -141,8 +158,8 @@ impl RuntimeKernel {
         orbital_core_base::ir::types::initial_of(&pages, |p| p.is_initial).map(|p| (p.orbital.clone(), p.name.clone()))
     }
 
-    /// The registered programs' route pages, built once per registration.
-    fn route_pages(&self) -> Arc<[RoutePage]> {
+    /// The programs' route pages, built once per published program (a lazy orbital's load publishes a new one).
+    fn route_pages(&self) -> RoutePages {
         let program = self.program();
         let built = program.route_pages.get_or_init(|| {
             let mut pages = Vec::new();
@@ -162,9 +179,21 @@ impl RuntimeKernel {
                     });
                 }
             });
-            pages.into()
+            let registered = pages.len();
+            pages.extend(super::lazy::pending_route_pages(&program).map(|(orbital, page)| RoutePage {
+                orbital: orbital.to_string(),
+                name: page.name.clone(),
+                path: page.path.clone(),
+                embeds: program.trait_refs_from(&page.places),
+                traits: page.places.clone(),
+                label: None,
+                is_initial: false,
+                is_not_found: false,
+                access: page.access,
+            }));
+            RoutePages { all: pages.into(), registered }
         });
-        Arc::clone(built)
+        built.clone()
     }
 
     /// Each route page's name and the traits it places: those it lists and those they embed through `@trait.X`.
@@ -377,12 +406,12 @@ impl crate::kernel::Turn<'_> {
         })
     }
 
-    /// What the route pages that bind `trait_name` say to this session's viewer, in the pages' declared order: the
-    /// first page the viewer may open, else the first that denies them, else that no route page binds the trait (such
-    /// a trait is not a page's to gate). A viewer barred from a trait may not send it a client event. One walk of the
-    /// pages built at load; nothing is collected.
+    /// What the route pages that bind `trait_name` say to this session's viewer, registered pages in their declared
+    /// order, then pending ones: the first page the viewer may open, else the first that denies them, else that no route
+    /// page binds the trait (such a trait is not a page's to gate). A viewer barred from a trait may not send it a client
+    /// event. One walk of the pages built once; nothing is loaded or collected.
     pub(crate) fn page_gate(&self, trait_name: &str) -> PageGate {
-        let pages = self.kernel().route_pages();
+        let pages = self.kernel().route_pages().all;
         let mut barred = None;
         for (at, page) in pages.iter().enumerate().filter(|(_, page)| page.binds(trait_name)) {
             if !matches!(self.page_access(page, None), PageAccessVerdict::Denied { .. }) {
@@ -412,7 +441,7 @@ impl crate::kernel::Turn<'_> {
             (Some(second), Some(route)) => [first, second].into_iter().chain(opens).find(|at| pages[*at].path == route)?,
             (Some(_), None) => return None,
         };
-        Some(DecidingPage { pages, at })
+        Some(DecidingPage { pages: pages.all, at })
     }
 
     /// Every trait a route page this session's viewer may open binds, its own and the ones it embeds (EXEC-ENDPOINT-3):

@@ -1,7 +1,8 @@
 //! Trait config defaults and the forwards that resolve one knob from another.
 
 use super::*;
-use super::callsite_capture::{config_keys, config_references_callsite_payload, Names};
+use super::callsite_capture::{config_keys, config_references_callsite_payload};
+use orbital_core_base::schema::Names;
 
 /// Build the `@config` root for the live render context from the trait's declared
 /// config field defaults. Mirrors the JS runtime, where `@config.X` resolves against

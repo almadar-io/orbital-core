@@ -245,6 +245,9 @@ impl RuntimeKernel {
         }
         orbital_core_eval::link::link(&mut schema).map_err(KernelError::LinkFailed)?;
         self.check_at_load(&schema)?;
+        if replace {
+            super::lazy::drop_pending_stubs(next, &schema.name);
+        }
         refuse_conflicts_with_registered(next, &schema)?;
         if let Some(kernel) = &schema.dispatch_kernel {
             next.dispatch_kernel = Some(Arc::new(kernel.clone()));
@@ -417,7 +420,7 @@ impl RuntimeKernel {
 
         let boot_lazy = self.register_lazy_stubs(next, &schema, file)?;
         Self::register_stub_listeners(next, &schema.name, None);
-        let mut scanned: HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<super::callsite_capture::TraitScan>)> = HashMap::new();
+        let mut scanned: HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<orbital_core_base::schema::TraitScan>)> = HashMap::new();
         for orbital in &schema.orbitals {
             let mut registered = Vec::new();
             for trait_ref in &orbital.traits {
@@ -430,7 +433,7 @@ impl RuntimeKernel {
                 };
                 let scan = match scanned.get(&Arc::as_ptr(&trait_def)) {
                     Some((_, scan)) => Arc::clone(scan),
-                    None => Arc::new(super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?),
+                    None => Arc::new(orbital_core_base::schema::trait_scan::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?),
                 };
                 scanned.entry(Arc::as_ptr(&trait_def)).or_insert_with(|| (Arc::clone(&trait_def), Arc::clone(&scan)));
                 let aliases = super::row_gate::Aliases {
@@ -497,7 +500,7 @@ impl RuntimeKernel {
         // (mirrors the entity-policy table's additive re-run above).
         let embed_index = EmbedIndex::build_with(next.trait_definitions.as_ref(), |def| match next.embedded_trait_refs.get(&def.name) {
             Some(kept) => Ok(std::borrow::Cow::Owned(kept.to_vec())),
-            None => super::callsite_capture::embedded_trait_refs(def).map(std::borrow::Cow::Owned).map_err(|e| unwalkable(&def.name, e)),
+            None => orbital_core_base::schema::embedded_trait_refs(def).map(std::borrow::Cow::Owned).map_err(|e| unwalkable(&def.name, e)),
         })?;
         next.embed_index = Arc::new(embed_index);
 
@@ -816,7 +819,7 @@ impl RuntimeKernel {
     /// One definition per trait, held by the registry alone.
     #[cfg(test)]
     pub(super) fn register_trait_into(next: &mut ProgramSnapshot, trait_def: Arc<TraitDefinition>) -> Result<(), KernelError> {
-        let scan = super::callsite_capture::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?;
+        let scan = orbital_core_base::schema::trait_scan::scan(&trait_def).map_err(|e| unwalkable(&trait_def.name, e))?;
         Self::register_trait_scanned(next, trait_def, &scan, Default::default())
     }
 
@@ -824,7 +827,7 @@ impl RuntimeKernel {
     fn register_trait_scanned(
         next: &mut ProgramSnapshot,
         trait_def: Arc<TraitDefinition>,
-        scan: &super::callsite_capture::TraitScan,
+        scan: &orbital_core_base::schema::TraitScan,
         aliases: super::row_gate::Aliases<'_>,
     ) -> Result<(), KernelError> {
         debug!(trait_name = %trait_def.name, "Registering trait");
@@ -1375,6 +1378,8 @@ mod re_registration_tests {
 
 /// A program may not change what another registered program declared: an entity of the same name with a different
 /// definition, a trait of the same name, or a different `signIn`. A program replacing itself is not another.
+/// A pending lazy trait's name is declared by its orbital (EXEC-LOAD-2): no other orbital may declare it, in the same
+/// program either, and that orbital's own load is no conflict.
 fn refuse_conflicts_with_registered(next: &ProgramSnapshot, schema: &OrbitalSchema) -> Result<(), KernelError> {
     let refuse = |reason: String| Err(KernelError::Internal(format!("program '{}': {reason}", schema.name)));
     let sign_in = schema.site.as_ref().and_then(|site| site.sign_in.as_ref());
@@ -1401,6 +1406,36 @@ fn refuse_conflicts_with_registered(next: &ProgramSnapshot, schema: &OrbitalSche
             return refuse(format!("trait `{trait_name}` is already declared by program '{home}'"));
         }
     }
+    let declared = |trait_name: &str, home: &str| refuse(format!("trait `{trait_name}` is already declared by program '{home}'"));
+    // Trait name -> the orbital that has it pending, and the program that recorded it.
+    let mut pending: HashMap<&str, (&str, &str)> = super::lazy::pending_trait_names(next).map(|(name, orbital, home)| (name, (orbital, home))).collect();
+    for page in schema.lazy_pages.iter().flatten() {
+        let orbital = page.orbital.as_str();
+        for name in page.traits.iter().map(|t| t.name.as_str()) {
+            if let Some((_, home)) = pending.insert(name, (orbital, &schema.name)).filter(|(other, _)| *other != orbital) {
+                return declared(name, home);
+            }
+            // A loaded trait of this name is this stub's own only when its orbital of the same name declares it.
+            if let Some((home, _)) = next.trait_homes.get(name).filter(|(home, _)| *home != schema.name) {
+                let own = next.schemas.get(home).is_some_and(|held| {
+                    held.orbitals.iter().any(|o| o.name == orbital && o.traits.iter().any(|t| t.trait_name() == Some(name)))
+                });
+                if !own {
+                    return declared(name, home);
+                }
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    for orbital in &schema.orbitals {
+        for name in orbital.traits.iter().filter_map(|t| t.trait_name()) {
+            if let Some((_, home)) = pending.get(name).filter(|(other, _)| *other != orbital.name) {
+                return declared(name, home);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1414,7 +1449,7 @@ fn unwalkable(trait_name: &str, error: orbital_core_base::serde_walk::WalkError)
 fn register_fold_definitions(
     table: &mut Arc<std::collections::HashMap<String, Arc<orbital_core_base::schema::types::FieldDefinition>>>,
     schema: &OrbitalSchema,
-    scanned: &HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<super::callsite_capture::TraitScan>)>,
+    scanned: &HashMap<*const TraitDefinition, (Arc<TraitDefinition>, Arc<orbital_core_base::schema::TraitScan>)>,
 ) -> Result<(), KernelError> {
     let mut found: Vec<String> = scanned.values().flat_map(|(_, scan)| scan.folds.iter().cloned()).collect();
     let mut collect = |items: &[Option<&str>]| {

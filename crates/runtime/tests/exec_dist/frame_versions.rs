@@ -697,8 +697,8 @@ fn control_an_ordinary_client_id_is_admitted_and_its_frames_are_its_own() {
 
 fn program_with_lazy_page() -> OrbitalSchema {
     let mut program = serde_json::to_value(schema()).unwrap();
-    program["lazyPages"] = json!([{ "path": "/later", "orbital": "Later", "orbRef": "lazy/Later.orb",
-        "traits": [{ "name": "LaterView", "dispatchMode": "persistedAwaited" }] }]);
+    program["lazyPages"] = json!([{ "path": "/later", "name": "LaterPage", "orbital": "Later", "orbRef": "lazy/Later.orb",
+        "traits": [{ "name": "LaterView", "dispatchMode": "persistedAwaited", "embeds": [] }] }]);
     from_json_value(&program).unwrap()
 }
 

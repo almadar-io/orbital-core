@@ -46,7 +46,8 @@ pub(crate) struct ProgramSnapshot {
     pub(crate) trait_definitions: Arc<HashMap<String, Arc<TraitDefinition>>>,
     /// The traits with an interval or cron tick that names the states it runs in (EXEC-TICK-1).
     pub(crate) state_ticks: Arc<super::deadlines::StateTicks>,
-    /// Each trait's embedded children (`@trait.X`), read once when it registers.
+    /// Each trait's embedded children (`@trait.X`), read once when it registers; a pending lazy trait's are the ones its
+    /// stub records, replaced when its orbital loads.
     pub(crate) embedded_trait_refs: Arc<HashMap<String, Arc<Vec<String>>>>,
     /// The traits whose own config or state machine reads `@callsitePayload`, read once when each registers.
     pub(crate) callsite_readers: Arc<HashSet<String>>,
@@ -123,7 +124,7 @@ pub(crate) struct ProgramSnapshot {
     /// Each trait's emit envelope without an instance key, built on first use per trait.
     pub(super) emit_sources: RwLock<HashMap<String, orbital_core_base::bus_event::BusEventSource>>,
     /// The route pages, built on first use.
-    pub(super) route_pages: std::sync::OnceLock<Arc<[super::page_circuit::RoutePage]>>,
+    pub(super) route_pages: std::sync::OnceLock<super::page_circuit::RoutePages>,
 }
 
 /// What `program/inputs` reflects of the program, which only a registration changes.
@@ -244,25 +245,7 @@ impl ProgramSnapshot {
     /// Every trait reachable from `roots` through `@trait.X` (EXEC-EVAL-9), transitively, in first-met order;
     /// a root appears only when some trait in the walk references it.
     pub(super) fn trait_refs_from(&self, roots: &[String]) -> Vec<String> {
-        let mut walked: Vec<String> = roots.to_vec();
-        let mut seen: HashSet<String> = walked.iter().cloned().collect();
-        let mut referenced: Vec<String> = Vec::new();
-        let mut named: HashSet<String> = HashSet::new();
-        let mut at = 0;
-        while at < walked.len() {
-            if let Some(children) = self.embedded_trait_refs.get(walked[at].as_str()).map(Arc::clone) {
-                for child in children.iter() {
-                    if named.insert(child.clone()) {
-                        referenced.push(child.clone());
-                    }
-                    if seen.insert(child.clone()) {
-                        walked.push(child.clone());
-                    }
-                }
-            }
-            at += 1;
-        }
-        referenced
+        orbital_core_base::schema::trait_refs_from(roots, |name| self.embedded_trait_refs.get(name).map(|children| children.as_slice()))
     }
 
     /// The external inputs every registered program declares.

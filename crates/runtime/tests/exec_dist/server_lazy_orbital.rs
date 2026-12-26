@@ -38,7 +38,7 @@ fn importer() -> OrbitalSchema {
             "entity": { "name": "Item", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [{ "name": "Home", "linkedEntity": "Item",
                 "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [] } }] }],
-        "lazyPages": [{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited" }] }]
+        "lazyPages": [{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "embeds": [] }] }]
     }))
     .unwrap()
 }

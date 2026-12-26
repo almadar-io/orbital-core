@@ -1331,7 +1331,7 @@ mod tests {
 
     fn play_with_lazy(steps: serde_json::Value) -> Result<serde_json::Value, String> {
         let schema: OrbitalSchema = from_json_str(
-            r#"{"name":"App","typeContractVersion":1,"orbitals":[{"name":"Main","entity":{"name":"Note","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Idle","linkedEntity":"Note","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[]}}]}],"lazyPages":[{"path":"/late","orbital":"Late","orbRef":"lazy/Late.orb","traits":[{"name":"Hear","dispatchMode":"persistedAwaited","listens":[]}]}]}"#,
+            r#"{"name":"App","typeContractVersion":1,"orbitals":[{"name":"Main","entity":{"name":"Note","persistence":"runtime","fields":[{"name":"id","type":"string"}]},"pages":[],"traits":[{"name":"Idle","linkedEntity":"Note","stateMachine":{"states":[{"name":"idle","isInitial":true}],"transitions":[]}}]}],"lazyPages":[{"path":"/late","name":"LatePage","orbital":"Late","orbRef":"lazy/Late.orb","traits":[{"name":"Hear","dispatchMode":"persistedAwaited","listens":[],"embeds":[]}]}]}"#,
         )
         .unwrap();
         let clock = StepClock::new();

@@ -2813,7 +2813,7 @@ fn a_ported_navigate_to_the_host_sign_in_route_names_the_hosts_screen() {
 
 fn lazy_routed_port() -> ClientPort {
     let mut program = serde_json::to_value(routed_program()).unwrap();
-    program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly" }] }]);
+    program["lazyPages"] = serde_json::json!([{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly", "embeds": [] }] }]);
     let port = ClientPort::new(from_json_value(&program).unwrap(), "nav-test").unwrap();
     port.post(ClientIn::Registered { answer: LegAnswer::NoHost });
     port.run(0);
@@ -3616,7 +3616,7 @@ fn a_driven_port_registers_on_its_bridge_once_and_control_a_driver_with_no_bridg
 #[test]
 fn edge_a_driven_port_with_no_lazy_source_fails_a_lazy_page_by_name() {
     let mut program = serde_json::to_value(routed_program()).unwrap();
-    program["lazyPages"] = serde_json::json!([{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly" }] }]);
+    program["lazyPages"] = serde_json::json!([{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "LateTrait", "dispatchMode": "hybridClientOnly", "embeds": [] }] }]);
     let driver = PortDriver::new(from_json_value(&program).unwrap(), "driver-test", None, None).unwrap();
     driver.post(navigate("/late"));
     let outs = driver.run_blocking(0);

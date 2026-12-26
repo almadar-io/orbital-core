@@ -33,7 +33,7 @@ impl EmbedIndex {
         trait_definitions: &HashMap<String, T>,
     ) -> Result<Self, orbital_core_base::serde_walk::WalkError> {
         Self::build_with(trait_definitions, |def| {
-            crate::callsite_capture::embedded_trait_refs(def).map(std::borrow::Cow::Owned)
+            orbital_core_base::schema::embedded_trait_refs(def).map(std::borrow::Cow::Owned)
         })
     }
 

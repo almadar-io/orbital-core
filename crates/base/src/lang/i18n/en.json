@@ -432,6 +432,8 @@
     "lazyPages": "lazyPages",
     "after": "after",
     "backgroundTicks": "backgroundTicks",
+    "embeds": "embeds",
+    "browserStores": "browserStores",
     "dispatchMode": "dispatchMode",
     "droppedListens": "droppedListens",
     "places": "places",

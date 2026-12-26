@@ -1241,6 +1241,14 @@ impl EmbeddedServer {
         Ok(server)
     }
 
+    /// Load the lazy `file` the host read, `schema` its resolved program, so the requests for its traits run here
+    /// (EXEC-LOAD-2): the door of a host that reads files only asynchronously. A file loaded already is nothing to do.
+    pub fn load_lazy_file(&self, file: &str, mut schema: OrbitalSchema) -> Result<(), String> {
+        let _call = self.kernel.host_drain();
+        orbital_core_eval::link::link(&mut schema).map_err(|e| crate::kernel::KernelError::LinkFailed(e).to_string())?;
+        self.kernel.load_lazy_file(file, crate::kernel::lazy::LazyProgram { schema }).map_err(|e| e.to_string())
+    }
+
     /// A server holding this one's registered program and none of its session ([`RuntimeKernel::fork_session`]):
     /// its mounted ticks and locales carry over, nothing a dispatch left does.
     pub fn fork_session(&self) -> Result<Self, EntryError> {
@@ -4100,8 +4108,8 @@ mod program_context_tests {
         }
     }
 
-    fn lazy_server() -> EmbeddedServer {
-        let schema = from_json_value(&json!({
+    fn lazy_schema() -> OrbitalSchema {
+        from_json_value(&json!({
             "name": "App", "typeContractVersion": 1,
             "orbitals": [{
                 "name": "Main",
@@ -4110,11 +4118,14 @@ mod program_context_tests {
                     "states": [{ "name": "idle", "isInitial": true }],
                     "transitions": [{ "from": "idle", "to": "idle", "event": "GO", "effects": [] }] } }]
             }],
-            "lazyPages": [{ "path": "/late", "orbital": "Late", "orbRef": "lazy/Late.orb",
-                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "listens": [], "backgroundTicks": false }] }]
+            "lazyPages": [{ "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": "lazy/Late.orb",
+                "traits": [{ "name": "Hear", "dispatchMode": "persistedAwaited", "embeds": [],"listens": [], "backgroundTicks": false }] }]
         }))
-        .unwrap();
-        EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(LateFile))).unwrap()
+        .unwrap()
+    }
+
+    fn lazy_server() -> EmbeddedServer {
+        EmbeddedServer::with_lazy_source(lazy_schema(), Some(std::sync::Arc::new(LateFile))).unwrap()
     }
 
     fn surface_orbitals(server: &EmbeddedServer) -> Json {
@@ -4134,6 +4145,25 @@ mod program_context_tests {
                 { "name": "Draft", "browser": false, "runtime": true }
             ] })
         );
+    }
+
+    #[test]
+    fn a_lazy_file_the_host_read_is_loaded_once_and_its_traits_run() {
+        let program = || crate::kernel::lazy::LazySource::read(&LateFile, "lazy/Late.orb").unwrap().schema;
+        let mut stub = lazy_schema();
+        stub.lazy_pages.iter_mut().flatten().for_each(|page| page.browser_stores = [("Kept".to_string(), "kept".to_string())].into());
+        let server = EmbeddedServer::with_lazy_source(stub, Some(std::sync::Arc::new(crate::HostReadLazy))).unwrap();
+        let stores = |server: &EmbeddedServer| server.kernel().contract_query(crate::kernel::contract_query::ContractQuery::BrowserStores).unwrap();
+        assert_eq!(stores(&server), json!({ "Kept": "kept" }), "the stub names the store before the file is loaded");
+        server.load_lazy_file("lazy/Late.orb", program()).unwrap();
+        server.load_lazy_file("lazy/Late.orb", program()).expect("a file loaded already is nothing to do");
+        let request = EventRequest { event: "HEARD".to_string(), target_trait: Some("Hear".to_string()), ..Default::default() };
+        assert!(matches!(server.start("Late", request), Ok(ServerProgress::Done(_))), "the run ends");
+        assert_eq!(surface_orbitals(&server)[0]["name"], json!("Late"));
+        let mut other = program();
+        other.orbitals[0].name = "Elsewhere".into();
+        let refused = server.load_lazy_file("lazy/Elsewhere.orb", other).unwrap_err();
+        assert!(refused.contains("lazy/Elsewhere.orb"), "a file no page names is refused: {refused}");
     }
 
     #[test]

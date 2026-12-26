@@ -720,9 +720,9 @@ fn lazy_chat_send_legs() -> Vec<(String, Option<String>)> {
         "name": "App", "typeContractVersion": 1,
         "orbitals": [{ "name": "Shell", "entity": { "name": "Nav", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }] },
             "traits": [], "pages": [] }],
-        "lazyPages": [{ "orbital": "Chat", "path": "/chat", "orbRef": "lazy/Chat.orb", "traits": [
-            { "name": "Composer", "dispatchMode": "hybridClientOnly", "listens": [] },
-            { "name": "Persistor", "dispatchMode": "persistedAwaited", "listens": [{ "event": "SEND_MESSAGE", "triggers": "DO_CREATE", "source": { "kind": "trait", "trait": "Composer" } }] }
+        "lazyPages": [{ "orbital": "Chat", "name": "Chat", "path": "/chat", "orbRef": "lazy/Chat.orb", "traits": [
+            { "name": "Composer", "dispatchMode": "hybridClientOnly", "listens": [], "embeds": [] },
+            { "name": "Persistor", "dispatchMode": "persistedAwaited", "embeds": [],"listens": [{ "event": "SEND_MESSAGE", "triggers": "DO_CREATE", "source": { "kind": "trait", "trait": "Composer" } }] }
         ] }]
     }))
     .unwrap();

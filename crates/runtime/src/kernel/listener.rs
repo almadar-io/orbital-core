@@ -116,7 +116,7 @@ impl ListenerTable {
         self.add(ListenerInfo::declared(trait_name, orbital, listen, SubscriptionId(0)));
     }
 
-    fn remove(&mut self, trait_name: &str) -> Option<Vec<ListenerInfo>> {
+    pub(crate) fn remove(&mut self, trait_name: &str) -> Option<Vec<ListenerInfo>> {
         self.order.retain(|name| name != trait_name);
         self.by_event = std::sync::OnceLock::new();
         self.listeners.remove(trait_name)

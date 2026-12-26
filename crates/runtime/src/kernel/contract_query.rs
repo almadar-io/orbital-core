@@ -130,7 +130,8 @@ pub enum ContractQuery {
     /// The store `entity`'s rows live in, which every row ask names (P-058 W19b-4): a host reading rows outside an ask
     /// lists this store, never one it derives.
     StoreOf { entity: String },
-    /// Every browser-stored entity and the store its rows live in: the object stores a browser host opens.
+    /// Every browser-stored entity and the store its rows live in, a page's not loaded yet included: the object stores a
+    /// browser host opens.
     BrowserStores,
     /// The answer a dispatch of `request` to `orbital` is owed by a kernel that holds no such orbital (a host with no
     /// program, or mid-swap): the response `open_request` refuses it with. An orbital the kernel holds is no question
@@ -433,12 +434,16 @@ impl RuntimeKernel {
                 json(&orbital_core_base::theme::declared_theme(program, Some(&orbital)))
             }
             ContractQuery::StoreOf { entity } => json(&self.io.store_of(&entity)),
-            ContractQuery::BrowserStores => json(
-                &self
-                    .io
-                    .stores_of(self.program().entity_definitions.iter().filter(|(_, d)| d.browser).map(|(name, _)| name.as_str())),
-            ),
+            ContractQuery::BrowserStores => json(&self.browser_stores()),
         }
+    }
+
+    /// Every browser-stored entity with the store its rows live in, those of pages not loaded yet by their stubs.
+    fn browser_stores(&self) -> std::collections::BTreeMap<String, String> {
+        let program = self.program();
+        let mut stores = self.io.stores_of(program.entity_definitions.iter().filter(|(_, d)| d.browser).map(|(name, _)| name.as_str()));
+        stores.extend(crate::kernel::lazy::pending_browser_stores(&program).map(|(entity, store)| (entity.clone(), store.clone())));
+        stores
     }
 
     /// `rows` of `entity` narrowed by its declared `@read` (the one read gate), `@user` bound to `viewer` (`None`: no viewer):
@@ -611,14 +616,7 @@ impl RuntimeKernel {
             .iter()
             .map(|(name, _)| self.trait_surface_with(&scope, name, false))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut browser_entities: Vec<String> = self
-            .program()
-            .entity_definitions
-            .iter()
-            .filter(|(_, d)| d.browser)
-            .map(|(name, _)| name.clone())
-            .collect();
-        browser_entities.sort();
+        let browser_entities: Vec<String> = self.browser_stores().into_keys().collect();
         let orbitals = scope
             .orbitals
             .values()
@@ -1003,6 +1001,14 @@ mod tests {
         .unwrap();
         kernel.register_schema(shelf).unwrap();
         assert_eq!(stores(&kernel), json!({ "Book": "books", "Note": "Note" }), "the declared collection, else the entity's name; Lock is not browser-stored");
+        let site: OrbitalSchema = from_json_value(&json!({
+            "name": "Site", "typeContractVersion": 1, "orbitals": [{ "name": "Home", "entity": { "name": "Greeting", "fields": [{ "name": "id", "type": "string" }] }, "traits": [] }],
+            "lazyPages": [{ "path": "/tasks", "name": "Tasks", "orbital": "TaskDemo", "orbRef": "lazy/TaskDemo.orb", "browserStores": { "Task": "docex_tasks" } }]
+        }))
+        .unwrap();
+        kernel.set_lazy_source(Arc::new(crate::HostReadLazy));
+        kernel.register_schema(site).unwrap();
+        assert_eq!(stores(&kernel), json!({ "Book": "books", "Note": "Note", "Task": "docex_tasks" }), "a page not loaded yet names its own");
     }
 
     #[test]
@@ -1106,7 +1112,7 @@ mod tests {
         let site: OrbitalSchema = from_json_value(&json!({
             "name": "Site",
             "typeContractVersion": 1,
-            "lazyPages": [{ "path": "/about", "orbital": "About", "orbRef": "lazy/About.orb" }],
+            "lazyPages": [{ "path": "/about", "name": "AboutPage", "orbital": "About","orbRef": "lazy/About.orb" }],
             "orbitals": [{
                 "name": "Items",
                 "entity": { "name": "Item", "fields": [{ "name": "id", "type": "string" }] },

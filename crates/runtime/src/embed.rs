@@ -516,7 +516,7 @@ impl Folding {
 pub fn embedded_trait_refs(traits: &[TraitDefinition]) -> Result<Vec<Vec<String>>, String> {
     traits
         .iter()
-        .map(|def| crate::callsite_capture::embedded_trait_refs(def).map_err(|e| format!("embedded trait refs: '{}': {e}", def.name)))
+        .map(|def| orbital_core_base::schema::embedded_trait_refs(def).map_err(|e| format!("embedded trait refs: '{}': {e}", def.name)))
         .collect()
 }
 
@@ -2230,7 +2230,7 @@ mod tests {
     fn the_embedded_refs_door_answers_what_registration_reads_two_levels_deep() {
         let traits = [painting("A", &["B", "A"]), painting("B", &["C"]), painting("C", &[])];
         let answered = embedded_trait_refs(&traits).unwrap();
-        let internal: Vec<Vec<String>> = traits.iter().map(|def| crate::callsite_capture::embedded_trait_refs(def).unwrap()).collect();
+        let internal: Vec<Vec<String>> = traits.iter().map(|def| orbital_core_base::schema::embedded_trait_refs(def).unwrap()).collect();
         assert_eq!(answered, internal);
         assert_eq!(answered, [vec!["B".to_string()], vec!["C".to_string()], Vec::new()]);
     }

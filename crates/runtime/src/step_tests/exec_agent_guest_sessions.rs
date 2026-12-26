@@ -1243,8 +1243,8 @@ fn late_orbital_ref() -> &'static str {
 fn shop_with_lazy_page() -> serde_json::Value {
     let mut program = shop();
     program["lazyPages"] = json!([{
-        "path": "/late", "orbital": "Late", "orbRef": late_orbital_ref(),
-        "traits": [{ "name": "LateT", "dispatchMode": "persistedAwaited" }]
+        "path": "/late", "name": "LatePage", "orbital": "Late", "orbRef": late_orbital_ref(),
+        "traits": [{ "name": "LateT", "dispatchMode": "persistedAwaited", "embeds": [] }]
     }]);
     program["lazyPrograms"] = json!({
         late_orbital_ref(): {

@@ -57,13 +57,24 @@ pub struct LazyPage {
     /// The eager orbital that preceded the lazy one in the importer (`None`: it was first): where its listeners sit in registration and fan-out order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<NonEmptyText>,
-    /// The traits the page places, by name: with a trait's dispatch mode, whether a `[client]` trait is mounted by a browser route.
+    /// The page's name.
+    pub name: NonEmptyText,
+    /// The page's `access:` line as it declares it: who may open it, judged before the behavior is loaded. Absent means
+    /// what it means on a loaded page; `name` being required is what tells such a stub from an older one, which is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<PageAccess>,
+    /// The traits the page lists, by name. With each trait's `embeds` they are what the page binds before it is loaded,
+    /// and, with a trait's dispatch mode, whether a `[client]` trait is mounted by a browser route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<NonEmptyText>,
     /// The traits of the page's orbital as the importer's stub knows them: what the kernel registers before the behavior is
     /// loaded (EXEC-LOAD-2). Every page of one orbital records the same list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traits: Vec<LazyTrait>,
+    /// The browser-stored entities of the page's behavior, each with the store its rows live in: what a browser host opens
+    /// before the behavior is loaded. Every page of one orbital records the same map.
+    #[serde(default, rename = "browserStores", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub browser_stores: std::collections::BTreeMap<String, String>,
 }
 
 /// A trait of a lazily-used orbital, as recorded on its importer: its name, the events it listens to and whether it has a background tick.
@@ -78,6 +89,8 @@ pub struct LazyTrait {
     /// Whether the trait declares a `[background]` tick that can run in its initial state (`TraitDefinition::ticks_in_background_at_rest`): the host runs it with no client mounted, so the orbital loads at boot.
     #[serde(default, rename = "backgroundTicks", skip_serializing_if = "std::ops::Not::not")]
     pub background_ticks: bool,
+    /// The traits it embeds directly through `@trait.X`, of any orbital.
+    pub embeds: Vec<NonEmptyText>,
 }
 
 fn deserialize_route_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {

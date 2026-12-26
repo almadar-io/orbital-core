@@ -187,6 +187,8 @@ fn vault_state(server: &EmbeddedServer) -> Option<String> {
 
 fn assert_vault_refused(server: &EmbeddedServer, answered: EventResponse) {
     assert_eq!(code(&answered).as_deref(), Some("not-client-sendable"), "{answered:?}");
+    // The page decided it, not that no client may send the event at all.
+    assert!(answered.error.as_deref().is_some_and(|e| e.contains("no page this viewer may open mounts Vault")), "{answered:?}");
     assert_ne!(went(&answered, "Vault"), json!("opened"), "nothing ran");
     // A viewer who could not open the page never started Vault, so it has no state; it must not be open.
     assert_ne!(vault_state(server).as_deref(), Some("open"), "Vault did not move");
@@ -677,12 +679,12 @@ fn lazy_staff() -> EmbeddedServer {
             "traits": [
                 init("Lobby", "lobby"),
                 { "name": "Vault", "linkedEntity": "Rec",
-                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }],
+                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }], "events": [{ "key": "OPEN_SAFE", "name": "Open the safe", "input": true }],
                       "transitions": [{ "from": "closed", "to": "open", "event": "OPEN_SAFE", "effects": [["set", "@entity.went", "opened"]] }] } }
             ],
             "pages": [{ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] }]
         }],
-        "lazyPages": [{ "path": "/staff", "orbital": "Late", "orbRef": "lazy/Late.orb", "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited" }] }]
+        "lazyPages": [{ "path": "/staff", "name": "Staff", "access": "authenticated", "orbital": "Late", "orbRef": "lazy/Late.orb", "places": ["Clerk", "Vault"], "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited", "embeds": [] }] }]
     }))
     .expect("the fixture parses");
     let server = EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(LateStaffPage))).unwrap();
@@ -696,6 +698,7 @@ fn a_visitor_cannot_step_a_trait_whose_restricted_page_has_not_loaded_yet() {
     let server = lazy_staff();
     let answered = open_safe(&server);
     assert_vault_refused(&server, answered);
+    assert_eq!(server.kernel().lazy_pending(), ["Late"], "judged from the stub: nothing loaded");
 }
 
 #[test]
@@ -704,6 +707,171 @@ fn control_once_the_lazy_page_is_loaded_the_visitor_is_refused() {
     crate::support::mount_session(&server, "Late", "tab");
     let answered = open_safe(&server);
     assert_vault_refused(&server, answered);
+}
+
+/// The lazy `/staff` page lists only `Clerk`, which embeds the eager `Vault`.
+struct LateStaffEmbed;
+
+impl LazySource for LateStaffEmbed {
+    fn read(&self, _file: &str) -> Result<LazyProgram, String> {
+        let schema = from_json_value(&json!({
+            "name": "Late", "typeContractVersion": 1,
+            "orbitals": [{ "name": "Late",
+                "entity": { "name": "Memo", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+                "traits": [{ "name": "Clerk", "linkedEntity": "Memo", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }], "transitions": [
+                    { "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "stack", "children": ["@trait.Vault"] }]] }] } }],
+                "pages": [{ "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Clerk" }] }]
+            }]
+        }))
+        .expect("the lazy part parses");
+        Ok(LazyProgram { schema })
+    }
+}
+
+#[test]
+fn a_visitor_cannot_step_a_trait_a_restricted_page_not_loaded_yet_only_embeds() {
+    let schema = from_json_value(&json!({
+        "name": "Safe", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": [
+                init("Lobby", "lobby"),
+                { "name": "Vault", "linkedEntity": "Rec",
+                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }], "events": [{ "key": "OPEN_SAFE", "name": "Open the safe", "input": true }],
+                      "transitions": [{ "from": "closed", "to": "open", "event": "OPEN_SAFE", "effects": [["set", "@entity.went", "opened"]] }] } }
+            ],
+            "pages": [{ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] }]
+        }],
+        "lazyPages": [{ "path": "/staff", "name": "Staff", "access": "authenticated", "orbital": "Late", "orbRef": "lazy/Late.orb", "places": ["Clerk"], "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited", "embeds": ["Vault"] }] }]
+    }))
+    .expect("the fixture parses");
+    let server = EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(LateStaffEmbed))).unwrap();
+    identity::enable(server.kernel(), &[]);
+    crate::support::mount_session(&server, "Shop", "tab");
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+    assert_eq!(server.kernel().lazy_pending(), ["Late"], "judged from the stub: nothing loaded");
+}
+
+/// A stub an older compiler wrote has no page name or no embeds: it is refused, never read as a public page.
+#[test]
+fn a_lazy_stub_without_a_page_name_or_embeds_is_refused_and_a_complete_one_is_read() {
+    let program = |page: serde_json::Value| from_json_value::<OrbitalSchema>(&json!({ "name": "Safe", "typeContractVersion": 1, "orbitals": [], "lazyPages": [page] }));
+    let complete = json!({ "path": "/staff", "name": "Staff", "orbital": "Late", "orbRef": "lazy/Late.orb",
+        "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited", "embeds": [] }] });
+    let read = program(complete.clone()).expect("a complete stub is read");
+    assert_eq!(read.lazy_pages.expect("lazy pages")[0].name.as_str(), "Staff");
+    let mut nameless = complete.clone();
+    nameless.as_object_mut().expect("a page object").remove("name");
+    let refused = program(nameless).expect_err("no name").to_string();
+    assert!(refused.contains("name"), "{refused}");
+    let mut no_embeds = complete;
+    no_embeds["traits"][0].as_object_mut().expect("a trait object").remove("embeds");
+    let refused = program(no_embeds).expect_err("no embeds").to_string();
+    assert!(refused.contains("embeds"), "{refused}");
+}
+
+/// A judgement reads no lazy file, so these programs have none to read.
+struct Unread;
+
+impl LazySource for Unread {
+    fn read(&self, file: &str) -> Result<LazyProgram, String> {
+        Err(format!("{file}: nothing loads it here"))
+    }
+}
+
+/// `Vault` is eager and reached only through `Middle` of the lazy orbital `Mid`; `pages` and `lazy_pages` say who embeds
+/// `Middle`.
+fn chained(traits: Vec<serde_json::Value>, pages: Vec<serde_json::Value>, lazy_pages: Vec<serde_json::Value>) -> EmbeddedServer {
+    let mut all = vec![
+        init("Lobby", "lobby"),
+        json!({ "name": "Vault", "linkedEntity": "Rec",
+          "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }], "events": [{ "key": "OPEN_SAFE", "name": "Open the safe", "input": true }],
+              "transitions": [{ "from": "closed", "to": "open", "event": "OPEN_SAFE", "effects": [["set", "@entity.went", "opened"]] }] } }),
+    ];
+    all.extend(traits);
+    let mut eager = vec![json!({ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] })];
+    eager.extend(pages);
+    let mut lazy = vec![json!({ "path": "/mid", "name": "MidPage", "access": "authenticated", "orbital": "Mid", "orbRef": "lazy/Mid.orb",
+        "traits": [{ "name": "Middle", "dispatchMode": "persistedAwaited", "embeds": ["Vault"] }] })];
+    lazy.extend(lazy_pages);
+    let schema = from_json_value(&json!({
+        "name": "Safe", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": all,
+            "pages": eager
+        }],
+        "lazyPages": lazy
+    }))
+    .expect("the fixture parses");
+    let server = EmbeddedServer::with_lazy_source(schema, Some(std::sync::Arc::new(Unread))).unwrap();
+    identity::enable(server.kernel(), &[]);
+    crate::support::mount_session(&server, "Shop", "tab");
+    server
+}
+
+/// The restricted lazy page of `Late` lists `Clerk`, which embeds `Middle`.
+fn lazy_over_lazy(pages: Vec<serde_json::Value>) -> EmbeddedServer {
+    let late = json!({ "path": "/staff", "name": "Staff", "access": "authenticated", "orbital": "Late", "orbRef": "lazy/Late.orb",
+        "places": ["Clerk"], "traits": [{ "name": "Clerk", "dispatchMode": "persistedAwaited", "embeds": ["Middle"] }] });
+    chained(Vec::new(), pages, vec![late])
+}
+
+#[test]
+fn a_visitor_cannot_step_a_trait_reached_through_two_lazy_orbitals_from_a_restricted_page() {
+    let server = lazy_over_lazy(Vec::new());
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+    assert_eq!(server.kernel().lazy_pending(), ["Mid", "Late"], "nothing loaded");
+}
+
+#[test]
+fn a_visitor_cannot_step_a_trait_an_eager_restricted_page_embeds_through_a_lazy_orbital() {
+    let frame = json!({ "name": "Frame", "linkedEntity": "Rec", "stateMachine": { "states": [{ "name": "idle", "isInitial": true }],
+        "transitions": [{ "from": "idle", "to": "idle", "event": "INIT", "effects": [["render-ui", "main", { "type": "stack", "children": ["@trait.Middle"] }]] }] } });
+    let staff = json!({ "name": "Staff", "path": "/staff", "access": "authenticated", "traits": [{ "ref": "Frame" }] });
+    let server = chained(vec![frame], vec![staff], Vec::new());
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+    assert_eq!(server.kernel().lazy_pending(), ["Mid"], "nothing loaded");
+}
+
+#[test]
+fn control_a_signed_in_viewer_steps_a_trait_only_restricted_pages_bind() {
+    let server = lazy_over_lazy(Vec::new());
+    identity::sign_in_server(&server, "tab", "u1", json!({}));
+    let answered = open_safe(&server);
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(vault_state(&server).as_deref(), Some("open"));
+}
+
+#[test]
+fn control_a_visitor_steps_a_trait_a_public_page_binds_too() {
+    let public = json!({ "name": "Front", "path": "/front", "access": "public", "traits": [{ "ref": "Vault" }] });
+    let server = lazy_over_lazy(vec![public]);
+    let answered = open_safe(&server);
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(server.kernel().lazy_pending(), ["Mid", "Late"], "nothing loaded");
+}
+
+// G-ORBITAL-CORE-691: carried state is judged by the page too, before that page's orbital has loaded.
+#[test]
+fn a_visitor_cannot_carry_the_state_of_a_trait_whose_restricted_page_has_not_loaded_yet() {
+    let server = lazy_staff();
+    let answered = finish(&server, EventRequest { traits: carried("Vault", "closed"), ..lifecycle("Lobby") });
+    assert_refused_naming_vault(&answered);
+    assert_eq!(vault_state(&server), None, "{answered:?}");
+}
+
+#[test]
+fn control_carrying_a_public_traits_state_loads_no_lazy_page() {
+    let server = lazy_staff();
+    let answered = finish(&server, EventRequest { traits: carried("Lobby", "idle"), ..lifecycle("Lobby") });
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(server.kernel().lazy_pending(), ["Late"]);
 }
 
 /// The `/staff` page opened with no seed: only its route names it.
@@ -732,4 +900,87 @@ fn a_visitors_refused_start_of_a_restricted_trait_leaves_no_mount_behind() {
     let answered = finish(&server, EventRequest { event: "INIT".to_string(), target_trait: Some("Vault".to_string()), client_id: Some("tab".to_string()), ..Default::default() });
     assert_eq!(code(&answered).as_deref(), Some("not-client-sendable"), "{answered:?}");
     assert!(!server.kernel().trait_mounted("Vault"));
+}
+
+/// The `Safe` program with a public `Lobby` and these lazy stubs, as a kernel registers it.
+fn safe_with(lazy_pages: Vec<serde_json::Value>) -> OrbitalSchema {
+    from_json_value(&json!({
+        "name": "Safe", "typeContractVersion": 1,
+        "orbitals": [{
+            "name": "Shop",
+            "entity": { "name": "Rec", "persistence": "runtime", "fields": [{ "name": "id", "type": "string" }, { "name": "went", "type": "string", "default": "" }] },
+            "traits": [
+                init("Lobby", "lobby"),
+                { "name": "Vault", "linkedEntity": "Rec",
+                  "stateMachine": { "states": [{ "name": "closed", "isInitial": true }, { "name": "open" }], "events": [{ "key": "OPEN_SAFE", "name": "Open the safe", "input": true }],
+                      "transitions": [{ "from": "closed", "to": "open", "event": "OPEN_SAFE", "effects": [["set", "@entity.went", "opened"]] }] } }
+            ],
+            "pages": [{ "name": "Open", "path": "/open", "access": "public", "traits": [{ "ref": "Lobby" }] }]
+        }],
+        "lazyPages": lazy_pages
+    }))
+    .expect("the fixture parses")
+}
+
+/// A stub page of `orbital` whose one trait is `trait_name`.
+fn stub(orbital: &str, path: &str, trait_name: &str) -> serde_json::Value {
+    json!({ "path": path, "name": path, "orbital": orbital, "orbRef": format!("lazy/{orbital}.orb"),
+        "traits": [{ "name": trait_name, "dispatchMode": "persistedAwaited", "embeds": [] }] })
+}
+
+fn registration(lazy_pages: Vec<serde_json::Value>) -> Result<(), String> {
+    EmbeddedServer::with_lazy_source(safe_with(lazy_pages), Some(std::sync::Arc::new(Unread))).map(|_| ()).map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn a_pending_trait_may_not_take_a_loaded_traits_name() {
+    let refused = registration(vec![stub("Mid", "/mid", "Lobby")]).expect_err("`Lobby` is Shop's");
+    assert!(refused.contains("already declared"), "{refused}");
+    registration(vec![stub("Mid", "/mid", "Middle")]).expect("control: a name of its own");
+}
+
+#[test]
+fn two_pending_orbitals_may_not_share_a_trait_name() {
+    let refused = registration(vec![stub("Mid", "/mid", "Middle"), stub("Late", "/late", "Middle")]).expect_err("`Middle` twice");
+    assert!(refused.contains("already declared"), "{refused}");
+    registration(vec![stub("Mid", "/mid", "Middle"), stub("Mid", "/mid2", "Middle")]).expect("control: two pages of one orbital");
+}
+
+#[test]
+fn control_a_pending_orbital_loads_over_its_own_stub() {
+    let server = lazy_staff();
+    server.kernel().ensure_orbital_loaded("Late").expect("its own names are no conflict");
+    assert!(server.kernel().lazy_pending().is_empty());
+}
+
+/// `Safe` with the lazy `/staff` page, which lists `Vault`, declared `access`.
+fn staffed(access: &str) -> OrbitalSchema {
+    let mut page = stub("Late", "/staff", "Clerk");
+    page["access"] = json!(access);
+    page["places"] = json!(["Clerk", "Vault"]);
+    safe_with(vec![page])
+}
+
+fn reregistered(access: &str) -> EmbeddedServer {
+    let server = EmbeddedServer::with_lazy_source(staffed("public"), Some(std::sync::Arc::new(Unread))).unwrap();
+    identity::enable(server.kernel(), &[]);
+    crate::support::mount_session(&server, "Shop", "tab");
+    server.kernel().reregister_schema(staffed(access)).expect("the program registers again");
+    server
+}
+
+#[test]
+fn a_reregistered_program_is_judged_by_its_new_lazy_page() {
+    let server = reregistered("authenticated");
+    let answered = open_safe(&server);
+    assert_vault_refused(&server, answered);
+    assert_eq!(server.kernel().lazy_pending(), ["Late"], "one stub, nothing loaded");
+}
+
+#[test]
+fn control_a_program_reregistered_with_the_same_public_page_admits_the_visitor() {
+    let server = reregistered("public");
+    let answered = open_safe(&server);
+    assert_eq!(code(&answered), None, "{answered:?}");
+    assert_eq!(server.kernel().lazy_pending(), ["Late"]);
 }
