@@ -2697,6 +2697,7 @@ fn edge_a_ported_unmatched_path_opens_the_not_found_page_and_back_with_no_histor
         outs.iter().any(|out| matches!(out, ClientOut::Page { page: Some(page), not_found: true, .. } if page == "MissingPage")),
         "{outs:?}"
     );
+    assert_eq!(seeds_mounted(&outs), ["ListTrait"], "the page's own traits start: {outs:?}");
     port.post(ClientIn::Location { path: "/notes".into() });
     port.run(0);
     assert_eq!(pages_opened(&taken(&port)), [(Some("ListPage".to_string()), HistoryStep::Keep, Value::object(ValueMap::default()))]);

@@ -495,7 +495,9 @@ impl RuntimeKernel {
         let registered = self.program();
         let pending = &registered.lazy_pending;
         let patterns = loaded.iter().map(String::as_str).chain(pending.iter().flat_map(Stub::route_patterns));
-        let Some(best) = orbital_core_base::route::best_path_match(route_path, patterns) else { return Vec::new() };
+        let matched = orbital_core_base::route::best_path_match(route_path, patterns).map(str::to_string);
+        let Some(best) = matched.or_else(|| self.resolved_route_pattern(route_path)) else { return Vec::new() };
+        let best = best.as_str();
         let declares = |stub: &Stub| stub.route_patterns().any(|path| path == best);
         let mut bound = self.route_binds(best);
         bound.extend(pending.iter().filter(|stub| declares(stub)).flat_map(|stub| stub.places.iter().cloned()));
