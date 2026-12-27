@@ -1210,11 +1210,13 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
+  2026-12-27: the guest answer exit is `kernel/guests/answer.rs` `judge_emitted`, which passes `Judge { step: None }` (read, line 191), so a read that needs the store cannot wait (inferred). The 2026-12-22 line under G-ORBITAL-CORE-544 saying it discards the verdict is out of date: it calls `strip_payload`.
 - **G-ORBITAL-CORE-762** [mechanical] — The replay tool cannot play a keyed row's timer: a golden step naming a `tick` on a keyed row is refused "trait ... did not run". Cause not proven. Either the row was never armed by a dispatch (a seeded row never fires), or the due row is mailed to its owner and the replay reads only its own run (`kernel/owners/due_ticks.rs` `send_tick_rows`). Owner: orbital-core runtime (`program/step`), with almadar-std `std-orb-goldens` for how a case names the row. Related: G-STD-866 (a case cannot expect that a tick does not fire), G-ORBITAL-CORE-593, G-ORBITAL-CORE-630 (a dispatch into a keyed row ends unrun in replay). Reproduce: a golden with a `tick` step on a trait keyed by `per`. Prevention rung: (3) the runner, with a keyed-timer case and a control.
   Pillar: none. Severity: medium.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
+  2026-12-27: `kernel/step_replay.rs` posts the tick with no row (second reading; that this is the whole cause is inferred).
 - **G-ORBITAL-CORE-763** [architectural] — "A browser runs this trait" is decided by dispatch mode in several places, though the placement lookup (`browser_placed`: `[client]` and placed or embedded by a route page) states it; the two differ for a `[client]` trait no route page places. Owner: orbital-core runtime. Host-side sites where converging changes behaviour (by reading): `kernel/client_leg.rs` (awaiting list, `browser_view`, `browser_rows`, `listens_in_browser`, `browser_completion_payload`), `kernel/browser_reads.rs` (payload narrowing), `kernel/request.rs` `owed_mount_seeds`, `kernel/guests/dispatch.rs` (host-run listener), `kernel/program_queries.rs` `route_server_mount_listener`, `kernel/keyed_rows.rs` (posted delivery accepted from any `[client]` emitter). Sites asking "does this kernel step it" are a different fact and stay. Core d5189345 uses the placement lookup for carried state only. No EXEC-DIST sentence names the placement and no parity step compares it. Reproduction: none run. Prevention rung: (3) parity with an unplaced `[client]` trait on a `boot` page.
   Pillar: 1. Severity: medium.
   Root cause: one-off.
@@ -1256,12 +1258,53 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-- **G-ORBITAL-CORE-769** [mechanical] — The replay tool cannot play a keyed row's timer: a golden step naming a `tick` on a keyed row is refused "trait ... did not run". Owner: orbital-core runtime (`kernel/step_replay.rs` posts the tick with no row), with almadar-std `std-orb-goldens` for how a case names the row. That the missing row is the whole cause is inferred. Related: G-STD-866, G-ORBITAL-CORE-630. Reproduction: a golden with a `tick` step on a trait keyed by `per`. Prevention rung: (3) the runner, with a keyed-timer case and a control.
-  Pillar: none. Severity: medium.
+- **G-ORBITAL-CORE-770** [mechanical] — Who hears a browser part's event depends on where the listener runs. An event the part raises again under its own name from its arm reaches a listener twice on a whole kernel and once from a browser; a press its trait's guard refused reaches browser listeners but not server ones. Owner: orbital-core runtime (`kernel/client_leg.rs` `finish_client_dispatch`, the `handed_on` test, read; `kernel/cascade.rs` `step_followups`). Symptom: the double delivery on a whole kernel was measured by test; not seen in an app. Reproduction: one program with both cases on a whole kernel and a split one. Fix: one rule for every listener, written in EXEC-QUEUE-2 / EXEC-DIST-8. Prevention rung: (3) that twin test.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-771** [mechanical] — The unkeyed `program/dispatch` door does not take a page's word about itself (`sight`). The keyed door calls `page_says` (`kernel/session_life.rs` `open_request_later`), but `orbital-shell-rust` `request_answer_for` / `begin_leg_for` go to `Turn::open_request` (`kernel/request.rs`), which does not (read). Owner: orbital-core runtime with orbital-shell-rust. Effect: a program that passes a page's request on without a `key` does not say the page is only hidden, so its session may end when its stream drops (inferred); std's own routes pass a `key`. Related: G-ORBITAL-CORE-478, G-CROSS-1347. Reproduction: none run. Prevention rung: (3) a host test that says `sight` through the unkeyed form, with the keyed one as control.
+  Pillar: 3. Severity: low.
   Root cause: one-off.
   Evidence: finding.
   Validate-preventable: no.
-Next code: `G-ORBITAL-CORE-770` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
+- **G-ORBITAL-CORE-772** [mechanical] — One program instance's 16 blocking jobs on the I/O pool hold back its other jobs, with no log line. Each owner is held to `bound / 4` of 64 workers (`host/os_host/workers.rs:61-62, 114`); a job over the share waits with no time limit, and the only warning is `os-worker:saturated`, written when the whole pool is busy (read). Connects and DNS do not count against the share; a blocking read with no read timeout and a stuck socket write can hold a slot for long (by reading of `net.rs`). Owner: orbital-core runtime. Not the cause of the 2026-12-27 lost database replies (about 8 workers were seen in use). Reproduction: a drafted red test (`w1227/workershare`), not run. Fix design (socket work never waits on a worker) needs an owner call on a timed wait. Prevention rung: (3) that kernel test with a control under the share.
+  Pillar: 2. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-773** [mechanical] — On a kernel its own runner drives, the result of a mailed message nobody waits on is dropped unless it failed: `HereRunner::report` only logs errors (`kernel/here_runner.rs`, read), and `report_owned` (`kernel/process_drive.rs`) publishes live items only for due ticks. Owner: orbital-core runtime. Symptom (by reading): a mailed delivery whose step emits an event peers should hear publishes no live item, and a page's own kernel is told nothing to repaint. Reproduction: the drafted test `a_mailed_messages_emit_reaches_the_host_that_sends_live_items`, not run. Prevention rung: (3) that test.
+  Pillar: 1. Severity: medium.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-774** [mechanical] — A declared payload check never looks at the values of a map. `payload_issues` (`base/src/contract/payload_check.rs`) does not read `PayloadField.additional_properties` (read), so `Map string string` is checked as a plain object, and `payload_json_schema` tells a tool-calling model nothing about its values. Owner: orbital-core base. Symptom (not run): `{ headers: { a: 1 } }` yields no issue. Prevention rung: (3) a test with a wrong map value and a right one as control.
+  Pillar: none. Severity: medium.
+  Root cause: A4.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-775** [mechanical] — A keyed entity row's deletion is not decided by one process that knows every holder. `drop_keyed_row` (`kernel/keyed_rows.rs`) asks `row_held_by_another_record(trait_name, row)` (`kernel/dispatch_scope.rs`), which looks only at the dropping trait's own instances (read), so one trait going quiet deletes the row another trait holds. By reading of the same path: two processes holding one row can go quiet together and neither deletes it, or one deletes it while the other makes it; a non-keyed trait that is the last holder never deletes it. Owner: orbital-core runtime. No app met it. Reproduction: the test `a_quiet_traits_drop_keeps_the_row_another_trait_still_holds` in the unlanded driver copy. Fix in progress there: a row is deleted only when no instance of any trait holds it (amend EXEC-STEP-1b), decided by the row's process. Prevention rung: (3) that test with a single-holder control.
+  Pillar: 1. Severity: high.
+  Root cause: one-off.
+  Evidence: latent.
+  Validate-preventable: no.
+  2026-12-27: proven by a test (`a_quiet_traits_drop_keeps_the_row_another_trait_still_holds`, red on the old rule); the fix is in the process-layer copy and lands with it.
+- **G-ORBITAL-CORE-776** [mechanical] — A guard refused by a remote owner still steps the composed ancestors. Owner: orbital-core runtime (row and owner calls, `kernel/dispatch_run`). By reading in the unlanded driver copy; whether main does the same is not checked. No app met it. Reproduction: none run. Prevention rung: (3) a kernel test with a refusing owner and an admitting control.
+  Pillar: 1. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-778** [mechanical] — The warning "access rules dropped rows from the program's read" is logged when only the call's own `filter:` dropped them. `apply_read_access` (`stores/entity_access.rs:583-588`, read) counts rows after policy and filter together. Owner: orbital-core runtime. Observed on :8088: 324 lines in 40 minutes. Prevention rung: (3) a test: a filter-only drop logs nothing, a policy drop warns.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-779** [mechanical] — The memberships a judged batch or push is checked against are each read at the instant they are asked, so rows of one answer can be judged by different moments (from the review of core c3bddddd; not re-read). Owner: orbital-core runtime (`kernel/live.rs`). No wrong result seen. Reproduction: none run. Prevention rung: (3) a kernel test that changes a membership between two asks of one batch.
+  Pillar: none. Severity: low.
+  Root cause: one-off.
+  Evidence: finding.
+  Validate-preventable: no.
+Next code: `G-ORBITAL-CORE-780` (748 to 751, 755 and 756 are taken by drafts that land with their fixes)
 
 - **G-ORBITAL-CORE-733** [mechanical] — A slot named only by `expects entity`, run alone, has no declared defaults at run time, so an `@intrinsic` field declared `= {}` reads null. Owner: orbital-core runtime. The compiler carries the field into the promised shape (`orbital-compiler/src/phases/inline/entity.rs`, `merge_into_expected_entity_shape`), but `entity_defaults` is filled only from inline entity refs (`kernel/registration.rs`), so `unframed_entity_under` finds none for the stand-in (`kernel/frames.rs`). Symptom: std-record-detail's model sends `DETAIL_SCENE` with `row: null` into `loadedRow`, which is refused. Reproduction: run `friday-content-studio.lolo` alone and send PiecePanelModel INIT; runtime and persistent entities give `{}` (2026-12-26; a composed app is not shown to hit it). Prevention rung: (3) verifiers: a golden on a stand-in entity that reads an intrinsic default.
   Pillar: none. Severity: medium.
