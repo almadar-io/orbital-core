@@ -1190,7 +1190,7 @@ Every open gap this repo owns lives here. This file is the source of truth; the 
 - **G-ORBITAL-CORE-743** [architectural] — A request a server's front door refuses (401, 502, 503) before the app sees it leaves its number open in the app's order (EXEC-CONC-8). The page then reports the number as lost, which needs a free connection; when requests waiting behind it hold every connection of the browser, the page stands still until one times out. Owner: orbital-core runtime (`client/client_kernel/legs.rs`, `kernel/request_order.rs`) with almadar-std (`net/atoms/std-app-route.lolo`, `cli/atoms/std-program-host.lolo`). By reading; the 409 case of the same class was seen on /chat and is fixed (almadar-std 3f02e0425). Prevention rung: none in validate; a port test with every connection held.
   Severity: medium. Root cause: one-off. Pillar: 2. Evidence: latent. Validate-preventable: no.
 
-Next code: `G-ORBITAL-CORE-746`
+Next code: `G-ORBITAL-CORE-748`
 
 - **G-ORBITAL-CORE-733** [mechanical] — A slot named only by `expects entity`, run alone, has no declared defaults at run time, so an `@intrinsic` field declared `= {}` reads null. Owner: orbital-core runtime. The compiler carries the field into the promised shape (`orbital-compiler/src/phases/inline/entity.rs`, `merge_into_expected_entity_shape`), but `entity_defaults` is filled only from inline entity refs (`kernel/registration.rs`), so `unframed_entity_under` finds none for the stand-in (`kernel/frames.rs`). Symptom: std-record-detail's model sends `DETAIL_SCENE` with `row: null` into `loadedRow`, which is refused. Reproduction: run `friday-content-studio.lolo` alone and send PiecePanelModel INIT; runtime and persistent entities give `{}` (2026-12-26; a composed app is not shown to hit it). Prevention rung: (3) verifiers: a golden on a stand-in entity that reads an intrinsic default.
   Pillar: none. Severity: medium.
@@ -1953,5 +1953,15 @@ Next code: `G-ORBITAL-CORE-746`
   Root cause: one-off.
   Evidence: observed.
   Prevention rung: (3) a kernel test that persists through a store driver and reads a second connection's stream; if an external event is required, (2) a lint on a listener of another session's internal event.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-746** [architectural] — Which process a carried request steps is taken from the client's row: `seed_carried_request` (`runtime/src/kernel/client_leg.rs:1746`) uses the target trait's carried `id` as the request's instance id when the request names no `entity_id`, and `seed_leg` skips such a row only for a persisted `[shared]` entity. A persisted, unshared trait that declares no `per` key is then stepped as a second instance under the row's id (EXEC-OWNER: which process owns an instance is declared). Symptom (observed): Project Friday's Start timer was lost whenever the page mounted once, because the web client carried the row (worked around on the web by 4e9b83ea, which stops the carry). Reproduction: post a leg with `targetTrait` and `entityByTrait[target].id` to a stateful or stateless host for such a trait; none run here. Owner: orbital-core runtime. Prevention rung: (3) parity, comparing the instance a delegated leg steps.
+  Pillar: 1. Severity: high.
+  Root cause: one-off.
+  Evidence: observed.
+  Validate-preventable: no.
+- **G-ORBITAL-CORE-747** [mechanical] — Placement of a `persist batch` reads only its ops: `effect_site` (`base/contract/runs_on.rs:252-258`) calls `batch_placement(ops)`, which answers `Undetermined`, so server, for ops built at run time, and never reads the `targets` the batch declares (`batch_declared_targets`, `base/contract/persist_batch.rs:386`, which the effect parser and entity slots do read). Symptom: a batch whose declared targets are all browser-stored counts as server work, so a page with no server cannot run the step. Reproduction: by reading; `std-seed-instances`' batch is built at run time. Owner: orbital-core base (placement), with the lints that read `effect_placements`. Prevention rung: (2) validate reads the same placement, so it moves with the fix; a `runs_on` test with a literal `targets`.
+  Pillar: 3. Severity: medium.
+  Root cause: one-off.
+  Evidence: latent.
   Validate-preventable: no.
 
