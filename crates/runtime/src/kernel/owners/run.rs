@@ -755,6 +755,7 @@ impl OwnerPool {
             };
             let _detached = (!frame && !matches!(next, OwnerMessage::Completion(_))).then(|| entered.enter_detached());
             let mut chain = None;
+            let mut sender = None;
             let mut fired = None;
             let started = match next {
                 OwnerMessage::Continue(mut turn, _) => {
@@ -787,6 +788,7 @@ impl OwnerPool {
                 OwnerMessage::Deliver(mut sent) => {
                     let first = (sent.trait_name().to_string(), sent.row().to_string(), sent.event().to_string());
                     chain = sent.ticket.take();
+                    sender = sent.context.step_viewer().cloned();
                     (first, entered.start_crossing(*sent))
                 }
                 OwnerMessage::Tick { trait_name, tick, rows, mail, context, .. } => {
@@ -805,7 +807,7 @@ impl OwnerPool {
                 }
             };
             match started {
-                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain, fired),
+                ((trait_name, row, event), Ok(progress)) => kernel.drive_owned(in_turn, runner, (&trait_name, &row, &event), progress, chain, sender, fired),
                 ((trait_name, _, event), Err(error)) => tracing::error!(trait_name, event, error = %error, "an owner could not start a message it was sent"),
             }
         }

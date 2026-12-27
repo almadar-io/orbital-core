@@ -1178,10 +1178,18 @@ impl OwnerPool {
         }
     }
 
-    /// [`Self::mail`] past the bound: an end, or a delivery its instance had already taken and postponed, is never refused.
+    /// [`Self::mail`] past the bound: an end is never refused.
     pub(in crate::kernel) fn send_past_bound(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
         let id = self.process_of(to, &message);
         if let Ok(true) = self.deposit(&id, message, Deposit::PastBound) {
+            self.start(id);
+        }
+    }
+
+    /// A delivery its instance had postponed and now takes, ahead of all the mail that came after it.
+    pub(in crate::kernel) fn send_released(self: &Arc<Self>, to: Option<usize>, message: OwnerMessage) {
+        let id = self.process_of(to, &message);
+        if let Ok(true) = self.deposit(&id, message, Deposit::Next) {
             self.start(id);
         }
     }

@@ -1517,31 +1517,32 @@ impl crate::kernel::Turn<'_> {
         self.kernel().postponed_record_of(trait_name, row, self.thread_session().as_deref())
     }
 
-    /// The deliveries postponed for `trait_name`'s instance `row`, in arrival order, now that it changed state. One of
-    /// another session or delivery chain is mailed to its process as its sender's own run, so it steps as its sender and
-    /// what it answers reaches the request that sent it (EXEC-QUEUE-14, EXEC-INBOUND-1).
+    /// The deliveries postponed for `trait_name`'s instance `row`, now that it changed state: each is mailed to its process
+    /// as its sender's own run, ahead of ordinary mail and in arrival order, so it steps as its sender and what it answers
+    /// reaches the request that sent it (EXEC-QUEUE-14, EXEC-INBOUND-1). Returned are those that step as this run
+    /// does, up to the first that does not, and those the running mount's own request sent: they replay inline.
     fn release_postponed(&self, trait_name: &str, row: &str) -> Vec<CascadeItem> {
-        let Some(session) = self.postponed_key(trait_name, row) else { return Vec::new() };
-        let released = self.kernel().records.take_postponed(&session, &(trait_name.to_string(), row.to_string()));
+        let Some(holder) = self.postponed_key(trait_name, row) else { return Vec::new() };
+        let released = self.kernel().records.take_postponed(&holder, &(trait_name.to_string(), row.to_string()));
         if released.is_empty() {
             return Vec::new();
         }
         let chain = self.thread_lineage();
-        let stepping = self.thread_session();
-        // A delivery a mount's announce postponed belongs to the mount that sent it (EXEC-INBOUND-1), so it replays inline there.
+        let running = self.thread_context();
+        let mut others = false;
         let (here, apart): (Vec<_>, Vec<_>) = released.into_iter().partition(|sent| {
-            sent.context.session() == stepping.as_deref()
-                && match (sent.context.lineage().and_then(|lineage| lineage.request_lineage()), &chain) {
-                    (None, None) => true,
-                    (Some(of_sender), Some(of_run)) => Arc::ptr_eq(&of_sender, of_run),
-                    _ => false,
-                }
+            let of_the_mount = sent.context.session() == running.session()
+                && sent.context.lineage().and_then(|lineage| lineage.request_lineage()).zip(chain.as_ref()).is_some_and(|(of_sender, of_run)| Arc::ptr_eq(&of_sender, of_run));
+            let inline = of_the_mount || (!others && sent.context.steps_as(&running));
+            others |= !inline;
+            inline
         });
         if !apart.is_empty() {
             let (pool, to, (now, _)) = (self.kernel().owner_pool(), self.owner_index(), self.stamp());
-            for mut sent in apart {
+            // Each goes first, the last one first: the earliest arrival ends up ahead, one held a second time included.
+            for mut sent in apart.into_iter().rev() {
                 sent.context = Arc::new(sent.context.released_at(now));
-                pool.send_past_bound(to, super::owners::OwnerMessage::Deliver(sent));
+                pool.send_released(to, super::owners::OwnerMessage::Deliver(sent));
             }
         }
         here.into_iter().map(|sent| sent.item).collect()
